@@ -18,9 +18,10 @@ never this kernel's.
 from . import _channel
 
 
-async def invoke(tool, **arguments):
+async def invoke(tool, /, **arguments):
     """Invoke the export whose tool name is `tool`, `skill.<skill>.<export>`,
-    with `arguments`, and return its result."""
+    with `arguments`, and return its result. `tool` is positional, so every
+    keyword is the export's own, one named `tool` among them."""
     if not isinstance(tool, str) or not tool.startswith("skill."):
         from .errors import InvalidArguments
 

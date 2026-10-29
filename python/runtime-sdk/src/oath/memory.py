@@ -16,8 +16,11 @@ curator decides whether it becomes a memory, and making one never does
 `Unsupported`.
 """
 
+import datetime
+
 from . import _channel
 from ._records import Listing, Record, ident, idents
+from .errors import InvalidArguments
 from .handles import MemoryRef
 
 
@@ -211,14 +214,28 @@ async def history(memory_id):
 
 
 async def as_of(query, at):
-    """What was remembered as current at `at`, a `datetime` or an RFC 3339
-    string, for `query`, as `memory.as_of` reads it.
+    """What was remembered as current at `at`, for `query`, as
+    `memory.as_of` reads it. `at` is a timezone-aware `datetime`, sent as
+    UTC, or an RFC 3339 string with its offset. A naive `datetime`, such as
+    `datetime.now()` gives, names no instant, and is refused rather than
+    guessed at: use `datetime.now(timezone.utc)`.
 
-    Needs `memory.read`. Returns `MemoryAsOf`. Raises `InvalidArguments`,
-    `CapabilityDenied` or `Unsupported`.
+    Needs `memory.read`. Returns `MemoryAsOf`. Raises `InvalidArguments`
+    for a naive `datetime` or any other `at`, `CapabilityDenied` or
+    `Unsupported`.
     """
-    if hasattr(at, "isoformat"):
-        at = at.isoformat()
+    if isinstance(at, datetime.datetime):
+        if at.utcoffset() is None:
+            raise InvalidArguments(
+                "memory.as_of needs a timezone-aware datetime, such as "
+                "datetime.now(timezone.utc); a naive one names no instant"
+            )
+        at = at.astimezone(datetime.timezone.utc).isoformat()
+    elif not isinstance(at, str):
+        raise InvalidArguments(
+            "memory.as_of's `at` is a timezone-aware datetime or an RFC 3339 string, not %s"
+            % type(at).__name__
+        )
     return MemoryAsOf(await _channel.call("memory", "as_of", {"query": query, "at": at}))
 
 
@@ -243,9 +260,14 @@ propose credentials.
     HYPOTHESIS, KNOWN_FAILURE, PROCEDURE or OPEN_QUESTION; `scope` is
     "project", "task" or "session". `cites` names operations of this
     session whose results it rests on, each an operation id or a result
-    that names one (every result here has `operation_id`); left out, it
-    cites this execution: the calls it has made so far that completed, but
-    the memory tools', which are never evidence.
+    that names one: every result of these modules has `operation_id`, a
+    `RunResult` and a started `ProcessHandle` among them, but a skill
+    export's, which is the export's own value, and a restored handle's,
+    which holds its identity alone; one that names none raises
+    `InvalidArguments`. Left out, it cites this execution: the most recent
+    sixty-four of the calls it has made so far that completed, but the
+    memory tools', which are never evidence. More than sixty-four named
+    raises `InvalidArguments`.
     Each citation keeps its own authority, so a proposal resting on an MCP
     tool's words is external evidence, never more. An operation of another
     session is refused.

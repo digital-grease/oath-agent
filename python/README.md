@@ -10,11 +10,15 @@ The Python side is thin. Convenience lives in Python; authority lives in Rust.
 
 `oath`'s modules are `fs`, `proc`, `artifacts` and `skills` and `memory`,
 `history`, `agents`, `integrations`, `workspace` and `task`: each method is the
-direct tool it names, taking that tool's argument names, and answers a typed
-record (`_records.py`) naming the operation it was. `handles.py` holds the
-handles a saved namespace keeps by identity, `ArtifactRef`, `ProcessHandle`,
-`MemoryRef`, `AgentHandle`, `TaskRef` and `ChangeSetRef`, which the host
-validates before a restore.
+direct tool it names, taking that tool's argument names, and answers what the
+tool's value says, naming the operation it was in `operation_id`: a typed
+record (`_records.py`), a `RunResult` or `ProcessHandle` from `proc`, or the
+value as a dict from `fs` and `artifacts`. A skill export's answer is the
+export's own value, and names none. A value that names nothing where a call
+wants an identity, or that JSON cannot write, raises `InvalidArguments` before
+anything is sent. `handles.py` holds the handles a saved namespace keeps by
+identity, `ArtifactRef`, `ProcessHandle`, `MemoryRef`, `AgentHandle`, `TaskRef`
+and `ChangeSetRef`, which the host validates before a restore.
 
 `runtime-sdk/` also holds `oath.plugin`, the protocol a runtime plugin
 written in Python serves: a telemetry exporter subclasses `TelemetryExporter`,
@@ -40,4 +44,8 @@ A new source file must also be listed in
 
 The kernel runs inside the session's sandbox with no privileged bypass, speaks
 newline-delimited JSON over its standard streams, and holds working state only:
-the host holds everything canonical.
+the host holds everything canonical. An execution's code ends with it: before
+the kernel reports an execution's end it cancels every asyncio task left on
+IPython's loop, an interrupted cell's own among them, and each host call names
+the execution its task was made in, so nothing an execution left behind is done
+on behalf of the next one.

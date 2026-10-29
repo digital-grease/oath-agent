@@ -679,3 +679,128 @@ async fn a_checkpoint_after_a_discard_names_no_save_and_a_fork_inherits_the_disc
         "the parent's save is kept"
     );
 }
+
+/// Code whose namespace's first save blocks for longer than a restart's
+/// interrupt grace, having marked the workspace as it starts: a value whose
+/// handle, read only by the save, sleeps the first time it is.
+const SLOW_FIRST_SAVE: &str = "import pathlib, sys, time\n\
+class Slow:\n    \
+    saves = 0\n    \
+    @property\n    \
+    def __oath_handle__(self):\n        \
+        frame = sys._getframe(1)\n        \
+        while frame is not None:\n            \
+            if frame.f_code.co_name == 'save' and frame.f_code.co_filename.endswith('snapshot.py'):\n                \
+                Slow.saves += 1\n                \
+                if Slow.saves == 1:\n                    \
+                    pathlib.Path('started').write_text('')\n                    \
+                    time.sleep(7)\n                \
+                break\n            \
+            frame = frame.f_back\n        \
+        return {'kind': 'artifact', 'id': 'artifact_00000000-0000-0000-0000-000000000000'}\n\
+slow = Slow()\n\
+kept = 1";
+
+// A restart that arrives once an execution's code has finished, while its turn
+// saves the namespace, interrupts nothing. It waits for the save, longer than
+// the interrupt's grace, rather than stopping the kernel part way through it;
+// the execution stays `COMPLETED`, its outcome standing, and the answer names
+// no interrupted execution; and the kernel is ended once, `REQUESTED` naming
+// who asked, its namespace saved again by the restart.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_restart_during_the_save_after_an_execution_interrupts_nothing_and_waits_for_it() {
+    let lab = Lab::new();
+    let host = lab.python_host(&[python(SLOW_FIRST_SAVE), text("done")]);
+    let workspace = lab.workspace();
+    let (session_id, restarted) = hosted(&host, async {
+        let session_id = host.create_session("saving").await.unwrap();
+        let person = lab.person(session_id);
+        let turn = host.prompt(session_id, "go", Cancellation::new());
+        let restart = async {
+            // The code has finished, and its turn's save is blocked.
+            running(&workspace).await;
+            host.restart_kernel(person, session_id, false).await
+        };
+        let (outcome, restarted) = tokio::join!(turn, restart);
+        outcome.unwrap();
+        (session_id, restarted.unwrap())
+    })
+    .await;
+
+    assert_eq!(restarted.interrupted, None, "{restarted:?}");
+    assert!(!restarted.stopped, "the save was waited for: {restarted:?}");
+    assert!(restarted.saved.is_some(), "{restarted:?}");
+    let events = lab.events(session_id);
+    let execution = events
+        .iter()
+        .find_map(|e| match &e.payload {
+            DomainEvent::ToolCallRequested(r) if r.tool_name == "python.execute" => {
+                Some(r.operation_id)
+            }
+            _ => None,
+        })
+        .expect("the execution");
+    assert_eq!(
+        operation::get(&lab.db.reader().unwrap(), execution)
+            .unwrap()
+            .unwrap()
+            .status,
+        OperationStatus::Completed
+    );
+    assert!(
+        !events.iter().any(|e| matches!(&e.payload,
+            DomainEvent::OperationUnknown(u) if u.operation_id == execution)),
+        "never unknown"
+    );
+    let said = lab.last_execution(session_id);
+    assert!(
+        said.contains("the person restarted the kernel once this had ended"),
+        "{said}"
+    );
+    let ends = lab.kernel_ends(session_id);
+    assert_eq!(ends.len(), 1, "ended once: {ends:?}");
+    assert_eq!(ends[0].kernel_id, restarted.kernel_id.unwrap());
+    assert_eq!(ends[0].reason, KernelEndReason::Requested);
+    assert_eq!(ends[0].requested_by, Some(lab.person(session_id)));
+}
+
+// Item 9: a kernel that ends itself on the restart's own interrupt had not
+// ended when the restart reached it, so it is the restart's act, ended
+// `REQUESTED` naming who asked, never `CRASHED`; and the execution it
+// interrupted ends `UNKNOWN`, named in the answer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_kernel_that_ends_itself_on_the_restarts_interrupt_is_ended_requested_by_who_asked() {
+    let lab = Lab::new();
+    let exits = "import os, pathlib, time\npathlib.Path('started').write_text('')\ntry:\n    \
+                 while True:\n        time.sleep(0.05)\nexcept KeyboardInterrupt:\n    \
+                 os._exit(1)";
+    let host = lab.python_host(&[python(exits), text("done")]);
+    let workspace = lab.workspace();
+    let (session_id, restarted) = hosted(&host, async {
+        let session_id = host.create_session("exits").await.unwrap();
+        let person = lab.person(session_id);
+        let turn = host.prompt(session_id, "go", Cancellation::new());
+        let restart = async {
+            running(&workspace).await;
+            host.restart_kernel(person, session_id, false).await
+        };
+        let (outcome, restarted) = tokio::join!(turn, restart);
+        outcome.unwrap();
+        (session_id, restarted.unwrap())
+    })
+    .await;
+
+    assert_eq!(restarted.saved, None, "nothing left to save: {restarted:?}");
+    let interrupted = restarted.interrupted.expect("the execution it interrupted");
+    assert_eq!(
+        operation::get(&lab.db.reader().unwrap(), interrupted)
+            .unwrap()
+            .unwrap()
+            .status,
+        OperationStatus::Unknown
+    );
+    let ends = lab.kernel_ends(session_id);
+    assert_eq!(ends.len(), 1, "{ends:?}");
+    assert_eq!(ends[0].reason, KernelEndReason::Requested, "{ends:?}");
+    assert_eq!(ends[0].requested_by, Some(lab.person(session_id)));
+}

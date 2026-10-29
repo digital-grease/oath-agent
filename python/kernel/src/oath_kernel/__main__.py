@@ -52,6 +52,14 @@ _MAX_FRAME_BYTES = 1024 * 1024
 # descriptor someone else keeps busy must not hold the result back for long.
 _DRAIN_SECONDS = 2.0
 
+# How long an execution's end waits for the tasks it left on the loop to
+# unwind once cancelled. **Provisional**: a cancelled task normally unwinds
+# at once, its `finally` blocks and `__aexit__` running and any host call
+# they make refused; one that does not is left, naming an ended execution.
+# Short, so the settling and the drain together fit inside the host's five
+# seconds of grace after an interrupt (`INTERRUPT_GRACE`).
+_SETTLE_SECONDS = 1.0
+
 # Where the runtime is mounted, and what it says about itself.
 _RUNTIME = "/opt/oath/python"
 
@@ -293,6 +301,14 @@ class Kernel:
             except KeyboardInterrupt:
                 # Raised between the cell's end and the flag's reset.
                 status = "interrupted"
+            try:
+                status = self._settle(status)
+            except Exception as failure:
+                # The code broke the loop or asyncio itself. Its end is still
+                # reported; a task left behind keeps naming this execution,
+                # whose calls the host refuses from now on.
+                self.output("stderr", "oath: the tasks this execution left could not be ended: %s: %s\n"
+                            % (type(failure).__name__, failure))
         self.drain()
         with self._lock:
             self.execution = None
@@ -343,6 +359,54 @@ class Kernel:
             return "ok"
         except KeyboardInterrupt:
             return "interrupted"
+
+    def _settle(self, status):
+        """End every task the execution left on IPython's loop before its
+        end is reported, and return its status.
+
+        IPython runs top-level `await` on one loop that runs only while a
+        cell does. An interrupt that lands while the loop waits leaves the
+        cell's own task pending on it, and a task the code made and did not
+        await is left the same way; either would resume inside the next
+        execution. So each is cancelled and given `_SETTLE_SECONDS` to
+        unwind, with no execution named meanwhile, so whatever it asks of
+        the host as it unwinds is refused, not done. One that outlasts the
+        bound, or catches its cancellation, keeps naming this execution,
+        and the host refuses every call naming one that has ended
+        As
+        built). Code that ended normally is told what was cancelled.
+        """
+        import asyncio
+        import oath._channel as host
+        from IPython.core.async_helpers import get_asyncio_loop
+
+        loop = get_asyncio_loop()
+        left = [task for task in asyncio.all_tasks(loop) if not task.done()]
+        if not left:
+            return status
+        host.set_execution(None)
+        for task in left:
+            task.cancel()
+        unwound, stuck = set(), set(left)
+        self.in_user_code = True
+        try:
+            unwound, stuck = loop.run_until_complete(asyncio.wait(left, timeout=_SETTLE_SECONDS))
+        except KeyboardInterrupt:
+            status = "interrupted"
+        finally:
+            self.in_user_code = False
+        for task in unwound:
+            if not task.cancelled():
+                task.exception()  # retrieved, so the loop never logs it
+        if status != "interrupted":
+            said = "oath: %d asyncio task(s) this execution left running were cancelled as it ended" % len(left)
+            if stuck:
+                said += "; %d did not finish within %gs, and the host refuses what they ask" % (
+                    len(stuck),
+                    _SETTLE_SECONDS,
+                )
+            self.output("stderr", said + "\n")
+        return status
 
     def snapshot(self, shell, frame):
         request_id = frame.get("request_id")

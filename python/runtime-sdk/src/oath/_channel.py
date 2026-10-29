@@ -7,10 +7,16 @@ id, and waiting on one never blocks the reader.
 
 Identity is not sent and would not be honoured: the host authorizes every call
 as the session and agent of the kernel it started.
+
+A call names the execution it was made for, and the host answers only a call
+naming the execution running. Code that outlives its execution, a task left on
+the loop or cancelled while it unwinds, therefore names an execution that has
+ended, or none, and is refused rather than done on behalf of the next one.
 """
 
 import asyncio
 import concurrent.futures
+import contextvars
 import itertools
 import threading
 
@@ -18,7 +24,14 @@ _send = None
 _pending = {}
 _lock = threading.Lock()
 _ids = itertools.count(1)
+# The execution running, or None between executions and while the kernel
+# settles what one left behind.
 _execution = {"id": None}
+# The execution a task was made in: a task copies its context when it is
+# created, so one an execution left running keeps naming that execution
+# (as built). A thread starts with an empty context and names the execution
+# running, as it always has.
+_made_in = contextvars.ContextVar("oath_execution", default=None)
 
 
 def install(send):
@@ -28,8 +41,20 @@ def install(send):
 
 
 def set_execution(execution_id):
-    """The execution host calls are made for, until the next one."""
+    """The execution host calls are made for, until the next one. Called by
+    the kernel's main thread, whose context each execution's code copies."""
     _execution["id"] = execution_id
+    _made_in.set(execution_id)
+
+
+def _stamp():
+    """The execution a call names: none while none runs, else the one the
+    calling task was made in, or for a thread, the one running."""
+    running = _execution["id"]
+    if running is None:
+        return None
+    made_in = _made_in.get()
+    return running if made_in is None else made_in
 
 
 def resolve(call_id, ok, result, error):
@@ -82,16 +107,21 @@ async def call(service, method, arguments):
             {
                 "type": "host_call",
                 "call_id": call_id,
-                "execution_id": _execution["id"],
+                "execution_id": _stamp(),
                 "service": service,
                 "method": method,
                 "arguments": arguments,
             }
         )
-    except ValueError as refused:  # larger than one frame carries
+    except BaseException as refused:
+        # Nothing was sent, so no answer will come for it.
         with _lock:
             _pending.pop(call_id, None)
-        from .errors import InvalidArguments
+        # Larger than one frame carries (`ValueError`), or a value JSON
+        # cannot write (`TypeError`): the arguments, refused.
+        if isinstance(refused, (TypeError, ValueError)):
+            from .errors import InvalidArguments
 
-        raise InvalidArguments(str(refused)) from None
+            raise InvalidArguments(str(refused)) from None
+        raise
     return await asyncio.wrap_future(future)

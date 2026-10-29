@@ -50,13 +50,16 @@ class ProcessHandle:
     """A long-running process the host's supervisor owns.
 
     Reading keeps a cursor per stream, so each read returns what is new.
+    `operation_id` is the start that made it, which `oath.memory.propose`
+    can cite; a restored handle holds its identity alone, and no start.
     """
 
-    __slots__ = ("id", "program", "_stdout", "_stderr")
+    __slots__ = ("id", "program", "operation_id", "_stdout", "_stderr")
 
-    def __init__(self, process_id, program=None):
+    def __init__(self, process_id, program=None, operation_id=None):
         self.id = process_id
         self.program = program
+        self.operation_id = operation_id
         self._stdout = 0
         self._stderr = 0
 
@@ -82,14 +85,16 @@ class ProcessHandle:
         return result
 
     async def send(self, data, close=False):
-        """Write `data` to its standard input."""
-        await _channel.call(
+        """Write `data` to its standard input; returns what the host said,
+        naming the operation."""
+        return await _channel.call(
             "proc", "stdin", {"process_id": self.id, "data": data, "close": close}
         )
 
     async def signal(self, signal):
-        """Send INTERRUPT, TERMINATE, HANGUP or KILL."""
-        await _channel.call("proc", "signal", {"process_id": self.id, "signal": signal})
+        """Send INTERRUPT, TERMINATE, HANGUP or KILL; returns what the host
+        said, naming the operation."""
+        return await _channel.call("proc", "signal", {"process_id": self.id, "signal": signal})
 
     async def stop(self, grace_ms=None):
         """Ask it to end, end it after `grace_ms` if it has not, and return its status."""

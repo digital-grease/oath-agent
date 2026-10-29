@@ -82,6 +82,6 @@ CREATE TABLE kernel_namespace_discards (
     PRIMARY KEY (session_id, snapshot_id)
 ) STRICT;
 
--- The latest discard of a session is what the next restore reads.
+-- A session's discards in time order; the next restore reads every one.
 CREATE INDEX kernel_namespace_discards_session_idx
     ON kernel_namespace_discards(session_id, discarded_at);

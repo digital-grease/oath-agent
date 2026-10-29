@@ -54,22 +54,41 @@ def _plain(value):
 
 
 def ident(value, attribute="id"):
-    """The identity a call names: a handle's or a record's, or the string given."""
+    """The identity a call names: a handle's or a record's `attribute`, or
+    failing that its `id`, or the string given.
+
+    An operation is named by `operation_id` alone: a handle's or a record's
+    `id` is the thing itself, never the call that returned it, so it is not
+    sent in its place. A value that names nothing raises `InvalidArguments`
+    here, rather than reaching the channel as something JSON cannot write.
+    """
     if value is None or isinstance(value, str):
         return value
     if isinstance(value, dict):  # a value `oath.fs` or `oath.proc` returned
-        return value.get(attribute, value.get("id", value))
-    found = getattr(value, attribute, None)
-    if found is None and attribute != "id":
-        found = getattr(value, "id", None)
-    return found if found is not None else value
+        found = value.get(attribute)
+        if found is None and attribute != "operation_id":
+            found = value.get("id")
+    else:
+        found = getattr(value, attribute, None)
+        if found is None and attribute not in ("id", "operation_id"):
+            found = getattr(value, "id", None)
+    if isinstance(found, str):
+        return found
+    from .errors import InvalidArguments
+
+    raise InvalidArguments(
+        "%s names no %s: pass the identity, or a handle or result that has one"
+        % (type(value).__name__, attribute)
+    )
 
 
 def idents(values, attribute="id"):
-    """`ident` of each, or None for None."""
+    """`ident` of each, or None for None. One value is a list of one: a
+    string, a dict an older module returned, or a record, even one that is
+    also a list of its items, names itself."""
     if values is None:
         return None
-    if isinstance(values, str) or not hasattr(values, "__iter__"):
+    if isinstance(values, (str, dict, Record)) or not hasattr(values, "__iter__"):
         values = [values]
     return [ident(v, attribute) for v in values]
 

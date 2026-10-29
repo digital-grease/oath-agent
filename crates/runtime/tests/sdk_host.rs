@@ -35,8 +35,8 @@ use oath_core::event::{
     ContentRef, DomainEvent, EventEnvelope, NewEvent, PolicyRuleCreated, StreamRef,
 };
 use oath_core::ids::{
-    AgentId, ChangeSetId, EventId, IdSource, MemoryId, OperationId, RemoteTaskId, SeededIds,
-    SessionId, TaskId,
+    AgentId, AgentMessageId, ChangeSetId, EventId, IdSource, MemoryId, OperationId, RemoteTaskId,
+    SeededIds, SessionId, TaskId,
 };
 use oath_core::memory::{MemoryType, ScopeAnswer};
 use oath_core::operation::OperationStatus;
@@ -1310,11 +1310,26 @@ macro_rules! parity {
                     expect: $expect,
                     shown: $shown,
                     host: Kind::Plain,
-                    evidence: None,
+                    evidence: plain_evidence($tool, &$expect),
                 });
             }
         )*
     };
+}
+
+/// The evidence authority a plain case's execution says it carries: a read
+/// of what was recorded before, the `history.*` tools' and
+/// `artifact.search`'s, may show a child's result or an MCP tool's answer,
+/// so it is no more than the agent's inference, as a memory citing the same
+/// read directly is; a refusal is the host's words, and stays direct.
+fn plain_evidence(tool: &str, expect: &Expect) -> Option<&'static str> {
+    let relays = [
+        "history.search",
+        "history.read",
+        "history.event",
+        "artifact.search",
+    ];
+    (matches!(expect, Expect::Completed) && relays.contains(&tool)).then_some("AGENT_INFERENCE")
 }
 
 /// The other paths of the methods a plain host refuses, each on a host that
@@ -1365,7 +1380,7 @@ parity_on! {
     agents_message_to_a_child_is_sent_as_agents_message_sends_it:
         "agents"."message" is "agents.message" on Children,
         |s| json!({"to": s.child, "type": "STATUS", "body": "thanks, that is all"}),
-        Expect::Completed, None;
+        Expect::Completed, Some("AGENT_INFERENCE");
     agents_delegate_remote_sends_as_its_tool_does_under_the_persons_answer:
         "agents"."delegate_remote" is "agents.delegate_remote" on Remote,
         |_| json!({"agent": "reviewer", "objective": "review it again"}),
@@ -2059,4 +2074,412 @@ fn a_harness_action_the_host_does_not_carry_out_is_recorded_by_neither() {
         );
         assert_eq!(result["kind"], "unsupported", "{tool}: {result}");
     }
+}
+
+/// Once an execution of `session_id` has started, record `bodies` as
+/// questions from `child` to its root, unread, in one commit: a question
+/// recorded before the turn would be shown to the model's first context,
+/// and read there, before the code ran.
+fn ask_while_running(
+    lab: &Lab,
+    session_id: SessionId,
+    child: AgentId,
+    bodies: Vec<String>,
+) -> std::thread::JoinHandle<Vec<AgentMessageId>> {
+    let writer = Arc::clone(&lab.writer);
+    let clock = Arc::clone(&lab.clock);
+    let root = lab.root(session_id);
+    let child_task = oath_store::repository::agent::get_agent(&lab.db.reader().unwrap(), child)
+        .unwrap()
+        .unwrap()
+        .task_id;
+    std::thread::spawn(move || {
+        for _ in 0..800 {
+            let started = oath_store::SqliteEventStore::from_writer(&writer)
+                .read(&EventQuery::for_session(session_id))
+                .unwrap()
+                .iter()
+                .any(|e| matches!(&e.payload, DomainEvent::OperationStarted(s) if s.kind == "python.execute"));
+            if started {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        let messages: Vec<oath_core::agent::AgentMessage> = bodies
+            .iter()
+            .map(|body| oath_core::agent::AgentMessage {
+                id: writer.ids().next(),
+                from_agent_id: Some(child),
+                to_agent_id: Some(root),
+                remote_task_id: None,
+                task_id: child_task,
+                r#type: oath_core::agent::MessageType::Question,
+                body: body.clone(),
+                references: Vec::new(),
+                in_reply_to: None,
+                priority: oath_core::agent::MessagePriority::default(),
+                read_at: None,
+                created_at: clock.now(),
+            })
+            .collect();
+        writer
+            .commit_all(
+                messages
+                    .iter()
+                    .map(|message| {
+                        (
+                            NewEvent::builder(
+                                StreamRef::agent(root),
+                                message.created_at,
+                                DomainEvent::AgentMessageSent(
+                                    oath_core::event::AgentMessageSent::try_from(message).unwrap(),
+                                ),
+                            )
+                            .principal(LOCAL_USER)
+                            .session(session_id)
+                            .task(child_task)
+                            .agent(child)
+                            .build(),
+                            vec![StateMutation::InsertAgentMessage(Box::new(message.clone()))],
+                        )
+                    })
+                    .collect(),
+            )
+            .unwrap();
+        messages.iter().map(|message| message.id).collect()
+    })
+}
+
+/// Code that joins `child` until a join shows it messages, then runs
+/// `after`.
+fn joins_until_asked(child: AgentId, after: &str) -> String {
+    format!(
+        "import asyncio, json, oath\nfrom oath import agents\n\
+         for _ in range(400):\n    \
+         joined = await agents.join(oath.AgentHandle({:?}))\n    \
+         if joined.messages:\n        break\n    \
+         await asyncio.sleep(0.05)\n\
+         print('n=' + json.dumps(len(joined.messages)))\n{after}",
+        child.to_string()
+    )
+}
+
+/// What caused the event recording `message` read, if it was.
+fn read_by(lab: &Lab, session_id: SessionId, message: AgentMessageId) -> Option<EventId> {
+    lab.events(session_id)
+        .into_iter()
+        .find_map(|e| match e.payload {
+            DomainEvent::AgentMessageRead(read) if read.message_id == message => e.causation_id,
+            _ => None,
+        })
+}
+
+/// The event that ended `operation`, completed or not.
+fn ending_of(lab: &Lab, session_id: SessionId, operation: OperationId) -> EventEnvelope {
+    lab.events(session_id)
+        .into_iter()
+        .find(|e| match &e.payload {
+            DomainEvent::OperationCompleted(c) => c.operation_id == operation,
+            payload => payload
+                .operation_ending()
+                .is_some_and(|(id, _, _)| id == operation),
+        })
+        .expect("the operation ended")
+}
+
+// A message a code join showed the code is read only once the model is told of
+// it. Those the execution's observation names whole are read with its outcome;
+// those it has no room for stay unread, said by a count, and are read when the
+// model's next context shows them whole, so a question the code consumed is
+// never one the model misses.
+#[test]
+fn a_message_the_codes_join_read_is_read_only_once_the_model_is_told_of_it() {
+    let servers = Servers::start();
+    let lab = Lab::on(servers.host(Kind::Children));
+    let seeded = lab.seed();
+    let child = seeded.child.unwrap();
+    let asking = ask_while_running(
+        &lab,
+        seeded.session_id,
+        child,
+        (0..8)
+            .map(|n| format!("which file holds answer, part {n}?"))
+            .collect(),
+    );
+    let (started, observation) =
+        run_code(&lab, &seeded, &joins_until_asked(child, ""), lab.grants());
+    let questions = asking.join().unwrap();
+    let shown = usize::try_from(printed(&observation, "n=").as_u64().unwrap()).unwrap();
+    assert!(shown > 1, "the join showed the code several: {observation}");
+    let named: Vec<AgentMessageId> = questions
+        .iter()
+        .copied()
+        .filter(|q| observation.contains(&format!("read message {q} from child agent")))
+        .collect();
+    assert!(
+        !named.is_empty() && named.len() < shown,
+        "{} named of {shown}: {observation}",
+        named.len()
+    );
+    assert!(
+        observation.contains(&format!(
+            "{} more message(s) the code's agents.join read are left unread",
+            shown - named.len()
+        )),
+        "{observation}"
+    );
+    let DomainEvent::OperationStarted(execution) = &started.payload else {
+        unreachable!()
+    };
+    let told_with = ending_of(&lab, seeded.session_id, execution.operation_id).id;
+    for question in &questions {
+        let cause = read_by(&lab, seeded.session_id, *question)
+            .unwrap_or_else(|| panic!("{question} read by the end of the turn"));
+        assert_eq!(
+            cause == told_with,
+            named.contains(question),
+            "{question}: read with the outcome exactly when the outcome named it"
+        );
+    }
+}
+
+// An execution that ends `UNKNOWN` keeps no observation, so what its code's
+// joins read is carried in its reason, which later turns and a resumed one are
+// shown, and the message the code read stays unread until the model's next
+// context shows it.
+#[test]
+fn what_an_unknown_executions_join_read_is_in_its_reason_and_its_message_stays_unread() {
+    let servers = Servers::start();
+    let lab = Lab::on(servers.host(Kind::Children));
+    let seeded = lab.seed();
+    let child = seeded.child.unwrap();
+    let asking = ask_while_running(
+        &lab,
+        seeded.session_id,
+        child,
+        vec!["which file holds answer?".to_owned()],
+    );
+    let code = joins_until_asked(child, "while True:\n    await asyncio.sleep(0.05)");
+    lab.turn(
+        &seeded,
+        &[
+            call("python.execute", &json!({"code": code, "timeout_ms": 3000})),
+            text("done"),
+        ],
+        lab.grants(),
+    );
+    let question = asking.join().unwrap()[0];
+    let execution = lab
+        .call_of(seeded.session_id, "python.execute", None, None)
+        .unwrap()
+        .0;
+    let ended = ending_of(&lab, seeded.session_id, execution);
+    let DomainEvent::OperationUnknown(unknown) = &ended.payload else {
+        panic!("not unknown: {:?}", ended.payload)
+    };
+    assert!(
+        unknown
+            .reason
+            .starts_with("interrupted: it ran past its timeout"),
+        "{}",
+        unknown.reason
+    );
+    assert!(
+        unknown
+            .reason
+            .contains(&format!("child agent {child} ended"))
+            && unknown
+                .reason
+                .contains("the turn's end does not join them again"),
+        "{}",
+        unknown.reason
+    );
+    assert!(
+        unknown.reason.contains(
+            "1 more message(s) the code's agents.join read are left unread, since this \
+             execution's outcome is unknown"
+        ),
+        "{}",
+        unknown.reason
+    );
+    let cause = read_by(&lab, seeded.session_id, question).expect("read by the next context");
+    assert_ne!(cause, ended.id, "never read with the unknown outcome");
+    let caused_by = lab
+        .events(seeded.session_id)
+        .into_iter()
+        .find(|e| e.id == cause)
+        .unwrap();
+    assert!(
+        caused_by.global_seq > ended.global_seq,
+        "read once the model was told, after the execution: {}",
+        caused_by.event_type.as_str()
+    );
+}
+
+// Invariant 10: an execution that read the session's history, which holds a
+// child's result, carries no more than the agent's inference, as the same read
+// made directly does; and a memory citing that execution rests on it as the
+// agent's inference, never as a tool's direct observation.
+#[test]
+fn an_execution_that_read_history_holding_a_childs_result_is_no_direct_observation() {
+    let servers = Servers::start();
+    let lab = Lab::on(servers.host(Kind::Children));
+    let seeded = lab.seed();
+    let body = "import json, oath\n\
+                page = await oath.history.search('result')\n\
+                print('j=' + json.dumps(any('(agents.join) completed: results of' in e.text \
+                for e in page.events)))";
+    let (started, observation) = run_code(&lab, &seeded, body, lab.grants());
+    assert_eq!(
+        printed(&observation, "j="),
+        json!(true),
+        "the history holds the child's result: {observation}"
+    );
+    assert!(
+        observation.contains("evidence: AGENT_INFERENCE"),
+        "{observation}"
+    );
+    let DomainEvent::OperationStarted(execution) = &started.payload else {
+        unreachable!()
+    };
+    let completion = ending_of(&lab, seeded.session_id, execution.operation_id);
+    let DomainEvent::OperationCompleted(completed) = &completion.payload else {
+        panic!("the execution completed")
+    };
+    assert_eq!(
+        completed.evidence_authority,
+        Some(oath_core::authority::EvidenceAuthority::AgentInference)
+    );
+
+    // The model proposes a memory citing the execution, and a curator
+    // promotes it.
+    *lab.curator.borrow_mut() = Some(vec![
+        r#"{"action":"PROMOTE","stated_by_person":false,"reason":"plausible"}"#.to_owned(),
+    ]);
+    lab.turn(
+        &seeded,
+        &[
+            call(
+                "memory.propose",
+                &json!({"content": "the explorer found where answer is defined",
+                        "type": "FACT", "rationale": "the history says so",
+                        "cites": [execution.operation_id]}),
+            ),
+            text("done"),
+        ],
+        lab.grants(),
+    );
+    let reader = lab.db.reader().unwrap();
+    let memory = oath_store::repository::memory::ids_newest_first(&reader)
+        .unwrap()
+        .into_iter()
+        .find(|id| {
+            oath_store::repository::memory::get(&reader, *id)
+                .unwrap()
+                .is_some_and(|m| m.content == "the explorer found where answer is defined")
+        })
+        .expect("the curator promoted it");
+    let edges = oath_store::repository::memory::evidence(&reader, memory).unwrap();
+    let on_execution: Vec<_> = edges
+        .iter()
+        .filter(|edge| edge.evidence == oath_core::memory::EvidenceRef::Event(completion.id))
+        .collect();
+    assert_eq!(on_execution.len(), 1, "{edges:?}");
+    assert!(
+        on_execution[0].authority <= oath_core::authority::EvidenceAuthority::AgentInference,
+        "{edges:?}"
+    );
+    assert!(
+        edges
+            .iter()
+            .all(|e| e.authority != oath_core::authority::EvidenceAuthority::ToolDirectObservation),
+        "{edges:?}"
+    );
+}
+
+// A proposal from code naming no citation cites the most recent of its
+// execution's calls, up to the bound a proposal's citations keep, so a long
+// execution can still propose.
+#[test]
+fn a_proposal_from_code_naming_no_citation_cites_its_most_recent_calls_up_to_the_bound() {
+    let lab = Lab::new();
+    let seeded = lab.seed();
+    let calls = oath_runtime::memory::MAX_CITATIONS + 6;
+    let body = format!(
+        "import json\nfrom oath import fs, memory\n\
+         for _ in range({calls}):\n    await fs.read('src/lib.rs')\n\
+         made = await memory.propose('answer returns 42', 'FACT', rationale='the source')\n\
+         print('p=' + json.dumps(made.outcome))"
+    );
+    let (started, observation) = run_code(&lab, &seeded, &body, lab.grants());
+    assert_eq!(
+        printed(&observation, "p="),
+        json!("SHADOW"),
+        "{observation}"
+    );
+    let events = lab.events(seeded.session_id);
+    let reads: Vec<Value> = events
+        .iter()
+        .filter(|e| e.causation_id == Some(started.id))
+        .filter_map(|e| match &e.payload {
+            DomainEvent::ToolCallRequested(r) if r.tool_name == "inspect.file" => {
+                Some(serde_json::to_value(r.operation_id).unwrap())
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(reads.len(), calls);
+    let (_, proposed) = lab
+        .call_of(
+            seeded.session_id,
+            "memory.propose",
+            Some(&started),
+            Some(started.id),
+        )
+        .expect("the proposal was requested");
+    assert_eq!(
+        proposed["cites"],
+        Value::Array(reads[calls - oath_runtime::memory::MAX_CITATIONS..].to_vec()),
+        "the most recent, in order"
+    );
+}
+
+// A proposal citing more operations than a proposal's citations keep is refused
+// `invalid_arguments` naming the bound, for the model and for code alike,
+// before any citation is read.
+#[test]
+fn a_proposal_citing_past_the_bound_is_refused_for_the_model_and_for_code_alike() {
+    let lab = Lab::new();
+    let seeded = lab.seed();
+    let too_many: Vec<String> = (0..=oath_runtime::memory::MAX_CITATIONS)
+        .map(|_| OperationId::generate().to_string())
+        .collect();
+    let arguments = json!({"content": "x", "type": "FACT", "cites": too_many});
+    lab.turn(
+        &seeded,
+        &[call("memory.propose", &arguments), text("done")],
+        lab.grants(),
+    );
+    let (operation, _) = lab
+        .call_of(seeded.session_id, "memory.propose", None, None)
+        .unwrap();
+    let ended = ending_of(&lab, seeded.session_id, operation);
+    let (_, status, error) = ended.payload.operation_ending().expect("it failed");
+    assert_eq!(status, OperationStatus::Failed);
+    let bound = format!("at most {} operations", oath_runtime::memory::MAX_CITATIONS);
+    assert!(error.contains(&bound), "{error}");
+
+    let body = format!(
+        "import json, oath\nfrom oath import memory\n\
+         try:\n    await memory.propose('x', 'FACT', cites={too_many:?})\n    \
+         print('k=' + json.dumps(None))\n\
+         except oath.InvalidArguments as e:\n    \
+         print('k=' + json.dumps(str(e)))"
+    );
+    let (_, observation) = run_code(&lab, &seeded, &body, lab.grants());
+    let said = printed(&observation, "k=");
+    assert!(
+        said.as_str().is_some_and(|said| said.contains(&bound)),
+        "{observation}"
+    );
 }

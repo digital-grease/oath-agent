@@ -538,6 +538,19 @@ impl MemoryHost {
                 detail: "an episode is consolidation's to make, not a proposal".to_owned(),
             });
         }
+        // A bounded citation, from the model or from code, refused before
+        // any of it is read, so a long list fails as a refusal naming the
+        // bound rather than as a record too large to write.
+        if propose.cites.len() > crate::memory::MAX_CITATIONS {
+            return Err(CapabilityError::InvalidArguments {
+                detail: format!(
+                    "a proposal cites at most {} operations, and this one names {}; cite the \
+                     ones the claim rests on",
+                    crate::memory::MAX_CITATIONS,
+                    propose.cites.len()
+                ),
+            });
+        }
         let reader = self.db().reader()?;
         // A working-memory note is never evidence: an agent's own tentative
         // words cannot become the support for a memory.

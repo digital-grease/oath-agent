@@ -2,17 +2,19 @@
 (`proc.run` is `exec`; `proc.start` is `process.start`)."""
 
 from . import _channel
+from ._records import Record
 from .handles import ArtifactRef, ProcessHandle
 
 
-class RunResult:
-    """How one command run to completion went."""
+class RunResult(Record):
+    """How one command run to completion went, and `operation_id`, the run,
+    which `oath.memory.propose` can cite."""
 
-    __slots__ = ("program", "exit_code", "timed_out", "summary", "stdout", "stderr")
+    _fields = ("program", "exit_code", "timed_out", "summary", "stdout", "stderr")
+    __slots__ = _fields
 
     def __init__(self, fields):
-        self.program = fields.get("program")
-        self.exit_code = fields.get("exit_code")
+        super().__init__(fields)
         self.timed_out = fields.get("timed_out", False)
         self.summary = fields.get("summary", "")
         self.stdout = _payload(fields.get("stdout"))
@@ -37,7 +39,7 @@ def _payload(payload):
 
 
 async def run(argv, cwd=None, timeout_ms=None):
-    """Run a command to completion, as `exec` does."""
+    """Run a command to completion, as `exec` does. Returns `RunResult`."""
     fields = await _channel.call(
         "proc", "run", {"argv": list(argv), "cwd": cwd, "timeout_ms": timeout_ms}
     )
@@ -45,6 +47,7 @@ async def run(argv, cwd=None, timeout_ms=None):
 
 
 async def start(argv, cwd=None):
-    """Start a long-running command, as `process.start` does."""
+    """Start a long-running command, as `process.start` does. Returns a
+    `ProcessHandle`, whose `operation_id` is the start."""
     fields = await _channel.call("proc", "start", {"argv": list(argv), "cwd": cwd})
-    return ProcessHandle(fields["process_id"], fields.get("program"))
+    return ProcessHandle(fields["process_id"], fields.get("program"), fields.get("operation_id"))

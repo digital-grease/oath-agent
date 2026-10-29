@@ -15,9 +15,9 @@ keyword arguments, exactly as `call` does. A name writes `-` as `_`, as its
 tool's name does. The proxy holds no schema: the host checks the arguments
 against the tool's, which stays the source of truth. A tool is reached only
 once it is selected for the task with `use`, by the model or by code; one
-not selected is refused as its direct call would be. What a tool returns is
-its server's words, external evidence and never this host's observation, and
-the execution that read it says so (invariant 10).
+not selected is refused `NotFound`, as its direct call would be. What a tool
+returns is its server's words, external evidence and never this host's
+observation, and the execution that read it says so (invariant 10).
 """
 
 from . import _channel
@@ -143,17 +143,18 @@ async def activate_skill(skill, reference=None):
     )
 
 
-async def call(tool, **arguments):
+async def call(tool, /, **arguments):
     """Call the selected MCP tool `tool`, `mcp.<integration>.<tool>`, with
-    `arguments`, as its direct call does.
+    `arguments`, as its direct call does. `tool` is positional, so every
+    keyword is the tool's own, one named `tool` among them.
 
     Needs `integration.mcp.read`, or `.write` for a tool its integration
     classes as writing, which the host asks the person about unless they
     have answered for it, and so raises `ApprovalRequired` without a
     standing answer. Returns `ToolResult`, its server's words. Raises
+    `NotFound` for a tool not selected for the task (select it with `use`),
     `InvalidArguments` for arguments its schema refuses, `CapabilityDenied`,
-    `HostError` for the tool's own failure, or `Unsupported` for a tool not
-    selected.
+    or `HostError` for the tool's own failure.
     """
     tool = _tool_name(tool)
     if not isinstance(tool, str) or not tool.startswith("mcp."):
@@ -184,9 +185,10 @@ class _Integration:
         proxy.__name__ = local
         proxy.__qualname__ = "%s.%s" % (self._name, local)
         proxy.__doc__ = (
-            "Call the MCP tool %s through the host. Select it with "
-            "integrations.use first; its arguments are keyword arguments, "
-            "checked against its schema by the host." % tool
+            "Call the MCP tool %s through the host, as integrations.call does. "
+            "Select it with integrations.use first, or it raises NotFound; its "
+            "arguments are keyword arguments, checked against its schema by "
+            "the host." % tool
         )
         proxy.tool = tool
         return proxy

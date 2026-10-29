@@ -1101,3 +1101,136 @@ except oath.Unsupported as e:
         "the host joined it as the turn ended"
     );
 }
+
+// ("Typed values"), as built (amended after the sweep): a command's run and a
+// process's start name their operations, as every result does, so a proposal
+// can cite either; a value that names no operation is refused
+// `InvalidArguments` before anything is sent, a value JSON cannot write is
+// refused the same way, and neither leaves a call waiting on the channel.
+#[test]
+fn a_proposal_cites_a_run_or_a_start_by_its_operation_and_a_value_naming_none_is_refused() {
+    let lab = Lab::new();
+    let seeded = lab.seed();
+    let body = r#"run = await oath.proc.run(["echo", "tests pass"])
+server = await oath.proc.start(["sleep", "30"])
+made = await memory.propose("echo says the tests pass", "FACT", cites=[run, server])
+await server.stop(grace_ms=100)
+refused = []
+for bad in ([object()], [oath.ProcessHandle(server.id)], [{"lines": []}]):
+    try:
+        await memory.propose("a claim citing nothing", "FACT", cites=bad)
+        refused.append("sent")
+    except oath.InvalidArguments as e:
+        refused.append("operation_id" in str(e))
+try:
+    await memory.search(object())
+    unwritable = "sent"
+except oath.InvalidArguments:
+    unwritable = "refused"
+print("c=" + json.dumps({"run": [type(run).__name__, run.ok, run.operation_id],
+    "start": server.operation_id, "outcome": made.outcome, "refused": refused,
+    "unwritable": unwritable, "pending": list(oath._channel._pending)}))
+"#;
+    let (started, observation) = run_code(&lab, &seeded, &code(body), lab.grants());
+    let c = printed(&observation, "c=");
+    let ran = calls_of(&lab, &seeded, "exec", started.id);
+    let start = calls_of(&lab, &seeded, "process.start", started.id);
+    assert_eq!(
+        c["run"],
+        json!(["RunResult", true, ran[0].0]),
+        "{observation}"
+    );
+    assert_eq!(c["start"], json!(start[0].0));
+    assert_eq!(c["outcome"], "SHADOW");
+    let proposed = calls_of(&lab, &seeded, "memory.propose", started.id);
+    assert_eq!(proposed.len(), 1, "only the citing proposal was sent");
+    assert_eq!(
+        proposed[0].1["cites"],
+        json!([ran[0].0, start[0].0]),
+        "it cites the run and the start"
+    );
+    assert_eq!(c["refused"], json!([true, true, true]));
+    assert_eq!(c["unwritable"], "refused");
+    assert_eq!(c["pending"], json!([]), "no call is left waiting");
+    assert!(
+        calls_of(&lab, &seeded, "memory.search", started.id).is_empty(),
+        "nothing was sent"
+    );
+}
+
+// ("Names", "Documentation"), as built (amended after the sweep): an MCP tool's
+// arguments are its keyword arguments, whatever they are named, so one named
+// `tool` reaches the tool by its proxy and by `integrations.call` alike, as an
+// export's does by `oath.skills`; and an unselected tool's refusal is
+// `NotFound`, as the docstrings say.
+#[test]
+fn an_mcp_tools_argument_named_tool_reaches_it_by_proxy_and_by_call() {
+    let servers = Servers::start();
+    let lab = Lab::on(servers.host(Kind::Extensions));
+    let seeded = lab.seed();
+    let body = r#"from oath import skills
+by_proxy = await integrations.mcp.tracker.get_issue(id=9, tool="lint")
+by_call = await integrations.call("mcp.tracker.get_issue", id=10, tool="fmt")
+try:
+    await skills.invoke("skill.nothing.here", tool="lint")
+    export = "ran"
+except oath.OathError as e:
+    export = "host"
+docs = [integrations.call.__doc__, integrations.mcp.tracker.close_issue.__doc__]
+print("t=" + json.dumps({"kinds": [type(by_proxy).__name__, type(by_call).__name__],
+    "export": export, "not_found": ["NotFound" in d for d in docs],
+    "unsupported": ["Unsupported" in d for d in docs]}))
+"#;
+    let (started, observation) = run_code(&lab, &seeded, &code(body), lab.grants());
+    let t = printed(&observation, "t=");
+    assert_eq!(
+        t["kinds"],
+        json!(["ToolResult", "ToolResult"]),
+        "{observation}"
+    );
+    assert_eq!(t["export"], "host", "the export's `tool` reached the host");
+    assert_eq!(t["not_found"], json!([true, true]));
+    assert_eq!(t["unsupported"], json!([false, false]));
+    let called = calls_of(&lab, &seeded, "mcp.tracker.get_issue", started.id);
+    assert_eq!(
+        called.iter().map(|(_, a)| a.clone()).collect::<Vec<_>>(),
+        vec![
+            json!({"id": 9, "tool": "lint"}),
+            json!({"id": 10, "tool": "fmt"})
+        ],
+        "the argument named `tool` is the tool's"
+    );
+}
+
+// 's as built (amended after the sweep): `memory.as_of` sends an instant. An
+// aware `datetime` is sent as UTC; a naive one names no instant and is refused
+// `InvalidArguments`, saying so, before anything is sent.
+#[test]
+fn memory_as_of_sends_an_aware_datetime_as_utc_and_refuses_a_naive_one() {
+    let lab = Lab::new();
+    let seeded = lab.seed();
+    let body = r#"import datetime
+east = datetime.timezone(datetime.timedelta(hours=5))
+then = await memory.as_of("deploys", datetime.datetime(1970, 1, 2, 3, 0, tzinfo=east))
+said = []
+for at in (datetime.datetime(1970, 1, 2), datetime.date(1970, 1, 2)):
+    try:
+        await memory.as_of("deploys", at)
+        said.append("sent")
+    except oath.InvalidArguments as e:
+        said.append(str(e))
+print("a=" + json.dumps({"kind": type(then).__name__, "said": said}))
+"#;
+    let (started, observation) = run_code(&lab, &seeded, &code(body), lab.grants());
+    let a = printed(&observation, "a=");
+    assert_eq!(a["kind"], "MemoryAsOf", "{observation}");
+    let said = a["said"].as_array().unwrap();
+    assert!(
+        said[0].as_str().unwrap().contains("timezone-aware"),
+        "{said:?}"
+    );
+    assert!(said[1].as_str().unwrap().contains("date"), "{said:?}");
+    let sent = calls_of(&lab, &seeded, "memory.as_of", started.id);
+    assert_eq!(sent.len(), 1, "the naive one was never sent");
+    assert_eq!(sent[0].1["at"], "1970-01-01T22:00:00+00:00");
+}

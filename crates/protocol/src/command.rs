@@ -1905,8 +1905,10 @@ pub struct KernelRestartResult {
     pub kept: u64,
     /// How many names it skipped; zero when nothing was saved.
     pub skipped: u64,
-    /// Whether the kernel did not finish the execution it was interrupted in
-    /// time and was stopped without a save, the latest save standing.
+    /// Whether the kernel was stopped without a save: it did not finish the
+    /// execution it was interrupted in in time, or its turn's save broke it.
+    /// For a plain restart the latest save then stands; a clean one sets it
+    /// aside, as `discarded_snapshot_id` says.
     pub stopped: bool,
     /// Whether the saved namespace was set aside. `false` for a plain
     /// restart, for a session that has saved nothing, and for a clean
@@ -1915,8 +1917,10 @@ pub struct KernelRestartResult {
     pub discarded: bool,
     /// The save set aside, with every save before it, when one was.
     pub discarded_snapshot_id: Option<oath_core::ids::KernelSnapshotId>,
-    /// The execution the restart interrupted, by its operation, if one was
-    /// running; it ends `UNKNOWN`.
+    /// The execution the restart interrupted, by its operation, if its code
+    /// was still running when the restart reached it; it ends `UNKNOWN`.
+    /// Absent for an execution whose code had finished, its turn saving the
+    /// namespace, whose outcome stands.
     pub interrupted_operation_id: Option<OperationId>,
 }
 

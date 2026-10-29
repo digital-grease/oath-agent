@@ -2337,6 +2337,16 @@ impl PreparedCall {
         }
     }
 
+    /// Leave out of a join's wake the messages `shown` names: an earlier
+    /// join of the same execution showed them to its code, which its model
+    /// has yet to be told of, so they stay unread, and this join neither
+    /// ends early for them nor shows them again.
+    pub fn without_wake(&mut self, shown: &[oath_core::ids::AgentMessageId]) {
+        if let PreparedRequest::Join { wake, .. } = &mut self.request {
+            wake.retain(|message| !shown.contains(&message.id));
+        }
+    }
+
     /// The processes a `process.wait` names.
     #[must_use]
     pub fn waited_processes(&self) -> Option<&[oath_core::ids::ProcessId]> {

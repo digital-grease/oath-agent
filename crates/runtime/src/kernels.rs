@@ -37,7 +37,9 @@ use oath_core::kernel::{
 use oath_core::process::CommandLine;
 use oath_core::sensitivity::RetentionClass;
 use oath_core::time::Clock;
-use oath_execution::python::kernel::{INTERRUPT_GRACE, Kernel, KernelError, Restored};
+use oath_execution::python::kernel::{
+    INTERRUPT_GRACE, Kernel, KernelError, Restored, SAVE_TIMEOUT,
+};
 use oath_execution::python::provision::{ManagedPython, Runtime};
 use oath_execution::supervisor::Launch;
 use oath_execution::{CapabilityContext, ProcessSupervisor, WorkspaceAccess};
@@ -64,8 +66,13 @@ const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
 /// **Provisional.** The turn hears the kernel's last frame, or gives the
 /// kernel up as unresponsive when the grace ends, and steps aside at once;
 /// one second more covers a host call told to stop that is still recording
-/// its outcome. Past it the kernel is stopped without a save, and the latest
-/// save stands.
+/// its outcome. Past it the kernel is stopped without a save: for a plain
+/// restart the latest save stands, and a clean one sets it aside.
+///
+/// The same second is added to [`SAVE_TIMEOUT`] when the restart finds an
+/// execution whose code has finished, its turn saving the namespace or
+/// recording what the code did: that turn is waited for as long as its save
+/// may take, and never stopped part way.
 const RESTART_SLACK: Duration = Duration::from_secs(1);
 
 /// Whose kernel, and against what.
@@ -112,14 +119,45 @@ pub(crate) struct SessionKernel {
 /// What a session's kernel is doing, as a restart sees it.
 #[derive(Debug, Clone, Copy, Default)]
 struct KernelUse {
-    /// The execution running in it, by its operation.
+    /// The execution given the kernel, by its operation, until its turn is
+    /// done with it: its code, then its save and its outcome.
     running: Option<OperationId>,
+    /// Whether that execution's code is still running, from the moment it
+    /// was given the kernel to the moment its turn reads, in the same step
+    /// that clears this, whether a restart was asked for
+    /// ([`InUse::finish`]). A restart that finds it so interrupts the code;
+    /// one that finds the code finished interrupts nothing and waits for
+    /// the turn to be done saving.
+    executing: bool,
     /// A person's restart, once asked for: no execution begins in it then,
     /// since the restart holds its slot, and the one running is told.
     restart: Option<RestartAsked>,
     /// Whether the last execution to end left the kernel answering on its
     /// channel, so that it can be saved and asked to end.
     answered: bool,
+    /// Whether the restart interrupted the execution that ended, as its
+    /// turn read it: the code ended by the restart's interrupt, or the
+    /// kernel lost while the restart waited. An execution whose code had
+    /// finished before the turn read the restart was not, and its outcome
+    /// stands; it is what the restart's answer names.
+    interrupted: bool,
+    /// Whether the turn's save of the namespace broke the kernel's channel,
+    /// so that a restart waiting for that turn stops waiting and ends the
+    /// kernel unsaved, rather than waiting for a turn that waits for it.
+    broken: bool,
+}
+
+/// What a person's restart found running in a session's kernel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Found {
+    /// No execution: the kernel is idle.
+    Idle,
+    /// An execution whose code still runs, which the restart interrupts.
+    Executing(OperationId),
+    /// An execution whose code has finished, its turn saving the namespace
+    /// or recording the outcome: nothing to interrupt, and its outcome
+    /// stands.
+    Finishing(OperationId),
 }
 
 /// A person's restart, as the execution it interrupts is told of it.
@@ -136,37 +174,50 @@ impl SessionKernel {
         self.in_use.borrow().restart
     }
 
-    /// Mark a restart asked for, and return the execution running, if one
-    /// is.
-    fn begin_restart(&self, clean: bool) -> Option<OperationId> {
-        let mut running = None;
+    /// Mark a restart asked for, and say what it found running, in the one
+    /// step a turn's [`InUse::finish`] also takes, so the two cannot race:
+    /// an execution whose code still runs is the restart's to interrupt,
+    /// and one whose code has finished is not.
+    fn begin_restart(&self, clean: bool) -> Found {
+        let mut found = Found::Idle;
         self.in_use.send_modify(|kernel_use| {
             kernel_use.restart = Some(RestartAsked { clean });
-            running = kernel_use.running;
+            found = match kernel_use.running {
+                None => Found::Idle,
+                Some(operation) if kernel_use.executing => Found::Executing(operation),
+                Some(operation) => Found::Finishing(operation),
+            };
         });
-        running
+        found
     }
 
-    /// Wait up to `limit` for the execution running to end, returning
-    /// whether it ended with the kernel still answering; `false` when it
-    /// did not end in time.
-    async fn ended_answering_within(&self, limit: Duration) -> bool {
+    /// Wait up to `limit` for the turn of the execution running to be done
+    /// with the kernel, or to have broken it saving, returning what it
+    /// left: `None` when it was not done in time.
+    async fn stepped_aside_within(&self, limit: Duration) -> Option<KernelUse> {
         let mut watching = self.in_use.subscribe();
         match tokio::time::timeout(
             limit,
-            watching.wait_for(|kernel_use| kernel_use.running.is_none()),
+            watching.wait_for(|kernel_use| kernel_use.running.is_none() || kernel_use.broken),
         )
         .await
         {
-            Ok(Ok(kernel_use)) => kernel_use.answered,
-            _ => false,
+            Ok(Ok(kernel_use)) => Some(*kernel_use),
+            _ => None,
         }
+    }
+
+    /// Mark the kernel's channel broken by a save: whoever ends the kernel
+    /// stops it, and a restart waiting for the turn stops waiting.
+    fn broke(&self) {
+        self.in_use
+            .send_modify(|kernel_use| kernel_use.broken = true);
     }
 }
 
 /// An execution running in a session's kernel, from the moment it was given
 /// the kernel to the moment its turn is done with it: what a person's
-/// restart waits on. Dropped, the kernel is free; [`Self::ended`] says
+/// restart waits on. Dropped, the kernel is free; [`Self::finish`] says
 /// whether the kernel answered to the end, which a drop without it does not
 /// assume.
 #[derive(Debug)]
@@ -176,10 +227,38 @@ pub(crate) struct InUse {
 }
 
 impl InUse {
-    /// Say how the execution ended: with the kernel still answering on its
-    /// channel, or not.
-    pub(crate) fn ended(&mut self, answered: bool) {
+    /// Say the execution's code has ended, and read whether a person asked
+    /// for a restart, in one step with the restart's own reading of what it
+    /// found ([`SessionKernel::begin_restart`]), so that the two agree on
+    /// whether the code was interrupted.
+    ///
+    /// `answered` is whether the kernel still answered on its channel to the
+    /// end, which an execution that returned did; `stopped_by_restart`,
+    /// whether the code said the restart's interrupt ended it. A restart
+    /// asked for before this interrupted the execution when the code said
+    /// so or the kernel did not answer to the end; one whose code finished
+    /// first, its last frame read before the interrupt reached it, was not
+    /// interrupted, and its outcome stands. A restart asked for after this
+    /// finds the code finished and interrupts nothing.
+    pub(crate) fn finish(
+        &mut self,
+        answered: bool,
+        stopped_by_restart: bool,
+    ) -> Option<RestartAsked> {
         self.answered = answered;
+        let mut restart = None;
+        self.session.in_use.send_modify(|kernel_use| {
+            kernel_use.executing = false;
+            restart = kernel_use.restart;
+            kernel_use.interrupted = restart.is_some() && (!answered || stopped_by_restart);
+        });
+        restart
+    }
+
+    /// Say the kernel no longer answers on its channel, its save having
+    /// broken it after the code finished.
+    pub(crate) fn broken(&mut self) {
+        self.answered = false;
     }
 }
 
@@ -188,6 +267,7 @@ impl Drop for InUse {
         let answered = self.answered;
         self.session.in_use.send_modify(|kernel_use| {
             kernel_use.running = None;
+            kernel_use.executing = false;
             kernel_use.answered = answered;
         });
     }
@@ -201,15 +281,20 @@ pub struct KernelRestarted {
     pub kernel_id: Option<KernelId>,
     /// The save it made before ending the kernel, if it made one.
     pub saved: Option<KernelSaved>,
-    /// Whether the kernel did not finish the execution it interrupted in
-    /// time and was stopped without a save, the latest save standing.
+    /// Whether the kernel was stopped without a save: it did not finish the
+    /// execution it was interrupted in in time, or its turn's save broke
+    /// it. For a plain restart the latest save then stands; a clean one
+    /// sets it aside as [`Self::discarded`] says.
     pub stopped: bool,
     /// The save a clean restart set aside, with every save before it, if it
     /// set one aside. `None` for a plain restart, for a session that has
     /// saved nothing, and for one whose namespace was set aside already with
     /// nothing saved since, when a running kernel was still ended.
     pub discarded: Option<KernelSnapshotId>,
-    /// The execution it interrupted, by its operation, if one was running.
+    /// The execution it interrupted, by its operation, if its code was
+    /// still running when the restart reached it and the restart ended it;
+    /// that execution ends `UNKNOWN`. `None` for an execution whose code
+    /// had finished, whose outcome stands.
     pub interrupted: Option<OperationId>,
 }
 
@@ -349,6 +434,8 @@ impl PythonHost {
     fn give(session: &Arc<SessionKernel>, execution: OperationId) -> (Arc<SessionKernel>, InUse) {
         session.in_use.send_modify(|kernel_use| {
             kernel_use.running = Some(execution);
+            kernel_use.executing = true;
+            kernel_use.interrupted = false;
         });
         (
             Arc::clone(session),
@@ -653,17 +740,28 @@ impl PythonHost {
     /// channel cannot be trusted to be at a frame's start, and the latest
     /// save stands for the kernel the next execution starts. The report says
     /// so, for the execution's result.
+    ///
+    /// A kernel its slot no longer holds was taken by whoever is ending it,
+    /// a person's restart waiting for this save among them, which then
+    /// stops it and records its end; this neither stops it again nor
+    /// records a second end.
     pub(crate) async fn save(&self, session: &Arc<SessionKernel>) -> SaveReport {
         let report = self.save_held(session).await;
         if let Some(reason) = report.ended {
+            // Told first, so a restart holding the slot while it waits for
+            // this turn stops waiting, and the slot is free for what follows.
+            session.broke();
             let slot = self.slot(session.owner.session_id);
             let mut held = slot.lock().await;
-            if held.as_ref().is_some_and(|k| Arc::ptr_eq(k, session)) {
+            let ours = held.as_ref().is_some_and(|k| Arc::ptr_eq(k, session));
+            if ours {
                 *held = None;
             }
             drop(held);
-            session.kernel.stop().await;
-            self.record_end(session, reason);
+            if ours {
+                session.kernel.stop().await;
+                self.record_end(session, reason);
+            }
         }
         report
     }
@@ -815,17 +913,30 @@ impl PythonHost {
     /// one or not. The caller has checked the session is `by`'s and has a
     /// kernel to restart: not archived, not deleted.
     ///
-    /// An execution running is interrupted (`KeyboardInterrupt`, then
-    /// [`INTERRUPT_GRACE`]); the turn running it records it `UNKNOWN`, saying
-    /// the person restarted the kernel. If it ended with the kernel answering,
-    /// the namespace is saved, unless `clean`, and the kernel is asked to end;
-    /// one that did not end in time is stopped without a save, and the latest
-    /// save stands. Either way it is ended `REQUESTED`, naming `by`. With
-    /// `clean` the latest save is set aside first ([`discard_namespace`]),
-    /// which needs no running kernel. The next kernel starts at the session's
-    /// next execution, restored by the latest-save rule. A restart starts
-    /// nothing itself, and what the kernel's code started with `proc.start`
-    /// goes on: those processes are the host's, not the kernel's sandbox's.
+    /// An execution whose code still runs is interrupted
+    /// (`KeyboardInterrupt`, then [`INTERRUPT_GRACE`]); the turn running it
+    /// records it `UNKNOWN`, saying the person restarted the kernel. An
+    /// execution whose code has finished, its turn saving the namespace or
+    /// recording the outcome, is not interrupted: the restart waits for that
+    /// turn as long as its save may take ([`SAVE_TIMEOUT`]), never stopping the
+    /// kernel part way through it, and its outcome stands. Which of the two the
+    /// restart found is read in one step with the turn's own reading of the
+    /// restart ([`InUse::finish`]), so its answer and the execution's record
+    /// agree.
+    ///
+    /// Once the turn has stepped aside, if the kernel still answers, the
+    /// namespace is saved, unless `clean`, and the kernel is asked to end;
+    /// one that did not end in time, or whose turn's save broke it, is
+    /// stopped without a save. Either way it is ended `REQUESTED`, naming
+    /// `by`, and so is one whose process ended after the restart reached
+    /// it, the restart's own interrupt ending it among them: only a kernel
+    /// whose process had already ended unasked when the restart reached it is
+    /// ended `CRASHED`. With `clean` the latest save is set aside before the
+    /// kernel ends ([`discard_namespace`]), which needs no running kernel. The
+    /// next kernel starts at the session's next execution, restored by the
+    /// latest-save rule. A restart starts nothing itself, and what the kernel's
+    /// code started with `proc.start` goes on: those processes are the host's,
+    /// not the kernel's sandbox's.
     ///
     /// The session's slot is held throughout, so no execution is given a
     /// kernel while this one ends, and the session never runs two.
@@ -854,19 +965,10 @@ impl PythonHost {
                 clean,
             );
         };
-        let interrupted = session.begin_restart(clean);
-        let answered = match interrupted {
-            Some(_) => {
-                session.kernel.interrupt_for_restart();
-                session
-                    .ended_answering_within(INTERRUPT_GRACE + RESTART_SLACK)
-                    .await
-            }
-            None => true,
-        };
         if session.kernel.has_ended() {
-            // Its process ended without being asked, the interrupt's doing
-            // or not: nothing to save or ask, and the latest save stands.
+            // Its process had ended unasked before the restart reached it:
+            // nothing to interrupt, save or ask, the latest save stands,
+            // and an execution in it is the turn's to record lost.
             self.record_end(&session, KernelEndReason::Crashed);
             let discarded = if clean {
                 self.discard_for_restart(session_id, by)?
@@ -878,10 +980,39 @@ impl PythonHost {
                 saved: None,
                 stopped: false,
                 discarded,
-                interrupted,
+                interrupted: None,
             });
         }
-        let report = if answered && !clean {
+        let (answered, interrupted) = match session.begin_restart(clean) {
+            Found::Idle => (true, None),
+            Found::Executing(operation) => {
+                session.kernel.interrupt_for_restart();
+                match session
+                    .stepped_aside_within(INTERRUPT_GRACE + RESTART_SLACK)
+                    .await
+                {
+                    Some(left) => (
+                        left.answered && !left.broken,
+                        left.interrupted.then_some(operation),
+                    ),
+                    // Still running: stopped below, and its turn then
+                    // records it `UNKNOWN`.
+                    None => (false, Some(operation)),
+                }
+            }
+            Found::Finishing(_) => match session
+                .stepped_aside_within(SAVE_TIMEOUT + RESTART_SLACK)
+                .await
+            {
+                Some(left) => (left.answered && !left.broken, None),
+                None => (false, None),
+            },
+        };
+        // Its process ended once the restart reached it, the interrupt's
+        // doing or not: the restart's act, recorded as it, with nothing
+        // left to save or ask.
+        let ended_itself = session.kernel.has_ended();
+        let report = if answered && !clean && !ended_itself {
             Some(self.save_held(&session).await)
         } else {
             None
@@ -892,7 +1023,9 @@ impl PythonHost {
             match self.discard_for_restart(session_id, by) {
                 Ok(discarded) => discarded,
                 Err(error) => {
-                    session.kernel.stop().await;
+                    if !ended_itself {
+                        session.kernel.stop().await;
+                    }
                     self.record_ending(&session, KernelEnded::requested(session.record.id, by));
                     return Err(error);
                 }
@@ -901,7 +1034,9 @@ impl PythonHost {
             None
         };
         let saved_whole = report.as_ref().is_none_or(|report| report.ended.is_none());
-        if answered && saved_whole {
+        if ended_itself {
+            // Nothing to ask or stop.
+        } else if answered && saved_whole {
             session.kernel.shutdown(SHUTDOWN_GRACE).await;
         } else {
             session.kernel.stop().await;
@@ -917,7 +1052,7 @@ impl PythonHost {
                     skipped: report.skipped.len() as u64 + report.unlisted,
                 })
             }),
-            stopped: !answered,
+            stopped: !answered && !ended_itself,
             discarded,
             interrupted,
         })

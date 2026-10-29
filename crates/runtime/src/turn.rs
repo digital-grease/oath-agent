@@ -2827,7 +2827,7 @@ impl TurnRunner<'_> {
         // recorded by the broker, naming this operation, and the operation fails
         // without ever starting; an authorization is journaled, with its grants,
         // before `operation.started`.
-        let prepared = match self.catalog.prepare(operation_id, &context, call) {
+        let mut prepared = match self.catalog.prepare(operation_id, &context, call) {
             Ok(prepared) => prepared,
             Err(refused) => {
                 // Code cannot wait for a person yet: the question is the
@@ -2845,6 +2845,11 @@ impl TurnRunner<'_> {
             }
         };
 
+        // A join from code is not woken again by a message an earlier join
+        // of its execution showed it.
+        if let CallOrigin::Sdk { shown, .. } = origin {
+            prepared.without_wake(shown);
+        }
         // A join whose children have not all ended is held, as a call that
         // needs an answer is: the turn waits for them, holding nothing, and
         // runs the join when they have. A child's unread question or block ends
@@ -2958,21 +2963,26 @@ impl TurnRunner<'_> {
         };
         self.record_call_outcome(handle, turn_id, progress, call, &outcome, origin)?;
         // The messages a join showed whole are read with it, and not
-        // compiled again as unread; one it had no room for is.
+        // compiled again as unread; one it had no room for is. A message is
+        // read once its recipient's model is told of it, so what a join from
+        // code showed the code is read with its execution's outcome, which says
+        // which of them the model is told of, and not here.
         if outcome.status == OperationStatus::Completed {
-            crate::messages::mark_read(
-                self.writer,
-                self.clock,
-                crate::messages::Reader {
-                    agent_id: handle.agent_id,
-                    session_id: handle.session_id,
-                    task_id: progress.task.id,
-                    principal_id: handle.principal_id,
-                },
-                &outcome.read_messages,
-                progress.last_event,
-            )
-            .map_err(StopReason::Host)?;
+            if origin.can_wait() {
+                crate::messages::mark_read(
+                    self.writer,
+                    self.clock,
+                    crate::messages::Reader {
+                        agent_id: handle.agent_id,
+                        session_id: handle.session_id,
+                        task_id: progress.task.id,
+                        principal_id: handle.principal_id,
+                    },
+                    &outcome.read_messages,
+                    progress.last_event,
+                )
+                .map_err(StopReason::Host)?;
+            }
             // A child that asked and waits for the answer: its turn waits
             // once this response's calls have run. Only the model's call: the
             // kernel's agent is the session's root, which has no parent to ask.
@@ -3232,11 +3242,16 @@ impl TurnRunner<'_> {
                 &mut calls,
             )
             .await;
-        in_use.ended(ran.is_ok());
-        // A person's restart of the kernel, asked for while this ran: the
-        // restart saves the namespace, or sets it aside, and ends the kernel
-        // once this is done with it, so nothing here saves or ends it.
-        let restart = session.restart_asked();
+        // A person's restart of the kernel, asked for while the code ran:
+        // read in the one step that marks the code finished, with the
+        // restart's own reading of what it found, so that the two agree on
+        // whether the code was interrupted. The restart saves the namespace, or
+        // sets it aside, and ends the kernel once this is done with it, so
+        // nothing here saves or ends it.
+        let restart = in_use.finish(
+            ran.is_ok(),
+            matches!(&ran, Ok(execution) if execution.interrupted == Some(Interrupted::Restarted)),
+        );
         if restart.is_some() {
             // The restart's interrupt answered or given up, the execution's
             // outcome not recorded, the kernel neither saved nor ended.
@@ -3251,13 +3266,24 @@ impl TurnRunner<'_> {
         // code finished or its kernel was lost.
         let evidence = calls.evidence();
         // What its joins read, said to the model whatever became of the
-        // code: the messages they showed are read.
+        // code; a message they showed the code is read only once the model is
+        // told of it.
         let joined = calls.joined();
         let outcome = match ran {
             Ok(execution) => {
                 let saved = match restart {
                     Some(_) => crate::kernels::SaveReport::default(),
                     None => python.save(&session).await,
+                };
+                if saved.ended.is_some() {
+                    in_use.broken();
+                }
+                // A restart asked for once the code had finished, while this
+                // saved: it interrupted nothing, and the execution's outcome
+                // stands, but the next kernel is a new one.
+                let restarted_after = match restart {
+                    Some(_) => None,
+                    None => session.restart_asked(),
                 };
                 let mut notes: Vec<String> = session
                     .restore_note
@@ -3266,18 +3292,25 @@ impl TurnRunner<'_> {
                     .take()
                     .into_iter()
                     .collect();
-                notes.extend(joined);
                 if let Some(restart) = restart {
                     notes.push(restart_note(
                         restart,
-                        execution.interrupted == Some(Interrupted::Restarted),
+                        if execution.interrupted == Some(Interrupted::Restarted) {
+                            "while this ran"
+                        } else {
+                            "as this ended"
+                        },
                     ));
+                } else if let Some(restart) = restarted_after {
+                    notes.push(restart_note(restart, "once this had ended"));
                 }
                 // What could not be saved is said, every time.
                 if restart.is_some() {
                     // Saved, or not, by the restart, which says so.
                 } else if let Some(why) = &saved.failure {
-                    notes.push(if saved.ended.is_some() {
+                    notes.push(if restarted_after.is_some() {
+                        format!("the namespace could not be saved ({why})")
+                    } else if saved.ended.is_some() {
                         format!(
                             "the namespace could not be saved ({why}); the kernel was ended, \
                              and the next python.execute starts one restored from the last save"
@@ -3317,6 +3350,7 @@ impl TurnRunner<'_> {
                     session.record.id,
                     &execution,
                     &notes,
+                    &joined,
                     &unsaved,
                 )
                 .map_err(StopReason::Host)
@@ -3344,30 +3378,37 @@ impl TurnRunner<'_> {
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .take()
                     .map_or_else(String::new, |note| format!("\n{note}"));
-                let joined: String = joined
-                    .iter()
-                    .map(|line| format!("\n{}", bounded(line, 300)))
-                    .collect();
+                let head = match restart {
+                    Some(restart) => format!(
+                        "the person restarted the kernel while this ran, and the kernel ended \
+                         before the code finished ({error}); what the code did before then is \
+                         not known. The next python.execute starts a new kernel, {}{restored}",
+                        next_kernel(restart),
+                    ),
+                    None => format!(
+                        "the kernel was lost while running this ({error}); what the code did \
+                         before then is not known. The next python.execute starts a new kernel, \
+                         restored from the last save{restored}"
+                    ),
+                };
+                let section =
+                    joined_section(self.artifacts, &joined, false, joined_room(head.len()))
+                        .map_err(StopReason::Host)?;
                 lost.observation = bounded(
-                    &match restart {
-                        Some(restart) => format!(
-                            "the person restarted the kernel while this ran, and it did not \
-                             finish in time ({error}); what the code did before then is not \
-                             known. The next python.execute starts a new kernel, {}{restored}\
-                             {joined}",
-                            next_kernel(restart)
-                        ),
-                        None => format!(
-                            "the kernel was lost while running this ({error}); what the code \
-                             did before then is not known. The next python.execute starts a \
-                             new kernel, restored from the last save{restored}{joined}"
-                        ),
-                    },
+                    &format!("{head}{}", section.lines()),
                     crate::tools::MAX_OBSERVATION_BYTES,
                 );
                 if restart.is_some() {
                     lost.error = Some("interrupted: the person restarted the kernel".to_owned());
                 }
+                // The observation of an outcome left unknown is not kept, so
+                // what the code's joins read is carried in its reason, for
+                // this turn's resumption and every later one; the messages they
+                // read stay unread.
+                lost.error = lost
+                    .error
+                    .map(|error| format!("{error}{}", section.lines()));
+                lost.artifacts.extend(section.artifacts);
                 Ok(lost)
             }
         };
@@ -3434,6 +3475,7 @@ impl TurnRunner<'_> {
         execution_started: EventId,
         call: &oath_inference::contract::ToolCall,
         stop: tokio::sync::watch::Receiver<bool>,
+        shown: Vec<oath_core::ids::AgentMessageId>,
     ) -> Result<ToolOutcome, StopReason> {
         let operation_id =
             self.request_operation(handle, turn_id, progress, call, execution_started)?;
@@ -3445,7 +3487,7 @@ impl TurnRunner<'_> {
                 budget,
                 operation_id,
                 call,
-                &CallOrigin::Sdk { stop },
+                &CallOrigin::Sdk { stop, shown },
             )
             .await?;
         Ok(outcome.expect("a call from code is answered, never held"))
@@ -5203,9 +5245,13 @@ enum CallOrigin {
     Model,
     /// An execution's code, through an SDK method: it is told instead, and
     /// `stop` ends what the call started when the execution's time runs out
-    /// or it is cancelled.
+    /// or it is cancelled. `shown` are the messages its joins showed the
+    /// code already, which its model has yet to be told of: they stay
+    /// unread until it is, and a later join from the code is not woken by
+    /// them again.
     Sdk {
         stop: tokio::sync::watch::Receiver<bool>,
+        shown: Vec<oath_core::ids::AgentMessageId>,
     },
 }
 
@@ -5220,7 +5266,7 @@ impl CallOrigin {
     fn stop(&self, runner: &TurnRunner<'_>) -> tokio::sync::watch::Receiver<bool> {
         match self {
             Self::Model => runner.cancellation.watch(),
-            Self::Sdk { stop } => stop.clone(),
+            Self::Sdk { stop, .. } => stop.clone(),
         }
     }
 }
@@ -5272,10 +5318,11 @@ struct SdkCalls<'r, 'a> {
     /// The memory proposals the code has made, bounded per execution.
     proposals: usize,
     /// The operations of the calls that completed, in order, but the
-    /// memory tools': what a proposal naming no citation cites.
+    /// memory tools': what a proposal naming no citation cites, the most
+    /// recent of them.
     completed: Vec<OperationId>,
     /// What the code's joins read, for the execution's observation.
-    joined: Vec<String>,
+    joined: crate::sdk::JoinRead,
 }
 
 impl<'r, 'a> SdkCalls<'r, 'a> {
@@ -5301,13 +5348,12 @@ impl<'r, 'a> SdkCalls<'r, 'a> {
             weakened_by: Vec::new(),
             proposals: 0,
             completed: Vec::new(),
-            joined: Vec::new(),
+            joined: crate::sdk::JoinRead::new(),
         }
     }
 
-    /// What the code's joins read, one line each, for the execution's
-    /// observation.
-    fn joined(&mut self) -> Vec<String> {
+    /// What the code's joins read, for the execution's observation.
+    fn joined(&mut self) -> crate::sdk::JoinRead {
         std::mem::take(&mut self.joined)
     }
 
@@ -5524,7 +5570,8 @@ impl HostCallHandler for SdkCalls<'_, '_> {
         // A memory proposal from code: at most so many per execution, so a loop
         // cannot flood the curator; and one naming no citation cites the
         // execution, which is in flight and has no outcome of its own yet, so
-        // it cites what its calls returned so far, each named in the call's
+        // it cites what its calls returned so far, the most recent of them up
+        // to the bound a proposal's citations keep, each named in the call's
         // recorded arguments, each edge then keeping its own call's authority
         // and never more.
         if call.name == "memory.propose" {
@@ -5545,7 +5592,14 @@ impl HostCallHandler for SdkCalls<'_, '_> {
                 && !object.contains_key("cites")
                 && !self.completed.is_empty()
             {
-                object.insert("cites".to_owned(), serde_json::json!(self.completed));
+                let recent = self
+                    .completed
+                    .len()
+                    .saturating_sub(crate::memory::MAX_CITATIONS);
+                object.insert(
+                    "cites".to_owned(),
+                    serde_json::json!(self.completed[recent..]),
+                );
                 call.arguments = serde_json::Value::Object(object).to_string();
             }
         }
@@ -5579,16 +5633,33 @@ impl HostCallHandler for SdkCalls<'_, '_> {
                 self.execution_started,
                 &call,
                 stop,
+                self.joined.shown(),
             )
             .await;
         match ran {
             Ok(outcome) => {
                 let completed = outcome.status == OperationStatus::Completed;
                 let failure = (!completed).then(|| outcome.error_kind.unwrap_or("failed"));
-                self.returned(
+                let mut authority = crate::sdk::result_authority(
                     &call.name,
-                    crate::sdk::result_authority(&call.name, failure, outcome.value.as_ref()),
+                    &call.arguments,
+                    failure,
+                    outcome.value.as_ref(),
                 );
+                // A read of an artifact a child's or a remote task's result
+                // names may show another agent's words, decided as the
+                // memory pipeline decides it, where the store is.
+                if completed
+                    && call.name == "artifact.read"
+                    && crate::memory::reads_a_relayed_artifact(
+                        self.runner.writer.database(),
+                        &call.arguments,
+                    )
+                {
+                    authority =
+                        authority.min(oath_core::authority::EvidenceAuthority::AgentInference);
+                }
+                self.returned(&call.name, authority);
                 if completed {
                     // A memory tool's call is never evidence for a memory
                     // (a note's; a recall's), so a proposal's default citation
@@ -5599,12 +5670,9 @@ impl HostCallHandler for SdkCalls<'_, '_> {
                     if call.name == "agents.join"
                         && let Some(value) = &outcome.value
                     {
-                        // Each said once, however often the code joined.
-                        for line in crate::sdk::joined_lines(value) {
-                            if !self.joined.contains(&line) {
-                                self.joined.push(line);
-                            }
-                        }
+                        // Each said once, however often the code joined; a
+                        // message it showed is read once the model is told.
+                        self.joined.add(value);
                     }
                     Ok(crate::sdk::naming_operation(
                         outcome.value,
@@ -5629,16 +5697,11 @@ impl HostCallHandler for SdkCalls<'_, '_> {
 }
 
 /// The line an execution's observation gains when a person restarted its
-/// kernel while it ran, or as it ended: the turn is told why, and what the next
-/// kernel holds.
-fn restart_note(restart: crate::kernels::RestartAsked, interrupted: bool) -> String {
+/// kernel `when`, while it ran, as it ended or once it had: the turn is told
+/// why, and what the next kernel holds.
+fn restart_note(restart: crate::kernels::RestartAsked, when: &str) -> String {
     format!(
-        "the person restarted the kernel{}; the next python.execute starts a new kernel, {}",
-        if interrupted {
-            " while this ran"
-        } else {
-            " as this ended"
-        },
+        "the person restarted the kernel {when}; the next python.execute starts a new kernel, {}",
         next_kernel(restart)
     )
 }
@@ -5665,6 +5728,7 @@ const PYTHON_CATALOG_ENTRY_BYTES: usize = 100;
 
 /// A Python execution's outcome: a bounded observation ending in the
 /// namespace's catalog, with output that does not fit stored as artifacts.
+#[allow(clippy::too_many_arguments)]
 fn python_outcome(
     artifacts: &Arc<dyn oath_store::artifact::ArtifactStore>,
     operation_id: OperationId,
@@ -5672,20 +5736,11 @@ fn python_outcome(
     kernel_id: oath_core::ids::KernelId,
     execution: &Execution,
     notes: &[String],
+    joined: &crate::sdk::JoinRead,
     unsaved: &std::collections::BTreeSet<&str>,
 ) -> RuntimeResult<ToolOutcome> {
     use oath_core::artifact::ArtifactKind;
     use std::fmt::Write as _;
-
-    let mut stored = Vec::new();
-    let mut store = |text: &str, kind: ArtifactKind| -> RuntimeResult<String> {
-        let artifact = artifacts.put(
-            text.as_bytes(),
-            oath_store::artifact::PutRequest::new(kind, "text/plain"),
-        )?;
-        stored.push(artifact.id);
-        Ok(artifact.id.to_string())
-    };
 
     let interrupted = match execution.interrupted {
         Some(Interrupted::Timeout) => Some("it ran past its timeout"),
@@ -5702,6 +5757,21 @@ fn python_outcome(
     for note in notes {
         let _ = writeln!(said, "{}", bounded(note, 300));
     }
+    // What the code's joins read, never cut by a note's bound, in room of
+    // its own ahead of the code's error and output.
+    let completed = execution.interrupted.is_none();
+    let section = joined_section(artifacts, joined, completed, joined_room(said.len()))?;
+    said.push_str(&section.text);
+
+    let mut stored = section.artifacts.clone();
+    let mut store = |text: &str, kind: ArtifactKind| -> RuntimeResult<String> {
+        let artifact = artifacts.put(
+            text.as_bytes(),
+            oath_store::artifact::PutRequest::new(kind, "text/plain"),
+        )?;
+        stored.push(artifact.id);
+        Ok(artifact.id.to_string())
+    };
     if let Some((name, message, traceback)) = &execution.error {
         let _ = writeln!(said, "{name}: {}", bounded(message, 200));
         if traceback.len() > PYTHON_TRACEBACK_BYTES {
@@ -5784,7 +5854,6 @@ fn python_outcome(
         let _ = writeln!(said, "… and {} more", catalog.total - shown);
     }
 
-    let completed = execution.interrupted.is_none();
     Ok(ToolOutcome {
         operation_id,
         kind: call.name.clone(),
@@ -5797,17 +5866,157 @@ fn python_outcome(
             OperationStatus::Unknown
         },
         observation: bounded(&said, budget),
-        error: interrupted.map(|why| format!("interrupted: {why}")),
+        // An outcome left unknown keeps no observation, so its reason
+        // carries what the code's joins read.
+        error: interrupted.map(|why| format!("interrupted: {why}{}", section.lines())),
         artifacts: stored,
         denied: false,
         approval_required: None,
         value: None,
         error_kind: None,
         sources: Vec::new(),
-        read_messages: Vec::new(),
+        // Read with the execution's outcome, once it tells the model of
+        // them: those it names, and only when it completed.
+        read_messages: section.told,
         state: Vec::new(),
         evidence_authority: None,
     })
+}
+
+/// The most of an execution's observation the lines naming what its code's
+/// joins read may take.
+///
+/// **Provisional:** under two thirds of
+/// [`crate::tools::MAX_OBSERVATION_BYTES`], about five messages' lines or a
+/// dozen endings, and less when what comes before it leaves less
+/// ([`joined_room`]). What does not fit is never cut: a message is left
+/// unread for the next context, and an ending is listed in an artifact the
+/// observation names.
+const JOINED_BYTES: usize = 1200;
+
+/// What [`joined_room`] keeps after the lines naming what the code's joins
+/// read: the evidence line, which [`with_evidence`] puts before them, and a
+/// line or two of the code's own error and result. **Provisional.**
+const AFTER_JOINED_BYTES: usize = 301 + 300;
+
+/// Room kept for each line that says what did not fit.
+const JOINED_MORE_BYTES: usize = 140;
+
+/// The room for the lines naming what the code's joins read in an
+/// observation `before` bytes of which come before them: so much that they
+/// are never cut by the observation's bound, at most [`JOINED_BYTES`].
+const fn joined_room(before: usize) -> usize {
+    let left = crate::tools::MAX_OBSERVATION_BYTES.saturating_sub(before + AFTER_JOINED_BYTES);
+    if left < JOINED_BYTES {
+        left
+    } else {
+        JOINED_BYTES
+    }
+}
+
+/// What an execution's observation says of what its code's joins read, and
+/// which of the messages they showed it tells the model of.
+#[derive(Debug, Default)]
+struct JoinedSection {
+    /// The lines, each ending in a newline.
+    text: String,
+    /// The messages named, which are read with the execution's outcome.
+    told: Vec<oath_core::ids::AgentMessageId>,
+    /// The artifact listing every ending, when not all fit.
+    artifacts: Vec<oath_core::ids::ArtifactId>,
+}
+
+impl JoinedSection {
+    /// The lines, each after a newline, to follow what comes before them.
+    fn lines(&self) -> String {
+        self.text.lines().map(|line| format!("\n{line}")).collect()
+    }
+}
+
+/// The lines naming what an execution's code's joins read, within `room`: each
+/// message a join showed the code, one line each, then each child's or remote
+/// task's ending, one line each under one that says what they were.
+///
+/// A message is named only when its line fits, and only for an execution
+/// that `completed`, whose observation is kept: those are the messages read
+/// with its outcome. Any other stays unread, said by a count, and the
+/// model's next context shows it whole, as a direct join leaves unread what
+/// it had no room for. An ending that does not fit is counted, and every
+/// ending is listed in an artifact the lines name, so none is lost: the
+/// turn's end does not join those children again.
+fn joined_section(
+    artifacts: &Arc<dyn oath_store::artifact::ArtifactStore>,
+    joined: &crate::sdk::JoinRead,
+    completed: bool,
+    room: usize,
+) -> RuntimeResult<JoinedSection> {
+    let mut section = JoinedSection::default();
+    if joined.is_empty() {
+        return Ok(section);
+    }
+    let endings_room = if joined.endings.is_empty() {
+        0
+    } else {
+        JOINED_MORE_BYTES * 2
+    };
+    let mut unread = 0_usize;
+    for (id, line) in &joined.messages {
+        let fits = section.text.len() + line.len() + 1 + JOINED_MORE_BYTES + endings_room <= room;
+        if completed && unread == 0 && fits {
+            section.text.push_str(line);
+            section.text.push('\n');
+            section.told.push(*id);
+        } else {
+            unread += 1;
+        }
+    }
+    if unread > 0 {
+        section.text.push_str(&format!(
+            "{unread} more message(s) the code's agents.join read are left unread{}; your next \
+             context shows them whole\n",
+            if completed {
+                ", past the room this result keeps for them"
+            } else {
+                ", since this execution's outcome is unknown"
+            }
+        ));
+    }
+    if joined.endings.is_empty() {
+        return Ok(section);
+    }
+    section.text.push_str(
+        "the code's agents.join read the results of these, which reached the code, not you; \
+         the turn's end does not join them again:\n",
+    );
+    let mut shown = 0;
+    for ending in &joined.endings {
+        if section.text.len() + ending.len() + 3 + JOINED_MORE_BYTES > room {
+            break;
+        }
+        section.text.push_str(&format!("- {ending}\n"));
+        shown += 1;
+    }
+    if shown < joined.endings.len() {
+        let every: String = joined
+            .endings
+            .iter()
+            .map(|ending| format!("{ending}\n"))
+            .collect();
+        let artifact = artifacts.put(
+            every.as_bytes(),
+            oath_store::artifact::PutRequest::new(
+                oath_core::artifact::ArtifactKind::Report,
+                "text/plain",
+            ),
+        )?;
+        section.artifacts.push(artifact.id);
+        section.text.push_str(&format!(
+            "- and {} more, every one listed in {}\n",
+            joined.endings.len() - shown,
+            artifact.id
+        ));
+    }
+    Ok(section)
 }
 
 /// The last `limit` bytes of `text`, on a character boundary.
@@ -6273,7 +6482,7 @@ mod tests {
             arguments: "{}".into(),
         };
         for clean in [false, true] {
-            let note = restart_note(crate::kernels::RestartAsked { clean }, true);
+            let note = restart_note(crate::kernels::RestartAsked { clean }, "while this ran");
             let outcome = python_outcome(
                 &artifacts,
                 OperationId::generate(),
@@ -6281,6 +6490,7 @@ mod tests {
                 oath_core::ids::KernelId::generate(),
                 &execution,
                 std::slice::from_ref(&note),
+                &crate::sdk::JoinRead::default(),
                 &std::collections::BTreeSet::new(),
             )
             .unwrap();
@@ -6306,6 +6516,105 @@ mod tests {
                 outcome.observation
             );
         }
+    }
+
+    #[test]
+    fn what_the_codes_joins_read_is_told_whole_or_left_unread_and_never_cut() {
+        // Each message a code join read is named on a line of its own only when
+        // the line fits, and only for an execution that completed, whose
+        // observation is kept; those are the messages read with its outcome,
+        // and the rest stay unread, counted. Each ending is a line of its own,
+        // and when not all fit every one is listed in an artifact the lines
+        // name. Nothing is cut part way.
+        let dir = tempfile::tempdir().unwrap();
+        let clock: Arc<dyn Clock> = Arc::new(oath_core::time::FixedClock::new(
+            oath_core::time::Timestamp::UNIX_EPOCH,
+            1,
+        ));
+        let db = Arc::new(
+            oath_store::Database::open(oath_store::DatabaseConfig::new(
+                dir.path().join("state.db"),
+            ))
+            .unwrap(),
+        );
+        let artifacts: Arc<dyn oath_store::artifact::ArtifactStore> = Arc::new(
+            oath_store::artifact::LocalCasArtifactStore::open(dir.path().join("a"), db, clock)
+                .unwrap(),
+        );
+        let ids = oath_core::ids::SeededIds::new(6);
+        let ids: &dyn oath_core::ids::IdSource = &ids;
+        let child: oath_core::ids::AgentId = ids.next();
+        let messages: Vec<serde_json::Value> = (0..10)
+            .map(|n| {
+                let id: oath_core::ids::AgentMessageId = ids.next();
+                serde_json::json!({"message_id": id, "from": format!("child agent {child}"),
+                                   "type": "QUESTION", "body": format!("which file, number {n}?")})
+            })
+            .collect();
+        let results: Vec<serde_json::Value> = (0..30)
+            .map(|_| {
+                let agent: oath_core::ids::AgentId = ids.next();
+                serde_json::json!({"agent_id": agent, "status": "COMPLETED"})
+            })
+            .collect();
+        let mut read = crate::sdk::JoinRead::new();
+        read.add(&serde_json::json!({"results": results, "messages": messages}));
+
+        let told = joined_section(&artifacts, &read, true, JOINED_BYTES).unwrap();
+        assert!(
+            !told.told.is_empty() && told.told.len() < 10,
+            "{}",
+            told.text
+        );
+        assert_eq!(told.told, read.shown()[..told.told.len()].to_vec());
+        for (id, line) in &read.messages {
+            assert_eq!(
+                told.text.contains(line.as_str()),
+                told.told.contains(id),
+                "a message is named whole exactly when it is told"
+            );
+        }
+        assert!(
+            told.text.contains(&format!(
+                "{} more message(s) the code's agents.join read are left unread",
+                10 - told.told.len()
+            )),
+            "{}",
+            told.text
+        );
+        assert!(
+            told.text.len() <= JOINED_BYTES + JOINED_MORE_BYTES,
+            "{}",
+            told.text.len()
+        );
+        assert_eq!(told.artifacts.len(), 1, "every ending listed");
+        let listed = String::from_utf8(artifacts.get(told.artifacts[0]).unwrap()).unwrap();
+        for ending in &read.endings {
+            assert!(listed.contains(ending.as_str()));
+        }
+        assert!(
+            told.text
+                .contains(&format!("every one listed in {}", told.artifacts[0])),
+            "{}",
+            told.text
+        );
+
+        // An execution whose outcome is unknown keeps no observation: it
+        // tells of no message, and leaves every one unread.
+        let unknown = joined_section(&artifacts, &read, false, JOINED_BYTES).unwrap();
+        assert!(unknown.told.is_empty());
+        assert!(
+            unknown.text.contains(
+                "10 more message(s) the code's agents.join read are left unread, since this \
+                 execution's outcome is unknown"
+            ),
+            "{}",
+            unknown.text
+        );
+        // Nothing read, nothing said.
+        let nothing =
+            joined_section(&artifacts, &crate::sdk::JoinRead::new(), true, JOINED_BYTES).unwrap();
+        assert!(nothing.text.is_empty() && nothing.artifacts.is_empty());
     }
 
     #[test]
@@ -6363,6 +6672,7 @@ mod tests {
             oath_core::ids::KernelId::generate(),
             &execution,
             &["a note".to_owned()],
+            &crate::sdk::JoinRead::default(),
             &std::collections::BTreeSet::new(),
         )
         .unwrap();

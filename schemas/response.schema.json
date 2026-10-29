@@ -5582,7 +5582,7 @@
           "minimum": 0
         },
         "stopped": {
-          "description": "Whether the kernel did not finish the execution it was interrupted in\ntime and was stopped without a save, the latest save standing.",
+          "description": "Whether the kernel was stopped without a save: it did not finish the\nexecution it was interrupted in in time, or its turn's save broke it.\nFor a plain restart the latest save then stands; a clean one sets it\naside, as `discarded_snapshot_id` says.",
           "type": "boolean"
         },
         "discarded": {
@@ -5601,7 +5601,7 @@
           ]
         },
         "interrupted_operation_id": {
-          "description": "The execution the restart interrupted, by its operation, if one was\nrunning; it ends `UNKNOWN`.",
+          "description": "The execution the restart interrupted, by its operation, if its code\nwas still running when the restart reached it; it ends `UNKNOWN`.\nAbsent for an execution whose code had finished, its turn saving the\nnamespace, whose outcome stands.",
           "anyOf": [
             {
               "$ref": "#/$defs/OperationId"

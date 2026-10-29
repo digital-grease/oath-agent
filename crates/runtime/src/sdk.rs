@@ -21,7 +21,7 @@
 //!   can cite it.
 
 use oath_core::authority::EvidenceAuthority;
-use oath_core::ids::{OperationId, TaskConstraintId, TaskId};
+use oath_core::ids::{AgentMessageId, OperationId, TaskConstraintId, TaskId};
 use oath_core::task::{Task, TaskPlanRef, TaskState, TaskStatus};
 use oath_execution::python::protocol::HostCallError;
 use serde::Serialize;
@@ -156,67 +156,114 @@ pub const MAX_PROPOSALS_PER_EXECUTION: usize = 16;
 
 /// The most of a message's words the execution's observation quotes when
 /// the code's join read it. **Provisional**: enough to say what a question
-/// asks, inside the 300 bytes a note of the observation keeps.
+/// asks. A line naming a message is its header, about 190 bytes with real
+/// identities, and these words, and is never cut: what does not fit the
+/// observation's room for the join's lines is left unread instead.
 const JOINED_MESSAGE_CHARS: usize = 120;
 
-/// What the code's join read, for the execution's observation, one line
-/// each: the children and remote tasks whose results reached the code, and how
-/// each ended; and each message the join showed the code, which it marked read,
-/// its sender, type and opening words. The model is not shown the results the
-/// code read, but it is told of them, and a question its code consumed is never
-/// one it misses: the loop's own join at the turn's end shows a message once,
-/// and this one was shown to the code. The words are the sender's, said so.
-#[must_use]
-pub fn joined_lines(value: &serde_json::Value) -> Vec<String> {
-    let word = |value: &serde_json::Value| value.as_str().unwrap_or("?").to_owned();
-    let mut lines = Vec::new();
-    let mut ended: Vec<String> = value["results"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .map(|result| {
-            let who = if result["remote_task_id"].is_null() {
-                format!("child agent {}", word(&result["agent_id"]))
-            } else {
-                format!("remote task {}", word(&result["remote_task_id"]))
-            };
-            format!("{who} ended {}", word(&result["status"]))
-        })
-        .collect();
-    ended.extend(
-        value["ended_without_result"]
+/// What the code's joins read in one execution, for its observation: the
+/// children and remote tasks whose results reached the code and how each ended,
+/// and each message a join showed the code, its sender, type and opening words,
+/// each said once however often the code joined.
+///
+/// The model is not shown the results the code read, but it is told of
+/// them, and a question its code consumed is never one it misses: a message
+/// a join showed the code is read only once the execution's observation
+/// tells the model of it, and one the observation has no room for, or that
+/// an execution whose outcome is unknown read, stays unread and is shown
+/// whole in the model's next context, as a direct join leaves unread what
+/// it had no room for. The words are the sender's, said so.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct JoinRead {
+    /// How each child or remote task ended, one entry each, in the order
+    /// the code read them.
+    pub endings: Vec<String>,
+    /// Each message a join showed the code, by its identity, with the line
+    /// that names it to the model.
+    pub messages: Vec<(AgentMessageId, String)>,
+}
+
+impl JoinRead {
+    /// Nothing read yet.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            endings: Vec::new(),
+            messages: Vec::new(),
+        }
+    }
+
+    /// Add what a join's value says it read, each ending and message once.
+    pub fn add(&mut self, value: &serde_json::Value) {
+        let word = |value: &serde_json::Value| value.as_str().unwrap_or("?").to_owned();
+        let endings = value["results"]
             .as_array()
             .into_iter()
             .flatten()
-            .map(|lost| {
+            .map(|result| {
+                let who = if result["remote_task_id"].is_null() {
+                    format!("child agent {}", word(&result["agent_id"]))
+                } else {
+                    format!("remote task {}", word(&result["remote_task_id"]))
+                };
+                format!("{who} ended {}", word(&result["status"]))
+            })
+            .chain(
+                value["ended_without_result"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .map(|lost| {
+                        format!(
+                            "remote task {} ended {} with no result",
+                            word(&lost["remote_task_id"]),
+                            word(&lost["ending"])
+                        )
+                    }),
+            );
+        for ending in endings {
+            if !self.endings.contains(&ending) {
+                self.endings.push(ending);
+            }
+        }
+        for message in value["messages"].as_array().into_iter().flatten() {
+            // A message the host cannot name is one it cannot mark read,
+            // and it stays unread.
+            let Ok(id) = serde_json::from_value::<AgentMessageId>(message["message_id"].clone())
+            else {
+                continue;
+            };
+            if self.messages.iter().any(|(seen, _)| *seen == id) {
+                continue;
+            }
+            let body: String = word(&message["body"])
+                .chars()
+                .take(JOINED_MESSAGE_CHARS)
+                .collect();
+            self.messages.push((
+                id,
                 format!(
-                    "remote task {} ended {} with no result",
-                    word(&lost["remote_task_id"]),
-                    word(&lost["ending"])
-                )
-            }),
-    );
-    if !ended.is_empty() {
-        lines.push(format!(
-            "the code's agents.join read the results of: {}; they reached the code, not you, \
-             and the turn's end does not join them again",
-            ended.join(", ")
-        ));
+                    "the code's agents.join read message {id} from {} [{}], now marked read, in \
+                     their words: {body}",
+                    word(&message["from"]),
+                    word(&message["type"]),
+                ),
+            ));
+        }
     }
-    for message in value["messages"].as_array().into_iter().flatten() {
-        let body: String = word(&message["body"])
-            .chars()
-            .take(JOINED_MESSAGE_CHARS)
-            .collect();
-        lines.push(format!(
-            "the code's agents.join read message {} from {} [{}], now marked read, in their \
-             words: {body}",
-            word(&message["message_id"]),
-            word(&message["from"]),
-            word(&message["type"]),
-        ));
+
+    /// Whether the joins read nothing.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.endings.is_empty() && self.messages.is_empty()
     }
-    lines
+
+    /// The messages the joins showed the code, which a later join of the
+    /// same execution is not woken by again.
+    #[must_use]
+    pub fn shown(&self) -> Vec<AgentMessageId> {
+        self.messages.iter().map(|(id, _)| *id).collect()
+    }
 }
 
 /// The row for `service.method`, if the table has one.
@@ -306,23 +353,36 @@ pub fn without_nulls(arguments: serde_json::Value) -> serde_json::Value {
     }
 }
 
-/// The evidence authority of what a call of `tool` returned to the code: its
-/// value when it completed, `failure` its error's kind when it did not.
+/// The evidence authority of what a call of `tool` with `arguments`
+/// returned to the code: its value when it completed, `failure` its error's
+/// kind when it did not.
 ///
 /// What a tool observed is [`EvidenceAuthority::ToolDirectObservation`]. A
 /// third party's words are not: an MCP tool's answer is
 /// [`EvidenceAuthority::ExternalSource`]; a child's result is
 /// [`EvidenceAuthority::SubagentInference`]; and a remote agent's words, a
 /// remote task's result, its answer to a delegation or its reply to an answer,
-/// are [`EvidenceAuthority::ExternalAgentAssertion`]. A call that failed
-/// `failed`, or ended unknown, may quote what the third party said, a tool's
-/// reported error among it, and carries its authority too; a refusal, any other
-/// kind, is the host's words about the call, which the third party never
-/// reached. The order is, as [`EvidenceAuthority`]'s `Ord` holds it, so an
-/// execution's is the `min` of its calls'.
+/// are [`EvidenceAuthority::ExternalAgentAssertion`], a failed answer to a
+/// remote task among them, whose error may quote the remote agent's refusal.
+/// Every other tool whose result may relay another agent's words, the memory
+/// pipeline's [`crate::memory::RELAYING_TOOLS`], is no more than
+/// [`EvidenceAuthority::AgentInference`], as a memory citing its call directly
+/// is: what reads back what was recorded before, the `history.*` tools and
+/// `artifact.search`, which may show a child's result or an MCP tool's answer
+/// and cannot be told apart, and a message to a child. One list serves both, so
+/// the two cannot drift; an `artifact.read` of an artifact a child's or remote
+/// task's result names is decided by the caller, where the store is.
+///
+/// A call that failed `failed`, or ended unknown, may quote what the third
+/// party said, a tool's reported error among it, and carries its authority
+/// too; a refusal, any other kind, is the host's words about the call,
+/// which the third party never reached. The order is, as
+/// [`EvidenceAuthority`]'s `Ord` holds it, so an execution's is the `min` of
+/// its calls'.
 #[must_use]
 pub fn result_authority(
     tool: &str,
+    arguments: &str,
     failure: Option<&str>,
     value: Option<&serde_json::Value>,
 ) -> EvidenceAuthority {
@@ -333,7 +393,10 @@ pub fn result_authority(
     match tool {
         mcp if mcp.starts_with("mcp.") => EvidenceAuthority::ExternalSource,
         crate::remote_tasks::TOOL => EvidenceAuthority::ExternalAgentAssertion,
-        "agents.message" if value.is_some_and(names_remote_task) => {
+        "agents.message"
+            if crate::messages::addresses_remote_task(arguments)
+                || value.is_some_and(names_remote_task) =>
+        {
             EvidenceAuthority::ExternalAgentAssertion
         }
         "agents.join" if failure.is_none() => {
@@ -349,6 +412,9 @@ pub fn result_authority(
             } else {
                 EvidenceAuthority::SubagentInference
             }
+        }
+        relaying if crate::memory::RELAYING_TOOLS.contains(&relaying) => {
+            EvidenceAuthority::AgentInference
         }
         _ => EvidenceAuthority::ToolDirectObservation,
     }
@@ -571,12 +637,12 @@ mod tests {
     fn a_third_partys_words_are_never_a_direct_observation() {
         use EvidenceAuthority as A;
         assert_eq!(
-            result_authority("mcp.github.list", None, None),
+            result_authority("mcp.github.list", "{}", None, None),
             A::ExternalSource
         );
         // A tool's reported error is its words; the host's refusal is not.
         assert_eq!(
-            result_authority("mcp.github.list", Some("failed"), None),
+            result_authority("mcp.github.list", "{}", Some("failed"), None),
             A::ExternalSource
         );
         for refused in [
@@ -587,28 +653,30 @@ mod tests {
             "unsupported",
         ] {
             assert_eq!(
-                result_authority("mcp.github.list", Some(refused), None),
+                result_authority("mcp.github.list", "{}", Some(refused), None),
                 A::ToolDirectObservation,
                 "{refused}"
             );
         }
         assert_eq!(
-            result_authority("agents.delegate_remote", None, None),
+            result_authority("agents.delegate_remote", "{}", None, None),
             A::ExternalAgentAssertion
         );
         let answered = serde_json::json!({"message_id": "m", "remote_task_id": "r"});
         assert_eq!(
-            result_authority("agents.message", None, Some(&answered)),
+            result_authority("agents.message", "{}", None, Some(&answered)),
             A::ExternalAgentAssertion
         );
+        // A message to a child may relay its words, as the memory pipeline
+        // reads it.
         let to_child = serde_json::json!({"message_id": "m"});
         assert_eq!(
-            result_authority("agents.message", None, Some(&to_child)),
-            A::ToolDirectObservation
+            result_authority("agents.message", "{}", None, Some(&to_child)),
+            A::AgentInference
         );
         let children = serde_json::json!({"results": [{"agent_id": "a", "remote_task_id": null}]});
         assert_eq!(
-            result_authority("agents.join", None, Some(&children)),
+            result_authority("agents.join", "{}", None, Some(&children)),
             A::SubagentInference
         );
         let remote = serde_json::json!({"results": [
@@ -616,18 +684,18 @@ mod tests {
             {"agent_id": null, "remote_task_id": "r"}
         ]});
         assert_eq!(
-            result_authority("agents.join", None, Some(&remote)),
+            result_authority("agents.join", "{}", None, Some(&remote)),
             A::ExternalAgentAssertion
         );
         let asked = serde_json::json!({"results": [], "messages": [
             {"message_id": "m", "from_agent_id": null, "remote_task_id": "r"}
         ]});
         assert_eq!(
-            result_authority("agents.join", None, Some(&asked)),
+            result_authority("agents.join", "{}", None, Some(&asked)),
             A::ExternalAgentAssertion
         );
         assert_eq!(
-            result_authority("inspect.file", None, None),
+            result_authority("inspect.file", "{}", None, None),
             A::ToolDirectObservation
         );
         assert!(weaker_than_direct(A::ToolDirectObservation, &[]).is_none());
@@ -636,11 +704,13 @@ mod tests {
     }
 
     // ('s judgment call 8): what the code's join read is named for the model,
-    // each child's and remote task's ending and each message it showed the
-    // code, with the sender's words cut to a bound, so a question the code
-    // consumed is one the model is told of.
+    // each child's and remote task's ending and each message it showed the code
+    // by its identity, with the sender's words cut to a bound, each once
+    // however often the code joined.
     #[test]
-    fn what_the_codes_join_read_is_named_for_the_model() {
+    fn what_the_codes_join_read_is_named_for_the_model_each_once() {
+        let ids = oath_core::ids::SeededIds::new(5);
+        let message: AgentMessageId = (&ids as &dyn oath_core::ids::IdSource).next();
         let words = "w".repeat(JOINED_MESSAGE_CHARS + 40);
         let value = serde_json::json!({
             "results": [
@@ -648,19 +718,94 @@ mod tests {
                 {"agent_id": null, "remote_task_id": "remote_r", "status": "FAILED"}
             ],
             "ended_without_result": [{"remote_task_id": "remote_s", "ending": "NOT_TAKEN"}],
-            "messages": [{"message_id": "message_m", "from": "child agent agent_a",
-                          "type": "QUESTION", "body": words}],
+            "messages": [
+                {"message_id": message, "from": "child agent agent_a", "type": "QUESTION",
+                 "body": words},
+                {"message_id": "not an identity", "from": "x", "type": "NOTE", "body": "b"}
+            ],
         });
-        let lines = joined_lines(&value);
-        assert_eq!(lines.len(), 2, "{lines:?}");
-        assert!(lines[0].contains("child agent agent_a ended COMPLETED"));
-        assert!(lines[0].contains("remote task remote_r ended FAILED"));
-        assert!(lines[0].contains("remote task remote_s ended NOT_TAKEN with no result"));
-        assert!(lines[1].contains("message message_m from child agent agent_a [QUESTION]"));
-        assert!(lines[1].ends_with(&"w".repeat(JOINED_MESSAGE_CHARS)));
-        assert!(!lines[1].contains(&"w".repeat(JOINED_MESSAGE_CHARS + 1)));
+        let mut read = JoinRead::default();
+        read.add(&value);
+        read.add(&value);
+        assert_eq!(
+            read.endings,
+            vec![
+                "child agent agent_a ended COMPLETED",
+                "remote task remote_r ended FAILED",
+                "remote task remote_s ended NOT_TAKEN with no result",
+            ]
+        );
+        assert_eq!(
+            read.shown(),
+            vec![message],
+            "named once, and only by identity"
+        );
+        let line = &read.messages[0].1;
+        assert!(line.contains(&format!(
+            "message {message} from child agent agent_a [QUESTION]"
+        )));
+        assert!(line.ends_with(&"w".repeat(JOINED_MESSAGE_CHARS)));
+        assert!(!line.contains(&"w".repeat(JOINED_MESSAGE_CHARS + 1)));
         // A join that read nothing says nothing.
-        assert!(joined_lines(&serde_json::json!({"results": [], "messages": []})).is_empty());
+        let mut nothing = JoinRead::default();
+        nothing.add(&serde_json::json!({"results": [], "messages": []}));
+        assert!(nothing.is_empty());
+    }
+
+    // A read of what was recorded before may show a child's result or an MCP
+    // tool's answer, so code's read is no more than the agent's inference, as a
+    // memory citing the same read directly is; the list is the memory
+    // pipeline's own.
+    #[test]
+    fn a_read_that_may_relay_another_agent_is_classed_as_the_memory_pipeline_classes_it() {
+        use EvidenceAuthority as A;
+        for relaying in [
+            "history.search",
+            "history.read",
+            "history.event",
+            "artifact.search",
+        ] {
+            assert!(crate::memory::RELAYING_TOOLS.contains(&relaying));
+            assert_eq!(
+                result_authority(relaying, "{}", None, Some(&serde_json::json!({}))),
+                A::AgentInference,
+                "{relaying}"
+            );
+        }
+        // Every tool on the list is below a direct observation from code.
+        for relaying in crate::memory::RELAYING_TOOLS {
+            assert!(
+                result_authority(relaying, "{}", None, Some(&serde_json::json!({})))
+                    < A::ToolDirectObservation,
+                "{relaying}"
+            );
+        }
+        // A refusal is still the host's words.
+        assert_eq!(
+            result_authority("history.read", "{}", Some("not_found"), None),
+            A::ToolDirectObservation
+        );
+    }
+
+    // A failed answer to a remote task may quote the remote agent's refusal, so
+    // it is the remote agent's assertion, as a delegation's failure is; a
+    // refusal of any other kind is the host's words and stays direct.
+    #[test]
+    fn a_failed_answer_to_a_remote_task_is_the_remote_agents_assertion() {
+        use EvidenceAuthority as A;
+        let to_remote = r#"{"to_remote_task": "remote_task_r", "type": "ANSWER", "body": "b"}"#;
+        assert_eq!(
+            result_authority("agents.message", to_remote, Some("failed"), None),
+            A::ExternalAgentAssertion
+        );
+        assert_eq!(
+            result_authority("agents.message", to_remote, None, None),
+            A::ExternalAgentAssertion
+        );
+        assert_eq!(
+            result_authority("agents.message", to_remote, Some("invalid_arguments"), None),
+            A::ToolDirectObservation
+        );
     }
 
     // The bound is, sixteen.

@@ -904,6 +904,168 @@ mod kernel_client {
             kernel.stop().await;
         });
     }
+
+    /// Answers every call, keeping the process id each named: what reached
+    /// the host while the execution it was handed to ran.
+    struct Recorder {
+        named: Vec<String>,
+    }
+
+    #[async_trait::async_trait]
+    impl HostCallHandler for Recorder {
+        async fn call(
+            &mut self,
+            _service: &str,
+            _method: &str,
+            arguments: serde_json::Value,
+            _stop: tokio::sync::watch::Receiver<bool>,
+        ) -> Result<serde_json::Value, HostCallError> {
+            self.named
+                .push(arguments["process_id"].as_str().unwrap_or("?").to_owned());
+            Ok(serde_json::json!({ "status": "RUNNING" }))
+        }
+    }
+
+    fn recorder() -> Recorder {
+        Recorder { named: Vec::new() }
+    }
+
+    #[test]
+    fn an_interrupted_executions_code_never_resumes_inside_the_next_one() {
+        // As built (amended after the sweep): an interrupt that lands while
+        // IPython's loop waits leaves the cell's task pending on it. The kernel
+        // cancels it before it reports the execution's end, so nothing it does
+        // reaches the host as the next execution's, and what its `finally` asks
+        // as it unwinds is refused, not done.
+        let runtime = runtime();
+        let lab = Lab::new();
+        rt().block_on(async {
+            let kernel = lab.kernel(&runtime).await;
+            let mut first = recorder();
+            let interrupted = kernel
+                .execute(
+                    "e1",
+                    "import asyncio\n\
+                     from oath import ProcessHandle\n\
+                     made = 0\n\
+                     try:\n    \
+                         for i in range(1000):\n        \
+                             await asyncio.sleep(0.05)\n        \
+                             await ProcessHandle('from_e1_%d' % i).status()\n        \
+                             made += 1\n\
+                     finally:\n    \
+                         try:\n        \
+                             await ProcessHandle('cleanup_e1').status()\n        \
+                             cleanup = 'done'\n    \
+                         except Exception as e:\n        \
+                             cleanup = type(e).__name__",
+                    Duration::from_millis(400),
+                    None,
+                    &mut first,
+                )
+                .await
+                .unwrap();
+            assert_eq!(interrupted.status, "interrupted", "{interrupted:?}");
+            assert!(
+                first.named.iter().all(|n| n.starts_with("from_e1_")),
+                "the unwinding's call was refused, not done: {:?}",
+                first.named
+            );
+            let mut second = recorder();
+            let next = run(
+                &kernel,
+                "e2",
+                "import asyncio\nbefore = made\nawait asyncio.sleep(1.0)\n(made == before, cleanup)",
+                &mut second,
+            )
+            .await;
+            assert_eq!(
+                next.result.as_deref(),
+                Some("(True, 'HostError')"),
+                "{next:?}"
+            );
+            assert_eq!(
+                second.named,
+                Vec::<String>::new(),
+                "no call of the first execution's reached the host as the second's"
+            );
+            kernel.shutdown(Duration::from_secs(5)).await;
+        });
+    }
+
+    #[test]
+    fn a_task_an_execution_leaves_running_is_cancelled_and_never_acts_for_the_next() {
+        // As built (amended after the sweep): a task the code made and did not
+        // await is cancelled as its execution ends, which the code is told. One
+        // that catches its cancellation and goes on keeps naming the execution
+        // it was made in, so the host refuses what it asks while a later
+        // execution runs.
+        let runtime = runtime();
+        let lab = Lab::new();
+        rt().block_on(async {
+            let kernel = lab.kernel(&runtime).await;
+            let mut first = recorder();
+            let left = run(
+                &kernel,
+                "e1",
+                "import asyncio\n\
+                 from oath import ProcessHandle\n\
+                 ticks = 0\n\
+                 async def poll():\n    \
+                     global ticks\n    \
+                     while True:\n        \
+                         await asyncio.sleep(0.05)\n        \
+                         await ProcessHandle('from_poll').status()\n        \
+                         ticks += 1\n\
+                 async def stubborn():\n    \
+                     while True:\n        \
+                         try:\n            \
+                             await asyncio.sleep(0.05)\n            \
+                             await ProcessHandle('from_stubborn').status()\n        \
+                         except asyncio.CancelledError:\n            \
+                             pass\n        \
+                         except Exception:\n            \
+                             pass\n\
+                 background = asyncio.create_task(poll())\n\
+                 kept = asyncio.create_task(stubborn())\n\
+                 await asyncio.sleep(0.3)",
+                &mut first,
+            )
+            .await;
+            assert_eq!(left.status, "ok", "{left:?}");
+            assert!(
+                left.stderr
+                    .contains("2 asyncio task(s) this execution left running were cancelled")
+                    && left.stderr.contains("1 did not finish"),
+                "the code is told: {left:?}"
+            );
+            assert!(
+                first.named.iter().any(|n| n == "from_poll"),
+                "{:?}",
+                first.named
+            );
+            let mut second = recorder();
+            let next = run(
+                &kernel,
+                "e2",
+                "import asyncio\nbefore = ticks\nawait asyncio.sleep(1.0)\n\
+                 (ticks == before, background.cancelled(), kept.done())",
+                &mut second,
+            )
+            .await;
+            assert_eq!(
+                next.result.as_deref(),
+                Some("(True, True, False)"),
+                "{next:?}"
+            );
+            assert_eq!(
+                second.named,
+                Vec::<String>::new(),
+                "a task of the first execution's never acts as the second's"
+            );
+            kernel.shutdown(Duration::from_secs(5)).await;
+        });
+    }
 }
 
 mod skill_runner {

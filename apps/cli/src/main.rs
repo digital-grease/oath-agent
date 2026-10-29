@@ -4335,37 +4335,57 @@ fn ask_scope(content: &str) -> Result<oath_protocol::dto::ScopeAnswer, CliError>
 /// was saved and how much of it, what was set aside, and the execution
 /// interrupted.
 fn print_kernel_restart(result: &oath_protocol::command::KernelRestartResult, clean: bool) {
-    match result.kernel_id {
-        Some(kernel) => println!("restarted kernel {kernel}"),
-        None => println!("no kernel is running for the session"),
+    for line in kernel_restart_lines(result, clean) {
+        println!("{line}");
     }
+}
+
+/// The lines [`print_kernel_restart`] prints, one fact each.
+fn kernel_restart_lines(
+    result: &oath_protocol::command::KernelRestartResult,
+    clean: bool,
+) -> Vec<String> {
+    let mut lines = vec![match result.kernel_id {
+        Some(kernel) => format!("restarted kernel {kernel}"),
+        None => "no kernel is running for the session".to_owned(),
+    }];
     if let Some(operation) = result.interrupted_operation_id {
-        println!("interrupted {operation}: its outcome is unknown");
+        lines.push(format!("interrupted {operation}: its outcome is unknown"));
     }
     if result.saved {
-        println!(
+        lines.push(format!(
             "saved     {} name(s) kept, {} skipped",
             result.kept, result.skipped
-        );
+        ));
     } else if result.stopped {
-        println!(
-            "stopped   it did not finish the interrupted execution in time; nothing was saved, \
-             and the latest save stands"
-        );
+        // A clean restart sets the latest save aside, as its own line says,
+        // so only a plain one leaves it standing.
+        lines.push(format!(
+            "stopped   it did not finish the interrupted execution in time, or its save broke \
+             it; nothing was saved{}",
+            if clean {
+                ""
+            } else {
+                ", and the latest save stands"
+            }
+        ));
     } else if result.kernel_id.is_some() && !clean {
-        println!("not saved; the latest save stands");
+        lines.push("not saved; the latest save stands".to_owned());
     }
     match result.discarded_snapshot_id {
-        Some(save) => println!(
+        Some(save) => lines.push(format!(
             "set aside {save} and every save before it; the next kernel starts empty, and the \
              saves are kept"
-        ),
-        None if clean => println!("nothing saved to set aside; the next kernel starts empty"),
+        )),
+        None if clean => {
+            lines.push("nothing saved to set aside; the next kernel starts empty".to_owned());
+        }
         None => {}
     }
     if result.kernel_id.is_some() || result.discarded {
-        println!("the next Python execution starts a new kernel");
+        lines.push("the next Python execution starts a new kernel".to_owned());
     }
+    lines
 }
 
 /// What a pause, an archive or an unarchive did.
@@ -4901,5 +4921,34 @@ mod tests {
     #[test]
     fn the_binary_is_named_for_the_tool_not_the_crate() {
         assert_eq!(Cli::command().get_name(), "oath");
+    }
+
+    // A clean restart that stopped a wedged kernel set its save aside, so it
+    // never says the latest save stands; a plain one does.
+    #[test]
+    fn a_clean_restart_that_stopped_its_kernel_never_says_the_latest_save_stands() {
+        let ids = oath_core::ids::SeededIds::new(16);
+        let ids: &dyn oath_core::ids::IdSource = &ids;
+        let stopped = oath_protocol::command::KernelRestartResult {
+            kernel_id: Some(ids.next()),
+            saved: false,
+            kept: 0,
+            skipped: 0,
+            stopped: true,
+            discarded: true,
+            discarded_snapshot_id: Some(ids.next()),
+            interrupted_operation_id: Some(ids.next()),
+        };
+        let clean = kernel_restart_lines(&stopped, true).join("\n");
+        assert!(!clean.contains("the latest save stands"), "{clean}");
+        assert!(clean.contains("nothing was saved"), "{clean}");
+        assert!(clean.contains("the next kernel starts empty"), "{clean}");
+        let plain = oath_protocol::command::KernelRestartResult {
+            discarded: false,
+            discarded_snapshot_id: None,
+            ..stopped
+        };
+        let plain = kernel_restart_lines(&plain, false).join("\n");
+        assert!(plain.contains("the latest save stands"), "{plain}");
     }
 }

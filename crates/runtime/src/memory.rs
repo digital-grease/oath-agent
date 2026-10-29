@@ -63,6 +63,21 @@ pub const MAX_ENTITIES: usize = 32;
 pub const MAX_ENTITY_BYTES: usize = 128;
 /// The longest rationale. **Provisional:** a reason, not an argument.
 pub const MAX_RATIONALE_BYTES: usize = 1024;
+/// The most operations a proposal cites, from the model or from code, and
+/// so the most a proposal from code naming none cites by default, the most
+/// recent of its execution's calls.
+///
+/// **Provisional:** a claim rests on a few observations; sixty-four is more
+/// than a claim is plausibly drawn from, and its events, about 45 bytes each
+/// in a proposal's record, stay far inside the event writer's bound, which
+/// a proposal citing every call of a long execution had passed, failing
+/// as a storage error rather than a refusal. Past it a proposal is refused
+/// `invalid_arguments`, saying so.
+pub const MAX_CITATIONS: usize = 64;
+/// The most events a proposal rests on: its citations' outcomes and the
+/// person's latest message. Past it the pipeline refuses the proposal, as
+/// a second guard behind [`MAX_CITATIONS`] for every proposer.
+pub const MAX_SOURCE_EVENTS: usize = MAX_CITATIONS + 1;
 /// The most proposals one pass of the model curator decides. **Provisional:**
 /// a turn's or a consolidation's worth; the rest wait for the next pass.
 pub const MAX_MODEL_CURATIONS: usize = 8;
@@ -1146,24 +1161,19 @@ impl MemoryHost {
         else {
             return Ok(false);
         };
+        drop(reader);
         let events = SqliteEventStore::from_writer(&self.writer);
-        let read = match events.read_one(request)? {
+        Ok(match events.read_one(request)? {
             Some(EventEnvelope {
                 payload: DomainEvent::ToolCallRequested(requested),
                 ..
             }) => match &requested.arguments {
-                ContentRef::Inline { text, .. } => serde_json::from_str::<serde_json::Value>(text)
-                    .ok()
-                    .and_then(|v| v["artifact_id"].as_str().and_then(|id| id.parse().ok())),
+                ContentRef::Inline { text, .. } => reads_a_relayed_artifact(&self.db, text),
                 // An argument too large to be inline names no artifact the
                 // host can check, so it is read as relayed.
-                ContentRef::Artifact { .. } => return Ok(true),
+                ContentRef::Artifact { .. } => true,
             },
-            _ => None,
-        };
-        Ok(match read {
-            Some(artifact) => agent_repo::result_names_artifact(&reader, artifact)?,
-            None => false,
+            _ => false,
         })
     }
 
@@ -2312,9 +2322,14 @@ fn record_event(
     builder.build()
 }
 
-/// The authority and family of an evidence edge citing `source`. The tools
-/// whose results may be another agent's words, read whatever they were given.
-const RELAYING_TOOLS: &[&str] = &[
+/// The tools whose results may be another agent's words, read whatever they
+/// were given: a memory citing one's call carries the proposer's own inference,
+/// never a tool's observation. One list for the memory pipeline and for an
+/// execution's evidence ([`crate::sdk::result_authority`]), so that a read from
+/// code is classed as the same read by the model is; an `artifact.read` relays
+/// when a child's or a remote task's result names its artifact
+/// (`reads_a_relayed_artifact`).
+pub const RELAYING_TOOLS: &[&str] = &[
     "agents.join",
     "agents.message",
     crate::remote_tasks::TOOL,
@@ -2324,6 +2339,25 @@ const RELAYING_TOOLS: &[&str] = &[
     "artifact.search",
 ];
 
+/// Whether an `artifact.read` whose call's `arguments` are these read an
+/// artifact a child's or a remote task's result names, and so may show
+/// another agent's words: what the memory pipeline asks of a cited read and an
+/// execution of a read from code. Arguments that name no artifact name none the
+/// host can check, and are not; a store that cannot be read fails closed, as
+/// relayed.
+pub(crate) fn reads_a_relayed_artifact(db: &Database, arguments: &str) -> bool {
+    let Some(artifact) = serde_json::from_str::<serde_json::Value>(arguments)
+        .ok()
+        .and_then(|v| v["artifact_id"].as_str().and_then(|id| id.parse().ok()))
+    else {
+        return false;
+    };
+    db.reader()
+        .and_then(|reader| agent_repo::result_names_artifact(&reader, artifact))
+        .unwrap_or(true)
+}
+
+/// The authority and family of an evidence edge citing `source`.
 fn classify(
     source: &memory_repo::SourceEvent,
     relays_an_agent: bool,
@@ -2405,6 +2439,12 @@ fn refusal(request: &ProposalRequest, entities: &[String]) -> Option<String> {
     }
     if entities.iter().any(|e| e.len() > MAX_ENTITY_BYTES) {
         return Some(format!("an entity is longer than {MAX_ENTITY_BYTES} bytes"));
+    }
+    if request.source_events.len() > MAX_SOURCE_EVENTS {
+        return Some(format!(
+            "it rests on more than {MAX_SOURCE_EVENTS} events; a proposal cites at most \
+             {MAX_CITATIONS} operations"
+        ));
     }
     if request.rationale.len() > MAX_RATIONALE_BYTES {
         return Some(format!(
