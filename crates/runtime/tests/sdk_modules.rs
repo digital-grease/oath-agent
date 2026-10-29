@@ -377,7 +377,7 @@ fn run_in(lab: &Lab, session_id: SessionId, body: &str) -> String {
 
 /// The names the latest restore of `session_id`'s kernel dropped, each with
 /// its type and why.
-fn dropped(lab: &Lab, session_id: SessionId) -> Vec<(String, String, String)> {
+pub(crate) fn dropped(lab: &Lab, session_id: SessionId) -> Vec<(String, String, String)> {
     lab.events(session_id)
         .into_iter()
         .rev()
@@ -545,7 +545,7 @@ print("r=" + json.dumps([n for n in names if n in globals()]))
 
 /// A memory the person states at `origin`, kept in that session's scope
 /// alone when `session` is set and everywhere otherwise.
-fn promoted(lab: &Lab, origin: &Origin, content: &str, session: bool) -> MemoryId {
+pub(crate) fn promoted(lab: &Lab, origin: &Origin, content: &str, session: bool) -> MemoryId {
     let mut bindings = vec![ScopeBinding::User(LOCAL_USER)];
     if session {
         bindings.push(ScopeBinding::Session(origin.session_id.unwrap()));

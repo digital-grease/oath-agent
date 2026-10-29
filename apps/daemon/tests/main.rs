@@ -25,6 +25,7 @@ mod operation_resolve;
 mod parity;
 mod remote_agents;
 mod route_pins;
+mod sdk_acceptance;
 mod session_delete;
 mod session_fork;
 mod session_lifecycle;

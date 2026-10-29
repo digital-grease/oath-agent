@@ -117,6 +117,10 @@ pub(crate) struct Host {
     kind: Kind,
     mcp: u16,
     a2a: u16,
+    /// Whether the extensions host's MCP server and skill are configured
+    /// beside what `kind` offers, so one session's kernel can reach every
+    /// module (`sdk_acceptance`'s).
+    extensions: bool,
 }
 
 impl Host {
@@ -125,7 +129,21 @@ impl Host {
             kind: Kind::Plain,
             mcp: 0,
             a2a: 0,
+            extensions: false,
         }
+    }
+
+    /// This host, with the extensions host's MCP server and skill too.
+    pub(crate) const fn with_extensions(self) -> Self {
+        Self {
+            extensions: true,
+            ..self
+        }
+    }
+
+    /// Whether this host configures the MCP server and the skill.
+    const fn has_extensions(self) -> bool {
+        matches!(self.kind, Kind::Extensions) || self.extensions
     }
 }
 
@@ -158,6 +176,7 @@ impl Servers {
             kind,
             mcp: self.mcp,
             a2a: self.a2a,
+            extensions: false,
         }
     }
 }
@@ -307,7 +326,7 @@ impl Lab {
         .unwrap();
         let config = dir.path().join("config");
         match host.kind {
-            Kind::Extensions => {
+            _ if host.has_extensions() => {
                 std::fs::create_dir_all(config.join("integrations")).unwrap();
                 std::fs::write(
                     config.join("integrations/tracker.toml"),
@@ -386,7 +405,7 @@ impl Lab {
         ) {
             config = config.with_state_dir(self.dir.path().join("state"));
         }
-        if matches!(self.host.kind, Kind::Extensions | Kind::Remote) {
+        if self.host.has_extensions() || self.host.kind == Kind::Remote {
             config = config.with_extension_directories(oath_extensions::ExtensionDirectories {
                 system: None,
                 user: Some(self.dir.path().join("config")),
@@ -455,7 +474,7 @@ impl Lab {
     /// host with extensions, reading their catalog and skills.
     pub(crate) fn grants(&self) -> Vec<&'static str> {
         let mut grants = tool_capabilities();
-        if self.host.kind == Kind::Extensions {
+        if self.host.has_extensions() {
             grants.extend(["integration.catalog.read", "integration.skill.read"]);
         }
         grants
@@ -805,7 +824,11 @@ impl Lab {
     }
 
     /// What a call was decided and shown, in terms two stores can share.
-    fn decided(&self, session_id: SessionId, called: Option<(OperationId, Value)>) -> Decided {
+    pub(crate) fn decided(
+        &self,
+        session_id: SessionId,
+        called: Option<(OperationId, Value)>,
+    ) -> Decided {
         let events = self.events(session_id);
         let refusals = |operation: Option<OperationId>| {
             events
@@ -873,13 +896,13 @@ impl Lab {
 
 /// One call's decision and record, comparable across two stores.
 #[derive(Debug, PartialEq, Eq)]
-struct Decided {
-    arguments: Value,
-    status: Option<OperationStatus>,
-    capabilities: Vec<String>,
-    stream: Vec<String>,
-    said: String,
-    refusals: usize,
+pub(crate) struct Decided {
+    pub(crate) arguments: Value,
+    pub(crate) status: Option<OperationStatus>,
+    pub(crate) capabilities: Vec<String>,
+    pub(crate) stream: Vec<String>,
+    pub(crate) said: String,
+    pub(crate) refusals: usize,
 }
 
 pub(crate) fn block_on<T>(future: impl std::future::Future<Output = T>) -> T {
