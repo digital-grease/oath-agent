@@ -388,12 +388,21 @@ class Kernel:
                 )
                 # Its text form is the result; any other representation, a
                 # table's HTML for instance, is a display, sent with the text
-                # form so a client that shows none of the others has it.
+                # form so a client that shows none of the others has it. A
+                # failure to send it is the kernel's, never the code's, as a
+                # `display()`'s is (`display.py`): the code ran, and its
+                # execution ends as it came to, said on standard error.
                 final, self.final = self.final, None
                 if final is not None:
                     format_dict, md_dict = final
-                    if any(media_type != "text/plain" for media_type in format_dict):
-                        self.displays.publish(format_dict, md_dict)
+                    try:
+                        if any(media_type != "text/plain" for media_type in format_dict):
+                            self.displays.publish(format_dict, md_dict)
+                    except Exception as failure:
+                        sys.stderr.write(
+                            "oath: a display could not be sent: %s: %s\n"
+                            % (type(failure).__name__, failure)
+                        )
             return "ok"
         except KeyboardInterrupt:
             return "interrupted"

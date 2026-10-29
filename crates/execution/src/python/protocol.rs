@@ -297,8 +297,11 @@ pub enum DropReason {
     TooLarge,
     /// Past what an execution's displays may hold in all.
     Total,
-    /// A value the kernel could not turn into bytes, such as an image given
-    /// as something other than bytes or base64.
+    /// A representation the kernel could not send: a value it could not
+    /// turn into bytes, such as an image given as something other than
+    /// bytes or base64, or whose bytes the channel cannot carry, such as
+    /// JSON nested past the interpreter's depth; or one whose media type it
+    /// cannot name, holding a lone surrogate, no string, or given twice.
     Unreadable,
 }
 
@@ -310,7 +313,7 @@ impl DropReason {
             Self::MediaType => "a media type a display does not keep",
             Self::TooLarge => "larger than a representation may be",
             Self::Total => "past what an execution's displays may hold",
-            Self::Unreadable => "a value the kernel could not read",
+            Self::Unreadable => "one the kernel could not read",
         }
     }
 }

@@ -260,7 +260,15 @@ async fn the_model_reads_a_line_per_display_inside_the_observation_s_bound() {
     let lab = Lab::new();
     let session_id = ran(&lab, &image_and_table()).await;
     let said = lab.last_execution(session_id);
-    assert!(said.len() <= 2 * 1024 + 4, "{}", said.len());
+    // Inside the bound, and nothing cut by it: the namespace's catalog,
+    // which comes last, is said (the room the lines take is held by `turn`'s
+    // own tests, with much said before them).
+    assert!(
+        said.len() <= 2 * 1024 && !said.ends_with('…'),
+        "{}",
+        said.len()
+    );
+    assert!(said.contains("--- namespace: "), "{said}");
     assert!(said.contains("result: Table(1)"), "{said}");
     let displays = lab.displays(session_id);
     for (_, display) in &displays {

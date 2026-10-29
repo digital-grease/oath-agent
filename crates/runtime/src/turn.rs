@@ -5810,10 +5810,25 @@ fn python_outcome(
     for note in notes {
         let _ = writeln!(said, "{}", bounded(note, 300));
     }
+    // What is kept after everything before the display lines, so nothing
+    // after them cuts them: the evidence line [`with_evidence`] puts ahead of
+    // them all, and, when the code displayed anything, the line naming where
+    // every display line is listed.
+    let listing = if execution.displays.is_empty() {
+        0
+    } else {
+        crate::displays::LISTING_BYTES
+    };
+    let keep = EVIDENCE_LINE_BYTES + listing;
     // What the code's joins read, never cut by a note's bound, in room of
     // its own ahead of the code's error and output.
     let completed = execution.interrupted.is_none();
-    let section = joined_section(artifacts, joined, completed, joined_room(said.len()))?;
+    let section = joined_section(
+        artifacts,
+        joined,
+        completed,
+        joined_room(said.len() + listing),
+    )?;
     said.push_str(&section.text);
 
     let mut stored = section.artifacts.clone();
@@ -5825,25 +5840,49 @@ fn python_outcome(
         stored.push(artifact.id);
         Ok(artifact.id.to_string())
     };
+    // The error, its traceback's end and the value, each within what is
+    // left once what follows them is kept: so the traceback gives way first,
+    // and is whole in an artifact whenever it does.
+    let result_line = execution
+        .result
+        .as_ref()
+        .map(|result| format!("result: {}", bounded(result, PYTHON_RESULT_BYTES)));
+    let after_result = result_line.as_ref().map_or(0, |line| line.len() + 1);
     if let Some((name, message, traceback)) = &execution.error {
-        let _ = writeln!(said, "{name}: {}", bounded(message, 200));
-        if traceback.len() > PYTHON_TRACEBACK_BYTES {
-            let id = store(traceback, ArtifactKind::Report)?;
-            let _ = writeln!(said, "--- traceback, last part (whole in {id}) ---");
-        } else if !traceback.is_empty() {
-            let _ = writeln!(said, "--- traceback ---");
-        }
+        let line = format!("{name}: {}", bounded(message, 200));
+        line_within(&mut said, &line, keep);
         if !traceback.is_empty() {
-            let _ = writeln!(said, "{}", tail(traceback, PYTHON_TRACEBACK_BYTES));
+            let limit = PYTHON_TRACEBACK_BYTES.min(
+                crate::tools::MAX_OBSERVATION_BYTES
+                    .saturating_sub(said.len() + keep + after_result + TRACEBACK_HEADER_BYTES + 1),
+            );
+            let header = if traceback.len() > limit {
+                let id = store(traceback, ArtifactKind::Report)?;
+                format!("--- traceback, last part (whole in {id}) ---")
+            } else {
+                "--- traceback ---".to_owned()
+            };
+            line_within(&mut said, &header, keep + after_result);
+            if limit > 0 {
+                let _ = writeln!(said, "{}", tail(traceback, limit));
+            }
         }
     }
-    if let Some(result) = &execution.result {
-        let _ = writeln!(said, "result: {}", bounded(result, PYTHON_RESULT_BYTES));
+    if let Some(line) = &result_line {
+        line_within(&mut said, line, keep);
     }
     // What it displayed, a line each, after its value and before its output:
     // the model reads a display as this line under every answer so far built.
+    // Its room keeps the evidence line's and, where it can, the start of the
+    // output; and it is never less than the listing's line, which what came
+    // before kept for it.
     let room = crate::displays::DISPLAY_BYTES
-        .min(crate::tools::MAX_OBSERVATION_BYTES.saturating_sub(said.len() + AFTER_DISPLAY_BYTES));
+        .min(
+            crate::tools::MAX_OBSERVATION_BYTES
+                .saturating_sub(said.len() + EVIDENCE_LINE_BYTES + AFTER_DISPLAY_BYTES),
+        )
+        .max(listing)
+        .min(crate::tools::MAX_OBSERVATION_BYTES.saturating_sub(said.len() + EVIDENCE_LINE_BYTES));
     let displayed = crate::displays::section(artifacts, &execution.displays, room)?;
     said.push_str(&displayed.text);
     for (name, text, total, limit, kind) in [
@@ -5947,6 +5986,30 @@ fn python_outcome(
 /// the start of its output and of its namespace's catalog. **Provisional.**
 const AFTER_DISPLAY_BYTES: usize = 300;
 
+/// The most the evidence line [`with_evidence`] puts after an execution's
+/// first line takes: its 300 bytes, the cut's mark and its newline. What
+/// comes before the lines that must not be cut keeps it.
+const EVIDENCE_LINE_BYTES: usize = 300 + "…\n".len();
+
+/// The most a traceback's header line takes, the artifact holding it whole
+/// named. **Provisional**: the line is under eighty bytes.
+const TRACEBACK_HEADER_BYTES: usize = 80;
+
+/// Write `line` and its newline into `said`, cut so that `keep` bytes of
+/// the observation's bound are left after them, and nothing when not even
+/// the cut's mark fits.
+fn line_within(said: &mut String, line: &str, keep: usize) {
+    const MARK: usize = "…\n".len();
+    let room = crate::tools::MAX_OBSERVATION_BYTES.saturating_sub(said.len() + keep);
+    if line.len() < room {
+        said.push_str(line);
+        said.push('\n');
+    } else if room > MARK {
+        said.push_str(&bounded(line, room - MARK));
+        said.push('\n');
+    }
+}
+
 /// The most of an execution's observation the lines naming what its code's
 /// joins read may take.
 ///
@@ -5961,7 +6024,7 @@ const JOINED_BYTES: usize = 1200;
 /// What [`joined_room`] keeps after the lines naming what the code's joins
 /// read: the evidence line, which [`with_evidence`] puts before them, and a
 /// line or two of the code's own error and result. **Provisional.**
-const AFTER_JOINED_BYTES: usize = 301 + 300;
+const AFTER_JOINED_BYTES: usize = EVIDENCE_LINE_BYTES + 300;
 
 /// Room kept for each line that says what did not fit.
 const JOINED_MORE_BYTES: usize = 140;
@@ -6755,6 +6818,186 @@ mod tests {
         );
         assert!(outcome.observation.contains("Boom"));
         assert!(outcome.observation.contains("nothing after it"));
+    }
+
+    /// An artifact store in `dir`, for the tests of an execution's outcome.
+    fn outcome_store(dir: &std::path::Path) -> Arc<dyn oath_store::artifact::ArtifactStore> {
+        let clock: Arc<dyn Clock> = Arc::new(oath_core::time::FixedClock::new(
+            oath_core::time::Timestamp::UNIX_EPOCH,
+            1,
+        ));
+        let db = Arc::new(
+            oath_store::Database::open(oath_store::DatabaseConfig::new(dir.join("state.db")))
+                .unwrap(),
+        );
+        Arc::new(
+            oath_store::artifact::LocalCasArtifactStore::open(dir.join("a"), db, clock).unwrap(),
+        )
+    }
+
+    /// An execution that displayed sixteen times, each display a text form
+    /// alone, and printed `stdout`, its namespace five names.
+    fn displaying(stdout: &str) -> Execution {
+        Execution {
+            status: "ok".into(),
+            interrupted: None,
+            stdout: stdout.to_owned(),
+            stdout_total: stdout.len() as u64,
+            stderr: String::new(),
+            stderr_total: 0,
+            result: None,
+            error: None,
+            catalog: oath_execution::python::protocol::Catalog {
+                entries: (0..5)
+                    .map(|i| oath_execution::python::protocol::CatalogEntry {
+                        name: format!("v{i}"),
+                        type_name: "str".into(),
+                        repr: "w".repeat(80),
+                        durable: true,
+                    })
+                    .collect(),
+                total: 5,
+            },
+            host_calls: 4,
+            displays: oath_execution::python::display::Displays {
+                kept: (0..16)
+                    .map(|index| oath_execution::python::display::Kept {
+                        index,
+                        representations: vec![oath_core::kernel::DisplayRepresentation {
+                            media_type: oath_core::kernel::DisplayMediaType::TextPlain,
+                            size: 7,
+                            artifact_id: oath_core::ids::ArtifactId::generate(),
+                        }],
+                        text: None,
+                    })
+                    .collect(),
+                ..Default::default()
+            },
+        }
+    }
+
+    /// `execution`'s outcome as the model reads it: through
+    /// [`with_evidence`], its calls having returned an agent's inference,
+    /// so the evidence line goes in ahead of everything after the first
+    /// line.
+    fn read_with_weaker_evidence(
+        artifacts: &Arc<dyn oath_store::artifact::ArtifactStore>,
+        execution: &Execution,
+        notes: &[String],
+    ) -> ToolOutcome {
+        let call = oath_inference::contract::ToolCall {
+            call_id: "c".into(),
+            name: "python.execute".into(),
+            arguments: "{}".into(),
+        };
+        let outcome = python_outcome(
+            artifacts,
+            OperationId::generate(),
+            &call,
+            oath_core::ids::KernelId::generate(),
+            execution,
+            notes,
+            &crate::sdk::JoinRead::default(),
+            &std::collections::BTreeSet::new(),
+        )
+        .unwrap();
+        let from: Vec<String> = (0..4)
+            .map(|i| format!("agents.join_{i}_{}", "j".repeat(40)))
+            .collect();
+        let outcome = with_evidence(
+            outcome,
+            (
+                oath_core::authority::EvidenceAuthority::AgentInference,
+                from,
+            ),
+        );
+        assert!(
+            outcome.observation.contains("evidence: AGENT_INFERENCE"),
+            "{}",
+            outcome.observation
+        );
+        outcome
+    }
+
+    #[test]
+    fn the_display_lines_leave_the_output_s_start_and_the_evidence_line_their_room() {
+        // With much said before them, the display lines take only the room that
+        // leaves the evidence line and the start of the output and the catalog,
+        // so a short stdout and the first name survive the observation's bound;
+        // what does not fit is counted and listed in an artifact the
+        // observation names.
+        let dir = tempfile::tempdir().unwrap();
+        let artifacts = outcome_store(dir.path());
+        let mut execution = displaying("MARK\n");
+        execution.result = Some("r".repeat(PYTHON_RESULT_BYTES));
+        let notes = vec!["n".repeat(300); 3];
+        let outcome = read_with_weaker_evidence(&artifacts, &execution, &notes);
+        let observation = &outcome.observation;
+        assert!(
+            observation.len() <= crate::tools::MAX_OBSERVATION_BYTES + "…".len(),
+            "{}",
+            observation.len()
+        );
+        assert!(
+            observation.contains("--- stdout ---\nMARK\n"),
+            "{observation}"
+        );
+        assert!(
+            observation.contains("--- namespace: 5 name(s) ---\n"),
+            "{observation}"
+        );
+        assert!(
+            observation.contains(&format!("v0: str = {}\n", "w".repeat(80))),
+            "{observation}"
+        );
+        let listing = outcome.artifacts.last().expect("the listing");
+        assert!(
+            observation.contains(&format!("every one listed in {listing}\n")),
+            "{observation}"
+        );
+        let shown = observation
+            .lines()
+            .filter(|l| l.starts_with("display "))
+            .count();
+        assert!(shown < 16, "{shown} display lines");
+    }
+
+    #[test]
+    fn an_execution_s_display_listing_is_never_cut_by_what_comes_before_or_the_evidence_line() {
+        // However much the notes, the error, its traceback and the value say,
+        // and with the evidence line put in after them, the line naming where
+        // every display line is listed is read whole, its artifact named; the
+        // traceback gives way, whole in an artifact of its own.
+        let dir = tempfile::tempdir().unwrap();
+        let artifacts = outcome_store(dir.path());
+        let mut execution = displaying("");
+        execution.status = "error".into();
+        execution.error = Some((
+            format!("Error{}", "E".repeat(300)),
+            "m".repeat(1000),
+            "t".repeat(5000),
+        ));
+        execution.result = Some("r".repeat(1000));
+        let notes = vec!["n".repeat(300); 3];
+        let outcome = read_with_weaker_evidence(&artifacts, &execution, &notes);
+        let observation = &outcome.observation;
+        assert!(
+            observation.len() <= crate::tools::MAX_OBSERVATION_BYTES + "…".len(),
+            "{}",
+            observation.len()
+        );
+        let listing = outcome.artifacts.last().expect("the listing");
+        assert!(
+            observation.contains(&format!("every one listed in {listing}\n")),
+            "{observation}"
+        );
+        let traceback = outcome.artifacts.first().expect("the traceback");
+        assert_eq!(
+            String::from_utf8(artifacts.get(*traceback).unwrap()).unwrap(),
+            "t".repeat(5000),
+            "the traceback whole in its artifact"
+        );
+        assert!(observation.contains("ErrorE"), "{observation}");
     }
 
     #[test]

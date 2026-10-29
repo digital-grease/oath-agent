@@ -111,12 +111,25 @@ class Displays:
             index = self._next
             self._next += 1
             frames, kept, dropped = [], [], []
-            for media_type, value in data.items():
-                name = str(media_type)
+            seen = set()
+            # Read as a plain dict, so a subclass's own `items` cannot raise
+            # or change what is read.
+            for media_type, value in dict.items(data):
+                name, readable = _name_of(media_type)
+                # A name the frame cannot carry as UTF-8, one that is no
+                # string, and one given twice are left out as unreadable,
+                # and the rest of the display kept.
+                if not readable or name in seen:
+                    dropped.append((name, "UNREADABLE"))
+                    continue
+                seen.add(name)
                 if name not in KEPT:
                     dropped.append((name, "MEDIA_TYPE"))
                     continue
-                raw = _bytes_of(name, value)
+                try:
+                    raw = _bytes_of(name, value)
+                except Exception:
+                    raw = None
                 if raw is None:
                     dropped.append((name, "UNREADABLE"))
                     continue
@@ -155,42 +168,93 @@ class Displays:
             self._channel.send_all(frames)
 
 
+def _name_of(media_type):
+    """A representation's media type as a frame names it, and whether it can
+    be read: a string the frame can carry as UTF-8 is its own name; one that
+    cannot be, or one that is no string, is named with what could not be
+    written replaced, and is unreadable."""
+    if not isinstance(media_type, str):
+        try:
+            shown = str(media_type)
+        except Exception:
+            shown = "?"
+        return _replaced(shown), False
+    # A plain copy, so a subclass's own comparison cannot pass for a name
+    # it is not.
+    name = str.__str__(media_type)
+    try:
+        name.encode("utf-8")
+    except UnicodeEncodeError:
+        return _replaced(name), False
+    return name, True
+
+
+def _replaced(text):
+    """`text`, its characters UTF-8 cannot carry, lone surrogates, each `?`."""
+    try:
+        return str.__str__(text).encode("utf-8", "replace").decode("utf-8")
+    except Exception:
+        return "?"
+
+
+# The whitespace base64 text may be wrapped with, as `base64.encodebytes`
+# and a notebook's stored outputs wrap it: ASCII's, and nothing else.
+_ASCII_WHITESPACE = b" \t\n\r\x0b\x0c"
+
+
 def _bytes_of(media_type, value):
-    """A representation's bytes, or None for one the kernel cannot read."""
+    """A representation's bytes, or None for one the kernel cannot read:
+one it cannot turn into bytes, or whose bytes the channel cannot carry. It
+raises only for a value whose own methods fail, which its caller counts as
+unreadable too."""
     if isinstance(value, (bytes, bytearray, memoryview)):
         return bytes(value)
     if media_type in _BINARY:
         if isinstance(value, str):
             try:
-                return base64.b64decode(value.encode("ascii"), validate=True)
+                text = str.__str__(value).encode("ascii")
+                # Line breaks are taken out first, and the decode is still
+                # strict, so anything else outside the alphabet is refused.
+                return base64.b64decode(text.translate(None, _ASCII_WHITESPACE), validate=True)
             except (ValueError, UnicodeEncodeError):
                 return None
         return None
     if media_type == "application/json":
+        # Encoded as the channel encodes, so a lone surrogate is unreadable
+        # here rather than a failure to send; and a value nested past the
+        # interpreter's depth is unreadable, not a failure of the kernel.
         try:
-            return json.dumps(value, ensure_ascii=False, allow_nan=False).encode()
-        except (TypeError, ValueError):
+            return json.dumps(value, ensure_ascii=False, allow_nan=False).encode("utf-8")
+        except (TypeError, ValueError, RecursionError):
             return None
     if isinstance(value, str):
-        return value.encode("utf-8", "replace")
+        return str.encode(value, "utf-8", "replace")
     return None
 
 
 def _metadata_of(metadata, media_type):
     """What IPython said of one representation: its entry when the metadata is
     keyed by media type, as an image's width and height are; bounded, and
-    nothing when it cannot be written as JSON."""
-    if not isinstance(metadata, dict):
-        return {}
-    found = metadata.get(media_type)
-    if not isinstance(found, dict):
-        return {}
+    nothing when it cannot be written as JSON.
+
+    Measured in the encoding the channel sends, so what passes here is what
+    is sent, and a value that encoding cannot carry, a lone surrogate or one
+    nested too deep, is no metadata rather than a display lost. What is
+    returned is read back from that encoding, a plain copy, so nothing the
+    code made can change between this check and the send (
+    sweep)."""
     try:
-        if len(json.dumps(found, allow_nan=False)) > _MAX_METADATA_BYTES:
+        if not isinstance(metadata, dict):
             return {}
-    except (TypeError, ValueError):
+        found = dict.get(metadata, media_type)
+        if not isinstance(found, dict):
+            return {}
+        encoded = json.dumps(found, ensure_ascii=False, allow_nan=False).encode("utf-8")
+        if len(encoded) > _MAX_METADATA_BYTES:
+            return {}
+        return json.loads(encoded)
+    except Exception:
         return {}
-    return found
 
 
 def publisher(displays, shell):

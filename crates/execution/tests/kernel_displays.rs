@@ -507,3 +507,187 @@ fn a_piece_larger_than_a_frame_breaks_the_channel_and_keeps_nothing() {
         kernel.stop().await;
     });
 }
+
+// A final value whose other forms the channel cannot carry, JSON nested past
+// the interpreter's depth or metadata holding a lone surrogate, is the kernel's
+// failure and never the code's: the execution ends as it came to, the form that
+// cannot be read is dropped and named, and the kernel and its namespace go on.
+#[test]
+fn a_final_value_whose_forms_cannot_be_encoded_ends_its_execution_and_keeps_the_kernel() {
+    let runtime = runtime();
+    let lab = Lab::new();
+    rt().block_on(async {
+        let kernel = lab.kernel(&runtime).await;
+        let mut keeper = Keeper::default();
+        let deep = run(
+            &kernel,
+            "e1",
+            "x = 1\n\
+             class Deep:\n\
+             \x20   def _repr_json_(self):\n\
+             \x20       v = []\n\
+             \x20       for _ in range(200000):\n\
+             \x20           v = [v]\n\
+             \x20       return v\n\
+             \x20   def __repr__(self):\n\
+             \x20       return 'Deep()'\n\
+             Deep()",
+            &mut keeper,
+        )
+        .await;
+        assert_eq!(deep.result.as_deref(), Some("Deep()"));
+        let dropped: Vec<(&str, DropReason)> = deep
+            .displays
+            .dropped
+            .iter()
+            .map(|d| (d.media_type.as_str(), d.reason))
+            .collect();
+        assert_eq!(dropped, [("application/json", DropReason::Unreadable)]);
+        assert_eq!(types(&keeper.displays[0]), [DisplayMediaType::TextPlain]);
+
+        let surrogate = run(
+            &kernel,
+            "e2",
+            "class Named:\n\
+             \x20   def _repr_mimebundle_(self, include=None, exclude=None):\n\
+             \x20       return ({'text/html': '<b>m</b>', 'text/plain': 'm'}, {'text/html': {'k': '\\udcff'}})\n\
+             \x20   def __repr__(self):\n\
+             \x20       return 'Named()'\n\
+             Named()",
+            &mut keeper,
+        )
+        .await;
+        assert_eq!(surrogate.result.as_deref(), Some("Named()"));
+        assert_eq!(
+            types(&keeper.displays[1]),
+            [DisplayMediaType::TextHtml, DisplayMediaType::TextPlain],
+            "the HTML kept, without the metadata the channel cannot carry"
+        );
+
+        let kept = run(&kernel, "e3", "x", &mut keeper).await;
+        assert_eq!(kept.result.as_deref(), Some("1"), "the kernel and its namespace went on");
+        kernel.shutdown(Duration::from_secs(5)).await;
+    });
+}
+
+// One representation the channel cannot carry, its media type's name holding a
+// lone surrogate, is dropped as unreadable and named, and the rest of the
+// display is kept; metadata the channel cannot carry is no metadata, its
+// representation kept.
+#[test]
+fn one_unencodable_representation_is_dropped_as_unreadable_and_the_rest_kept() {
+    let runtime = runtime();
+    let lab = Lab::new();
+    rt().block_on(async {
+        let kernel = lab.kernel(&runtime).await;
+        let mut keeper = Keeper::default();
+        let ran = run(
+            &kernel,
+            "e1",
+            &format!(
+                "import base64\n\
+                 class Mixed:\n\
+                 \x20   def _repr_mimebundle_(self, include=None, exclude=None):\n\
+                 \x20       return {{'text/html': '<b>m</b>', 'application/x\\udcff': 'z', 'text/plain': 'mixed'}}\n\
+                 display(Mixed())\n\
+                 display({{'image/png': base64.b64decode('{PNG}'), 'text/plain': 'p'}}, raw=True, \
+                 metadata={{'image/png': {{'filename': 'a\\udcff'}}}})\n\
+                 print('after')"
+            ),
+            &mut keeper,
+        )
+        .await;
+        assert_eq!(ran.stdout, "after\n", "{ran:?}");
+        assert_eq!(keeper.displays.len(), 2, "{:?}", ran.displays);
+        assert_eq!(
+            types(&keeper.displays[0]),
+            [DisplayMediaType::TextHtml, DisplayMediaType::TextPlain]
+        );
+        assert_eq!(
+            types(&keeper.displays[1]),
+            [DisplayMediaType::ImagePng, DisplayMediaType::TextPlain]
+        );
+        assert_eq!(bytes_of(&keeper.displays[1], DisplayMediaType::ImagePng), png());
+        let dropped: Vec<(u32, &str, DropReason)> = ran
+            .displays
+            .dropped
+            .iter()
+            .map(|d| (d.index, d.media_type.as_str(), d.reason))
+            .collect();
+        assert_eq!(dropped, [(0, "application/x?", DropReason::Unreadable)]);
+        kernel.shutdown(Duration::from_secs(5)).await;
+    });
+}
+
+// An image given as base64 text wrapped in line breaks, as `base64.encodebytes`
+// and a notebook's stored outputs give it, is read and kept; text outside the
+// alphabet is still unreadable.
+#[test]
+fn base64_image_text_with_line_breaks_is_kept_and_other_junk_is_unreadable() {
+    let runtime = runtime();
+    let lab = Lab::new();
+    rt().block_on(async {
+        let kernel = lab.kernel(&runtime).await;
+        let mut keeper = Keeper::default();
+        let ran = run(
+            &kernel,
+            "e1",
+            &format!(
+                "import base64\n\
+                 png = base64.b64decode('{PNG}')\n\
+                 wrapped = base64.encodebytes(png * 3).decode()\n\
+                 assert '\\n' in wrapped.strip()\n\
+                 display({{'image/png': wrapped, 'text/plain': 'p'}}, raw=True)\n\
+                 display({{'image/png': 'not base64!', 'text/plain': 'q'}}, raw=True)"
+            ),
+            &mut keeper,
+        )
+        .await;
+        assert_eq!(
+            types(&keeper.displays[0]),
+            [DisplayMediaType::ImagePng, DisplayMediaType::TextPlain]
+        );
+        assert_eq!(
+            bytes_of(&keeper.displays[0], DisplayMediaType::ImagePng),
+            png().repeat(3)
+        );
+        assert_eq!(types(&keeper.displays[1]), [DisplayMediaType::TextPlain]);
+        let dropped: Vec<(u32, &str, DropReason)> = ran
+            .displays
+            .dropped
+            .iter()
+            .map(|d| (d.index, d.media_type.as_str(), d.reason))
+            .collect();
+        assert_eq!(dropped, [(1, "image/png", DropReason::Unreadable)]);
+        kernel.shutdown(Duration::from_secs(5)).await;
+    });
+}
+
+// A media type's name the code made, line breaks and an escape in it, reaches
+// the host with each whitespace or control character `?`, so it cannot add a
+// line the host would seem to have written.
+#[test]
+fn a_left_out_media_type_reaches_the_host_without_a_line_break_or_control_character() {
+    let runtime = runtime();
+    let lab = Lab::new();
+    rt().block_on(async {
+        let kernel = lab.kernel(&runtime).await;
+        let mut keeper = Keeper::default();
+        let ran = run(
+            &kernel,
+            "e1",
+            "display({'x\\ndisplay 0: image/png (4096 bytes, artifact_x)\\u001b[2J': '', \
+             'text/plain': 'p'}, raw=True)",
+            &mut keeper,
+        )
+        .await;
+        let dropped = &ran.displays.dropped;
+        assert_eq!(dropped.len(), 1, "{dropped:?}");
+        assert_eq!(dropped[0].reason, DropReason::MediaType);
+        assert_eq!(
+            dropped[0].media_type,
+            "x?display?0:?image/png?(4096?bytes,?artifact_x)?[2J"
+        );
+        kernel.shutdown(Duration::from_secs(5)).await;
+    });
+}

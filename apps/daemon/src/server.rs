@@ -2764,15 +2764,11 @@ fn bounded(id: &str, response: &Response) -> ResponseEnvelope {
     }
 }
 
-/// The first line or so of a text artifact, for a client that will not fetch it.
-///
-/// Falls back to naming the type and size, which is all there is to say about
-/// something that is not text.
 /// A slice of `artifact`'s bytes, as `artifact.get`'s `byte_range` answers
-/// it: at most [`oath_protocol::command::ArtifactBytes::MAX_LENGTH`] bytes, none
-/// past its end, so an offset at or past the end answers an empty slice; base64.
-/// Bounded by the host, as a line range is: a caller-chosen length is not a
-/// caller-chosen response size.
+/// it: at most [`oath_protocol::command::ArtifactBytes::MAX_LENGTH`] bytes,
+/// none past its end, so an offset at or past the end answers an empty slice;
+/// base64. Bounded by the host, as a line range is: a caller-chosen length is
+/// not a caller-chosen response size.
 fn artifact_bytes(
     artifacts: &dyn ArtifactStore,
     artifact: &oath_core::artifact::Artifact,
@@ -2795,6 +2791,10 @@ fn artifact_bytes(
     })
 }
 
+/// The first line or so of a text artifact, for a client that will not fetch it.
+///
+/// Falls back to naming the type and size, which is all there is to say about
+/// something that is not text.
 fn preview_of(artifacts: &dyn ArtifactStore, artifact: &oath_core::artifact::Artifact) -> String {
     let readable = artifact.mime_type.starts_with("text/")
         || artifact.mime_type == "application/json"
