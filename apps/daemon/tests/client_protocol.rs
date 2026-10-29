@@ -132,6 +132,23 @@ async fn a_declared_but_unserved_method_is_not_implemented_rather_than_unknown()
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_kernel_restart_is_declared_and_not_served_until_its_unit() {
+    // The method's name is settled in the milestone's, so a client probing for
+    // it is told it exists and is not yet served, rather than that it is
+    // unknown; a shape.
+    let harness = Harness::start().await;
+    let response = harness.raw_call("kernel.restart", 1).await;
+    let error = response.error.expect("an unserved method is an error");
+    assert_eq!(error.code, ProtocolErrorCode::NotImplemented);
+    assert!(
+        error.message.contains("kernel.restart"),
+        "{}",
+        error.message
+    );
+    harness.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_connection_that_skipped_the_handshake_is_not_served() {
     // Every connection negotiates. Echoing a major on each frame is not
     // negotiation — it never establishes the minor and never exchanges

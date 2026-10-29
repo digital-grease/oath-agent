@@ -3,7 +3,8 @@
 //! Owns `python_kernels`, `kernel_snapshots` and `kernel_snapshot_variables`. A
 //! kernel is inserted by `kernel.started` and ended by `kernel.ended`; a
 //! snapshot is inserted by `kernel.snapshot.created`; a restore stamps its
-//! kernel by `kernel.restored`. Each in the same commit as its event.
+//! kernel by `kernel.restored`; `kernel_namespace_discards`, a discard inserted
+//! by `kernel.namespace.discarded`. Each in the same commit as its event.
 //!
 //! At most one kernel of a session runs, and the table's partial unique index
 //! is what makes it so: two hosts starting a kernel for one session at once
@@ -13,10 +14,11 @@ use rusqlite::{Connection, Transaction, params};
 
 use oath_core::Timestamp;
 use oath_core::ids::{
-    AgentId, ArtifactId, KernelId, KernelSnapshotId, ProcessId, SessionId, WorkspaceId,
+    AgentId, ArtifactId, KernelId, KernelSnapshotId, PrincipalId, ProcessId, SessionId, WorkspaceId,
 };
 use oath_core::kernel::{
-    KernelEndReason, KernelSnapshot, KernelStatus, PythonKernel, SkipReason, SkippedVariable,
+    KernelEndReason, KernelNamespaceDiscard, KernelSnapshot, KernelStatus, PythonKernel,
+    SkipReason, SkippedVariable,
 };
 
 use super::{
@@ -371,6 +373,16 @@ pub fn starting_snapshot_for_session(
     if let Some(own) = latest_snapshot_for_session(connection, session_id)? {
         return Ok(Some(own));
     }
+    inherited_snapshot_for_session(connection, session_id)
+}
+
+/// The save a fork started from: the one its parent's checkpoint at the
+/// fork's cut names, which a fork of a fork names in turn. `None` for a
+/// session forked from nothing, or from a checkpoint that names no save.
+fn inherited_snapshot_for_session(
+    connection: &Connection,
+    session_id: SessionId,
+) -> StoreResult<Option<KernelSnapshot>> {
     let Some(session) = super::session::get(connection, session_id)? else {
         return Ok(None);
     };
@@ -388,6 +400,99 @@ pub fn starting_snapshot_for_session(
         Some(artifact_id) => snapshot_for_artifact(connection, artifact_id),
         None => Ok(None),
     }
+}
+
+// --------------------------------------------------------------------------------
+// Discards
+// --------------------------------------------------------------------------------
+
+const DISCARD_TABLE: &str = "kernel_namespace_discards";
+const DISCARD_ENTITY: &str = "kernel namespace discard";
+
+/// Record that `by` set `session_id`'s saved namespace aside at
+/// `snapshot_id`, its latest save. Commits with `kernel.namespace.discarded`.
+///
+/// # Errors
+///
+/// Returns [`StoreError::NotFound`] for an unknown snapshot,
+/// [`StoreError::Domain`] for a save that is neither the session's own nor
+/// the one its fork started from, [`StoreError::AlreadyExists`] for a save
+/// already set aside, and [`StoreError::MissingReference`] for an unknown
+/// session or principal.
+pub(crate) fn discard(
+    tx: &Transaction<'_>,
+    session_id: SessionId,
+    snapshot_id: KernelSnapshotId,
+    by: PrincipalId,
+    now: Timestamp,
+) -> StoreResult<()> {
+    let snapshot = get_snapshot(tx, snapshot_id)?.ok_or_else(|| StoreError::NotFound {
+        entity: SNAPSHOT_ENTITY,
+        id: snapshot_id.to_string(),
+    })?;
+    if snapshot.session_id != session_id
+        && inherited_snapshot_for_session(tx, session_id)?
+            .is_none_or(|inherited| inherited.id != snapshot.id)
+    {
+        return Err(StoreError::Domain(oath_core::DomainError::Malformed {
+            field: "KernelNamespaceDiscard.snapshot_id",
+            reason: "a discard names a save of its own session, or the save its fork started from",
+        }));
+    }
+    tx.execute(
+        "INSERT INTO kernel_namespace_discards (session_id, snapshot_id, discarded_by, discarded_at)
+         VALUES (?1, ?2, ?3, ?4)",
+        params![
+            session_id.to_string(),
+            snapshot_id.to_string(),
+            by.to_string(),
+            now.to_rfc3339(),
+        ],
+    )
+    .map(|_| ())
+    .map_err(|e| classify_insert_error(DISCARD_ENTITY, format!("{session_id}/{snapshot_id}"), e))
+}
+
+/// The session's latest discard, if a person ever set its namespace aside.
+///
+/// # Errors
+///
+/// Returns [`StoreError::CorruptRow`] if a stored value cannot be decoded.
+pub fn latest_discard_for_session(
+    connection: &Connection,
+    session_id: SessionId,
+) -> StoreResult<Option<KernelNamespaceDiscard>> {
+    let mut statement = connection.prepare(
+        "SELECT session_id, snapshot_id, discarded_by, discarded_at
+         FROM kernel_namespace_discards WHERE session_id = ?1
+         ORDER BY discarded_at DESC, rowid DESC LIMIT 1",
+    )?;
+    let mut rows = statement.query([session_id.to_string()])?;
+    let Some(row) = rows.next()? else {
+        return Ok(None);
+    };
+    Ok(Some(KernelNamespaceDiscard {
+        session_id: id_from_sql::<SessionId>(
+            DISCARD_TABLE,
+            "session_id",
+            &column::<String>(row, 0)?,
+        )?,
+        snapshot_id: id_from_sql::<KernelSnapshotId>(
+            DISCARD_TABLE,
+            "snapshot_id",
+            &column::<String>(row, 1)?,
+        )?,
+        discarded_by: id_from_sql::<PrincipalId>(
+            DISCARD_TABLE,
+            "discarded_by",
+            &column::<String>(row, 2)?,
+        )?,
+        discarded_at: timestamp_from_sql(
+            DISCARD_TABLE,
+            "discarded_at",
+            &column::<String>(row, 3)?,
+        )?,
+    }))
 }
 
 fn snapshot_from_row(

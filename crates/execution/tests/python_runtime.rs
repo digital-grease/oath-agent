@@ -215,7 +215,10 @@ fn the_kernel_announces_itself_from_inside_the_sandbox() {
     assert_eq!(code, Some(0), "{stdout}");
     let hello: serde_json::Value = serde_json::from_str(stdout.lines().next().unwrap()).unwrap();
     assert_eq!(hello["type"], "hello");
-    assert_eq!(hello["protocol"], "1.0");
+    assert_eq!(
+        hello["protocol"],
+        oath_execution::python::protocol::PROTOCOL_VERSION
+    );
     assert_eq!(hello["runtime_version"], runtime.version);
     assert_eq!(
         hello["package_fingerprint"],

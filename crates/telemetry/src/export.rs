@@ -534,6 +534,20 @@ fn attributes_of(payload: &DomainEvent) -> Vec<(&'static str, String)> {
             put("reason", Some(e.reason.clone()));
         }
         DomainEvent::ExtensionPluginStopped(e) => put("reason", Some(e.reason.clone())),
+        // Why a kernel ended, `REQUESTED` among the reasons, and what kinds of
+        // thing an execution displayed; never the display's text or its bytes,
+        // which are a body.
+        DomainEvent::KernelEnded(e) => put("reason", word(&e.reason)),
+        DomainEvent::KernelDisplayProduced(e) => put(
+            "media_types",
+            Some(
+                e.representations
+                    .iter()
+                    .map(|r| r.media_type.as_str())
+                    .collect::<Vec<_>>()
+                    .join(","),
+            ),
+        ),
         _ => {}
     }
     out
@@ -732,6 +746,52 @@ mod tests {
         assert!(
             archived(oath_core::session::SessionStatus::Completed).is_none(),
             "a closed session's span ended with its close"
+        );
+    }
+
+    // A kernel's ending says why, and a display what kinds of thing it holds,
+    // at SAFE; neither its text nor its artifacts' content is ever exported.
+    #[test]
+    fn a_kernel_s_ending_and_a_display_add_named_fields_and_never_the_display() {
+        use oath_core::kernel::{DisplayMediaType, DisplayRepresentation};
+        let ended = envelope(
+            DomainEvent::KernelEnded(oath_core::event::KernelEnded::requested(
+                oath_core::ids::KernelId::generate(),
+                PrincipalId::generate(),
+            )),
+            Sensitivity::Normal,
+        );
+        let record = project_event(&ended, ExportVisibility::Safe, &NoLookup);
+        assert_eq!(record.attributes["reason"], "REQUESTED");
+        let display = envelope(
+            DomainEvent::KernelDisplayProduced(oath_core::event::KernelDisplayProduced::new(
+                oath_core::ids::KernelId::generate(),
+                OperationId::generate(),
+                0,
+                vec![
+                    DisplayRepresentation {
+                        media_type: DisplayMediaType::TextHtml,
+                        size: 30,
+                        artifact_id: oath_core::ids::ArtifactId::generate(),
+                    },
+                    DisplayRepresentation {
+                        media_type: DisplayMediaType::TextPlain,
+                        size: 20,
+                        artifact_id: oath_core::ids::ArtifactId::generate(),
+                    },
+                ],
+                Some("account 4711 balance 98.20"),
+            )),
+            Sensitivity::Normal,
+        );
+        let record = project_event(&display, ExportVisibility::Safe, &NoLookup);
+        assert_eq!(record.attributes["media_types"], "text/html,text/plain");
+        let text = serde_json::to_string(&record).unwrap();
+        assert!(!text.contains("4711"), "{text}");
+        assert!(
+            project_event(&display, ExportVisibility::Metadata, &NoLookup)
+                .attributes
+                .is_empty()
         );
     }
 

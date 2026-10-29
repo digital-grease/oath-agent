@@ -435,6 +435,10 @@ impl Kernel {
                         .await?;
                     }
                 }
+                // Protocol 1.1's display frames are the kernel's to send;
+                // assembling and keeping a display is. Until then no kernel this
+                // host ships sends one, and one that arrives is not kept.
+                FromKernel::DisplayChunk { .. } | FromKernel::DisplayData { .. } => {}
                 FromKernel::ProtocolError { detail } => {
                     return Err(KernelError::Protocol(detail));
                 }
@@ -560,7 +564,9 @@ impl Kernel {
                 | FromKernel::ExecutionStarted { .. }
                 | FromKernel::ExecutionResult { .. }
                 | FromKernel::ExecutionError { .. }
-                | FromKernel::ExecutionCompleted { .. } => {}
+                | FromKernel::ExecutionCompleted { .. }
+                | FromKernel::DisplayChunk { .. }
+                | FromKernel::DisplayData { .. } => {}
                 // A thread an execution left running: no execution is
                 // running, so nothing is done for it.
                 FromKernel::HostCall { call_id, .. } => {

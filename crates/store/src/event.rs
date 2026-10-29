@@ -580,6 +580,17 @@ pub enum StateMutation {
         /// The save it was restored from.
         snapshot_id: oath_core::ids::KernelSnapshotId,
     },
+    /// Set a session's saved namespace aside at its latest save, so the
+    /// next kernel restores nothing saved at or before it. Commits with
+    /// `kernel.namespace.discarded`.
+    DiscardKernelNamespace {
+        /// Whose namespace.
+        session_id: oath_core::ids::SessionId,
+        /// The latest save, which is set aside with every one before it.
+        snapshot_id: oath_core::ids::KernelSnapshotId,
+        /// Who asked.
+        discarded_by: oath_core::ids::PrincipalId,
+    },
     /// Stop a running turn to wait. Commits with `turn.waiting`.
     ///
     /// Refused unless the turn is `RUNNING`. Not an ending: the turn keeps no
@@ -1658,6 +1669,11 @@ fn apply_mutation(
             kernel_id,
             snapshot_id,
         } => kernel::restore(tx, *kernel_id, *snapshot_id)?,
+        StateMutation::DiscardKernelNamespace {
+            session_id,
+            snapshot_id,
+            discarded_by,
+        } => kernel::discard(tx, *session_id, *snapshot_id, *discarded_by, now)?,
         StateMutation::InsertContextDemand(d) => inference::insert_demand(tx, d)?,
         StateMutation::InsertRouteDecision(r) => inference::insert_route(tx, r)?,
         StateMutation::InsertContextManifest(m) => inference::insert_manifest(tx, m)?,

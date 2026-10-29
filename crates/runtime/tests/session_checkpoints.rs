@@ -808,10 +808,10 @@ fn record_a_kernel_save(lab: &Lab, session_id: SessionId) -> oath_core::ids::Art
         vec![StateMutation::InsertKernelSnapshot(Box::new(save.clone()))],
     );
     commit(
-        DomainEvent::KernelEnded(oath_core::event::KernelEnded {
-            kernel_id: kernel.id,
-            reason: KernelEndReason::Shutdown,
-        }),
+        DomainEvent::KernelEnded(oath_core::event::KernelEnded::new(
+            kernel.id,
+            KernelEndReason::Shutdown,
+        )),
         vec![StateMutation::EndKernel {
             kernel_id: kernel.id,
             reason: KernelEndReason::Shutdown,

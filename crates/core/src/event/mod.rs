@@ -62,6 +62,7 @@ pub use payload::{
     MemoryScopeQuestionRaised, MemoryScopeQuestionWithdrawn, MemorySuperseded, MemoryVerified,
     RecallChannel, RecallPath, SessionClosed,
 };
+pub use payload::{KernelDisplayProduced, KernelNamespaceDiscarded};
 pub use payload::{
     PersonQuestionAnswered, PersonQuestionAsked, PersonQuestionWithdrawn, RuntimeCheckpointCreated,
     SessionArchived, SessionDeleted, SessionPaused, SessionResumed, SessionUnarchived,

@@ -218,6 +218,11 @@ pub enum ArtifactKind {
     AgentReport,
     /// A persisted search or retrieval result set.
     ResultSet,
+    /// One representation of what a Python execution displayed, an image,
+    /// HTML or a text form among them, named by `kernel.display.produced`. The
+    /// code's output, which the model wrote: untrusted, and rendered by a
+    /// client only with scripts and the network off.
+    Display,
     /// Arbitrary bytes not otherwise classified.
     Blob,
 }

@@ -3,15 +3,16 @@
 //! A kernel is recorded once it announced itself and ends once; a session runs
 //! at most one; a snapshot keeps every name it saved and skipped, in order;
 //! the latest save of a session is the one a restore reads, and a kernel is
-//! restored only from its own session's save.
+//! restored only from its own session's save; and a person's discard sets a
+//! session's saves aside without deleting any.
 
 use crate::common;
 
 use common::{Bootstrap, Harness};
 use oath_core::artifact::{ArtifactKind, ContentDigest, DigestAlgorithm};
 use oath_core::event::{
-    DomainEvent, KernelEnded, KernelRestored, KernelSnapshotCreated, KernelStarted, NewEvent,
-    ProcessStarted, StreamRef,
+    DomainEvent, KernelEnded, KernelNamespaceDiscarded, KernelRestored, KernelSnapshotCreated,
+    KernelStarted, NewEvent, ProcessStarted, StreamRef,
 };
 use oath_core::ids::{ArtifactId, KernelId, WorkspaceId};
 use oath_core::kernel::{
@@ -155,10 +156,7 @@ fn end(
     commit(
         h,
         b,
-        DomainEvent::KernelEnded(KernelEnded {
-            kernel_id: id,
-            reason,
-        }),
+        DomainEvent::KernelEnded(KernelEnded::new(id, reason)),
         vec![StateMutation::EndKernel {
             kernel_id: id,
             reason,
@@ -369,4 +367,131 @@ fn a_kernel_is_restored_once_and_only_from_its_own_sessions_save() {
         restore(stranger.id, saved.id).unwrap_err(),
         StoreError::Domain(_)
     ));
+}
+
+#[test]
+fn a_kernel_ends_requested_and_a_discard_sets_saves_aside_keeping_them() {
+    // Migration 0034: a person's restart ends a kernel `REQUESTED`; a clean one
+    // names the session's latest save, which stays stored with every save
+    // before it; the same save is set aside once; and a save of another session
+    // is never named.
+    let h = Harness::new();
+    let b = h.bootstrap();
+    let k = kernel_for(&h, &b);
+    start(&h, &b, &k).unwrap();
+    let older = snapshot(&h, &b, &k, &["a"]);
+    save(&h, &b, &older).unwrap();
+    let latest = snapshot(&h, &b, &k, &["a", "b"]);
+    save(&h, &b, &latest).unwrap();
+    commit(
+        &h,
+        &b,
+        DomainEvent::KernelEnded(KernelEnded::requested(k.id, b.principal_id)),
+        vec![StateMutation::EndKernel {
+            kernel_id: k.id,
+            reason: KernelEndReason::Requested,
+        }],
+    )
+    .unwrap();
+    assert_eq!(
+        kernel::get(&h.db.reader().unwrap(), k.id)
+            .unwrap()
+            .unwrap()
+            .end_reason,
+        Some(KernelEndReason::Requested)
+    );
+
+    let discard = |snapshot_id| {
+        commit(
+            &h,
+            &b,
+            DomainEvent::KernelNamespaceDiscarded(KernelNamespaceDiscarded {
+                session_id: b.session_id,
+                snapshot_id,
+                discarded_by: b.principal_id,
+            }),
+            vec![StateMutation::DiscardKernelNamespace {
+                session_id: b.session_id,
+                snapshot_id,
+                discarded_by: b.principal_id,
+            }],
+        )
+    };
+    assert_eq!(
+        kernel::latest_discard_for_session(&h.db.reader().unwrap(), b.session_id).unwrap(),
+        None
+    );
+    discard(latest.id).unwrap();
+    let reader = h.db.reader().unwrap();
+    let recorded = kernel::latest_discard_for_session(&reader, b.session_id)
+        .unwrap()
+        .expect("the discard is recorded");
+    assert_eq!(recorded.snapshot_id, latest.id);
+    assert_eq!(recorded.discarded_by, b.principal_id);
+    assert_eq!(
+        kernel::get_snapshot(&reader, older.id).unwrap(),
+        Some(older.clone()),
+        "nothing is deleted"
+    );
+    assert_eq!(
+        kernel::latest_snapshot_for_session(&reader, b.session_id).unwrap(),
+        Some(latest.clone())
+    );
+    drop(reader);
+    assert!(matches!(
+        discard(latest.id).unwrap_err(),
+        StoreError::AlreadyExists { .. }
+    ));
+    assert!(matches!(
+        discard(h.world.next_id()).unwrap_err(),
+        StoreError::NotFound { .. }
+    ));
+
+    // Another session's save is not this session's to set aside.
+    let other_session: oath_core::ids::SessionId = h.world.next_id();
+    let now = h.now();
+    commit(
+        &h,
+        &b,
+        DomainEvent::SessionCreated(oath_core::event::SessionCreated {
+            session_id: other_session,
+            principal_id: b.principal_id,
+            parent_session_id: None,
+            fork_cursor: None,
+        }),
+        vec![StateMutation::InsertSession(Box::new(
+            oath_core::session::Session {
+                archived_from: None,
+                id: other_session,
+                principal_id: b.principal_id,
+                root_agent_id: None,
+                status: oath_core::session::SessionStatus::Created,
+                lifecycle: oath_core::session::SessionLifecycle::HostOwned,
+                parent_session_id: None,
+                fork_cursor: None,
+                current_task_id: None,
+                active_worker_id: None,
+                created_at: now,
+                updated_at: now,
+                version: 1,
+                route_pin: None,
+            },
+        ))],
+    )
+    .unwrap();
+    let foreign = commit(
+        &h,
+        &b,
+        DomainEvent::KernelNamespaceDiscarded(KernelNamespaceDiscarded {
+            session_id: other_session,
+            snapshot_id: older.id,
+            discarded_by: b.principal_id,
+        }),
+        vec![StateMutation::DiscardKernelNamespace {
+            session_id: other_session,
+            snapshot_id: older.id,
+            discarded_by: b.principal_id,
+        }],
+    );
+    assert!(matches!(foreign.unwrap_err(), StoreError::Domain(_)));
 }

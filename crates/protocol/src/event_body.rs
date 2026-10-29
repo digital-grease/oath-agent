@@ -285,6 +285,30 @@ pub fn body(event: &DomainEvent) -> Option<Value> {
         DomainEvent::PersonQuestionWithdrawn(withdrawn) => Some(json!({
             "question_id": withdrawn.question_id,
         })),
+        // What an execution displayed: the operation it is, which display, each
+        // representation's media type, size and artifact, and the plain-text
+        // form as the event bounds it. Not the kernel, whose identity is the
+        // host's and whose other events are withheld. The media type is closed
+        // list, the same strings on the wire as in the ledger.
+        DomainEvent::KernelDisplayProduced(display) => {
+            let mut body = json!({
+                "operation_id": display.operation_id,
+                "index": display.index,
+                "representations": display
+                    .representations
+                    .iter()
+                    .map(|r| json!({
+                        "media_type": r.media_type.as_str(),
+                        "size": r.size,
+                        "artifact_id": r.artifact_id,
+                    }))
+                    .collect::<Vec<_>>(),
+            });
+            if let Some(text) = &display.text {
+                body["text"] = json!(text);
+            }
+            Some(body)
+        }
         // Identities only: what the person is asked, and the words they asked
         // to have remembered, are in the snapshot and never in a frame, which a
         // forget could not reach.

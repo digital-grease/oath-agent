@@ -228,6 +228,13 @@ pub enum Method {
     /// names them.
     #[serde(rename = "model.list")]
     ModelList,
+
+    /// Restart a session's Python kernel, saving its namespace first, or
+    /// setting it aside when the person asks for a clean one: the session's
+    /// person's act. Declared and answered `NOT_IMPLEMENTED` until its fourth
+    /// gives it a shape.
+    #[serde(rename = "kernel.restart")]
+    KernelRestart,
 }
 
 impl Method {
@@ -283,6 +290,7 @@ impl Method {
             Self::ApprovalPresent => "approval.present",
             Self::SessionOfferServers => "session.offer_servers",
             Self::ModelList => "model.list",
+            Self::KernelRestart => "kernel.restart",
         }
     }
 
@@ -338,6 +346,7 @@ impl Method {
             Self::ApprovalPresent,
             Self::SessionOfferServers,
             Self::ModelList,
+            Self::KernelRestart,
         ]
     }
 

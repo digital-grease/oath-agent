@@ -301,7 +301,30 @@ fn samples() -> Vec<DomainEvent> {
         DomainEvent::PersonQuestionWithdrawn(oath_core::event::PersonQuestionWithdrawn {
             question_id: oath_core::ids::PersonQuestionId::generate(),
         }),
+        DomainEvent::KernelDisplayProduced(display()),
     ]
+}
+
+/// A display of an image and its text form.
+fn display() -> oath_core::event::KernelDisplayProduced {
+    oath_core::event::KernelDisplayProduced::new(
+        oath_core::ids::KernelId::generate(),
+        OperationId::generate(),
+        1,
+        vec![
+            oath_core::kernel::DisplayRepresentation {
+                media_type: oath_core::kernel::DisplayMediaType::ImagePng,
+                size: 4_096,
+                artifact_id: oath_core::ids::ArtifactId::generate(),
+            },
+            oath_core::kernel::DisplayRepresentation {
+                media_type: oath_core::kernel::DisplayMediaType::TextPlain,
+                size: 34,
+                artifact_id: oath_core::ids::ArtifactId::generate(),
+            },
+        ],
+        Some("<Figure size 640x480 with 1 Axes>"),
+    )
 }
 
 /// The known names the generated event-frame schema publishes for a frame's name.
@@ -495,4 +518,57 @@ fn a_runtime_checkpoint_is_withheld() {
     });
     assert_eq!(public_name(&event), None);
     assert!(WITHHELD.contains(&event.type_name()));
+}
+
+#[test]
+fn a_display_s_frame_names_its_artifacts_and_not_its_kernel() {
+    // A client is told which execution displayed what, each representation's
+    // media type, size and artifact to fetch, and the text form; the kernel's
+    // identity is the host's, its other events withheld.
+    let display = display();
+    let body = oath_protocol::event_body(&DomainEvent::KernelDisplayProduced(display.clone()))
+        .expect("exposed");
+    assert_eq!(
+        body,
+        serde_json::json!({
+            "operation_id": display.operation_id,
+            "index": 1,
+            "representations": [
+                {
+                    "media_type": "image/png",
+                    "size": 4_096,
+                    "artifact_id": display.representations[0].artifact_id,
+                },
+                {
+                    "media_type": "text/plain",
+                    "size": 34,
+                    "artifact_id": display.representations[1].artifact_id,
+                },
+            ],
+            "text": "<Figure size 640x480 with 1 Axes>",
+        })
+    );
+    assert!(body.get("kernel_id").is_none());
+}
+
+#[test]
+fn a_namespace_discard_is_withheld_as_the_kernel_s_life_is() {
+    // Of the kernel's events only a display is exposed; a discard is the host's
+    // account of a restart, which a client sees in the method's answer.
+    let event = DomainEvent::KernelNamespaceDiscarded(oath_core::event::KernelNamespaceDiscarded {
+        session_id: SessionId::generate(),
+        snapshot_id: oath_core::ids::KernelSnapshotId::generate(),
+        discarded_by: PrincipalId::generate(),
+    });
+    assert_eq!(public_name(&event), None);
+    assert!(WITHHELD.contains(&event.type_name()));
+    let ended = DomainEvent::KernelEnded(oath_core::event::KernelEnded::requested(
+        oath_core::ids::KernelId::generate(),
+        PrincipalId::generate(),
+    ));
+    assert_eq!(
+        public_name(&ended),
+        None,
+        "a restart's ending stays withheld"
+    );
 }

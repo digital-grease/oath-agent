@@ -132,7 +132,8 @@
         "session.deleted",
         "session.question.asked",
         "session.question.answered",
-        "session.question.withdrawn"
+        "session.question.withdrawn",
+        "kernel.display.produced"
       ]
     },
     "SessionId": {

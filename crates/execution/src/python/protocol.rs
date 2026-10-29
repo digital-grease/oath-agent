@@ -11,7 +11,10 @@ use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _};
 
 /// The protocol version this host speaks. A kernel announcing another major
 /// version is refused.
-pub const PROTOCOL_VERSION: &str = "1.0";
+///
+/// 1.1, which adds `display_chunk` and `display_data`: a minor version, since a
+/// 1.0 kernel, which sends neither, still speaks it.
+pub const PROTOCOL_VERSION: &str = "1.1";
 
 /// The largest frame either side sends, as the client protocol's.
 pub const MAX_FRAME_BYTES: usize = 1024 * 1024;
@@ -218,11 +221,46 @@ pub enum FromKernel {
         /// none of it.
         traceback: String,
     },
+    /// Part of one representation of something an execution displayed, in
+    /// order (protocol 1.1). A representation larger than a frame travels in
+    /// pieces, as a save does.
+    DisplayChunk {
+        /// The execution that displayed it.
+        execution_id: String,
+        /// Which display of the execution, from zero.
+        index: u32,
+        /// Which of its representations this piece is part of.
+        media_type: String,
+        /// The next piece of the representation's bytes, base64.
+        data: String,
+    },
+    /// A display is whole: its representations' pieces have all been sent
+    /// (protocol 1.1).
+    DisplayData {
+        /// The execution that displayed it.
+        execution_id: String,
+        /// Which display of the execution, from zero.
+        index: u32,
+        /// Each representation sent, in the order the kernel gave them.
+        representations: Vec<WireRepresentation>,
+    },
     /// The kernel did not understand a message.
     ProtocolError {
         /// What it said.
         detail: String,
     },
+}
+
+/// One representation of a display, as the kernel names it in
+/// `display_data`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WireRepresentation {
+    /// Its media type, as IPython gave it. One the host does not keep is
+    /// dropped and named in the result.
+    pub media_type: String,
+    /// The metadata IPython gave it, such as an image's width and height.
+    #[serde(default)]
+    pub metadata: serde_json::Map<String, serde_json::Value>,
 }
 
 /// A skipped or dropped variable, as the kernel reports it.
@@ -392,7 +430,7 @@ mod tests {
         .unwrap();
         assert_eq!(restore["valid_handles"][0][0], "process");
         let hello: FromKernel = serde_json::from_str(
-            r#"{"type":"hello","protocol":"1.0","runtime_version":"3.13.15","package_fingerprint":"x"}"#,
+            r#"{"type":"hello","protocol":"1.1","runtime_version":"3.13.15","package_fingerprint":"x"}"#,
         )
         .unwrap();
         assert!(matches!(hello, FromKernel::Hello { .. }));
@@ -409,6 +447,33 @@ mod tests {
             serde_json::from_str::<FromKernel>(r#"{"type":"something_else"}"#).is_err(),
             "an unknown message is an error, not ignored"
         );
+    }
+
+    #[test]
+    fn a_display_travels_as_pieces_then_the_whole_it_completes() {
+        // Protocol 1.1: a representation's bytes in pieces, then the display
+        // naming each representation and the metadata IPython gave.
+        let chunk: FromKernel = serde_json::from_str(
+            r#"{"type":"display_chunk","execution_id":"e","index":0,
+                "media_type":"image/png","data":"iVBORw0KGgo="}"#,
+        )
+        .unwrap();
+        assert!(matches!(chunk, FromKernel::DisplayChunk { index: 0, .. }));
+        let whole: FromKernel = serde_json::from_str(
+            r#"{"type":"display_data","execution_id":"e","index":0,
+                "representations":[{"media_type":"image/png","metadata":{"width":640}},
+                                   {"media_type":"text/plain"}]}"#,
+        )
+        .unwrap();
+        let FromKernel::DisplayData {
+            representations, ..
+        } = whole
+        else {
+            panic!()
+        };
+        assert_eq!(representations[0].metadata["width"], 640);
+        assert!(representations[1].metadata.is_empty());
+        assert_eq!(super::PROTOCOL_VERSION, "1.1");
     }
 
     #[test]

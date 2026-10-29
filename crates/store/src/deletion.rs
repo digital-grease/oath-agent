@@ -1044,7 +1044,14 @@ fn remove_records(tx: &Connection, plan: &Plan, removed: &mut DeletedRecords) ->
             OR task_id IN (SELECT value FROM json_each(?3))",
         params![plan.session, j(&plan.agents), j(&plan.tasks)],
     )?);
-    // Kernels and their saves.
+    // Kernels and their saves, and the discards that set its saves aside: the
+    // session's own, and any naming a save that goes, which only the session's
+    // own can, since a session with forks is not deleted.
+    tx.execute(
+        "DELETE FROM kernel_namespace_discards
+         WHERE session_id = ?1 OR snapshot_id IN (SELECT value FROM json_each(?2))",
+        params![plan.session, j(&plan.kernel_saves)],
+    )?;
     delete(
         "DELETE FROM kernel_snapshot_variables
          WHERE snapshot_id IN (SELECT value FROM json_each(?1))",

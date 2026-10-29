@@ -2285,6 +2285,40 @@ pub struct KernelEnded {
     pub kernel_id: KernelId,
     /// Why.
     pub reason: KernelEndReason,
+    /// Who asked for the restart: present exactly when `reason` is
+    /// `REQUESTED`, so a restart is recorded with who asked. Additive, and
+    /// absent on every other ending.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requested_by: Option<PrincipalId>,
+}
+
+impl KernelEnded {
+    /// A kernel ended for `reason`, which no person asked for.
+    #[must_use]
+    pub const fn new(kernel_id: KernelId, reason: KernelEndReason) -> Self {
+        Self {
+            kernel_id,
+            reason,
+            requested_by: None,
+        }
+    }
+
+    /// A kernel ended `REQUESTED`, because `by` asked for it to be
+    /// restarted.
+    #[must_use]
+    pub const fn requested(kernel_id: KernelId, by: PrincipalId) -> Self {
+        Self {
+            kernel_id,
+            reason: KernelEndReason::Requested,
+            requested_by: Some(by),
+        }
+    }
+
+    /// Whether who asked is named exactly when a person asked.
+    #[must_use]
+    pub fn is_well_formed(&self) -> bool {
+        (self.reason == KernelEndReason::Requested) == self.requested_by.is_some()
+    }
 }
 
 /// A durable namespace was saved.
@@ -2394,6 +2428,82 @@ impl KernelRestored {
                 .map(listed_skip)
                 .collect(),
             dropped_count: u32::try_from(dropped.len()).unwrap_or(u32::MAX),
+        }
+    }
+}
+
+/// A person set a session's saved namespace aside, so the next kernel
+/// restores nothing saved at or before the save it names.
+///
+/// What a clean restart records. Nothing is deleted: the saves stay as the
+/// session's artifacts. On the session's stream, attributed to the person;
+/// it needs no running kernel, so it names none. Inserts the discard, in the
+/// same commit.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct KernelNamespaceDiscarded {
+    /// The session whose namespace is set aside.
+    pub session_id: SessionId,
+    /// The latest save at the discard, which the next kernel does not
+    /// restore, nor any save before it.
+    pub snapshot_id: KernelSnapshotId,
+    /// Who asked.
+    pub discarded_by: PrincipalId,
+}
+
+/// Something a Python execution displayed, with each of its representations
+/// stored as a `DISPLAY` artifact.
+///
+/// On the session's stream, caused by the execution's `operation.started`,
+/// recorded as the display arrives. Immutable output, read by replay: no
+/// table holds it. The event declares every representation's artifact, which
+/// retains it, and carries the display's plain-text form inline up to
+/// [`Self::TEXT_CHARS`] characters, so a client that shows no image still has
+/// something to show.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct KernelDisplayProduced {
+    /// The kernel that ran the execution.
+    pub kernel_id: KernelId,
+    /// The execution, by the operation it is.
+    pub operation_id: OperationId,
+    /// Which display of the execution, from zero, in the order displayed.
+    pub index: u32,
+    /// Each representation kept, in the order the kernel gave them.
+    pub representations: Vec<crate::kernel::DisplayRepresentation>,
+    /// The plain-text form, cut to [`Self::TEXT_CHARS`] characters; absent
+    /// when the display has none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+}
+
+impl KernelDisplayProduced {
+    /// The most characters of the plain-text form the event carries inline.
+    ///
+    /// **Provisional**: a table's or a value's summary a person reads at a
+    /// glance, well inside an event's payload bound; the whole form is its
+    /// `text/plain` artifact.
+    pub const TEXT_CHARS: usize = 2_000;
+
+    /// The event for display `index` of `operation_id`, its plain-text form
+    /// cut to [`Self::TEXT_CHARS`] characters.
+    #[must_use]
+    pub fn new(
+        kernel_id: KernelId,
+        operation_id: OperationId,
+        index: u32,
+        representations: Vec<crate::kernel::DisplayRepresentation>,
+        text: Option<&str>,
+    ) -> Self {
+        Self {
+            kernel_id,
+            operation_id,
+            index,
+            representations,
+            text: text.map(|text| match text.char_indices().nth(Self::TEXT_CHARS) {
+                Some((end, _)) => format!("{}…", &text[..end]),
+                None => text.to_owned(),
+            }),
         }
     }
 }
@@ -2612,6 +2722,12 @@ pub enum DomainEvent {
     /// See [`KernelRestored`].
     #[serde(rename = "kernel.restored")]
     KernelRestored(KernelRestored),
+    /// See [`KernelNamespaceDiscarded`].
+    #[serde(rename = "kernel.namespace.discarded")]
+    KernelNamespaceDiscarded(KernelNamespaceDiscarded),
+    /// See [`KernelDisplayProduced`].
+    #[serde(rename = "kernel.display.produced")]
+    KernelDisplayProduced(KernelDisplayProduced),
     /// See [`MemoryProposalCreated`].
     #[serde(rename = "memory.proposal.created")]
     MemoryProposalCreated(MemoryProposalCreated),
@@ -2928,6 +3044,8 @@ impl DomainEvent {
             Self::KernelEnded(_) => "kernel.ended",
             Self::KernelSnapshotCreated(_) => "kernel.snapshot.created",
             Self::KernelRestored(_) => "kernel.restored",
+            Self::KernelNamespaceDiscarded(_) => "kernel.namespace.discarded",
+            Self::KernelDisplayProduced(_) => "kernel.display.produced",
             Self::MemoryProposalCreated(_) => "memory.proposal.created",
             Self::MemoryProposalRefused(_) => "memory.proposal.refused",
             Self::MemoryCurated(_) => "memory.curated",
@@ -3042,6 +3160,9 @@ impl DomainEvent {
             Self::InferenceOutputRejected(e) => return e.raw_value_ref.into_iter().collect(),
             Self::WorkspaceCreated(e) => return e.base_manifest_artifact_id.into_iter().collect(),
             Self::KernelSnapshotCreated(e) => return vec![e.artifact_id],
+            Self::KernelDisplayProduced(e) => {
+                return e.representations.iter().map(|r| r.artifact_id).collect();
+            }
             Self::IntegrationCardRecorded(e) => return vec![e.card.artifact_id],
             Self::RemoteTaskEnded(e) => return e.artifacts.clone(),
             Self::MemoryProposalCreated(e) => return vec![e.body_artifact_id],
@@ -3402,10 +3523,10 @@ mod tests {
                 package_fingerprint: "blake3:11".into(),
                 protocol_version: "1.0".into(),
             }),
-            DomainEvent::KernelEnded(KernelEnded {
-                kernel_id: KernelId::generate(),
-                reason: KernelEndReason::Crashed,
-            }),
+            DomainEvent::KernelEnded(KernelEnded::new(
+                KernelId::generate(),
+                KernelEndReason::Crashed,
+            )),
             DomainEvent::KernelSnapshotCreated(KernelSnapshotCreated {
                 snapshot_id: KernelSnapshotId::generate(),
                 kernel_id: KernelId::generate(),
@@ -3924,6 +4045,22 @@ mod tests {
             DomainEvent::PersonQuestionWithdrawn(PersonQuestionWithdrawn {
                 question_id: crate::ids::PersonQuestionId::generate(),
             }),
+            DomainEvent::KernelNamespaceDiscarded(KernelNamespaceDiscarded {
+                session_id: SessionId::generate(),
+                snapshot_id: KernelSnapshotId::generate(),
+                discarded_by: crate::principal::LOCAL_USER,
+            }),
+            DomainEvent::KernelDisplayProduced(KernelDisplayProduced::new(
+                KernelId::generate(),
+                OperationId::generate(),
+                0,
+                vec![crate::kernel::DisplayRepresentation {
+                    media_type: crate::kernel::DisplayMediaType::ImagePng,
+                    size: 2_048,
+                    artifact_id: ArtifactId::generate(),
+                }],
+                Some("<Figure size 640x480 with 1 Axes>"),
+            )),
         ]
     }
 
@@ -4137,11 +4274,13 @@ mod tests {
                 DomainEvent::PersonQuestionAsked(_) => 127,
                 DomainEvent::PersonQuestionAnswered(_) => 128,
                 DomainEvent::PersonQuestionWithdrawn(_) => 129,
+                DomainEvent::KernelNamespaceDiscarded(_) => 130,
+                DomainEvent::KernelDisplayProduced(_) => 131,
             }
         }
         let listed: std::collections::BTreeSet<usize> =
             all_variants().iter().map(ordinal).collect();
-        assert_eq!(listed.len(), 130);
+        assert_eq!(listed.len(), 132);
     }
 
     #[test]
@@ -4195,8 +4334,9 @@ mod tests {
         // two grant-sweep rows, two recovery rows, and an answer's hold and
         // release three plugin rows, an approval's presentation, a remote
         // agent's card and five remote task rows; five session lifecycle rows,
-        // a runtime checkpoint and three person-question rows.
-        assert_eq!(all_variants().len(), 130);
+        // a runtime checkpoint and three person-question rows; namespace
+        // discard and display rows.
+        assert_eq!(all_variants().len(), 132);
     }
 
     #[test]
@@ -4283,7 +4423,9 @@ mod tests {
                 "inference.route.selected",
                 "integration.card.recorded",
                 "integration.catalog.updated",
+                "kernel.display.produced",
                 "kernel.ended",
+                "kernel.namespace.discarded",
                 "kernel.restored",
                 "kernel.snapshot.created",
                 "kernel.started",
@@ -4555,5 +4697,84 @@ mod tests {
 
         let nothing = SessionDeleted::new(session, by, &[]);
         assert_eq!((nothing.range_count, nothing.span), (0, None));
+    }
+
+    #[test]
+    fn a_restart_a_person_asked_for_names_who_and_no_other_ending_does() {
+        // A restart is recorded with who asked; `requested_by` is additive, so
+        // an ending written before it existed still decodes, naming no one.
+        let kernel = KernelId::generate();
+        let requested = KernelEnded::requested(kernel, crate::principal::LOCAL_USER);
+        assert_eq!(requested.reason, KernelEndReason::Requested);
+        assert!(requested.is_well_formed());
+        assert!(KernelEnded::new(kernel, KernelEndReason::Crashed).is_well_formed());
+        assert!(!KernelEnded::new(kernel, KernelEndReason::Requested).is_well_formed());
+        let mut named = KernelEnded::new(kernel, KernelEndReason::Shutdown);
+        named.requested_by = Some(crate::principal::LOCAL_USER);
+        assert!(
+            !named.is_well_formed(),
+            "only a person's restart names a person"
+        );
+
+        let wire =
+            serde_json::to_value(KernelEnded::new(kernel, KernelEndReason::Shutdown)).unwrap();
+        assert!(wire.get("requested_by").is_none(), "{wire}");
+        let older = serde_json::json!({"kernel_id": kernel, "reason": "RESTARTED"});
+        assert_eq!(
+            serde_json::from_value::<KernelEnded>(older).unwrap(),
+            KernelEnded::new(kernel, KernelEndReason::Restarted)
+        );
+    }
+
+    #[test]
+    fn a_display_declares_every_representation_and_carries_its_text_bounded() {
+        // Each representation is an artifact the event declares, so the history
+        // retains it, and the plain-text form is inline only up to its bound.
+        use crate::kernel::{DisplayMediaType, DisplayRepresentation};
+        let png = ArtifactId::generate();
+        let text = ArtifactId::generate();
+        let long = "x".repeat(KernelDisplayProduced::TEXT_CHARS + 10);
+        let display = KernelDisplayProduced::new(
+            KernelId::generate(),
+            OperationId::generate(),
+            3,
+            vec![
+                DisplayRepresentation {
+                    media_type: DisplayMediaType::ImagePng,
+                    size: 10,
+                    artifact_id: png,
+                },
+                DisplayRepresentation {
+                    media_type: DisplayMediaType::TextPlain,
+                    size: long.len() as u64,
+                    artifact_id: text,
+                },
+            ],
+            Some(&long),
+        );
+        assert_eq!(
+            DomainEvent::KernelDisplayProduced(display.clone()).referenced_artifacts(),
+            vec![png, text]
+        );
+        let kept = display.text.as_deref().unwrap();
+        assert_eq!(kept.chars().count(), KernelDisplayProduced::TEXT_CHARS + 1);
+        assert!(kept.ends_with('…'));
+        let short = KernelDisplayProduced::new(
+            KernelId::generate(),
+            OperationId::generate(),
+            0,
+            Vec::new(),
+            Some("42"),
+        );
+        assert_eq!(short.text.as_deref(), Some("42"));
+        let none = KernelDisplayProduced::new(
+            KernelId::generate(),
+            OperationId::generate(),
+            0,
+            Vec::new(),
+            None,
+        );
+        let wire = serde_json::to_value(&none).unwrap();
+        assert!(wire.get("text").is_none(), "{wire}");
     }
 }

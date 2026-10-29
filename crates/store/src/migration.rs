@@ -232,6 +232,14 @@ pub const MIGRATIONS: &[Migration] = &[
         sql: include_str!("migrations/0033_session_lifecycle.sql"),
         rebuilds_tables: false,
     },
+    // Numbered 0034 because was built, whose had planned to take it; renumbers.
+    // Both are unreleased.
+    Migration {
+        version: 34,
+        name: "python_sdk_and_kernel",
+        sql: include_str!("migrations/0034_python_sdk_and_kernel.sql"),
+        rebuilds_tables: true,
+    },
 ];
 
 /// Every migration of the evaluation store, `eval.db`, in ascending version
@@ -963,5 +971,123 @@ mod tests {
         assert!(insert("stray", "ACTIVE", Some("COMPLETED")).is_err());
         assert!(insert("unstarted", "ARCHIVED", Some("CREATED")).is_err());
         assert!(insert("twice", "ARCHIVED", Some("ARCHIVED")).is_err());
+    }
+
+    #[test]
+    fn a_kernel_may_end_requested_and_an_older_store_keeps_its_kernels() {
+        // 0034 rebuilds `python_kernels` to admit `REQUESTED`, keeping every
+        // row and the rule that a session runs one kernel at a time, and adds
+        // `kernel_namespace_discards`, one discard per session and save.
+        let connection = connection();
+        connection
+            .execute_batch(
+                "CREATE TABLE schema_migrations (
+                     version    INTEGER PRIMARY KEY,
+                     name       TEXT    NOT NULL,
+                     checksum   TEXT    NOT NULL,
+                     applied_at TEXT    NOT NULL
+                 ) STRICT;",
+            )
+            .unwrap();
+        for migration in MIGRATIONS.iter().take_while(|m| m.version < 34) {
+            if migration.rebuilds_tables {
+                connection
+                    .pragma_update(None, "foreign_keys", "OFF")
+                    .unwrap();
+            }
+            apply_one(&connection, migration, &checksum(migration.sql)).unwrap();
+            if migration.rebuilds_tables {
+                connection
+                    .pragma_update(None, "foreign_keys", "ON")
+                    .unwrap();
+            }
+        }
+        // What a kernel names, whole, since the rebuild checks every
+        // reference before it commits.
+        connection
+            .execute_batch(
+                r#"INSERT INTO principals (id, kind, display_name, tenant_scope, status, created_at)
+                   VALUES ('principal_1', 'USER', 'local', NULL, 'ACTIVE', '2026-01-01T00:00:00Z');
+                   INSERT INTO sessions (id, principal_id, status, created_at, updated_at)
+                   VALUES ('session_a', 'principal_1', 'ACTIVE', '2026-01-01T00:00:00Z',
+                           '2026-01-01T00:00:00Z'),
+                          ('session_b', 'principal_1', 'ACTIVE', '2026-01-01T00:00:00Z',
+                           '2026-01-01T00:00:00Z');
+                   INSERT INTO tasks (id, session_id, objective, created_at)
+                   VALUES ('task_1', 'session_a', 'x', '2026-01-01T00:00:00Z');
+                   INSERT INTO sandboxes (id, backend, workspace_id, task_id, spec_digest, spec,
+                                          status, created_at)
+                   VALUES ('sandbox_1', 'BUBBLEWRAP', 'workspace_1', 'task_1', 'blake3:00', '{}',
+                           'ACTIVE', '2026-01-01T00:00:00Z');
+                   INSERT INTO processes (id, owner_agent_id, task_id, workspace_id, sandbox_id,
+                                          command, lifecycle_class, status, started_at)
+                   VALUES ('process_1', 'agent_1', 'task_1', 'workspace_1', 'sandbox_1', '{}',
+                           'ATTACHED', 'RUNNING', '2026-01-01T00:00:00Z');"#,
+            )
+            .unwrap();
+        let kernel = |id: &str, session: &str, status: &str, reason: Option<&str>| {
+            connection.execute(
+                "INSERT INTO python_kernels (id, session_id, agent_id, workspace_id, process_id,
+                     runtime_id, runtime_version, package_fingerprint, protocol_version,
+                     status, started_at, ended_at, end_reason)
+                 VALUES (?1, ?2, 'agent_1', 'workspace_1', 'process_1', 'blake3:00', '3.13.7',
+                         'blake3:11', '1.0', ?3, '2026-01-01T00:00:00Z',
+                         CASE WHEN ?4 IS NULL THEN NULL ELSE '2026-01-01T00:00:01Z' END, ?4)",
+                rusqlite::params![id, session, status, reason],
+            )
+        };
+        kernel("old", "session_a", "ENDED", Some("SHUTDOWN")).unwrap();
+        assert!(
+            kernel("early", "session_a", "ENDED", Some("REQUESTED")).is_err(),
+            "before 0034 no kernel ends REQUESTED"
+        );
+
+        apply_all(&connection).unwrap();
+
+        let kept: String = connection
+            .query_row(
+                "SELECT end_reason FROM python_kernels WHERE id = 'old'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(kept, "SHUTDOWN", "the rebuild keeps every row");
+        kernel("asked", "session_a", "ENDED", Some("REQUESTED")).unwrap();
+        assert!(kernel("unknown", "session_a", "ENDED", Some("BORED")).is_err());
+        kernel("one", "session_b", "RUNNING", None).unwrap();
+        assert!(
+            kernel("two", "session_b", "RUNNING", None).is_err(),
+            "a session still runs at most one kernel"
+        );
+        connection
+            .execute_batch(
+                "INSERT INTO artifacts (id, kind, mime_type, size, digest, compression,
+                                        sensitivity, storage_backend, storage_key,
+                                        retention_class, created_at)
+                 VALUES ('artifact_1', 'BLOB', 'application/json', 2, 'blake3:22', 'none',
+                         'NORMAL', 'local', 'k', 'DURABLE', '2026-01-01T00:00:00Z');
+                 INSERT INTO kernel_snapshots (id, kernel_id, session_id, artifact_id,
+                                               runtime_version, package_fingerprint, created_at)
+                 VALUES ('ksnapshot_1', 'old', 'session_a', 'artifact_1', '3.13.7', 'blake3:11',
+                         '2026-01-01T00:00:01Z'),
+                        ('ksnapshot_2', 'old', 'session_a', 'artifact_1', '3.13.7', 'blake3:11',
+                         '2026-01-01T00:00:02Z');",
+            )
+            .unwrap();
+        let discard = |snapshot: &str| {
+            connection.execute(
+                "INSERT INTO kernel_namespace_discards
+                     (session_id, snapshot_id, discarded_by, discarded_at)
+                 VALUES ('session_a', ?1, 'principal_1', '2026-01-01T00:00:03Z')",
+                [snapshot],
+            )
+        };
+        discard("ksnapshot_1").unwrap();
+        assert!(
+            discard("ksnapshot_1").is_err(),
+            "a save is set aside once: a second discard sets aside nothing new"
+        );
+        discard("ksnapshot_2").unwrap();
+        assert!(discard("ksnapshot_none").is_err(), "a discard names a save");
     }
 }

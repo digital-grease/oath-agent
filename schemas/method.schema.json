@@ -242,6 +242,11 @@
       "description": "The models the host has recorded and routes to, by the names a pin names\nthem.",
       "type": "string",
       "const": "model.list"
+    },
+    {
+      "description": "Restart a session's Python kernel, saving its namespace first, or setting it\naside when the person asks for a clean one: the session's person's act.\nDeclared and answered `NOT_IMPLEMENTED` until its fourth gives it a shape.",
+      "type": "string",
+      "const": "kernel.restart"
     }
   ]
 }

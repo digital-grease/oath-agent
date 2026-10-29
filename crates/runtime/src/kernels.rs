@@ -411,29 +411,33 @@ impl PythonHost {
     /// events reference.
     ///
     /// An allowlist, so it fails closed: a document the host cannot read, or
-    /// a handle it cannot parse, yields nothing to restore it against, and
-    /// every variable holding a handle is dropped.
+    /// a handle it cannot parse as one kinds, yields nothing to restore it
+    /// against, and every variable holding a handle is dropped. A memory,
+    /// agent, task or change set handle parses and is dropped until the SDK
+    /// modules that make them validate them.
     fn valid_handles(&self, owner: &KernelOwner, document: &str) -> Vec<(String, String)> {
+        use oath_core::kernel::HostHandle;
         let Ok(reader) = self.db.reader() else {
             return Vec::new();
         };
         handles_in(document)
             .into_iter()
-            .filter(|(kind, id)| match kind.as_str() {
-                "process" => id
-                    .parse()
+            .filter(|(kind, id)| match HostHandle::parse(kind, id) {
+                Some(HostHandle::Process(id)) => oath_store::repository::process::get(&reader, id)
                     .ok()
-                    .and_then(|id| {
-                        oath_store::repository::process::get(&reader, id)
-                            .ok()
-                            .flatten()
-                    })
+                    .flatten()
                     .is_some_and(|p| p.owner_agent_id == Some(owner.agent_id)),
-                "artifact" => id.parse().ok().is_some_and(|id| {
+                Some(HostHandle::Artifact(id)) => {
                     oath_store::artifact::referenced_in_session(&reader, id, owner.session_id)
                         .unwrap_or(false)
-                }),
-                _ => false,
+                }
+                Some(
+                    HostHandle::Memory(_)
+                    | HostHandle::Agent(_)
+                    | HostHandle::Task(_)
+                    | HostHandle::ChangeSet(_),
+                )
+                | None => false,
             })
             .collect()
     }
@@ -583,10 +587,7 @@ impl PythonHost {
             event_for(
                 &session.owner,
                 self.clock.now(),
-                DomainEvent::KernelEnded(KernelEnded {
-                    kernel_id: record.id,
-                    reason,
-                }),
+                DomainEvent::KernelEnded(KernelEnded::new(record.id, reason)),
                 None,
             ),
             vec![StateMutation::EndKernel {
@@ -672,10 +673,7 @@ pub fn recover_kernels(
         let event = NewEvent::builder(
             StreamRef::session(kernel.session_id),
             clock.now(),
-            DomainEvent::KernelEnded(KernelEnded {
-                kernel_id: kernel.id,
-                reason: KernelEndReason::HostLost,
-            }),
+            DomainEvent::KernelEnded(KernelEnded::new(kernel.id, KernelEndReason::HostLost)),
         )
         .session(kernel.session_id)
         .agent(kernel.agent_id)

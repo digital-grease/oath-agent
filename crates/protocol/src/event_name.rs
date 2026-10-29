@@ -158,6 +158,9 @@ pub enum PublicEvent {
     PersonQuestionAnswered,
     /// Or it ended unanswered.
     PersonQuestionWithdrawn,
+    /// A Python execution displayed something, each representation stored as
+    /// an artifact a client fetches.
+    KernelDisplayProduced,
     /// The host is winding down.
     ///
     /// Not a durable event: clients to be notified and names no event, so this
@@ -245,6 +248,7 @@ impl PublicEvent {
             Self::PersonQuestionAsked => "session.question.asked",
             Self::PersonQuestionAnswered => "session.question.answered",
             Self::PersonQuestionWithdrawn => "session.question.withdrawn",
+            Self::KernelDisplayProduced => "kernel.display.produced",
             Self::DaemonStopping => "daemon.stopping",
             Self::SessionCaughtUp => "session.caught_up",
             Self::EvalDraftsWaiting => "eval.drafts_waiting",
@@ -308,6 +312,7 @@ impl PublicEvent {
         Self::PersonQuestionAsked,
         Self::PersonQuestionAnswered,
         Self::PersonQuestionWithdrawn,
+        Self::KernelDisplayProduced,
     ];
 }
 
@@ -473,6 +478,10 @@ pub const WITHHELD: &[&str] = &[
     "kernel.ended",
     "kernel.snapshot.created",
     "kernel.restored",
+    // Discard of a session's saved namespace, withheld with the rest of the
+    // kernel's life: a client sees a restart in the method's answer, and a save
+    // names variables no client is shown.
+    "kernel.namespace.discarded",
     // ── Memory, ───────────────────────────────────────────────── How the host
     // formed, curated, recalled and indexed what it learned. Withheld: they
     // describe how the host reached an answer, and a memory's words travel only
@@ -674,6 +683,15 @@ pub const fn public_name(event: &DomainEvent) -> Option<PublicEvent> {
         DomainEvent::PersonQuestionAsked(_) => Some(PublicEvent::PersonQuestionAsked),
         DomainEvent::PersonQuestionAnswered(_) => Some(PublicEvent::PersonQuestionAnswered),
         DomainEvent::PersonQuestionWithdrawn(_) => Some(PublicEvent::PersonQuestionWithdrawn),
+        // ── What an execution displayed ─────────────────────────────────────
+        // Exposed, the one kernel event that is: a client shows a plot or a
+        // table as it is displayed. The body names the execution's operation,
+        // the display's index, each representation's media type, size and
+        // artifact, and its text form; the bytes are fetched through
+        // `artifact.get`. A display is the code's output, which the model
+        // wrote, so a client renders HTML and SVG only with scripts and the
+        // network off.
+        DomainEvent::KernelDisplayProduced(_) => Some(PublicEvent::KernelDisplayProduced),
         // Not a catch-all for convenience: `DomainEvent` is `#[non_exhaustive]`,
         // so a wildcard is mandatory, and withholding is the default.
         _ => None,
