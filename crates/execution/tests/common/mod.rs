@@ -177,6 +177,7 @@ impl World {
                 created_at: now,
             })),
             StateMutation::InsertSession(Box::new(Session {
+                archived_from: None,
                 id: self.session_id,
                 principal_id: self.principal_id,
                 root_agent_id: None,
@@ -192,6 +193,7 @@ impl World {
                 route_pin: None,
             })),
             StateMutation::InsertTask(Box::new(Task {
+                forked_from_task_id: None,
                 continues_task_id: None,
                 capability_request: Vec::new(),
                 context_spec: Default::default(),

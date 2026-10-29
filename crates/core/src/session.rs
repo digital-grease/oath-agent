@@ -6,11 +6,16 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::checkpoint::LedgerCursor;
-use crate::ids::{AgentId, EventId, PrincipalId, SessionId, TaskId, TurnId, WorkerId};
+use crate::checkpoint::{GlobalSeqRange, LedgerCursor};
+use crate::ids::{
+    AgentId, EventId, PersonQuestionId, PrincipalId, SessionId, TaskId, TurnId, WorkerId,
+};
 use crate::time::Timestamp;
 
 /// Lifecycle of a session.
+///
+/// this list is closed as built. A deleted session has no status: its row is
+/// gone, and a [`SessionDeletion`] stands for it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
@@ -19,7 +24,8 @@ pub enum SessionStatus {
     Created,
     /// Currently able to make progress.
     Active,
-    /// Deliberately halted; resumable.
+    /// Deliberately halted; resumable. A paused session starts no model
+    /// call, and only an `ACTIVE` one is paused.
     Paused,
     /// Finished successfully.
     Completed,
@@ -27,8 +33,35 @@ pub enum SessionStatus {
     Failed,
     /// Stopped by request.
     Cancelled,
-    /// Retained for history, not resumable without explicit revival.
+    /// Retained for history, not resumable without explicit revival: an
+    /// unarchive restores [`Session::archived_from`].
     Archived,
+}
+
+impl SessionStatus {
+    /// Whether a session in this status may be archived: any but `CREATED`,
+    /// which has not yet started, and `ARCHIVED` itself.
+    #[must_use]
+    pub const fn may_be_archived(self) -> bool {
+        matches!(
+            self,
+            Self::Active | Self::Paused | Self::Completed | Self::Failed | Self::Cancelled
+        )
+    }
+
+    /// Every status, for exhaustive vocabulary checks.
+    #[must_use]
+    pub const fn all() -> &'static [Self] {
+        &[
+            Self::Created,
+            Self::Active,
+            Self::Paused,
+            Self::Completed,
+            Self::Failed,
+            Self::Cancelled,
+            Self::Archived,
+        ]
+    }
 }
 
 /// Who owns a session's lifetime.
@@ -83,8 +116,88 @@ pub struct Session {
     pub updated_at: Timestamp,
     /// A person's pin of the session's routing, if any.
     pub route_pin: Option<RoutePin>,
+    /// The status an archived session was archived from, which an unarchive
+    /// restores, since `ARCHIVED` overwrites it. Present exactly while the
+    /// session is `ARCHIVED`, and absent from every record written.
+    #[serde(default)]
+    pub archived_from: Option<SessionStatus>,
     /// Optimistic concurrency version.
     pub version: u64,
+}
+
+/// What is left of a deleted session: its identity, who deleted it, when,
+/// and the ranges of the ledger removed with it, and nothing it held.
+///
+/// The "history explicitly and permanently deleted": the record goes with its
+/// history, and this tombstone is what lets `oath doctor` tell the gap a
+/// deletion leaves in `global_seq` from corruption.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct SessionDeletion {
+    /// The session that was deleted.
+    pub session_id: SessionId,
+    /// Who deleted it.
+    pub deleted_by: PrincipalId,
+    /// When.
+    pub deleted_at: Timestamp,
+    /// The ledger positions removed, in ascending order.
+    pub removed: Vec<GlobalSeqRange>,
+}
+
+/// Where a [`PersonQuestion`] is. Closed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum PersonQuestionStatus {
+    /// Asked and waiting for the person.
+    Pending,
+    /// The person answered it.
+    Answered,
+    /// It ended unanswered: its turn was cancelled, or its session closed,
+    /// archived or deleted.
+    Withdrawn,
+}
+
+/// A question a session's root agent put to its person, which its turn
+/// waits durably to have answered (`USER_INPUT`).
+///
+/// The question and the answer are words between the agent and the person,
+/// bounded and inline. An answer grants nothing (invariant 10): an effect still
+/// needs its grant and, where policy says so, an approval.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct PersonQuestion {
+    /// Stable identity.
+    pub id: PersonQuestionId,
+    /// The session whose person is asked.
+    pub session_id: SessionId,
+    /// The root task the question is for.
+    pub task_id: TaskId,
+    /// The root agent that asked.
+    pub agent_id: AgentId,
+    /// What it asked.
+    pub question: String,
+    /// The answers it offered, which constrain nothing: the person's words
+    /// are the answer.
+    pub choices: Vec<String>,
+    /// Where it is.
+    pub status: PersonQuestionStatus,
+    /// The person's answer, set with `ANSWERED` and only then.
+    pub answer: Option<String>,
+    /// Who answered it, set with `ANSWERED` and only then.
+    pub answered_by: Option<PrincipalId>,
+    /// When it was asked.
+    pub asked_at: Timestamp,
+    /// When it was answered, set with `ANSWERED` and only then.
+    pub answered_at: Option<Timestamp>,
+}
+
+impl PersonQuestionStatus {
+    /// Every status, for exhaustive vocabulary checks.
+    #[must_use]
+    pub const fn all() -> &'static [Self] {
+        &[Self::Pending, Self::Answered, Self::Withdrawn]
+    }
 }
 
 /// What a pin holds a session's routing. Closed.
@@ -348,20 +461,75 @@ mod tests {
 
     #[test]
     fn every_session_state_round_trips() {
-        for status in [
-            SessionStatus::Created,
-            SessionStatus::Active,
-            SessionStatus::Paused,
-            SessionStatus::Completed,
-            SessionStatus::Failed,
-            SessionStatus::Cancelled,
-            SessionStatus::Archived,
-        ] {
-            let json = serde_json::to_string(&status).unwrap();
+        for status in SessionStatus::all() {
+            let json = serde_json::to_string(status).unwrap();
             assert_eq!(
-                serde_json::from_str::<SessionStatus>(&json).unwrap(),
+                &serde_json::from_str::<SessionStatus>(&json).unwrap(),
                 status
             );
         }
+        assert_eq!(
+            SessionStatus::all().len(),
+            7,
+            "this list is closed"
+        );
+    }
+
+    #[test]
+    fn only_a_started_session_not_already_archived_may_be_archived() {
+        // An archive keeps the status it overwrites, and unarchiving restores
+        // it, so archiving an archived session would lose the status it came
+        // from.
+        for status in SessionStatus::all() {
+            assert_eq!(
+                status.may_be_archived(),
+                !matches!(status, SessionStatus::Created | SessionStatus::Archived),
+                "{status:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_session_written_before_archived_from_existed_still_reads() {
+        // An added optional field needs no new version.
+        let session = Session {
+            id: SessionId::generate(),
+            principal_id: PrincipalId::generate(),
+            root_agent_id: None,
+            status: SessionStatus::Active,
+            lifecycle: SessionLifecycle::HostOwned,
+            parent_session_id: None,
+            fork_cursor: None,
+            current_task_id: None,
+            active_worker_id: None,
+            created_at: Timestamp::UNIX_EPOCH,
+            updated_at: Timestamp::UNIX_EPOCH,
+            route_pin: None,
+            archived_from: None,
+            version: 1,
+        };
+        let mut value = serde_json::to_value(&session).unwrap();
+        value.as_object_mut().unwrap().remove("archived_from");
+        assert_eq!(serde_json::from_value::<Session>(value).unwrap(), session);
+    }
+
+    #[test]
+    fn every_person_question_state_round_trips() {
+        for status in PersonQuestionStatus::all() {
+            let json = serde_json::to_string(status).unwrap();
+            assert_eq!(
+                &serde_json::from_str::<PersonQuestionStatus>(&json).unwrap(),
+                status
+            );
+        }
+        assert_eq!(
+            serde_json::to_value(PersonQuestionStatus::Withdrawn).unwrap(),
+            "WITHDRAWN"
+        );
+        assert_eq!(
+            PersonQuestionStatus::all().len(),
+            3,
+            "this list is closed"
+        );
     }
 }

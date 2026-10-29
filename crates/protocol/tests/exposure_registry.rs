@@ -84,6 +84,9 @@ fn samples() -> Vec<DomainEvent> {
             outcome: LoopOutcome::TurnComplete,
         }),
         DomainEvent::TurnWaiting(TurnWaiting {
+            paused: false,
+            process_ids: Vec::new(),
+            question_id: None,
             message_id: None,
             agent_ids: Vec::new(),
             remote_task_ids: Vec::new(),
@@ -260,6 +263,46 @@ fn samples() -> Vec<DomainEvent> {
         DomainEvent::ApprovalCancelled(oath_core::event::ApprovalCancelled {
             approval_id: oath_core::ids::ApprovalRequestId::generate(),
         }),
+        DomainEvent::SessionPaused(oath_core::event::SessionPaused {
+            session_id: SessionId::generate(),
+            paused_by: PrincipalId::generate(),
+        }),
+        DomainEvent::SessionResumed(oath_core::event::SessionResumed {
+            session_id: SessionId::generate(),
+            resumed_by: PrincipalId::generate(),
+        }),
+        DomainEvent::SessionArchived(oath_core::event::SessionArchived {
+            session_id: SessionId::generate(),
+            archived_from: oath_core::session::SessionStatus::Paused,
+            archived_by: PrincipalId::generate(),
+        }),
+        DomainEvent::SessionUnarchived(oath_core::event::SessionUnarchived {
+            session_id: SessionId::generate(),
+            restored: oath_core::session::SessionStatus::Paused,
+            unarchived_by: PrincipalId::generate(),
+        }),
+        DomainEvent::SessionDeleted(oath_core::event::SessionDeleted {
+            session_id: SessionId::generate(),
+            deleted_by: PrincipalId::generate(),
+            removed: oath_core::checkpoint::GlobalSeqRange::covering([
+                oath_core::event::GlobalSeq::new(4),
+            ]),
+        }),
+        DomainEvent::PersonQuestionAsked(oath_core::event::PersonQuestionAsked {
+            question_id: oath_core::ids::PersonQuestionId::generate(),
+            task_id: TaskId::generate(),
+            agent_id: oath_core::ids::AgentId::generate(),
+            question: "Which branch?".into(),
+            choices: vec!["main".into()],
+        }),
+        DomainEvent::PersonQuestionAnswered(oath_core::event::PersonQuestionAnswered {
+            question_id: oath_core::ids::PersonQuestionId::generate(),
+            answer: "main".into(),
+            answered_by: PrincipalId::generate(),
+        }),
+        DomainEvent::PersonQuestionWithdrawn(oath_core::event::PersonQuestionWithdrawn {
+            question_id: oath_core::ids::PersonQuestionId::generate(),
+        }),
     ]
 }
 
@@ -421,4 +464,37 @@ fn an_unknown_name_is_kept_rather_than_dropped() {
         !frame.is_durable(),
         "and carries no cursor, so it is not replayable"
     );
+}
+
+#[test]
+fn a_deleted_session_s_frame_names_the_session_and_no_ledger_position() {
+    // The ranges a deletion removed are `global_seq`, which is not a public
+    // value, so the exposed body is the session's identity alone.
+    let session_id = SessionId::generate();
+    let event = DomainEvent::SessionDeleted(oath_core::event::SessionDeleted {
+        session_id,
+        deleted_by: PrincipalId::generate(),
+        removed: oath_core::checkpoint::GlobalSeqRange::covering([
+            oath_core::event::GlobalSeq::new(4),
+            oath_core::event::GlobalSeq::new(5),
+        ]),
+    });
+    assert_eq!(
+        oath_protocol::event_body(&event),
+        Some(serde_json::json!({ "session_id": session_id }))
+    );
+}
+
+#[test]
+fn a_runtime_checkpoint_is_withheld() {
+    // A checkpoint accelerates the host's own resume and says nothing a client
+    // renders.
+    let event = DomainEvent::RuntimeCheckpointCreated(oath_core::event::RuntimeCheckpointCreated {
+        checkpoint_id: oath_core::ids::CheckpointId::generate(),
+        session_id: SessionId::generate(),
+        at_event_id: EventId::generate(),
+        task_state_artifact: None,
+    });
+    assert_eq!(public_name(&event), None);
+    assert!(WITHHELD.contains(&event.type_name()));
 }

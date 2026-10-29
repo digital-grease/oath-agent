@@ -20,6 +20,7 @@ mod repository_memory;
 mod repository_orchestration;
 mod repository_process_sandbox;
 mod repository_routing;
+mod repository_session_lifecycle;
 mod repository_session_task;
 mod repository_workspace;
 mod schema_invariants;

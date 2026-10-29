@@ -294,6 +294,7 @@ fn a_delegated_tasks_contract_fields_survive_storage() {
 
     let constraint: TaskConstraintId = h.world.next_id();
     let delegated = Task {
+        forked_from_task_id: None,
         continues_task_id: None,
         id: h.world.next_id(),
         session_id: b.session_id,

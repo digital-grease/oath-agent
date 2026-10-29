@@ -142,6 +142,22 @@ pub enum PublicEvent {
     ApprovalExpired,
     /// Or it was withdrawn before anyone answered.
     ApprovalCancelled,
+    /// A person paused a session.
+    SessionPaused,
+    /// And resumed it.
+    SessionResumed,
+    /// A person archived a session.
+    SessionArchived,
+    /// And unarchived it, restoring what it was.
+    SessionUnarchived,
+    /// A person deleted a session and everything it held.
+    SessionDeleted,
+    /// A session's root agent asked its person a question.
+    PersonQuestionAsked,
+    /// And the person answered it.
+    PersonQuestionAnswered,
+    /// Or it ended unanswered.
+    PersonQuestionWithdrawn,
     /// The host is winding down.
     ///
     /// Not a durable event: clients to be notified and names no event, so this
@@ -221,6 +237,14 @@ impl PublicEvent {
             Self::ApprovalDenied => "approval.denied",
             Self::ApprovalExpired => "approval.expired",
             Self::ApprovalCancelled => "approval.cancelled",
+            Self::SessionPaused => "session.paused",
+            Self::SessionResumed => "session.resumed",
+            Self::SessionArchived => "session.archived",
+            Self::SessionUnarchived => "session.unarchived",
+            Self::SessionDeleted => "session.deleted",
+            Self::PersonQuestionAsked => "session.question.asked",
+            Self::PersonQuestionAnswered => "session.question.answered",
+            Self::PersonQuestionWithdrawn => "session.question.withdrawn",
             Self::DaemonStopping => "daemon.stopping",
             Self::SessionCaughtUp => "session.caught_up",
             Self::EvalDraftsWaiting => "eval.drafts_waiting",
@@ -276,6 +300,14 @@ impl PublicEvent {
         Self::ApprovalDenied,
         Self::ApprovalExpired,
         Self::ApprovalCancelled,
+        Self::SessionPaused,
+        Self::SessionResumed,
+        Self::SessionArchived,
+        Self::SessionUnarchived,
+        Self::SessionDeleted,
+        Self::PersonQuestionAsked,
+        Self::PersonQuestionAnswered,
+        Self::PersonQuestionWithdrawn,
     ];
 }
 
@@ -533,6 +565,10 @@ pub const WITHHELD: &[&str] = &[
     "remote_task.ended",
     "remote_task.message.received",
     "remote_task.message.sent",
+    // Runtime checkpoint: an accelerator of the host's own resume, which says nothing a
+    // client renders. A client sees a session's pause, archive and fork through the
+    // session events it is sent.
+    "runtime.checkpoint.created",
     // ── Catalogued but not yet emitted ──────────────────────────────────────
     // catalogues these; no `DomainEvent` variant writes one yet. They are
     // listed because makes `WITHHELD` the default and makes the registry a
@@ -625,6 +661,19 @@ pub const fn public_name(event: &DomainEvent) -> Option<PublicEvent> {
         DomainEvent::ApprovalDenied(_) => Some(PublicEvent::ApprovalDenied),
         DomainEvent::ApprovalExpired(_) => Some(PublicEvent::ApprovalExpired),
         DomainEvent::ApprovalCancelled(_) => Some(PublicEvent::ApprovalCancelled),
+        // ── A session's lifecycle, and a question put to its person ─────────
+        // Exposed, as `session.closed` is: a client shows a session paused,
+        // archived or deleted, and must put an agent's question in front of the
+        // person who answers it. A deletion's body names the session alone: the
+        // ranges it removed are `global_seq`, which is not a public value.
+        DomainEvent::SessionPaused(_) => Some(PublicEvent::SessionPaused),
+        DomainEvent::SessionResumed(_) => Some(PublicEvent::SessionResumed),
+        DomainEvent::SessionArchived(_) => Some(PublicEvent::SessionArchived),
+        DomainEvent::SessionUnarchived(_) => Some(PublicEvent::SessionUnarchived),
+        DomainEvent::SessionDeleted(_) => Some(PublicEvent::SessionDeleted),
+        DomainEvent::PersonQuestionAsked(_) => Some(PublicEvent::PersonQuestionAsked),
+        DomainEvent::PersonQuestionAnswered(_) => Some(PublicEvent::PersonQuestionAnswered),
+        DomainEvent::PersonQuestionWithdrawn(_) => Some(PublicEvent::PersonQuestionWithdrawn),
         // Not a catch-all for convenience: `DomainEvent` is `#[non_exhaustive]`,
         // so a wildcard is mandatory, and withholding is the default.
         _ => None,

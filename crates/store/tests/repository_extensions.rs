@@ -1302,6 +1302,7 @@ fn a_change_of_protocol_leaves_nothing_of_the_other() {
 /// each, before anything is sent.
 fn delegated(h: &Harness, b: Bootstrap, agent: &Extension) -> oath_core::remote_agent::RemoteTask {
     let task = oath_core::task::Task {
+        forked_from_task_id: None,
         id: h.world.next_id(),
         session_id: b.session_id,
         parent_task_id: Some(b.task_id),

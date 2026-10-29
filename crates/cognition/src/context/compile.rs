@@ -740,6 +740,7 @@ mod tests {
 
     fn task() -> Task {
         Task {
+            forked_from_task_id: None,
             continues_task_id: None,
             capability_request: Vec::new(),
             context_spec: Default::default(),

@@ -880,6 +880,7 @@ impl AgentHost {
             created_at: now,
         };
         let task = Task {
+            forked_from_task_id: None,
             continues_task_id: restart.map(|r| r.lost_task.id),
             id: child_task_id,
             session_id: context.session_id,
@@ -979,6 +980,7 @@ impl AgentHost {
                 event(
                     StreamRef::task(child_task_id),
                     DomainEvent::TaskCreated(TaskCreated {
+                        forked_from_task_id: None,
                         continues_task_id: restart.map(|r| r.lost_task.id),
                         task_id: child_task_id,
                         parent_task_id: Some(caller_task.id),

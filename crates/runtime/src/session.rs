@@ -4452,6 +4452,7 @@ impl InProcessSessionRuntime {
         };
         let new_principal = existing.is_none();
         let session = Session {
+            archived_from: None,
             id: session_id,
             principal_id,
             root_agent_id: Some(agent_id),
@@ -4477,6 +4478,7 @@ impl InProcessSessionRuntime {
             created_at: now,
         };
         let task = Task {
+            forked_from_task_id: None,
             continues_task_id: None,
             capability_request: Vec::new(),
             context_spec: Default::default(),

@@ -79,8 +79,70 @@ pub struct RuntimeCheckpoint {
     /// An [`ArtifactId`], which keeps intact: losing it costs a rebuild, not
     /// correctness.
     pub kernel_snapshot_artifact: Option<ArtifactId>,
+    /// The root task's [`TaskState`](crate::task::TaskState) at the cut,
+    /// stored whole as an artifact.
+    ///
+    /// The store keeps a task's current state only, and `task.state.updated`
+    /// names the fields that changed rather than their contents, so a state
+    /// as of an earlier point cannot be rebuilt from the ledger; a fork starts
+    /// from this one. Absent from a checkpoint of a session with no root task.
+    #[serde(default)]
+    pub task_state_artifact: Option<ArtifactId>,
     /// When the checkpoint was taken.
     pub created_at: Timestamp,
+}
+
+/// A run of the ledger's positions, `first` through `last` inclusive.
+///
+/// What a session's deletion removed, kept in its tombstone so that
+/// `oath doctor` can tell a deletion's gap in `global_seq` from corruption.
+/// Positions only, never what stood at them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct GlobalSeqRange {
+    /// The first position removed.
+    pub first: GlobalSeq,
+    /// The last position removed, never before `first`.
+    pub last: GlobalSeq,
+}
+
+impl GlobalSeqRange {
+    /// The range `first` through `last`, or `None` when `last` is before
+    /// `first`.
+    #[must_use]
+    pub const fn new(first: GlobalSeq, last: GlobalSeq) -> Option<Self> {
+        if last.get() < first.get() {
+            None
+        } else {
+            Some(Self { first, last })
+        }
+    }
+
+    /// Whether `seq` is in the range.
+    #[must_use]
+    pub const fn contains(&self, seq: GlobalSeq) -> bool {
+        self.first.get() <= seq.get() && seq.get() <= self.last.get()
+    }
+
+    /// Ranges covering exactly `positions`, each run of consecutive positions
+    /// one range, in ascending order. Duplicates are ignored.
+    #[must_use]
+    pub fn covering(positions: impl IntoIterator<Item = GlobalSeq>) -> Vec<Self> {
+        let mut sorted: Vec<GlobalSeq> = positions.into_iter().collect();
+        sorted.sort_unstable();
+        sorted.dedup();
+        let mut out: Vec<Self> = Vec::new();
+        for seq in sorted {
+            match out.last_mut() {
+                Some(run) if run.last.get().checked_add(1) == Some(seq.get()) => run.last = seq,
+                _ => out.push(Self {
+                    first: seq,
+                    last: seq,
+                }),
+            }
+        }
+        out
+    }
 }
 
 /// What compaction leaves in a model's context in place of the history it
@@ -196,6 +258,47 @@ mod tests {
             serde_json::from_value::<LedgerCursor>(json).unwrap(),
             cursor
         );
+    }
+
+    #[test]
+    fn a_deletion_s_ranges_cover_its_positions_and_nothing_else() {
+        // A tombstone's ranges are what `oath doctor` excuses, so a range wider
+        // than what was removed would hide corruption beside it.
+        let seq = GlobalSeq::new;
+        let ranges = GlobalSeqRange::covering([seq(7), seq(3), seq(4), seq(9), seq(8), seq(4)]);
+        assert_eq!(
+            ranges,
+            vec![
+                GlobalSeqRange::new(seq(3), seq(4)).unwrap(),
+                GlobalSeqRange::new(seq(7), seq(9)).unwrap(),
+            ]
+        );
+        assert!(ranges[1].contains(seq(8)));
+        assert!(!ranges.iter().any(|r| r.contains(seq(5))));
+        assert!(GlobalSeqRange::new(seq(2), seq(1)).is_none());
+        assert!(GlobalSeqRange::covering([]).is_empty());
+    }
+
+    #[test]
+    fn a_checkpoint_written_before_its_task_state_artifact_still_reads() {
+        // An added optional field needs no new version.
+        let mut value = serde_json::to_value(RuntimeCheckpoint {
+            id: crate::ids::CheckpointId::generate(),
+            session_id: SessionId::generate(),
+            at_cursor: LedgerCursor::new(EventId::generate(), GlobalSeq::FIRST),
+            task_state_version: Some(1),
+            context_checkpoint_id: None,
+            workspace_snapshot_ref: None,
+            memory_watermark: None,
+            child_registry_watermark: None,
+            kernel_snapshot_artifact: None,
+            task_state_artifact: None,
+            created_at: Timestamp::UNIX_EPOCH,
+        })
+        .unwrap();
+        value.as_object_mut().unwrap().remove("task_state_artifact");
+        let read: RuntimeCheckpoint = serde_json::from_value(value).unwrap();
+        assert_eq!(read.task_state_artifact, None);
     }
 
     #[test]

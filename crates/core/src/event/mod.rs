@@ -63,6 +63,10 @@ pub use payload::{
     RecallChannel, RecallPath, SessionClosed,
 };
 pub use payload::{
+    PersonQuestionAnswered, PersonQuestionAsked, PersonQuestionWithdrawn, RuntimeCheckpointCreated,
+    SessionArchived, SessionDeleted, SessionPaused, SessionResumed, SessionUnarchived,
+};
+pub use payload::{
     RemoteTaskCreated, RemoteTaskEnded, RemoteTaskMessageReceived, RemoteTaskMessageSent,
     RemoteTaskUpdated,
 };

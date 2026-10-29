@@ -234,9 +234,56 @@ pub fn body(event: &DomainEvent) -> Option<Value> {
             "message_id": waiting.message_id,
             // The remote tasks a join waits for, additive.
             "remote_task_ids": waiting.remote_task_ids,
+            // The background processes a `process.wait` waits for, the
+            // question a root's turn waits to have answered, and whether it
+            // waits on its session's pause, each additive, read from the
+            // snapshot as the others are.
+            "process_ids": waiting.process_ids,
+            "question_id": waiting.question_id,
+            "paused": waiting.paused,
         })),
         DomainEvent::SessionClosed(closed) => Some(json!({
             "session_id": closed.session_id,
+        })),
+        // A session's lifecycle: the session and, for an archive, the status it
+        // keeps and an unarchive restores, converted. No principal: who acted
+        // is the host's record.
+        DomainEvent::SessionPaused(paused) => Some(json!({
+            "session_id": paused.session_id,
+        })),
+        DomainEvent::SessionResumed(resumed) => Some(json!({
+            "session_id": resumed.session_id,
+        })),
+        DomainEvent::SessionArchived(archived) => Some(json!({
+            "session_id": archived.session_id,
+            "archived_from": crate::dto::SessionState::from(archived.archived_from),
+        })),
+        DomainEvent::SessionUnarchived(unarchived) => Some(json!({
+            "session_id": unarchived.session_id,
+            "restored": crate::dto::SessionState::from(unarchived.restored),
+        })),
+        // The session alone: the ledger ranges a deletion removed are
+        // `global_seq`, which is not a public value, and the deletion carries
+        // nothing the session held.
+        DomainEvent::SessionDeleted(deleted) => Some(json!({
+            "session_id": deleted.session_id,
+        })),
+        // The question's words and the choices offered, and the person's
+        // answer: they are words between the agent and the person, bounded
+        // and inline, which a client puts in front of the person.
+        DomainEvent::PersonQuestionAsked(asked) => Some(json!({
+            "question_id": asked.question_id,
+            "task_id": asked.task_id,
+            "agent_id": asked.agent_id,
+            "question": asked.question,
+            "choices": asked.choices,
+        })),
+        DomainEvent::PersonQuestionAnswered(answered) => Some(json!({
+            "question_id": answered.question_id,
+            "answer": answered.answer,
+        })),
+        DomainEvent::PersonQuestionWithdrawn(withdrawn) => Some(json!({
+            "question_id": withdrawn.question_id,
         })),
         // Identities only: what the person is asked, and the words they asked
         // to have remembered, are in the snapshot and never in a frame, which a

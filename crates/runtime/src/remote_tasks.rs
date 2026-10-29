@@ -634,6 +634,7 @@ impl ExtensionHost {
             created_at: now,
         };
         let task = Task {
+            forked_from_task_id: None,
             id: task_id,
             session_id: context.session_id,
             parent_task_id: Some(context.task_id),
@@ -688,6 +689,7 @@ impl ExtensionHost {
                 event(
                     StreamRef::task(task_id),
                     DomainEvent::TaskCreated(TaskCreated {
+                        forked_from_task_id: None,
                         task_id,
                         parent_task_id: Some(context.task_id),
                         assigned_agent_id: None,

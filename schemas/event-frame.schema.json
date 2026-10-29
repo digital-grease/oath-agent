@@ -124,7 +124,15 @@
         "approval.granted",
         "approval.denied",
         "approval.expired",
-        "approval.cancelled"
+        "approval.cancelled",
+        "session.paused",
+        "session.resumed",
+        "session.archived",
+        "session.unarchived",
+        "session.deleted",
+        "session.question.asked",
+        "session.question.answered",
+        "session.question.withdrawn"
       ]
     },
     "SessionId": {

@@ -94,6 +94,14 @@ pub enum Method {
     /// Retain a session but stop scheduling it.
     #[serde(rename = "session.archive")]
     SessionArchive,
+    /// Restore an archived session to the status it was archived. Declared
+    /// ahead of its shape.
+    #[serde(rename = "session.unarchive")]
+    SessionUnarchive,
+    /// Delete a session and everything it held, leaving a tombstone: the
+    /// person's act, irreversible. Declared ahead of its shape.
+    #[serde(rename = "session.delete")]
+    SessionDelete,
     /// End a session `COMPLETED` and consolidate it.
     #[serde(rename = "session.close")]
     SessionClose,
@@ -107,6 +115,12 @@ pub enum Method {
     /// Answer a pending approval.
     #[serde(rename = "approval.resolve")]
     ApprovalResolve,
+
+    /// Answer a question a session's root agent put to its person: the
+    /// session's own principal's act, which grants nothing. Declared ahead of
+    /// its shape.
+    #[serde(rename = "question.answer")]
+    QuestionAnswer,
 
     /// Read a task's state.
     #[serde(rename = "task.inspect")]
@@ -232,10 +246,13 @@ impl Method {
             Self::SessionCancel => "session.cancel",
             Self::SessionFork => "session.fork",
             Self::SessionArchive => "session.archive",
+            Self::SessionUnarchive => "session.unarchive",
+            Self::SessionDelete => "session.delete",
             Self::SessionClose => "session.close",
             Self::SessionPinRoute => "session.pin_route",
             Self::SessionUnpinRoute => "session.unpin_route",
             Self::ApprovalResolve => "approval.resolve",
+            Self::QuestionAnswer => "question.answer",
             Self::TaskInspect => "task.inspect",
             Self::AgentInspect => "agent.inspect",
             Self::AgentCancel => "agent.cancel",
@@ -284,10 +301,13 @@ impl Method {
             Self::SessionCancel,
             Self::SessionFork,
             Self::SessionArchive,
+            Self::SessionUnarchive,
+            Self::SessionDelete,
             Self::SessionClose,
             Self::SessionPinRoute,
             Self::SessionUnpinRoute,
             Self::ApprovalResolve,
+            Self::QuestionAnswer,
             Self::TaskInspect,
             Self::AgentInspect,
             Self::AgentCancel,
@@ -1926,8 +1946,11 @@ mod tests {
             "session.cancel",
             "session.fork",
             "session.archive",
+            "session.unarchive",
+            "session.delete",
             "session.close",
             "approval.resolve",
+            "question.answer",
             "task.inspect",
             "agent.inspect",
             "agent.cancel",
@@ -1958,6 +1981,21 @@ mod tests {
                 Method::all().iter().any(|m| m.as_str() == expected),
                 "the protocol does not declare {expected}"
             );
+        }
+    }
+
+    #[test]
+    fn a_method_declared_ahead_of_its_shape_is_answered_not_implemented() {
+        // The records unit declares these, and the units that build them give
+        // them shapes. Until then a request for one is `NOT_IMPLEMENTED`, never
+        // guessed at.
+        for method in [
+            Method::SessionUnarchive,
+            Method::SessionDelete,
+            Method::QuestionAnswer,
+        ] {
+            assert!(Method::all().contains(&method));
+            assert!(!method.has_typed_shape(), "{method:?}");
         }
     }
 

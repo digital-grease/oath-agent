@@ -226,6 +226,12 @@ pub const MIGRATIONS: &[Migration] = &[
         sql: include_str!("migrations/0032_chatgpt_plans.sql"),
         rebuilds_tables: true,
     },
+    Migration {
+        version: 33,
+        name: "session_lifecycle",
+        sql: include_str!("migrations/0033_session_lifecycle.sql"),
+        rebuilds_tables: false,
+    },
 ];
 
 /// Every migration of the evaluation store, `eval.db`, in ascending version
@@ -882,5 +888,74 @@ mod tests {
         };
         failed("limited", "USAGE_LIMIT").unwrap();
         assert!(failed("other", "NOT_A_CLASS").is_err());
+    }
+
+    #[test]
+    fn a_session_archived_keeps_what_it_was_and_an_older_store_upgrades_unarchived() {
+        // 0033 adds `archived_from`, present exactly while a session is
+        // `ARCHIVED` and one of the statuses a session may be archived from,
+        // without rebuilding a table; a session written before reads as never
+        // archived.
+        let connection = connection();
+        connection
+            .execute_batch(
+                "CREATE TABLE schema_migrations (
+                     version    INTEGER PRIMARY KEY,
+                     name       TEXT    NOT NULL,
+                     checksum   TEXT    NOT NULL,
+                     applied_at TEXT    NOT NULL
+                 ) STRICT;",
+            )
+            .unwrap();
+        for migration in MIGRATIONS.iter().take_while(|m| m.version < 33) {
+            if migration.rebuilds_tables {
+                connection
+                    .pragma_update(None, "foreign_keys", "OFF")
+                    .unwrap();
+            }
+            apply_one(&connection, migration, &checksum(migration.sql)).unwrap();
+            if migration.rebuilds_tables {
+                connection
+                    .pragma_update(None, "foreign_keys", "ON")
+                    .unwrap();
+            }
+        }
+        connection
+            .execute_batch(
+                "INSERT INTO principals (id, kind, display_name, tenant_scope, status, created_at)
+                 VALUES ('principal_1', 'USER', 'local', NULL, 'ACTIVE', '2026-01-01T00:00:00Z');
+                 INSERT INTO sessions (id, principal_id, status, created_at, updated_at)
+                 VALUES ('session_old', 'principal_1', 'COMPLETED', '2026-01-01T00:00:00Z',
+                         '2026-01-01T00:00:00Z');",
+            )
+            .unwrap();
+
+        apply_all(&connection).unwrap();
+
+        let kept: Option<String> = connection
+            .query_row(
+                "SELECT archived_from FROM sessions WHERE id = 'session_old'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(kept, None, "a session written before was never archived");
+        let insert = |id: &str, status: &str, from: Option<&str>| {
+            connection.execute(
+                "INSERT INTO sessions (id, principal_id, status, created_at, updated_at,
+                                       archived_from)
+                 VALUES (?1, 'principal_1', ?2, '2026-01-01T00:00:00Z',
+                         '2026-01-01T00:00:00Z', ?3)",
+                rusqlite::params![id, status, from],
+            )
+        };
+        insert("archived", "ARCHIVED", Some("COMPLETED")).unwrap();
+        assert!(
+            insert("lost", "ARCHIVED", None).is_err(),
+            "an archive that forgot what it was could not be unarchived"
+        );
+        assert!(insert("stray", "ACTIVE", Some("COMPLETED")).is_err());
+        assert!(insert("unstarted", "ARCHIVED", Some("CREATED")).is_err());
+        assert!(insert("twice", "ARCHIVED", Some("ARCHIVED")).is_err());
     }
 }

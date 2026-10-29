@@ -635,3 +635,55 @@ fn an_extension_record_carries_no_authority() {
         }
     }
 }
+
+#[test]
+fn a_deleted_session_s_tombstone_holds_nothing_the_session_held() {
+    // Item 7: what is left of a deleted session is its identity, who deleted
+    // it, when and the ledger ranges removed. A column beyond those four is a
+    // place for what the person asked to have removed to survive its removal,
+    // and a foreign key to `sessions` would make the tombstone unwritable once
+    // the row it stands for is gone.
+    let h = Harness::new();
+    let connection = h.db.reader().unwrap();
+    assert_eq!(
+        column_names(&connection, "session_deletions"),
+        ["session_id", "deleted_by", "deleted_at", "removed_ranges"]
+    );
+    let sql = schema_sql(&connection)
+        .into_iter()
+        .find(|(kind, name, _)| kind == "table" && name == "session_deletions")
+        .map(|(_, _, sql)| sql)
+        .expect("session_deletions exists");
+    assert!(
+        !sql.to_uppercase().contains("REFERENCES SESSIONS"),
+        "a tombstone outlives the session row it stands for"
+    );
+}
+
+#[test]
+fn a_person_question_holds_its_answer_only_while_answered() {
+    // The answer, who gave it and when are set with `ANSWERED` and only then,
+    // and the store holds that rule, so a question the domain would refuse
+    // cannot be stored. Every question is a session's and its root task's, so
+    // deleting the session reaches it.
+    let h = Harness::new();
+    let connection = h.db.reader().unwrap();
+    let sql = schema_sql(&connection)
+        .into_iter()
+        .find(|(kind, name, _)| kind == "table" && name == "person_questions")
+        .map(|(_, _, sql)| sql)
+        .expect("person_questions exists");
+    for column in ["answer", "answered_by", "answered_at"] {
+        assert!(
+            sql.contains(&format!("(status = 'ANSWERED') = ({column} IS NOT NULL)")),
+            "person_questions.{column} is not tied to ANSWERED"
+        );
+    }
+    for column in ["session_id", "task_id", "agent_id"] {
+        let notnull = columns_of(&connection, "person_questions")
+            .into_iter()
+            .find(|(name, _, _)| name == column)
+            .map(|(_, _, notnull)| notnull);
+        assert_eq!(notnull, Some(true), "person_questions.{column} is required");
+    }
+}

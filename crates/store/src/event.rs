@@ -593,6 +593,32 @@ pub enum StateMutation {
         /// Which session.
         session_id: oath_core::ids::SessionId,
     },
+    /// Record a root agent's question to its person. Commits with
+    /// `session.question.asked`.
+    InsertPersonQuestion(Box<oath_core::session::PersonQuestion>),
+    /// Record the person's answer to a pending question. Commits with
+    /// `session.question.answered`.
+    AnswerPersonQuestion {
+        /// Which question.
+        question_id: oath_core::ids::PersonQuestionId,
+        /// The person's words.
+        answer: String,
+        /// Who answered.
+        answered_by: PrincipalId,
+    },
+    /// End a pending question unanswered. Commits with
+    /// `session.question.withdrawn`.
+    WithdrawPersonQuestion {
+        /// Which question.
+        question_id: oath_core::ids::PersonQuestionId,
+    },
+    /// Record a runtime checkpoint at a session's quiescent point. Commits
+    /// with `runtime.checkpoint.created`.
+    InsertRuntimeCheckpoint(Box<oath_core::checkpoint::RuntimeCheckpoint>),
+    /// Record a deleted session's tombstone. Commits with `session.deleted`,
+    /// after the deletion's own mutations have removed the session's row;
+    /// refused while the row is stored.
+    RecordSessionDeletion(Box<oath_core::session::SessionDeletion>),
     /// Record a memory proposal. Commits with `memory.proposal.created`.
     InsertMemoryProposal(Box<oath_core::memory::MemoryProposal>),
     /// Record a curator's decision and set the proposal's status. Commits with
@@ -1124,9 +1150,9 @@ fn apply_mutation(
 ) -> StoreResult<()> {
     use repository::{
         agent, agent_message, approval, budget, catalog, changeset, constraint, context,
-        credential, extension, grant, inference, kernel, memory, operation, plugin, policy,
-        principal, process, projection, remote_task, sandbox, session, task, trust, working_memory,
-        workspace,
+        credential, extension, grant, inference, kernel, memory, operation, person_question,
+        plugin, policy, principal, process, projection, remote_task, runtime_checkpoint, sandbox,
+        session, session_deletion, task, trust, working_memory, workspace,
     };
 
     match mutation {
@@ -1361,6 +1387,17 @@ fn apply_mutation(
         StateMutation::ResumeTurn { turn_id } => session::resume_turn(tx, *turn_id)?,
         StateMutation::WaitTurn { turn_id } => session::wait_turn(tx, *turn_id)?,
         StateMutation::CloseSession { session_id } => session::close(tx, *session_id, now)?,
+        StateMutation::InsertPersonQuestion(q) => person_question::insert(tx, q)?,
+        StateMutation::AnswerPersonQuestion {
+            question_id,
+            answer,
+            answered_by,
+        } => person_question::answer(tx, *question_id, answer, *answered_by, now)?,
+        StateMutation::WithdrawPersonQuestion { question_id } => {
+            person_question::withdraw(tx, *question_id)?
+        }
+        StateMutation::InsertRuntimeCheckpoint(c) => runtime_checkpoint::insert(tx, c)?,
+        StateMutation::RecordSessionDeletion(d) => session_deletion::insert(tx, d)?,
         StateMutation::InsertMemoryProposal(p) => memory::insert_proposal(tx, p)?,
         StateMutation::CurateMemoryProposal { curation, status } => {
             memory::curate(tx, curation, *status)?

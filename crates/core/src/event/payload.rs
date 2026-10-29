@@ -276,6 +276,11 @@ pub struct TaskCreated {
     /// otherwise, and on every event written before.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub continues_task_id: Option<crate::ids::TaskId>,
+    /// The task it was forked from, the parent session's root task whose
+    /// contract a fork copied. Absent otherwise, and on every event written
+    /// before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forked_from_task_id: Option<crate::ids::TaskId>,
 }
 
 /// An agent instance was admitted.
@@ -911,6 +916,144 @@ pub struct SessionRouteUnpinned {
     pub session_id: SessionId,
     /// Who removed it.
     pub unpinned_by: PrincipalId,
+}
+
+/// A person paused a session: `ACTIVE` to `PAUSED`. On the session's stream,
+/// attributed to the person.
+///
+/// A paused session starts no model call; what was in flight finishes, and
+/// its processes and kernel keep running.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct SessionPaused {
+    /// The session.
+    pub session_id: SessionId,
+    /// Who paused it.
+    pub paused_by: PrincipalId,
+}
+
+/// A person resumed a paused session: `PAUSED` to `ACTIVE`. On the session's
+/// stream, attributed to the person.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct SessionResumed {
+    /// The session.
+    pub session_id: SessionId,
+    /// Who resumed it.
+    pub resumed_by: PrincipalId,
+}
+
+/// A person archived a session. On the session's stream, attributed to the
+/// person.
+///
+/// Carries the status it was archived from, which the session keeps as
+/// `archived_from` and an unarchive restores.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct SessionArchived {
+    /// The session.
+    pub session_id: SessionId,
+    /// The status `ARCHIVED` overwrote.
+    pub archived_from: crate::session::SessionStatus,
+    /// Who archived it.
+    pub archived_by: PrincipalId,
+}
+
+/// A person unarchived a session, restoring the status it was archived. On the
+/// session's stream, attributed to the person. Nothing the archive ended is
+/// restarted.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct SessionUnarchived {
+    /// The session.
+    pub session_id: SessionId,
+    /// The status restored.
+    pub restored: crate::session::SessionStatus,
+    /// Who unarchived it.
+    pub unarchived_by: PrincipalId,
+}
+
+/// A person deleted a session and everything it held.
+///
+/// On the `SYSTEM` stream, since the session's own stream is among what was
+/// removed. Says what the tombstone says and nothing more: the session's
+/// identity, who deleted it, and the ledger positions removed, never what
+/// stood at them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct SessionDeleted {
+    /// The session.
+    pub session_id: SessionId,
+    /// Who deleted it.
+    pub deleted_by: PrincipalId,
+    /// The ledger positions removed, in ascending order.
+    pub removed: Vec<crate::checkpoint::GlobalSeqRange>,
+}
+
+/// A [`RuntimeCheckpoint`](crate::checkpoint::RuntimeCheckpoint) was written
+/// at a session's quiescent point. On the session's stream.
+///
+/// Names the checkpoint and the artifact holding its task's state, and
+/// carries no state itself. The cut is a cursor in the record; the event
+/// carries its event identity only, as
+/// `context.checkpoint.created` does, since a `global_seq` is not a value to
+/// publish.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct RuntimeCheckpointCreated {
+    /// The checkpoint.
+    pub checkpoint_id: crate::ids::CheckpointId,
+    /// The session it checkpoints.
+    pub session_id: SessionId,
+    /// The last event at or before its cut.
+    pub at_event_id: EventId,
+    /// The root task's state at the cut, stored as an artifact, which the
+    /// event declares so that the history retains it. Absent for a session with
+    /// no root task.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_state_artifact: Option<ArtifactId>,
+}
+
+/// A session's root agent asked its person a question. On the session's stream.
+///
+/// Carries the question's words and the choices offered: they are the
+/// agent's words to the person, bounded and inline, as an answer is.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct PersonQuestionAsked {
+    /// The question.
+    pub question_id: crate::ids::PersonQuestionId,
+    /// The root task it is for.
+    pub task_id: TaskId,
+    /// The agent that asked.
+    pub agent_id: AgentId,
+    /// What it asked.
+    pub question: String,
+    /// The answers it offered, which constrain nothing.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub choices: Vec<String>,
+}
+
+/// The person answered a question. On the session's stream, attributed to the
+/// person. The answer grants nothing.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct PersonQuestionAnswered {
+    /// The question.
+    pub question_id: crate::ids::PersonQuestionId,
+    /// The person's words.
+    pub answer: String,
+    /// Who answered it.
+    pub answered_by: PrincipalId,
+}
+
+/// A question ended unanswered: its turn was cancelled, or its session
+/// closed, archived or deleted. On the session's stream.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct PersonQuestionWithdrawn {
+    /// The question.
+    pub question_id: crate::ids::PersonQuestionId,
 }
 
 /// Compaction left a [`ContextCheckpoint`](crate::checkpoint::ContextCheckpoint)
@@ -2024,6 +2167,18 @@ pub struct TurnWaiting {
     /// The remote tasks a join waits for. Additive, as `agent_ids` is.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub remote_task_ids: Vec<crate::ids::RemoteTaskId>,
+    /// The background processes a `process.wait` waits for, any one of whose
+    /// ends wakes it. Additive, as `agent_ids` is.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub process_ids: Vec<ProcessId>,
+    /// The question a root's turn waits for its person to answer. Additive: no
+    /// other wait has one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub question_id: Option<crate::ids::PersonQuestionId>,
+    /// The turn waits on its session's pause, at a point where it would
+    /// have started a model call. Additive, and absent when false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub paused: bool,
 }
 
 /// A Python kernel announced itself and is `RUNNING`.
@@ -2592,6 +2747,33 @@ pub enum DomainEvent {
     /// See [`SessionRouteUnpinned`].
     #[serde(rename = "session.route.unpinned")]
     SessionRouteUnpinned(SessionRouteUnpinned),
+    /// See [`SessionPaused`].
+    #[serde(rename = "session.paused")]
+    SessionPaused(SessionPaused),
+    /// See [`SessionResumed`].
+    #[serde(rename = "session.resumed")]
+    SessionResumed(SessionResumed),
+    /// See [`SessionArchived`].
+    #[serde(rename = "session.archived")]
+    SessionArchived(SessionArchived),
+    /// See [`SessionUnarchived`].
+    #[serde(rename = "session.unarchived")]
+    SessionUnarchived(SessionUnarchived),
+    /// See [`SessionDeleted`].
+    #[serde(rename = "session.deleted")]
+    SessionDeleted(SessionDeleted),
+    /// See [`RuntimeCheckpointCreated`].
+    #[serde(rename = "runtime.checkpoint.created")]
+    RuntimeCheckpointCreated(RuntimeCheckpointCreated),
+    /// See [`PersonQuestionAsked`].
+    #[serde(rename = "session.question.asked")]
+    PersonQuestionAsked(PersonQuestionAsked),
+    /// See [`PersonQuestionAnswered`].
+    #[serde(rename = "session.question.answered")]
+    PersonQuestionAnswered(PersonQuestionAnswered),
+    /// See [`PersonQuestionWithdrawn`].
+    #[serde(rename = "session.question.withdrawn")]
+    PersonQuestionWithdrawn(PersonQuestionWithdrawn),
 }
 
 impl DomainEvent {
@@ -2759,6 +2941,15 @@ impl DomainEvent {
             Self::RouteLeaseEnded(_) => "inference.route.lease.ended",
             Self::SessionRoutePinned(_) => "session.route.pinned",
             Self::SessionRouteUnpinned(_) => "session.route.unpinned",
+            Self::SessionPaused(_) => "session.paused",
+            Self::SessionResumed(_) => "session.resumed",
+            Self::SessionArchived(_) => "session.archived",
+            Self::SessionUnarchived(_) => "session.unarchived",
+            Self::SessionDeleted(_) => "session.deleted",
+            Self::RuntimeCheckpointCreated(_) => "runtime.checkpoint.created",
+            Self::PersonQuestionAsked(_) => "session.question.asked",
+            Self::PersonQuestionAnswered(_) => "session.question.answered",
+            Self::PersonQuestionWithdrawn(_) => "session.question.withdrawn",
         }
     }
 
@@ -2808,6 +2999,9 @@ impl DomainEvent {
             Self::MemoryProposalCreated(e) => return vec![e.body_artifact_id],
             Self::MemoryCreated(e) => return vec![e.body_artifact_id],
             Self::ContextCheckpointCreated(e) => return vec![e.body_artifact_id],
+            Self::RuntimeCheckpointCreated(e) => {
+                return e.task_state_artifact.into_iter().collect();
+            }
             Self::AgentResultRecorded(e) => return vec![e.artifact_id],
             Self::WorkingMemoryItemCreated(e) => return vec![e.content_artifact_id],
             Self::AgentMessageSent(e) => {
@@ -3140,6 +3334,9 @@ mod tests {
                 turn_id: TurnId::generate(),
             }),
             DomainEvent::TurnWaiting(TurnWaiting {
+                paused: false,
+                process_ids: Vec::new(),
+                question_id: None,
                 message_id: None,
                 agent_ids: Vec::new(),
                 remote_task_ids: Vec::new(),
@@ -3307,6 +3504,7 @@ mod tests {
                 body_artifact_id: ArtifactId::generate(),
             }),
             DomainEvent::TaskCreated(TaskCreated {
+                forked_from_task_id: None,
                 continues_task_id: None,
                 task_id: crate::ids::TaskId::generate(),
                 parent_task_id: Some(crate::ids::TaskId::generate()),
@@ -3630,6 +3828,54 @@ mod tests {
                 session_id: SessionId::generate(),
                 unpinned_by: crate::principal::LOCAL_USER,
             }),
+            DomainEvent::SessionPaused(SessionPaused {
+                session_id: SessionId::generate(),
+                paused_by: crate::principal::LOCAL_USER,
+            }),
+            DomainEvent::SessionResumed(SessionResumed {
+                session_id: SessionId::generate(),
+                resumed_by: crate::principal::LOCAL_USER,
+            }),
+            DomainEvent::SessionArchived(SessionArchived {
+                session_id: SessionId::generate(),
+                archived_from: crate::session::SessionStatus::Completed,
+                archived_by: crate::principal::LOCAL_USER,
+            }),
+            DomainEvent::SessionUnarchived(SessionUnarchived {
+                session_id: SessionId::generate(),
+                restored: crate::session::SessionStatus::Completed,
+                unarchived_by: crate::principal::LOCAL_USER,
+            }),
+            DomainEvent::SessionDeleted(SessionDeleted {
+                session_id: SessionId::generate(),
+                deleted_by: crate::principal::LOCAL_USER,
+                removed: crate::checkpoint::GlobalSeqRange::covering([
+                    crate::event::GlobalSeq::new(3),
+                    crate::event::GlobalSeq::new(4),
+                    crate::event::GlobalSeq::new(9),
+                ]),
+            }),
+            DomainEvent::RuntimeCheckpointCreated(RuntimeCheckpointCreated {
+                checkpoint_id: crate::ids::CheckpointId::generate(),
+                session_id: SessionId::generate(),
+                at_event_id: EventId::generate(),
+                task_state_artifact: Some(ArtifactId::generate()),
+            }),
+            DomainEvent::PersonQuestionAsked(PersonQuestionAsked {
+                question_id: crate::ids::PersonQuestionId::generate(),
+                task_id: TaskId::generate(),
+                agent_id: AgentId::generate(),
+                question: "Which branch should I base this on?".into(),
+                choices: vec!["main".into(), "release".into()],
+            }),
+            DomainEvent::PersonQuestionAnswered(PersonQuestionAnswered {
+                question_id: crate::ids::PersonQuestionId::generate(),
+                answer: "main".into(),
+                answered_by: crate::principal::LOCAL_USER,
+            }),
+            DomainEvent::PersonQuestionWithdrawn(PersonQuestionWithdrawn {
+                question_id: crate::ids::PersonQuestionId::generate(),
+            }),
         ]
     }
 
@@ -3834,11 +4080,20 @@ mod tests {
                 DomainEvent::RemoteTaskEnded(_) => 118,
                 DomainEvent::RemoteTaskMessageReceived(_) => 119,
                 DomainEvent::RemoteTaskMessageSent(_) => 120,
+                DomainEvent::SessionPaused(_) => 121,
+                DomainEvent::SessionResumed(_) => 122,
+                DomainEvent::SessionArchived(_) => 123,
+                DomainEvent::SessionUnarchived(_) => 124,
+                DomainEvent::SessionDeleted(_) => 125,
+                DomainEvent::RuntimeCheckpointCreated(_) => 126,
+                DomainEvent::PersonQuestionAsked(_) => 127,
+                DomainEvent::PersonQuestionAnswered(_) => 128,
+                DomainEvent::PersonQuestionWithdrawn(_) => 129,
             }
         }
         let listed: std::collections::BTreeSet<usize> =
             all_variants().iter().map(ordinal).collect();
-        assert_eq!(listed.len(), 121);
+        assert_eq!(listed.len(), 130);
     }
 
     #[test]
@@ -3891,8 +4146,9 @@ mod tests {
         // two pin rows and a verification's withdrawal, four operation rows,
         // two grant-sweep rows, two recovery rows, and an answer's hold and
         // release three plugin rows, an approval's presentation, a remote
-        // agent's card and five remote task rows.
-        assert_eq!(all_variants().len(), 121);
+        // agent's card and five remote task rows; five session lifecycle rows,
+        // a runtime checkpoint and three person-question rows.
+        assert_eq!(all_variants().len(), 130);
     }
 
     #[test]
@@ -4022,12 +4278,21 @@ mod tests {
                 "remote_task.message.received",
                 "remote_task.message.sent",
                 "remote_task.updated",
+                "runtime.checkpoint.created",
                 "sandbox.denied",
+                "session.archived",
                 "session.assistant_message.completed",
                 "session.closed",
                 "session.created",
+                "session.deleted",
+                "session.paused",
+                "session.question.answered",
+                "session.question.asked",
+                "session.question.withdrawn",
+                "session.resumed",
                 "session.route.pinned",
                 "session.route.unpinned",
+                "session.unarchived",
                 "session.user_message.received",
                 "skill.activated",
                 "skill.reference.loaded",
@@ -4096,6 +4361,9 @@ mod tests {
                         // A task delegated to a remote agent is a durable
                         // object of its own, not an agent's.
                         | "remote_task"
+                        // A runtime checkpoint is a durable object of the session's
+                        // runtime, not a context checkpoint.
+                        | "runtime"
                 ),
                 "unexpected namespace {:?}",
                 ty.namespace()

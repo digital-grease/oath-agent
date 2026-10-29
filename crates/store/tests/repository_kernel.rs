@@ -344,6 +344,7 @@ fn a_kernel_is_restored_once_and_only_from_its_own_sessions_save() {
         }),
         vec![StateMutation::InsertSession(Box::new(
             oath_core::session::Session {
+                archived_from: None,
                 id: other_session,
                 principal_id: b.principal_id,
                 root_agent_id: None,

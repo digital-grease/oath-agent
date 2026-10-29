@@ -88,6 +88,16 @@
           "const": "session.archive"
         },
         {
+          "description": "Restore an archived session to the status it was archived. Declared ahead of\nits shape.",
+          "type": "string",
+          "const": "session.unarchive"
+        },
+        {
+          "description": "Delete a session and everything it held, leaving a tombstone: the person's\nact, irreversible. Declared ahead of its shape.",
+          "type": "string",
+          "const": "session.delete"
+        },
+        {
           "description": "End a session `COMPLETED` and consolidate it.",
           "type": "string",
           "const": "session.close"
@@ -106,6 +116,11 @@
           "description": "Answer a pending approval.",
           "type": "string",
           "const": "approval.resolve"
+        },
+        {
+          "description": "Answer a question a session's root agent put to its person: the session's\nown principal's act, which grants nothing. Declared ahead of its shape.",
+          "type": "string",
+          "const": "question.answer"
         },
         {
           "description": "Read a task's state.",

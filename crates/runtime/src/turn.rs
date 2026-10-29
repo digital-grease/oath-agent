@@ -542,6 +542,9 @@ impl TurnRunner<'_> {
                     StreamRef::turn(turn_id),
                     self.clock.now(),
                     DomainEvent::TurnWaiting(oath_core::event::TurnWaiting {
+                        paused: false,
+                        process_ids: Vec::new(),
+                        question_id: None,
                         message_id: progress.awaiting,
                         agent_ids: waiting_on_agents.clone(),
                         remote_task_ids: waited.remote.clone(),

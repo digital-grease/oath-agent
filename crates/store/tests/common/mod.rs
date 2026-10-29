@@ -90,6 +90,7 @@ impl Harness {
             created_at: now,
         };
         let session = Session {
+            archived_from: None,
             id: session_id,
             principal_id,
             root_agent_id: None,
@@ -105,6 +106,7 @@ impl Harness {
             route_pin: None,
         };
         let task = Task {
+            forked_from_task_id: None,
             continues_task_id: None,
             capability_request: Vec::new(),
             context_spec: Default::default(),

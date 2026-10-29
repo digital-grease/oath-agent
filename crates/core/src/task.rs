@@ -86,6 +86,12 @@ pub struct Task {
     /// one written.
     #[serde(default)]
     pub continues_task_id: Option<TaskId>,
+    /// The task this one was forked from: the parent session's root task,
+    /// whose contract a fork copies with a new identity. Not
+    /// [`Self::continues_task_id`], which a restart's chain counts along.
+    /// Absent on every task no fork made, and on every one written.
+    #[serde(default)]
+    pub forked_from_task_id: Option<TaskId>,
 }
 
 /// What a delegation offers a child's context beyond its own task.
@@ -631,6 +637,7 @@ mod tests {
 
     fn contract() -> Task {
         Task {
+            forked_from_task_id: None,
             continues_task_id: None,
             capability_request: Vec::new(),
             context_spec: Default::default(),

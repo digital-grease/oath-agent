@@ -1945,6 +1945,7 @@ mod tests {
 
     fn domain_session() -> Session {
         Session {
+            archived_from: None,
             id: SessionId::generate(),
             principal_id: PrincipalId::generate(),
             root_agent_id: Some(AgentId::generate()),

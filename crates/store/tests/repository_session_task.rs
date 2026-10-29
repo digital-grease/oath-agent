@@ -54,6 +54,7 @@ fn commit(
 fn plain_session(h: &Harness, principal_id: PrincipalId) -> Session {
     let now = h.now();
     Session {
+        archived_from: None,
         id: h.world.next_id(),
         principal_id,
         root_agent_id: None,
@@ -142,6 +143,7 @@ fn insert_turn(h: &Harness, turn: &Turn) -> Result<(), StoreError> {
 /// reached lives in [`TaskState`].
 fn plain_task(h: &Harness, session_id: SessionId, objective: &str) -> Task {
     Task {
+        forked_from_task_id: None,
         continues_task_id: None,
         capability_request: Vec::new(),
         context_spec: Default::default(),
@@ -391,11 +393,14 @@ fn a_session_round_trips_every_field() {
     let created_at = h.now();
     let updated_at = h.now();
 
+    // Archived from `PAUSED`, so the status and the one it overwrote are two
+    // distinct values.
     let session = Session {
+        archived_from: Some(SessionStatus::Paused),
         id: h.world.next_id(),
         principal_id: b.principal_id,
         root_agent_id: Some(b.agent_id),
-        status: SessionStatus::Paused,
+        status: SessionStatus::Archived,
         lifecycle: SessionLifecycle::ClientAttached,
         parent_session_id: Some(b.session_id),
         fork_cursor: Some(fork_cursor),
@@ -415,7 +420,20 @@ fn a_session_round_trips_every_field() {
     assert_eq!(stored.id, session.id);
     assert_eq!(stored.principal_id, b.principal_id);
     assert_eq!(stored.root_agent_id, Some(b.agent_id));
-    assert_eq!(stored.status, SessionStatus::Paused);
+    assert_eq!(stored.status, SessionStatus::Archived);
+    assert_eq!(
+        stored.archived_from,
+        Some(SessionStatus::Paused),
+        "an unarchive restores what the archive overwrote"
+    );
+    assert_eq!(
+        stored_text(
+            &h,
+            "SELECT archived_from FROM sessions WHERE id = ?1",
+            &session.id.to_string()
+        ),
+        "PAUSED"
+    );
     assert_eq!(stored.lifecycle, SessionLifecycle::ClientAttached);
     // `id` and `parent_session_id` hold the same kind of value; distinct ones
     // are what makes a swapped column index visible rather than harmless.
@@ -526,6 +544,11 @@ fn every_session_status_survives_storage() {
     ] {
         let mut session = plain_session(&h, b.principal_id);
         session.status = status;
+        // An archived session keeps what it was archived from, and only an
+        // archived one does.
+        if status == SessionStatus::Archived {
+            session.archived_from = Some(SessionStatus::Completed);
+        }
         insert_session(&h, &session).expect("insert session");
 
         let stored = session::get(&reader, session.id)
@@ -545,6 +568,44 @@ fn every_session_status_survives_storage() {
             "{status:?} is stored under an unexpected label"
         );
     }
+}
+
+#[test]
+fn an_archived_session_cannot_forget_what_it_was_archived_from() {
+    // `ARCHIVED` overwrites the status an unarchive must restore, so the store
+    // refuses an archived session without `archived_from`, and `archived_from`
+    // on one not archived, rather than leaving the unarchive to guess.
+    let h = Harness::new();
+    let b = h.bootstrap();
+
+    let mut forgot = plain_session(&h, b.principal_id);
+    forgot.status = SessionStatus::Archived;
+    assert!(insert_session(&h, &forgot).is_err());
+
+    let mut stray = plain_session(&h, b.principal_id);
+    stray.status = SessionStatus::Active;
+    stray.archived_from = Some(SessionStatus::Completed);
+    assert!(insert_session(&h, &stray).is_err());
+
+    // A plain status change cannot archive one either: it has no status to
+    // keep.
+    let err = commit(
+        &h,
+        b.session_id,
+        "archive by a bare status change",
+        vec![StateMutation::SetSessionStatus {
+            session_id: b.session_id,
+            status: SessionStatus::Archived,
+            expected_version: 1,
+        }],
+    );
+    assert!(err.is_err());
+    let reader = h.db.reader().unwrap();
+    let stored = session::get(&reader, b.session_id)
+        .unwrap()
+        .expect("session row");
+    assert_eq!(stored.status, SessionStatus::Created);
+    assert_eq!(stored.archived_from, None);
 }
 
 #[test]
@@ -1099,6 +1160,9 @@ fn a_task_contract_round_trips_every_field() {
     let amended_at = h.now();
 
     let task = Task {
+        // The task a fork copied. Not `continues_task_id`, which stays absent
+        // here so a swapped column shows.
+        forked_from_task_id: Some(b.task_id),
         continues_task_id: None,
         capability_request: Vec::new(),
         context_spec: Default::default(),
@@ -1172,6 +1236,8 @@ fn a_task_contract_round_trips_every_field() {
         "the shape a deliverable is judged against survives as a document"
     );
     assert_eq!(stored.contract_version, 4);
+    assert_eq!(stored.forked_from_task_id, Some(b.task_id));
+    assert_eq!(stored.continues_task_id, None);
     assert_eq!(stored.created_at, created_at);
     assert_eq!(stored.amended_at, Some(amended_at));
     assert_ne!(

@@ -353,6 +353,13 @@ define_id!(
     MemoryScopeQuestionId => "mquestion"
 );
 define_id!(
+    /// A question a session's root agent put to its person, which a turn
+    /// waits durably to have answered. Not a [`MemoryScopeQuestionId`]: that
+    /// question is the host's, about where a memory applies, and this one is
+    /// the agent's words.
+    PersonQuestionId => "question"
+);
+define_id!(
     /// The model and dimension a set of comparable vectors came.
     EmbeddingSpaceId => "espace"
 );

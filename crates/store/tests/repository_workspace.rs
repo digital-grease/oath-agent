@@ -729,6 +729,9 @@ fn only_a_waiting_turn_resumes() {
             &h,
             StreamRef::session(b.session_id),
             DomainEvent::TurnWaiting(TurnWaiting {
+                paused: false,
+                process_ids: Vec::new(),
+                question_id: None,
                 message_id: None,
                 agent_ids: Vec::new(),
                 remote_task_ids: Vec::new(),

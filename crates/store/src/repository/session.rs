@@ -26,7 +26,8 @@ const ENTITY: &str = "session";
 
 const COLUMNS: &str = "id, principal_id, root_agent_id, status, lifecycle, \
                        parent_session_id, fork_event_id, fork_global_seq, current_task_id, \
-                       active_worker_id, created_at, updated_at, version, route_pin";
+                       active_worker_id, created_at, updated_at, version, route_pin, \
+                       archived_from";
 
 /// Insert a new session.
 ///
@@ -39,8 +40,8 @@ pub(crate) fn insert(tx: &Transaction<'_>, session: &Session) -> StoreResult<()>
         "INSERT INTO sessions (id, principal_id, root_agent_id, status, lifecycle,
                                parent_session_id, fork_event_id, fork_global_seq,
                                current_task_id, active_worker_id, created_at, updated_at,
-                               version, route_pin)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+                               version, route_pin, archived_from)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
         params![
             session.id.to_string(),
             session.principal_id.to_string(),
@@ -62,6 +63,11 @@ pub(crate) fn insert(tx: &Transaction<'_>, session: &Session) -> StoreResult<()>
                 .route_pin
                 .as_ref()
                 .map(|pin| json_to_sql(TABLE, "route_pin", pin))
+                .transpose()?,
+            session
+                .archived_from
+                .as_ref()
+                .map(enum_to_sql)
                 .transpose()?,
         ],
     );
@@ -424,6 +430,9 @@ fn from_row(row: &rusqlite::Row<'_>) -> StoreResult<Session> {
         version: u64_from_sql(TABLE, "version", column::<i64>(row, 12)?)?,
         route_pin: opt_text(row, 13)?
             .map(|raw| json_from_sql(TABLE, "route_pin", &raw))
+            .transpose()?,
+        archived_from: opt_text(row, 14)?
+            .map(|raw| enum_from_sql::<SessionStatus>(TABLE, "archived_from", &raw))
             .transpose()?,
     })
 }
