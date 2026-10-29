@@ -168,7 +168,11 @@
 //! running, a pause and an archive, its root task's state at the cut kept whole as
 //! an artifact; a waiting turn's resumption reads the ledger from the latest
 //! checkpoint before the turn began, and what follows a checkpoint always wins over
-//! it.
+//! it. A person forks a session from its latest checkpoint: a new session, root and
+//! task copied from the cut, its grants made anew, whose history is a projection
+//! over its lineage, the parent's events up to the cut and then its own, read so by
+//! its context, its `history.*` tools and a client's replay, no event copied; its
+//! kernel starts from the parent's save at the cut.
 //!
 //! # What is deliberately absent
 //!
@@ -259,8 +263,9 @@ pub mod embedding {
 }
 pub use error::{RuntimeError, RuntimeResult};
 pub use session::{
-    AgentCancellation, AnsweredQuestion, Archived, ChangesetPublication, InProcessSessionRuntime,
-    InitialTask, SessionHandle, SessionRecords, SessionRuntime, checkpoint_task_state,
+    AgentCancellation, AnsweredQuestion, Archived, ChangesetPublication, Forked,
+    InProcessSessionRuntime, InitialTask, SessionHandle, SessionRecords, SessionRuntime,
+    checkpoint_task_state,
 };
 pub use tools::{ToolCatalog, ToolOutcome};
 pub use turn::{Cancellation, TurnOutcome};

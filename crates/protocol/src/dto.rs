@@ -657,6 +657,11 @@ pub struct SessionSummary {
     pub status: SessionState,
     /// The session this one was forked from.
     pub forked_from: Option<SessionId>,
+    /// Where in the parent's history it was forked, as a public cursor: its
+    /// history holds the parent's events up to this one. Absent for a session
+    /// forked from nothing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forked_at: Option<EventCursor>,
     /// When it was created.
     pub created_at: Timestamp,
     /// When it last changed.
@@ -672,6 +677,7 @@ impl SessionSummary {
     /// Note what is dropped: the optimistic-concurrency `version`, the active
     /// worker, and the fork event id. A client has no use for any of them, and
     /// publishing them would invite a client to reason about host internals.
+    /// The fork's cut is shown as the public cursor of its position instead.
     #[must_use]
     pub fn from_domain(session: &Session) -> Self {
         Self {
@@ -679,6 +685,9 @@ impl SessionSummary {
             principal_id: session.principal_id,
             status: session.status.into(),
             forked_from: session.parent_session_id,
+            forked_at: session
+                .fork_cursor
+                .map(|cut| EventCursor::from_global_seq(cut.global_seq)),
             created_at: session.created_at,
             updated_at: session.updated_at,
             workspace: None,

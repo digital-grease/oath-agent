@@ -124,10 +124,17 @@ pub(crate) fn restore(
         entity: SNAPSHOT_ENTITY,
         id: snapshot_id.to_string(),
     })?;
-    if snapshot.session_id != kernel.session_id {
+    // Its own session's save, or, for a fork that has made none, the save
+    // its parent's checkpoint at the cut names: never another session's
+    // otherwise.
+    if snapshot.session_id != kernel.session_id
+        && starting_snapshot_for_session(tx, kernel.session_id)?
+            .is_none_or(|inherited| inherited.id != snapshot.id)
+    {
         return Err(StoreError::Domain(oath_core::DomainError::Malformed {
             field: "PythonKernel.restored_from_snapshot_id",
-            reason: "a kernel is restored only from a save of its own session",
+            reason: "a kernel is restored only from a save of its own session, or from the save \
+                     its fork started from",
         }));
     }
     let changed = tx.execute(
@@ -321,6 +328,64 @@ pub fn latest_snapshot_for_session(
     let mut rows = statement.query([session_id.to_string()])?;
     match rows.next()? {
         Some(row) => Ok(Some(snapshot_from_row(connection, row)?)),
+        None => Ok(None),
+    }
+}
+
+/// The save `artifact_id` holds, if a kernel made one: what a checkpoint's
+/// `kernel_snapshot_artifact` names.
+///
+/// # Errors
+///
+/// Returns [`StoreError::CorruptRow`] if a stored value cannot be decoded.
+pub fn snapshot_for_artifact(
+    connection: &Connection,
+    artifact_id: ArtifactId,
+) -> StoreResult<Option<KernelSnapshot>> {
+    let mut statement = connection.prepare(&format!(
+        "SELECT {SNAPSHOT_COLUMNS} FROM kernel_snapshots WHERE artifact_id = ?1
+         ORDER BY created_at DESC, rowid DESC LIMIT 1"
+    ))?;
+    let mut rows = statement.query([artifact_id.to_string()])?;
+    match rows.next()? {
+        Some(row) => Ok(Some(snapshot_from_row(connection, row)?)),
+        None => Ok(None),
+    }
+}
+
+/// The save a kernel of `session_id` starting now is restored from: the
+/// session's own latest, or, for a fork that has made none, the save its
+/// parent's checkpoint at the fork's cut names, which a fork of a fork
+/// names in turn. `None` when neither holds one: the kernel starts empty.
+///
+/// The parent's save is read, never changed: the parent's kernel and its
+/// saves are its own.
+///
+/// # Errors
+///
+/// Returns [`StoreError::CorruptRow`] if a stored value cannot be decoded.
+pub fn starting_snapshot_for_session(
+    connection: &Connection,
+    session_id: SessionId,
+) -> StoreResult<Option<KernelSnapshot>> {
+    if let Some(own) = latest_snapshot_for_session(connection, session_id)? {
+        return Ok(Some(own));
+    }
+    let Some(session) = super::session::get(connection, session_id)? else {
+        return Ok(None);
+    };
+    let (Some(parent), Some(cut)) = (session.parent_session_id, session.fork_cursor) else {
+        return Ok(None);
+    };
+    // The checkpoint the fork started from is the parent's at its cut.
+    let Some(checkpoint) =
+        super::runtime_checkpoint::at_or_before(connection, parent, cut.global_seq)?
+            .filter(|checkpoint| checkpoint.at_cursor == cut)
+    else {
+        return Ok(None);
+    };
+    match checkpoint.kernel_snapshot_artifact {
+        Some(artifact_id) => snapshot_for_artifact(connection, artifact_id),
         None => Ok(None),
     }
 }

@@ -377,12 +377,13 @@ impl Adapter {
         {
             let mut state = self.state();
             if let Some(session) = state.sessions.get_mut(&session_id) {
-                session.root = snapshot
-                    .agents
-                    .iter()
-                    .find(|agent| agent.parent_agent_id.is_none())
-                    .map(|agent| agent.agent_id)
-                    .or(session.root);
+                session.rooted(
+                    snapshot
+                        .agents
+                        .iter()
+                        .find(|agent| agent.parent_agent_id.is_none())
+                        .map(|agent| agent.agent_id),
+                );
                 session.seed(&snapshot.pending_approvals);
             }
         }

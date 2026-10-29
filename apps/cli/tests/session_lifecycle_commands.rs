@@ -293,3 +293,78 @@ fn a_question_is_shown_and_answered_from_the_command_line() {
     let shown = succeed(oath(dir, &["session", "show", &session]), "show");
     assert!(!shown.contains("question  "), "{shown}");
 }
+
+// `oath session fork` refuses a session with no checkpoint, and forks one that
+// has one, printing the new session and the cut; `oath session show` names the
+// parent and the cut, and the fork takes a prompt of its own while the parent
+// is untouched.
+#[test]
+fn a_session_is_forked_and_shown_with_its_parent_from_the_command_line() {
+    let dir = tempfile::tempdir().unwrap();
+    for sub in ["run", "data", "repo", "state"] {
+        std::fs::create_dir_all(dir.path().join(sub)).unwrap();
+    }
+    std::fs::write(dir.path().join("answers.json"), ANSWERS).unwrap();
+    let dir = dir.path();
+    let repo = dir.join("repo").display().to_string();
+    let script = dir.join("answers.json").display().to_string();
+    let with_model = |arguments: &[&str]| {
+        let mut all = arguments.to_vec();
+        all.extend(["--workspace", &repo, "--model-script", &script]);
+        oath(dir, &all)
+    };
+    let session = succeed(
+        oath(
+            dir,
+            &[
+                "session",
+                "new",
+                "--objective",
+                "a short task",
+                "--workspace",
+                &repo,
+            ],
+        ),
+        "new",
+    )
+    .trim()
+    .to_owned();
+
+    let refused = fail(
+        with_model(&["session", "fork", &session]),
+        "a fork with nothing to fork from",
+    );
+    assert!(refused.contains("no checkpoint"), "{refused}");
+
+    succeed(
+        with_model(&["session", "prompt", &session, "start"]),
+        "prompt",
+    );
+    let forked = succeed(with_model(&["session", "fork", &session]), "fork");
+    let fork = forked
+        .lines()
+        .find_map(|line| line.strip_prefix("session   "))
+        .expect("the new session is named")
+        .trim()
+        .to_owned();
+    assert_ne!(fork, session);
+    let cut = forked
+        .lines()
+        .find_map(|line| line.strip_prefix(&format!("forked    from {session} at ")))
+        .unwrap_or_else(|| panic!("the cut is named: {forked}"))
+        .trim()
+        .to_owned();
+
+    let shown = succeed(oath(dir, &["session", "show", &fork]), "show");
+    assert!(
+        shown.contains(&format!("forked    from {session} at {cut}")),
+        "{shown}"
+    );
+    let parent = succeed(oath(dir, &["session", "show", &session]), "show the parent");
+    assert!(!parent.contains("forked"), "{parent}");
+
+    succeed(
+        with_model(&["session", "prompt", &fork, "go on"]),
+        "prompt the fork",
+    );
+}

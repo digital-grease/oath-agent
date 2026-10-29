@@ -673,6 +673,80 @@ async fn a_session_is_listed_and_loaded_with_its_history_in_another_editor() {
     host.stop().await;
 }
 
+// An editor's `session/load` of a fork shows its history, the parent's
+// conversation up to the cut, and none of what the parent said after it, though
+// the editor holds the parent open too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_editor_loads_a_fork_with_its_parents_conversation_to_the_cut() {
+    let host = Host::start(&answers(&["first answer", "second answer", "fork answer"])).await;
+    let folder = host.folder("lineage", false).await;
+    let mut editor = Editor::start(&host.endpoint);
+    editor.initialize().await;
+    let parent = editor.open(&folder).await;
+    editor
+        .call(
+            "session/prompt",
+            json!({ "sessionId": parent, "prompt": [{ "type": "text", "text": "hello" }] }),
+            &mut Vec::new(),
+        )
+        .await
+        .unwrap();
+
+    let (person, _events) = host.person().await;
+    let Response::SessionFork(forked) = person
+        .call(Request::SessionFork(
+            oath_protocol::command::SessionForkParams {
+                session_id: parent.parse().unwrap(),
+            },
+        ))
+        .await
+        .expect("forked")
+    else {
+        panic!("not a fork")
+    };
+    let fork = forked.session.session_id.to_string();
+    editor
+        .call(
+            "session/prompt",
+            json!({ "sessionId": parent, "prompt": [{ "type": "text", "text": "again" }] }),
+            &mut Vec::new(),
+        )
+        .await
+        .unwrap();
+
+    let mut replayed = Vec::new();
+    editor
+        .call(
+            "session/load",
+            json!({ "sessionId": fork, "cwd": folder, "mcpServers": [] }),
+            &mut replayed,
+        )
+        .await
+        .expect("loaded");
+    assert!(
+        replayed
+            .iter()
+            .filter(|m| m["method"] == "session/update")
+            .all(|m| m["params"]["sessionId"] == fork.as_str()),
+        "shown as the fork's"
+    );
+    assert_eq!(said(&replayed, "user_message_chunk"), "hello");
+    assert_eq!(said(&replayed, "agent_message_chunk"), "first answer");
+
+    let mut seen = Vec::new();
+    editor
+        .call(
+            "session/prompt",
+            json!({ "sessionId": fork, "prompt": [{ "type": "text", "text": "go on" }] }),
+            &mut seen,
+        )
+        .await
+        .unwrap();
+    assert_eq!(said(&seen, "agent_message_chunk"), "fork answer");
+    editor.close().await;
+    host.stop().await;
+}
+
 /// The data directory's daemon, found by its command line, stopped when the
 /// test ends however it ends.
 struct Started(PathBuf);

@@ -179,6 +179,23 @@
       ]
     },
     {
+      "description": "See [`SessionForkResult`].",
+      "type": "object",
+      "properties": {
+        "method": {
+          "type": "string",
+          "const": "session.fork"
+        },
+        "result": {
+          "$ref": "#/$defs/SessionForkResult"
+        }
+      },
+      "required": [
+        "method",
+        "result"
+      ]
+    },
+    {
       "description": "See [`TaskInspectResult`].",
       "type": "object",
       "properties": {
@@ -812,6 +829,17 @@
             }
           ]
         },
+        "forked_at": {
+          "description": "Where in the parent's history it was forked, as a public cursor: its history\nholds the parent's events up to this one. Absent for a session forked from\nnothing.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/EventCursor"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "created_at": {
           "description": "When it was created.",
           "$ref": "#/$defs/Timestamp"
@@ -885,6 +913,11 @@
           "const": "ARCHIVED"
         }
       ]
+    },
+    "EventCursor": {
+      "description": "An opaque client position in the durable event stream. Store it and hand it back on reconnect. Do not parse it, order it, or do arithmetic on it: its structure is the server's and may change.",
+      "type": "string",
+      "pattern": "^[a-z0-9]+_.+$"
     },
     "Timestamp": {
       "description": "UTC instant in RFC 3339 form.",
@@ -2009,11 +2042,6 @@
       "type": "string",
       "pattern": "^question_[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
     },
-    "EventCursor": {
-      "description": "An opaque client position in the durable event stream. Store it and hand it back on reconnect. Do not parse it, order it, or do arithmetic on it: its structure is the server's and may change.",
-      "type": "string",
-      "pattern": "^[a-z0-9]+_.+$"
-    },
     "SessionPromptResult": {
       "description": "Result of [`Method::SessionPrompt`].",
       "type": "object",
@@ -2080,6 +2108,34 @@
       },
       "required": [
         "status"
+      ]
+    },
+    "SessionForkResult": {
+      "description": "Result of [`Method::SessionFork`].",
+      "type": "object",
+      "properties": {
+        "session": {
+          "description": "The new session, naming the one it was forked from and the cut.",
+          "$ref": "#/$defs/SessionSummary"
+        },
+        "root_task": {
+          "description": "Its root task, copied from the parent's.",
+          "$ref": "#/$defs/TaskSummary"
+        },
+        "forked_from_task_id": {
+          "description": "The parent's root task it was copied from.",
+          "$ref": "#/$defs/TaskId"
+        },
+        "fork_cursor": {
+          "description": "The cut: the position of the parent's last event the fork's history\nholds.",
+          "$ref": "#/$defs/EventCursor"
+        }
+      },
+      "required": [
+        "session",
+        "root_task",
+        "forked_from_task_id",
+        "fork_cursor"
       ]
     },
     "TaskInspectResult": {

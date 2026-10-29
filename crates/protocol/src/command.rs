@@ -88,7 +88,8 @@ pub enum Method {
     /// Cancel a session's in-flight work.
     #[serde(rename = "session.cancel")]
     SessionCancel,
-    /// Branch a session from a point in its history.
+    /// Branch a session from its latest checkpoint: a new session whose
+    /// history is the parent's up to the cut and then its own.
     #[serde(rename = "session.fork")]
     SessionFork,
     /// Retain a session but stop scheduling it.
@@ -359,6 +360,7 @@ impl Method {
                 | Self::SessionPause
                 | Self::SessionArchive
                 | Self::SessionUnarchive
+                | Self::SessionFork
                 | Self::TaskInspect
                 | Self::AgentInspect
                 | Self::AgentCancel
@@ -597,6 +599,35 @@ pub struct SessionUnarchiveParams {
 pub struct SessionUnarchiveResult {
     /// The status restored.
     pub status: SessionState,
+}
+
+/// Parameters for [`Method::SessionFork`].
+///
+/// The person's act: forks the session from its latest runtime checkpoint.
+/// Refused for a session with no checkpoint or with a turn running or waiting.
+/// The fork is a new session with a new root agent and a task copied from the
+/// parent's at the cut, its grants made anew from the host's configuration and
+/// none of the parent's approvals carried, the person's pin copied, in the same
+/// folder as it is now. Its history, as an attach replays it, is the parent's
+/// up to the cut and then its own.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct SessionForkParams {
+    /// The session to fork.
+    pub session_id: SessionId,
+}
+
+/// Result of [`Method::SessionFork`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct SessionForkResult {
+    /// The new session, naming the one it was forked from and the cut.
+    pub session: SessionSummary,
+    /// Its root task, copied from the parent's.
+    pub root_task: TaskSummary,
+    /// The parent's root task it was copied from.
+    pub forked_from_task_id: TaskId,
+    /// The cut: the position of the parent's last event the fork's history
+    /// holds.
+    pub fork_cursor: EventCursor,
 }
 
 /// Parameters for [`Method::TaskInspect`].
@@ -1655,6 +1686,9 @@ pub enum Request {
     /// See [`SessionUnarchiveParams`].
     #[serde(rename = "session.unarchive")]
     SessionUnarchive(SessionUnarchiveParams),
+    /// See [`SessionForkParams`].
+    #[serde(rename = "session.fork")]
+    SessionFork(SessionForkParams),
     /// See [`TaskInspectParams`].
     #[serde(rename = "task.inspect")]
     TaskInspect(TaskInspectParams),
@@ -1769,6 +1803,7 @@ impl Request {
             Self::SessionPause(_) => Method::SessionPause,
             Self::SessionArchive(_) => Method::SessionArchive,
             Self::SessionUnarchive(_) => Method::SessionUnarchive,
+            Self::SessionFork(_) => Method::SessionFork,
             Self::TaskInspect(_) => Method::TaskInspect,
             Self::ArtifactGet(_) => Method::ArtifactGet,
             Self::AgentInspect(_) => Method::AgentInspect,
@@ -1834,6 +1869,9 @@ impl Request {
                 | Self::SessionPause(_)
                 | Self::SessionArchive(_)
                 | Self::SessionUnarchive(_)
+                // Forking reads the whole of a session's history into a new
+                // one, so it is the session's person's act too.
+                | Self::SessionFork(_)
                 | Self::SessionPinRoute(_)
                 | Self::SessionUnpinRoute(_)
                 | Self::MemoryRemember(_)
@@ -1891,6 +1929,9 @@ pub enum Response {
     /// See [`SessionUnarchiveResult`].
     #[serde(rename = "session.unarchive")]
     SessionUnarchive(SessionUnarchiveResult),
+    /// See [`SessionForkResult`].
+    #[serde(rename = "session.fork")]
+    SessionFork(Box<SessionForkResult>),
     /// See [`TaskInspectResult`].
     #[serde(rename = "task.inspect")]
     TaskInspect(TaskInspectResult),
@@ -2005,6 +2046,7 @@ impl Response {
             Self::SessionPause(_) => Method::SessionPause,
             Self::SessionArchive(_) => Method::SessionArchive,
             Self::SessionUnarchive(_) => Method::SessionUnarchive,
+            Self::SessionFork(_) => Method::SessionFork,
             Self::TaskInspect(_) => Method::TaskInspect,
             Self::ArtifactGet(_) => Method::ArtifactGet,
             Self::AgentInspect(_) => Method::AgentInspect,
@@ -2158,6 +2200,9 @@ mod tests {
                 session_id: SessionId::generate(),
             }),
             Request::SessionUnarchive(SessionUnarchiveParams {
+                session_id: SessionId::generate(),
+            }),
+            Request::SessionFork(SessionForkParams {
                 session_id: SessionId::generate(),
             }),
             Request::QuestionAnswer(QuestionAnswerParams {

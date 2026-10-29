@@ -305,6 +305,7 @@ mod tests {
                 principal_id: oath_core::principal::LOCAL_USER,
                 status: oath_protocol::dto::SessionState::Active,
                 forked_from: None,
+                forked_at: None,
                 created_at: now,
                 updated_at: now,
                 workspace: None,

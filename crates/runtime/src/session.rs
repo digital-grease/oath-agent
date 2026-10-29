@@ -52,10 +52,13 @@ use oath_store::{Database, DeferredCause, EventWriter, SqliteEventStore, StateMu
 use crate::interruption::Interruption;
 
 mod checkpoints;
+mod fork;
 mod lifecycle;
 mod waits;
 
 pub use checkpoints::checkpoint_task_state;
+pub use fork::Forked;
+pub(crate) use fork::fork_notice;
 
 use crate::config::{ModelSource, RuntimeConfig};
 
@@ -390,6 +393,25 @@ pub trait SessionRuntime: Send + Sync + std::fmt::Debug {
         let _ = (by, session_id);
         Err(RuntimeError::Refused(
             "this runtime does not archive sessions".to_owned(),
+        ))
+    }
+
+    /// Fork a session as `by` from its latest runtime checkpoint: a new session
+    /// whose history is the parent's up to the cut and then its own, with a new
+    /// root agent and a task copied from the parent's at the cut, its grants
+    /// made anew, the pin copied, in the same folder as it is now. The parent
+    /// is untouched.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError::SessionNotFound`] for an unknown session, and
+    /// [`RuntimeError::Refused`] for one that is not `by`'s, has a turn
+    /// running or waiting, or has no checkpoint, or a runtime that does not
+    /// fork sessions.
+    fn fork(&self, by: PrincipalId, session_id: SessionId) -> RuntimeResult<Forked> {
+        let _ = (by, session_id);
+        Err(RuntimeError::Refused(
+            "this runtime does not fork sessions".to_owned(),
         ))
     }
 
@@ -3703,6 +3725,10 @@ impl SessionRuntime for InProcessSessionRuntime {
 
     fn unarchive(&self, by: PrincipalId, session_id: SessionId) -> RuntimeResult<SessionStatus> {
         self.unarchive_session(by, session_id)
+    }
+
+    fn fork(&self, by: PrincipalId, session_id: SessionId) -> RuntimeResult<Forked> {
+        self.fork_session(by, session_id)
     }
 
     fn answer_question(

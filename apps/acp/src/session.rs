@@ -55,6 +55,11 @@ pub(crate) struct Session {
     pub(crate) cwd: PathBuf,
     /// The agent the person talks to.
     pub(crate) root: Option<AgentId>,
+    /// The roots of the sessions this one was forked from, whose part of
+    /// its history a replay carries: each learned from the person's message it
+    /// carries, since a person's message is only ever a root's. Shown as the
+    /// root's own are.
+    pub(crate) ancestors: HashSet<AgentId>,
     /// The newest durable frame seen, from which a lost connection replays.
     pub(crate) cursor: Option<EventCursor>,
     /// An attach's replay, until the host says it is all sent.
@@ -234,6 +239,7 @@ impl Session {
             id,
             cwd,
             root: None,
+            ancestors: HashSet::new(),
             cursor: None,
             replay: None,
             prompt: None,
@@ -280,6 +286,23 @@ impl Session {
             .collect();
         questions.sort_by_key(|q| q.approval_id.to_string());
         questions
+    }
+
+    /// Whether `agent` is a root of this session's history: its own root,
+    /// or, in a fork's, an ancestor's.
+    pub(crate) fn is_root(&self, agent: Option<AgentId>) -> bool {
+        agent.is_some_and(|agent| self.root == Some(agent) || self.ancestors.contains(&agent))
+    }
+
+    /// Take `root` as the session's own, from its snapshot; one taken from a
+    /// person's message before it, if another, was an ancestor's.
+    pub(crate) fn rooted(&mut self, root: Option<AgentId>) {
+        if let (Some(before), Some(now)) = (self.root, root)
+            && before != now
+        {
+            self.ancestors.insert(before);
+        }
+        self.root = root.or(self.root);
     }
 
     /// Forget what the editor has been shown, as a load shows the whole
@@ -365,7 +388,7 @@ impl Session {
         }
         let show = self.replay.as_ref().is_none_or(|replay| replay.show);
         let live = self.replay.is_none();
-        let from_root = frame.agent_id.is_some() && frame.agent_id == self.root;
+        let from_root = self.is_root(frame.agent_id);
         let mut effects = Vec::new();
         match &frame.event {
             PublicEvent::SessionCaughtUp => {
@@ -376,14 +399,20 @@ impl Session {
                 }
             }
             PublicEvent::UserMessageReceived => {
-                if self.root.is_none() {
-                    self.root = frame.agent_id;
+                // A person's message is a root's: this session's, or in a
+                // fork's replay an ancestor's.
+                match (self.root, frame.agent_id) {
+                    (None, _) => self.root = frame.agent_id,
+                    (Some(root), Some(agent)) if root != agent => {
+                        self.ancestors.insert(agent);
+                    }
+                    _ => {}
                 }
                 let (Some(cursor), Some(body)) = (frame.cursor, body::<bodies::UserMessage>(frame))
                 else {
                     return effects;
                 };
-                if frame.agent_id != self.root {
+                if !self.is_root(frame.agent_id) {
                     return effects;
                 }
                 let text = body.content.text.clone().unwrap_or_default();
@@ -464,7 +493,7 @@ impl Session {
             }
             PublicEvent::AgentOutputDelta => {
                 if let (true, Some(body)) = (show, body::<bodies::Delta>(frame))
-                    && Some(body.agent_id) == self.root
+                    && self.is_root(Some(body.agent_id))
                     && !self.finished.contains(&body.invocation_id)
                 {
                     self.streamed

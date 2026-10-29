@@ -191,6 +191,23 @@
       ]
     },
     {
+      "description": "See [`SessionForkParams`].",
+      "type": "object",
+      "properties": {
+        "method": {
+          "type": "string",
+          "const": "session.fork"
+        },
+        "params": {
+          "$ref": "#/$defs/SessionForkParams"
+        }
+      },
+      "required": [
+        "method",
+        "params"
+      ]
+    },
+    {
       "description": "See [`TaskInspectParams`].",
       "type": "object",
       "properties": {
@@ -1053,6 +1070,19 @@
       "properties": {
         "session_id": {
           "description": "Which session.",
+          "$ref": "#/$defs/SessionId"
+        }
+      },
+      "required": [
+        "session_id"
+      ]
+    },
+    "SessionForkParams": {
+      "description": "Parameters for [`Method::SessionFork`].\n\nThe person's act: forks the session from its latest runtime checkpoint.\nRefused for a session with no checkpoint or with a turn running or waiting.\nThe fork is a new session with a new root agent and a task copied from the\nparent's at the cut, its grants made anew from the host's configuration and\nnone of the parent's approvals carried, the person's pin copied, in the same\nfolder as it is now. Its history, as an attach replays it, is the parent's\nup to the cut and then its own.",
+      "type": "object",
+      "properties": {
+        "session_id": {
+          "description": "The session to fork.",
           "$ref": "#/$defs/SessionId"
         }
       },

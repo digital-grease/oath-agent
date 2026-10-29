@@ -51,7 +51,12 @@ pub struct TranscriptEntry {
     pub text: String,
 }
 
-/// Read the recent conversational tail for a session.
+/// Read the recent conversational tail for a session, from its own events.
+///
+/// Its own, not its history: the tail a curator extracts memories from is
+/// what was said in this session, so a fork does not learn again what its
+/// parent said before the cut. A compilation reads the history, as [`recent`]
+/// does.
 ///
 /// `exclude` drops the event that triggered this turn: the current instruction
 /// is already a P1 fragment of its own, and having it appear twice would spend
@@ -106,7 +111,8 @@ pub struct Recent {
 }
 
 /// Read the transcript tail and the earlier turns' results within it, in one
-/// pass over the session's events.
+/// pass over the session's history: a fork's lineage, its parent's events
+/// up to the cut and then its own.
 ///
 /// `exclude` is as for [`transcript_tail`]; `current` is the turn being
 /// compiled for, whose own results the loop carries itself.
@@ -120,7 +126,7 @@ pub fn recent(
     exclude: Option<EventId>,
     current: Option<oath_core::ids::TurnId>,
 ) -> StoreResult<Recent> {
-    let all = events.read(&EventQuery::for_session(session_id))?;
+    let all = events.read_history(session_id, None, None)?;
     Ok(recent_from(
         &all,
         exclude,

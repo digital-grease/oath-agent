@@ -48,11 +48,11 @@ use oath_protocol::command::{
     PolicyExplainResult, Request, Response, SessionArchiveParams, SessionArchiveResult,
     SessionAttachParams, SessionAttachResult, SessionCancelParams, SessionCloseParams,
     SessionCloseResult, SessionCreateParams, SessionCreateResult, SessionDetachParams,
-    SessionListParams, SessionListResult, SessionPauseParams, SessionPauseResult,
-    SessionPinRouteParams, SessionPinRouteResult, SessionPromptParams, SessionPromptResult,
-    SessionResumeParams, SessionUnarchiveParams, SessionUnarchiveResult, SessionUnpinRouteParams,
-    SessionUnpinRouteResult, TaskInspectParams, TaskInspectResult, WorkspaceTrustParams,
-    WorkspaceTrustResult, WorkspaceUntrustResult,
+    SessionForkParams, SessionForkResult, SessionListParams, SessionListResult, SessionPauseParams,
+    SessionPauseResult, SessionPinRouteParams, SessionPinRouteResult, SessionPromptParams,
+    SessionPromptResult, SessionResumeParams, SessionUnarchiveParams, SessionUnarchiveResult,
+    SessionUnpinRouteParams, SessionUnpinRouteResult, TaskInspectParams, TaskInspectResult,
+    WorkspaceTrustParams, WorkspaceTrustResult, WorkspaceUntrustResult,
 };
 use oath_protocol::cursor::EventCursor;
 use oath_protocol::dto::{
@@ -1429,6 +1429,61 @@ impl Daemon {
                 ))
             }
 
+            Request::SessionFork(SessionForkParams { session_id }) => {
+                let by = identified(connection.principal)?;
+                if session_repo::get(&self.db.reader()?, session_id)?.is_none() {
+                    return Err(DaemonError::SessionNotFound(session_id));
+                }
+                // Refused while the parent is doing anything, as an archive
+                // is: its latest checkpoint would not be its present. Then
+                // through its worker, so no turn of it starts while the fork
+                // reads it.
+                if self.registry.running(session_id).is_some() {
+                    return Err(DaemonError::Runtime(oath_runtime::RuntimeError::Refused(
+                        "the session is busy, with a turn or its memory; fork it once it is idle"
+                            .to_owned(),
+                    )));
+                }
+                let worker = self.registry.worker_for(session_id);
+                let runtime = Arc::clone(&self.runtime);
+                let forked = worker
+                    .run_turn(Cancellation::new(), |_| async move {
+                        runtime.fork(by, session_id)
+                    })
+                    .await;
+                self.registry.release(session_id);
+                let forked = forked?;
+                let reader = self.db.reader()?;
+                let session = session_repo::get(&reader, forked.session_id)?
+                    .ok_or(DaemonError::SessionNotFound(forked.session_id))?;
+                let root_task = match (
+                    task_repo::get(&reader, forked.task_id)?,
+                    task_repo::get_state(&reader, forked.task_id)?,
+                ) {
+                    (Some(task), Some(state)) => {
+                        oath_protocol::dto::TaskSummary::from_domain(&task, &state)
+                    }
+                    _ => {
+                        return Err(DaemonError::Configuration(format!(
+                            "session {} was forked without a readable root task",
+                            forked.session_id
+                        )));
+                    }
+                };
+                Ok((
+                    Response::SessionFork(Box::new(SessionForkResult {
+                        session: SessionSummary::from_domain(&session).in_workspace(
+                            workspace_repo::of_session(&reader, session.id)?
+                                .and_then(|w| w.host_path),
+                        ),
+                        root_task,
+                        forked_from_task_id: forked.forked_from_task_id,
+                        fork_cursor: EventCursor::from_global_seq(forked.fork_cursor.global_seq),
+                    })),
+                    None,
+                ))
+            }
+
             Request::QuestionAnswer(oath_protocol::command::QuestionAnswerParams {
                 question_id,
                 answer,
@@ -2095,9 +2150,11 @@ impl Daemon {
             return Ok(false);
         }
         let previous = seq.get().checked_sub(1).filter(|value| *value > 0);
-        let mut query = EventQuery::for_session(session_id).limit(1);
-        query.after_global_seq = previous.map(GlobalSeq::new);
-        let found = self.events.read(&query)?;
+        // In the session's history: a fork's is its lineage, so a cursor at
+        // one of its parent's events before the cut resolves.
+        let found = self
+            .events
+            .read_history(session_id, previous.map(GlobalSeq::new), Some(1))?;
         Ok(found.first().is_some_and(|event| event.global_seq == seq))
     }
 
@@ -2245,9 +2302,14 @@ impl Daemon {
     ) -> bool {
         loop {
             let through = attached.get(&session_id).copied();
-            let mut query = EventQuery::for_session(session_id).limit(CATCH_UP_BATCH);
-            query.after_global_seq = through.filter(|seq| seq.get() > 0);
-            let batch = match self.events.read(&query) {
+            // The session's history: a fork's is its lineage, its parent's
+            // events up to the cut and then its own, each delivered as the
+            // attached session's, and never the parent's later ones.
+            let batch = match self.events.read_history(
+                session_id,
+                through.filter(|seq| seq.get() > 0),
+                Some(CATCH_UP_BATCH),
+            ) {
                 Ok(batch) => batch,
                 Err(error) => {
                     tracing::warn!(%error, "replaying the ledger for a client failed");
@@ -2256,7 +2318,11 @@ impl Daemon {
             };
             let count = batch.len();
             for envelope in batch {
-                if let Some(frame) = frame_for(&envelope) {
+                if let Some(mut frame) = frame_for(&envelope) {
+                    // A frame names the session whose history it is
+                    // delivered as, so an editor holding the parent open too
+                    // routes it to the fork it asked for.
+                    frame.session_id = Some(session_id);
                     connection.send_frame(&frame).await;
                 }
                 attached.insert(session_id, envelope.global_seq);

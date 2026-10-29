@@ -179,7 +179,10 @@ impl InProcessSessionRuntime {
             root_agent_id: session.root_agent_id,
             state,
             context_checkpoint_id: context_repo::latest(&snapshot, session_id)?.map(|c| c.id),
-            kernel_snapshot_artifact: kernel_repo::latest_snapshot_for_session(
+            // The save a kernel starting at the cut starts from: the
+            // session's own latest, or a fork's inherited one while it has
+            // made none, so a fork of it starts from the same.
+            kernel_snapshot_artifact: kernel_repo::starting_snapshot_for_session(
                 &snapshot, session_id,
             )?
             .map(|save| save.artifact_id),

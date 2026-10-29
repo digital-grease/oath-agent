@@ -168,6 +168,17 @@
             }
           ]
         },
+        "forked_at": {
+          "description": "Where in the parent's history it was forked, as a public cursor: its history\nholds the parent's events up to this one. Absent for a session forked from\nnothing.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/EventCursor"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "created_at": {
           "description": "When it was created.",
           "$ref": "#/$defs/Timestamp"
@@ -241,6 +252,11 @@
           "const": "ARCHIVED"
         }
       ]
+    },
+    "EventCursor": {
+      "description": "An opaque client position in the durable event stream. Store it and hand it back on reconnect. Do not parse it, order it, or do arithmetic on it: its structure is the server's and may change.",
+      "type": "string",
+      "pattern": "^[a-z0-9]+_.+$"
     },
     "Timestamp": {
       "description": "UTC instant in RFC 3339 form.",
@@ -1189,11 +1205,6 @@
       "description": "Opaque durable identifier of the form `question_<uuid>`.",
       "type": "string",
       "pattern": "^question_[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
-    },
-    "EventCursor": {
-      "description": "An opaque client position in the durable event stream. Store it and hand it back on reconnect. Do not parse it, order it, or do arithmetic on it: its structure is the server's and may change.",
-      "type": "string",
-      "pattern": "^[a-z0-9]+_.+$"
     }
   }
 }

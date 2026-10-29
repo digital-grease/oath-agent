@@ -49,6 +49,7 @@ pub mod doctor;
 pub mod error;
 pub mod eval;
 pub mod event;
+pub mod lineage;
 pub mod migration;
 pub mod paths;
 pub mod repository;

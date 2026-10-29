@@ -2,11 +2,13 @@
 //! compaction.
 //!
 //! Events answer what actually happened; memory answers what the system
-//! learned. A history tool reads the calling session's own events and no
-//! other's, from a closed set of families: `session.*`, `turn.*`, `task.*`,
-//! `tool.*`, `operation.*` and `approval.*`. Memory's events have the memory
-//! tools, and a context's making has `context.inspect`. Another session's
-//! event, or one outside the families, is not found rather than refused, so its
+//! learned. A history tool reads the calling session's own history and no
+//! other session's, a fork's being its lineage, its parent's events up to
+//! the cut and then its own, from a closed set of families: `session.*`,
+//! `turn.*`, `task.*`, `tool.*`, `operation.*` and `approval.*`. Memory's
+//! events have the memory tools, and a context's making has `context.inspect`.
+//! An event outside the session's history, a parent's after the cut included,
+//! or one outside the families, is not found rather than refused, so its
 //! existence is not disclosed.
 //!
 //! What was said is history: messages, a model's output and a tool call's
@@ -26,7 +28,7 @@ use oath_core::ids::{AgentId, EventId, OperationId, TaskId};
 use oath_execution::capability::history::require_read;
 use oath_execution::{Authorization, CapabilityError};
 use oath_inference::contract::ToolDescriptor;
-use oath_store::{EventQuery, EventStore};
+use oath_store::EventStore;
 use serde::Deserialize;
 
 /// The most events a search returns. **Provisional**.
@@ -205,7 +207,9 @@ impl History {
     ) -> Result<(String, serde_json::Value), CapabilityError> {
         require_read(authorization)?;
         let session = authorization.context().session_id;
-        let all = self.events.read(&EventQuery::for_session(session))?;
+        // The session's history: a fork's is its lineage, its parent's
+        // events up to the cut and then its own, and never the parent's.
+        let all = self.events.read_history(session, None, None)?;
         // Each agent reads only its own past: a child its own events, and the
         // root the events no child wrote, since what a child did reaches its
         // parent only as the result it returns.

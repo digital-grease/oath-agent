@@ -78,7 +78,7 @@
           "const": "session.cancel"
         },
         {
-          "description": "Branch a session from a point in its history.",
+          "description": "Branch a session from its latest checkpoint: a new session whose history is\nthe parent's up to the cut and then its own.",
           "type": "string",
           "const": "session.fork"
         },

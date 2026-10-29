@@ -117,14 +117,15 @@ async fn another_protocol_major_is_refused_rather_than_half_served() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_declared_but_unserved_method_is_not_implemented_rather_than_unknown() {
-    // The two are different failures. `session.fork` is in this protocol's
+    // The two are different failures. `trace.inspect` is in this protocol's
     // vocabulary and not in this build, which is capability information.
+    // (`session.fork` was the example served it.)
     let harness = Harness::start().await;
-    let response = harness.raw_call("session.fork", 1).await;
+    let response = harness.raw_call("trace.inspect", 1).await;
     let error = response.error.expect("an unserved method is an error");
     assert_eq!(error.code, ProtocolErrorCode::NotImplemented);
     assert!(
-        error.message.contains("session.fork"),
+        error.message.contains("trace.inspect"),
         "a client probing for a feature is told which method it asked about"
     );
     harness.stop().await;
@@ -825,9 +826,9 @@ async fn cancelling_a_session_is_answered_whether_or_not_it_was_working() {
 async fn a_method_not_yet_served_says_when_it_arrives() {
     // A method the protocol declares and this build does not serve is answered
     // as such, saying when it arrives, rather than with a pretence of serving.
-    // Forking has no milestone named yet.
+    // Inspecting a trace through the protocol has no milestone named yet.
     let harness = Harness::start().await;
-    let response = harness.raw_call("session.fork", 1).await;
+    let response = harness.raw_call("trace.inspect", 1).await;
     let error = response.error.expect("an unserved method is an error");
     assert_eq!(error.code, ProtocolErrorCode::NotImplemented);
     assert!(

@@ -1037,6 +1037,20 @@ enum SessionCommand {
         #[command(flatten)]
         run: RunArgs,
     },
+    /// Fork a session from its latest checkpoint into a new one.
+    ///
+    /// The new session's history is the session's up to the checkpoint, and
+    /// its task starts where the session's task was then. It works in the
+    /// same folder as it is now, keeps the session's pin, and is granted
+    /// afresh: no approval you gave the session is carried. Refused while a
+    /// turn of the session runs or waits. The session itself is untouched.
+    Fork {
+        /// The session to fork.
+        session: SessionId,
+
+        #[command(flatten)]
+        run: RunArgs,
+    },
     /// Answer a question the session's agent asked you, and let its turn go
     /// on with your words as the answer.
     ///
@@ -1501,6 +1515,42 @@ fn run(cli: &Cli) -> Result<(), CliError> {
                     status: restored.into(),
                 }),
                 *session,
+            );
+            Ok(())
+        }
+
+        Command::Session(SessionCommand::Fork { session, .. }) if remote.is_some() => {
+            // The person's act on their own session, through the daemon that
+            // hosts it.
+            let endpoint = remote.clone().expect("guarded above");
+            let session_id = *session;
+            let response = block_on_client(&endpoint, |client| async move {
+                client
+                    .call(Request::SessionFork(
+                        oath_protocol::command::SessionForkParams { session_id },
+                    ))
+                    .await
+            })?;
+            if let Response::SessionFork(forked) = response {
+                print_forked(
+                    forked.session.session_id,
+                    session_id,
+                    forked.fork_cursor,
+                    forked.root_task.task_id,
+                );
+            }
+            Ok(())
+        }
+
+        Command::Session(SessionCommand::Fork { session, run }) => {
+            refuse_if_a_daemon_is_serving(cli)?;
+            let runtime = build_runtime(cli, run)?;
+            let forked = runtime.fork(oath_core::principal::LOCAL_USER, *session)?;
+            print_forked(
+                forked.session_id,
+                forked.forked_from,
+                oath_protocol::cursor::EventCursor::from_global_seq(forked.fork_cursor.global_seq),
+                forked.task_id,
             );
             Ok(())
         }
@@ -2440,6 +2490,12 @@ fn run(cli: &Cli) -> Result<(), CliError> {
             println!("session   {}", record.id);
             println!("principal {}", record.principal_id);
             println!("status    {:?}", record.status);
+            if let (Some(parent), Some(cut)) = (record.parent_session_id, record.fork_cursor) {
+                println!(
+                    "forked    from {parent} at {}",
+                    oath_protocol::cursor::EventCursor::from_global_seq(cut.global_seq)
+                );
+            }
             println!("lifecycle {:?}", record.lifecycle);
             match record.root_agent_id {
                 Some(agent) => println!("agent     {agent}"),
@@ -2738,6 +2794,9 @@ fn run(cli: &Cli) -> Result<(), CliError> {
             );
             let query = EventQuery {
                 after_global_seq: args.after.map(oath_core::event::GlobalSeq::new),
+                // The ledger as stored: a session's own events, not its
+                // lineage, since this reads rows.
+                through_global_seq: None,
                 stream: None,
                 session_id: args.session,
                 task_id: None,
@@ -2833,6 +2892,9 @@ fn print_snapshot(snapshot: &oath_protocol::dto::SessionSnapshot) {
     println!("session   {}", snapshot.session.session_id);
     println!("principal {}", snapshot.session.principal_id);
     println!("status    {:?}", snapshot.session.status);
+    if let (Some(parent), Some(cut)) = (snapshot.session.forked_from, snapshot.session.forked_at) {
+        println!("forked    from {parent} at {cut}");
+    }
     for agent in &snapshot.agents {
         println!("agent     {} {:?}", agent.agent_id, agent.status);
     }
@@ -4156,6 +4218,19 @@ fn print_lifecycle(response: &Response, session: SessionId) {
         }
         _ => {}
     }
+}
+
+/// What a fork made: the new session, and where in the parent's history it was
+/// cut, as the public cursor `oath session show` names it by.
+fn print_forked(
+    session: SessionId,
+    parent: SessionId,
+    cut: oath_protocol::cursor::EventCursor,
+    task: oath_core::ids::TaskId,
+) {
+    println!("session   {session}");
+    println!("forked    from {parent} at {cut}");
+    println!("task      {task}");
 }
 
 /// A question the session's agent asked its person, and how to answer it.

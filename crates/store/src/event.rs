@@ -1710,6 +1710,10 @@ pub struct EventQuery {
     /// Only events after this position. Replay uses the client's last cursor
     /// (client protocol).
     pub after_global_seq: Option<GlobalSeq>,
+    /// Only events at or before this position: the query bounded above that a
+    /// fork's lineage reads each ancestor with, up to the cut its descendant
+    /// was forked at.
+    pub through_global_seq: Option<GlobalSeq>,
     /// Only events on this stream.
     pub stream: Option<StreamRef>,
     /// Only events attached to this session.
@@ -1759,6 +1763,13 @@ impl EventQuery {
         self.limit = Some(limit);
         self
     }
+
+    /// Only the events at or before `seq`.
+    #[must_use]
+    pub fn through(mut self, seq: GlobalSeq) -> Self {
+        self.through_global_seq = Some(seq);
+        self
+    }
 }
 
 /// Reading the ledger back.
@@ -1787,6 +1798,32 @@ pub trait EventStore: std::fmt::Debug + Send + Sync {
     ///
     /// Returns [`StoreError::Sqlite`] if the query fails.
     fn head(&self) -> StoreResult<Option<GlobalSeq>>;
+
+    /// `session_id`'s lineage: each ancestor up to the cut it was forked
+    /// at, then the session itself.
+    ///
+    /// # Errors
+    ///
+    /// Returns the store's error, and [`StoreError::CorruptRow`] for a
+    /// lineage that returns to a session it has passed.
+    fn lineage(&self, session_id: SessionId) -> StoreResult<crate::lineage::Lineage>;
+
+    /// `session_id`'s history after `after`, at most `limit` events, in
+    /// committed order: its lineage read as a projection, every ancestor up
+    /// to its cut and then the session's own events, none copied. For a session
+    /// forked from nothing, its own events.
+    ///
+    /// # Errors
+    ///
+    /// As [`EventStore::lineage`] and [`EventStore::read`].
+    fn read_history(
+        &self,
+        session_id: SessionId,
+        after: Option<GlobalSeq>,
+        limit: Option<u32>,
+    ) -> StoreResult<Vec<EventEnvelope>> {
+        self.lineage(session_id)?.read(self, after, limit)
+    }
 }
 
 /// The SQLite-backed [`EventStore`].
@@ -1846,6 +1883,10 @@ impl EventStore for SqliteEventStore {
             sql.push_str(" AND global_seq > ?");
             binds.push(Box::new(u64_to_sql("events", "global_seq", after.get())?));
         }
+        if let Some(through) = query.through_global_seq {
+            sql.push_str(" AND global_seq <= ?");
+            binds.push(Box::new(u64_to_sql("events", "global_seq", through.get())?));
+        }
         if let Some(stream) = &query.stream {
             sql.push_str(" AND stream_kind = ? AND stream_id = ?");
             binds.push(Box::new(stream.kind().label().to_owned()));
@@ -1893,6 +1934,10 @@ impl EventStore for SqliteEventStore {
             Some(row) => Ok(Some(envelope_from_row(row, &self.upcasters, &connection)?)),
             None => Ok(None),
         }
+    }
+
+    fn lineage(&self, session_id: SessionId) -> StoreResult<crate::lineage::Lineage> {
+        crate::lineage::Lineage::resolve(&self.db.reader()?, session_id)
     }
 
     fn head(&self) -> StoreResult<Option<GlobalSeq>> {

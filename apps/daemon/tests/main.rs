@@ -23,5 +23,6 @@ mod operation_resolve;
 mod parity;
 mod remote_agents;
 mod route_pins;
+mod session_fork;
 mod session_lifecycle;
 mod session_waits;

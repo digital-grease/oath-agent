@@ -308,10 +308,11 @@ struct TurnProgress {
     /// checkpoint covering all before a quarter-length tail, kept for the rest
     /// of the turn, since what did not fit once would not fit again.
     compacted: bool,
-    /// The host's notice, for a turn that continues a task its host's death
-    /// interrupted: what stopped and what each call came. In every compilation
-    /// of the turn.
-    notice: Option<FragmentSource>,
+    /// The host's notices: for a turn that continues a task its host's
+    /// death interrupted, what stopped and what each call came; and for a
+    /// fork's first turn, that its folder is as it is now, not as it was at the
+    /// cut. In every compilation of the turn.
+    notice: Vec<FragmentSource>,
     /// Whether the loop stopped because its session is paused: what
     /// `turn.waiting` names.
     paused: bool,
@@ -493,13 +494,16 @@ impl TurnRunner<'_> {
             recall_query: None,
             profile_instructions: None,
             compacted: false,
-            notice: None,
+            notice: Vec::new(),
             paused: false,
             held_waits: Vec::new(),
             asked: None,
         };
         progress.output_contract = self.output_contract(&progress.task)?;
-        progress.notice = self.interruption_notice(&progress.task)?;
+        progress
+            .notice
+            .extend(self.interruption_notice(&progress.task)?);
+        progress.notice.extend(self.fork_notice(handle, turn_id)?);
 
         // "The runtime should prefer deterministic updates where semantics are
         // obvious." A turn beginning work on a task is that case, and leaving the
@@ -1267,7 +1271,7 @@ impl TurnRunner<'_> {
             recall_query: None,
             profile_instructions: None,
             compacted: false,
-            notice: None,
+            notice: Vec::new(),
             paused: false,
             held_waits: Vec::new(),
             asked: None,
@@ -1594,7 +1598,7 @@ impl TurnRunner<'_> {
             if let Some(constraints) = situation::constraints_fragment(&progress.constraints) {
                 observations.insert(0, constraints);
             }
-            if let Some(notice) = &progress.notice {
+            for notice in progress.notice.iter().rev() {
                 observations.insert(0, notice.clone());
             }
             observations.extend(self.recall_for(handle, progress, instruction));
@@ -4144,10 +4148,9 @@ impl TurnRunner<'_> {
         turn_id: TurnId,
         progress: &mut TurnProgress,
     ) -> Vec<FragmentSource> {
-        let Ok(all) = self
-            .events
-            .read(&EventQuery::for_session(handle.session_id))
-        else {
+        // The session's history, a fork's its lineage: its parent's events
+        // up to the cut, then its own, never the parent's later ones.
+        let Ok(all) = self.events.read_history(handle.session_id, None, None) else {
             return Vec::new();
         };
         let all = situation::own_events(&all, handle.agent_id);
@@ -4364,6 +4367,39 @@ impl TurnRunner<'_> {
             task.id,
             &run,
         )
+    }
+
+    /// The notice a fork's first turn begins: the session's history before the
+    /// cut is its parent's, and the folder it works in is the parent's as it is
+    /// now, not as it was at the cut. `None` for a session forked from nothing,
+    /// a child's turn, and every turn of a fork after its first.
+    fn fork_notice(
+        &self,
+        handle: &SessionHandle,
+        turn_id: TurnId,
+    ) -> RuntimeResult<Option<FragmentSource>> {
+        if handle.agent_id != handle.root_agent_id {
+            return Ok(None);
+        }
+        let reader = self.writer.database().reader()?;
+        let Some(session) = oath_store::repository::session::get(&reader, handle.session_id)?
+        else {
+            return Ok(None);
+        };
+        let (Some(parent), Some(cut)) = (session.parent_session_id, session.fork_cursor) else {
+            return Ok(None);
+        };
+        if oath_store::repository::session::list_turns(&reader, handle.session_id)?
+            .iter()
+            .any(|turn| turn.id != turn_id)
+        {
+            return Ok(None);
+        }
+        Ok(Some(crate::session::fork_notice(
+            handle.session_id,
+            parent,
+            cut,
+        )))
     }
 
     fn build_situation<'s>(

@@ -325,10 +325,16 @@ impl PythonHost {
     /// handles in it validated first. A save that cannot be read leaves the
     /// namespace empty, said with the next result; a kernel that fails the
     /// restore itself is the caller's to end.
+    ///
+    /// A fork that has saved nothing of its own starts from the save its
+    /// parent's checkpoint at the cut names, by the same path and the same
+    /// checks: a process handle is its own agent's, so none of the parent's
+    /// holds, and an artifact handle holds when the fork's history, its
+    /// lineage, references it. The parent's kernel and saves are only read.
     async fn restore_latest(&self, started: &SessionKernel) -> Result<(), KernelError> {
         let owner = &started.owner;
         let latest = match self.db.reader().map_err(RuntimeError::from).and_then(|r| {
-            Ok(kernel_repo::latest_snapshot_for_session(
+            Ok(kernel_repo::starting_snapshot_for_session(
                 &r,
                 owner.session_id,
             )?)

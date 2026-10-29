@@ -23,23 +23,42 @@ pub use local_cas::{
     content_digest,
 };
 
-/// Whether any event of `session_id` references `artifact_id`: the artifacts a
-/// session may read through `artifact.read` and `artifact.search`.
+/// Whether any event in `session_id`'s history references `artifact_id`: the
+/// artifacts a session may read through `artifact.read` and `artifact.search`,
+/// and those a handle in its kernel's save may name. Its history is its
+/// lineage: a fork's includes what its ancestors' events referenced up to its
+/// cut, and nothing.
 ///
 /// # Errors
 ///
-/// Returns [`crate::StoreError::Sqlite`] if the ledger cannot be read.
+/// Returns [`crate::StoreError::Sqlite`] if the ledger cannot be read, and
+/// [`crate::StoreError::CorruptRow`] for a lineage that returns to itself.
 pub fn referenced_in_session(
     connection: &rusqlite::Connection,
     artifact_id: oath_core::ids::ArtifactId,
     session_id: oath_core::ids::SessionId,
 ) -> crate::StoreResult<bool> {
-    Ok(connection.query_row(
-        "SELECT EXISTS (
-             SELECT 1 FROM event_artifact_refs r JOIN events e ON e.global_seq = r.event_global_seq
-             WHERE r.artifact_id = ?1 AND e.session_id = ?2
-         )",
-        rusqlite::params![artifact_id.to_string(), session_id.to_string()],
-        |row| row.get(0),
-    )?)
+    for segment in crate::lineage::Lineage::resolve(connection, session_id)?.segments() {
+        let through = segment
+            .through
+            .map(|seq| crate::repository::u64_to_sql("events", "global_seq", seq.get()))
+            .transpose()?;
+        let found: bool = connection.query_row(
+            "SELECT EXISTS (
+                 SELECT 1 FROM event_artifact_refs r JOIN events e ON e.global_seq = r.event_global_seq
+                 WHERE r.artifact_id = ?1 AND e.session_id = ?2
+                   AND (?3 IS NULL OR e.global_seq <= ?3)
+             )",
+            rusqlite::params![
+                artifact_id.to_string(),
+                segment.session_id.to_string(),
+                through
+            ],
+            |row| row.get(0),
+        )?;
+        if found {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
