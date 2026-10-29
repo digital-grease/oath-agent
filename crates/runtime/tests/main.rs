@@ -50,6 +50,7 @@ mod policy_files;
 mod python_execution;
 mod remote_delegation;
 mod root_grants;
+mod sdk_host;
 mod session_checkpoints;
 mod session_delete;
 mod session_fork;

@@ -27,7 +27,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use oath_cognition::context::{Compiler, FragmentSource, Situation, TokenEstimator, plan_demand};
-use oath_cognition::task::{ProposalRejection, TaskStateProposal};
+use oath_cognition::task::TaskStateProposal;
 use oath_core::artifact::{ArtifactRef, ArtifactRole};
 use oath_core::checkpoint::{CheckpointBody, ContextCheckpoint};
 use oath_core::context::ContextUnsatisfied;
@@ -1355,6 +1355,7 @@ impl TurnRunner<'_> {
                         &mut budget,
                         call.operation_id,
                         &call.call,
+                        &CallOrigin::Model,
                     )
                     .await
                 {
@@ -1398,6 +1399,7 @@ impl TurnRunner<'_> {
                     sources: Vec::new(),
                     read_messages: Vec::new(),
                     state: Vec::new(),
+                    evidence_authority: None,
                 };
                 if let Err(reason) = self
                     .record_tool_outcome(handle, turn_id, &mut progress, &call.call, &refused)
@@ -1430,6 +1432,7 @@ impl TurnRunner<'_> {
                         &mut budget,
                         operation_id,
                         &call,
+                        &CallOrigin::Model,
                     )
                     .await
                 {
@@ -1463,6 +1466,7 @@ impl TurnRunner<'_> {
                         &mut budget,
                         operation_id,
                         &call,
+                        &CallOrigin::Model,
                     )
                     .await
                 {
@@ -2588,18 +2592,7 @@ impl TurnRunner<'_> {
                 | HarnessAction::PythonExecutionRequest(call)
                 | HarnessAction::MemoryProposal(call)
                 | HarnessAction::AgentDelegationRequest(call)
-                    if matches!(action, HarnessAction::DirectToolCall(_))
-                        || (matches!(action, HarnessAction::PythonExecutionRequest(_))
-                            && self.python.is_some()
-                            // `python.execute` is authorized as `process.exec`
-                            // and runs in the session's one kernel, so a
-                            // child's `exec` would reach it: a delegated agent
-                            // never runs Python, whatever it holds.
-                            && handle.agent_id == handle.root_agent_id)
-                        || (matches!(action, HarnessAction::MemoryProposal(_))
-                            && self.memory.is_some())
-                        || (matches!(action, HarnessAction::AgentDelegationRequest(_))
-                            && self.catalog.offers_agents()) =>
+                    if self.carries_out(handle, action) =>
                 {
                     // A Python execution is one tool call against the budget,
                     // whatever host calls it makes. **Provisional**: its host
@@ -2697,8 +2690,16 @@ impl TurnRunner<'_> {
     ) -> Result<Option<ToolOutcome>, StopReason> {
         let caused_by = progress.last_event;
         let operation_id = self.request_operation(handle, turn_id, progress, call, caused_by)?;
-        self.authorize_and_run(handle, turn_id, progress, budget, operation_id, call)
-            .await
+        self.authorize_and_run(
+            handle,
+            turn_id,
+            progress,
+            budget,
+            operation_id,
+            call,
+            &CallOrigin::Model,
+        )
+        .await
     }
 
     /// Journal a call as requested, an operation in `REQUESTED`, caused by
@@ -2792,7 +2793,12 @@ impl TurnRunner<'_> {
     /// operation stays `REQUESTED`, to be authorized again, under the same
     /// identity, when the turn resumes. Used for a fresh call and for a held
     /// one alike, so a resumed call goes through exactly the path a first one
-    /// does.
+    /// does; and for an execution's call of a method, which is its tool's
+    /// call made from code: the same preparation, authorization, journal and
+    /// outcome, and the same handler for a harness action's. Such a call is
+    /// never held: what would hold the model's is answered to the code instead
+    /// (`origin`).
+    #[allow(clippy::too_many_arguments)]
     async fn authorize_and_run(
         &self,
         handle: &SessionHandle,
@@ -2801,6 +2807,7 @@ impl TurnRunner<'_> {
         budget: &mut TurnBudget,
         operation_id: OperationId,
         call: &oath_inference::contract::ToolCall,
+        origin: &CallOrigin,
     ) -> Result<Option<ToolOutcome>, StopReason> {
         let requested_by = progress.last_event;
         let context = CapabilityContext {
@@ -2823,11 +2830,16 @@ impl TurnRunner<'_> {
         let prepared = match self.catalog.prepare(operation_id, &context, call) {
             Ok(prepared) => prepared,
             Err(refused) => {
-                if let Some(asked) = &refused.approval_required {
+                // Code cannot wait for a person yet: the question is the
+                // model's to ask, and the call answers `approval_required`
+                // (which builds).
+                if let Some(asked) = &refused.approval_required
+                    && origin.can_wait()
+                {
                     self.hold(handle, progress, operation_id, call, asked)?;
                     return Ok(None);
                 }
-                self.record_tool_outcome(handle, turn_id, progress, call, &refused)?;
+                self.record_call_outcome(handle, turn_id, progress, call, &refused, origin)?;
                 self.activate_recorded_constraints(handle, turn_id, progress)?;
                 return Ok(Some(*refused));
             }
@@ -2843,6 +2855,15 @@ impl TurnRunner<'_> {
                 .pending_children(targets)
                 .map_err(|e| StopReason::Failed(e.to_string()))?;
             if !pending.is_empty() && prepared.join_wake().is_empty() {
+                if !origin.can_wait() {
+                    return self
+                        .cannot_wait(handle, turn_id, progress, operation_id, call, origin, {
+                            "a join from Python whose children or remote tasks still run waits \
+                             inside its execution only in a later build; join them \
+                             with a direct agents.join, or once they have ended"
+                        })
+                        .map(Some);
+                }
                 progress.held_joins.push((operation_id, targets.clone()));
                 return Ok(None);
             }
@@ -2852,6 +2873,14 @@ impl TurnRunner<'_> {
         // of them has ended, when it answers with how each did. One with a
         // process already ended answers at once.
         if self.catalog.waits_for_processes(&prepared) {
+            if !origin.can_wait() {
+                return self
+                    .cannot_wait(handle, turn_id, progress, operation_id, call, origin, {
+                        "a wait from Python for processes that still run waits inside its \
+                         execution only in a later build"
+                    })
+                    .map(Some);
+            }
             let process_ids = prepared.waited_processes().unwrap_or_default().to_vec();
             progress.held_waits.push((operation_id, process_ids));
             return Ok(None);
@@ -2870,22 +2899,55 @@ impl TurnRunner<'_> {
                     detail: format!("the turn's {exhausted}, so nothing was sent"),
                 },
             );
-            self.record_tool_outcome(handle, turn_id, progress, call, &refused)?;
+            self.record_call_outcome(handle, turn_id, progress, call, &refused, origin)?;
+            // An execution in flight is not stopped part way: the code is
+            // told, and every later send it makes is refused the same way
+            // (budgets).
+            if !origin.can_wait() {
+                return Ok(Some(refused));
+            }
             return Err(StopReason::Budget(exhausted));
+        }
+        // Python runs only from the model's call: an execution's code never
+        // starts another execution (`python.execute` has no method).
+        if prepared.python().is_some() && !origin.can_wait() {
+            return self
+                .cannot_wait(handle, turn_id, progress, operation_id, call, origin, {
+                    "python.execute is not reached from Python"
+                })
+                .map(Some);
         }
         self.begin_operation(handle, turn_id, progress, operation_id, call, &prepared)?;
 
+        let stop = origin.stop(self);
         let outcome = if prepared.python().is_some() {
-            self.run_python(handle, turn_id, progress, operation_id, call, prepared)
-                .await?
+            self.run_python(
+                handle,
+                turn_id,
+                progress,
+                budget,
+                operation_id,
+                call,
+                prepared,
+            )
+            .await?
         } else if prepared.skill().is_some() {
-            self.run_skill(handle, turn_id, progress, operation_id, call, prepared)
-                .await?
+            self.run_skill(
+                handle,
+                turn_id,
+                progress,
+                budget,
+                operation_id,
+                call,
+                prepared,
+                stop,
+            )
+            .await?
         } else {
             let mut mark = Marker::new(self, handle, turn_id, progress, operation_id, call);
             let outcome = self
                 .catalog
-                .execute_until(prepared, Some(self.cancellation.watch()), &mut mark)
+                .execute_until(prepared, Some(stop), &mut mark)
                 .await;
             // The ledger refused the dispatch mark, so nothing was sent and
             // the turn cannot go on recording.
@@ -2894,7 +2956,7 @@ impl TurnRunner<'_> {
             }
             outcome
         };
-        self.record_tool_outcome(handle, turn_id, progress, call, &outcome)?;
+        self.record_call_outcome(handle, turn_id, progress, call, &outcome, origin)?;
         // The messages a join showed whole are read with it, and not
         // compiled again as unread; one it had no room for is.
         if outcome.status == OperationStatus::Completed {
@@ -2912,8 +2974,10 @@ impl TurnRunner<'_> {
             )
             .map_err(StopReason::Host)?;
             // A child that asked and waits for the answer: its turn waits
-            // once this response's calls have run.
-            if call.name == "agents.message"
+            // once this response's calls have run. Only the model's call: the
+            // kernel's agent is the session's root, which has no parent to ask.
+            if origin.can_wait()
+                && call.name == "agents.message"
                 && outcome
                     .value
                     .as_ref()
@@ -3100,11 +3164,13 @@ impl TurnRunner<'_> {
     /// The SDK calls the code makes are operations of their own, each caused
     /// by this one's start, authorized and run by the same capabilities the
     /// direct tools use. The namespace is saved afterwards.
+    #[allow(clippy::too_many_arguments)]
     async fn run_python(
         &self,
         handle: &SessionHandle,
         turn_id: TurnId,
         progress: &mut TurnProgress,
+        budget: &mut TurnBudget,
         operation_id: OperationId,
         call: &oath_inference::contract::ToolCall,
         prepared: crate::tools::PreparedCall,
@@ -3152,15 +3218,7 @@ impl TurnRunner<'_> {
         // its kernel next, so it is marked dispatched now.
         let started = progress.last_event;
         self.record_dispatch(handle, turn_id, progress, operation_id, Vec::new())?;
-        let mut calls = SdkCalls {
-            runner: self,
-            handle,
-            turn_id,
-            progress,
-            execution_started: started,
-            dispatching: None,
-            failure: None,
-        };
+        let mut calls = SdkCalls::new(self, handle, turn_id, progress, budget, started, None);
         let ran = session
             .kernel
             .execute(
@@ -3176,7 +3234,10 @@ impl TurnRunner<'_> {
         if let Some(stop) = calls.failure.take() {
             return Err(stop);
         }
-        match ran {
+        // What its calls returned bounds what its result may claim, whether the
+        // code finished or its kernel was lost.
+        let evidence = calls.evidence();
+        let outcome = match ran {
             Ok(execution) => {
                 let saved = python.save(&session).await;
                 let mut notes: Vec<String> = session
@@ -3262,38 +3323,43 @@ impl TurnRunner<'_> {
                 );
                 Ok(lost)
             }
-        }
+        };
+        outcome.map(|outcome| with_evidence(outcome, evidence))
     }
 
     /// Run an invocation of an executable skill's export. Its host calls are
     /// SDK calls, each an operation of its own caused by the invocation's
     /// start, as a Python execution's are; the skill manager admits only those
     /// the invocation's intersection covers.
+    #[allow(clippy::too_many_arguments)]
     async fn run_skill(
         &self,
         handle: &SessionHandle,
         turn_id: TurnId,
         progress: &mut TurnProgress,
+        budget: &mut TurnBudget,
         operation_id: OperationId,
         call: &oath_inference::contract::ToolCall,
         prepared: crate::tools::PreparedCall,
+        stop: tokio::sync::watch::Receiver<bool>,
     ) -> Result<ToolOutcome, StopReason> {
         let started = progress.last_event;
-        let mut calls = SdkCalls {
-            runner: self,
+        let dispatching = Dispatching::new(
+            operation_id,
+            self.catalog.recovery_of(&call.name, &call.arguments),
+        );
+        let mut calls = SdkCalls::new(
+            self,
             handle,
             turn_id,
             progress,
-            execution_started: started,
-            dispatching: Some(Dispatching::new(
-                operation_id,
-                self.catalog.recovery_of(&call.name, &call.arguments),
-            )),
-            failure: None,
-        };
+            budget,
+            started,
+            Some(dispatching),
+        );
         let outcome = self
             .catalog
-            .execute_skill(prepared, &mut calls, Some(self.cancellation.watch()))
+            .execute_skill(prepared, &mut calls, Some(stop))
             .await;
         // The ledger refused a host call's record: the turn cannot go on.
         if let Some(stop) = calls.failure.take() {
@@ -3303,80 +3369,84 @@ impl TurnRunner<'_> {
     }
 
     /// Run one SDK host call as an operation of its own: requested, caused by
-    /// the execution's start; authorized by the same capability a direct tool
-    /// uses; run; and its outcome recorded. Nothing reaches the model: the code
-    /// that made the call receives the result.
+    /// the execution's start, then authorized, run and recorded by
+    /// [`Self::authorize_and_run`], the path the model's call of the same tool
+    /// takes. Nothing reaches the model: the code that made the call receives
+    /// the result.
     ///
     /// A call that needs approval is not held. The execution cannot wait for a
-    /// person, so the call fails with `approval_required`, and the code may ask
-    /// through a direct tool.
+    /// person yet, so the call fails with `approval_required`, and the code may
+    /// ask through a direct tool.
+    #[allow(clippy::too_many_arguments)]
     async fn run_sdk_call(
         &self,
         handle: &SessionHandle,
         turn_id: TurnId,
         progress: &mut TurnProgress,
+        budget: &mut TurnBudget,
         execution_started: EventId,
         call: &oath_inference::contract::ToolCall,
         stop: tokio::sync::watch::Receiver<bool>,
     ) -> Result<ToolOutcome, StopReason> {
         let operation_id =
             self.request_operation(handle, turn_id, progress, call, execution_started)?;
-        let context = CapabilityContext {
-            principal_id: handle.principal_id,
-            agent_id: handle.agent_id,
-            task_id: progress.task.id,
-            session_id: handle.session_id,
-            workspace_id: handle.workspace_id,
-            operation: None,
+        let outcome = self
+            .authorize_and_run(
+                handle,
+                turn_id,
+                progress,
+                budget,
+                operation_id,
+                call,
+                &CallOrigin::Sdk { stop },
+            )
+            .await?;
+        Ok(outcome.expect("a call from code is answered, never held"))
+    }
+
+    /// Record a call's outcome: the model's as a result of the turn's, which
+    /// the next compilation shows; code's in the ledger alone, since its
+    /// execution's result is what the model reads.
+    fn record_call_outcome(
+        &self,
+        handle: &SessionHandle,
+        turn_id: TurnId,
+        progress: &mut TurnProgress,
+        call: &oath_inference::contract::ToolCall,
+        outcome: &ToolOutcome,
+        origin: &CallOrigin,
+    ) -> Result<(), StopReason> {
+        if origin.can_wait() {
+            self.record_tool_outcome(handle, turn_id, progress, call, outcome)
+        } else {
+            self.journal_outcome(handle, turn_id, progress, outcome)
         }
-        .for_operation(OperationBinding {
+    }
+
+    /// Answer code's call of what would hold the model's turn, a join or a
+    /// wait for what still runs, with `unsupported`, recorded as the call's
+    /// failure: an execution waits inside itself only. The model's call of the
+    /// same tool waits.
+    #[allow(clippy::too_many_arguments)]
+    fn cannot_wait(
+        &self,
+        handle: &SessionHandle,
+        turn_id: TurnId,
+        progress: &mut TurnProgress,
+        operation_id: OperationId,
+        call: &oath_inference::contract::ToolCall,
+        origin: &CallOrigin,
+        why: &str,
+    ) -> Result<ToolOutcome, StopReason> {
+        let refused = ToolCatalog::failed(
             operation_id,
-            requested_by: progress.last_event,
-        });
-        let outcome = match self.catalog.prepare(operation_id, &context, call) {
-            Ok(prepared) => {
-                self.begin_operation(handle, turn_id, progress, operation_id, call, &prepared)?;
-                if prepared.skill().is_some() {
-                    // A skill's export, called from Python: its own host
-                    // calls are SDK calls in turn, caused by its start.
-                    let started = progress.last_event;
-                    let mut calls = SdkCalls {
-                        runner: self,
-                        handle,
-                        turn_id,
-                        progress,
-                        execution_started: started,
-                        dispatching: Some(Dispatching::new(
-                            operation_id,
-                            self.catalog.recovery_of(&call.name, &call.arguments),
-                        )),
-                        failure: None,
-                    };
-                    let outcome = self
-                        .catalog
-                        .execute_skill(prepared, &mut calls, Some(stop))
-                        .await;
-                    if let Some(failure) = calls.failure.take() {
-                        return Err(failure);
-                    }
-                    outcome
-                } else {
-                    let mut mark = Marker::new(self, handle, turn_id, progress, operation_id, call);
-                    let outcome = self
-                        .catalog
-                        .execute_until(prepared, Some(stop), &mut mark)
-                        .await;
-                    if let Some(failure) = mark.failure {
-                        return Err(failure);
-                    }
-                    outcome
-                }
-            }
-            Err(refused) => *refused,
-        };
-        self.journal_outcome(handle, turn_id, progress, &outcome)?;
-        self.activate_recorded_constraints(handle, turn_id, progress)?;
-        Ok(outcome)
+            call,
+            &oath_execution::CapabilityError::UnsupportedOperation {
+                detail: why.to_owned(),
+            },
+        );
+        self.record_call_outcome(handle, turn_id, progress, call, &refused, origin)?;
+        Ok(refused)
     }
 
     /// Raise an approval for a held call.
@@ -3531,6 +3601,7 @@ impl TurnRunner<'_> {
             artifacts: outcome.artifacts.clone(),
             sources: outcome.sources.clone(),
             failed: outcome.status != OperationStatus::Completed,
+            evidence: outcome.evidence_authority,
         });
         Ok(())
     }
@@ -3550,6 +3621,7 @@ impl TurnRunner<'_> {
                     .content()
                     .map_err(|e| StopReason::Host(RuntimeError::Domain(e)))?,
                 sources: outcome.sources.clone(),
+                evidence_authority: outcome.evidence_authority,
             })
         } else {
             operation_ending(
@@ -3659,34 +3731,125 @@ impl TurnRunner<'_> {
         progress: &mut TurnProgress,
         call: &oath_inference::contract::ToolCall,
     ) -> Result<bool, StopReason> {
-        let rejected = |progress: &mut TurnProgress, rejection: &ProposalRejection| {
-            progress.observations.push(situation::observation_fragment(
-                "task.update",
-                &format!("the task-state proposal was rejected: {rejection}"),
-            ));
+        let caused_by = progress.last_event;
+        let said = |progress: &mut TurnProgress, text: &str| {
+            progress
+                .observations
+                .push(situation::observation_fragment("task.update", text));
         };
+        match self.propose_state(handle, turn_id, progress, call, caused_by, true)? {
+            Proposed::Rejected(reason) => {
+                said(
+                    progress,
+                    &format!("the task-state proposal was rejected: {reason}"),
+                );
+                Ok(true)
+            }
+            Proposed::Unchanged => {
+                said(progress, "the proposal changed nothing");
+                Ok(false)
+            }
+            Proposed::Applied { changed, changeset } => {
+                if let Some(changeset) = changeset {
+                    said(
+                        progress,
+                        &format!(
+                            "your changes were recorded as change set {} ({} file(s){}); it is \
+                             published only once a verifier passes it",
+                            changeset.id,
+                            changeset.file_changes.len(),
+                            if changeset.excluded_paths.is_empty() {
+                                String::new()
+                            } else {
+                                format!(
+                                    ", {} path(s) Git ignores left out",
+                                    changeset.excluded_paths.len()
+                                )
+                            }
+                        ),
+                    );
+                }
+                let version = progress.state.version;
+                said(
+                    progress,
+                    &format!(
+                        "execution state is now version {version} ({} field(s) changed)",
+                        changed.len()
+                    ),
+                );
+                Ok(false)
+            }
+        }
+    }
 
+    /// Carry out a `task.update` an execution's code made, by the handler
+    /// the model's reaches: the same validation, the same records, caused by the
+    /// execution's start, and the turn's own state follows, so the model's next
+    /// context shows the update. A rejection, a stale version among them, which names
+    /// the current one, is `invalid_arguments`.
+    fn propose_from_code(
+        &self,
+        handle: &SessionHandle,
+        turn_id: TurnId,
+        progress: &mut TurnProgress,
+        execution_started: EventId,
+        call: &oath_inference::contract::ToolCall,
+    ) -> Result<Result<serde_json::Value, HostCallError>, StopReason> {
+        Ok(
+            match self.propose_state(handle, turn_id, progress, call, execution_started, false)? {
+                Proposed::Rejected(reason) => Err(HostCallError {
+                    kind: "invalid_arguments".to_owned(),
+                    message: bounded(&reason, MAX_REJECTION_DETAIL_BYTES),
+                }),
+                Proposed::Unchanged => Ok(serde_json::json!({
+                    "task_id": progress.state.task_id,
+                    "version": progress.state.version,
+                    "status": progress.state.status,
+                    "changed": [],
+                })),
+                Proposed::Applied { changed, changeset } => Ok(serde_json::json!({
+                    "task_id": progress.state.task_id,
+                    "version": progress.state.version,
+                    "status": progress.state.status,
+                    "changed": changed,
+                    "changeset_id": changeset.map(|changeset| changeset.id),
+                    "event_id": progress.last_event,
+                })),
+            },
+        )
+    }
+
+    /// Validate a task-state proposal and, if it changes anything, commit
+    /// it, caused by `caused_by`, and make it the turn's state: the one
+    /// handler a model's and code's `task.update` reach. `model` is whether the
+    /// proposal came in the model's answer, where an answer delivering its
+    /// result and proposing in the same breath is not stale for the delivery
+    /// alone.
+    fn propose_state(
+        &self,
+        handle: &SessionHandle,
+        turn_id: TurnId,
+        progress: &mut TurnProgress,
+        call: &oath_inference::contract::ToolCall,
+        caused_by: EventId,
+        model: bool,
+    ) -> Result<Proposed, StopReason> {
         let mut proposal = match TaskStateProposal::parse(&call.arguments) {
             Ok(proposal) => proposal,
-            Err(rejection) => {
-                rejected(progress, &rejection);
-                return Ok(true);
-            }
+            Err(rejection) => return Ok(Proposed::Rejected(rejection.to_string())),
         };
         // An answer that delivers its result and proposes in the same breath
         // saw the state as it was before its own delivery; that delivery,
         // and nothing else, is not a reason to call the proposal stale.
-        if progress.delivered_from == Some(proposal.expected_task_state_version)
+        if model
+            && progress.delivered_from == Some(proposal.expected_task_state_version)
             && progress.state.version == proposal.expected_task_state_version + 1
         {
             proposal.expected_task_state_version = progress.state.version;
         }
-        let next = match proposal.apply(&progress.state, progress.last_event, self.clock.now()) {
+        let next = match proposal.apply(&progress.state, caused_by, self.clock.now()) {
             Ok(next) => next,
-            Err(rejection) => {
-                rejected(progress, &rejection);
-                return Ok(true);
-            }
+            Err(rejection) => return Ok(Proposed::Rejected(rejection.to_string())),
         };
         // A task with a result schema completes only with its result
         // delivered: saying so is not doing it.
@@ -3695,21 +3858,16 @@ impl TurnRunner<'_> {
             && progress.task.result_schema.is_some()
             && next.deliverable_ref.is_none()
         {
-            progress.observations.push(situation::observation_fragment(
-                "task.update",
-                "the task-state proposal was rejected: this task has a result schema, so it \
-                 completes only once its result is delivered as structured output; deliver it, \
-                 and propose COMPLETED in the same answer",
+            return Ok(Proposed::Rejected(
+                "this task has a result schema, so it completes only once its result is \
+                 delivered as structured output; deliver it, and propose COMPLETED in the same \
+                 answer"
+                    .to_owned(),
             ));
-            return Ok(true);
         }
         let changed = progress.state.changed_fields(&next);
         if changed.is_empty() {
-            progress.observations.push(situation::observation_fragment(
-                "task.update",
-                "the proposal changed nothing",
-            ));
-            return Ok(false);
+            return Ok(Proposed::Unchanged);
         }
 
         // An implementer's completion makes its overlay into a change set,
@@ -3733,20 +3891,15 @@ impl TurnRunner<'_> {
                         agent_id: Some(handle.agent_id),
                     };
                     let (event, mutations) =
-                        workspaces.changeset_created(&changeset, &by, Some(progress.last_event));
+                        workspaces.changeset_created(&changeset, &by, Some(caused_by));
                     batch.push((event, mutations));
                     made = Some(changeset);
                 }
                 Err(oath_execution::isolation::WorkspaceError::Unpublishable { reason }) => {
-                    progress.observations.push(situation::observation_fragment(
-                        "task.update",
-                        &format!(
-                            "the task-state proposal was rejected: what you changed cannot be \
-                             made into a change set ({reason}); remove it and propose COMPLETED \
-                             again"
-                        ),
-                    ));
-                    return Ok(true);
+                    return Ok(Proposed::Rejected(format!(
+                        "what you changed cannot be made into a change set ({reason}); remove \
+                         it and propose COMPLETED again"
+                    )));
                 }
                 Err(error) => {
                     return Err(StopReason::Host(RuntimeError::Refused(format!(
@@ -3773,7 +3926,7 @@ impl TurnRunner<'_> {
             .turn(turn_id)
             .task(progress.task.id)
             .agent(handle.agent_id)
-            .caused_by(progress.last_event)
+            .caused_by(caused_by)
             .build(),
             vec![StateMutation::ReplaceTaskState {
                 state: Box::new(next.clone()),
@@ -3785,36 +3938,29 @@ impl TurnRunner<'_> {
             .commit_all(batch)
             .map_err(|e| StopReason::Host(e.into()))?;
         progress.last_event = recorded.last().map(|e| e.id).unwrap_or(progress.last_event);
-        if let Some(changeset) = made {
-            progress.observations.push(situation::observation_fragment(
-                "task.update",
-                &format!(
-                    "your changes were recorded as change set {} ({} file(s){}); it is \
-                     published only once a verifier passes it",
-                    changeset.id,
-                    changeset.file_changes.len(),
-                    if changeset.excluded_paths.is_empty() {
-                        String::new()
-                    } else {
-                        format!(
-                            ", {} path(s) Git ignores left out",
-                            changeset.excluded_paths.len()
-                        )
-                    }
-                ),
-            ));
-        }
-
-        progress.observations.push(situation::observation_fragment(
-            "task.update",
-            &format!(
-                "execution state is now version {} ({} field(s) changed)",
-                next.version,
-                changed.len()
-            ),
-        ));
         progress.state = next;
-        Ok(false)
+        Ok(Proposed::Applied {
+            changed,
+            changeset: made.map(Box::new),
+        })
+    }
+
+    /// Whether this host carries out `action` for the agent `handle` names:
+    /// an ordinary tool's call always reaches its preparation, which refuses
+    /// what is not offered; a harness action only where its subsystem is. The
+    /// one rule for the model's call and for an SDK method's.
+    fn carries_out(&self, handle: &SessionHandle, action: &HarnessAction) -> bool {
+        match action {
+            HarnessAction::DirectToolCall(_) | HarnessAction::TaskStateProposal(_) => true,
+            // `python.execute` is authorized as `process.exec` and runs in
+            // the session's one kernel, so a child's `exec` would reach it: a
+            // delegated agent never runs Python, whatever it holds.
+            HarnessAction::PythonExecutionRequest(_) => {
+                self.python.is_some() && handle.agent_id == handle.root_agent_id
+            }
+            HarnessAction::MemoryProposal(_) => self.memory.is_some(),
+            HarnessAction::AgentDelegationRequest(_) => self.catalog.offers_agents(),
+        }
     }
 
     /// Move the task to `RUNNING` because a turn has begun working it.
@@ -4988,12 +5134,82 @@ fn bounded(text: &str, limit: usize) -> String {
     format!("{}…", &text[..end])
 }
 
+/// What a task-state proposal came.
+enum Proposed {
+    /// Refused, and why, in the host's words.
+    Rejected(String),
+    /// Valid, and it changed nothing.
+    Unchanged,
+    /// Committed: the fields it changed, and the change set an implementer's
+    /// completion made.
+    Applied {
+        changed: Vec<oath_core::task::TaskStateField>,
+        changeset: Option<Box<oath_core::workspace::WorkspaceChangeSet>>,
+    },
+}
+
+/// Who made a call, which decides only what happens where the call cannot
+/// go on at once: what it is authorized by, and how, is the same.
+enum CallOrigin {
+    /// The model: its turn may wait, durably, for an answer, a child or a
+    /// process.
+    Model,
+    /// An execution's code, through an SDK method: it is told instead, and
+    /// `stop` ends what the call started when the execution's time runs out
+    /// or it is cancelled.
+    Sdk {
+        stop: tokio::sync::watch::Receiver<bool>,
+    },
+}
+
+impl CallOrigin {
+    /// Whether the turn may hold the call for what it waits on.
+    const fn can_wait(&self) -> bool {
+        matches!(self, Self::Model)
+    }
+
+    /// What ends the call early: the turn's cancellation for the model's,
+    /// the execution's own for code's.
+    fn stop(&self, runner: &TurnRunner<'_>) -> tokio::sync::watch::Receiver<bool> {
+        match self {
+            Self::Model => runner.cancellation.watch(),
+            Self::Sdk { stop } => stop.clone(),
+        }
+    }
+}
+
+/// An execution's outcome, carrying `evidence` when what its calls returned
+/// is weaker than a direct observation, and saying so in its observation.
+fn with_evidence(
+    mut outcome: ToolOutcome,
+    (authority, from): (oath_core::authority::EvidenceAuthority, Vec<String>),
+) -> ToolOutcome {
+    if let Some(line) = crate::sdk::weaker_than_direct(authority, &from) {
+        outcome.evidence_authority = Some(authority);
+        // First, so a long result cannot push it past the bound.
+        let (head, rest) = outcome
+            .observation
+            .split_once('\n')
+            .map_or((outcome.observation.as_str(), ""), |(head, rest)| {
+                (head, rest)
+            });
+        outcome.observation = bounded(
+            &format!("{head}\n{}\n{rest}", bounded(&line, 300)),
+            crate::tools::MAX_OBSERVATION_BYTES,
+        );
+    }
+    outcome
+}
+
 /// Answers a Python execution's host calls by running each as an operation.
 struct SdkCalls<'r, 'a> {
     runner: &'r TurnRunner<'a>,
     handle: &'r SessionHandle,
     turn_id: TurnId,
     progress: &'r mut TurnProgress,
+    /// The turn's budget, which a call's sends and children spend as the
+    /// model's would.
+    budget: &'r mut TurnBudget,
     /// The execution's `operation.started`, which causes every call it makes.
     execution_started: EventId,
     /// The skill invocation these calls answer, whose operation is marked
@@ -5002,6 +5218,56 @@ struct SdkCalls<'r, 'a> {
     dispatching: Option<Dispatching>,
     /// Why the turn must stop, if recording a call failed.
     failure: Option<StopReason>,
+    /// The weakest evidence authority among what the calls returned, and
+    /// the tools whose results made it so.
+    weakest: oath_core::authority::EvidenceAuthority,
+    weakened_by: Vec<String>,
+}
+
+impl<'r, 'a> SdkCalls<'r, 'a> {
+    const fn new(
+        runner: &'r TurnRunner<'a>,
+        handle: &'r SessionHandle,
+        turn_id: TurnId,
+        progress: &'r mut TurnProgress,
+        budget: &'r mut TurnBudget,
+        execution_started: EventId,
+        dispatching: Option<Dispatching>,
+    ) -> Self {
+        Self {
+            runner,
+            handle,
+            turn_id,
+            progress,
+            budget,
+            execution_started,
+            dispatching,
+            failure: None,
+            weakest: oath_core::authority::EvidenceAuthority::ToolDirectObservation,
+            weakened_by: Vec::new(),
+        }
+    }
+
+    /// The weakest authority among what the calls returned, with the tools
+    /// that returned it.
+    fn evidence(&self) -> (oath_core::authority::EvidenceAuthority, Vec<String>) {
+        (self.weakest, self.weakened_by.clone())
+    }
+
+    /// Lower the weakest to what a call of `tool` returned.
+    fn returned(&mut self, tool: &str, authority: oath_core::authority::EvidenceAuthority) {
+        /// How many tools the line naming them lists. **Provisional**: enough
+        /// to say where a weak result came from, short of crowding the
+        /// observation.
+        const NAMED: usize = 4;
+        if authority < oath_core::authority::EvidenceAuthority::ToolDirectObservation
+            && !self.weakened_by.iter().any(|named| named == tool)
+            && self.weakened_by.len() < NAMED
+        {
+            self.weakened_by.push(tool.to_owned());
+        }
+        self.weakest = self.weakest.min(authority);
+    }
 }
 
 impl oath_execution::DispatchMark for SdkCalls<'_, '_> {
@@ -5150,58 +5416,100 @@ impl HostCallHandler for SdkCalls<'_, '_> {
                 message: "the host can no longer record calls".to_owned(),
             });
         }
-        let call = if (service, method) == ("skills", "invoke") {
-            // A skill's export, through its kernel proxy: the same tool a
-            // direct call names, decided and run the same way.
-            let tool = arguments
-                .get("tool")
-                .and_then(serde_json::Value::as_str)
-                .filter(|tool| tool.starts_with("skill."))
-                .ok_or_else(|| HostCallError {
-                    kind: "invalid_arguments".to_owned(),
-                    message: "an export's tool name is skill.<skill>.<export>".to_owned(),
-                })?;
-            oath_inference::contract::ToolCall {
-                call_id: format!("sdk:{service}.{method}"),
-                name: tool.to_owned(),
-                arguments: arguments
-                    .get("arguments")
-                    .cloned()
-                    .unwrap_or_else(|| serde_json::json!({}))
-                    .to_string(),
-            }
-        } else {
-            let Some(tool) = sdk_tool(service, method) else {
-                return Err(HostCallError {
-                    kind: "unsupported".to_owned(),
-                    message: format!("the host offers no `{service}.{method}`"),
-                });
-            };
-            oath_inference::contract::ToolCall {
-                call_id: format!("sdk:{service}.{method}"),
-                name: tool.to_owned(),
-                arguments: without_nulls(arguments).to_string(),
-            }
+        // The table, and nothing else, says what a method reaches: a pair
+        // absent from it is no capability at all.
+        let unsupported = |message: String| HostCallError {
+            kind: "unsupported".to_owned(),
+            message,
         };
+        let Some(row) = crate::sdk::method(service, method) else {
+            return Err(unsupported(format!(
+                "the host offers no `{service}.{method}`"
+            )));
+        };
+        let Some((tool, arguments)) = crate::sdk::tool_call(row, arguments)? else {
+            // `task.current`, the one method with no tool: the agent's own
+            // task as the turn holds it, which its context already shows,
+            // so no capability is asked and nothing is recorded.
+            return serde_json::to_value(crate::sdk::TaskView::of(
+                &self.progress.task,
+                &self.progress.state,
+            ))
+            .map_err(|e| HostCallError {
+                kind: "failed".to_owned(),
+                message: e.to_string(),
+            });
+        };
+        let call = oath_inference::contract::ToolCall {
+            call_id: format!("sdk:{service}.{method}"),
+            name: tool,
+            arguments: arguments.to_string(),
+        };
+        // Offered where the tool is, by the loop's own rule: a harness action
+        // this host does not carry out answers `unsupported` and records
+        // nothing, as the model's is refused unrecorded; any other tool reaches
+        // its preparation, which refuses one this agent is not offered, an MCP
+        // tool not selected among them, exactly as it refuses the model's call
+        // of it.
+        let action = crate::action::interpret_call(&call);
+        if !self.runner.carries_out(self.handle, &action) {
+            return Err(unsupported(format!(
+                "`{service}.{method}` is `{}`, which this host does not carry out here",
+                call.name
+            )));
+        }
+        // A task-state proposal is the loop's own action, carried out by the
+        // handler the model's reaches.
+        if call.name == "task.update" {
+            return match self.runner.propose_from_code(
+                self.handle,
+                self.turn_id,
+                self.progress,
+                self.execution_started,
+                &call,
+            ) {
+                Ok(answer) => answer,
+                Err(stop) => {
+                    self.failure = Some(stop);
+                    Err(HostCallError {
+                        kind: "failed".to_owned(),
+                        message: "the host could not record the call".to_owned(),
+                    })
+                }
+            };
+        }
         let ran = self
             .runner
             .run_sdk_call(
                 self.handle,
                 self.turn_id,
                 self.progress,
+                self.budget,
                 self.execution_started,
                 &call,
                 stop,
             )
             .await;
         match ran {
-            Ok(outcome) if outcome.status == OperationStatus::Completed => {
-                Ok(outcome.value.unwrap_or(serde_json::Value::Null))
+            Ok(outcome) => {
+                let completed = outcome.status == OperationStatus::Completed;
+                let failure = (!completed).then(|| outcome.error_kind.unwrap_or("failed"));
+                self.returned(
+                    &call.name,
+                    crate::sdk::result_authority(&call.name, failure, outcome.value.as_ref()),
+                );
+                if completed {
+                    Ok(crate::sdk::naming_operation(
+                        outcome.value,
+                        outcome.operation_id,
+                    ))
+                } else {
+                    Err(HostCallError {
+                        kind: outcome.error_kind.unwrap_or("failed").to_owned(),
+                        message: outcome.error.unwrap_or(outcome.observation),
+                    })
+                }
             }
-            Ok(outcome) => Err(HostCallError {
-                kind: outcome.error_kind.unwrap_or("failed").to_owned(),
-                message: outcome.error.unwrap_or(outcome.observation),
-            }),
             Err(stop) => {
                 self.failure = Some(stop);
                 Err(HostCallError {
@@ -5210,37 +5518,6 @@ impl HostCallHandler for SdkCalls<'_, '_> {
                 })
             }
         }
-    }
-}
-
-/// The direct tool an SDK method is. The two share one implementation and one
-/// authority check; the SDK is another way of reaching it, never a second one.
-fn sdk_tool(service: &str, method: &str) -> Option<&'static str> {
-    Some(match (service, method) {
-        ("fs", "read") => "inspect.file",
-        ("fs", "search") => "inspect.search",
-        ("fs", "patch") => "patch",
-        ("proc", "run") => "exec",
-        ("proc", "start") => "process.start",
-        ("proc", "read") => "process.read",
-        ("proc", "stdin") => "process.stdin",
-        ("proc", "signal") => "process.signal",
-        ("proc", "stop") => "process.stop",
-        ("proc", "status") => "process.status",
-        ("artifacts", "read") => "artifact.read",
-        ("artifacts", "search") => "artifact.search",
-        _ => return None,
-    })
-}
-
-/// An SDK call's arguments without the keywords left at `None`: the SDK
-/// sends every parameter, and a tool's arguments leave an unset one out.
-fn without_nulls(arguments: serde_json::Value) -> serde_json::Value {
-    match arguments {
-        serde_json::Value::Object(map) => {
-            serde_json::Value::Object(map.into_iter().filter(|(_, v)| !v.is_null()).collect())
-        }
-        other => other,
     }
 }
 
@@ -5396,6 +5673,7 @@ fn python_outcome(
         sources: Vec::new(),
         read_messages: Vec::new(),
         state: Vec::new(),
+        evidence_authority: None,
     })
 }
 

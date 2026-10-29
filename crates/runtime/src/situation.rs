@@ -218,6 +218,7 @@ pub fn recent_from(
                     artifacts: artifacts(),
                     sources: completed.sources.clone(),
                     failed: false,
+                    evidence: completed.evidence_authority,
                 });
             }
             // Failed, cancelled or unknown, each said as the host said it.
@@ -235,6 +236,7 @@ pub fn recent_from(
                     artifacts: artifacts(),
                     sources: Vec::new(),
                     failed: true,
+                    evidence: None,
                 });
             }
         }

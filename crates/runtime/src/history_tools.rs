@@ -248,7 +248,10 @@ impl History {
                         text.push_str(&format!(" to {to}"));
                     }
                 }
-                Ok((format!("{text}\n{}", lines.join("\n")), values))
+                Ok((
+                    format!("{text}\n{}", lines.join("\n")),
+                    serde_json::json!({ "events": values, "next": next.map(|e| e.id) }),
+                ))
             }
             HistoryToolRequest::Event(EventRequest { id }) => {
                 let event = shown[position(&shown, *id)?];
@@ -274,7 +277,15 @@ impl History {
                         names.join(", ")
                     ));
                 }
-                Ok((text, summary(event)))
+                // Its whole body, as the tool shows one event, and the
+                // artifacts holding anything larger.
+                let mut value = summary(event, body(event, &tools, usize::MAX));
+                value["artifacts"] = event
+                    .artifact_refs
+                    .iter()
+                    .map(|r| serde_json::json!(r.artifact_id))
+                    .collect();
+                Ok((text, value))
             }
         }
     }
@@ -315,7 +326,7 @@ impl History {
         if found.is_empty() {
             return (
                 "no event in this session's history holds those words".to_owned(),
-                serde_json::Value::Array(Vec::new()),
+                serde_json::json!({ "events": [], "more": 0 }),
             );
         }
         let (lines, values, cut) = page(&found, tools);
@@ -323,40 +334,46 @@ impl History {
         // A search's results are ranked, not in the ledger's order, so a
         // page it could not hold is not continued with history.read: the
         // rest are found by asking for fewer, or for more exact words.
+        let more = found.len() - lines.len();
         if cut.is_some() {
             text.push_str(&format!(
-                "; {} more did not fit, so ask with a lower limit or more exact words",
-                found.len() - lines.len()
+                "; {more} more did not fit, so ask with a lower limit or more exact words"
             ));
         }
-        (format!("{text}\n{}", lines.join("\n")), values)
+        (
+            format!("{text}\n{}", lines.join("\n")),
+            serde_json::json!({ "events": values, "more": more }),
+        )
     }
 }
 
 /// Lines for `events`, as many as fit a page, with where the page stopped
-/// when they did not all fit.
+/// when they did not all fit, and each event's value: its identity and what
+/// its line shows of it, never more.
 fn page(
     events: &[&EventEnvelope],
     tools: &HashMap<OperationId, String>,
-) -> (Vec<String>, serde_json::Value, Option<usize>) {
+) -> (Vec<String>, Vec<serde_json::Value>, Option<usize>) {
     let mut lines = Vec::new();
     let mut values = Vec::new();
     let mut used = 0;
     for (index, event) in events.iter().enumerate() {
-        let line = line(event, tools);
+        let (line, shown) = line(event, tools);
         if used + line.len() > PAGE_BYTES && !lines.is_empty() {
-            return (lines, serde_json::Value::Array(values), Some(index));
+            return (lines, values, Some(index));
         }
         used += line.len() + 1;
         lines.push(line);
-        values.push(summary(event));
+        values.push(summary(event, shown));
     }
-    (lines, serde_json::Value::Array(values), None)
+    (lines, values, None)
 }
 
-fn line(event: &EventEnvelope, tools: &HashMap<OperationId, String>) -> String {
-    let text = format!(
-        "{} {} {}{}: {}",
+/// An event's line, and the part of it that is the event's body: what a
+/// search or a read shows of what it says.
+fn line(event: &EventEnvelope, tools: &HashMap<OperationId, String>) -> (String, String) {
+    let head = format!(
+        "{} {} {}{}: ",
         event.id,
         event.occurred_at.to_rfc3339(),
         event.event_type.as_str(),
@@ -364,9 +381,11 @@ fn line(event: &EventEnvelope, tools: &HashMap<OperationId, String>) -> String {
             .turn_id
             .map(|turn| format!(" ({turn})"))
             .unwrap_or_default(),
-        body(event, tools, LINE_CHARS)
     );
-    clip(&text.replace('\n', " "), LINE_CHARS)
+    let text = format!("{head}{}", body(event, tools, LINE_CHARS));
+    let line = clip(&text.replace('\n', " "), LINE_CHARS);
+    let shown = line.strip_prefix(&head).unwrap_or_default().to_owned();
+    (line, shown)
 }
 
 /// What an event says, bounded at `chars`.
@@ -397,6 +416,7 @@ fn body(event: &EventEnvelope, tools: &HashMap<OperationId, String>, chars: usiz
                     artifacts: Vec::new(),
                     sources: Vec::new(),
                     failed: false,
+                    evidence: None,
                 }
                 .by_identity()
             } else {
@@ -443,12 +463,17 @@ fn body(event: &EventEnvelope, tools: &HashMap<OperationId, String>, chars: usiz
     clip(&said, chars)
 }
 
-fn summary(event: &EventEnvelope) -> serde_json::Value {
+/// An event's value: identity, type, when, its turn, task and agent, and
+/// `text`, what the tool showed it saying.
+fn summary(event: &EventEnvelope, text: String) -> serde_json::Value {
     serde_json::json!({
         "id": event.id,
         "type": event.event_type.as_str(),
-        "turn_id": event.turn_id,
         "occurred_at": event.occurred_at.to_rfc3339(),
+        "turn_id": event.turn_id,
+        "task_id": event.task_id,
+        "agent_id": event.agent_id,
+        "text": text,
     })
 }
 

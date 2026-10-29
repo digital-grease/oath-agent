@@ -142,6 +142,11 @@ struct Lab {
 
 impl Lab {
     fn new(port: u16) -> Self {
+        Self::with_ids(port, None)
+    }
+
+    /// A lab whose writer mints `ids`' identifiers, when given.
+    fn with_ids(port: u16, ids: Option<Arc<dyn oath_core::ids::IdSource>>) -> Self {
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(dir.path().join("workspace")).unwrap();
         let config = dir.path().join("config");
@@ -162,7 +167,11 @@ impl Lab {
         let db =
             Arc::new(Database::open(DatabaseConfig::new(dir.path().join("state.db"))).unwrap());
         let clock = Arc::new(FixedClock::new(Timestamp::UNIX_EPOCH, 1_000_000));
-        let writer = Arc::new(EventWriter::new(Arc::clone(&db), clock.clone(), 64));
+        let writer = EventWriter::new(Arc::clone(&db), clock.clone(), 64);
+        let writer = Arc::new(match ids {
+            Some(ids) => writer.with_ids(ids),
+            None => writer,
+        });
         let artifacts: Arc<dyn ArtifactStore> = Arc::new(
             LocalCasArtifactStore::open(
                 dir.path().join("artifacts"),
@@ -181,6 +190,16 @@ impl Lab {
     }
 
     fn runtime(&self, turns: &[Value], grants: Vec<&str>) -> InProcessSessionRuntime {
+        self.runtime_with(turns, grants, None)
+    }
+
+    /// As [`Self::runtime`], running Python from `python` when given.
+    fn runtime_with(
+        &self,
+        turns: &[Value],
+        grants: Vec<&str>,
+        python: Option<std::path::PathBuf>,
+    ) -> InProcessSessionRuntime {
         let config = RuntimeConfig::new(
             self.dir.path().join("workspace"),
             ModelSource::Scripted {
@@ -194,6 +213,10 @@ impl Lab {
             user: Some(self.dir.path().join("config")),
             project: false,
         });
+        let config = match python {
+            Some(data) => config.with_python(data),
+            None => config,
+        };
         InProcessSessionRuntime::with_credential_resolver(
             Arc::clone(&self.db),
             Arc::clone(&self.writer),
@@ -572,4 +595,124 @@ async fn a_refused_call_sends_nothing() {
     rt.resume(session_id, Cancellation::new()).await.unwrap();
     assert!(!lab.observed(session_id, "mcp.tracker.get_issue")[0].0);
     assert!(!seen.lock().unwrap().iter().any(|(m, _)| m == "tools/call"));
+}
+
+// Invariant 10: Python is not a way to raise a third party's words into a
+// direct observation. An execution that called a selected MCP tool, under the
+// session's own answer, gets the tool's content items and its media as
+// artifacts, and its own result carries the tool's `EXTERNAL_SOURCE` authority:
+// recorded on its completion, said in its observation, and in every fragment it
+// becomes, in its turn and later.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_execution_that_read_an_mcp_result_is_never_a_direct_observation() {
+    let (port, _seen) = server().await;
+    let lab = Lab::with_ids(port, Some(Arc::new(oath_core::ids::SeededIds::new(18))));
+    let python = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("oath-python");
+    oath_runtime::python::install(&python)
+        .expect("the managed Python runtime provisions (needs uv, and the network once)");
+    let code = "import json\nfrom oath import _channel\n\
+                r = await _channel.call('integrations', 'call', \
+                {'tool': 'mcp.tracker.get_issue', 'arguments': {'id': 8}})\n\
+                print('kinds=' + json.dumps([c['kind'] for c in r['content']]))\n\
+                print('text=' + json.dumps(r['content'][0]['text']))\n\
+                'issue 8 read'";
+    let rt = lab.runtime_with(
+        &[
+            call("integrations.search_tools", json!({"query": "issue"})),
+            call("integrations.use", json!({"tool": "mcp.tracker.get_issue"})),
+            call("mcp.tracker.get_issue", json!({"id": 7})),
+            call("python.execute", json!({"code": code})),
+            text("done"),
+            text("still done"),
+        ],
+        vec!["integration.catalog.read", "process.exec"],
+        Some(python),
+    );
+    let session_id = rt.create_session("issues").await.unwrap();
+    let waited = rt
+        .prompt(session_id, "check issues 7 and 8", Cancellation::new())
+        .await
+        .unwrap();
+    assert_eq!(waited.outcome, LoopOutcome::Waiting);
+    // For the session: the code's call of the same tool asks no one again.
+    lab.answer(session_id, ApprovalResolution::AllowedSession);
+    let resumed = rt.resume(session_id, Cancellation::new()).await.unwrap();
+    assert_eq!(resumed.outcome, LoopOutcome::TurnComplete);
+
+    let events = lab.events(session_id);
+    let execution = events
+        .iter()
+        .find_map(|e| match &e.payload {
+            DomainEvent::ToolCallRequested(r) if r.tool_name == "python.execute" => {
+                Some(r.operation_id)
+            }
+            _ => None,
+        })
+        .expect("the code ran");
+    let completed = events
+        .iter()
+        .find_map(|e| match &e.payload {
+            DomainEvent::OperationCompleted(c) if c.operation_id == execution => Some(c.clone()),
+            _ => None,
+        })
+        .expect("the execution completed");
+    let observation = inline(&completed.observation);
+    assert_eq!(
+        completed.evidence_authority,
+        Some(EvidenceAuthority::ExternalSource),
+        "{observation}"
+    );
+    assert!(
+        observation.contains("evidence: EXTERNAL_SOURCE")
+            && observation.contains("mcp.tracker.get_issue"),
+        "{observation}"
+    );
+    assert!(
+        observation.contains(r#"kinds=["TEXT", "ARTIFACT"]"#),
+        "{observation}"
+    );
+    assert!(
+        observation.contains(r#"text="issue 8 is open""#),
+        "{observation}"
+    );
+    // The code's call was the tool's call, from the execution, and ran.
+    let calls: Vec<bool> = lab
+        .observed(session_id, "mcp.tracker.get_issue")
+        .into_iter()
+        .map(|(ok, _)| ok)
+        .collect();
+    assert_eq!(calls, vec![true, true], "the model's and the code's");
+
+    let fragments = |label: &str| {
+        let reader = lab.db.reader().unwrap();
+        let last =
+            oath_store::repository::inference::latest_manifest_for_session(&reader, session_id)
+                .unwrap()
+                .unwrap();
+        let of_execution: Vec<_> = last
+            .selected_fragments
+            .iter()
+            .filter(|f| f.source_ref.contains(&execution.to_string()))
+            .map(|f| f.evidence_authority)
+            .collect();
+        assert!(
+            !of_execution.is_empty(),
+            "{label}: the result is in context"
+        );
+        assert!(
+            of_execution
+                .iter()
+                .all(|a| *a == Some(EvidenceAuthority::ExternalSource)),
+            "{label}: {of_execution:?}"
+        );
+    };
+    fragments("its own turn");
+    // A later turn carries it as an earlier result, no stronger.
+    let again = rt
+        .prompt(session_id, "and now?", Cancellation::new())
+        .await
+        .unwrap();
+    assert_eq!(again.outcome, LoopOutcome::TurnComplete);
+    fragments("a later turn");
+    rt.shutdown().await;
 }

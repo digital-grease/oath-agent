@@ -2330,6 +2330,22 @@ fn classify(
     proposal: &MemoryProposal,
     origin: &Origin,
 ) -> (EvidenceAuthority, EvidenceOrigin) {
+    let (authority, from) = classify_source(source, relays_an_agent, proposal, origin);
+    // What the operation recorded only ever lowers it: a memory citing a
+    // Python execution that read an MCP tool's answer rests on that
+    // answer's authority, never a direct observation's.
+    let authority = source
+        .recorded_authority
+        .map_or(authority, |recorded| recorded.min(authority));
+    (authority, from)
+}
+
+fn classify_source(
+    source: &memory_repo::SourceEvent,
+    relays_an_agent: bool,
+    proposal: &MemoryProposal,
+    origin: &Origin,
+) -> (EvidenceAuthority, EvidenceOrigin) {
     let person = source.principal_id.unwrap_or(origin.principal_id);
     match source.event_type.as_str() {
         // The person's message, or the person's own command.
@@ -2354,10 +2370,18 @@ fn classify(
         && !relays_an_agent
         && let Ok(operation) = source.stream_id.parse()
     {
-        return (
-            EvidenceAuthority::ToolDirectObservation,
-            EvidenceOrigin::Operation(operation),
-        );
+        // An MCP tool's answer is a third party's, external evidence and
+        // never a direct observation.
+        let authority = if source
+            .operation_kind
+            .as_deref()
+            .is_some_and(|kind| kind.starts_with("mcp."))
+        {
+            EvidenceAuthority::ExternalSource
+        } else {
+            EvidenceAuthority::ToolDirectObservation
+        };
+        return (authority, EvidenceOrigin::Operation(operation));
     }
     if proposal.proposed_by == Proposer::Rules
         && let Some(session) = source.session_id
@@ -2499,6 +2523,7 @@ mod tests {
             principal_id: None,
             session_id: None,
             operation_kind: Some(kind.into()),
+            recorded_authority: None,
         }
     }
 
@@ -2523,5 +2548,37 @@ mod tests {
             assert_eq!(relayed, EvidenceAuthority::AgentInference, "{kind}");
             assert_eq!(from, EvidenceOrigin::Inference, "{kind}");
         }
+    }
+
+    // A memory citing an MCP tool's answer, or a Python execution whose calls
+    // read one, rests on it at `EXTERNAL_SOURCE`, never as a direct
+    // observation; and what an operation recorded never raises a citation.
+    #[test]
+    fn a_cited_third_partys_words_are_never_a_direct_observation() {
+        let origin = Origin {
+            principal_id: oath_core::principal::LOCAL_USER,
+            project: None,
+            session_id: None,
+            task_id: None,
+            agent_id: None,
+        };
+        let proposal = proposal(Proposer::Agent);
+        let (mcp, _) = classify(
+            &on_operation("mcp.github.list_issues"),
+            false,
+            &proposal,
+            &origin,
+        );
+        assert_eq!(mcp, EvidenceAuthority::ExternalSource);
+        let mut execution = on_operation("python.execute");
+        let (plain, _) = classify(&execution, false, &proposal, &origin);
+        assert_eq!(plain, EvidenceAuthority::ToolDirectObservation);
+        execution.recorded_authority = Some(EvidenceAuthority::ExternalSource);
+        let (laundered, _) = classify(&execution, false, &proposal, &origin);
+        assert_eq!(laundered, EvidenceAuthority::ExternalSource);
+        let mut read = on_operation("inspect.file");
+        read.recorded_authority = Some(EvidenceAuthority::UserExplicit);
+        let (raised, _) = classify(&read, false, &proposal, &origin);
+        assert_eq!(raised, EvidenceAuthority::ToolDirectObservation);
     }
 }

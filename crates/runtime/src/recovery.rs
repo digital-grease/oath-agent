@@ -451,6 +451,7 @@ impl HostRecovery {
                     operation_id,
                     observation: ContentRef::inline(why)?,
                     sources: Vec::new(),
+                    evidence_authority: None,
                 }),
                 None,
             ),

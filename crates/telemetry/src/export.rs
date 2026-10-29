@@ -780,14 +780,14 @@ mod tests {
                         artifact_id: oath_core::ids::ArtifactId::generate(),
                     },
                 ],
-                Some("account 4711 balance 98.20"),
+                Some("account Quill-Ledger balance owed"),
             )),
             Sensitivity::Normal,
         );
         let record = project_event(&display, ExportVisibility::Safe, &NoLookup);
         assert_eq!(record.attributes["media_types"], "text/html,text/plain");
         let text = serde_json::to_string(&record).unwrap();
-        assert!(!text.contains("4711"), "{text}");
+        assert!(!text.contains("Quill-Ledger"), "{text}");
         assert!(
             project_event(&display, ExportVisibility::Metadata, &NoLookup)
                 .attributes

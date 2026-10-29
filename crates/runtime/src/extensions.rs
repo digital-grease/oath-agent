@@ -1203,10 +1203,15 @@ impl ExtensionHost {
                 call.tool.local_name,
                 outcome.observation
             ),
+            // The tool's result as its items came, what the observation
+            // joins: text, resources, and media stored as artifacts; and its
+            // structured content. An MCP server's words, the code's external
+            // evidence.
             value: serde_json::json!({
                 "integration": identity.qualified(),
                 "version": identity.version,
                 "digest": identity.digest.to_string(),
+                "content": outcome.content,
                 "result": outcome.structured.unwrap_or(serde_json::Value::Null),
             }),
             state: vec![StateMutation::RecordIntegrationSelection(Box::new(
@@ -1283,7 +1288,12 @@ impl ExtensionHost {
                         "- tool {local_name} ({integration}): {}",
                         catalog::one_line(description)
                     ));
-                    values.push(serde_json::json!({"kind": "tool", "name": local_name, "integration": integration}));
+                    values.push(serde_json::json!({
+                        "kind": "tool",
+                        "name": local_name,
+                        "integration": integration,
+                        "description": catalog::one_line(description),
+                    }));
                 }
                 Searchable::Export {
                     local_name, skill, ..
@@ -1298,7 +1308,11 @@ impl ExtensionHost {
                         "- skill {name}: {}",
                         catalog::one_line(description)
                     ));
-                    values.push(serde_json::json!({"kind": "skill", "name": name}));
+                    values.push(serde_json::json!({
+                        "kind": "skill",
+                        "name": name,
+                        "description": catalog::one_line(description),
+                    }));
                 }
             }
         }
@@ -1369,7 +1383,7 @@ impl ExtensionHost {
         {
             return Ok((
                 format!("{what} is already in your context"),
-                serde_json::json!({"skill": name, "reference": reference}),
+                serde_json::json!({"skill": name, "reference": reference, "activated": false}),
             ));
         }
         let activation = SkillActivation {
@@ -1413,7 +1427,7 @@ impl ExtensionHost {
         )?;
         Ok((
             format!("{what} is in your context from your next call, for the rest of your task"),
-            serde_json::json!({"skill": name, "reference": reference}),
+            serde_json::json!({"skill": name, "reference": reference, "activated": true}),
         ))
     }
 }

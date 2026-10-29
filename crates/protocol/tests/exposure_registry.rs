@@ -190,6 +190,7 @@ fn samples() -> Vec<DomainEvent> {
             operation_id: OperationId::generate(),
             observation: ContentRef::inline("done").expect("short enough to inline"),
             sources: Vec::new(),
+            evidence_authority: None,
         }),
         DomainEvent::OperationFailed(OperationFailed {
             operation_id: OperationId::generate(),

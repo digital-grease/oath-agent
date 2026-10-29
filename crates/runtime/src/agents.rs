@@ -2009,7 +2009,7 @@ impl AgentHost {
         let pending = self.pending(targets)?;
         if wake.is_empty() && pending.is_empty() {
             let (text, values) = self.render_results(targets, budget)?;
-            return Ok((text, values, Vec::new()));
+            return Ok((text, joined(values, &pending, Vec::new()), Vec::new()));
         }
         let mut head = String::new();
         if !wake.is_empty() {
@@ -2043,7 +2043,10 @@ impl AgentHost {
         let reserved =
             head.len() + running.len() + if wake.is_empty() { 0 } else { MORE_LINE_BYTES };
         let (results, values) = if ended.is_empty() {
-            (String::new(), serde_json::json!([]))
+            (
+                String::new(),
+                serde_json::json!({ "results": [], "ended_without_result": [] }),
+            )
         } else {
             self.render_results(&ended, budget.saturating_sub(reserved))?
         };
@@ -2052,6 +2055,7 @@ impl AgentHost {
         text.push_str(&running);
         let word = |value: serde_json::Value| value.as_str().map(str::to_owned).unwrap_or_default();
         let mut shown = Vec::new();
+        let mut messages = Vec::new();
         let room = budget.saturating_sub(MORE_LINE_BYTES);
         for message in wake {
             // What wakes a join is from a child, or a remote task it waits on.
@@ -2076,6 +2080,17 @@ impl AgentHost {
             }
             text.push_str(&entry);
             shown.push(message.id);
+            // As the line shows it, and only the messages it shows: one left
+            // out is read whole in the next context.
+            messages.push(serde_json::json!({
+                "message_id": message.id,
+                "from": from,
+                "from_agent_id": message.from_agent_id,
+                "remote_task_id": message.remote_task_id,
+                "type": message.r#type,
+                "body": one_line(&message.body),
+                "references": message.references,
+            }));
         }
         if shown.len() < wake.len() {
             text.push_str(&format!(
@@ -2084,7 +2099,7 @@ impl AgentHost {
                 wake.len() - shown.len()
             ));
         }
-        Ok((text, values, shown))
+        Ok((text, joined(values, &pending, messages), shown))
     }
 
     /// Of `targets`, those whose result is not yet recorded: what a join
@@ -2133,7 +2148,7 @@ impl AgentHost {
         if targets.is_empty() {
             return Ok((
                 "no child or remote task is running, so there is nothing to wait for".to_owned(),
-                serde_json::json!([]),
+                serde_json::json!({ "results": [], "ended_without_result": [] }),
             ));
         }
         let mut results = Vec::new();
@@ -2169,6 +2184,18 @@ impl AgentHost {
             }
         }
         let budget = budget.saturating_sub(unresulted.len());
+        let ended_without_result: Vec<serde_json::Value> = targets
+            .remote
+            .iter()
+            .filter(|id| !results.iter().any(|r| r.remote_task_id == Some(**id)))
+            .filter_map(|id| {
+                oath_store::repository::remote_task::get(&reader, *id)
+                    .ok()
+                    .flatten()
+                    .and_then(|task| task.ending)
+                    .map(|ending| serde_json::json!({ "remote_task_id": id, "ending": ending }))
+            })
+            .collect();
         // First, the children whose results this shows, by identity: what a
         // client reads to know a result was joined.
         let shown: Vec<String> = results
@@ -2180,21 +2207,13 @@ impl AgentHost {
             })
             .collect();
         let header = format!("{JOINED_HEADER}{}\n", shown.join(", "));
-        let values = serde_json::Value::Array(
-            results
-                .iter()
-                .map(|result| {
-                    serde_json::json!({
-                        "agent_id": result.agent_id,
-                        "remote_task_id": result.remote_task_id,
-                        "result_id": result.id,
-                        "status": result.status,
-                        "artifact_id": result.artifact_id,
-                        "changesets": result.changesets,
-                    })
-                })
-                .collect(),
-        );
+        // Each result as the host composed it: its findings classed and its
+        // authority, a child's inference or a remote agent's assertion, the
+        // record the observation's artifact holds.
+        let values = serde_json::json!({
+            "results": results,
+            "ended_without_result": ended_without_result,
+        });
         if results.len() <= COMPACT_ABOVE {
             let full: String = results.iter().map(full_result).collect();
             if header.len() + full.len() <= budget {
@@ -2234,6 +2253,21 @@ impl AgentHost {
         text.push_str(&unresulted);
         Ok((text, values))
     }
+}
+
+/// A join's value: what it showed of its targets' results, the targets
+/// still running, and the messages that ended it early.
+fn joined(
+    mut ended: serde_json::Value,
+    pending: &JoinTargets,
+    messages: Vec<serde_json::Value>,
+) -> serde_json::Value {
+    ended["still_running"] = serde_json::json!({
+        "agent_ids": pending.agents,
+        "remote_task_ids": pending.remote,
+    });
+    ended["messages"] = serde_json::Value::Array(messages);
+    ended
 }
 
 /// The most a join's observation holds: a tool's bound, less room for the

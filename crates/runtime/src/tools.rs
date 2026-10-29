@@ -116,6 +116,11 @@ pub struct ToolOutcome {
     /// `operation.completed` and only if it completed: a selection of a tool
     /// has no event of its own, and is the operation's record.
     pub state: Vec<oath_store::StateMutation>,
+    /// The evidence authority its result carries when it is weaker than
+    /// its tool's: a Python execution's, the weakest of what its calls
+    /// returned, recorded on its `operation.completed`. `None` for every other
+    /// call.
+    pub evidence_authority: Option<oath_core::authority::EvidenceAuthority>,
 }
 
 impl ToolOutcome {
@@ -1616,6 +1621,7 @@ impl ToolCatalog {
                 sources: success.sources,
                 read_messages: success.read_messages,
                 state: success.state,
+                evidence_authority: None,
             },
             Err(error) => failure(operation_id, &call, &error),
         }
@@ -1664,6 +1670,7 @@ impl ToolCatalog {
                     sources: success.sources,
                     read_messages: success.read_messages,
                     state: success.state,
+                    evidence_authority: None,
                 }
             }
             Err(error) => failure(operation_id, &call, &error),
@@ -1967,6 +1974,7 @@ impl ToolCatalog {
                     .with_value(&serde_json::json!({
                         "agent_id": admitted.agent_id,
                         "task_id": admitted.task_id,
+                        "profile": request.profile,
                     })))
                 }
                 None => Err(CapabilityError::UnsupportedOperation {
@@ -2479,6 +2487,7 @@ fn failure(operation_id: OperationId, call: &ToolCall, error: &CapabilityError) 
         sources: Vec::new(),
         read_messages: Vec::new(),
         state: Vec::new(),
+        evidence_authority: None,
     }
 }
 

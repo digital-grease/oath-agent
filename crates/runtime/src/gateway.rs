@@ -79,6 +79,36 @@ pub struct CallOutcome {
     pub structured: Option<serde_json::Value>,
     /// The artifacts its media were stored in.
     pub artifacts: Vec<ArtifactId>,
+    /// Its content items as the observation shows them, in order: what an
+    /// SDK call returns to code.
+    pub content: Vec<ContentValue>,
+}
+
+/// One content item of a call's result, for code.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(tag = "kind", rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum ContentValue {
+    /// Text.
+    Text {
+        /// The text.
+        text: String,
+    },
+    /// A resource, by its URI, with its text when the server embedded it.
+    Resource {
+        /// Its URI.
+        uri: String,
+        /// Its text, when embedded.
+        text: Option<String>,
+    },
+    /// Media or a binary resource, stored as an artifact.
+    Artifact {
+        /// Where it is stored.
+        artifact_id: ArtifactId,
+        /// Its media type, as the server gave it.
+        media_type: String,
+        /// The resource's URI, for a resource.
+        uri: Option<String>,
+    },
 }
 
 /// Where local servers are started: the host's process supervisor, and
@@ -1045,14 +1075,26 @@ impl McpGateway {
     fn outcome(&self, result: CallResult) -> Result<CallOutcome, CapabilityError> {
         let mut lines = Vec::new();
         let mut artifacts = Vec::new();
+        let mut content = Vec::new();
         for item in result.content {
             match item {
-                ContentItem::Text(text) => lines.push(text),
-                ContentItem::ResourceLink { uri } => lines.push(format!("[resource {uri}]")),
+                ContentItem::Text(text) => {
+                    lines.push(text.clone());
+                    content.push(ContentValue::Text { text });
+                }
+                ContentItem::ResourceLink { uri } => {
+                    lines.push(format!("[resource {uri}]"));
+                    content.push(ContentValue::Resource { uri, text: None });
+                }
                 ContentItem::Image { data, mime_type } | ContentItem::Audio { data, mime_type } => {
                     let id = self.store(&data, &mime_type)?;
                     lines.push(format!("[{mime_type} stored as artifact {id}]"));
                     artifacts.push(id);
+                    content.push(ContentValue::Artifact {
+                        artifact_id: id,
+                        media_type: mime_type,
+                        uri: None,
+                    });
                 }
                 ContentItem::Resource {
                     uri,
@@ -1060,14 +1102,28 @@ impl McpGateway {
                     text,
                     blob,
                 } => match (text, blob) {
-                    (Some(text), _) => lines.push(format!("[resource {uri}]\n{text}")),
+                    (Some(text), _) => {
+                        lines.push(format!("[resource {uri}]\n{text}"));
+                        content.push(ContentValue::Resource {
+                            uri,
+                            text: Some(text),
+                        });
+                    }
                     (None, Some(blob)) => {
                         let mime = mime_type.unwrap_or_else(|| "application/octet-stream".into());
                         let id = self.store(&blob, &mime)?;
                         lines.push(format!("[resource {uri}, {mime}, stored as artifact {id}]"));
                         artifacts.push(id);
+                        content.push(ContentValue::Artifact {
+                            artifact_id: id,
+                            media_type: mime,
+                            uri: Some(uri),
+                        });
                     }
-                    (None, None) => lines.push(format!("[resource {uri}]")),
+                    (None, None) => {
+                        lines.push(format!("[resource {uri}]"));
+                        content.push(ContentValue::Resource { uri, text: None });
+                    }
                 },
             }
         }
@@ -1084,6 +1140,7 @@ impl McpGateway {
             observation,
             structured: result.structured,
             artifacts,
+            content,
         })
     }
 

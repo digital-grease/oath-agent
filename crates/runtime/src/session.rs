@@ -3518,6 +3518,7 @@ impl InProcessSessionRuntime {
                     ))
                     .map_err(|e| RuntimeError::Refused(e.to_string()))?,
                     sources: Vec::new(),
+                    evidence_authority: None,
                 }),
                 Ok(ChangesetPublication::Published),
             ),
@@ -3530,6 +3531,7 @@ impl InProcessSessionRuntime {
                     ))
                     .map_err(|e| RuntimeError::Refused(e.to_string()))?,
                     sources: Vec::new(),
+                    evidence_authority: None,
                 }),
                 Ok(ChangesetPublication::Conflicted(paths)),
             ),
@@ -4710,6 +4712,7 @@ impl InProcessSessionRuntime {
                         artifacts: event.artifact_refs.iter().map(|r| r.artifact_id).collect(),
                         sources: completed.sources.clone(),
                         failed: false,
+                        evidence: completed.evidence_authority,
                     });
                 }
                 E::OperationFailed(_) | E::OperationCancelled(_) | E::OperationUnknown(_) => {
@@ -4725,6 +4728,7 @@ impl InProcessSessionRuntime {
                         artifacts: event.artifact_refs.iter().map(|r| r.artifact_id).collect(),
                         sources: Vec::new(),
                         failed: true,
+                        evidence: None,
                     });
                 }
                 // A send to a remote agent this turn already made, before it

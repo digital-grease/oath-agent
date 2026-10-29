@@ -536,6 +536,7 @@ impl ExtensionHost {
                         "remote_task_id": remote.id,
                         "task_id": remote.task_id,
                         "result_id": result.as_ref().map(|r| r.id),
+                        "summary": summary,
                     }),
                     state: Vec::new(),
                     artifacts: result.map(|r| r.artifacts).unwrap_or_default(),
@@ -1416,9 +1417,12 @@ impl ExtensionHost {
         }
         Ok(ToolResult {
             observation,
+            // The reply as the observation quotes it, screened and bounded,
+            // and the remote agent's assertion.
             value: serde_json::json!({
                 "message_id": message.id,
                 "remote_task_id": remote.id,
+                "reply": (!said.is_empty()).then_some(&said),
             }),
             state: Vec::new(),
             artifacts: Vec::new(),
@@ -1781,6 +1785,7 @@ impl ExtensionHost {
                         word(&view.state)
                     ))?,
                     sources: Vec::new(),
+                    evidence_authority: None,
                 }),
                 OperationStatus::Completed,
                 None,

@@ -294,7 +294,7 @@ impl MemoryHost {
                 }
                 Ok((
                     or_none(lines, "no related memory in scope"),
-                    serde_json::Value::Array(out),
+                    serde_json::json!({ "related": out }),
                 ))
             }
             MemoryToolRequest::History(MemoryRef { memory_id }) => {
@@ -313,11 +313,21 @@ impl MemoryHost {
                         )
                     })
                     .collect();
-                let values: Vec<MemoryLine> = chain
+                // Each version as its line shows it: when it held, and what.
+                let versions: Vec<serde_json::Value> = chain
                     .iter()
-                    .map(|m| MemoryLine::of(m, SEARCH_PREVIEW_CHARS))
+                    .map(|m| {
+                        serde_json::json!({
+                            "valid_from": m.valid_from,
+                            "valid_until": m.valid_until,
+                            "memory": MemoryLine::of(m, SEARCH_PREVIEW_CHARS),
+                        })
+                    })
                     .collect();
-                Ok((or_none(lines, "no history"), value(&values)))
+                Ok((
+                    or_none(lines, "no history"),
+                    serde_json::json!({ "versions": versions }),
+                ))
             }
             MemoryToolRequest::AsOf(as_of) => self.tool_as_of(&origin, as_of),
             MemoryToolRequest::Why(MemoryRef { memory_id }) => self.tool_why(&origin, *memory_id),
@@ -378,6 +388,8 @@ impl MemoryHost {
                     ));
                     values.push(serde_json::json!({
                         "shadow_proposal_id": proposal.id,
+                        "type": proposal.proposed_type,
+                        "authority": proposal.authority,
                         "content": clip(&proposal.proposed_content, SEARCH_PREVIEW_CHARS),
                         "score": score.total,
                     }));
@@ -386,7 +398,7 @@ impl MemoryHost {
         }
         Ok((
             or_none(lines, "no memory matches"),
-            serde_json::Value::Array(values),
+            serde_json::json!({ "results": values }),
         ))
     }
 
@@ -428,7 +440,7 @@ impl MemoryHost {
         let lines = then.iter().map(MemoryLine::render).collect();
         Ok((
             or_none(lines, "nothing in scope was current then"),
-            value(&then),
+            serde_json::json!({ "at": as_of.at, "memories": then }),
         ))
     }
 
@@ -475,12 +487,38 @@ impl MemoryHost {
                     curation.curator_version,
                     curation.reason
                 ));
-                curations.push(curation);
+                curations.push(serde_json::json!({
+                    "action": curation.action,
+                    "curator": curation.curator,
+                    "curator_version": curation.curator_version,
+                    "reason": curation.reason,
+                }));
             }
         }
+        // What the lines say, and no more.
+        let evidence: Vec<serde_json::Value> = evidence
+            .iter()
+            .map(|edge| {
+                serde_json::json!({
+                    "relation": edge.relation,
+                    "evidence": edge.evidence,
+                    "authority": edge.authority,
+                    "independent_family_id": edge.independent_family_id,
+                })
+            })
+            .collect();
         Ok((
             lines.join("\n"),
-            serde_json::json!({ "evidence": evidence, "curations": curations }),
+            serde_json::json!({
+                "memory_id": memory_id,
+                "veracity": memory.veracity,
+                "authority": memory.authority,
+                "created_by": memory.created_by,
+                "curator_version": memory.curator_version,
+                "confidence": memory.confidence.get(),
+                "evidence": evidence,
+                "curations": curations,
+            }),
         ))
     }
 
@@ -566,7 +604,7 @@ impl MemoryHost {
                 },
             )
             .map_err(storage)?;
-        let (said, outcome, id) = match &proposed {
+        let (said, outcome, memory) = match &proposed {
             Proposed::Refused { reason } => (format!("refused: {reason}"), "REFUSED", None),
             Proposed::Recorded {
                 proposal_id,
@@ -577,12 +615,12 @@ impl MemoryHost {
                         "proposed as {proposal_id}; kept as an unverified shadow item until it is established"
                     ),
                     "SHADOW",
-                    Some(proposal_id.to_string()),
+                    None,
                 ),
                 Curated::Merged(memory) => (
                     format!("already remembered as {memory}; added as evidence"),
                     "MERGED",
-                    Some(memory.to_string()),
+                    Some(*memory),
                 ),
                 Curated::Promoted(memory)
                 | Curated::Superseded {
@@ -590,7 +628,7 @@ impl MemoryHost {
                 } => (
                     format!("remembered as {memory}"),
                     "REMEMBERED",
-                    Some(memory.to_string()),
+                    Some(*memory),
                 ),
                 Curated::Rejected { reason } => (format!("rejected: {reason}"), "REJECTED", None),
                 Curated::AwaitingScope(_) => (
@@ -600,7 +638,32 @@ impl MemoryHost {
                 ),
             },
         };
-        Ok((said, serde_json::json!({ "outcome": outcome, "id": id })))
+        // The proposal the call made, which a shadow item is, and the memory
+        // it became or joined, each named only where the line names it.
+        let proposal = match &proposed {
+            Proposed::Recorded {
+                proposal_id,
+                curated: Curated::Shadow | Curated::ForModel | Curated::Unchanged,
+            } => Some(*proposal_id),
+            _ => None,
+        };
+        let reason = match &proposed {
+            Proposed::Refused { reason }
+            | Proposed::Recorded {
+                curated: Curated::Rejected { reason },
+                ..
+            } => Some(reason.clone()),
+            Proposed::Recorded { .. } => None,
+        };
+        Ok((
+            said,
+            serde_json::json!({
+                "outcome": outcome,
+                "proposal_id": proposal,
+                "memory_id": memory,
+                "reason": reason,
+            }),
+        ))
     }
 
     /// A memory, if it is eligible in the origin's scope and not forgotten;

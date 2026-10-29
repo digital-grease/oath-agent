@@ -27,7 +27,10 @@
 //! shutdown, replaced when the workspace view its session's grants give changes, and
 //! recorded at each step. [`turn`] runs an execution in it, and journals each host
 //! call the code makes as an operation of its own, decided by the same capability a
-//! direct tool uses. [`python`] provisions the managed runtime.
+//! direct tool uses. [`python`] provisions the managed runtime. [`sdk`] is the
+//! host's side of the SDK: the closed table of `(service, method)` to the direct
+//! tool each method is, the one method with no tool, and the evidence authority an
+//! execution's result carries.
 //!
 //! # Native memory
 //!
@@ -239,6 +242,7 @@ pub mod recovery;
 pub mod remote_agents;
 pub mod remote_tasks;
 pub mod roots;
+pub mod sdk;
 pub mod session;
 pub mod situation;
 pub mod skills;

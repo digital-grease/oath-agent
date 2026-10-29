@@ -1223,6 +1223,13 @@ pub struct OperationCompleted {
     /// for a result not sourced from files, and for events written.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sources: Vec<crate::context::SourceFile>,
+    /// The evidence authority its result carries, when it is weaker than a
+    /// tool's direct observation: a Python execution's whose calls returned
+    /// an MCP tool's answer, a child's result or a remote agent's words,
+    /// the weakest of them. Absent for every other operation, whose result's
+    /// authority its tool says, and for events written.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evidence_authority: Option<crate::authority::EvidenceAuthority>,
 }
 
 /// An effectful operation did not succeed.
@@ -3279,6 +3286,7 @@ mod tests {
                 operation_id: OperationId::generate(),
                 observation: ContentRef::inline("ok").unwrap(),
                 sources: Vec::new(),
+                evidence_authority: None,
             }),
             DomainEvent::OperationFailed(OperationFailed {
                 operation_id: OperationId::generate(),
@@ -4632,6 +4640,7 @@ mod tests {
             operation_id: OperationId::generate(),
             observation: ContentRef::artifact(artifact, "1200 lines").unwrap(),
             sources: Vec::new(),
+            evidence_authority: None,
         });
         assert_eq!(event.referenced_artifacts(), vec![artifact]);
 
@@ -4639,6 +4648,7 @@ mod tests {
             operation_id: OperationId::generate(),
             observation: ContentRef::inline("ok").unwrap(),
             sources: Vec::new(),
+            evidence_authority: None,
         });
         assert!(inline.referenced_artifacts().is_empty());
     }

@@ -39,6 +39,10 @@ pub struct Observation {
     pub sources: Vec<SourceFile>,
     /// Whether the operation failed.
     pub failed: bool,
+    /// The evidence authority its operation recorded, when weaker than its
+    /// tool's: a Python execution's whose calls returned a third party's
+    /// words. A fragment carries the weaker of the two, never the stronger.
+    pub evidence: Option<EvidenceAuthority>,
 }
 
 /// Where a result stands relative to the compilation it is shown in.
@@ -331,6 +335,11 @@ impl Observation {
                 EvidenceAuthority::ToolDirectObservation,
             )
         };
+        // What the operation recorded only ever lowers it: an execution that
+        // read an MCP tool's answer is not a direct observation.
+        let evidence = self
+            .evidence
+            .map_or(evidence, |recorded| recorded.min(evidence));
         let mut fragment = FragmentSource::full(
             kind,
             role,
@@ -384,6 +393,7 @@ mod tests {
             artifacts: Vec::new(),
             sources: Vec::new(),
             failed: false,
+            evidence: None,
         }
     }
 
@@ -532,6 +542,36 @@ mod tests {
 
     fn join_of(text: &str) -> Observation {
         observation("agents.join", text)
+    }
+
+    // An execution that read an MCP tool's answer carries that answer's
+    // authority in every fragment it becomes, now and in later turns; and a
+    // recorded authority only ever lowers its tool's, never raises it.
+    #[test]
+    fn a_recorded_authority_lowers_a_fragments_and_never_raises_it() {
+        let mut execution = observation("python.execute", "kernel k: ok; 1 host call(s)");
+        assert_eq!(
+            execution
+                .fragment(Standing::CurrentTurn, None)
+                .evidence_authority,
+            Some(EvidenceAuthority::ToolDirectObservation)
+        );
+        execution.evidence = Some(EvidenceAuthority::ExternalSource);
+        for standing in [Standing::CurrentTurn, Standing::EarlierTurn] {
+            for fragment in execution.fragments(standing, None) {
+                assert_eq!(
+                    fragment.evidence_authority,
+                    Some(EvidenceAuthority::ExternalSource),
+                    "{standing:?}"
+                );
+            }
+        }
+        let mut mcp = observation("mcp.github.list_issues", "3 issues");
+        mcp.evidence = Some(EvidenceAuthority::UserExplicit);
+        assert_eq!(
+            mcp.fragment(Standing::CurrentTurn, None).evidence_authority,
+            Some(EvidenceAuthority::ExternalSource)
+        );
     }
 
     // A join an earlier turn made is carried as one `AGENT_RESULT` per child,

@@ -1587,6 +1587,10 @@ pub struct SourceEvent {
     /// For an event on an operation's stream, the operation's kind: what
     /// says whether its observation is a tool's or another agent's words.
     pub operation_kind: Option<String>,
+    /// The evidence authority an operation's completion recorded, when it
+    /// recorded one: a Python execution's whose calls returned a third
+    /// party's words, which a memory citing it never rises above.
+    pub recorded_authority: Option<oath_core::authority::EvidenceAuthority>,
 }
 
 /// The events `ids` name, in the order given; one not in the ledger is left
@@ -1597,7 +1601,9 @@ pub struct SourceEvent {
 /// As [`get`].
 pub fn source_events(connection: &Connection, ids: &[EventId]) -> StoreResult<Vec<SourceEvent>> {
     let mut statement = connection.prepare(
-        "SELECT type, stream_kind, stream_id, principal_id, session_id FROM events WHERE id = ?1",
+        "SELECT type, stream_kind, stream_id, principal_id, session_id,
+                json_extract(payload, '$.evidence_authority')
+         FROM events WHERE id = ?1",
     )?;
     let mut out = Vec::new();
     for id in ids {
@@ -1609,10 +1615,20 @@ pub fn source_events(connection: &Connection, ids: &[EventId]) -> StoreResult<Ve
                     row.get::<_, String>(2)?,
                     row.get::<_, Option<String>>(3)?,
                     row.get::<_, Option<String>>(4)?,
+                    row.get::<_, Option<String>>(5)?,
                 ))
             })
             .optional()?;
-        if let Some((event_type, stream_kind, stream_id, principal, session)) = row {
+        if let Some((event_type, stream_kind, stream_id, principal, session, recorded)) = row {
+            // Only an operation's completion records one; anything else in
+            // that place is not an authority this reads.
+            let recorded_authority = match recorded {
+                Some(word) if event_type == "operation.completed" => Some(
+                    serde_json::from_value(serde_json::Value::String(word))
+                        .map_err(|e| StoreError::corrupt("events", "payload", e))?,
+                ),
+                _ => None,
+            };
             let operation_kind = if stream_kind == "OPERATION" {
                 connection
                     .query_row(
@@ -1632,6 +1648,7 @@ pub fn source_events(connection: &Connection, ids: &[EventId]) -> StoreResult<Ve
                 principal_id: opt_id_from_sql("events", "principal_id", principal)?,
                 session_id: opt_id_from_sql("events", "session_id", session)?,
                 operation_kind,
+                recorded_authority,
             });
         }
     }

@@ -1,0 +1,580 @@
+//! The host's side of the Python SDK: every method a direct tool.
+//!
+//! A host call names a service and a method, two strings across a process
+//! boundary. [`SDK_METHODS`] is the closed table that turns the pair into the
+//! one direct tool it mirrors, list held as data so the conformance script can
+//! compare the two and the Python modules' calls with both. A pair absent from
+//! it answers `unsupported`: there is no Python-only capability, and no second
+//! implementation of any tool. What a method reaches it reaches through the
+//! same preparation, authorization, journal and outcome as the model's call of
+//! its tool ([`crate::turn`]).
+//!
+//! Three more things live here because they are the SDK's and no tool's:
+//!
+//! - [`result_authority`]: the evidence authority a call's result carries
+//!   back into the code, so an execution's observation carries the weakest
+//!   of them and Python cannot raise a third party's words into a direct
+//!   observation (invariant 10);
+//! - [`TaskView`]: what `oath.task.current()` returns, the one method with no
+//!   tool, a copy of what the turn's context already shows;
+//! - [`naming_operation`]: each result names the operation it was, so code
+//!   can cite it.
+
+use oath_core::authority::EvidenceAuthority;
+use oath_core::ids::{OperationId, TaskConstraintId, TaskId};
+use oath_core::task::{Task, TaskPlanRef, TaskState, TaskStatus};
+use oath_execution::python::protocol::HostCallError;
+use serde::Serialize;
+
+/// What a method reaches.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Target {
+    /// One direct tool, by its name.
+    Tool(&'static str),
+    /// An executable skill's export, named in the call's arguments as
+    /// `skill.<skill>.<export>` (`skills.invoke`).
+    Export,
+    /// A selected MCP tool, named in the call's arguments as
+    /// `mcp.<integration>.<tool>` (`integrations.call`).
+    Integration,
+    /// No tool: the turn's own task, read (`task.current`).
+    Turn,
+}
+
+impl Target {
+    /// How writes it.
+    #[must_use]
+    pub const fn spelling(self) -> &'static str {
+        match self {
+            Self::Tool(tool) => tool,
+            Self::Export => "skill.<skill>.<export>",
+            Self::Integration => "mcp.<integration>.<tool>",
+            Self::Turn => "(none)",
+        }
+    }
+}
+
+/// One row of the table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SdkMethod {
+    /// The module, `oath.<service>`.
+    pub service: &'static str,
+    /// The method.
+    pub method: &'static str,
+    /// What it reaches.
+    pub target: Target,
+}
+
+impl SdkMethod {
+    const fn tool(service: &'static str, method: &'static str, tool: &'static str) -> Self {
+        Self {
+            service,
+            method,
+            target: Target::Tool(tool),
+        }
+    }
+
+    const fn export(service: &'static str, method: &'static str) -> Self {
+        Self {
+            service,
+            method,
+            target: Target::Export,
+        }
+    }
+
+    const fn integration(service: &'static str, method: &'static str) -> Self {
+        Self {
+            service,
+            method,
+            target: Target::Integration,
+        }
+    }
+
+    const fn turn(service: &'static str, method: &'static str) -> Self {
+        Self {
+            service,
+            method,
+            target: Target::Turn,
+        }
+    }
+}
+
+/// The SDK's methods, a closed list.
+///
+/// `proc.wait`, `ProcessHandle.wait()`, is one row not here: a wait for a
+/// process that still runs holds a direct call's turn, and a call from Python
+/// waits inside its execution only from the milestone's, so until then the pair
+/// answers `unsupported` as any pair absent from the table does.
+pub const SDK_METHODS: &[SdkMethod] = &[
+    SdkMethod::tool("fs", "read", "inspect.file"),
+    SdkMethod::tool("fs", "search", "inspect.search"),
+    SdkMethod::tool("fs", "patch", "patch"),
+    SdkMethod::tool("proc", "run", "exec"),
+    SdkMethod::tool("proc", "start", "process.start"),
+    SdkMethod::tool("proc", "read", "process.read"),
+    SdkMethod::tool("proc", "stdin", "process.stdin"),
+    SdkMethod::tool("proc", "signal", "process.signal"),
+    SdkMethod::tool("proc", "stop", "process.stop"),
+    SdkMethod::tool("proc", "status", "process.status"),
+    SdkMethod::tool("artifacts", "read", "artifact.read"),
+    SdkMethod::tool("artifacts", "search", "artifact.search"),
+    SdkMethod::export("skills", "invoke"),
+    SdkMethod::tool("memory", "search", "memory.search"),
+    SdkMethod::tool("memory", "get", "memory.get"),
+    SdkMethod::tool("memory", "related", "memory.related"),
+    SdkMethod::tool("memory", "history", "memory.history"),
+    SdkMethod::tool("memory", "as_of", "memory.as_of"),
+    SdkMethod::tool("memory", "why", "memory.why"),
+    SdkMethod::tool("memory", "propose", "memory.propose"),
+    SdkMethod::tool("memory", "note", "memory.note"),
+    SdkMethod::tool("memory", "expire", "memory.note"),
+    SdkMethod::tool("history", "search", "history.search"),
+    SdkMethod::tool("history", "read", "history.read"),
+    SdkMethod::tool("history", "event", "history.event"),
+    SdkMethod::tool("agents", "delegate", "agents.delegate"),
+    SdkMethod::tool("agents", "join", "agents.join"),
+    SdkMethod::tool("agents", "cancel", "agents.cancel"),
+    SdkMethod::tool("agents", "restart", "agents.restart"),
+    SdkMethod::tool("agents", "message", "agents.message"),
+    SdkMethod::tool("agents", "delegate_remote", "agents.delegate_remote"),
+    SdkMethod::tool("integrations", "search_tools", "integrations.search_tools"),
+    SdkMethod::tool("integrations", "use", "integrations.use"),
+    SdkMethod::tool("integrations", "activate_skill", "skills.activate"),
+    SdkMethod::integration("integrations", "call"),
+    SdkMethod::tool("workspace", "publish", "changeset.publish"),
+    SdkMethod::turn("task", "current"),
+    SdkMethod::tool("task", "update", "task.update"),
+];
+
+/// The row for `service.method`, if the table has one.
+#[must_use]
+pub fn method(service: &str, method: &str) -> Option<&'static SdkMethod> {
+    SDK_METHODS
+        .iter()
+        .find(|row| row.service == service && row.method == method)
+}
+
+/// The tool a call of `row` names and the arguments its tool takes, from the
+/// arguments the code sent: the tool's own for a fixed tool, every keyword
+/// left `None` left out; the tool named in `tool` and its arguments in
+/// `arguments` for an export or an MCP tool. `None` for [`Target::Turn`], which
+/// names no tool.
+///
+/// # Errors
+///
+/// `invalid_arguments` for a named tool of the wrong family, and for
+/// `memory.expire` and `memory.note` given each other's arguments: one
+/// expires a note and the other writes one, so a call of either cannot do
+/// the other's work under its name.
+pub fn tool_call(
+    row: &SdkMethod,
+    arguments: serde_json::Value,
+) -> Result<Option<(String, serde_json::Value)>, HostCallError> {
+    let named = |prefix: &str, shape: &str| {
+        let tool = arguments
+            .get("tool")
+            .and_then(serde_json::Value::as_str)
+            .filter(|tool| tool.starts_with(prefix))
+            .ok_or_else(|| invalid(format!("the tool's name is {shape}")))?;
+        Ok(Some((
+            tool.to_owned(),
+            without_nulls(
+                arguments
+                    .get("arguments")
+                    .cloned()
+                    .unwrap_or_else(|| serde_json::json!({})),
+            ),
+        )))
+    };
+    match row.target {
+        Target::Turn => Ok(None),
+        Target::Export => named("skill.", "skill.<skill>.<export>"),
+        Target::Integration => named("mcp.", "mcp.<integration>.<tool>"),
+        Target::Tool(tool) => {
+            let arguments = without_nulls(arguments);
+            let expires = arguments.get("expire").is_some();
+            match (row.service, row.method) {
+                ("memory", "expire") => {
+                    let only_expire = arguments
+                        .as_object()
+                        .is_some_and(|object| object.len() == 1 && expires);
+                    if !only_expire {
+                        return Err(invalid("memory.expire takes the note to expire, alone"));
+                    }
+                }
+                ("memory", "note") if expires => {
+                    return Err(invalid(
+                        "memory.note writes a note; expire one with memory.expire",
+                    ));
+                }
+                _ => {}
+            }
+            Ok(Some((tool.to_owned(), arguments)))
+        }
+    }
+}
+
+fn invalid(message: impl Into<String>) -> HostCallError {
+    HostCallError {
+        kind: "invalid_arguments".to_owned(),
+        message: message.into(),
+    }
+}
+
+/// A call's arguments without the keywords left at `None`: the SDK sends
+/// every parameter, and a tool's arguments leave an unset one out.
+#[must_use]
+pub fn without_nulls(arguments: serde_json::Value) -> serde_json::Value {
+    match arguments {
+        serde_json::Value::Object(map) => {
+            serde_json::Value::Object(map.into_iter().filter(|(_, v)| !v.is_null()).collect())
+        }
+        other => other,
+    }
+}
+
+/// The evidence authority of what a call of `tool` returned to the code: its
+/// value when it completed, `failure` its error's kind when it did not.
+///
+/// What a tool observed is [`EvidenceAuthority::ToolDirectObservation`]. A
+/// third party's words are not: an MCP tool's answer is
+/// [`EvidenceAuthority::ExternalSource`]; a child's result is
+/// [`EvidenceAuthority::SubagentInference`]; and a remote agent's words, a
+/// remote task's result, its answer to a delegation or its reply to an answer,
+/// are [`EvidenceAuthority::ExternalAgentAssertion`]. A call that failed
+/// `failed`, or ended unknown, may quote what the third party said, a tool's
+/// reported error among it, and carries its authority too; a refusal, any other
+/// kind, is the host's words about the call, which the third party never
+/// reached. The order is, as [`EvidenceAuthority`]'s `Ord` holds it, so an
+/// execution's is the `min` of its calls'.
+#[must_use]
+pub fn result_authority(
+    tool: &str,
+    failure: Option<&str>,
+    value: Option<&serde_json::Value>,
+) -> EvidenceAuthority {
+    let names_remote_task = |value: &serde_json::Value| !value["remote_task_id"].is_null();
+    if failure.is_some_and(|kind| kind != "failed") {
+        return EvidenceAuthority::ToolDirectObservation;
+    }
+    match tool {
+        mcp if mcp.starts_with("mcp.") => EvidenceAuthority::ExternalSource,
+        crate::remote_tasks::TOOL => EvidenceAuthority::ExternalAgentAssertion,
+        "agents.message" if value.is_some_and(names_remote_task) => {
+            EvidenceAuthority::ExternalAgentAssertion
+        }
+        "agents.join" if failure.is_none() => {
+            // A remote task's result, or a message one sent that ended the
+            // join early.
+            let remote = ["results", "messages"].iter().any(|part| {
+                value
+                    .and_then(|value| value[*part].as_array())
+                    .is_some_and(|items| items.iter().any(names_remote_task))
+            });
+            if remote {
+                EvidenceAuthority::ExternalAgentAssertion
+            } else {
+                EvidenceAuthority::SubagentInference
+            }
+        }
+        _ => EvidenceAuthority::ToolDirectObservation,
+    }
+}
+
+/// Why an execution's result is weaker than a direct observation, for its
+/// observation, or `None` when it is not.
+#[must_use]
+pub fn weaker_than_direct(authority: EvidenceAuthority, from: &[String]) -> Option<String> {
+    if authority >= EvidenceAuthority::ToolDirectObservation {
+        return None;
+    }
+    let word = serde_json::to_value(authority)
+        .ok()
+        .and_then(|value| value.as_str().map(str::to_owned))
+        .unwrap_or_default();
+    Some(format!(
+        "evidence: {word}, the weakest of what its calls returned ({}); this result is no \
+         more than that",
+        from.join(", ")
+    ))
+}
+
+/// A call's value naming the operation it was: an object gains `operation_id`;
+/// nothing, `{"operation_id": ...}`; anything else is kept as `value` beside
+/// it. No tool's value names an operation of its own at its top level, so the
+/// name is always the call's.
+#[must_use]
+pub fn naming_operation(
+    value: Option<serde_json::Value>,
+    operation_id: OperationId,
+) -> serde_json::Value {
+    let id = serde_json::to_value(operation_id).unwrap_or(serde_json::Value::Null);
+    match value {
+        Some(serde_json::Value::Object(mut object)) => {
+            object.insert("operation_id".to_owned(), id);
+            serde_json::Value::Object(object)
+        }
+        None | Some(serde_json::Value::Null) => serde_json::json!({ "operation_id": id }),
+        Some(other) => serde_json::json!({ "operation_id": id, "value": other }),
+    }
+}
+
+/// What `oath.task.current()` returns: the agent's own task, its contract and
+/// its execution state as the turn holds them, version included. A copy of what
+/// the turn's context shows, so it asks no capability, and changing it changes
+/// nothing (invariant 2). What only the host keeps, the events behind the
+/// state, its budget's identity and the context the contract offers, is not in
+/// it.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct TaskView {
+    /// The task.
+    pub task_id: TaskId,
+    /// What it is for.
+    pub objective: String,
+    /// What it must produce.
+    pub deliverable: Option<String>,
+    /// How completion is judged.
+    pub success_criteria: Vec<String>,
+    /// The contract's restrictions.
+    pub initial_constraints: Vec<String>,
+    /// The contract's version, which a state update never changes.
+    pub contract_version: u64,
+    /// Whether its deliverable is a structured value checked against a
+    /// schema.
+    pub has_result_schema: bool,
+    /// The execution state.
+    pub state: TaskStateView,
+}
+
+/// The execution state a [`TaskView`] holds.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct TaskStateView {
+    /// The version a `task.update` proposes against.
+    pub version: u64,
+    /// Where execution has reached.
+    pub status: TaskStatus,
+    /// The plan in force, by reference.
+    pub current_plan_ref: Option<TaskPlanRef>,
+    /// The runtime constraints binding.
+    pub active_constraint_ids: Vec<TaskConstraintId>,
+    /// Work finished.
+    pub completed: Vec<String>,
+    /// Work in progress.
+    pub current: Vec<String>,
+    /// Work that cannot proceed.
+    pub blocked: Vec<String>,
+    /// Files it works against.
+    pub active_files: Vec<String>,
+    /// Symbols it works against.
+    pub active_symbols: Vec<String>,
+    /// Questions not yet answered.
+    pub unresolved: Vec<String>,
+}
+
+impl TaskView {
+    /// The view of `task` at `state`.
+    #[must_use]
+    pub fn of(task: &Task, state: &TaskState) -> Self {
+        Self {
+            task_id: task.id,
+            objective: task.objective.clone(),
+            deliverable: task.deliverable.clone(),
+            success_criteria: task.success_criteria.clone(),
+            initial_constraints: task.initial_constraints.clone(),
+            contract_version: task.contract_version,
+            has_result_schema: task.result_schema.is_some(),
+            state: TaskStateView {
+                version: state.version,
+                status: state.status,
+                current_plan_ref: state.current_plan_ref,
+                active_constraint_ids: state.active_constraint_ids.clone(),
+                completed: state.completed.clone(),
+                current: state.current.clone(),
+                blocked: state.blocked.clone(),
+                active_files: state.active_files.clone(),
+                active_symbols: state.active_symbols.clone(),
+                unresolved: state.unresolved.clone(),
+            },
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // A method names exactly one direct tool, and the table holds each pair
+    // once.
+    #[test]
+    fn each_method_is_listed_once() {
+        let mut seen = std::collections::BTreeSet::new();
+        for row in SDK_METHODS {
+            assert!(
+                seen.insert((row.service, row.method)),
+                "{}.{} is listed twice",
+                row.service,
+                row.method
+            );
+        }
+    }
+
+    // Only `task.current` reaches no tool, and every other row names one.
+    #[test]
+    fn only_task_current_names_no_tool() {
+        let none: Vec<_> = SDK_METHODS
+            .iter()
+            .filter(|row| row.target == Target::Turn)
+            .map(|row| format!("{}.{}", row.service, row.method))
+            .collect();
+        assert_eq!(none, vec!["task.current"]);
+    }
+
+    // `proc.wait` waits inside its execution only, so the table does not map it
+    // yet.
+    #[test]
+    fn a_process_wait_is_not_mapped_until_an_execution_can_wait() {
+        assert!(method("proc", "wait").is_none());
+        assert!(method("proc", "status").is_some());
+    }
+
+    // A pair absent from the table reaches nothing.
+    #[test]
+    fn an_unlisted_pair_reaches_no_tool() {
+        assert!(method("person", "ask").is_none());
+        assert!(method("python", "execute").is_none());
+        assert!(method("memory", "curate").is_none());
+    }
+
+    // A named tool is of its row's family, so `integrations.call` never reaches
+    // a skill's export or a fixed tool, nor `skills.invoke` an MCP tool.
+    #[test]
+    fn a_named_tool_must_be_of_its_methods_family() {
+        let call = method("integrations", "call").unwrap();
+        let refused = tool_call(call, serde_json::json!({"tool": "inspect.file"})).unwrap_err();
+        assert_eq!(refused.kind, "invalid_arguments");
+        let refused = tool_call(call, serde_json::json!({"tool": "skill.a.b"})).unwrap_err();
+        assert_eq!(refused.kind, "invalid_arguments");
+        let (tool, arguments) = tool_call(
+            call,
+            serde_json::json!({"tool": "mcp.github.list", "arguments": {"state": "open", "x": null}}),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(tool, "mcp.github.list");
+        assert_eq!(arguments, serde_json::json!({"state": "open"}));
+        let invoke = method("skills", "invoke").unwrap();
+        assert!(tool_call(invoke, serde_json::json!({"tool": "mcp.github.list"})).is_err());
+    }
+
+    // `expire` and `note` are one tool, and neither does the other's work under
+    // its name.
+    #[test]
+    fn expiring_a_note_and_writing_one_are_kept_apart() {
+        let expire = method("memory", "expire").unwrap();
+        assert!(tool_call(expire, serde_json::json!({"expire": "x"})).is_ok());
+        assert!(
+            tool_call(
+                expire,
+                serde_json::json!({"expire": "x", "kind": "PRIVATE_NOTE"})
+            )
+            .is_err()
+        );
+        assert!(tool_call(expire, serde_json::json!({"kind": "PRIVATE_NOTE"})).is_err());
+        let note = method("memory", "note").unwrap();
+        assert!(tool_call(note, serde_json::json!({"expire": "x"})).is_err());
+        assert!(
+            tool_call(
+                note,
+                serde_json::json!({"kind": "PRIVATE_NOTE", "content": "c", "priority": null})
+            )
+            .is_ok()
+        );
+    }
+
+    // An MCP tool's words are external evidence and a remote agent's an
+    // assertion, whatever the code does with them; a host's own observation
+    // stays direct.
+    #[test]
+    fn a_third_partys_words_are_never_a_direct_observation() {
+        use EvidenceAuthority as A;
+        assert_eq!(
+            result_authority("mcp.github.list", None, None),
+            A::ExternalSource
+        );
+        // A tool's reported error is its words; the host's refusal is not.
+        assert_eq!(
+            result_authority("mcp.github.list", Some("failed"), None),
+            A::ExternalSource
+        );
+        for refused in [
+            "denied",
+            "approval_required",
+            "not_found",
+            "invalid_arguments",
+            "unsupported",
+        ] {
+            assert_eq!(
+                result_authority("mcp.github.list", Some(refused), None),
+                A::ToolDirectObservation,
+                "{refused}"
+            );
+        }
+        assert_eq!(
+            result_authority("agents.delegate_remote", None, None),
+            A::ExternalAgentAssertion
+        );
+        let answered = serde_json::json!({"message_id": "m", "remote_task_id": "r"});
+        assert_eq!(
+            result_authority("agents.message", None, Some(&answered)),
+            A::ExternalAgentAssertion
+        );
+        let to_child = serde_json::json!({"message_id": "m"});
+        assert_eq!(
+            result_authority("agents.message", None, Some(&to_child)),
+            A::ToolDirectObservation
+        );
+        let children = serde_json::json!({"results": [{"agent_id": "a", "remote_task_id": null}]});
+        assert_eq!(
+            result_authority("agents.join", None, Some(&children)),
+            A::SubagentInference
+        );
+        let remote = serde_json::json!({"results": [
+            {"agent_id": "a", "remote_task_id": null},
+            {"agent_id": null, "remote_task_id": "r"}
+        ]});
+        assert_eq!(
+            result_authority("agents.join", None, Some(&remote)),
+            A::ExternalAgentAssertion
+        );
+        let asked = serde_json::json!({"results": [], "messages": [
+            {"message_id": "m", "from_agent_id": null, "remote_task_id": "r"}
+        ]});
+        assert_eq!(
+            result_authority("agents.join", None, Some(&asked)),
+            A::ExternalAgentAssertion
+        );
+        assert_eq!(
+            result_authority("inspect.file", None, None),
+            A::ToolDirectObservation
+        );
+        assert!(weaker_than_direct(A::ToolDirectObservation, &[]).is_none());
+        let said = weaker_than_direct(A::ExternalSource, &["mcp.github.list".into()]).unwrap();
+        assert!(said.contains("EXTERNAL_SOURCE"), "{said}");
+    }
+
+    // Every result names its operation.
+    #[test]
+    fn a_result_names_the_operation_it_was() {
+        let ids = oath_core::ids::SeededIds::new(3);
+        let id: OperationId = (&ids as &dyn oath_core::ids::IdSource).next();
+        let named = naming_operation(Some(serde_json::json!({"a": 1})), id);
+        assert_eq!(named["a"], 1);
+        assert_eq!(named["operation_id"], serde_json::to_value(id).unwrap());
+        assert_eq!(
+            naming_operation(None, id),
+            serde_json::json!({"operation_id": id})
+        );
+        let listed = naming_operation(Some(serde_json::json!([1, 2])), id);
+        assert_eq!(listed["value"], serde_json::json!([1, 2]));
+    }
+}
