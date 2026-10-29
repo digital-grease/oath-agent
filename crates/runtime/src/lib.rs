@@ -172,7 +172,12 @@
 //! task copied from the cut, its grants made anew, whose history is a projection
 //! over its lineage, the parent's events up to the cut and then its own, read so by
 //! its context, its `history.*` tools and a client's replay, no event copied; its
-//! kernel starts from the parent's save at the cut.
+//! kernel starts from the parent's save at the cut. A person deletes a session,
+//! irreversibly: what it holds ends, the store removes its history and every record
+//! naming it in one commit, forgets the memories it was all the evidence of and
+//! takes its evidence from the rest, removes the artifacts nothing else references,
+//! and leaves a tombstone; its artifacts' content and evaluation copies go once the
+//! commit is made, or at the next start.
 //!
 //! # What is deliberately absent
 //!
@@ -263,7 +268,7 @@ pub mod embedding {
 }
 pub use error::{RuntimeError, RuntimeResult};
 pub use session::{
-    AgentCancellation, AnsweredQuestion, Archived, ChangesetPublication, Forked,
+    AgentCancellation, AnsweredQuestion, Archived, ChangesetPublication, Deleted, Forked,
     InProcessSessionRuntime, InitialTask, SessionHandle, SessionRecords, SessionRuntime,
     checkpoint_task_state,
 };

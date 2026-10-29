@@ -3030,3 +3030,80 @@ fn an_acceptance_kept_and_never_recorded_completes_the_second_time() {
             .any(|l| l.starts_with(&draft) && l.contains("ACCEPTED as mined-"))
     );
 }
+
+// ── Session deletion ─────────────────────────────────────────
+
+// Killed after a session's deletion committed and before its artifacts' content
+// was removed, a host leaves the content on disk with its work queued; the next
+// start removes it, the deletion stands, and doctor finds no defect.
+#[test]
+fn killed_after_a_deletion_commits_its_artifacts_content_is_removed_at_the_next_start() {
+    let lab = Lab::new();
+    std::fs::write(
+        lab.repo().join("long.txt"),
+        "a line of the session's own reading\n".repeat(4_000),
+    )
+    .unwrap();
+    let session = lab.session();
+    let ran = lab.prompt(
+        session,
+        &[
+            call("inspect.file", json!({ "path": "long.txt" })),
+            answer("read it"),
+        ],
+        None,
+    );
+    assert!(
+        ran.status.success(),
+        "{}",
+        String::from_utf8_lossy(&ran.stderr)
+    );
+    let repo = lab.repo().display().to_string();
+    lab.crash(
+        "session.deleted",
+        &[
+            "session",
+            "delete",
+            &session.to_string(),
+            "--yes",
+            "--workspace",
+            &repo,
+        ],
+    );
+    let db = lab.db();
+    assert!(
+        session_repo::get(&db.reader().unwrap(), session)
+            .unwrap()
+            .is_none(),
+        "the deletion committed"
+    );
+    let blobs = oath_store::deletion::pending_blobs(&db.reader().unwrap()).unwrap();
+    assert!(!blobs.is_empty(), "its content's removal is queued");
+    let on_disk = |key: &String| lab.data().join("artifacts/blobs").join(key).exists();
+    assert!(blobs.iter().any(on_disk), "and the content is still there");
+    assert!(!findings(&lab.doctor(), "deletion_unfinished").is_empty());
+
+    lab.start_a_host();
+    assert!(!blobs.iter().any(on_disk), "the next start removed it");
+    let db = lab.db();
+    assert!(
+        oath_store::deletion::pending_blobs(&db.reader().unwrap())
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        oath_store::deletion::pending_evaluations(&db.reader().unwrap())
+            .unwrap()
+            .is_empty()
+    );
+    let report = lab.doctor();
+    for kind in [
+        "ledger_gap",
+        "stream_gap",
+        "foreign_key",
+        "deletion_unfinished",
+    ] {
+        assert!(findings(&report, kind).is_empty(), "{kind}: {report}");
+    }
+    assert_eq!(findings(&report, "session_deleted").len(), 1, "{report}");
+}

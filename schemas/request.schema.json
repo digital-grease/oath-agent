@@ -208,6 +208,23 @@
       ]
     },
     {
+      "description": "See [`SessionDeleteParams`].",
+      "type": "object",
+      "properties": {
+        "method": {
+          "type": "string",
+          "const": "session.delete"
+        },
+        "params": {
+          "$ref": "#/$defs/SessionDeleteParams"
+        }
+      },
+      "required": [
+        "method",
+        "params"
+      ]
+    },
+    {
       "description": "See [`TaskInspectParams`].",
       "type": "object",
       "properties": {
@@ -1084,6 +1101,23 @@
         "session_id": {
           "description": "The session to fork.",
           "$ref": "#/$defs/SessionId"
+        }
+      },
+      "required": [
+        "session_id"
+      ]
+    },
+    "SessionDeleteParams": {
+      "description": "Parameters for [`Method::SessionDelete`].\n\nThe person's act, irreversible: deletes the session's events, records,\nkernel saves, checkpoints, working memory and evaluation copies; an artifact\nonly it references is removed, and a memory it was all the evidence of is\nforgotten, its identity kept, while any other memory loses its evidence.\nWhat is left is a tombstone naming the session, who deleted it and when. Its\nfolder and any change it published are never touched. Refused while a turn\nof it runs or waits, a process of it runs, an effect of it is in flight, or\na session forked from it exists. Without `confirm`, nothing is removed and\nthe result says what would be.",
+      "type": "object",
+      "properties": {
+        "session_id": {
+          "description": "Which session.",
+          "$ref": "#/$defs/SessionId"
+        },
+        "confirm": {
+          "description": "Delete it: absent or `false` asks only what deleting it would remove,\nso a request must say it means it.",
+          "type": "boolean"
         }
       },
       "required": [

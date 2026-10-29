@@ -35,6 +35,10 @@
 //! get a `Connection`; they submit typed [`StateMutation`] values, so no caller
 //! can issue arbitrary SQL against canonical state.
 //!
+//! It is also the only way to remove from it, once: a person's deletion of a
+//! session ([`EventWriter::delete_session`], [`deletion`]), which removes the
+//! session's history with every record naming it and leaves a tombstone.
+//!
 //! # Logical stores stay distinct
 //!
 //! Physical co-location in one SQLite file does not erase interface boundaries.
@@ -45,6 +49,7 @@
 
 pub mod artifact;
 pub mod db;
+pub mod deletion;
 pub mod doctor;
 pub mod error;
 pub mod eval;
@@ -57,6 +62,6 @@ pub mod repository;
 pub use db::{Database, DatabaseConfig, SynchronousMode};
 pub use error::{StoreError, StoreResult};
 pub use event::{
-    CommittedEvent, DeferredCause, EventQuery, EventStore, EventWriter, SqliteEventStore,
-    StateMutation,
+    CommittedEvent, DeferredCause, DeletedSession, EventQuery, EventStore, EventWriter,
+    SqliteEventStore, StateMutation,
 };

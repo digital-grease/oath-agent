@@ -14,9 +14,9 @@ use oath_core::ids::{ApprovalRequestId, ArtifactId, SessionId};
 use oath_protocol::client::{Client, ClientError, EventStream};
 use oath_protocol::command::{
     ApprovalPresentParams, ApprovalResolveParams, ArtifactGetParams, EditorServer, ModelListParams,
-    NamedValue, PromptAttachment, Request, Response, SessionAttachParams, SessionCancelParams,
-    SessionCreateParams, SessionDetachParams, SessionListParams, SessionOfferServersParams,
-    SessionPinRouteParams, SessionPromptParams, SessionUnpinRouteParams,
+    NamedValue, PromptAttachment, Request, Response, SessionArchiveParams, SessionAttachParams,
+    SessionCancelParams, SessionCreateParams, SessionDetachParams, SessionListParams,
+    SessionOfferServersParams, SessionPinRouteParams, SessionPromptParams, SessionUnpinRouteParams,
 };
 use oath_protocol::cursor::EventCursor;
 use oath_protocol::dto::{RouteTarget, SessionSnapshot};
@@ -163,6 +163,7 @@ impl Adapter {
             "session/list" => self.list(params).await,
             "session/prompt" => self.prompt(params).await.map(|reason| Reply::of(&reason)),
             "session/close" => self.close(params).await,
+            "session/delete" => self.delete(params).await,
             "session/set_config_option" => self.set_config_option(params).await,
             // No method is offered in `authMethods`, so none is answered:
             // the person is the operating system's user.
@@ -245,6 +246,7 @@ impl Adapter {
                     list: Marker {},
                     resume: Marker {},
                     close: Marker {},
+                    delete: Marker {},
                 },
             },
             agent_info: Implementation {
@@ -521,6 +523,26 @@ impl Adapter {
         let _ = client
             .call(Request::SessionDetach(SessionDetachParams { session_id }))
             .await;
+        Ok(Reply::of(&json!({})))
+    }
+
+    /// The editor's delete, which archives: deleting a session is irreversible
+    /// and asks the person to say they mean it, which an editor's request does
+    /// not, so the session is let go of here, as a close lets go of it, and
+    /// archived, hidden from the list and still the person's to delete with
+    /// `oath session delete` or to unarchive.
+    async fn delete(self: &Arc<Self>, params: Value) -> Result<Reply, RpcError> {
+        let request: SessionRequest = parse(params.clone())?;
+        let session_id = session_id(&request.session_id)?;
+        let open = self.state().sessions.contains_key(&session_id);
+        if open {
+            self.close(params).await?;
+        }
+        let client = self.host(None).await?;
+        client
+            .call(Request::SessionArchive(SessionArchiveParams { session_id }))
+            .await
+            .map_err(host_error)?;
         Ok(Reply::of(&json!({})))
     }
 

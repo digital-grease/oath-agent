@@ -1051,6 +1051,27 @@ enum SessionCommand {
         #[command(flatten)]
         run: RunArgs,
     },
+    /// Delete a session and everything it holds, for good.
+    ///
+    /// Removes its history, records, kernel saves, checkpoints, working
+    /// memory and evaluation copies. An artifact only it references is
+    /// removed; one other sessions reference is kept. A memory it was all
+    /// the evidence of is forgotten, its words purged; any other memory
+    /// loses only what it gave. Your folder and anything already published
+    /// to it are never touched. Refused while a turn runs or waits, a
+    /// process runs, or a session forked from it exists. Without `--yes`
+    /// it says what it would remove and removes nothing.
+    Delete {
+        /// The session.
+        session: SessionId,
+
+        /// Yes: delete it. It cannot be undone.
+        #[arg(long)]
+        yes: bool,
+
+        #[command(flatten)]
+        run: RunArgs,
+    },
     /// Answer a question the session's agent asked you, and let its turn go
     /// on with your words as the answer.
     ///
@@ -1552,6 +1573,62 @@ fn run(cli: &Cli) -> Result<(), CliError> {
                 oath_protocol::cursor::EventCursor::from_global_seq(forked.fork_cursor.global_seq),
                 forked.task_id,
             );
+            Ok(())
+        }
+
+        Command::Session(SessionCommand::Delete { session, yes, .. }) if remote.is_some() => {
+            // The person's act on their own session, through the daemon that
+            // hosts it: without `--yes` the daemon says what would go and
+            // removes nothing.
+            let endpoint = remote.clone().expect("guarded above");
+            let (session_id, confirm) = (*session, *yes);
+            let response = block_on_client(&endpoint, |client| async move {
+                client
+                    .call(Request::SessionDelete(
+                        oath_protocol::command::SessionDeleteParams {
+                            session_id,
+                            confirm,
+                        },
+                    ))
+                    .await
+            })?;
+            if let Response::SessionDelete(result) = response {
+                print_deleted(&result);
+                if !result.deleted {
+                    return Err(CliError::Runtime(oath_runtime::RuntimeError::Refused(
+                        confirm_deletion(session_id),
+                    )));
+                }
+            }
+            Ok(())
+        }
+
+        Command::Session(SessionCommand::Delete { session, yes, run }) => {
+            refuse_if_a_daemon_is_serving(cli)?;
+            let runtime = build_runtime(cli, run)?;
+            let deleted = run_then_shut_down(
+                &runtime,
+                runtime.delete(
+                    oath_core::principal::LOCAL_USER,
+                    *session,
+                    *yes,
+                    Cancellation::new(),
+                ),
+            )?;
+            let result = oath_protocol::command::SessionDeleteResult {
+                session_id: deleted.session_id,
+                deleted: deleted.deleted,
+                removed: deleted.report.removed.into(),
+                kept: deleted.report.kept.into(),
+                beyond_recall: deleted.report.beyond_recall.into(),
+                evaluation: deleted.evaluation.map(Into::into),
+            };
+            print_deleted(&result);
+            if !result.deleted {
+                return Err(CliError::Runtime(oath_runtime::RuntimeError::Refused(
+                    confirm_deletion(*session),
+                )));
+            }
             Ok(())
         }
 
@@ -4218,6 +4295,136 @@ fn print_lifecycle(response: &Response, session: SessionId) {
         }
         _ => {}
     }
+}
+
+/// What deleting a session removed and kept, and why, or would: counts only,
+/// since nothing the session held is said again, and what this host cannot
+/// recall.
+fn print_deleted(result: &oath_protocol::command::SessionDeleteResult) {
+    let r = &result.removed;
+    if result.deleted {
+        println!("deleted {}", result.session_id);
+        println!("removed");
+    } else {
+        println!("deleting {} would remove", result.session_id);
+    }
+    for (count, what) in [
+        (r.events, "events of its history"),
+        (r.turns, "turns"),
+        (r.tasks, "tasks"),
+        (r.agents, "agents"),
+        (r.operations, "operations"),
+        (r.processes, "processes"),
+        (r.approvals, "approvals"),
+        (r.grants, "grants"),
+        (r.budgets, "budgets"),
+        (r.workspace_views, "workspace views"),
+        (r.change_sets, "change sets"),
+        (r.messages, "messages"),
+        (r.agent_results, "agent results"),
+        (r.route_leases, "route leases"),
+        (r.model_calls, "model calls"),
+        (r.context_checkpoints, "context checkpoints"),
+        (r.runtime_checkpoints, "runtime checkpoints"),
+        (r.kernels, "Python kernels"),
+        (r.kernel_saves, "kernel saves"),
+        (r.working_memory, "working-memory notes"),
+        (r.person_questions, "questions to you"),
+        (r.memory_proposals, "memory proposals"),
+        (
+            r.memories_forgotten,
+            "memories it was all the evidence of, forgotten: their words purged",
+        ),
+        (
+            r.memory_evidence,
+            "pieces of evidence it gave other memories",
+        ),
+        (r.remote_tasks, "remote tasks"),
+        (r.extensions, "extensions recorded for it alone"),
+        (r.policy_rules, "policy rules scoped to it"),
+        (
+            r.artifacts,
+            "artifacts only it referenced, with their content",
+        ),
+    ] {
+        if count > 0 {
+            println!("  {count:>6}  {what}");
+        }
+    }
+    if let Some(e) = &result.evaluation {
+        for (count, what) in [
+            (e.findings, "mining findings"),
+            (e.drafts_removed, "case drafts made from it alone"),
+            (e.labs_removed, "mining labs that read it"),
+        ] {
+            if count > 0 {
+                println!("  {count:>6}  {what}");
+            }
+        }
+    }
+    let k = &result.kept;
+    let mut kept: Vec<String> = Vec::new();
+    if k.artifacts_still_referenced > 0 {
+        kept.push(format!(
+            "{} artifacts other sessions also reference, content included",
+            k.artifacts_still_referenced
+        ));
+    }
+    if k.memories_with_other_evidence > 0 {
+        kept.push(format!(
+            "{} memories that have other evidence, having lost what it gave",
+            k.memories_with_other_evidence
+        ));
+    }
+    if k.policy_rules_from_its_approvals > 0 {
+        kept.push(format!(
+            "{} standing policy rules you made answering its approvals",
+            k.policy_rules_from_its_approvals
+        ));
+    }
+    if let Some(e) = &result.evaluation {
+        if e.drafts_kept > 0 {
+            kept.push(format!(
+                "{} case drafts that rest on other sessions too, without its findings",
+                e.drafts_kept
+            ));
+        }
+        if e.cases_kept > 0 {
+            kept.push(format!(
+                "{} evaluation cases you accepted from its drafts, which are yours",
+                e.cases_kept
+            ));
+        }
+    }
+    kept.push("your folder, and every change already published to it".to_owned());
+    println!("kept");
+    for line in kept {
+        println!("  {line}");
+    }
+    let b = &result.beyond_recall;
+    if b.remote_tasks_sent > 0 || b.telemetry_deliveries > 0 {
+        println!("beyond this host's recall");
+        if b.remote_tasks_sent > 0 {
+            println!(
+                "  {} tasks it sent remote agents, which keep their own copy",
+                b.remote_tasks_sent
+            );
+        }
+        if b.telemetry_deliveries > 0 {
+            println!(
+                "  what {} telemetry exporters delivered of it, which their destinations keep",
+                b.telemetry_deliveries
+            );
+        }
+    }
+}
+
+/// Why a deletion without `--yes` removed nothing, and how to go on.
+fn confirm_deletion(session: SessionId) -> String {
+    format!(
+        "nothing was removed; deleting cannot be undone, so run `oath session delete {session} \
+         --yes` to delete it"
+    )
 }
 
 /// What a fork made: the new session, and where in the parent's history it was

@@ -24,3 +24,4 @@ mod repository_session_lifecycle;
 mod repository_session_task;
 mod repository_workspace;
 mod schema_invariants;
+mod session_deletion;

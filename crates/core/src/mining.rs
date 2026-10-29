@@ -208,6 +208,25 @@ pub struct DraftDecisionEntry {
     pub decided_at: Timestamp,
 }
 
+/// What the evaluation store removed of one session: its mining findings
+/// and the drafts made from them, as its deletion or `oath eval forget
+/// --session` removes them. Counts only.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EvaluationForgotten {
+    /// Findings removed.
+    pub findings: u64,
+    /// Drafts made from its findings alone, removed with the person's
+    /// decision on them.
+    pub drafts_removed: u64,
+    /// Drafts whose other findings remain, which keep them and lose its.
+    pub drafts_kept: u64,
+    /// Cases the person accepted from a removed draft, kept: a case is the
+    /// person's, holding what they accepted into it.
+    pub cases_kept: u64,
+    /// Mining labs removed: each eval agent's store that read its findings.
+    pub labs_removed: u64,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

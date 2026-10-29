@@ -193,17 +193,24 @@ pub(crate) enum EvalCommand {
     #[command(subcommand)]
     Drafts(DraftsCommand),
     /// Forget evaluation records: one lab's own store, every word its runs
-    /// held, their metadata kept; or your whole evaluation directory.
+    /// held, their metadata kept; what mining kept of one session; or your
+    /// whole evaluation directory.
     Forget {
         /// The lab, as `oath eval list` names it: `labs/<name>`,
         /// `mining/<name>`, `proposer/<name>`, or a live judge's store,
         /// `judges/<deployment>`.
         #[arg(
             long,
-            conflicts_with = "everything",
-            required_unless_present = "everything"
+            conflicts_with_all = ["everything", "session"],
+            required_unless_present_any = ["everything", "session"]
         )]
         lab: Option<String>,
+        /// A session: its mining findings, the drafts made from them alone
+        /// and the mining labs that read them. A draft that rests on other
+        /// sessions too keeps their findings, and a case you accepted is
+        /// kept. Deleting the session does this too.
+        #[arg(long, conflicts_with = "everything")]
+        session: Option<oath_core::ids::SessionId>,
         /// Every evaluation record, the index and the held-out audit too.
         #[arg(long, requires = "yes")]
         everything: bool,
@@ -744,6 +751,35 @@ pub(crate) fn run(cli: &Cli, command: &EvalCommand) -> Result<(), CliError> {
             Ok(())
         }
         EvalCommand::Promote { experiment } => promote(cli, experiment),
+        EvalCommand::Forget {
+            session: Some(session),
+            ..
+        } => {
+            let data = paths::data_dir(cli.data_dir.clone()).ok_or(CliError::NoDataDirectory)?;
+            let Some(exports) = ExportDirectory::existing(&data.join(EVAL_DIR))? else {
+                println!("there is no evaluation store, so nothing of {session} to forget");
+                return Ok(());
+            };
+            let forgotten = exports.forget_session(*session)?;
+            println!(
+                "forgot what mining kept of {session}: {} findings, {} drafts made from it alone, \
+                 {} mining labs",
+                forgotten.findings, forgotten.drafts_removed, forgotten.labs_removed
+            );
+            if forgotten.drafts_kept > 0 {
+                println!(
+                    "kept {} drafts that rest on other sessions too, without its findings",
+                    forgotten.drafts_kept
+                );
+            }
+            if forgotten.cases_kept > 0 {
+                println!(
+                    "kept {} cases you accepted from its drafts, which are yours",
+                    forgotten.cases_kept
+                );
+            }
+            Ok(())
+        }
         EvalCommand::Forget {
             lab, everything, ..
         } => {

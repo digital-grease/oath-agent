@@ -758,6 +758,21 @@ pub enum StateMutation {
 /// A committed event as delivered to live subscribers.
 pub type CommittedEvent = Arc<EventEnvelope>;
 
+/// What [`EventWriter::delete_session`] committed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeletedSession {
+    /// The tombstone left for the session.
+    pub tombstone: oath_core::session::SessionDeletion,
+    /// `session.deleted`.
+    pub event_id: EventId,
+    /// What was removed and kept, and why.
+    pub report: oath_core::session::SessionDeletionReport,
+    /// The proposals forgotten with the memories the session was the whole
+    /// evidence of, made in other sessions: their bodies' content is purged
+    /// once the commit is made, as a forget's is.
+    pub forgotten_proposals: Vec<oath_core::ids::MemoryProposalId>,
+}
+
 /// The single authoritative writer.
 #[derive(Debug)]
 pub struct EventWriter {
@@ -977,6 +992,133 @@ impl EventWriter {
         }
 
         Ok(envelopes)
+    }
+
+    /// Delete a session and everything it holds, as `by`: the one removal
+    /// of history this writer makes. See [`crate::deletion`] for what goes and
+    /// what is kept.
+    ///
+    /// One transaction removes the session's history and records, then
+    /// records its tombstone with `session.deleted` on the system stream,
+    /// which names the session, who deleted it and the ledger positions
+    /// removed, and nothing it held; then `memory.forgotten` on each
+    /// forgotten memory's own stream, caused by the deletion and recorded
+    /// for no session, since the session's are gone. What is left to finish
+    /// after the commit, the removed artifacts' blobs and the evaluation
+    /// store's copies, is queued in the same commit, so a host that stops
+    /// before finishing it finishes it at its next start.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::InvalidTransition`] for a session that may not
+    /// be deleted now ([`crate::deletion::refusal`]), with a kernel still
+    /// running among the refusals, [`StoreError::NotFound`] for one not
+    /// stored, [`StoreError::MissingReference`] for a deleter not stored, and
+    /// [`StoreError::PayloadTooLarge`] for a deletion whose ranges are more
+    /// than one event can name.
+    pub fn delete_session(
+        &self,
+        session_id: SessionId,
+        by: PrincipalId,
+        confidence: crate::deletion::Confidence<'_>,
+    ) -> StoreResult<DeletedSession> {
+        let now = self.clock.now();
+        let mut connection = self.db.writer();
+        // What is deleted is overwritten where it stood in the file, not only
+        // unlinked from the tree, for this transaction alone.
+        connection.pragma_update(None, "secure_delete", "ON")?;
+        let result = self.delete_session_in(&mut connection, session_id, by, confidence, now);
+        connection.pragma_update(None, "secure_delete", "OFF")?;
+        let (envelopes, outcome) = result?;
+        drop(connection);
+        for envelope in &envelopes {
+            let _ = self.bus.send(Arc::new(envelope.clone()));
+        }
+        Ok(outcome)
+    }
+
+    fn delete_session_in(
+        &self,
+        connection: &mut Connection,
+        session_id: SessionId,
+        by: PrincipalId,
+        confidence: crate::deletion::Confidence<'_>,
+        now: Timestamp,
+    ) -> StoreResult<(Vec<EventEnvelope>, DeletedSession)> {
+        use oath_core::event::{MemoryForgotten, SessionDeleted};
+        let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        crate::deletion::deleter_is_stored(&tx, by)?;
+        let removal = crate::deletion::remove(&tx, session_id, confidence, now, true)?;
+        let tombstone = oath_core::session::SessionDeletion {
+            session_id,
+            deleted_by: by,
+            deleted_at: now,
+            removed: removal.ranges.clone(),
+        };
+        let deleted = self.append(
+            &tx,
+            NewEvent::builder(
+                StreamRef::system(),
+                now,
+                DomainEvent::SessionDeleted(SessionDeleted {
+                    session_id,
+                    deleted_by: by,
+                    removed: removal.ranges.clone(),
+                }),
+            )
+            .principal(by)
+            .build(),
+            &[StateMutation::RecordSessionDeletion(Box::new(
+                tombstone.clone(),
+            ))],
+            now,
+        )?;
+        let mut envelopes = vec![deleted];
+        for (memory_id, proposal_ids) in &removal.forget {
+            envelopes.push(
+                self.append(
+                    &tx,
+                    NewEvent::builder(
+                        StreamRef::memory(*memory_id),
+                        now,
+                        DomainEvent::MemoryForgotten(MemoryForgotten {
+                            memory_id: Some(*memory_id),
+                            proposal_ids: proposal_ids.clone(),
+                        }),
+                    )
+                    .principal(by)
+                    .caused_by(envelopes[0].id)
+                    .build(),
+                    &[StateMutation::ForgetMemory {
+                        memory_id: Some(*memory_id),
+                        proposal_ids: proposal_ids.clone(),
+                    }],
+                    now,
+                )?,
+            );
+        }
+        crate::deletion::queue_work(&tx, session_id, &removal.blobs)?;
+        // The text index's segments still hold the words of what was
+        // unindexed until they are merged: merged now, so none survives.
+        tx.execute("INSERT INTO memory_fts(memory_fts) VALUES ('optimize')", [])?;
+        oath_core::failpoint!(
+            "store.commit",
+            |injected: oath_core::failpoint::Injected| {
+                StoreError::Sqlite(injected_sqlite(injected))
+            }
+        );
+        tx.commit()?;
+        let outcome = DeletedSession {
+            tombstone,
+            event_id: envelopes[0].id,
+            report: removal.report,
+            forgotten_proposals: removal
+                .forget
+                .into_iter()
+                .flat_map(|(_, proposals)| proposals)
+                .collect(),
+        };
+        Ok((envelopes, outcome))
     }
 
     /// Append one event and apply its changes inside `tx`.

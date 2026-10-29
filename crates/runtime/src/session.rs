@@ -52,11 +52,13 @@ use oath_store::{Database, DeferredCause, EventWriter, SqliteEventStore, StateMu
 use crate::interruption::Interruption;
 
 mod checkpoints;
+mod delete;
 mod fork;
 mod lifecycle;
 mod waits;
 
 pub use checkpoints::checkpoint_task_state;
+pub use delete::{Deleted, finish_deletions};
 pub use fork::Forked;
 pub(crate) use fork::fork_notice;
 
@@ -412,6 +414,31 @@ pub trait SessionRuntime: Send + Sync + std::fmt::Debug {
         let _ = (by, session_id);
         Err(RuntimeError::Refused(
             "this runtime does not fork sessions".to_owned(),
+        ))
+    }
+
+    /// Delete a session as `by`, its person, or with `confirmed` unset say
+    /// what deleting it would remove and keep and remove nothing: its events,
+    /// records, kernel saves, checkpoints, working memory and evaluation
+    /// copies; an artifact only it references; a memory it was all the evidence
+    /// of forgotten, any other losing its evidence. Irreversible, and leaves
+    /// only a tombstone. Its folder and what it published are untouched.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError::Refused`] for a session that is not `by`'s,
+    /// has a turn running or waiting, a process running, a fork or an
+    /// effect in flight, or a runtime that does not delete sessions.
+    async fn delete(
+        &self,
+        by: PrincipalId,
+        session_id: SessionId,
+        confirmed: bool,
+        cancellation: Cancellation,
+    ) -> RuntimeResult<Deleted> {
+        let _ = (by, session_id, confirmed, cancellation);
+        Err(RuntimeError::Refused(
+            "this runtime does not delete sessions".to_owned(),
         ))
     }
 
@@ -3729,6 +3756,17 @@ impl SessionRuntime for InProcessSessionRuntime {
 
     fn fork(&self, by: PrincipalId, session_id: SessionId) -> RuntimeResult<Forked> {
         self.fork_session(by, session_id)
+    }
+
+    async fn delete(
+        &self,
+        by: PrincipalId,
+        session_id: SessionId,
+        confirmed: bool,
+        cancellation: Cancellation,
+    ) -> RuntimeResult<Deleted> {
+        self.delete_session(by, session_id, confirmed, &cancellation)
+            .await
     }
 
     fn answer_question(

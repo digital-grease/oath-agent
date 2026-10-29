@@ -209,6 +209,8 @@ pub(crate) struct SessionCapabilities {
     pub(crate) resume: Marker,
     /// `session/close`.
     pub(crate) close: Marker,
+    /// `session/delete`, which archives the session.
+    pub(crate) delete: Marker,
 }
 
 /// A capability that is offered: an empty object.

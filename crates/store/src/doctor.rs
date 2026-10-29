@@ -112,6 +112,14 @@ pub enum FindingKind {
     /// An agent whose parent, depth or root does not agree with its
     /// parent's.
     LineageBroken,
+    /// A session a person deleted, whose tombstone accounts for the ledger
+    /// positions its deletion removed: a gap those positions leave is a
+    /// deletion, not a defect.
+    SessionDeleted,
+    /// What a deletion left to finish after its commit, its artifacts'
+    /// content or the evaluation store's copies, which the next start
+    /// finishes.
+    DeletionUnfinished,
 }
 
 impl FindingKind {
@@ -145,6 +153,8 @@ impl FindingKind {
             Self::IndexStale => "index_stale",
             Self::IndexMissing => "index_missing",
             Self::LineageBroken => "lineage_broken",
+            Self::SessionDeleted => "session_deleted",
+            Self::DeletionUnfinished => "deletion_unfinished",
         }
     }
 
@@ -154,7 +164,9 @@ impl FindingKind {
     /// stopped between a blob's rename and its row's commit leaves exactly
     /// that, nothing canonical names it, and the next write of the same
     /// content uses it. A grant whose time passed while no host ran is
-    /// information, as a lapsed approval is: nothing but the clock ended it.
+    /// information, as a lapsed approval is: nothing but the clock ended it. A
+    /// session's deletion, and what one left to finish, are information: a
+    /// person's act, and the next start's work.
     #[must_use]
     pub const fn weight(self, strict: bool) -> Weight {
         match self {
@@ -164,7 +176,9 @@ impl FindingKind {
             | Self::GrantLapsed
             | Self::ArtifactOrphan
             | Self::ArtifactTemporary
-            | Self::PublishTemporary => Weight::Information,
+            | Self::PublishTemporary
+            | Self::SessionDeleted
+            | Self::DeletionUnfinished => Weight::Information,
             _ => Weight::Defect,
         }
     }
@@ -359,10 +373,56 @@ fn database(reader: &Connection, findings: &mut Findings) -> StoreResult<()> {
     Ok(())
 }
 
-/// Every position the ledger skips. No build deletes an event yet
-/// (permits it only with the history that references it), so any gap is a
-/// finding.
+/// Every position the ledger skips that no deletion accounts for. A
+/// session's deletion removes its history and leaves a tombstone naming the
+/// positions removed, so a gap those positions explain is reported once, as the
+/// deletion it is, and any other gap is a finding, never repaired: repairing it
+/// would invent history.
 fn ledger(reader: &Connection, findings: &mut Findings) -> StoreResult<()> {
+    let deleted = crate::repository::session_deletion::list_all(reader)?;
+    let removed: Vec<(u64, u64)> = {
+        let mut ranges: Vec<(u64, u64)> = deleted
+            .iter()
+            .flat_map(|d| d.removed.iter().map(|r| (r.first.get(), r.last.get())))
+            .collect();
+        ranges.sort_unstable();
+        ranges
+    };
+    for deletion in &deleted {
+        findings.push(Finding::new(
+            FindingKind::SessionDeleted,
+            format!("session {}", deletion.session_id),
+            format!(
+                "deleted by {} at {}; {} ledger range(s) removed with it",
+                deletion.deleted_by,
+                deletion.deleted_at.to_rfc3339(),
+                deletion.removed.len()
+            ),
+            None,
+        ));
+    }
+    {
+        let mut statement = reader.prepare(
+            "SELECT session_id, kind, COUNT(*) FROM session_deletion_work
+             GROUP BY session_id, kind ORDER BY session_id, kind",
+        )?;
+        let mut rows = statement.query([])?;
+        while let Some(row) = rows.next()? {
+            let session: String = column(row, 0)?;
+            let kind: String = column(row, 1)?;
+            let count: i64 = column(row, 2)?;
+            findings.push(Finding::new(
+                FindingKind::DeletionUnfinished,
+                format!("session {session}"),
+                if kind == "BLOB" {
+                    format!("the content of {count} removed artifact blob(s) is still to remove")
+                } else {
+                    "its copies in the evaluation store are still to remove".to_owned()
+                },
+                Some(Repair::Recover),
+            ));
+        }
+    }
     let mut statement = reader.prepare(
         "SELECT previous, global_seq FROM (
              SELECT global_seq, LAG(global_seq, 1, 0) OVER (ORDER BY global_seq) AS previous
@@ -373,12 +433,14 @@ fn ledger(reader: &Connection, findings: &mut Findings) -> StoreResult<()> {
     while let Some(row) = rows.next()? {
         let previous: i64 = column(row, 0)?;
         let next: i64 = column(row, 1)?;
-        findings.push(Finding::new(
-            FindingKind::LedgerGap,
-            format!("global_seq {} to {}", previous + 1, next - 1),
-            "events are missing from the ledger",
-            None,
-        ));
+        for (first, last) in uncovered(previous + 1, next - 1, &removed) {
+            findings.push(Finding::new(
+                FindingKind::LedgerGap,
+                format!("global_seq {first} to {last}"),
+                "events are missing from the ledger",
+                None,
+            ));
+        }
     }
     // Positions past the last event that the ledger once assigned.
     let highest: Option<i64> =
@@ -397,18 +459,30 @@ fn ledger(reader: &Connection, findings: &mut Findings) -> StoreResult<()> {
     if let Some(assigned) = assigned
         && assigned > highest
     {
-        findings.push(Finding::new(
-            FindingKind::LedgerGap,
-            format!("global_seq {} to {assigned}", highest + 1),
-            "the latest events are missing from the ledger",
-            None,
-        ));
+        for (first, last) in uncovered(highest + 1, assigned, &removed) {
+            findings.push(Finding::new(
+                FindingKind::LedgerGap,
+                format!("global_seq {first} to {last}"),
+                "the latest events are missing from the ledger",
+                None,
+            ));
+        }
     }
+    // A stream's gap is a deletion's when the stream is one a deleted
+    // session shares with others, and the deletion removed at least as
+    // many positions between the events either side of it as the stream
+    // lacks: a memory's stream keeps the events of the sessions that
+    // survive and loses a deleted one's, as the system's stream and a
+    // shared folder's or extension's may. A deletion removes every stream
+    // the session owned whole, so a gap in any other kind is a defect.
     let mut statement = reader.prepare(
-        "SELECT stream_kind, stream_id, previous, stream_seq FROM (
-             SELECT stream_kind, stream_id, stream_seq,
+        "SELECT stream_kind, stream_id, previous, stream_seq, previous_global, global_seq FROM (
+             SELECT stream_kind, stream_id, stream_seq, global_seq,
                     LAG(stream_seq, 1, 0) OVER (
-                        PARTITION BY stream_kind, stream_id ORDER BY stream_seq) AS previous
+                        PARTITION BY stream_kind, stream_id ORDER BY stream_seq) AS previous,
+                    LAG(global_seq, 1, 0) OVER (
+                        PARTITION BY stream_kind, stream_id ORDER BY stream_seq)
+                        AS previous_global
              FROM events)
          WHERE stream_seq <> previous + 1",
     )?;
@@ -418,6 +492,17 @@ fn ledger(reader: &Connection, findings: &mut Findings) -> StoreResult<()> {
         let id: String = column(row, 1)?;
         let previous: i64 = column(row, 2)?;
         let next: i64 = column(row, 3)?;
+        let previous_global: i64 = column(row, 4)?;
+        let global: i64 = column(row, 5)?;
+        let missing = next - previous - 1;
+        let shared = matches!(
+            kind.as_str(),
+            "MEMORY" | "SYSTEM" | "WORKSPACE" | "EXTENSION"
+        );
+        let accounted = removed_between(previous_global, global, &removed);
+        if shared && missing > 0 && accounted >= u64::try_from(missing).unwrap_or(u64::MAX) {
+            continue;
+        }
         findings.push(Finding::new(
             FindingKind::StreamGap,
             format!("{kind}:{id}"),
@@ -451,6 +536,45 @@ fn ledger(reader: &Connection, findings: &mut Findings) -> StoreResult<()> {
         }
     }
     Ok(())
+}
+
+/// The runs of `first` to `last` that no range of `removed`, sorted, covers.
+fn uncovered(first: i64, last: i64, removed: &[(u64, u64)]) -> Vec<(i64, i64)> {
+    let mut out = Vec::new();
+    let mut at = first;
+    for &(from, to) in removed {
+        let (from, to) = (
+            i64::try_from(from).unwrap_or(i64::MAX),
+            i64::try_from(to).unwrap_or(i64::MAX),
+        );
+        if to < at || at > last {
+            continue;
+        }
+        if from > last {
+            break;
+        }
+        if from > at {
+            out.push((at, from - 1));
+        }
+        at = at.max(to.saturating_add(1));
+    }
+    if at <= last {
+        out.push((at, last));
+    }
+    out
+}
+
+/// How many positions strictly between `after` and `before` `removed`
+/// covers.
+fn removed_between(after: i64, before: i64, removed: &[(u64, u64)]) -> u64 {
+    removed
+        .iter()
+        .map(|&(from, to)| {
+            let from = i64::try_from(from).unwrap_or(i64::MAX).max(after + 1);
+            let to = i64::try_from(to).unwrap_or(i64::MAX).min(before - 1);
+            u64::try_from(to - from + 1).unwrap_or(0)
+        })
+        .sum()
 }
 
 fn artifacts(

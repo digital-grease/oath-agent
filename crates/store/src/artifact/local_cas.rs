@@ -208,6 +208,18 @@ pub trait ArtifactStore: std::fmt::Debug + Send + Sync {
     /// Returns [`crate::StoreError::NotFound`] if there is no such artifact,
     /// and [`crate::StoreError::InvalidTransition`] if anything references it.
     fn delete(&self, artifact_id: ArtifactId) -> StoreResult<()>;
+
+    /// Unlink the blobs a session's deletion removed artifacts from, each
+    /// once no available artifact shares it, and record the work done. Run
+    /// right after a deletion commits and, for one a stopped host left, at the
+    /// next start; work already done is done again harmlessly. Returns how many
+    /// blobs were unlinked.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::StoreError::Io`] if a blob cannot be removed, which
+    /// leaves its work for the next run.
+    fn finish_deletions(&self) -> StoreResult<usize>;
 }
 
 /// A content-addressed store rooted at a directory.
@@ -695,5 +707,31 @@ impl ArtifactStore for LocalCasArtifactStore {
         }
         drop(connection);
         Ok(())
+    }
+
+    fn finish_deletions(&self) -> StoreResult<usize> {
+        // Under the writer lock throughout, as `delete` unlinks: a `put` of
+        // the same content cannot decide to reuse a blob about to go, and
+        // one that already did shares it, which keeps it.
+        let mut connection = self.db.writer();
+        let keys = crate::deletion::pending_blobs(&connection)?;
+        let mut unlinked = 0;
+        for key in &keys {
+            let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            if available_sharers(&tx, key)? == 0 {
+                let path = self.blob_path(key);
+                if path.exists() {
+                    std::fs::remove_file(&path).map_err(|e| StoreError::io(path.display(), e))?;
+                    unlinked += 1;
+                }
+            }
+            tx.execute(
+                "DELETE FROM session_deletion_work WHERE kind = 'BLOB' AND subject = ?1",
+                [key],
+            )?;
+            tx.commit()?;
+        }
+        drop(connection);
+        Ok(unlinked)
     }
 }

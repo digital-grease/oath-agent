@@ -108,6 +108,20 @@ pub enum Recorded {
     Already,
 }
 
+/// A draft made from a session's findings, as forgetting the session reads
+/// it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DraftDrawing {
+    /// The draft.
+    pub draft_id: String,
+    /// Its findings that are the session's, which it loses.
+    pub lost: Vec<String>,
+    /// Its findings that are other sessions', which it keeps.
+    pub kept: Vec<String>,
+    /// The person's decision on it, if they made one.
+    pub decision: Option<oath_core::mining::DraftDecision>,
+}
+
 /// The evaluation store.
 #[derive(Debug)]
 pub struct EvalStore {
@@ -1566,6 +1580,121 @@ impl EvalStore {
             };
             out.push((draft, decision));
         }
+        Ok(out)
+    }
+
+    /// How many mining findings were made in `session_id`.
+    ///
+    /// # Errors
+    ///
+    /// Returns the store's error.
+    pub fn findings_of_session(&self, session_id: &str) -> StoreResult<u64> {
+        let found: i64 = self.reader()?.query_row(
+            "SELECT COUNT(*) FROM mining_findings WHERE session_id = ?1",
+            [session_id],
+            |row| row.get(0),
+        )?;
+        u64_from_sql("mining_findings", "count", found)
+    }
+
+    /// Each draft made from any finding of `session_id`, with the findings
+    /// it was made from and whether the person accepted it: what forgetting
+    /// the session changes, read whole.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::CorruptRow`] if a stored value cannot be decoded.
+    pub fn drafts_drawing_on(&self, session_id: &str) -> StoreResult<Vec<DraftDrawing>> {
+        const TABLE: &str = "case_drafts";
+        let connection = self.reader()?;
+        let mut statement = connection.prepare(
+            "SELECT d.draft_id, d.finding_ids, x.decision FROM case_drafts d
+             LEFT JOIN draft_decisions x ON x.draft_id = d.draft_id
+             WHERE EXISTS (SELECT 1 FROM json_each(d.finding_ids) j, mining_findings f
+                           WHERE f.finding_id = j.value AND f.session_id = ?1)
+             ORDER BY d.created_at, d.draft_id",
+        )?;
+        let mut rows = statement.query([session_id])?;
+        let ours: BTreeSet<String> = {
+            let mut found = connection
+                .prepare("SELECT finding_id FROM mining_findings WHERE session_id = ?1")?;
+            found
+                .query_map([session_id], |row| row.get::<_, String>(0))?
+                .collect::<Result<_, _>>()?
+        };
+        let mut out = Vec::new();
+        while let Some(row) = rows.next()? {
+            let finding_ids: Vec<String> =
+                json_from_sql(TABLE, "finding_ids", &column::<String>(row, 1)?)?;
+            let decision = column::<Option<String>>(row, 2)?
+                .map(|raw| enum_from_sql("draft_decisions", "decision", &raw))
+                .transpose()?;
+            let (lost, kept): (Vec<String>, Vec<String>) =
+                finding_ids.into_iter().partition(|f| ours.contains(f));
+            out.push(DraftDrawing {
+                draft_id: column(row, 0)?,
+                lost,
+                kept,
+                decision,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Remove what the evaluation store holds of `session_id`: its mining
+    /// findings, and each draft made from them alone with the person's
+    /// decision on it; a draft whose other findings remain keeps them and
+    /// loses its. A case the person accepted from a removed draft is kept, and
+    /// counted. In one transaction, and idempotent: a session forgotten already
+    /// has nothing left to remove. The draft's files are the caller's, removed
+    /// first.
+    ///
+    /// # Errors
+    ///
+    /// Returns the store's error; then nothing is removed.
+    pub fn forget_session(
+        &self,
+        session_id: &str,
+    ) -> StoreResult<oath_core::mining::EvaluationForgotten> {
+        let drawing = self.drafts_drawing_on(session_id)?;
+        let mut out = oath_core::mining::EvaluationForgotten::default();
+        let mut writer = self.db.writer();
+        let tx = writer.transaction()?;
+        // A draft goes before its decision, which may go only once the draft
+        // has; the reference between them is checked at the commit.
+        tx.pragma_update(None, "defer_foreign_keys", "ON")?;
+        out.findings = u64::try_from(tx.execute(
+            "DELETE FROM mining_findings WHERE session_id = ?1",
+            [session_id],
+        )?)
+        .unwrap_or(u64::MAX);
+        for draft in &drawing {
+            if draft.kept.is_empty() {
+                // Its findings are gone, so it may go, then its decision.
+                tx.execute(
+                    "DELETE FROM case_drafts WHERE draft_id = ?1",
+                    [&draft.draft_id],
+                )?;
+                tx.execute(
+                    "DELETE FROM draft_decisions WHERE draft_id = ?1",
+                    [&draft.draft_id],
+                )?;
+                out.drafts_removed += 1;
+                if draft.decision == Some(oath_core::mining::DraftDecision::Accepted) {
+                    out.cases_kept += 1;
+                }
+            } else {
+                tx.execute(
+                    "UPDATE case_drafts SET finding_ids = ?1 WHERE draft_id = ?2",
+                    params![
+                        json_to_sql("case_drafts", "finding_ids", &draft.kept)?,
+                        draft.draft_id
+                    ],
+                )?;
+                out.drafts_kept += 1;
+            }
+        }
+        tx.commit()?;
         Ok(out)
     }
 

@@ -9,7 +9,9 @@
 //! 4. kernels, then the supervisor's processes, ended lost, then the
 //!    runtime plugins' runs they served stopped, with their grants;
 //! 5. route leases ended;
-//! 6. memory's unwritten records written and its purges finished;
+//! 6. memory's unwritten records written and its purges finished, and a
+//!    session's deletion finished: its artifacts' content and its
+//!    evaluation copies;
 //! 7. children left in flight ended lost;
 //! 8. every turn still `RUNNING` ended `INTERRUPTED`;
 //! 9. every unsettled operation settled from what the earlier steps left;
@@ -221,6 +223,11 @@ impl HostRecovery {
             self.cause.id()?;
         }
         self.counts.memory_records_written = count(written);
+        // A session's deletion that a stopped host committed and did not
+        // finish: its artifacts' content and its evaluation copies, finished as
+        // a forget's purge is. Neither is a canonical change, so neither is a
+        // change recovery records.
+        crate::session::finish_deletions(&self.db, self.artifacts.as_ref(), state_dir);
         Ok(())
     }
 

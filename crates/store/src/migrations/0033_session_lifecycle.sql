@@ -69,3 +69,18 @@ CREATE TABLE session_deletions (
     removed_ranges  TEXT NOT NULL CHECK (
                         json_valid(removed_ranges) AND json_type(removed_ranges) = 'array')
 ) STRICT;
+
+-- What a deletion leaves to finish after its commit: the content of each
+-- artifact it removed, unlinked once no available artifact shares the blob, and
+-- the evaluation store's copies of the session, which is another database and
+-- cannot share the commit. Written in the deletion's commit, done at once, and
+-- done at the next start by a host that stopped first; a row goes when its work
+-- is done, so a finished deletion leaves none. `subject` is a blob's storage
+-- key, and empty for the evaluation store's work.
+CREATE TABLE session_deletion_work (
+    session_id  TEXT NOT NULL REFERENCES session_deletions(session_id),
+    kind        TEXT NOT NULL CHECK (kind IN ('BLOB', 'EVALUATION')),
+    subject     TEXT NOT NULL DEFAULT '',
+    CHECK ((kind = 'BLOB') = (subject <> '')),
+    PRIMARY KEY (session_id, kind, subject)
+) STRICT;

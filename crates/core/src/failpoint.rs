@@ -117,6 +117,10 @@ pub const POINTS: &[(&str, &str)] = &[
         "a promotion's file written, its promotion not recorded",
     ),
     (
+        "session.deleted",
+        "a session's deletion committed, its artifacts' content not yet removed",
+    ),
+    (
         "drafts.case_saved",
         "an accepted draft's case kept, its acceptance not recorded",
     ),

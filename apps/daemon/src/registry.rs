@@ -254,6 +254,16 @@ impl SessionRegistry {
             .remove(&session_id)
     }
 
+    /// Forget a deleted session: its worker retired and its generation's
+    /// count dropped, since it will never have another.
+    pub fn forget(&self, session_id: SessionId) {
+        self.retire(session_id);
+        self.generations
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&session_id);
+    }
+
     /// Every live worker.
     #[must_use]
     pub fn live(&self) -> Vec<Arc<SessionWorker>> {
@@ -279,6 +289,21 @@ mod tests {
 
     fn registry() -> SessionRegistry {
         SessionRegistry::new(Arc::new(FixedClock::frozen(Timestamp::UNIX_EPOCH)))
+    }
+
+    // A deleted session is forgotten whole, its worker and the count of its
+    // generations, since it has no more.
+    #[test]
+    fn a_deleted_session_is_forgotten_whole() {
+        let registry = registry();
+        let session = SessionId::generate();
+        let worker = registry.worker_for(session);
+        registry.release(session);
+        drop(worker);
+        let _held = registry.worker_for(session);
+        registry.forget(session);
+        assert!(registry.running(session).is_none());
+        assert!(registry.generations.lock().unwrap().get(&session).is_none());
     }
 
     #[test]

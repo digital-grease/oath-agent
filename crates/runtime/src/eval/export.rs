@@ -242,6 +242,21 @@ fn metadata_view(bundle: &TraceBundle) -> TraceBundle {
 }
 
 impl ExportDirectory {
+    /// The person's evaluation directory at `root`, if it holds a store,
+    /// opened as mining opens it; `None` when it holds none, creating
+    /// nothing: what a session's deletion forgets in, which must not make
+    /// an evaluation store where there was none.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::open`].
+    pub fn existing(root: &Path) -> Result<Option<Self>, EvalError> {
+        if !root.join(oath_store::eval::EVAL_DATABASE_FILE).exists() {
+            return Ok(None);
+        }
+        Self::open(root, ExportPurpose::UserRequested).map(Some)
+    }
+
     /// Open (creating if absent) an export directory at `root`, kept for
     /// `purpose`.
     ///
@@ -1197,6 +1212,112 @@ impl ExportDirectory {
             return Err(EvalError::NotFound);
         }
         std::fs::remove_dir_all(&dir).map_err(|e| io(&dir, e))
+    }
+
+    /// Forget what the evaluation store holds of `session_id`: its mining
+    /// findings, each draft made from them alone with its file and the
+    /// person's decision on it, and the mining lab of every draft that read
+    /// them; a draft whose other findings remain keeps them, its file
+    /// rewritten without the session's, its exemplar one of its own, and
+    /// the eval agent's account, which may describe the session, removed. A
+    /// case the person accepted from a removed draft is theirs, and kept.
+    ///
+    /// What `oath eval forget --session` does, and a session's deletion
+    /// does after it commits. The files go first and the store's rows last,
+    /// so a run stopped between them is finished by running it again: the
+    /// rows still say which drafts the session reached.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EvalError::Io`] or [`EvalError::Encoding`] if a file cannot
+    /// be removed or rewritten, and [`EvalError::Store`] if the store
+    /// cannot; what is left is finished by running it again.
+    pub fn forget_session(
+        &self,
+        session_id: oath_core::ids::SessionId,
+    ) -> Result<oath_core::mining::EvaluationForgotten, EvalError> {
+        let session = session_id.to_string();
+        let mut labs = 0_u64;
+        for draft in self.index.drafts_drawing_on(&session)? {
+            let lab = self.root.join("mining").join(&draft.draft_id);
+            if lab.exists() {
+                std::fs::remove_dir_all(&lab).map_err(|e| io(&lab, e))?;
+                labs += 1;
+            }
+            let file = self
+                .root
+                .join("drafts")
+                .join(format!("{}.json", draft.draft_id));
+            if draft.kept.is_empty() {
+                match std::fs::remove_file(&file) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(io(&file, e)),
+                }
+                continue;
+            }
+            let mut body = match self.load_draft(&draft.draft_id) {
+                Ok(body) => body,
+                Err(EvalError::NotFound) => continue,
+                Err(other) => return Err(other),
+            };
+            body.findings.retain(|f| f.session_id != session);
+            if !body.findings.iter().any(|f| f.finding_id == body.exemplar) {
+                // The most telling finding left, as a skeleton chooses one.
+                body.exemplar = body
+                    .findings
+                    .iter()
+                    .max_by(|a, b| {
+                        a.count
+                            .cmp(&b.count)
+                            .then(a.recorded_at.cmp(&b.recorded_at))
+                    })
+                    .map(|f| f.finding_id.clone())
+                    .unwrap_or_default();
+            }
+            if body.summary.take().is_some() {
+                body.note = Some(
+                    "a session it was drafted from was deleted, and the eval agent's account, \
+                     which read it, was removed with it"
+                        .to_owned(),
+                );
+            }
+            self.save_draft(&body)?;
+        }
+        let mut forgotten = self.index.forget_session(&session)?;
+        forgotten.labs_removed = labs;
+        Ok(forgotten)
+    }
+
+    /// What [`Self::forget_session`] would remove, removing nothing: what a
+    /// deletion's preview says of the evaluation store.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EvalError::Store`] if the store cannot be read.
+    pub fn forgetting_session(
+        &self,
+        session_id: oath_core::ids::SessionId,
+    ) -> Result<oath_core::mining::EvaluationForgotten, EvalError> {
+        let session = session_id.to_string();
+        let mut out = oath_core::mining::EvaluationForgotten {
+            findings: self.index.findings_of_session(&session)?,
+            ..Default::default()
+        };
+        for draft in self.index.drafts_drawing_on(&session)? {
+            if self.root.join("mining").join(&draft.draft_id).exists() {
+                out.labs_removed += 1;
+            }
+            if draft.kept.is_empty() {
+                out.drafts_removed += 1;
+                if draft.decision == Some(oath_core::mining::DraftDecision::Accepted) {
+                    out.cases_kept += 1;
+                }
+            } else {
+                out.drafts_kept += 1;
+            }
+        }
+        Ok(out)
     }
 
     /// Keep a mining draft's body as a file beside the store, once. It holds

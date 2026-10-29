@@ -361,6 +361,7 @@ impl Method {
                 | Self::SessionArchive
                 | Self::SessionUnarchive
                 | Self::SessionFork
+                | Self::SessionDelete
                 | Self::TaskInspect
                 | Self::AgentInspect
                 | Self::AgentCancel
@@ -628,6 +629,218 @@ pub struct SessionForkResult {
     /// The cut: the position of the parent's last event the fork's history
     /// holds.
     pub fork_cursor: EventCursor,
+}
+
+/// Parameters for [`Method::SessionDelete`].
+///
+/// The person's act, irreversible: deletes the session's events, records,
+/// kernel saves, checkpoints, working memory and evaluation copies; an
+/// artifact only it references is removed, and a memory it was all the
+/// evidence of is forgotten, its identity kept, while any other memory loses
+/// its evidence. What is left is a tombstone naming the session, who deleted it
+/// and when. Its folder and any change it published are never touched. Refused
+/// while a turn of it runs or waits, a process of it runs, an effect of it is
+/// in flight, or a session forked from it exists. Without `confirm`, nothing is
+/// removed and the result says what would be.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct SessionDeleteParams {
+    /// Which session.
+    pub session_id: SessionId,
+    /// Delete it: absent or `false` asks only what deleting it would remove,
+    /// so a request must say it means it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub confirm: bool,
+}
+
+/// Result of [`Method::SessionDelete`]: what was removed and kept, and why,
+/// and nothing the session held.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct SessionDeleteResult {
+    /// The session.
+    pub session_id: SessionId,
+    /// Whether it was deleted: `false` when the request did not confirm, and
+    /// nothing was removed.
+    pub deleted: bool,
+    /// What was removed, or would be, by kind.
+    pub removed: DeletionRemoved,
+    /// What was kept, and why.
+    pub kept: DeletionKept,
+    /// What left the host and cannot be recalled by it.
+    pub beyond_recall: DeletionBeyondRecall,
+    /// What the evaluation store removed, or would; absent when the host
+    /// keeps none, or it is left for the host's next start.
+    pub evaluation: Option<DeletionEvaluation>,
+}
+
+/// What a deletion removed, counted by kind.
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema,
+)]
+pub struct DeletionRemoved {
+    /// Events of its history.
+    pub events: u64,
+    /// Turns.
+    pub turns: u64,
+    /// Tasks, with their states and constraints.
+    pub tasks: u64,
+    /// Agents, the root and its children.
+    pub agents: u64,
+    /// Operations its agents journaled.
+    pub operations: u64,
+    /// Processes its agents started.
+    pub processes: u64,
+    /// Approvals asked of its person.
+    pub approvals: u64,
+    /// Capability grants its agents held.
+    pub grants: u64,
+    /// Budgets of the session, its tasks and agents.
+    pub budgets: u64,
+    /// Its children's workspace views.
+    pub workspace_views: u64,
+    /// Change sets of those views; a change published stays where it was published.
+    pub change_sets: u64,
+    /// Messages between its agents.
+    pub messages: u64,
+    /// Results its children and remote agents returned.
+    pub agent_results: u64,
+    /// Route leases.
+    pub route_leases: u64,
+    /// Model calls, with their context and routes.
+    pub model_calls: u64,
+    /// Context checkpoints.
+    pub context_checkpoints: u64,
+    /// Runtime checkpoints.
+    pub runtime_checkpoints: u64,
+    /// Python kernels.
+    pub kernels: u64,
+    /// Kernel saves.
+    pub kernel_saves: u64,
+    /// Working-memory notes.
+    pub working_memory: u64,
+    /// Questions its root put to its person.
+    pub person_questions: u64,
+    /// Memory proposals drawn from it.
+    pub memory_proposals: u64,
+    /// Memories forgotten, their identities kept, since it was all their evidence.
+    pub memories_forgotten: u64,
+    /// Evidence it gave memories that other evidence keeps.
+    pub memory_evidence: u64,
+    /// Tasks it sent remote agents.
+    pub remote_tasks: u64,
+    /// Extensions recorded for it alone.
+    pub extensions: u64,
+    /// Policy rules scoped to it or one of its tasks.
+    pub policy_rules: u64,
+    /// Artifacts nothing surviving references, content included.
+    pub artifacts: u64,
+}
+
+impl From<oath_core::session::DeletedRecords> for DeletionRemoved {
+    fn from(r: oath_core::session::DeletedRecords) -> Self {
+        Self {
+            events: r.events,
+            turns: r.turns,
+            tasks: r.tasks,
+            agents: r.agents,
+            operations: r.operations,
+            processes: r.processes,
+            approvals: r.approvals,
+            grants: r.grants,
+            budgets: r.budgets,
+            workspace_views: r.workspace_views,
+            change_sets: r.change_sets,
+            messages: r.messages,
+            agent_results: r.agent_results,
+            route_leases: r.route_leases,
+            model_calls: r.model_calls,
+            context_checkpoints: r.context_checkpoints,
+            runtime_checkpoints: r.runtime_checkpoints,
+            kernels: r.kernels,
+            kernel_saves: r.kernel_saves,
+            working_memory: r.working_memory,
+            person_questions: r.person_questions,
+            memory_proposals: r.memory_proposals,
+            memories_forgotten: r.memories_forgotten,
+            memory_evidence: r.memory_evidence,
+            remote_tasks: r.remote_tasks,
+            extensions: r.extensions,
+            policy_rules: r.policy_rules,
+            artifacts: r.artifacts,
+        }
+    }
+}
+
+/// What a deletion kept, and why.
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema,
+)]
+pub struct DeletionKept {
+    /// Artifacts surviving history also references, kept with their content.
+    pub artifacts_still_referenced: u64,
+    /// Memories that keep other evidence, having lost the session's.
+    pub memories_with_other_evidence: u64,
+    /// Standing policy rules the person made by answering one of its
+    /// approvals, kept as the person's policy.
+    pub policy_rules_from_its_approvals: u64,
+}
+
+impl From<oath_core::session::KeptRecords> for DeletionKept {
+    fn from(k: oath_core::session::KeptRecords) -> Self {
+        Self {
+            artifacts_still_referenced: k.artifacts_still_referenced,
+            memories_with_other_evidence: k.memories_with_other_evidence,
+            policy_rules_from_its_approvals: k.policy_rules_from_its_approvals,
+        }
+    }
+}
+
+/// What left the host, which it cannot recall.
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema,
+)]
+pub struct DeletionBeyondRecall {
+    /// Tasks it sent remote agents, which keep their own copy.
+    pub remote_tasks_sent: u64,
+    /// Telemetry deliveries whose destinations keep what was exported.
+    pub telemetry_deliveries: u64,
+}
+
+impl From<oath_core::session::BeyondRecall> for DeletionBeyondRecall {
+    fn from(b: oath_core::session::BeyondRecall) -> Self {
+        Self {
+            remote_tasks_sent: b.remote_tasks_sent,
+            telemetry_deliveries: b.telemetry_deliveries,
+        }
+    }
+}
+
+/// What the evaluation store removed of the session.
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema,
+)]
+pub struct DeletionEvaluation {
+    /// Mining findings removed.
+    pub findings: u64,
+    /// Drafts made from its findings alone, removed.
+    pub drafts_removed: u64,
+    /// Drafts whose other findings remain, kept without its.
+    pub drafts_kept: u64,
+    /// Cases the person accepted from a removed draft, kept.
+    pub cases_kept: u64,
+    /// Mining labs that read its findings, removed.
+    pub labs_removed: u64,
+}
+
+impl From<oath_core::mining::EvaluationForgotten> for DeletionEvaluation {
+    fn from(e: oath_core::mining::EvaluationForgotten) -> Self {
+        Self {
+            findings: e.findings,
+            drafts_removed: e.drafts_removed,
+            drafts_kept: e.drafts_kept,
+            cases_kept: e.cases_kept,
+            labs_removed: e.labs_removed,
+        }
+    }
 }
 
 /// Parameters for [`Method::TaskInspect`].
@@ -1689,6 +1902,9 @@ pub enum Request {
     /// See [`SessionForkParams`].
     #[serde(rename = "session.fork")]
     SessionFork(SessionForkParams),
+    /// See [`SessionDeleteParams`].
+    #[serde(rename = "session.delete")]
+    SessionDelete(SessionDeleteParams),
     /// See [`TaskInspectParams`].
     #[serde(rename = "task.inspect")]
     TaskInspect(TaskInspectParams),
@@ -1804,6 +2020,7 @@ impl Request {
             Self::SessionArchive(_) => Method::SessionArchive,
             Self::SessionUnarchive(_) => Method::SessionUnarchive,
             Self::SessionFork(_) => Method::SessionFork,
+            Self::SessionDelete(_) => Method::SessionDelete,
             Self::TaskInspect(_) => Method::TaskInspect,
             Self::ArtifactGet(_) => Method::ArtifactGet,
             Self::AgentInspect(_) => Method::AgentInspect,
@@ -1872,6 +2089,9 @@ impl Request {
                 // Forking reads the whole of a session's history into a new
                 // one, so it is the session's person's act too.
                 | Self::SessionFork(_)
+                // Deleting is the most final act on a session, and its
+                // person's alone.
+                | Self::SessionDelete(_)
                 | Self::SessionPinRoute(_)
                 | Self::SessionUnpinRoute(_)
                 | Self::MemoryRemember(_)
@@ -1932,6 +2152,9 @@ pub enum Response {
     /// See [`SessionForkResult`].
     #[serde(rename = "session.fork")]
     SessionFork(Box<SessionForkResult>),
+    /// See [`SessionDeleteResult`].
+    #[serde(rename = "session.delete")]
+    SessionDelete(Box<SessionDeleteResult>),
     /// See [`TaskInspectResult`].
     #[serde(rename = "task.inspect")]
     TaskInspect(TaskInspectResult),
@@ -2047,6 +2270,7 @@ impl Response {
             Self::SessionArchive(_) => Method::SessionArchive,
             Self::SessionUnarchive(_) => Method::SessionUnarchive,
             Self::SessionFork(_) => Method::SessionFork,
+            Self::SessionDelete(_) => Method::SessionDelete,
             Self::TaskInspect(_) => Method::TaskInspect,
             Self::ArtifactGet(_) => Method::ArtifactGet,
             Self::AgentInspect(_) => Method::AgentInspect,
@@ -2157,7 +2381,7 @@ mod tests {
         // The records unit declares these, and the units that build them give
         // them shapes. Until then a request for one is `NOT_IMPLEMENTED`, never
         // guessed at.
-        let method = Method::SessionDelete;
+        let method = Method::TraceInspect;
         assert!(Method::all().contains(&method));
         assert!(!method.has_typed_shape(), "{method:?}");
     }
@@ -2204,6 +2428,10 @@ mod tests {
             }),
             Request::SessionFork(SessionForkParams {
                 session_id: SessionId::generate(),
+            }),
+            Request::SessionDelete(SessionDeleteParams {
+                session_id: SessionId::generate(),
+                confirm: true,
             }),
             Request::QuestionAnswer(QuestionAnswerParams {
                 question_id: PersonQuestionId::generate(),

@@ -1727,8 +1727,10 @@ impl MemoryHost {
 
     /// Purge the body artifacts of `proposals`. A purge that fails is left
     /// for [`MemoryHost::finish_purges`] at the next start: the forget is
-    /// committed, and the words are cleared from every table already.
-    fn purge(&self, proposals: &[MemoryProposalId]) -> usize {
+    /// committed, and the words are cleared from every table already. A
+    /// session's deletion purges the bodies of the proposals it forgot
+    /// with a memory the same way.
+    pub(crate) fn purge(&self, proposals: &[MemoryProposalId]) -> usize {
         let Ok(reader) = self.db.reader() else {
             return 0;
         };

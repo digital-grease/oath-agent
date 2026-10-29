@@ -144,6 +144,114 @@ pub struct SessionDeletion {
     pub removed: Vec<GlobalSeqRange>,
 }
 
+/// What deleting a session removed, what it kept and why, and what no host
+/// can recall. Counts and identities only: nothing the session held.
+///
+/// A preview, made before the person confirms, counts the same things and
+/// removes nothing.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct SessionDeletionReport {
+    /// What was removed, by kind.
+    pub removed: DeletedRecords,
+    /// What was kept, and why each is kept.
+    pub kept: KeptRecords,
+    /// What left this host and cannot be recalled by it.
+    pub beyond_recall: BeyondRecall,
+}
+
+/// What a deletion removed, counted by kind. Each count is of rows, so a
+/// person reads how much of the store the session was.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct DeletedRecords {
+    /// Events of its history, the ledger positions the tombstone names.
+    pub events: u64,
+    /// Turns.
+    pub turns: u64,
+    /// Tasks, with their states and constraints.
+    pub tasks: u64,
+    /// Agents, the root and its children.
+    pub agents: u64,
+    /// Operations its agents journaled.
+    pub operations: u64,
+    /// Processes its agents started, a kernel's among them.
+    pub processes: u64,
+    /// Approvals asked of its person.
+    pub approvals: u64,
+    /// Capability grants its agents held.
+    pub grants: u64,
+    /// Budgets of the session, its tasks and agents.
+    pub budgets: u64,
+    /// Its children's workspace views.
+    pub workspace_views: u64,
+    /// Change sets of those views. A change already published stays in the
+    /// folder it was published to.
+    pub change_sets: u64,
+    /// Messages between its agents.
+    pub messages: u64,
+    /// Results its children and remote agents returned.
+    pub agent_results: u64,
+    /// Route leases.
+    pub route_leases: u64,
+    /// Model calls, with the context each was compiled from and the route
+    /// chosen for it.
+    pub model_calls: u64,
+    /// Context checkpoints.
+    pub context_checkpoints: u64,
+    /// Runtime checkpoints.
+    pub runtime_checkpoints: u64,
+    /// Python kernels.
+    pub kernels: u64,
+    /// Kernel saves.
+    pub kernel_saves: u64,
+    /// Working-memory notes.
+    pub working_memory: u64,
+    /// Questions its root put to its person.
+    pub person_questions: u64,
+    /// Memory proposals drawn from it, with the questions about their scope.
+    pub memory_proposals: u64,
+    /// Memories forgotten, their words purged and their identities kept,
+    /// because the session was all their evidence.
+    pub memories_forgotten: u64,
+    /// Evidence the session gave memories that other evidence keeps.
+    pub memory_evidence: u64,
+    /// Tasks it sent remote agents.
+    pub remote_tasks: u64,
+    /// Extensions recorded for it alone, such as an editor's servers.
+    pub extensions: u64,
+    /// Policy rules scoped to the session or one of its tasks.
+    pub policy_rules: u64,
+    /// Artifacts nothing surviving references, their records and their
+    /// content.
+    pub artifacts: u64,
+}
+
+/// What a deletion kept, and why each is kept.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct KeptRecords {
+    /// Artifacts the session referenced that surviving history also
+    /// references, kept with their content.
+    pub artifacts_still_referenced: u64,
+    /// Memories that lost the session's evidence and keep other evidence.
+    pub memories_with_other_evidence: u64,
+    /// Standing policy rules the person made by answering one of its
+    /// approvals: the person's policy, kept, no longer naming the approval.
+    pub policy_rules_from_its_approvals: u64,
+}
+
+/// What left the host and cannot be recalled by it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct BeyondRecall {
+    /// Tasks the session sent remote agents, which keep their own copy.
+    pub remote_tasks_sent: u64,
+    /// Telemetry deliveries whose watermark passed the session's first
+    /// event: their destinations keep what was exported to them.
+    pub telemetry_deliveries: u64,
+}
+
 /// Where a [`PersonQuestion`] is. Closed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]

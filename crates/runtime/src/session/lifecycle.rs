@@ -51,7 +51,7 @@ impl InProcessSessionRuntime {
     }
 
     /// The session, if it is `by`'s to `act` on.
-    fn persons_session(
+    pub(super) fn persons_session(
         &self,
         by: PrincipalId,
         session_id: SessionId,

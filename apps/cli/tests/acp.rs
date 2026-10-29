@@ -980,3 +980,62 @@ async fn an_editors_servers_are_offered_and_the_person_told_what_became_of_each(
     editor.close().await;
     host.stop().await;
 }
+
+// An editor's `session/delete` archives the session, since deleting is
+// irreversible and an editor's request does not ask the person to say they mean
+// it: it is offered, the session leaves the editor's list, and the person still
+// holds it, archived, everything it recorded kept.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_editors_delete_archives_the_session() {
+    let host = Host::start(&answers(&["first answer"])).await;
+    let folder = host.folder("archived", false).await;
+    let mut editor = Editor::start(&host.endpoint);
+    let initialized = editor.initialize().await;
+    assert_eq!(
+        initialized["agentCapabilities"]["sessionCapabilities"]["delete"],
+        json!({})
+    );
+    let session = editor.open(&folder).await;
+    editor
+        .call(
+            "session/prompt",
+            json!({ "sessionId": session, "prompt": [{ "type": "text", "text": "hello" }] }),
+            &mut Vec::new(),
+        )
+        .await
+        .unwrap();
+    editor
+        .call(
+            "session/delete",
+            json!({ "sessionId": session }),
+            &mut Vec::new(),
+        )
+        .await
+        .expect("deleted, as an archive");
+    let listed = editor
+        .call("session/list", json!({ "cwd": folder }), &mut Vec::new())
+        .await
+        .unwrap();
+    assert_eq!(listed["sessions"], json!([]));
+    editor.close().await;
+
+    let (person, _events) = host.person().await;
+    let session_id: oath_core::ids::SessionId = session.parse().unwrap();
+    let attached = person
+        .call(Request::SessionAttach(
+            oath_protocol::command::SessionAttachParams {
+                session_id,
+                cursor: None,
+            },
+        ))
+        .await
+        .expect("the session is still there");
+    match attached {
+        oath_protocol::command::Response::SessionAttach(result) => assert_eq!(
+            result.snapshot.session.status,
+            oath_protocol::dto::SessionState::Archived
+        ),
+        other => panic!("{other:?}"),
+    }
+    host.stop().await;
+}

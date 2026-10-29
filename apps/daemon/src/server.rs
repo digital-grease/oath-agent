@@ -1484,6 +1484,52 @@ impl Daemon {
                 ))
             }
 
+            Request::SessionDelete(oath_protocol::command::SessionDeleteParams {
+                session_id,
+                confirm,
+            }) => {
+                let by = identified(connection.principal)?;
+                if session_repo::get(&self.db.reader()?, session_id)?.is_none() {
+                    return Err(DaemonError::SessionNotFound(session_id));
+                }
+                // Refused while the session is doing anything, as an archive
+                // is; then through its worker, so no turn of it starts while it
+                // is deleted.
+                if self.registry.running(session_id).is_some() {
+                    return Err(DaemonError::Runtime(oath_runtime::RuntimeError::Refused(
+                        "the session is busy, with a turn or its memory; delete it once it is \
+                         idle"
+                            .to_owned(),
+                    )));
+                }
+                let worker = self.registry.worker_for(session_id);
+                let runtime = Arc::clone(&self.runtime);
+                let deleted = worker
+                    .run_turn(Cancellation::new(), |cancellation| async move {
+                        runtime.delete(by, session_id, confirm, cancellation).await
+                    })
+                    .await;
+                self.registry.release(session_id);
+                let deleted = deleted?;
+                // Gone: nothing of this daemon holds it any more.
+                if deleted.deleted {
+                    self.registry.forget(session_id);
+                }
+                Ok((
+                    Response::SessionDelete(Box::new(
+                        oath_protocol::command::SessionDeleteResult {
+                            session_id,
+                            deleted: deleted.deleted,
+                            removed: deleted.report.removed.into(),
+                            kept: deleted.report.kept.into(),
+                            beyond_recall: deleted.report.beyond_recall.into(),
+                            evaluation: deleted.evaluation.map(Into::into),
+                        },
+                    )),
+                    None,
+                ))
+            }
+
             Request::QuestionAnswer(oath_protocol::command::QuestionAnswerParams {
                 question_id,
                 answer,
@@ -2239,6 +2285,19 @@ impl Daemon {
                 },
                 event = bus.recv() => match event {
                     Ok(envelope) => {
+                        // A session's deletion is recorded on the system
+                        // stream, for no session, since the session's own
+                        // events are gone; a client attached to it is told,
+                        // and let go of it.
+                        if let DomainEvent::SessionDeleted(deleted) = &envelope.payload {
+                            if attached.remove(&deleted.session_id).is_some()
+                                && let Some(mut frame) = frame_for(&envelope)
+                            {
+                                frame.session_id = Some(deleted.session_id);
+                                connection.send_frame(&frame).await;
+                            }
+                            continue;
+                        }
                         let Some(session_id) = envelope.session_id else {
                             // Which non-session events a client receives is a
                             // subscription and authorization question leaves

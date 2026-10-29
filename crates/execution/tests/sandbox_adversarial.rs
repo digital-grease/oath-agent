@@ -1090,6 +1090,9 @@ impl ArtifactStore for FullDisk {
     fn delete(&self, id: oath_core::ids::ArtifactId) -> oath_store::StoreResult<()> {
         self.0.delete(id)
     }
+    fn finish_deletions(&self) -> oath_store::StoreResult<usize> {
+        self.0.finish_deletions()
+    }
 }
 
 #[test]

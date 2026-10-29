@@ -19,5 +19,6 @@ mod plugin_daemon;
 mod profile_commands;
 mod proposal_commands;
 mod remote_agents;
+mod session_delete_commands;
 mod session_lifecycle_commands;
 mod vertical_slice;

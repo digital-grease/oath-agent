@@ -51,6 +51,7 @@ mod python_execution;
 mod remote_delegation;
 mod root_grants;
 mod session_checkpoints;
+mod session_delete;
 mod session_fork;
 mod session_pause_archive;
 mod session_waits;

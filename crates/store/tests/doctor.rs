@@ -132,8 +132,9 @@ fn a_healthy_store_has_no_findings_and_the_checks_record_nothing() {
     );
 }
 
-// No build deletes an event, so any gap is a finding, and one is never
-// repaired, since repairing it would invent history.
+// A gap no session's deletion accounts for is a finding, and one is never
+// repaired, since repairing it would invent history (a deletion's own are
+// `session_deletion`'s).
 #[test]
 fn a_gap_in_the_ledger_or_a_stream_is_a_defect_never_repaired() {
     let h = Harness::new();

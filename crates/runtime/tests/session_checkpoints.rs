@@ -148,6 +148,9 @@ impl ArtifactStore for RefusesDurableJson {
     fn delete(&self, artifact_id: oath_core::ids::ArtifactId) -> StoreResult<()> {
         self.inner.delete(artifact_id)
     }
+    fn finish_deletions(&self) -> StoreResult<usize> {
+        self.inner.finish_deletions()
+    }
 }
 
 struct Lab {

@@ -196,6 +196,23 @@
       ]
     },
     {
+      "description": "See [`SessionDeleteResult`].",
+      "type": "object",
+      "properties": {
+        "method": {
+          "type": "string",
+          "const": "session.delete"
+        },
+        "result": {
+          "$ref": "#/$defs/SessionDeleteResult"
+        }
+      },
+      "required": [
+        "method",
+        "result"
+      ]
+    },
+    {
       "description": "See [`TaskInspectResult`].",
       "type": "object",
       "properties": {
@@ -2136,6 +2153,348 @@
         "root_task",
         "forked_from_task_id",
         "fork_cursor"
+      ]
+    },
+    "SessionDeleteResult": {
+      "description": "Result of [`Method::SessionDelete`]: what was removed and kept, and why,\nand nothing the session held.",
+      "type": "object",
+      "properties": {
+        "session_id": {
+          "description": "The session.",
+          "$ref": "#/$defs/SessionId"
+        },
+        "deleted": {
+          "description": "Whether it was deleted: `false` when the request did not confirm, and\nnothing was removed.",
+          "type": "boolean"
+        },
+        "removed": {
+          "description": "What was removed, or would be, by kind.",
+          "$ref": "#/$defs/DeletionRemoved"
+        },
+        "kept": {
+          "description": "What was kept, and why.",
+          "$ref": "#/$defs/DeletionKept"
+        },
+        "beyond_recall": {
+          "description": "What left the host and cannot be recalled by it.",
+          "$ref": "#/$defs/DeletionBeyondRecall"
+        },
+        "evaluation": {
+          "description": "What the evaluation store removed, or would; absent when the host\nkeeps none, or it is left for the host's next start.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/DeletionEvaluation"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "session_id",
+        "deleted",
+        "removed",
+        "kept",
+        "beyond_recall"
+      ]
+    },
+    "DeletionRemoved": {
+      "description": "What a deletion removed, counted by kind.",
+      "type": "object",
+      "properties": {
+        "events": {
+          "description": "Events of its history.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "turns": {
+          "description": "Turns.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "tasks": {
+          "description": "Tasks, with their states and constraints.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "agents": {
+          "description": "Agents, the root and its children.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "operations": {
+          "description": "Operations its agents journaled.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "processes": {
+          "description": "Processes its agents started.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "approvals": {
+          "description": "Approvals asked of its person.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "grants": {
+          "description": "Capability grants its agents held.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "budgets": {
+          "description": "Budgets of the session, its tasks and agents.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "workspace_views": {
+          "description": "Its children's workspace views.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "change_sets": {
+          "description": "Change sets of those views; a change published stays where it was published.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "messages": {
+          "description": "Messages between its agents.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "agent_results": {
+          "description": "Results its children and remote agents returned.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "route_leases": {
+          "description": "Route leases.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "model_calls": {
+          "description": "Model calls, with their context and routes.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "context_checkpoints": {
+          "description": "Context checkpoints.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "runtime_checkpoints": {
+          "description": "Runtime checkpoints.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "kernels": {
+          "description": "Python kernels.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "kernel_saves": {
+          "description": "Kernel saves.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "working_memory": {
+          "description": "Working-memory notes.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "person_questions": {
+          "description": "Questions its root put to its person.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "memory_proposals": {
+          "description": "Memory proposals drawn from it.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "memories_forgotten": {
+          "description": "Memories forgotten, their identities kept, since it was all their evidence.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "memory_evidence": {
+          "description": "Evidence it gave memories that other evidence keeps.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "remote_tasks": {
+          "description": "Tasks it sent remote agents.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "extensions": {
+          "description": "Extensions recorded for it alone.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "policy_rules": {
+          "description": "Policy rules scoped to it or one of its tasks.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "artifacts": {
+          "description": "Artifacts nothing surviving references, content included.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "events",
+        "turns",
+        "tasks",
+        "agents",
+        "operations",
+        "processes",
+        "approvals",
+        "grants",
+        "budgets",
+        "workspace_views",
+        "change_sets",
+        "messages",
+        "agent_results",
+        "route_leases",
+        "model_calls",
+        "context_checkpoints",
+        "runtime_checkpoints",
+        "kernels",
+        "kernel_saves",
+        "working_memory",
+        "person_questions",
+        "memory_proposals",
+        "memories_forgotten",
+        "memory_evidence",
+        "remote_tasks",
+        "extensions",
+        "policy_rules",
+        "artifacts"
+      ]
+    },
+    "DeletionKept": {
+      "description": "What a deletion kept, and why.",
+      "type": "object",
+      "properties": {
+        "artifacts_still_referenced": {
+          "description": "Artifacts surviving history also references, kept with their content.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "memories_with_other_evidence": {
+          "description": "Memories that keep other evidence, having lost the session's.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "policy_rules_from_its_approvals": {
+          "description": "Standing policy rules the person made by answering one of its\napprovals, kept as the person's policy.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "artifacts_still_referenced",
+        "memories_with_other_evidence",
+        "policy_rules_from_its_approvals"
+      ]
+    },
+    "DeletionBeyondRecall": {
+      "description": "What left the host, which it cannot recall.",
+      "type": "object",
+      "properties": {
+        "remote_tasks_sent": {
+          "description": "Tasks it sent remote agents, which keep their own copy.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "telemetry_deliveries": {
+          "description": "Telemetry deliveries whose destinations keep what was exported.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "remote_tasks_sent",
+        "telemetry_deliveries"
+      ]
+    },
+    "DeletionEvaluation": {
+      "description": "What the evaluation store removed of the session.",
+      "type": "object",
+      "properties": {
+        "findings": {
+          "description": "Mining findings removed.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "drafts_removed": {
+          "description": "Drafts made from its findings alone, removed.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "drafts_kept": {
+          "description": "Drafts whose other findings remain, kept without its.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "cases_kept": {
+          "description": "Cases the person accepted from a removed draft, kept.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "labs_removed": {
+          "description": "Mining labs that read its findings, removed.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "findings",
+        "drafts_removed",
+        "drafts_kept",
+        "cases_kept",
+        "labs_removed"
       ]
     },
     "TaskInspectResult": {

@@ -788,7 +788,10 @@ fn an_artifact_named_only_by_the_payload_is_still_referenced() {
 fn the_ledger_offers_no_way_to_delete_or_rewrite_an_event() {
     // Rewind is a fork, not a deletion, and runtime components never silently
     // rewrite history. This is a compile-time assertion about the public
-    // surface: `EventStore` is read-only, and `EventWriter` only appends.
+    // surface: `EventStore` is read-only, and `EventWriter` only appends, but
+    // for the one explicit deletion of a whole session's history a person asks
+    // for, which leaves its tombstone (`EventWriter::delete_session`; tested in
+    // `session_deletion`).
     fn assert_read_only<T: EventStore>(_: &T) {}
     let h = Harness::new();
     let store = SqliteEventStore::from_writer(&h.writer);
