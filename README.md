@@ -20,7 +20,7 @@ Model        = replaceable reasoning engine
 
 ## Status
 
-**Of 14 complete.** An agent works one task in one workspace, end to end and
+**Of 15 complete.** An agent works one task in one workspace, end to end and
 durably, under capabilities and a Linux sandbox; a client reaches it over a
 socket without owning any of it; and a person answers its questions, trusts its
 workspaces and writes its policy, as the user the socket says they are. It
@@ -50,7 +50,10 @@ from what was recorded or said to be unknown; experiments switch a subsystem
 off or try one bounded change and are gated before a person promotes anything;
 an eval agent drafts cases from the failures that recur in a person's own
 sessions, reading only their metadata; and nothing it learns changes how it
-runs until that person adopts it.
+runs until that person adopts it. And a person who pays for ChatGPT signs in
+with that account and serves OpenAI deployments on their plan rather than per
+token, its tokens kept where only they can read them, and a plan's limit never
+quietly moving the work to a model billed per token.
 
 A milestone is complete only after two sweeps: an adversarial review whose
 findings survive independent refutation, and a documentation adherence check:
@@ -227,6 +230,22 @@ What works today:
 - production trace mining by the daemon over metadata, an eval agent drafting
   cases from what recurs within a monthly budget, the person accepting each
   one; and a narrow proposer whose one bounded change passes the same gates;
+- ChatGPT plan accounts: `oath model login` signs a person in through
+  OpenAI's Sign in with ChatGPT in their browser, registering a client of the
+  host's own for their account, checking the ID token against OpenAI's keys
+  and that plan use was allowed, and keeping the account in the host's state
+  directory where only their user can read it, its tokens in the keyring or a
+  protected file and in no record. A deployment bound to the account in
+  `credentials.toml` is served on the plan route, streamed, its tools offered
+  in a namespace and nothing stored at OpenAI, its usage recorded as the
+  plan's at no cost per token; access is renewed before it expires, by one
+  process at a time. A plan's usage limit pauses it and tells the person
+  where to manage usage, and the work falls back only to another plan or to a
+  deployment that costs nothing, never to one billed per token; background
+  work uses a plan only when the person names it for that job. `oath model
+  logout` ends the session at OpenAI, `accounts` lists what is kept,
+  `catalog` names the models a plan offers, and `import` takes an account
+  signed in on another machine;
 - structured output for a task with a result schema: routes that can constrain
   output natively are preferred, others are used only where trusted policy
   permits fallback parsing, every value passes one host validation against JSON
@@ -235,7 +254,8 @@ What works today:
   validated before they touch either;
 - a deterministic scripted model implementing the provider-neutral inference
   contract, and three live adapters: the Anthropic Messages API, OpenAI's
-  Responses API with nothing stored at the provider, and any server speaking
+  Responses API with nothing stored at the provider, on a key or a ChatGPT
+  plan, and any server speaking
   the Chat Completions wire format, assumed to do nothing it is not declared
   or found to. The operator declares each model's limits, and a key is read
   from the Secret Service keyring or an environment variable by the host at
@@ -264,8 +284,10 @@ a session, and a file system shim for store faults; plugin interfaces other
 than the telemetry exporter, push notifications from a remote agent, and the
 editor's own file and terminal methods; measured capability scores a person
 adopts into routing, graph retrieval, and resuming an interrupted experiment;
-and learned retrieval, learned routing and automatic profile refinement, which
-places after the evaluation loop..
+learned retrieval, learned routing and automatic profile refinement, which
+places after the evaluation loop; and subscription accounts for Anthropic,
+exporting a ChatGPT account to another host, and signing in from an editor
+rather than a terminal..
 
 ## Building
 
@@ -304,10 +326,20 @@ a test build asks for, so `cargo test --workspace` skips it:
 $ cargo test -p oath-cli --features fault-injection --test fault_matrix
 ```
 
+Signing in to a ChatGPT account is tested against a fake issuer that only a
+test build can point the binary at:
+
+```console
+$ cargo test -p oath-cli --features test-issuer --test plan_accounts
+```
+
 `just check` runs everything CI runs.
 
 ## Milestone records
 
+- ChatGPT plan accounts: the sign-in client, the account store, renewal, the
+  plan route and its errors, routing's plan rules, the `oath model` account
+  commands, and what its sweep found.
 - The evaluation and optimization loop: the evaluation store, cases and the
   runner, metrics, ablation and controlled experiments, live reenactment and
   routing regret, the runtime benchmarks, profiles and the harness policy a

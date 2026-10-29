@@ -74,6 +74,8 @@ struct Lab {
     scripts: Cell<u64>,
     /// Capabilities a turn's command grants beside the defaults.
     allow: std::cell::RefCell<Vec<&'static str>>,
+    /// The fake ChatGPT issuer the binary is pointed at, if a row serves one.
+    issuer: std::cell::RefCell<Option<String>>,
 }
 
 impl Lab {
@@ -92,6 +94,7 @@ impl Lab {
             processes: Cell::new(0),
             scripts: Cell::new(0),
             allow: std::cell::RefCell::default(),
+            issuer: std::cell::RefCell::default(),
         }
     }
 
@@ -113,6 +116,9 @@ impl Lab {
             .arg(self.data())
             .env("XDG_CONFIG_HOME", self.dir.path().join("config"))
             .env("XDG_RUNTIME_DIR", self.dir.path().join("run"))
+            // Accounts are kept in the lab's own state directory, never the
+            // machine's.
+            .env("XDG_STATE_HOME", self.dir.path().join("state"))
             .env("OATH_ID_SEED", format!("{SEED}:{}", process * PER_PROCESS))
             .env("TRACKER_TOKEN", "token-for-the-fixture")
             .env_remove("OATH_FAILPOINT")
@@ -120,6 +126,9 @@ impl Lab {
             .args(arguments);
         if let Some(failpoint) = failpoint {
             command.env("OATH_FAILPOINT", failpoint);
+        }
+        if let Some(issuer) = self.issuer.borrow().as_ref() {
+            command.env("OATH_TEST_ISSUER", issuer);
         }
         command.output().expect("run oath")
     }
@@ -2816,6 +2825,65 @@ fn points_in(dir: &std::path::Path, found: &mut std::collections::BTreeSet<Strin
             }
         }
     }
+}
+
+// OpenAI's refresh errors: killed after the issuer rotated an account's refresh
+// token and before the account was written, the host kept the spent one; the
+// next use is refused by the issuer as a reused token, and the host ends the
+// session and says to sign in again, rather than retrying or looping through a
+// sign-in.
+#[test]
+fn a_renewal_killed_before_it_was_written_ends_the_session_and_says_so() {
+    use oath_runtime::accounts::testing::FakeIssuer;
+    let lab = Lab::new();
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let fake = std::sync::Arc::new(FakeIssuer::default());
+    let base = runtime.block_on(fake.serve());
+    *lab.issuer.borrow_mut() = Some(base.clone());
+    fake.state.lock().unwrap().current_refresh = Some("refresh-moved".into());
+    let moved = lab.dir.path().join("moved.json");
+    std::fs::write(
+        &moved,
+        json!({
+            "email": "person@example.com", "issuer": base, "subject": "user-test",
+            "client_id": "oaiapp_test", "access_token": "access-moved",
+            "refresh_token": "refresh-moved", "token_type": "Bearer", "expires_in": 3600,
+            "scopes": ["chatgpt.tokens.use.direct", "offline_access"],
+            // Saved long ago: its access has expired, so the next use renews.
+            "saved_at": "2020-01-01T00:00:00Z"
+        })
+        .to_string(),
+    )
+    .unwrap();
+    lab.succeed(&[
+        "model",
+        "import",
+        moved.to_str().unwrap(),
+        "--store",
+        "file",
+    ]);
+
+    lab.crash("account.renewed", &["model", "catalog"]);
+    assert_ne!(
+        fake.state.lock().unwrap().current_refresh.as_deref(),
+        Some("refresh-moved"),
+        "the issuer rotated it"
+    );
+
+    let after = lab.oath(&["model", "catalog"], None);
+    assert!(!after.status.success());
+    let said = String::from_utf8_lossy(&after.stderr);
+    assert!(
+        said.contains("oath model login --account chatgpt"),
+        "{said}"
+    );
+    assert!(lab.succeed(&["model", "accounts"]).contains("signed out"));
+    let renewals = fake
+        .sent()
+        .iter()
+        .filter(|s| s.body.contains("grant_type=refresh_token"))
+        .count();
+    assert_eq!(renewals, 2, "one renewal killed, one refused; no third");
 }
 
 // The list of points is the code's, and the matrix drives each.

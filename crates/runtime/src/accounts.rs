@@ -181,6 +181,9 @@ impl PlanAccount {
                 )));
             }
         };
+        // The issuer has rotated the refresh token; until the account is
+        // written, the one kept here is spent.
+        oath_core::failpoint!("account.renewed");
         if let Some(id_token) = &renewed.id_token {
             let identity = chatgpt::validate_id_token(
                 self.transport.as_ref(),

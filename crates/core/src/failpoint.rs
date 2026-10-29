@@ -28,6 +28,10 @@
 /// code and against its own rows).
 pub const POINTS: &[(&str, &str)] = &[
     (
+        "account.renewed",
+        "a plan's access renewed by the issuer, the account not yet written",
+    ),
+    (
         "turn.tool_requested",
         "a model's call recorded, nothing of it run",
     ),

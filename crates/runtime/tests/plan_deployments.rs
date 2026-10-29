@@ -490,3 +490,108 @@ fn background_work_uses_a_plan_only_when_named_for_it() {
     .expect("named for the job, it serves");
     assert_eq!(named.bound_micros, 0, "a plan costs the budget nothing");
 }
+
+// The state directory holding a person's accounts is the host's alone; no
+// session works in it, in a folder within it, or in one that holds it, so no
+// tool reads an account's tokens.
+#[tokio::test]
+async fn no_session_works_in_the_folder_that_holds_the_accounts() {
+    let lab = Lab::new();
+    lab.sign_in();
+    let (url, _) = server("/v1/responses", vec![(200, answered("x"))]).await;
+    lab.files(
+        &format!("{MODEL}{}", plan_deployment(&url, "")),
+        PLAN_BINDING,
+    );
+    let rt = lab
+        .try_runtime(lab.config(&url).with_accounts(lab.accounts.clone()))
+        .unwrap();
+    let state = lab.accounts.state().root().to_owned();
+    for folder in [state.clone(), state.join("accounts"), lab.dir.path().into()] {
+        let refused = rt
+            .create_session_in(
+                None,
+                oath_runtime::InitialTask::new("read the tokens"),
+                Some(folder.clone()),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            refused.to_string().contains("holds the host's"),
+            "{}: {refused}",
+            folder.display()
+        );
+    }
+    rt.create_session_in(
+        None,
+        oath_runtime::InitialTask::new("work"),
+        Some(lab.dir.path().join("work")),
+    )
+    .await
+    .unwrap();
+}
+
+/// Against the real plan route. Ignored by default.
+///
+/// Sign in first with `oath model login`, then run with
+/// `OATH_LIVE_CHATGPT_MODEL=<a model oath model catalog lists>
+/// cargo test -p oath-runtime --test integration
+/// plan_deployments::live -- --ignored`, naming another account than
+/// `chatgpt` in `OATH_LIVE_CHATGPT_ACCOUNT`. The account is read and renewed
+/// from the host's own state directory and keyring; this test never sees its
+/// tokens, and every call it makes is counted against the person's plan.
+#[tokio::test]
+#[ignore = "uses a person's ChatGPT plan; run by hand after `oath model login`"]
+async fn live_the_suite_concludes_on_a_chatgpt_plan() {
+    use oath_core::inference::{Modality, ModelConstraints, ProviderKind, ReasoningIntensity};
+    use oath_inference::openai::{OpenaiAdapter, OpenaiDeployment};
+
+    let model = std::env::var("OATH_LIVE_CHATGPT_MODEL")
+        .expect("set OATH_LIVE_CHATGPT_MODEL to a model the plan lists");
+    let account =
+        std::env::var("OATH_LIVE_CHATGPT_ACCOUNT").unwrap_or_else(|_| "chatgpt".to_owned());
+    let transport = oath_runtime::accounts::host_transport().unwrap();
+    let plan = oath_runtime::accounts::PlanAccount::new(
+        AccountStore::host().expect("the host's state directory"),
+        account,
+        Issuer::openai(),
+        Arc::clone(&transport),
+        Arc::new(oath_core::time::SystemClock),
+    );
+    let declared = ModelConstraints {
+        context_limit: 128_000,
+        output_limit: 4_096,
+        supported_modalities: vec![Modality::Text],
+        supported_reasoning: vec![ReasoningIntensity::Off],
+        supports_tools: true,
+        supports_structured_output: true,
+    };
+    let adapter = OpenaiAdapter::on_plan(
+        OpenaiDeployment {
+            model,
+            endpoint: oath_inference::chatgpt::RESPONSES_ENDPOINT.into(),
+            constraints: oath_inference::probe::probing_constraints(
+                &declared,
+                ProviderKind::Openai,
+            ),
+            binding: oath_inference::credential::CredentialBinding {
+                id: oath_core::ids::CredentialBindingId::generate(),
+                name: "chatgpt-plan".into(),
+                kind: oath_inference::credential::CredentialKind::Subscription,
+                provider: "openai".into(),
+                sources: Vec::new(),
+            },
+            timeout: std::time::Duration::from_secs(120),
+        },
+        Arc::new(plan),
+        transport,
+    );
+    let report = oath_inference::probe::run(&adapter, false)
+        .await
+        .expect("the live run concluded");
+    assert!(
+        report.checks.iter().any(|c| c.name == "basic" && c.passed),
+        "{:#?}",
+        report.checks
+    );
+}
