@@ -533,6 +533,79 @@ pub trait SandboxBackend: Send + Sync + std::fmt::Debug {
         let _ = child.start_kill();
         let _ = child.wait().await;
     }
+
+    /// End a sandbox whose child is being dropped without a stop: the task
+    /// supervising it was dropped, as when the async runtime it ran on stops
+    /// with its host.
+    ///
+    /// Synchronous, since it runs in a drop, and it may not leave anything in
+    /// the sandbox running: a sandbox never outlives the host that started
+    /// it. It need not wait for the sandbox to be gone, only make sure it
+    /// will be. The default kills the backend's process, which is enough for
+    /// a backend whose process is the whole sandbox; the child's own drop
+    /// kills it again and reaps it.
+    fn abandon(&self, child: &mut tokio::process::Child) {
+        let _ = child.start_kill();
+    }
+}
+
+/// A sandbox's launched child, which ends its sandbox if it is dropped
+/// unstopped.
+///
+/// The backend's child is spawned to be killed as it is dropped, but killing
+/// the backend's own process is not always enough to end the sandbox: a
+/// bubblewrap launcher killed while it is still building the sandbox leaves a
+/// namespace whose init has not yet asked to die with it, and that init goes
+/// on to run the command with nobody supervising it. A stop handles that
+/// ([`SandboxBackend::stop`]); this does the same for a child that is dropped
+/// instead, through [`SandboxBackend::abandon`], before the child's own drop
+/// kills and reaps the launcher.
+pub(crate) struct SandboxedChild {
+    child: tokio::process::Child,
+    backend: std::sync::Arc<dyn SandboxBackend>,
+}
+
+impl SandboxedChild {
+    /// `child`, launched by `backend`.
+    pub(crate) fn new(
+        child: tokio::process::Child,
+        backend: std::sync::Arc<dyn SandboxBackend>,
+    ) -> Self {
+        Self { child, backend }
+    }
+}
+
+impl std::fmt::Debug for SandboxedChild {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SandboxedChild")
+            .field("launcher_pid", &self.child.id())
+            .field("backend", &self.backend.kind())
+            .finish()
+    }
+}
+
+impl std::ops::Deref for SandboxedChild {
+    type Target = tokio::process::Child;
+
+    fn deref(&self) -> &Self::Target {
+        &self.child
+    }
+}
+
+impl std::ops::DerefMut for SandboxedChild {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.child
+    }
+}
+
+impl Drop for SandboxedChild {
+    fn drop(&mut self) {
+        // Exited and reaped, by a stop or on its own: nothing is left to end.
+        if matches!(self.child.try_wait(), Ok(Some(_))) {
+            return;
+        }
+        self.backend.abandon(&mut self.child);
+    }
 }
 
 #[cfg(test)]

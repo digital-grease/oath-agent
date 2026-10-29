@@ -46,8 +46,8 @@ use crate::capability::dispatch::DispatchMark;
 use crate::capability::{CapabilityContext, ResultPayload, classify};
 use crate::error::{CapabilityError, CapabilityResult};
 use crate::sandbox::{
-    ExtensionMount, HostBindings, ProcessSignal, SandboxBackend, SandboxRefusal, SystemLayout,
-    WorkspaceAccess, derive_spec,
+    ExtensionMount, HostBindings, ProcessSignal, SandboxBackend, SandboxRefusal, SandboxedChild,
+    SystemLayout, WorkspaceAccess, derive_spec,
 };
 
 /// The most of each stream held in memory.
@@ -264,10 +264,7 @@ impl ProcessSupervisor {
         self.dispatch(&mut launch, process_id)?;
 
         let began = Instant::now();
-        let mut child = match self
-            .backend
-            .spawn(&prepared, &launch.cwd, &launch.command, false)
-        {
+        let mut child = match self.spawn(&prepared, &launch.cwd, &launch.command, false) {
             Ok(child) => child,
             Err(error) => {
                 tracing::warn!(%error, "a registered process could not be launched");
@@ -309,10 +306,7 @@ impl ProcessSupervisor {
             )
             .await?;
         self.dispatch(&mut launch, process_id)?;
-        let child = match self
-            .backend
-            .spawn(&prepared, &launch.cwd, &launch.command, true)
-        {
+        let child = match self.spawn(&prepared, &launch.cwd, &launch.command, true) {
             Ok(child) => child,
             Err(error) => {
                 tracing::warn!(%error, "a registered process could not be launched");
@@ -359,10 +353,7 @@ impl ProcessSupervisor {
             )
             .await?;
         self.dispatch(&mut launch, process_id)?;
-        let child = match self
-            .backend
-            .spawn(&prepared, &launch.cwd, &launch.command, true)
-        {
+        let child = match self.spawn(&prepared, &launch.cwd, &launch.command, true) {
             Ok(child) => child,
             Err(error) => {
                 tracing::warn!(%error, "a registered kernel could not be launched");
@@ -528,10 +519,7 @@ impl ProcessSupervisor {
             instance_id,
             extension_id,
         };
-        let child = match self
-            .backend
-            .spawn(&prepared, &launch.cwd, &launch.command, true)
-        {
+        let child = match self.spawn(&prepared, &launch.cwd, &launch.command, true) {
             Ok(child) => child,
             Err(error) => {
                 tracing::warn!(%error, "a registered plugin could not be launched");
@@ -557,6 +545,21 @@ impl ProcessSupervisor {
             clock: Arc::clone(&self.clock),
             artifacts: Arc::clone(&self.artifacts),
         }))
+    }
+
+    /// Launch through the backend, holding the child so that dropping it
+    /// unstopped ends its sandbox: a sandbox never outlives the host that
+    /// started it.
+    fn spawn(
+        &self,
+        prepared: &crate::sandbox::PreparedSandbox,
+        cwd: &str,
+        command: &CommandLine,
+        stdin: bool,
+    ) -> std::io::Result<SandboxedChild> {
+        self.backend
+            .spawn(prepared, cwd, command, stdin)
+            .map(|child| SandboxedChild::new(child, Arc::clone(&self.backend)))
     }
 
     /// Mark a registered process's operation dispatched, before it is

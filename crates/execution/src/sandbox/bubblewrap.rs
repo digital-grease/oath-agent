@@ -28,7 +28,9 @@
 //!   supervisor's process can be reaped before it finishes, so
 //!   [`SandboxBackend::stop`] waits for the init itself to have exited, which
 //!   the kernel allows only once every other process in the namespace is
-//!   gone.
+//!   gone. A child dropped without a stop ends its sandbox the same way,
+//!   by killing the init ([`SandboxBackend::abandon`]), since the init asks
+//!   to die with its parent only once the sandbox is built.
 //! * **Descriptors:** a launch passes on only what the host process holds
 //!   without close-on-exec. Everything Rust opens is close-on-exec; what the
 //!   host *inherited* open is marked at its start, by the binary
@@ -59,6 +61,7 @@ use oath_core::sandbox::{
 
 use super::{
     ENVIRONMENT, HostBindings, PreparedSandbox, ProcessSignal, SandboxBackend, SandboxRefusal,
+    SandboxedChild,
 };
 
 /// Where bubblewrap is looked for.
@@ -299,22 +302,41 @@ impl BubblewrapBackend {
         &self,
         prepared: &PreparedSandbox,
     ) -> Result<(), (Option<std::io::ErrorKind>, String)> {
+        use tokio::io::AsyncReadExt as _;
         let mut command = self.command(prepared, "/", "true", &[]);
         command.stdout(Stdio::null()).stderr(Stdio::piped());
-        let child = command
-            .spawn()
-            .map_err(|e| (Some(e.kind()), e.to_string()))?;
-        match tokio::time::timeout(PREFLIGHT_TIMEOUT, child.wait_with_output()).await {
-            Err(_) => Err((None, "the launcher did not finish in time".to_owned())),
-            Ok(Err(e)) => Err((Some(e.kind()), e.to_string())),
-            Ok(Ok(output)) if output.status.success() => Ok(()),
-            Ok(Ok(output)) => Err((
+        // Held as a launched sandbox is, so a trial dropped half way, its
+        // caller's future dropped, ends what it launched.
+        let mut child = SandboxedChild::new(
+            command
+                .spawn()
+                .map_err(|e| (Some(e.kind()), e.to_string()))?,
+            std::sync::Arc::new(self.clone()),
+        );
+        let mut stderr_pipe = child.stderr.take();
+        let finished = tokio::time::timeout(PREFLIGHT_TIMEOUT, async {
+            let mut stderr = Vec::new();
+            let (waited, _) = tokio::join!(child.wait(), async {
+                if let Some(pipe) = stderr_pipe.as_mut() {
+                    let _ = pipe.read_to_end(&mut stderr).await;
+                }
+            });
+            (waited, stderr)
+        })
+        .await;
+        match finished {
+            Err(_) => {
+                // Ended as a stop ends a sandbox, not dropped: a launcher
+                // wedged while building the sandbox is the one a kill of its
+                // own process could leave running.
+                self.stop(&mut child).await;
+                Err((None, "the launcher did not finish in time".to_owned()))
+            }
+            Ok((Err(e), _)) => Err((Some(e.kind()), e.to_string())),
+            Ok((Ok(status), _)) if status.success() => Ok(()),
+            Ok((Ok(status), stderr)) => Err((
                 None,
-                format!(
-                    "{}: {}",
-                    output.status,
-                    String::from_utf8_lossy(&output.stderr).trim()
-                ),
+                format!("{status}: {}", String::from_utf8_lossy(&stderr).trim()),
             )),
         }
     }
@@ -457,6 +479,11 @@ impl SandboxBackend for BubblewrapBackend {
     async fn stop(&self, child: &mut tokio::process::Child) {
         stop_namespace(child).await;
     }
+
+    #[cfg(target_os = "linux")]
+    fn abandon(&self, child: &mut tokio::process::Child) {
+        abandon_namespace(child);
+    }
 }
 
 /// How long [`SandboxBackend::stop`] waits for the namespace to go before it
@@ -514,6 +541,46 @@ async fn stop_namespace(child: &mut tokio::process::Child) {
         tracing::warn!("a stopped sandbox did not end in {TEARDOWN_LIMIT:?}; killing its launcher");
         let _ = child.start_kill();
         let _ = child.wait().await;
+    }
+}
+
+/// End the sandbox of a child that is being dropped without a stop, by
+/// killing its PID namespace's init, as [`stop_namespace`] does, without
+/// waiting for the namespace to empty: the kernel finishes that on its own.
+///
+/// Leaving it to the child's own drop, which kills bubblewrap's outer process,
+/// is not enough. bubblewrap's init asks to die with its parent only in
+/// `do_init`, after it has built the whole sandbox, so a launcher killed in
+/// the milliseconds before that leaves an init nobody supervises, which goes
+/// on to run the command and outlives the host that started it. A host whose
+/// async runtime stops right after a launch drops its child in exactly that
+/// window.
+///
+/// Until the init exists nothing is killed, for the reason [`stop_namespace`]
+/// gives; this waits for it by polling, blocking the dropping thread for the
+/// millisecond or two bubblewrap takes to make the namespace.
+#[cfg(target_os = "linux")]
+fn abandon_namespace(child: &mut tokio::process::Child) {
+    let deadline = std::time::Instant::now() + TEARDOWN_LIMIT;
+    loop {
+        // Exited: it never made a namespace, or it has reaped the init.
+        if !matches!(child.try_wait(), Ok(None)) {
+            return;
+        }
+        if let Some(parent) = child.id()
+            && let Some(init) = namespace_init(parent)
+        {
+            let _ = rustix::process::pidfd_send_signal(&init, rustix::process::Signal::KILL);
+            return;
+        }
+        if std::time::Instant::now() >= deadline {
+            // The child's own drop kills its launcher.
+            tracing::warn!(
+                "a dropped sandbox made no namespace in {TEARDOWN_LIMIT:?}; killing its launcher"
+            );
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(1));
     }
 }
 
@@ -586,6 +653,97 @@ mod tests {
         assert!(namespace_init(std::process::id()).is_some());
         child.kill().unwrap();
         child.wait().unwrap();
+    }
+
+    /// Poll `probe` until it yields, for at most twenty seconds.
+    #[cfg(target_os = "linux")]
+    fn within_twenty_seconds<T>(mut probe: impl FnMut() -> Option<T>) -> Option<T> {
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        loop {
+            if let Some(found) = probe() {
+                return Some(found);
+            }
+            if std::time::Instant::now() >= deadline {
+                return None;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// Whether the process `pidfd` holds, `pid`, has exited: reaped, or a
+    /// zombie waiting to be.
+    #[cfg(target_os = "linux")]
+    fn has_exited(pidfd: &std::os::fd::OwnedFd, pid: u32) -> bool {
+        // `SIGCHLD` is ignored by default, so the probe changes nothing.
+        let reaped =
+            rustix::process::pidfd_send_signal(pidfd, rustix::process::Signal::CHILD).is_err();
+        let zombie = std::fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|line| {
+            line[line.rfind(')').unwrap_or(0) + 1..]
+                .split_whitespace()
+                .next()
+                == Some("Z")
+        });
+        reaped || zombie
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_sandbox_dropped_while_it_is_built_does_not_outlive_its_owner() {
+        // A sandbox never outlives the host that started it. bubblewrap's init
+        // asks to die with its parent only once it has built the sandbox, so a
+        // child dropped before then, as a host whose async runtime stops right
+        // after a launch drops it, used to leave an init that went on to run
+        // the command with nobody supervising it. The init is held in that
+        // window here, not raced for: `--file 0` has it copy standard input
+        // into the sandbox while it builds it, and standard input stays open
+        // until after the drop.
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let _entered = runtime.enter();
+        let layout = SystemLayout::discover();
+        let spec = derive_spec(WorkspaceAccess::Hidden, false, &layout);
+        let bindings = HostBindings {
+            workspace_root: PathBuf::from("/nonexistent"),
+            layout,
+            python_runtime: None,
+            extensions: Default::default(),
+        };
+        let backend = BubblewrapBackend::locate();
+        let mut prepared = runtime
+            .block_on(backend.prepare(&spec, &bindings))
+            .expect("this host builds sandboxes");
+        prepared
+            .options
+            .extend(["--tmpfs", "/held", "--file", "0", "/held/gate"].map(OsString::from));
+        let backend: std::sync::Arc<dyn SandboxBackend> = std::sync::Arc::new(backend);
+        let command = CommandLine {
+            program: "/bin/sh".into(),
+            args: vec!["-c".into(), "while true; do sleep 0.05; done".into()],
+        };
+        let mut child = SandboxedChild::new(
+            backend.spawn(&prepared, "/", &command, true).unwrap(),
+            std::sync::Arc::clone(&backend),
+        );
+        let gate = child.stdin.take().expect("standard input is piped");
+        let launcher = child.id().expect("the launcher is running");
+        let (init_pid, init) = within_twenty_seconds(|| {
+            let pid = child_of(launcher)?;
+            Some((pid, namespace_init(launcher)?))
+        })
+        .expect("bubblewrap made its namespace");
+
+        drop(child);
+        // An init that outlived the drop would now finish the sandbox and
+        // run the command.
+        drop(gate);
+        let ended = within_twenty_seconds(|| has_exited(&init, init_pid).then_some(())).is_some();
+        if !ended {
+            // Not left running by the test that found it.
+            let _ = rustix::process::pidfd_send_signal(&init, rustix::process::Signal::KILL);
+        }
+        assert!(ended, "the sandbox outlived the child that owned it");
     }
 
     fn bindings() -> HostBindings {

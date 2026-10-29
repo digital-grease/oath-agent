@@ -34,7 +34,7 @@ use oath_store::{Database, DeferredCause, EventWriter, StateMutation, StoreResul
 use tokio::io::AsyncWriteExt as _;
 
 use crate::capability::CapabilityContext;
-use crate::sandbox::{ProcessSignal, SandboxBackend};
+use crate::sandbox::{ProcessSignal, SandboxBackend, SandboxedChild};
 
 /// How many processes one session may have running at once.
 ///
@@ -277,7 +277,7 @@ pub(crate) struct Adoption {
     pub process_id: ProcessId,
     pub owner: ProcessOwner,
     pub program: String,
-    pub child: tokio::process::Child,
+    pub child: SandboxedChild,
     pub backend: Arc<dyn SandboxBackend>,
     pub writer: Arc<EventWriter>,
     pub clock: Arc<dyn Clock>,
@@ -852,11 +852,11 @@ async fn drain(pipe: Option<impl tokio::io::AsyncRead + Unpin>, stream: Arc<Mute
 /// Store a stream's retained bytes, if there are any. A failure to store is
 /// logged, not raised: the process has ended either way.
 /// Records a process's end if the task supervising it is dropped before it
-/// does: the async runtime it ran on stopped. The child is killed as it is
-/// dropped (the backend spawns it so), so the process is ended `CANCELLED`, as
-/// a host that stops ends its processes, with what its streams kept. Without
-/// this a process whose supervisor vanished stays `RUNNING` until the next host
-/// start calls it `LOST`, which is later and less true.
+/// does: the async runtime it ran on stopped. Its sandbox is ended as the
+/// child is dropped ([`SandboxedChild`]), so the process is ended `CANCELLED`, as
+/// a host that stops ends its processes, with what its streams kept. Without this
+/// a process whose supervisor vanished stays `RUNNING` until the next host start
+/// calls it `LOST`, which is later and less true.
 struct Abandoned {
     armed: Option<AbandonedEnd>,
 }

@@ -539,6 +539,103 @@ fn a_host_that_starts_records_what_its_predecessor_left_as_lost() {
     );
 }
 
+/// The host processes whose command line names `marker`: a sandbox's init,
+/// which carries its command's arguments, and the command.
+fn host_processes_naming(marker: &str) -> Vec<u32> {
+    std::fs::read_dir("/proc")
+        .unwrap()
+        .flatten()
+        .filter_map(|entry| {
+            let pid = entry.file_name().to_str()?.parse::<u32>().ok()?;
+            std::fs::read(entry.path().join("cmdline"))
+                .is_ok_and(|line| String::from_utf8_lossy(&line).contains(marker))
+                .then_some(pid)
+        })
+        .collect()
+}
+
+impl Lab {
+    /// Another host over the same store: a supervisor holding nothing, and
+    /// the process capability through it.
+    fn another_host(&self) -> LocalProcess {
+        let grants = EVERYTHING
+            .iter()
+            .map(|name| grant(&self.context, name, self.world.ids.next_id()))
+            .collect();
+        let supervisor = Arc::new(ProcessSupervisor::new(
+            Arc::new(BubblewrapBackend::locate()),
+            self.world.writer.clone(),
+            Arc::new(FixedClock::new(Timestamp::UNIX_EPOCH, 1_000_000)),
+            Arc::new(
+                LocalCasArtifactStore::open(
+                    self.world.dir.path().join("artifacts"),
+                    self.world.db.clone(),
+                    self.world.clock.clone(),
+                )
+                .unwrap(),
+            ),
+        ));
+        LocalProcess::new(
+            WorkspaceRoot::open(self.world.dir.path().join("workspace")).unwrap(),
+            Arc::new(self.world.broker(grants)),
+            supervisor,
+        )
+    }
+}
+
+#[test]
+fn a_host_whose_runtime_stops_as_it_starts_a_process_leaves_no_sandbox_running() {
+    // A sandbox never outlives the host that started it. A process started and
+    // then dropped with its async runtime, as
+    // `a_host_that_starts_records_what_its_predecessor_left_as_lost` drops one,
+    // had its sandbox ended by killing bubblewrap alone. Dropped while
+    // bubblewrap was still building the sandbox, before its init had asked to
+    // die with it, the init lived on with nobody supervising it, after the test
+    // and its host had gone, and went on to run the command. Here the drop is
+    // swept across the first milliseconds after a launch, and the host is
+    // checked after the command would have started.
+    let lab = Lab::with(EVERYTHING);
+    let marker = format!("{}.53", 7000 + std::process::id() % 1000);
+    for step in 0..60_u64 {
+        // A host of its own each time: a dropped host's processes still
+        // count against the session's bound on the supervisor that held them.
+        let host = lab.another_host();
+        let rt = runtime();
+        rt.block_on(async {
+            let authorization = host.authorize_start(&lab.context)?;
+            host.start_authorized(
+                authorization,
+                &StartRequest {
+                    argv: vec![
+                        "/bin/sh".into(),
+                        "-c".into(),
+                        format!("exec sleep {marker}"),
+                    ],
+                    cwd: None,
+                },
+                &mut Unjournaled,
+            )
+            .await
+        })
+        .unwrap();
+        std::thread::sleep(Duration::from_micros(step * 100));
+        drop(rt);
+    }
+    std::thread::sleep(Duration::from_millis(1_500));
+    let left = host_processes_naming(&marker);
+    for pid in &left {
+        // Not left running by the test that found it.
+        let _ = std::process::Command::new("kill")
+            .args(["-KILL", &pid.to_string()])
+            .status();
+    }
+    assert!(
+        left.is_empty(),
+        "{} processes of sandboxes outlived the hosts that started them",
+        left.len()
+    );
+}
+
 /// Counts the marks it is asked for, and notes what was true at each: how
 /// many processes the store had registered, and whether the command had run.
 struct Watching {
