@@ -152,6 +152,17 @@ impl CredentialResolver for HostCredentialResolver {
                     }
                 }
                 CredentialSource::Environment { variable } => self.environment.get(variable),
+                // A signed-in account's access is renewed as it is used, by
+                // the token source the runtime gives an adapter, never read
+                // here as if it were a key.
+                CredentialSource::Account { .. } => {
+                    return Err(CredentialError::Invalid {
+                        binding: name.to_owned(),
+                        detail: "a signed-in account is used through its token source, not \
+                                 read as a key"
+                            .to_owned(),
+                    });
+                }
             };
             if let Some(secret) = found {
                 if secret.expose_to_send().trim().is_empty() {

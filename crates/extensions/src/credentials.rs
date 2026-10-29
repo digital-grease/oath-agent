@@ -16,18 +16,25 @@
 //! [credentials.otel]
 //! plugin = "otel"                                      # or a telemetry exporter's
 //! environment = "OTEL_COLLECTOR_TOKEN"                 # destination (plugins.toml)
+//!
+//! [credentials.chatgpt-gpt]
+//! deployment = "gpt-plan"                              # a deployment served on
+//! type = "SUBSCRIPTION"                                # a ChatGPT plan, read from
+//! account = "chatgpt"                                  # the account `oath model login` keeps
 //! ```
 //!
-//! A binding is for one integration, one deployment or one exporter's
-//! destination, never two, and never both, and is recorded so that neither can be
-//! handed the other's: a deployment's names [`deployment_binding_target`] as what it
-//! is for.
+//! A `SUBSCRIPTION` is for a deployment alone and is read from its `account`
+//! alone; an `API_KEY` has no account.
 //!
-//! A binding names where its material is read from and never holds it: a key that
-//! could carry a secret, `token`, `value`, `secret`, `password` or anything else
-//! unknown, refuses the binding rather than warning, so a secret pasted into the file
-//! is never read, stored or recorded. Bindings come from the system's and the user's
-//! configuration only, never a project's.
+//! A binding is for one integration, one deployment or one exporter's
+//! destination, never two, and never both, and is recorded so that neither can be handed the
+//! other's: a deployment's names [`deployment_binding_target`] as what it is for.
+//!
+//! A binding names where its material is read from and never holds it: a key that could carry
+//! a secret, `token`, `value`, `secret`, `password` or anything else unknown, refuses the
+//! binding rather than warning, so a secret pasted into the file is never read, stored or
+//! recorded. Bindings come from the system's and the user's configuration only, never a
+//! project's.
 
 use std::collections::BTreeMap;
 
@@ -144,12 +151,18 @@ fn binding(name: &str, entry: &toml::Value) -> Result<Declared, Refusal> {
     if entry.keys().any(|k| {
         !matches!(
             k.as_str(),
-            "integration" | "deployment" | "plugin" | "type" | "keyring" | "environment"
+            "integration"
+                | "deployment"
+                | "plugin"
+                | "type"
+                | "keyring"
+                | "environment"
+                | "account"
         )
     }) {
         return Err(refuse(
-            "a binding names `integration`, `deployment` or `plugin`, `type`, `keyring` and \
-             `environment` only, never the material",
+            "a binding names `integration`, `deployment` or `plugin`, `type`, `keyring`, \
+             `environment` and `account` only, never the material",
         ));
     }
     let target = match (
@@ -186,12 +199,48 @@ fn binding(name: &str, entry: &toml::Value) -> Result<Declared, Refusal> {
     };
     let credential_type = match entry.get("type").map(|v| v.as_str()) {
         None | Some(Some("API_KEY")) => CredentialType::ApiKey,
+        Some(Some("SUBSCRIPTION")) => CredentialType::Subscription,
         _ => {
             return Err(refuse(
-                "`type` is \"API_KEY\": OAuth is not built",
+                "`type` is \"API_KEY\" or \"SUBSCRIPTION\": an integration's OAuth is not \
+                 built",
             ));
         }
     };
+    if credential_type == CredentialType::Subscription {
+        // A plan is a signed-in account's, used by the deployment it serves
+        // and read from the account alone.
+        if !matches!(target, BindingTarget::Deployment(_)) {
+            return Err(refuse("a `SUBSCRIPTION` is for a `deployment`"));
+        }
+        if entry.contains_key("keyring") || entry.contains_key("environment") {
+            return Err(refuse(
+                "a `SUBSCRIPTION` is read from its `account`, never a `keyring` entry or an \
+                 `environment` variable",
+            ));
+        }
+        let account = entry
+            .get("account")
+            .and_then(toml::Value::as_str)
+            .filter(|a| oath_core::extension::valid_skill_name(a))
+            .ok_or_else(|| {
+                refuse(
+                    "a `SUBSCRIPTION` names its `account`: lowercase letters, digits and single \
+                     hyphens",
+                )
+            })?;
+        return Ok(Declared {
+            name: name.to_owned(),
+            target,
+            credential_type,
+            storage_ref: vec![CredentialSource::Account {
+                account: account.to_owned(),
+            }],
+        });
+    }
+    if entry.contains_key("account") {
+        return Err(refuse("only a `SUBSCRIPTION` names an `account`"));
+    }
     let mut storage_ref = Vec::new();
     if let Some(keyring) = entry.get("keyring") {
         let keyring = keyring
@@ -304,7 +353,7 @@ mod tests {
         assert!(!read(&top).unwrap_err().to_string().contains(&secret));
     }
 
-    // No OAuth, and a binding names somewhere to read from.
+    // No integration's OAuth, and a binding names somewhere to read from.
     #[test]
     fn a_binding_without_a_source_or_of_another_type_is_refused() {
         let none = "schema_version = 1\n[credentials.github]\nintegration = \"github\"\n";
@@ -354,6 +403,38 @@ mod tests {
         let malformed =
             "schema_version = 1\n[credentials.x]\ndeployment = \"Sonnet 4\"\nenvironment = \"X\"\n";
         assert_eq!(read(malformed).unwrap().refused.len(), 1);
+    }
+
+    // A plan is a deployment's, read from its account and from nothing else; an
+    // account is a plan's alone.
+    #[test]
+    fn a_subscription_is_a_deployments_and_read_from_its_account_alone() {
+        let plan = "schema_version = 1\n[credentials.plan]\ndeployment = \"gpt-plan\"\ntype = \"SUBSCRIPTION\"\naccount = \"chatgpt\"\n";
+        let declared = read(plan).unwrap();
+        assert!(declared.refused.is_empty(), "{:?}", declared.refused);
+        let binding = &declared.bindings[0];
+        assert_eq!(binding.credential_type, CredentialType::Subscription);
+        assert_eq!(
+            binding.storage_ref,
+            [CredentialSource::Account {
+                account: "chatgpt".into()
+            }]
+        );
+        for refused in [
+            // For an integration, never a deployment.
+            "schema_version = 1\n[credentials.plan]\nintegration = \"github\"\ntype = \"SUBSCRIPTION\"\naccount = \"chatgpt\"\n",
+            // Read from a key as well.
+            "schema_version = 1\n[credentials.plan]\ndeployment = \"gpt-plan\"\ntype = \"SUBSCRIPTION\"\naccount = \"chatgpt\"\nenvironment = \"OPENAI_API_KEY\"\n",
+            // Naming no account, or one that is not a name.
+            "schema_version = 1\n[credentials.plan]\ndeployment = \"gpt-plan\"\ntype = \"SUBSCRIPTION\"\n",
+            "schema_version = 1\n[credentials.plan]\ndeployment = \"gpt-plan\"\ntype = \"SUBSCRIPTION\"\naccount = \"../keys\"\n",
+            // An API key naming an account.
+            "schema_version = 1\n[credentials.key]\ndeployment = \"gpt\"\naccount = \"chatgpt\"\nenvironment = \"OPENAI_API_KEY\"\n",
+        ] {
+            let declared = read(refused).unwrap();
+            assert!(declared.bindings.is_empty(), "{refused}");
+            assert_eq!(declared.refused.len(), 1, "{refused}");
+        }
     }
 
     // A name both the system and the user declare is refused in both.

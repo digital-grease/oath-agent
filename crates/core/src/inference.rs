@@ -407,6 +407,9 @@ pub enum CostSource {
     Provider,
     /// The host's computation from the usage and the deployment's price.
     Price,
+    /// Covered by the plan of the account the call was made with, so
+    /// nothing per token: told, and zero.
+    Plan,
 }
 
 /// What an agent profile needs from a model, expressed without naming one.
@@ -596,6 +599,13 @@ pub enum CredentialSource {
         /// Its name.
         variable: String,
     },
+    /// A signed-in account the host keeps and renews, for a
+    /// [`CredentialType::Subscription`] alone: its record names where its
+    /// tokens are.
+    Account {
+        /// The account's name, as `oath model login` gave it.
+        account: String,
+    },
 }
 
 /// What kind of credential a binding refers to.
@@ -610,6 +620,9 @@ pub enum CredentialType {
     /// `O_AUTH` the rename rule would make of it, as it is first stored.
     #[serde(rename = "OAUTH")]
     OAuth,
+    /// A plan a signed-in account holds, used in place of a per-token
+    /// price: a ChatGPT plan, read from an [`CredentialSource::Account`].
+    Subscription,
     /// A cloud provider's ambient identity.
     CloudIdentity,
     /// No credential required.
@@ -1033,6 +1046,9 @@ pub const fn first_attempt() -> u32 {
 pub enum RetryReason {
     /// The provider throttled the request.
     RateLimit,
+    /// The plan of the account the call was made with reached its usage
+    /// limit.
+    UsageLimit,
     /// The provider was overloaded.
     Overloaded,
     /// Credentials were rejected.

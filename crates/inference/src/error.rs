@@ -19,6 +19,9 @@ use serde::{Deserialize, Serialize};
 pub enum ErrorClass {
     /// The caller is over its request or token rate.
     RateLimit,
+    /// The plan of the account the call was made with reached its usage
+    /// limit: not a rate to wait out, and not a credential refused.
+    UsageLimit,
     /// The provider is at capacity.
     Overloaded,
     /// The credential was rejected.
@@ -62,6 +65,7 @@ impl From<ErrorClass> for oath_core::inference::RetryReason {
     fn from(class: ErrorClass) -> Self {
         match class {
             ErrorClass::RateLimit => Self::RateLimit,
+            ErrorClass::UsageLimit => Self::UsageLimit,
             ErrorClass::Overloaded => Self::Overloaded,
             ErrorClass::Authentication => Self::Authentication,
             ErrorClass::Authorization => Self::Authorization,
@@ -114,8 +118,12 @@ impl ErrorClass {
             | Self::Network
             | Self::Timeout => Retryability::RetrySameRoute,
             // A credential problem is specific to the route's deployment, so
-            // retrying the same route cannot help.
-            Self::Authentication | Self::Authorization => Retryability::TryAnotherDeployment,
+            // retrying the same route cannot help. Neither can a plan that
+            // reached its limit, which no reset time is given for; where the
+            // work may go instead is the router's to say.
+            Self::Authentication | Self::Authorization | Self::UsageLimit => {
+                Retryability::TryAnotherDeployment
+            }
             Self::ContextOverflow
             | Self::UnsupportedParameter
             | Self::InvalidRequest

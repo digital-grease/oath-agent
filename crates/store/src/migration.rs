@@ -220,6 +220,12 @@ pub const MIGRATIONS: &[Migration] = &[
         sql: include_str!("migrations/0031_profile_instructions.sql"),
         rebuilds_tables: false,
     },
+    Migration {
+        version: 32,
+        name: "chatgpt_plans",
+        sql: include_str!("migrations/0032_chatgpt_plans.sql"),
+        rebuilds_tables: true,
+    },
 ];
 
 /// Every migration of the evaluation store, `eval.db`, in ascending version
@@ -793,5 +799,88 @@ mod tests {
             .unwrap();
         let err = apply_all(&connection).unwrap_err();
         assert!(matches!(err, StoreError::Migration { version: 9999, .. }));
+    }
+
+    #[test]
+    fn a_plan_binding_is_read_from_an_account_alone_and_a_usage_limit_is_recorded() {
+        // 0032 rebuilds two tables, keeping what they held; a subscription is
+        // read from its account and from nothing else, an account is read for a
+        // subscription alone, and an attempt may fail with `USAGE_LIMIT`.
+        let connection = connection();
+        connection
+            .execute_batch(
+                "CREATE TABLE schema_migrations (
+                     version    INTEGER PRIMARY KEY,
+                     name       TEXT    NOT NULL,
+                     checksum   TEXT    NOT NULL,
+                     applied_at TEXT    NOT NULL
+                 ) STRICT;",
+            )
+            .unwrap();
+        for migration in MIGRATIONS.iter().take_while(|m| m.version < 32) {
+            if migration.rebuilds_tables {
+                connection
+                    .pragma_update(None, "foreign_keys", "OFF")
+                    .unwrap();
+            }
+            apply_one(&connection, migration, &checksum(migration.sql)).unwrap();
+            if migration.rebuilds_tables {
+                connection
+                    .pragma_update(None, "foreign_keys", "ON")
+                    .unwrap();
+            }
+        }
+        connection
+            .execute_batch(
+                "INSERT INTO principals (id, kind, display_name, tenant_scope, status, created_at)
+                 VALUES ('principal_1', 'USER', 'local', NULL, 'ACTIVE', '2026-01-01T00:00:00Z');
+                 INSERT INTO credential_bindings (id, name, credential_type,
+                     provider_or_integration, principal_id, storage_ref, status)
+                 VALUES ('binding_key', 'key', 'API_KEY', 'deployment:gpt', 'principal_1',
+                     '[{\"kind\":\"ENVIRONMENT\",\"variable\":\"OPENAI_API_KEY\"}]', 'ACTIVE');",
+            )
+            .unwrap();
+
+        apply_all(&connection).unwrap();
+
+        let kept: String = connection
+            .query_row(
+                "SELECT credential_type FROM credential_bindings WHERE id = 'binding_key'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(kept, "API_KEY", "upgrading keeps the bindings it held");
+        let insert = |id: &str, kind: &str, storage: &str| {
+            connection.execute(
+                "INSERT INTO credential_bindings (id, name, credential_type,
+                     provider_or_integration, principal_id, storage_ref, status)
+                 VALUES (?1, ?1, ?2, 'deployment:gpt-plan', 'principal_1', ?3, 'ACTIVE')",
+                [id, kind, storage],
+            )
+        };
+        let account = r#"[{"kind":"ACCOUNT","account":"chatgpt"}]"#;
+        let keyring = r#"[{"kind":"KEYRING","service":"oath","account":"gpt"}]"#;
+        insert("plan", "SUBSCRIPTION", account).unwrap();
+        assert!(insert("plan-key", "SUBSCRIPTION", keyring).is_err());
+        assert!(insert("key-account", "API_KEY", account).is_err());
+        let both =
+            r#"[{"kind":"ACCOUNT","account":"chatgpt"},{"kind":"ENVIRONMENT","variable":"X"}]"#;
+        assert!(insert("plan-both", "SUBSCRIPTION", both).is_err());
+
+        // The class check alone: the rows it would name are not this test's.
+        connection
+            .pragma_update(None, "foreign_keys", "OFF")
+            .unwrap();
+        let failed = |id: &str, class: &str| {
+            connection.execute(
+                "INSERT INTO inference_invocations (id, route_decision_id, context_manifest_id,
+                     status, started_at, usage, error_class)
+                 VALUES (?1, 'route', 'manifest', 'FAILED', '2026-01-01T00:00:00Z', '{}', ?2)",
+                [id, class],
+            )
+        };
+        failed("limited", "USAGE_LIMIT").unwrap();
+        assert!(failed("other", "NOT_A_CLASS").is_err());
     }
 }
