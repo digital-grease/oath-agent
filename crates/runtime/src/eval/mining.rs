@@ -1067,7 +1067,7 @@ impl EvalBudget {
         resolver: Arc<dyn oath_inference::credential::CredentialResolver>,
         directories: &oath_extensions::ExtensionDirectories,
     ) -> Result<EvalAgent, String> {
-        let plans = crate::models::plan_deployments(directories);
+        let plans = crate::models::plan_deployments(declarations, directories);
         let prices = super::cost::Prices::of(declarations, &plans);
         let mut candidates: Vec<&str> = match &self.deployment {
             Some(name) => vec![name.as_str()],

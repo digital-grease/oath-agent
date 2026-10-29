@@ -1424,6 +1424,10 @@ impl TurnRunner<'_> {
         // Overflows met by compacting before any chain began: attempts all
         // the same, which the chain counts when it begins.
         let mut compacted_attempts: u32 = 0;
+        // The routes those overflows were met on: called, though no step
+        // excludes them, so a plan among them holds the chain off paid
+        // deployments.
+        let mut overflowed_on: Vec<DeploymentId> = Vec::new();
         // How this agent is routed: a verifier as `VERIFICATION`, preferring
         // a family other than its implementer's.
         let RoutingRole {
@@ -1566,6 +1570,7 @@ impl TurnRunner<'_> {
                     pin: pin.as_ref(),
                     cost_ceiling: budget.limits().resources.max_cost_micros.is_some(),
                     already_tried: &excluded,
+                    called: &overflowed_on,
                     lease: lease.as_ref(),
                     other_family_than: other_family.as_deref(),
                     fallback: step.and_then(|step| match compacting {
@@ -2056,6 +2061,7 @@ impl TurnRunner<'_> {
                     )?;
                     attempting = None;
                     compacted_attempts = 0;
+                    overflowed_on.clear();
                     result
                 }
                 // A refusal returned as an error is the model's answer,
@@ -2118,6 +2124,9 @@ impl TurnRunner<'_> {
                                      {} invocations",
                                     oath_inference::chain::MAX_ATTEMPTS
                                 )));
+                            }
+                            if !overflowed_on.contains(&route.selected_deployment_id) {
+                                overflowed_on.push(route.selected_deployment_id);
                             }
                             compact_on = Some(oath_inference::routing::Fallback {
                                 step: FallbackStep::SameRoute,

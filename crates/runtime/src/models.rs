@@ -136,9 +136,9 @@ fn read_bounded(path: &Path, max: u64) -> Result<Option<String>, String> {
 }
 
 /// The deployments `directories`' `credentials.toml` binds to a ChatGPT
-/// plan, by name.
-#[must_use]
-pub(crate) fn plan_deployments(
+/// plan, by name: any a subscription binding is for, whichever binding it
+/// selects. Whether the host keeps accounts at all.
+fn subscription_bound(
     directories: &oath_extensions::ExtensionDirectories,
 ) -> std::collections::BTreeSet<String> {
     oath_extensions::discover_credentials(directories)
@@ -150,6 +150,41 @@ pub(crate) fn plan_deployments(
             oath_extensions::credentials::BindingTarget::Deployment(name) => Some(name),
             _ => None,
         })
+        .collect()
+}
+
+/// The deployments of `declarations` served on a ChatGPT plan, by name:
+/// those whose own `credential` is a subscription binding for them. One that
+/// also has a subscription binding but selects a key is billed per token, as
+/// the router treats it.
+#[must_use]
+pub(crate) fn plan_deployments(
+    declarations: &oath_inference::configuration::Declarations,
+    directories: &oath_extensions::ExtensionDirectories,
+) -> std::collections::BTreeSet<String> {
+    let subscriptions: std::collections::BTreeMap<String, String> =
+        oath_extensions::discover_credentials(directories)
+            .credentials
+            .bindings
+            .into_iter()
+            .filter(|b| b.credential_type == CredentialType::Subscription)
+            .filter_map(|b| match b.target {
+                oath_extensions::credentials::BindingTarget::Deployment(target) => {
+                    Some((b.name, target))
+                }
+                _ => None,
+            })
+            .collect();
+    declarations
+        .deployments
+        .iter()
+        .filter(|d| {
+            d.credential
+                .as_ref()
+                .and_then(|name| subscriptions.get(name))
+                .is_some_and(|target| *target == d.name)
+        })
+        .map(|d| d.name.clone())
         .collect()
 }
 
@@ -165,7 +200,7 @@ pub(crate) fn with_host_accounts(config: RuntimeConfig) -> RuntimeConfig {
         ModelSource::Configured => &config.extension_directories,
         _ => return config,
     };
-    if plan_deployments(directories).is_empty() {
+    if subscription_bound(directories).is_empty() {
         return config;
     }
     match oath_execution::account::AccountStore::host() {

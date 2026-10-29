@@ -129,7 +129,7 @@ pub struct AccountRecord {
 
 /// An account's tokens, kept together as one secret.
 pub struct AccountTokens {
-    /// The ID token, kept as a hint for the next sign-in.
+    /// The ID token, kept as OpenAI's record form keeps it; never sent.
     pub id_token: Option<Secret>,
     /// The access token.
     pub access: Secret,
@@ -336,7 +336,7 @@ impl AccountStore {
         if !dir.exists() {
             return Ok(Vec::new());
         }
-        private_dir(&dir)?;
+        accounts_dir(&dir)?;
         let mut names: Vec<String> = std::fs::read_dir(&dir)
             .map_err(|e| AccountError::Io(dir.clone(), e))?
             .filter_map(Result::ok)
@@ -363,7 +363,7 @@ impl AccountStore {
     pub fn read(&self, account: &str) -> Result<Option<AccountRecord>, AccountError> {
         let path = self.record_path(account)?;
         if self.dir().exists() {
-            private_dir(&self.dir())?;
+            accounts_dir(&self.dir())?;
         }
         let Some(text) = read_private(&path)? else {
             return Ok(None);
@@ -411,8 +411,13 @@ impl AccountStore {
     pub fn save(&self, record: &AccountRecord, tokens: &AccountTokens) -> Result<(), AccountError> {
         let path = self.record_path(&record.account)?;
         private_dir(&self.state.root)?;
-        private_dir(&self.dir())?;
+        accounts_dir(&self.dir())?;
         let material = tokens.to_secret();
+        let before = self
+            .read(&record.account)
+            .ok()
+            .flatten()
+            .and_then(|r| r.tokens);
         match record.tokens {
             Some(TokenPlace::Keyring) => {
                 self.keyring
@@ -430,6 +435,12 @@ impl AccountStore {
                     &self.tokens_path(&record.account),
                     material.expose_to_send().as_bytes(),
                 )?;
+                // The entry this account kept in the keyring before goes,
+                // where the keyring can be reached at all. One it never
+                // kept there is never touched.
+                if before == Some(TokenPlace::Keyring) {
+                    self.forget_keyring_entry(&record.account);
+                }
             }
             None => {
                 return Err(AccountError::Malformed(
@@ -479,7 +490,8 @@ impl AccountStore {
             return Err(AccountError::Unknown(account.to_owned()));
         };
         // Only where its record says its tokens are: an account kept in a
-        // file never touches a keyring.
+        // file never touches a keyring. One moved from the keyring to a
+        // file had its entry removed when it moved (`save`).
         if record.tokens == Some(TokenPlace::Keyring) {
             self.keyring
                 .delete(KEYRING_SERVICE, &keyring_account(account))
@@ -495,6 +507,30 @@ impl AccountStore {
         write_private(&path, text.as_bytes())
     }
 
+    /// Forget `account` whole: its tokens, wherever they are, and its
+    /// record, so its next sign-in registers a new client. For a client the
+    /// issuer no longer knows.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AccountError`] when anything kept cannot be removed.
+    pub fn forget(&self, account: &str) -> Result<(), AccountError> {
+        let path = self.record_path(account)?;
+        if self.read(account)?.is_some() {
+            self.sign_out(account)?;
+        }
+        remove_if_present(&path)
+    }
+
+    fn forget_keyring_entry(&self, account: &str) {
+        if let Err(detail) = self
+            .keyring
+            .delete(KEYRING_SERVICE, &keyring_account(account))
+        {
+            tracing::debug!(%account, %detail, "no keyring entry could be removed");
+        }
+    }
+
     /// Hold `account`'s lock, waiting at most `wait` for another process
     /// that holds it. Renewal reads the account again once it holds this.
     ///
@@ -505,7 +541,7 @@ impl AccountStore {
     pub fn lock(&self, account: &str, wait: Duration) -> Result<AccountLock, AccountError> {
         self.record_path(account)?;
         private_dir(&self.state.root)?;
-        private_dir(&self.dir())?;
+        accounts_dir(&self.dir())?;
         let path = self.dir().join(format!("{account}.lock"));
         let file = open_private(&path, false)?;
         let deadline = std::time::Instant::now() + wait;
@@ -532,6 +568,20 @@ pub struct AccountLock {
 
 fn euid() -> u32 {
     rustix::process::geteuid().as_raw()
+}
+
+/// [`private_dir`], and refused, too, when anyone else may list it: the
+/// accounts' own directory, whose names are the person's alone.
+fn accounts_dir(dir: &Path) -> Result<(), AccountError> {
+    use std::os::unix::fs::MetadataExt as _;
+    private_dir(dir)?;
+    let mode = std::fs::symlink_metadata(dir)
+        .map_err(|e| AccountError::Io(dir.to_owned(), e))?
+        .mode();
+    if mode & 0o077 != 0 {
+        return Err(AccountError::Unsafe(dir.to_owned(), "others may read it"));
+    }
+    Ok(())
 }
 
 /// Make `dir` `0700` if it is absent, and refuse it when it is a link,
@@ -757,6 +807,51 @@ mod tests {
             }
         }
         out
+    }
+
+    // An account moved from the keyring to a file leaves nothing of itself in
+    // the keyring, so signing out clears all it kept; an account always kept in
+    // a file never touches the keyring; and its directory is refused once
+    // others may read it.
+    #[test]
+    fn an_account_moved_to_a_file_leaves_nothing_in_the_keyring() {
+        let dir = tempfile::tempdir().unwrap();
+        let keyring = Arc::new(MemoryKeyring::default());
+        let store = AccountStore::new(StateDirectory::at(dir.path().join("oath")), keyring.clone());
+        let mut kept = record("chatgpt");
+        store
+            .save_anywhere(&mut kept, &tokens(1), TokenPlace::Keyring)
+            .unwrap();
+        assert_eq!(keyring.entries.lock().unwrap().len(), 1);
+        store
+            .save_anywhere(&mut kept, &tokens(2), TokenPlace::File)
+            .unwrap();
+        assert!(keyring.entries.lock().unwrap().is_empty());
+        store.sign_out("chatgpt").unwrap();
+        assert!(!all_text(dir.path()).contains("refresh-"));
+
+        // Another account's entry, never this store's, is left alone.
+        keyring.entries.lock().unwrap().insert(
+            (KEYRING_SERVICE.to_owned(), keyring_account("filed")),
+            "someone's".to_owned(),
+        );
+        let mut filed = record("filed");
+        store
+            .save_anywhere(&mut filed, &tokens(3), TokenPlace::File)
+            .unwrap();
+        store.sign_out("filed").unwrap();
+        assert_eq!(keyring.entries.lock().unwrap().len(), 1);
+
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(
+            dir.path().join("oath/accounts"),
+            std::fs::Permissions::from_mode(0o750),
+        )
+        .unwrap();
+        assert!(matches!(
+            store.read("chatgpt"),
+            Err(AccountError::Unsafe(_, _))
+        ));
     }
 
     // The tokens go to the keyring and the record, which holds none, to a

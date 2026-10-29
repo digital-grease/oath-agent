@@ -103,7 +103,7 @@ impl LiveJudge {
         let declarations = crate::models::read_declarations(&models.directories)?;
         let prices = super::cost::Prices::of(
             &declarations,
-            &crate::models::plan_deployments(&models.directories),
+            &crate::models::plan_deployments(&declarations, &models.directories),
         );
         let price = prices.deployment(&models.deployment)?;
         let scripted = declarations.deployments.iter().any(|d| {

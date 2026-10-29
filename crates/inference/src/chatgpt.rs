@@ -272,14 +272,17 @@ fn form(pairs: &[(&str, &str)]) -> Vec<u8> {
 pub enum ClientChoice {
     /// A new account: register a client for it.
     Register,
-    /// An account signed in before, with the client it was issued.
+    /// An account signed in before, with the client it was issued. No hint
+    /// of the account is sent: the URL is handed to a browser as a process
+    /// argument other users can read, so the person chooses the account
+    /// there.
     Returning {
         /// The issued client.
         client_id: String,
-        /// The account's last ID token, to skip choosing the account.
-        id_token_hint: Option<Secret>,
-        /// The account's email, to preselect it.
-        login_hint: Option<String>,
+        /// Ask the person to consent again, as OpenAI's errors page says
+        /// turning plan use on after a decline does (`prompt=consent`).
+        /// Never on an ordinary sign-in.
+        consent: bool,
     },
 }
 
@@ -324,9 +327,8 @@ impl Attempt {
         }
     }
 
-    /// The URL a browser opens, for host `host_id`. It may carry the
-    /// account's ID token as a hint, so it is shown to the person and never
-    /// logged.
+    /// The URL a browser opens, for host `host_id`. It carries the attempt's
+    /// state and challenge, so it is shown to the person and never logged.
     #[must_use]
     pub fn authorization_url(&self, issuer: &Issuer, host_id: &str) -> Secret {
         use sha2::Digest as _;
@@ -339,17 +341,10 @@ impl Attempt {
                 pairs.push(("client_id", REGISTER_CLIENT.to_owned()));
                 pairs.push(("agent_name_hint", AGENT_NAME.to_owned()));
             }
-            ClientChoice::Returning {
-                client_id,
-                id_token_hint,
-                login_hint,
-            } => {
+            ClientChoice::Returning { client_id, consent } => {
                 pairs.push(("client_id", client_id.clone()));
-                if let Some(hint) = id_token_hint {
-                    pairs.push(("id_token_hint", hint.expose_to_send().to_owned()));
-                }
-                if let Some(hint) = login_hint {
-                    pairs.push(("login_hint", hint.clone()));
+                if *consent {
+                    pairs.push(("prompt", "consent".to_owned()));
                 }
             }
         }

@@ -134,6 +134,10 @@ pub struct IssuerState {
     pub current_refresh: Option<String>,
     /// The refresh tokens revoked.
     pub revoked: Vec<String>,
+    /// Whether its published keys answer `503`.
+    pub keys_down: bool,
+    /// How many of the next code exchanges it refuses as `invalid_grant`.
+    pub refuse_codes: u32,
     pending: BTreeMap<String, Pending>,
 }
 
@@ -164,6 +168,8 @@ impl Default for IssuerState {
             issued: 0,
             current_refresh: None,
             revoked: Vec::new(),
+            keys_down: false,
+            refuse_codes: 0,
             pending: BTreeMap::new(),
         }
     }
@@ -446,7 +452,13 @@ impl FakeIssuer {
         };
         let form = query(&body);
         match (method, url) {
-            ("GET", u) if u == fake.jwks => reply(200, jwks()),
+            ("GET", u) if u == fake.jwks => {
+                if state.keys_down {
+                    reply(503, serde_json::json!({ "detail": "unavailable" }))
+                } else {
+                    reply(200, jwks())
+                }
+            }
             ("GET", u) if u == format!("{}/models", fake.api) => {
                 if authorization
                     .as_deref()
@@ -467,6 +479,10 @@ impl FakeIssuer {
                     let Some(pending) = state.pending.remove(&form["code"]) else {
                         return reply(400, serde_json::json!({ "error": "invalid_grant" }));
                     };
+                    if state.refuse_codes > 0 {
+                        state.refuse_codes -= 1;
+                        return reply(400, serde_json::json!({ "error": "invalid_grant" }));
+                    }
                     let challenge =
                         base64url(&sha2::Sha256::digest(form["code_verifier"].as_bytes()));
                     if challenge != pending.challenge

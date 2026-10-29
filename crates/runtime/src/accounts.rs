@@ -20,7 +20,8 @@ use std::time::Duration;
 use oath_core::secret::Secret;
 use oath_core::time::{Clock, Timestamp};
 use oath_execution::account::{
-    AccountError, AccountRecord, AccountStore, AccountTokens, LOCK_WAIT, RECORD_VERSION, TokenPlace,
+    AccountError, AccountLock, AccountRecord, AccountStore, AccountTokens, LOCK_WAIT,
+    RECORD_VERSION, TokenPlace,
 };
 use oath_inference::chatgpt::{self, Attempt, Callback, ClientChoice, SignInError};
 use oath_inference::credential::{TokenError, TokenSource};
@@ -48,8 +49,9 @@ pub fn host_transport() -> Result<Arc<dyn HttpTransport>, oath_inference::http::
 }
 
 /// How long before its access expires an account is renewed. **Provisional**:
-/// longer than any call's wait for its first byte, a small part of the
-/// hour an access token lives.
+/// a token need only be valid when a request reaches OpenAI, so this covers
+/// the clocks of this host and the issuer disagreeing and the request's
+/// time in flight, and is a small part of the hour an access token lives.
 pub const RENEW_BEFORE_SECONDS: i64 = 5 * 60;
 
 /// How long a sign-in waits for the browser to come back. **Provisional**:
@@ -59,6 +61,12 @@ pub const SIGN_IN_WAIT: Duration = Duration::from_secs(10 * 60);
 /// The most of a callback request read. **Provisional**: a callback's line
 /// is a few hundred bytes; a browser's headers fit easily.
 pub const MAX_CALLBACK_BYTES: usize = 8 * 1024;
+
+/// How long the listener waits for one connection's request before it
+/// answers it with nothing and takes the next. **Provisional**: a browser
+/// sends a callback at once; this only keeps a connection that sends
+/// nothing from holding the listener.
+pub const CALLBACK_READ_WAIT: Duration = Duration::from_secs(10);
 
 fn unix_seconds(at: Timestamp) -> i64 {
     i64::try_from(at.unix_nanos() / 1_000_000_000).unwrap_or(i64::MAX)
@@ -171,6 +179,18 @@ impl PlanAccount {
                 }
                 return Err(TokenError::Unavailable(why));
             }
+            Err(chatgpt::RefreshError::InvalidClient) => {
+                // The issued client is gone: the account is forgotten whole,
+                // so the next sign-in registers a new one rather than
+                // offering the dead client again (OpenAI's errors page).
+                let account = self.account.clone();
+                let _ = self.blocking(move |store| store.forget(&account)).await;
+                return Err(TokenError::SignedOut(format!(
+                    "ChatGPT no longer knows the app account {} was signed in with; {}",
+                    self.account,
+                    sign_in_again(&self.account)
+                )));
+            }
             Err(ended) => {
                 let account = self.account.clone();
                 let _ = self.blocking(move |store| store.sign_out(&account)).await;
@@ -184,23 +204,48 @@ impl PlanAccount {
         // The issuer has rotated the refresh token; until the account is
         // written, the one kept here is spent.
         oath_core::failpoint!("account.renewed");
-        if let Some(id_token) = &renewed.id_token {
-            let identity = chatgpt::validate_id_token(
+        // The renewal came from the issuer's own token endpoint, so its
+        // tokens are kept even when its new ID token cannot be checked now:
+        // dropping them would leave only the spent refresh token. One that
+        // is checked and does not hold, or names another person, ends the
+        // session instead.
+        let mut id_token = None;
+        if let Some(fresh) = &renewed.id_token {
+            match chatgpt::validate_id_token(
                 self.transport.as_ref(),
                 &self.issuer,
-                id_token,
+                fresh,
                 &record.client_id,
                 None,
                 unix_seconds(self.clock.now()),
             )
             .await
-            .map_err(|e| TokenError::Unavailable(e.to_string()))?;
-            if identity.subject != record.subject {
-                return Err(TokenError::SignedOut(format!(
-                    "account {} renewed as another person; {}",
-                    self.account,
-                    sign_in_again(&self.account)
-                )));
+            {
+                Ok(identity) if identity.subject == record.subject => {
+                    id_token = Some(Secret::new(fresh.expose_to_send().to_owned()));
+                }
+                Ok(_) => {
+                    return Err(self
+                        .end(
+                            &record,
+                            renewed.refresh.as_ref(),
+                            "renewed as another person",
+                        )
+                        .await);
+                }
+                Err(chatgpt::SignInError::IdToken(why)) => {
+                    return Err(self
+                        .end(
+                            &record,
+                            renewed.refresh.as_ref(),
+                            &format!("renewed with an ID token that does not hold ({why})"),
+                        )
+                        .await);
+                }
+                Err(unchecked) => {
+                    tracing::warn!(account = %self.account, error = %unchecked,
+                        "the renewed ID token could not be checked now; the renewal is kept with the account's earlier one");
+                }
             }
         }
         let now = self.clock.now();
@@ -214,9 +259,9 @@ impl PlanAccount {
         record.saved_at = now.to_rfc3339();
         let access = Secret::new(renewed.access.expose_to_send().to_owned());
         let next = AccountTokens {
-            // A renewal that issues no new ID token keeps the old one as the
-            // next sign-in's hint.
-            id_token: renewed.id_token.or(tokens.id_token),
+            // A renewal that issues no ID token, or one not checked, keeps
+            // the earlier one.
+            id_token: id_token.or(tokens.id_token),
             access: renewed.access,
             // A rotated refresh token replaces the old; one not rotated is
             // kept, the old still the one the issuer holds.
@@ -230,6 +275,43 @@ impl PlanAccount {
             return Err(plan_off(&self.account));
         }
         Ok(access)
+    }
+
+    /// End the session of `record` at the issuer, its newest refresh token
+    /// `refresh` included, and forget it here; the error that tells the
+    /// person why.
+    async fn end(&self, record: &AccountRecord, refresh: Option<&Secret>, why: &str) -> TokenError {
+        if let Some(refresh) = refresh {
+            let _ = chatgpt::revoke(
+                self.transport.as_ref(),
+                &self.issuer,
+                &record.client_id,
+                refresh,
+            )
+            .await;
+        }
+        let account = self.account.clone();
+        let _ = self.blocking(move |store| store.sign_out(&account)).await;
+        TokenError::SignedOut(format!(
+            "account {} {why}; {}",
+            self.account,
+            sign_in_again(&self.account)
+        ))
+    }
+
+    async fn refused(&self, refused: Secret) -> Result<(), TokenError> {
+        let account = self.account.clone();
+        let _lock = self
+            .blocking(move |store| store.lock(&account, LOCK_WAIT))
+            .await?;
+        let (mut record, tokens) = self.read().await?;
+        if tokens.access.expose_to_send() != refused.expose_to_send() {
+            // Already renewed by another call or process.
+            return Ok(());
+        }
+        record.access_expires_at = Some(unix_seconds(self.clock.now()));
+        self.blocking(move |store| store.save(&record, &tokens))
+            .await
     }
 }
 
@@ -268,6 +350,14 @@ impl TokenSource for PlanAccount {
             return self.renew().await;
         }
         Ok(tokens.access)
+    }
+
+    async fn refused(&self, access: &Secret) {
+        let access = Secret::new(access.expose_to_send().to_owned());
+        if let Err(error) = PlanAccount::refused(self, access).await {
+            tracing::warn!(account = %self.account, %error,
+                "a refused access token could not be marked for renewal");
+        }
     }
 }
 
@@ -311,6 +401,11 @@ pub enum SignInFailure {
         "the browser signed in another ChatGPT account than {0}; sign in as that account, or name a new one with `--account`"
     )]
     AnotherPerson(String),
+    /// An import named an account still signed in here.
+    #[error(
+        "account {0} is signed in here; sign it out with `oath model logout {0}` first, or name another with `--account`"
+    )]
+    SignedIn(String),
     /// The issuer gave no refresh token, so the session could not be kept.
     #[error("the issuer kept no session (no refresh token was given)")]
     NoSession,
@@ -345,26 +440,44 @@ pub async fn sign_in(
         .local_addr()
         .map_err(SignInFailure::Listener)?
         .port();
-    let client = match &previous {
+    let mut client = match &previous {
+        // An account whose plan use is off is asked to consent again, which
+        // is what signing in again to allow it means (OpenAI's errors page).
         Some(record) => ClientChoice::Returning {
             client_id: record.client_id.clone(),
-            // Never sent: the URL is a process's argument.
-            id_token_hint: None,
-            login_hint: None,
+            consent: !record.scopes.iter().any(|s| s == chatgpt::PLAN_SCOPE),
         },
         None => ClientChoice::Register,
     };
-    let attempt = Attempt::new(client, port)?;
-    open(&attempt.authorization_url(issuer, host_id));
-    let callback = tokio::time::timeout(SIGN_IN_WAIT, wait_for_callback(&listener))
-        .await
-        .map_err(|_| SignInFailure::TimedOut)?
-        .map_err(SignInFailure::Listener)?;
+    // A code the issuer refuses is discarded and the person authorizes
+    // once more, with the client a registration was just issued, so a
+    // refused exchange never registers a second app (OpenAI's sign-in
+    // step 4).
+    let mut retried = false;
+    let (attempt, client_id, tokens) = loop {
+        let attempt = Attempt::new(client, port)?;
+        open(&attempt.authorization_url(issuer, host_id));
+        let callback = tokio::time::timeout(SIGN_IN_WAIT, wait_for_callback(&listener))
+            .await
+            .map_err(|_| SignInFailure::TimedOut)?
+            .map_err(SignInFailure::Listener)?;
+        let (client_id, code) = attempt.accept(&callback)?;
+        match attempt.exchange(transport, issuer, &client_id, &code).await {
+            Ok(tokens) => break (attempt, client_id, tokens),
+            Err(SignInError::Issuer {
+                code: Some(refused),
+                ..
+            }) if refused == "invalid_grant" && !retried => {
+                retried = true;
+                client = ClientChoice::Returning {
+                    client_id,
+                    consent: false,
+                };
+            }
+            Err(other) => return Err(other.into()),
+        }
+    };
     drop(listener);
-    let (client_id, code) = attempt.accept(&callback)?;
-    let tokens = attempt
-        .exchange(transport, issuer, &client_id, &code)
-        .await?;
     let id_token = tokens
         .id_token
         .as_ref()
@@ -378,11 +491,6 @@ pub async fn sign_in(
         unix_seconds(clock.now()),
     )
     .await?;
-    if let Some(record) = &previous
-        && record.subject != identity.subject
-    {
-        return Err(SignInFailure::AnotherPerson(request.account.clone()));
-    }
     let refresh = tokens.refresh.as_ref().ok_or(SignInFailure::NoSession)?;
     let now = clock.now();
     let plan = tokens.uses_plan();
@@ -390,7 +498,7 @@ pub async fn sign_in(
         schema_version: RECORD_VERSION,
         account: request.account.clone(),
         issuer: issuer.issuer.clone(),
-        subject: identity.subject,
+        subject: identity.subject.clone(),
         email: identity.email,
         client_id,
         ext_agent_host_id: host_id.to_owned(),
@@ -407,12 +515,46 @@ pub async fn sign_in(
         access: Secret::new(tokens.access.expose_to_send().to_owned()),
         refresh: Some(Secret::new(refresh.expose_to_send().to_owned())),
     };
+    let record_subject = identity.subject;
+    // Under the account's lock, so no renewal in another process writes
+    // over this sign-in; the account read again once it is held.
+    let lock = hold(store, &request.account).await?;
+    let current = store.read(&request.account)?;
+    if let Some(record) = &current
+        && record.subject != record_subject
+    {
+        return Err(SignInFailure::AnotherPerson(request.account.clone()));
+    }
+    let replaced = match &current {
+        Some(record) if record.tokens.is_some() => store
+            .tokens(record)
+            .ok()
+            .and_then(|t| t.refresh)
+            .map(|refresh| (record.client_id.clone(), refresh)),
+        _ => None,
+    };
     store.save_anywhere(&mut record, &kept, request.place)?;
+    drop(lock);
+    // The session this sign-in replaced is ended at the issuer, so no live
+    // refresh token is left behind it.
+    if let Some((client, refresh)) = replaced {
+        let _ = chatgpt::revoke(transport, issuer, &client, &refresh).await;
+    }
     Ok(SignedIn {
         record,
         first: previous.is_none(),
         plan,
     })
+}
+
+/// Hold `account`'s lock, waiting as renewal does.
+async fn hold(store: &AccountStore, account: &str) -> Result<AccountLock, AccountError> {
+    let store = store.clone();
+    let account = account.to_owned();
+    let named = account.clone();
+    tokio::task::spawn_blocking(move || store.lock(&account, LOCK_WAIT))
+        .await
+        .map_err(|e| AccountError::Busy(format!("{named}: {e}")))?
 }
 
 /// Read requests on `listener` until one is the callback, answering each:
@@ -424,10 +566,12 @@ async fn wait_for_callback(listener: &tokio::net::TcpListener) -> std::io::Resul
         let (mut stream, _) = listener.accept().await?;
         let mut buffer = Vec::new();
         let mut chunk = [0u8; 1024];
-        let read = tokio::time::timeout(Duration::from_secs(10), async {
+        let read = tokio::time::timeout(CALLBACK_READ_WAIT, async {
             while buffer.len() < MAX_CALLBACK_BYTES && !buffer.windows(4).any(|w| w == b"\r\n\r\n")
             {
-                let n = stream.read(&mut chunk).await?;
+                // Never past the bound, however the request arrives.
+                let room = (MAX_CALLBACK_BYTES - buffer.len()).min(chunk.len());
+                let n = stream.read(&mut chunk[..room]).await?;
                 if n == 0 {
                     break;
                 }
@@ -493,6 +637,9 @@ pub async fn sign_out(
     transport: &dyn HttpTransport,
     account: &str,
 ) -> Result<SignedOut, AccountError> {
+    // Under the account's lock, so a renewal in another process cannot
+    // write back a session this one ended.
+    let _lock = hold(store, account).await?;
     let record = store
         .read(account)?
         .ok_or_else(|| AccountError::Unknown(account.to_owned()))?;
@@ -589,6 +736,18 @@ pub fn import(
     }
     let saved =
         Timestamp::parse_rfc3339(&moved.saved_at).map_err(|_| bad("its saved_at is not a time"))?;
+    // Never over another registration (OpenAI's "Accounts"), nor over a
+    // session still signed in here, whose refresh token would be lost
+    // unrevoked.
+    let _lock = store.lock(account, LOCK_WAIT)?;
+    if let Some(kept) = store.read(account)? {
+        if kept.subject != moved.subject {
+            return Err(SignInFailure::AnotherPerson(account.to_owned()));
+        }
+        if kept.tokens.is_some() {
+            return Err(SignInFailure::SignedIn(account.to_owned()));
+        }
+    }
     let mut record = AccountRecord {
         schema_version: RECORD_VERSION,
         account: account.to_owned(),

@@ -24,6 +24,7 @@ use serde_json::{Value, json};
 struct Plan {
     answer: Result<&'static str, TokenError>,
     asked: Mutex<u32>,
+    refused: Mutex<Vec<String>>,
 }
 
 impl Plan {
@@ -31,6 +32,7 @@ impl Plan {
         Arc::new(Self {
             answer: Ok(token),
             asked: Mutex::new(0),
+            refused: Mutex::new(Vec::new()),
         })
     }
 
@@ -38,6 +40,7 @@ impl Plan {
         Arc::new(Self {
             answer: Err(error),
             asked: Mutex::new(0),
+            refused: Mutex::new(Vec::new()),
         })
     }
 }
@@ -55,6 +58,13 @@ impl TokenSource for Plan {
             Err(TokenError::SignedOut(why)) => Err(TokenError::SignedOut(why.clone())),
             Err(TokenError::Unavailable(why)) => Err(TokenError::Unavailable(why.clone())),
         }
+    }
+
+    async fn refused(&self, access: &Secret) {
+        self.refused
+            .lock()
+            .unwrap()
+            .push(access.expose_to_send().to_owned());
     }
 }
 
@@ -294,12 +304,21 @@ async fn a_plans_errors_are_classified_and_say_what_to_do() {
         ),
     ] {
         let server = server(reply).await;
-        let error = adapter(&server.url, Plan::giving("access-plan"))
+        let plan = Plan::giving("access-plan");
+        let error = adapter(&server.url, Arc::clone(&plan))
             .invoke(request())
             .await
             .unwrap_err();
         assert_eq!(error.class, class, "{error}");
         assert!(error.to_string().contains(says), "{error}");
+        // A refused access token is reported, so the next call renews it first;
+        // no other failure is.
+        let refused = plan.refused.lock().unwrap().clone();
+        if class == ErrorClass::Authentication {
+            assert_eq!(refused, vec!["access-plan".to_owned()]);
+        } else {
+            assert!(refused.is_empty(), "{class:?}");
+        }
     }
 
     // The same limit arriving in a stream after it began.

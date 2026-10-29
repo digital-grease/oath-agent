@@ -58,7 +58,7 @@ use crate::contract::{
     InferenceOutputItem, InferenceRequest, InferenceResult, InferenceStream, ProviderAdapter,
     StreamEvent, ToolCall,
 };
-use crate::credential::{CredentialBinding, CredentialResolver, TokenError, TokenSource};
+use crate::credential::{CredentialBinding, CredentialResolver, Secret, TokenError, TokenSource};
 use crate::error::{ErrorClass, ProviderError};
 use crate::http::{HttpResponse, HttpTransport, Reach};
 use crate::wire::{Rendered, bounded, reach, reached_through, split, tool_names, transport_error};
@@ -281,7 +281,13 @@ impl OpenaiAdapter {
     }
 
     async fn headers(&self) -> Result<Vec<(HeaderName, HeaderValue)>, ProviderError> {
-        let secret = match &self.access {
+        let secret = self.credential().await?;
+        self.headers_with(&secret)
+    }
+
+    /// The bearer this call sends: the binding's key, or the plan's access.
+    async fn credential(&self) -> Result<Secret, ProviderError> {
+        Ok(match &self.access {
             Access::Key(resolver) => self
                 .deployment
                 .binding
@@ -293,7 +299,13 @@ impl OpenaiAdapter {
                 // The issuer could not renew it now: as an outage.
                 TokenError::Unavailable(why) => ProviderError::new(ErrorClass::Network, why),
             })?,
-        };
+        })
+    }
+
+    fn headers_with(
+        &self,
+        secret: &Secret,
+    ) -> Result<Vec<(HeaderName, HeaderValue)>, ProviderError> {
         let mut bearer = HeaderValue::from_str(&format!("Bearer {}", secret.expose_to_send()))
             .map_err(|_| {
                 ProviderError::new(
@@ -949,7 +961,8 @@ impl ProviderAdapter for OpenaiAdapter {
     async fn stream(&self, request: InferenceRequest) -> Result<InferenceStream, ProviderError> {
         let (mut body, names) = self.render(&request)?;
         body["stream"] = Value::Bool(true);
-        let headers = self.headers().await?;
+        let secret = self.credential().await?;
+        let headers = self.headers_with(&secret)?;
         let plan = self.on_a_plan();
         let body = serde_json::to_vec(&body)
             .map_err(|e| ProviderError::new(ErrorClass::InvalidRequest, e.to_string()))?;
@@ -968,8 +981,14 @@ impl ProviderAdapter for OpenaiAdapter {
         let request_id = response.header("x-request-id").map(str::to_owned);
         if response.status != 200 {
             let whole = response.collect().await.map_err(transport_error)?;
-            return Err(error_from(&whole, request_id).with_reached(reached));
+            let error = error_from(&whole, request_id).with_reached(reached);
+            // A plan's access refused: the next call renews it first.
+            if let (Access::Plan(plan), ErrorClass::Authentication) = (&self.access, error.class) {
+                plan.refused(&secret).await;
+            }
+            return Err(error);
         }
+        drop(secret);
         if !crate::sse::is_event_stream(&response) {
             let whole = response.collect().await.map_err(transport_error)?;
             let schema_requested = request.output_schema.is_some();

@@ -145,6 +145,14 @@
 //! `harness.toml`. [`budget`] decides each model call before it is made, so a turn's
 //! ceilings bound what it spends.
 //!
+//! # ChatGPT plans
+//!
+//! [`accounts`] signs a person in to ChatGPT over a loopback listener, signs them
+//! out, imports an account signed in elsewhere, and is the token source a deployment
+//! on a plan asks for access: renewed before it expires, or once the API refused it,
+//! under the account's lock. [`models`] builds such a deployment on the plan route
+//! only, and keeps every session out of the state directory that holds the accounts.
+//!
 //! # What is deliberately absent
 //!
 //! * **Orchestration past depth one.** Children run while their parent

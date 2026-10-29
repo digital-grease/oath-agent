@@ -192,7 +192,7 @@ fn a_first_sign_in_registers_the_app_with_the_hosts_identity_under_pkce() {
     assert_eq!(q["state"], attempt.state);
     assert_eq!(q["nonce"], attempt.nonce);
     assert_eq!(q["code_challenge"].len(), 43);
-    assert!(!q.contains_key("id_token_hint"));
+    assert!(!q.contains_key("id_token_hint") && !q.contains_key("prompt"));
     // The verifier is never sent, and two attempts share nothing.
     assert!(
         !url.expose_to_send()
@@ -205,29 +205,36 @@ fn a_first_sign_in_registers_the_app_with_the_hosts_identity_under_pkce() {
     assert_ne!(host, new_host_id().unwrap());
 }
 
-// A returning account signs in with its issued client and its hints, and never
-// names the app for registration again.
+// A returning account signs in with its issued client, never names the app for
+// registration again, and sends no hint of the account; OpenAI's errors page:
+// consent is asked again only to turn plan use on.
 #[test]
-fn a_returning_sign_in_uses_the_issued_client_and_its_hints() {
-    let attempt = Attempt::new(
-        ClientChoice::Returning {
-            client_id: "oaiapp_issued".into(),
-            id_token_hint: Some(Secret::new("old.id.token".into())),
-            login_hint: Some("person@example.com".into()),
-        },
-        54321,
-    )
-    .unwrap();
-    let q = query(
-        attempt
-            .authorization_url(&Issuer::openai(), "urn:uuid:x")
-            .expose_to_send(),
-    );
+fn a_returning_sign_in_uses_the_issued_client_and_asks_consent_only_when_told() {
+    let url = |consent: bool| {
+        let attempt = Attempt::new(
+            ClientChoice::Returning {
+                client_id: "oaiapp_issued".into(),
+                consent,
+            },
+            54321,
+        )
+        .unwrap();
+        query(
+            attempt
+                .authorization_url(&Issuer::openai(), "urn:uuid:x")
+                .expose_to_send(),
+        )
+    };
+    let q = url(false);
     assert_eq!(q["client_id"], "oaiapp_issued");
-    assert_eq!(q["id_token_hint"], "old.id.token");
-    assert_eq!(q["login_hint"], "person@example.com");
     assert_eq!(q["redirect_uri"], "http://127.0.0.1:54321/auth/callback");
-    assert!(!q.contains_key("agent_name_hint"));
+    assert_eq!(q["scope"], SCOPES);
+    for absent in ["agent_name_hint", "id_token_hint", "login_hint", "prompt"] {
+        assert!(!q.contains_key(absent), "{absent}");
+    }
+    let q = url(true);
+    assert_eq!(q["prompt"], "consent");
+    assert_eq!(q["scope"], SCOPES);
 }
 
 // OpenAI's sign-in step 3: the state is checked first; a decline stops; a
@@ -272,8 +279,7 @@ fn a_callback_is_this_attempts_and_names_the_right_client() {
     let returning = Attempt::new(
         ClientChoice::Returning {
             client_id: "oaiapp_mine".into(),
-            id_token_hint: None,
-            login_hint: None,
+            consent: false,
         },
         PREFERRED_PORT,
     )

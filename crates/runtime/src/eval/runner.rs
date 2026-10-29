@@ -269,7 +269,7 @@ impl Lab {
         super::cost::requirements_met(case, &declarations, &live.deployment)?;
         let prices = super::cost::Prices::of(
             &declarations,
-            &crate::models::plan_deployments(&live.directories),
+            &crate::models::plan_deployments(&declarations, &live.directories),
         );
         let price = if variant.disabled.contains(&Subsystem::DynamicRouting) {
             prices.deployment(&live.deployment)?

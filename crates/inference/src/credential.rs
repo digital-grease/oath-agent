@@ -21,8 +21,8 @@ use oath_core::ids::CredentialBindingId;
 
 /// What kind of credential a binding names.
 ///
-/// Open: introduces the list with "Types:" and no marker. Only the kind the
-/// first adapter uses exists.
+/// Closes the list of credential types; these are the kinds an adapter uses: a
+/// static key, a ChatGPT plan's account, whose access a [`TokenSource`] gives.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum CredentialKind {
@@ -59,6 +59,15 @@ pub trait TokenSource: Send + Sync + std::fmt::Debug {
     ///
     /// Returns [`TokenError`].
     async fn access(&self) -> Result<Secret, TokenError>;
+
+    /// The API refused `access` as a credential: the next [`access`] renews
+    /// first rather than sending it again. An access token since replaced is
+    /// left alone.
+    ///
+    /// [`access`]: TokenSource::access
+    async fn refused(&self, access: &Secret) {
+        let _ = access;
+    }
 }
 
 /// A provider's credential, as a deployment's configuration names it.

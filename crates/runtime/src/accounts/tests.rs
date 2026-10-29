@@ -70,6 +70,16 @@ impl World {
     /// Sign `account` in, the browser played by a task that first asks the
     /// listener for something else, then follows the issuer's redirect.
     async fn sign_in(&self, account: &str) -> Result<SignedIn, SignInFailure> {
+        let (signed, urls) = self.sign_in_seeing(account).await;
+        assert_eq!(urls.len(), 1);
+        signed
+    }
+
+    /// As [`World::sign_in`], with every address the person was shown.
+    async fn sign_in_seeing(
+        &self,
+        account: &str,
+    ) -> (Result<SignedIn, SignInFailure>, Vec<String>) {
         let issuer = Arc::clone(&self.issuer);
         let opened: Arc<Mutex<Vec<String>>> = Arc::default();
         let seen = Arc::clone(&opened);
@@ -107,12 +117,12 @@ impl World {
         )
         .await;
         let urls = opened.lock().unwrap().clone();
-        assert_eq!(urls.len(), 1);
         assert!(
-            !urls[0].contains("id_token_hint") && !urls[0].contains("login_hint"),
+            urls.iter()
+                .all(|u| !u.contains("id_token_hint") && !u.contains("login_hint")),
             "no hint is handed to the browser as an argument"
         );
-        signed
+        (signed, urls)
     }
 
     fn plan(&self, account: &str) -> PlanAccount {
@@ -244,7 +254,7 @@ async fn access_is_renewed_once_under_the_lock_however_many_ask() {
             .clone()
             .unwrap()
     );
-    // The ID token kept is the sign-in's, as the next sign-in's hint.
+    // The ID token kept is the sign-in's, the renewal issuing none.
     assert!(tokens.id_token.is_some());
 }
 
@@ -295,7 +305,8 @@ async fn an_ended_session_is_forgotten_and_an_outage_keeps_it() {
     );
 }
 
-// A renewal that names another person is refused, never kept.
+// A renewal that names another person is refused, never kept: its session is
+// ended at the issuer and the account signed out.
 #[tokio::test]
 async fn a_renewal_naming_another_person_is_not_kept() {
     let world = World::new();
@@ -312,10 +323,159 @@ async fn a_renewal_naming_another_person_is_not_kept() {
         Err(TokenError::SignedOut(why)) if why.contains("another person")
     ));
     let record = world.store.read("chatgpt").unwrap().unwrap();
+    assert_eq!(record.subject, "user-test", "nothing of theirs was kept");
+    assert!(record.tokens.is_none(), "signed out");
+    assert!(
+        world
+            .issuer
+            .state
+            .lock()
+            .unwrap()
+            .revoked
+            .contains(&"refresh-3".to_owned()),
+        "the renewal's session was ended"
+    );
+}
+
+// OpenAI's "replace them together": a renewal whose new ID token cannot be
+// checked now, the issuer's keys being down, keeps the rotated tokens, so the
+// spent refresh token is never sent again.
+#[tokio::test]
+async fn a_renewal_whose_id_token_cannot_be_checked_keeps_its_rotated_tokens() {
+    let world = World::new();
+    world.sign_in("chatgpt").await.unwrap();
+    world.clock.advance(Duration::from_secs(3600 - 60));
+    {
+        let mut state = world.issuer.state.lock().unwrap();
+        state.id_token_on_renewal = true;
+        state.keys_down = true;
+        state.now_unix = NOW + 3600 - 60;
+    }
+    let renewed = world.plan("chatgpt").access().await.unwrap();
+    assert_eq!(renewed.expose_to_send(), "access-3");
+    let record = world.store.read("chatgpt").unwrap().unwrap();
+    let tokens = world.store.tokens(&record).unwrap();
+    assert_eq!(tokens.refresh.unwrap().expose_to_send(), "refresh-3");
+    // Past the next expiry it renews again with the rotated token.
+    world.issuer.state.lock().unwrap().keys_down = false;
+    world.clock.advance(Duration::from_secs(3600));
+    world.issuer.state.lock().unwrap().now_unix = NOW + 2 * 3600;
     assert_eq!(
-        record.access_expires_at,
-        Some(NOW + 3600),
-        "nothing was written"
+        world
+            .plan("chatgpt")
+            .access()
+            .await
+            .unwrap()
+            .expose_to_send(),
+        "access-4"
+    );
+}
+
+// An access token the API refused is renewed before the next call sends
+// anything, though it has not expired; one already replaced is left alone.
+#[tokio::test]
+async fn a_refused_access_token_is_renewed_before_the_next_call() {
+    let world = World::new();
+    world.sign_in("chatgpt").await.unwrap();
+    let plan = world.plan("chatgpt");
+    let first = plan.access().await.unwrap();
+    assert_eq!(world.renewals(), 0);
+    TokenSource::refused(&plan, &first).await;
+    let next = plan.access().await.unwrap();
+    assert_ne!(next.expose_to_send(), first.expose_to_send());
+    assert_eq!(world.renewals(), 1);
+    // The old token reported again changes nothing.
+    TokenSource::refused(&plan, &first).await;
+    assert_eq!(
+        plan.access().await.unwrap().expose_to_send(),
+        next.expose_to_send()
+    );
+    assert_eq!(world.renewals(), 1);
+}
+
+// OpenAI's errors page: a client the issuer no longer knows is forgotten
+// with the account, so the next sign-in registers a new one rather than
+// offering the dead client again.
+#[tokio::test]
+async fn a_client_the_issuer_no_longer_knows_is_forgotten() {
+    let world = World::new();
+    world.sign_in("chatgpt").await.unwrap();
+    world.clock.advance(Duration::from_secs(3600 - 60));
+    world.issuer.state.lock().unwrap().renewal = Renewal::Refuse("invalid_client".into());
+    assert!(matches!(
+        world.plan("chatgpt").access().await,
+        Err(TokenError::SignedOut(_))
+    ));
+    assert!(world.store.read("chatgpt").unwrap().is_none());
+    world.issuer.state.lock().unwrap().renewal = Renewal::Rotate;
+    let (again, urls) = world.sign_in_seeing("chatgpt").await;
+    assert!(again.unwrap().first);
+    assert!(urls[0].contains("client_id=dynamic_agent_client"));
+}
+
+// OpenAI's sign-in step 4: a code the issuer refuses is discarded and the
+// person authorizes once more with the client just issued, never
+// registering a second app.
+#[tokio::test]
+async fn a_refused_code_is_tried_again_with_the_client_just_issued() {
+    let world = World::new();
+    world.issuer.state.lock().unwrap().refuse_codes = 1;
+    let (signed, urls) = world.sign_in_seeing("chatgpt").await;
+    signed.unwrap();
+    assert_eq!(urls.len(), 2);
+    assert!(urls[0].contains("client_id=dynamic_agent_client"));
+    assert!(urls[1].contains("client_id=oaiapp_test") && !urls[1].contains("agent_name_hint"));
+}
+
+// OpenAI's errors page: an account whose plan use was declined is asked to
+// consent again when signed in again, and only then.
+#[tokio::test]
+async fn signing_in_again_after_declining_the_plan_asks_consent() {
+    let world = World::new();
+    world.issuer.state.lock().unwrap().plan = false;
+    world.sign_in("chatgpt").await.unwrap();
+    world.issuer.state.lock().unwrap().plan = true;
+    let (again, urls) = world.sign_in_seeing("chatgpt").await;
+    assert!(again.unwrap().plan);
+    assert!(urls[0].contains("prompt=consent"));
+    let (_, urls) = world.sign_in_seeing("chatgpt").await;
+    assert!(!urls[0].contains("prompt="), "never on an ordinary sign-in");
+}
+
+// Signing out waits for a renewal holding the account's lock, so the renewal
+// cannot write back a session the sign-out ended; a sign-in that replaces a
+// session ends the old one at the issuer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn signing_out_and_in_take_the_accounts_lock_and_end_what_they_replace() {
+    let world = World::new();
+    world.sign_in("chatgpt").await.unwrap();
+    let held = world.store.lock("chatgpt", Duration::from_secs(1)).unwrap();
+    let store = world.store.clone();
+    let issuer = Arc::clone(&world.issuer);
+    let out = tokio::spawn(async move {
+        sign_out(&store, &testing::issuer(), issuer.as_ref(), "chatgpt").await
+    });
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(!out.is_finished(), "it waits for the lock");
+    drop(held);
+    assert_eq!(out.await.unwrap().unwrap(), SignedOut::Revoked);
+
+    world.sign_in("chatgpt").await.unwrap();
+    let replaced = world
+        .issuer
+        .state
+        .lock()
+        .unwrap()
+        .current_refresh
+        .clone()
+        .unwrap();
+    world.sign_in("chatgpt").await.unwrap();
+    let state = world.issuer.state.lock().unwrap();
+    let kept = state.current_refresh.clone().unwrap();
+    assert!(
+        state.revoked.contains(&replaced) && !state.revoked.contains(&kept),
+        "the replaced session was ended, the new one kept: {:?}",
+        state.revoked
     );
 }
 
@@ -411,6 +571,32 @@ fn an_imported_record_keeps_this_hosts_identity() {
             "{field}"
         );
     }
+    // OpenAI's "Accounts": never over another person's registration, nor
+    // over a session still signed in here.
+    let again = |text: &serde_json::Value| {
+        import(
+            &world.store,
+            &testing::issuer(),
+            world.clock.as_ref(),
+            here,
+            "moved",
+            &text.to_string(),
+            TokenPlace::Keyring,
+        )
+    };
+    assert!(matches!(
+        again(&moved),
+        Err(SignInFailure::SignedIn(name)) if name == "moved"
+    ));
+    let mut someone = moved.clone();
+    someone["subject"] = "someone-else".into();
+    assert!(matches!(
+        again(&someone),
+        Err(SignInFailure::AnotherPerson(_))
+    ));
+    world.store.sign_out("moved").unwrap();
+    assert!(again(&someone).is_err(), "signed out, still theirs");
+    again(&moved).expect("signed out, the same person's");
 }
 
 // An account's models, asked for with its access.

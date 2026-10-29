@@ -392,7 +392,7 @@ impl Experiments {
         let declarations = crate::models::read_declarations(&models.directories)?;
         let prices = super::cost::Prices::of(
             &declarations,
-            &crate::models::plan_deployments(&models.directories),
+            &crate::models::plan_deployments(&declarations, &models.directories),
         );
         let held = prices.deployment(&models.deployment)?;
         let price_of = |variant: &HarnessVariant| {
@@ -690,7 +690,7 @@ impl Experiments {
         let declarations = crate::models::read_declarations(&models.directories)?;
         let prices = super::cost::Prices::of(
             &declarations,
-            &crate::models::plan_deployments(&models.directories),
+            &crate::models::plan_deployments(&declarations, &models.directories),
         );
         let per_call = self.judge.as_ref().map_or(0, |j| j.call_bound());
         let mut bound = 0u64;

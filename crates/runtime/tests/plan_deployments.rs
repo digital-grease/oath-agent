@@ -491,6 +491,51 @@ fn background_work_uses_a_plan_only_when_named_for_it() {
     assert_eq!(named.bound_micros, 0, "a plan costs the budget nothing");
 }
 
+// A deployment is on a plan when the binding it selects is a subscription; one
+// that selects a key is priced by its key, however many subscription bindings
+// also name it, and an evaluation budget spent stops it.
+#[test]
+fn a_deployment_that_selects_a_key_is_priced_per_token() {
+    let lab = Lab::new();
+    lab.files(
+        &format!(
+            "{MODEL}[deployments.gpt-plan]\nmodel = \"gpt\"\nprovider = \"openai\"\n\
+             provider_model = \"model-paid\"\nendpoint = \"https://api.openai.com/v1/responses\"\n\
+             credential = \"gpt-key\"\npricing = {{ input = 2.0, output = 8.0 }}\n"
+        ),
+        &format!(
+            "{PLAN_BINDING}[credentials.gpt-key]\ndeployment = \"gpt-plan\"\nenvironment = \"OPENAI_API_KEY\"\n"
+        ),
+    );
+    let directories = ExtensionDirectories {
+        system: None,
+        user: Some(lab.config_dir()),
+        project: false,
+    };
+    let declarations = oath_runtime::models::read_declarations(&directories).unwrap();
+    let bound = AgentBound {
+        calls: 8,
+        input: 64_000,
+        output: 4_000,
+    };
+    let spent_budget = EvalBudget {
+        monthly_micros: Some(1),
+        deployment: Some("gpt-plan".into()),
+    }
+    .agent(
+        &declarations,
+        1,
+        bound,
+        &oath_runtime::policy_files::PolicyDirectories::none(),
+        Arc::new(Key),
+        &directories,
+    );
+    assert!(
+        spent_budget.is_err(),
+        "a key's spend is bounded by the month's budget"
+    );
+}
+
 // The state directory holding a person's accounts is the host's alone; no
 // session works in it, in a folder within it, or in one that holds it, so no
 // tool reads an account's tokens.

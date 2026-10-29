@@ -56,7 +56,11 @@
 //!   directory handles, so a link in it is refused rather than followed;
 //! * [`credential`] — the host's credential resolver, over the Secret Service
 //!   keyring and the environment, which the provider adapter and the MCP
-//!   gateway share.
+//!   gateway share;
+//! * [`account`]: the account store, the host's per-machine state directory and
+//!   identity, a ChatGPT account's record, its tokens in the keyring or a
+//!   protected file and in no record, and the lock renewal, signing in and
+//!   signing out take.
 //!
 //! # What is still deliberately absent
 //!

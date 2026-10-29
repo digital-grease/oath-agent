@@ -244,6 +244,11 @@ pub struct RouteRequest<'a> {
     pub cost_ceiling: bool,
     /// Deployments already tried for this invocation.
     pub already_tried: &'a [DeploymentId],
+    /// Deployments this invocation's chain has called without keeping an
+    /// answer, though no step excludes them: one whose overflowing context
+    /// was compacted for it again. A plan among them holds the chain off
+    /// deployments billed per token, as one it gave up does.
+    pub called: &'a [DeploymentId],
     /// The lease that holds this workload's route for its holder, if one
     /// does: its route is kept unless a reason ends it.
     pub lease: Option<&'a RouteLease>,
@@ -327,6 +332,7 @@ impl<'a> RouteRequest<'a> {
             pin: None,
             cost_ceiling: false,
             already_tried: &[],
+            called: &[],
             lease: None,
             fallback: None,
             other_family_than: None,
@@ -419,22 +425,21 @@ impl Router {
     }
 
     /// Whether this decision keeps off deployments billed per token: once its
-    /// chain has tried a deployment on a plan, or while a plan that would serve
-    /// this workload is paused for its limit; unless the session's pin leaves
-    /// out every deployment on a plan, which is the person choosing who serves.
-    fn holds_paid(&self, request: &RouteRequest<'_>, now: Timestamp) -> bool {
+    /// chain has tried a deployment on a plan, or while a paused plan would
+    /// have won this route; unless the session's pin leaves out every
+    /// deployment on a plan, which is the person choosing who serves.
+    fn holds_paid(&self, request: &RouteRequest<'_>, minimum: Option<u32>, now: Timestamp) -> bool {
         let deployments = self.registry.deployments();
-        let tried_a_plan = request.already_tried.iter().any(|id| {
-            self.registry
-                .get(*id)
-                .is_some_and(|e| e.plan_account.is_some())
-        });
-        let plan_paused = deployments.iter().any(|e| {
-            e.deployment.serves(request.intent.workload_class)
-                && e.plan_account
-                    .as_deref()
-                    .is_some_and(|account| self.health.plan_paused(account, now))
-        });
+        let tried_a_plan = request
+            .already_tried
+            .iter()
+            .chain(request.called)
+            .any(|id| {
+                self.registry
+                    .get(*id)
+                    .is_some_and(|e| e.plan_account.is_some())
+            });
+        let plan_paused = !tried_a_plan && self.paused_plan_would_serve(request, minimum, now);
         let pin_leaves_out_plans = request.pin.is_some_and(|pin| {
             !deployments.iter().any(|e| {
                 e.plan_account.is_some()
@@ -445,6 +450,66 @@ impl Router {
             })
         });
         (tried_a_plan || plan_paused) && !pin_leaves_out_plans
+    }
+
+    /// Whether a deployment on a paused plan would have won this route were
+    /// it not paused: the work that is the plan's, which its limit must not
+    /// move to a deployment billed per token. Every candidate is judged as the
+    /// route judges it, its hard requirements, policy and pin included, and
+    /// scored as healthy, so work a plan would never have served, or would have
+    /// lost, is not held. No trial is claimed.
+    fn paused_plan_would_serve(
+        &self,
+        request: &RouteRequest<'_>,
+        minimum: Option<u32>,
+        now: Timestamp,
+    ) -> bool {
+        let paused = |entry: &RegisteredDeployment| {
+            entry
+                .plan_account
+                .as_deref()
+                .is_some_and(|account| self.health.plan_paused(account, now))
+        };
+        let deployments = self.registry.deployments();
+        if !deployments.iter().any(&paused) {
+            return false;
+        }
+        let mut shadow: Vec<Viable<'_>> = deployments
+            .iter()
+            .enumerate()
+            .filter_map(|(order, entry)| {
+                let constraints = entry.adapter.constraints();
+                let local = self.is_local(entry);
+                if exclusion(entry, &constraints, request, minimum, local).is_some() {
+                    return None;
+                }
+                Some(Viable {
+                    entry,
+                    effort: effective_reasoning(&constraints, request.intent)?,
+                    order,
+                    quality: quality(entry, request.intent),
+                    cost: expected_cost(entry, request.demand, local),
+                    latency: self.health.latency(entry.id()),
+                    health: HealthState::Healthy,
+                    local,
+                })
+            })
+            .collect();
+        let schema_required = request.intent.requirements.requires_structured_output
+            || request.demand.structured_output_required;
+        if schema_required && shadow.iter().any(|v| native(v.entry, request.schema)) {
+            shadow.retain(|v| native(v.entry, request.schema));
+        }
+        let scores = score(
+            &shadow,
+            self.registry.preferences(),
+            request.other_family_than,
+        );
+        shadow
+            .iter()
+            .zip(&scores)
+            .max_by_key(|(v, score)| (**score, std::cmp::Reverse(v.order)))
+            .is_some_and(|(v, _)| paused(v.entry))
     }
 
     /// The same router, reading `health`, which a host shares among every
@@ -536,7 +601,7 @@ impl Router {
         // winner's are given back.
         let mut trials: Vec<DeploymentId> = Vec::new();
         let minimum = self.registry.minimum_quality(intent.workload_class);
-        let hold_paid = self.holds_paid(request, now);
+        let hold_paid = self.holds_paid(request, minimum, now);
 
         for (order, entry) in self.registry.deployments().iter().enumerate() {
             let constraints = entry.adapter.constraints();
@@ -2803,11 +2868,27 @@ mod tests {
 
         let plan = billed("plan", Some("chatgpt"), None, 100);
         let paid = billed("paid", None, Some((1_000_000, 2_000_000)), 200);
-        let plan_id = plan.id();
+        let (plan_id, paid_id) = (plan.id(), paid.id());
         let only_paid = Router::new(ModelRegistry::new(vec![plan, paid]));
         assert!(
             open_route(&only_paid, &[plan_id], None, Timestamp::UNIX_EPOCH).is_err(),
             "with nothing but a paid deployment left, the call fails"
+        );
+        // A plan called and compacted for, though not given up, holds the
+        // chain's later routes off the paid one too.
+        let request_intent = intent(InferenceRequirements::default());
+        let request_demand = demand(100, Vec::new());
+        let mut request = RouteRequest::new(&request_intent, &request_demand);
+        request.permissions = OPEN;
+        let called = [plan_id];
+        request.called = &called;
+        let routed = only_paid
+            .route(RouteDecisionId::generate(), &request, Timestamp::UNIX_EPOCH)
+            .unwrap();
+        assert_eq!(routed.decision.selected_deployment_id, plan_id);
+        assert!(
+            excluded_for(&routed.decision, paid_id, "PLAN_HOLDS"),
+            "an overflow on the plan counts as having tried it"
         );
         // A chain that tried only paid deployments is held by nothing.
         let free_first = billed("zero", None, Some((0, 0)), 100);
@@ -2829,7 +2910,7 @@ mod tests {
     #[test]
     fn a_plans_limit_pauses_its_account_and_holds_new_routes_off_paid_ones() {
         let now = Timestamp::UNIX_EPOCH;
-        let plan = billed("plan", Some("chatgpt"), None, 100);
+        let plan = billed("plan", Some("chatgpt"), None, 300);
         let other = billed("plan-two", Some("chatgpt"), None, 90);
         let paid = billed("paid", None, Some((1_000_000, 2_000_000)), 200);
         let zero = billed("zero", None, Some((0, 0)), 10);
@@ -2869,6 +2950,60 @@ mod tests {
         assert!(!router.health().plan_paused("chatgpt", later));
         let decision = open_route(&router, &[], None, later).unwrap();
         assert_ne!(decision.selected_deployment_id, zero_id);
+    }
+
+    // A paused plan holds off paid deployments only the work it would have
+    // served; work it would have lost, or could never serve under the session's
+    // policy, goes where it always went.
+    #[test]
+    fn a_paused_plan_holds_only_the_work_that_was_its_own() {
+        let now = Timestamp::UNIX_EPOCH;
+        let plan = billed("plan", Some("chatgpt"), None, 100);
+        let mut paid = billed("paid", None, Some((1_000_000, 2_000_000)), 400);
+        paid.deployment.provider = oath_core::inference::ProviderKind::Anthropic;
+        let (plan_id, paid_id) = (plan.id(), paid.id());
+        let router = Router::new(ModelRegistry::new(vec![plan, paid]));
+        router.health().record(
+            plan_id,
+            crate::health::Observed::Failed {
+                class: crate::error::ErrorClass::UsageLimit,
+                retry_after_ms: None,
+            },
+            now,
+        );
+        // The paid one wins this work with the plan healthy, so the plan's
+        // pause moves nothing.
+        let decision = open_route(&router, &[], None, now).unwrap();
+        assert_eq!(decision.selected_deployment_id, paid_id);
+
+        // A plan that would win, under a policy that denies OpenAI, would
+        // never have served the session: nothing is held for it.
+        let plan = billed("plan", Some("chatgpt"), None, 900);
+        let mut paid = billed("paid", None, Some((1_000_000, 2_000_000)), 100);
+        paid.deployment.provider = oath_core::inference::ProviderKind::Anthropic;
+        let (plan_id, paid_id) = (plan.id(), paid.id());
+        let router = Router::new(ModelRegistry::new(vec![plan, paid]));
+        router.health().record(
+            plan_id,
+            crate::health::Observed::Failed {
+                class: crate::error::ErrorClass::UsageLimit,
+                retry_after_ms: None,
+            },
+            now,
+        );
+        let request_intent = intent(InferenceRequirements::default());
+        let request_demand = demand(100, Vec::new());
+        let mut request = RouteRequest::new(&request_intent, &request_demand);
+        request.permissions = RoutingPermissions {
+            openai: false,
+            ..OPEN
+        };
+        let routed = router
+            .route(RouteDecisionId::generate(), &request, now)
+            .unwrap();
+        assert_eq!(routed.decision.selected_deployment_id, paid_id);
+        // With OpenAI allowed, the same work is the plan's and is held.
+        assert!(open_route(&router, &[], None, now).is_err());
     }
 
     // On a plan, a refused credential holds the deployment and then admits one
