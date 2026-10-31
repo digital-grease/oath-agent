@@ -141,11 +141,25 @@ fn print_recorded(recorded: &Recorded) {
     if let Some(digest) = &record.digest {
         println!("digest    {digest}");
     }
+    // Whether `uv` installed anything, so a person, and a test, can tell an
+    // environment made now from one found in place.
+    if recorded.lock.is_some() {
+        if recorded.built {
+            println!("made      now, for this runtime");
+        } else {
+            println!("made      already: found in place for this runtime, nothing installed");
+        }
+    }
     if recorded.changed {
         println!(
             "recorded  {}: each session working here gets a new kernel, its namespace restored, \
              at its next execution",
             record.id
+        );
+    } else if recorded.built {
+        println!(
+            "unchanged: the folder already has exactly these; their environment, not on this \
+             host as recorded, was made again"
         );
     } else {
         println!("unchanged: the folder already has exactly these, made for this runtime");

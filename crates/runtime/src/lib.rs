@@ -24,16 +24,16 @@
 //!
 //! [`kernels`] holds each session's kernel: started at its first `python.execute`,
 //! restored from the session's latest save, saved after every execution and at
-//! shutdown, replaced when the workspace view its session's grants give changes, and
-//! recorded at each step. [`turn`] runs an execution in it, and journals each host
-//! call the code makes as an operation of its own, decided by the same capability a
-//! direct tool uses. [`python`] provisions the managed runtime. [`sdk`] is the
-//! host's side of the SDK: the closed table of `(service, method)` to the direct
-//! tool each method is, the one method with no tool, and the evidence authority an
-//! execution's result carries. What an execution displays is kept by `displays`:
-//! each representation a `DISPLAY` artifact, each display recorded as
-//! `kernel.display.produced` as it arrives, and a line per display in the
-//! execution's observation.
+//! shutdown, replaced when the workspace view its session's grants give changes or
+//! its folder's packages do, and recorded at each step. [`turn`] runs an execution
+//! in it, and journals each host call the code makes as an operation of its own,
+//! decided by the same capability a direct tool uses. [`python`] provisions the
+//! managed runtime. [`sdk`] is the host's side of the SDK: the closed table of
+//! `(service, method)` to the direct tool each method is, the one method with no
+//! tool, and the evidence authority an execution's result carries. What an execution
+//! displays is kept by `displays`: each representation a `DISPLAY` artifact, each
+//! display recorded as `kernel.display.produced` as it arrives, and a line per
+//! display in the execution's observation.
 //!
 //! # Native memory
 //!

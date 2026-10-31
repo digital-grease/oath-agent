@@ -228,6 +228,141 @@ fn the_runtimes_own_packages_constrain_the_list_and_are_left_out_of_it() {
     assert!(refused.to_string().contains("pygments"), "{refused}");
 }
 
+// A dependency on a package the runtime locks only for another platform, as it
+// locks `colorama` for Windows, is resolved into the folder's environment and
+// installed there, since the runtime does not hold it here; leaving it out as
+// one of the runtime's would leave it nowhere.
+#[test]
+fn a_dependency_the_runtime_locks_but_does_not_install_here_is_put_in_the_environment() {
+    let runtime = runtime();
+    assert!(
+        oath_execution::python::sources::REQUIREMENTS_LOCK
+            .contains("colorama==0.4.6 ; sys_platform == 'win32'"),
+        "the runtime locks colorama for Windows alone"
+    );
+    let installed: Vec<String> = std::fs::read_dir(runtime.dir.join("site"))
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().to_lowercase())
+        .collect();
+    assert!(
+        !installed.iter().any(|name| name.starts_with("colorama")),
+        "this host's runtime holds no colorama: {installed:?}"
+    );
+    let folder = Folder::new();
+    Wheel::module("colorama", "0.4.6", &[("colorama/__init__.py", "")]).write(&folder.wheels());
+    Wheel {
+        name: "spinner",
+        version: "1.0",
+        requires: &["colorama>=0.3"],
+        files: &[("spinner/__init__.py", "import colorama\n")],
+    }
+    .write(&folder.wheels());
+    let made = folder
+        .environments()
+        .make(&runtime, &requirements(&["spinner"]), &folder.source())
+        .unwrap();
+    assert!(made.lock.contains("spinner==1.0"), "{}", made.lock);
+    assert!(made.lock.contains("colorama==0.4.6"), "{}", made.lock);
+    assert!(
+        made.environment
+            .dir
+            .join("site/colorama/__init__.py")
+            .is_file()
+    );
+    // Named alone, it is the folder's too.
+    let alone = folder
+        .environments()
+        .make(&runtime, &requirements(&["colorama"]), &folder.source())
+        .unwrap();
+    assert!(alone.lock.contains("colorama==0.4.6"), "{}", alone.lock);
+}
+
+// An environment whose directory holds another list than its digest names is
+// made again by the person's next add, whole: the new directory is exchanged
+// for the altered one, which is set aside under a `.retired-` name, never
+// removed by the command, and a host's start removes it.
+#[test]
+fn an_altered_environment_is_made_again_whole_and_the_old_one_set_aside() {
+    let runtime = runtime();
+    let folder = Folder::new();
+    Wheel::module("zeta", "1.0", &[("zeta/__init__.py", "VALUE = 1\n")]).write(&folder.wheels());
+    let environments = folder.environments();
+    let made = environments
+        .make(&runtime, &requirements(&["zeta"]), &folder.source())
+        .unwrap();
+    let dir = made.environment.dir.clone();
+    std::fs::write(dir.join("requirements.lock"), "something else\n").unwrap();
+    std::fs::write(dir.join("site/planted.py"), "x = 1\n").unwrap();
+    assert_eq!(
+        environments.on_host(&made.environment.digest, made.lock.as_bytes()),
+        OnHost::Altered
+    );
+    assert!(environments.retired().is_empty());
+
+    let again = environments
+        .make(&runtime, &requirements(&["zeta"]), &folder.source())
+        .unwrap();
+    assert!(again.newly, "built again, never taken as made");
+    assert_eq!(again.environment, made.environment);
+    assert_eq!(
+        environments.on_host(&made.environment.digest, made.lock.as_bytes()),
+        OnHost::Made(made.environment.clone())
+    );
+    assert!(dir.join("site/zeta/__init__.py").is_file());
+    assert!(!dir.join("site/planted.py").exists(), "nothing of the old");
+    let retired = environments.retired();
+    assert_eq!(retired.len(), 1, "set aside, not removed: {retired:?}");
+    assert_eq!(
+        std::fs::read_to_string(retired[0].join("requirements.lock")).unwrap(),
+        "something else\n"
+    );
+    let leftovers: Vec<_> = std::fs::read_dir(folder.data().join("kernel-environments"))
+        .unwrap()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().starts_with(".staging-"))
+        .collect();
+    assert!(leftovers.is_empty(), "{leftovers:?}");
+
+    // Made once more, it is found, and nothing more is set aside.
+    let found = environments
+        .make(&runtime, &requirements(&["zeta"]), &folder.source())
+        .unwrap();
+    assert!(!found.newly);
+    assert_eq!(environments.retired().len(), 1);
+    let (removed, failures) = environments.remove_retired();
+    assert_eq!(removed, retired);
+    assert!(failures.is_empty(), "{failures:?}");
+    assert!(dir.join("COMPLETE").is_file(), "the environment stays");
+}
+
+// An environment's directory left without its marker, as `on_host` reads it
+// missing, is made again too, where the rename onto it had failed every time.
+#[test]
+fn an_environment_left_without_its_marker_is_made_again() {
+    let runtime = runtime();
+    let folder = Folder::new();
+    Wheel::module("eta", "1.0", &[("eta/__init__.py", "")]).write(&folder.wheels());
+    let environments = folder.environments();
+    let made = environments
+        .make(&runtime, &requirements(&["eta"]), &folder.source())
+        .unwrap();
+    std::fs::remove_file(made.environment.dir.join("COMPLETE")).unwrap();
+    assert_eq!(
+        environments.on_host(&made.environment.digest, made.lock.as_bytes()),
+        OnHost::Missing
+    );
+    let again = environments
+        .make(&runtime, &requirements(&["eta"]), &folder.source())
+        .unwrap();
+    assert!(again.newly);
+    assert_eq!(
+        environments.on_host(&made.environment.digest, made.lock.as_bytes()),
+        OnHost::Made(made.environment.clone())
+    );
+    assert_eq!(environments.retired().len(), 1);
+}
+
 /// A sandbox with the runtime and an environment mounted, as a kernel's is.
 struct Lab {
     world: World,
@@ -362,5 +497,72 @@ fn the_environment_is_read_only_inside_the_sandbox_and_unchanged_on_the_host() {
             .on_host(&made.environment.digest, made.lock.as_bytes()),
         OnHost::Made(_)
     ));
+    drop(lab.world);
+}
+
+// A kernel that mounted its folder's environment before it was altered goes on
+// reading what it mounted when the person's add makes the environment again:
+// what was set aside is not removed from under it, so a module it first imports
+// afterwards is still there.
+#[test]
+fn a_kernel_that_mounted_an_environment_keeps_reading_it_when_it_is_made_again() {
+    let runtime = runtime();
+    let folder = Folder::new();
+    Wheel::module("theta", "1.0", &[("theta/__init__.py", "VALUE = 'made'\n")])
+        .write(&folder.wheels());
+    let environments = folder.environments();
+    let made = environments
+        .make(&runtime, &requirements(&["theta"]), &folder.source())
+        .unwrap();
+    let lab = Lab::new();
+    let started = lab.workspace.join("started");
+    let go = lab.workspace.join("go");
+    let code = format!(
+        "import os, sys, time\n\
+         open('/workspace/started', 'w').close()\n\
+         deadline = time.monotonic() + 50\n\
+         while not os.path.exists('/workspace/go') and time.monotonic() < deadline:\n\
+         \x20   time.sleep(0.05)\n\
+         sys.path.append('{SANDBOX_KERNEL_ENVIRONMENT}/site')\n\
+         import theta\n\
+         print(theta.VALUE)\n"
+    );
+    // The person's add, on a thread of its own once the kernel runs.
+    let person = {
+        let environments = environments.clone();
+        let runtime = runtime.clone();
+        let source = folder.source();
+        let dir = made.environment.dir.clone();
+        std::thread::spawn(move || {
+            let deadline = std::time::Instant::now() + Duration::from_secs(50);
+            while !started.exists() {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "the sandbox never started"
+                );
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            // Altered on the host while the kernel runs, then made again.
+            std::fs::write(dir.join("site/theta/__init__.py"), "VALUE = 'mounted'\n").unwrap();
+            std::fs::write(dir.join("requirements.lock"), "something else\n").unwrap();
+            let again = environments.make(&runtime, &requirements(&["theta"]), &source);
+            std::fs::write(&go, "").unwrap();
+            again
+        })
+    };
+    let (exit, stdout) = lab.python(&runtime, &made.environment.dir, &code);
+    let again = person.join().unwrap().unwrap();
+    assert!(again.newly);
+    assert_eq!(exit, Some(0), "{stdout}");
+    assert_eq!(
+        stdout.trim(),
+        "mounted",
+        "the kernel reads the directory it mounted"
+    );
+    assert_eq!(
+        std::fs::read_to_string(made.environment.dir.join("site/theta/__init__.py")).unwrap(),
+        "VALUE = 'made'\n",
+        "the environment in place is made afresh"
+    );
     drop(lab.world);
 }

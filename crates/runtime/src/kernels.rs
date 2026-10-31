@@ -80,6 +80,24 @@ const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
 /// may take, and never stopped part way.
 const RESTART_SLACK: Duration = Duration::from_secs(1);
 
+/// How long a person's restart waits for a host call the execution it
+/// interrupts is making to be answered, before it counts the interrupt's
+/// grace ([`Kernel::host_call_answered_within`]).
+///
+/// **Provisional**. A call told to stop is still awaited, so its operation is
+/// recorded whole, and the code hears the interrupt only once it is answered. A
+/// wait for a person or for a process answers at once; a join from code answers
+/// once each child it runs has finished its turn, bounded by that child's wall
+/// time, ten minutes by default
+/// ([`crate::agents::DEFAULT_CHILD_WALL_TIME_MS`]), and the grace a child past
+/// it is given to stop ([`crate::session::CHILD_STOP_GRACE`]). The restart
+/// waits that long, so a plain restart during a join still saves the namespace;
+/// past it, as for code that does not stop, the kernel is stopped without a
+/// save. A child given a longer wall time than the default can outlast it.
+const RESTART_CALL_WAIT: Duration =
+    Duration::from_millis(crate::agents::DEFAULT_CHILD_WALL_TIME_MS)
+        .saturating_add(crate::session::CHILD_STOP_GRACE);
+
 /// Whose kernel, and against what.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct KernelOwner {
@@ -1113,6 +1131,14 @@ impl PythonHost {
             Found::Idle => (true, None),
             Found::Executing(operation) => {
                 session.kernel.interrupt_for_restart();
+                // The code hears the interrupt only once a call it is making
+                // is answered: one still finishing after it was told to
+                // stop, a join whose children finish their turns, is waited
+                // for first, so the namespace can still be saved.
+                session
+                    .kernel
+                    .host_call_answered_within(RESTART_CALL_WAIT)
+                    .await;
                 match session
                     .stepped_aside_within(INTERRUPT_GRACE + RESTART_SLACK)
                     .await

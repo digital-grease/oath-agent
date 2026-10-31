@@ -19,19 +19,22 @@
 //! Everything minted covers exactly the capability and resource asked about
 //! (invariant 3), for the agent that asked, and is not delegable.
 //!
-//! # Two commits, in the order that fails closed
+//! # One commit, the answer first in it
 //!
 //! The answer and what it mints are separate events (`approval.granted`, then
-//! `capability.grant.issued` or `policy.rule.created`), and the event writer
-//! commits one event at a time. They are committed answer first, and the mint
-//! names the answer as its cause. A crash between the two leaves an approval
-//! that says "allowed" with nothing minted behind it, which authorizes nothing:
-//! the person is asked again. The other order could leave authority standing
-//! with no recorded decision behind it, which is the failure that matters.
+//! `capability.grant.issued` or `policy.rule.created`), committed in one
+//! transaction, answer first, the mint naming the answer as its cause, and
+//! published only once both are in. Authority never stands with no recorded
+//! decision behind it, which is the failure that matters; and an answer is
+//! never seen allowed before what it minted is there, so a call waiting on
+//! the answer, inside an execution, by the bus or by looking at the store,
+//! and authorized again the moment it reads it, finds the grant or the rule
+//! and is not asked a second time. A crash, or a mint that fails, leaves the
+//! question pending, and the person may answer again.
 //!
-//! The answer's commit is conditional on the request still being `PENDING`, so
-//! two deciders answering at once cannot both mint: the second is refused
-//! before it reaches the mint.
+//! The answer's write is conditional on the request still being `PENDING`, so
+//! two deciders answering at once cannot both mint: the second is refused,
+//! and nothing of its transaction stays.
 //!
 //! # A question does not wait forever
 //!
@@ -232,9 +235,10 @@ impl ApprovalDesk {
     ///
     /// Returns [`ApprovalError::NotFound`] for an unknown request,
     /// [`ApprovalError::NotPending`] if it was already answered, expired or
-    /// cancelled, and [`ApprovalError::Store`] if either commit fails. If the
-    /// mint fails after the answer committed, the answer stands and nothing is
-    /// minted; see the module documentation for why that order.
+    /// cancelled, and [`ApprovalError::Store`] if the commit fails. The answer
+    /// and its mint commit together or not at all, so a mint that fails
+    /// leaves the question pending with nothing recorded; see the module
+    /// documentation.
     pub fn resolve(
         &self,
         approval_id: ApprovalRequestId,
@@ -296,6 +300,9 @@ impl ApprovalDesk {
         };
         let mut answer_event =
             self.about(&request, StreamRef::task(request.task_id), answer, None)?;
+        // Its identity is given now, not at its append, since what it mints
+        // and the constraint a denial records name it in the same commit.
+        answer_event.id = self.writer.ids().next();
         let mut mutations = vec![StateMutation::ResolveApprovalRequest {
             approval_id,
             resolution,
@@ -314,7 +321,6 @@ impl ApprovalDesk {
                 &request.resource_scope,
             )?
         {
-            answer_event.id = self.writer.ids().next();
             mutations.push(StateMutation::InsertTaskConstraint(Box::new(
                 constraint_for(
                     self.writer.ids().next(),
@@ -331,28 +337,34 @@ impl ApprovalDesk {
                 ),
             )));
         }
-        let answered = self
-            .writer
-            .commit(answer_event, mutations)
-            .map_err(|e| refusal(e, approval_id))?;
+        // The answer and its mint commit as one (module documentation): the
+        // mint names the answer, appended before it in the same transaction.
+        let answer_id = answer_event.id;
+        let mut batch = vec![(answer_event, mutations)];
 
         if resolution == ApprovalResolution::AllowedPolicy {
             let rule = self.standing_rule(&request)?;
-            self.writer.commit(
+            batch.push((
                 self.about_at(
                     &request,
                     StreamRef::system(),
                     DomainEvent::PolicyRuleCreated(PolicyRuleCreated::from(&rule)),
-                    Some(answered.id),
+                    Some(answer_id),
                     rule.created_at,
                 )?,
                 vec![StateMutation::InsertPolicyRule(Box::new(rule.clone()))],
-            )?;
+            ));
+            self.writer
+                .commit_all(batch)
+                .map_err(|e| refusal(e, approval_id))?;
             return Ok(ApprovalOutcome::RuleCreated {
                 rule: Box::new(rule),
             });
         }
         let Some(lifetime) = resolution.minted_lifetime() else {
+            self.writer
+                .commit_all(batch)
+                .map_err(|e| refusal(e, approval_id))?;
             return Ok(ApprovalOutcome::Denied);
         };
 
@@ -380,18 +392,21 @@ impl ApprovalDesk {
                 .flatten(),
             status: GrantStatus::Active,
         };
-        self.writer.commit(
+        batch.push((
             self.about_at(
                 &request,
                 StreamRef::capability(grant.id),
                 DomainEvent::CapabilityGrantIssued(CapabilityGrantIssued::from(&grant)),
-                Some(answered.id),
+                Some(answer_id),
                 grant.created_at,
             )?,
             vec![StateMutation::InsertCapabilityGrant(Box::new(
                 grant.clone(),
             ))],
-        )?;
+        ));
+        self.writer
+            .commit_all(batch)
+            .map_err(|e| refusal(e, approval_id))?;
         Ok(ApprovalOutcome::Granted {
             grant: Box::new(grant),
         })

@@ -25,7 +25,7 @@ use oath_core::session::LoopOutcome;
 use oath_core::time::Clock;
 use oath_runtime::{Cancellation, SessionRuntime as _};
 use oath_store::repository::{approval, operation};
-use serde_json::json;
+use serde_json::{Value, json};
 
 use crate::sdk_host::{Kind, Lab, Servers, block_on, call, printed, probe, python, text};
 
@@ -211,6 +211,86 @@ fn a_call_from_python_that_needs_approval_waits_for_its_answer_and_runs_once() {
         !types(&lab, seeded.session_id).contains(&"turn.waiting".to_owned()),
         "no turn.waiting"
     );
+}
+
+// (its items 1 and 6), ("allowed, it runs once ... under the grant the answer
+// minted"): a person's answer is never seen allowed before what it minted is
+// there, so the call waiting on it, which reads the answer and is authorized
+// again at once, finds its grant and is never asked a second time. The mint is
+// held back by the store refusing every grant, as a commit not yet landed would
+// be absent: the answer then stands with it or not at all, and the person,
+// answering again once the mint can land, is asked once in all. A defect it
+// would catch: the answer committed before its mint, so the waiting call, woken
+// by `approval.granted`, finds no grant and raises a second
+// `approval.requested` for a call already allowed.
+#[test]
+fn an_answer_is_never_seen_before_what_it_minted_so_a_waiting_call_is_asked_once() {
+    let lab = asking_to_read();
+    let seeded = lab.seed();
+    let session_id = seeded.session_id;
+    let db = Arc::clone(&lab.db);
+    let writer = Arc::clone(&lab.writer);
+    let clock: Arc<dyn Clock> = lab.clock.clone();
+    let answering = std::thread::spawn(move || {
+        let desk = oath_execution::ApprovalDesk::new(Arc::clone(&db), writer, clock);
+        let pending =
+            || approval::list_pending_for_session(&db.reader().unwrap(), session_id).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(180);
+        let question = loop {
+            if let Some(question) = pending().into_iter().next() {
+                break question;
+            }
+            assert!(Instant::now() < deadline, "no question was asked");
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        // The mint held back: the store refuses every grant until let go.
+        let store = rusqlite::Connection::open(db.path()).unwrap();
+        store
+            .execute_batch(
+                "CREATE TRIGGER mint_held_back BEFORE INSERT ON capability_grants \
+                 BEGIN SELECT RAISE(ABORT, 'the mint is held back'); END;",
+            )
+            .unwrap();
+        let first = desk.resolve(question.id, ApprovalResolution::AllowedOnce, LOCAL_USER);
+        // Time for a call that read an answer to be authorized again, and,
+        // finding nothing minted, to ask again: it hears an answer at once
+        // on the bus, and looks every quarter second besides.
+        std::thread::sleep(Duration::from_secs(1));
+        let asked_meanwhile = pending()
+            .into_iter()
+            .filter(|q| q.id != question.id)
+            .count();
+        store.execute_batch("DROP TRIGGER mint_held_back;").unwrap();
+        // The person answers whatever is still asked, as a client would.
+        for still in pending() {
+            desk.resolve(still.id, ApprovalResolution::AllowedOnce, LOCAL_USER)
+                .unwrap();
+        }
+        (first.is_err(), asked_meanwhile)
+    });
+    let outcome = lab.turn(
+        &seeded,
+        &[python(&read_probe()), text("done")],
+        lab.grants(),
+    );
+    let (first_refused, asked_meanwhile) = answering.join().unwrap();
+    assert_eq!(outcome, LoopOutcome::TurnComplete);
+    assert!(first_refused, "an answer whose mint failed is not recorded");
+    assert_eq!(
+        asked_meanwhile, 0,
+        "no second question while the mint was held"
+    );
+    let questions = questions(&lab, session_id);
+    assert_eq!(questions.len(), 1, "asked once in all: {questions:?}");
+    assert_eq!(questions[0].status, ApprovalStatus::Resolved);
+    let (_, result, observation) = lab.execution(session_id);
+    assert_eq!(
+        result["ok"], true,
+        "the call ran once allowed: {observation}"
+    );
+    let reads = operations(&lab, session_id, "inspect.file");
+    assert_eq!(reads.len(), 1, "one call, run once");
+    assert_eq!(reads[0].status, OperationStatus::Completed);
 }
 
 // Denied, the call is not run and raises `oath.CapabilityDenied` in the code;
@@ -602,6 +682,272 @@ fn a_childs_question_wakes_a_join_from_python_which_answers_and_joins_again() {
     );
 }
 
+// (its items 5 and 12), (a method is its tool), item 13: the model's join of
+// two children is woken early by one's question, and both pause at their next
+// step while the root works. Its code then joins one of them: the paused
+// children go on while the code waits, as they would had the model made that
+// join and its turn waited, and the join answers with the child's result long
+// before the execution's time. A defect it would catch: a join from code in a
+// turn a wake resumed starts a loop of its own, which cannot move a child
+// parked on the wake's gate, so it waits out the execution's timeout and ends
+// `CANCELLED`.
+#[test]
+fn a_join_from_code_in_a_woken_turn_lets_the_children_its_wake_paused_go_on() {
+    let servers = Servers::start();
+    let lab = Lab::on(servers.host(Kind::Children));
+    let seeded = lab.seed();
+    let root = lab.root(seeded.session_id);
+    let delegate = "from oath import agents\n\
+                    a = await agents.delegate('find where answer is defined', 'explorer', \
+                    budget={'max_calls': 3})\n\
+                    b = await agents.delegate('read the tests', 'explorer', \
+                    budget={'max_calls': 3})\n\
+                    print('delegated')\n";
+    let join = "import json\n\
+                from oath import agents\n\
+                j = await agents.join(b)\n\
+                print('j=' + json.dumps([[r.agent_id == b.id for r in j], \
+                [r.status for r in j]]))\n";
+    // Whichever child is asked first asks its parent a question, and the
+    // other reads a file: either way both still run when the question
+    // wakes the model's join, and each answers in words when it goes on.
+    let started = Instant::now();
+    let outcome = lab.turn(
+        &seeded,
+        &[
+            python(delegate),
+            call("agents.join", &json!({})),
+            call(
+                "agents.message",
+                &json!({"to": root.to_string(), "type": "QUESTION",
+                        "body": "which file holds it?", "await_answer": false}),
+            ),
+            call("inspect.file", &json!({"path": "src/lib.rs"})),
+            call(
+                "python.execute",
+                &json!({"code": join, "timeout_ms": 60_000}),
+            ),
+            text("nothing to add"),
+            text("nothing to add"),
+            text("done"),
+            text("done"),
+        ],
+        lab.grants(),
+    );
+    assert!(
+        matches!(
+            outcome,
+            LoopOutcome::TurnComplete | LoopOutcome::TaskComplete
+        ),
+        "{outcome:?}"
+    );
+    let (_, _, observation) = lab.execution(seeded.session_id);
+    let j = printed(&observation, "j=");
+    assert_eq!(j[0], json!([true]), "{observation}");
+    assert_eq!(
+        j[1],
+        json!(["FAILED"]),
+        "its child ran to its end: {observation}"
+    );
+    let joins = operations(&lab, seeded.session_id, "agents.join");
+    let from_code = joins.last().unwrap();
+    assert_eq!(
+        from_code.status,
+        OperationStatus::Completed,
+        "never waited out its execution: {joins:?}"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(60),
+        "answered well before the execution's time"
+    );
+}
+
+/// The script of a turn whose model delegates two children from code,
+/// joins them itself and is woken by one's question, both still running;
+/// then `after`, the woken turn's and the children's answers.
+fn woken_by_a_question(
+    root: oath_core::ids::AgentId,
+    delegate: &str,
+    after: &[Value],
+) -> Vec<Value> {
+    let mut turns = vec![
+        python(delegate),
+        call("agents.join", &json!({})),
+        call(
+            "agents.message",
+            &json!({"to": root.to_string(), "type": "QUESTION",
+                    "body": "which file holds it?", "await_answer": false}),
+        ),
+        call("inspect.file", &json!({"path": "src/lib.rs"})),
+    ];
+    turns.extend_from_slice(after);
+    turns
+}
+
+// (its items 5 and 12): the children a wake paused, lent to a join from the
+// woken root's code, go on only while it waits. Once it has what it waits for,
+// one still mid-turn parks again at its next step, as it was before the join,
+// and takes no step while the root works on; it goes on once the root's turn
+// waits again, in the host's own join at its end. A defect it would catch: the
+// gate left open, so a child runs beside its parent's work, or the join waiting
+// for it to finish its whole turn before the code goes on.
+#[test]
+fn a_child_lent_to_a_join_from_code_parks_again_once_the_join_has_what_it_waits_for() {
+    let servers = Servers::start();
+    let lab = Lab::on(servers.host(Kind::Children));
+    let seeded = lab.seed();
+    let root = lab.root(seeded.session_id);
+    let delegate = "import json\n\
+                    from oath import agents\n\
+                    a = await agents.delegate('find where answer is defined', 'explorer', \
+                    budget={'max_calls': 6})\n\
+                    b = await agents.delegate('read the tests', 'explorer', \
+                    budget={'max_calls': 2})\n\
+                    print('ids=' + json.dumps([a.id, b.id]))\n";
+    let join = "from oath import agents\n\
+                await agents.join(b)\n\
+                print('joined')\n";
+    // After the wake, every child's call reads a file: `b`'s second is its
+    // last, and `a`, with calls to spare, is mid-turn when `b` ends. The
+    // root's later calls read too, until it is told it is done.
+    let mut after = vec![call(
+        "python.execute",
+        &json!({"code": join, "timeout_ms": 60_000}),
+    )];
+    after.extend(std::iter::repeat_n(
+        call("inspect.file", &json!({"path": "src/lib.rs"})),
+        4,
+    ));
+    after.extend(std::iter::repeat_n(text("done"), 3));
+    let outcome = lab.turn(
+        &seeded,
+        &woken_by_a_question(root, delegate, &after),
+        lab.grants(),
+    );
+    assert!(
+        matches!(
+            outcome,
+            LoopOutcome::TurnComplete | LoopOutcome::TaskComplete
+        ),
+        "{outcome:?}"
+    );
+    let executions = operations(&lab, seeded.session_id, "python.execute");
+    let ids = {
+        let (_, _, first) = lab.execution_of(seeded.session_id, executions[0].id);
+        printed(&first, "ids=")
+    };
+    let a: oath_core::ids::AgentId = ids[0].as_str().unwrap().parse().unwrap();
+    let joins = operations(&lab, seeded.session_id, "agents.join");
+    assert_eq!(
+        joins.last().unwrap().status,
+        OperationStatus::Completed,
+        "{joins:?}"
+    );
+    let events = lab.events(seeded.session_id);
+    let joined = events
+        .iter()
+        .position(|e| {
+            matches!(&e.payload, DomainEvent::OperationCompleted(c)
+                     if c.operation_id == executions[1].id)
+        })
+        .expect("the join's execution completed");
+    // The root works from its code's join until its turn waits again, in
+    // the host's own join at its end, which lets its children go on.
+    let works = joined
+        + events[joined..]
+            .iter()
+            .position(|e| {
+                e.agent_id == Some(root)
+                    && matches!(
+                        e.payload,
+                        DomainEvent::TurnWaiting(_) | DomainEvent::TurnCompleted(_)
+                    )
+            })
+            .expect("the root's turn waited or ended");
+    let stepped: Vec<&str> = events[joined..works]
+        .iter()
+        .filter(|e| e.agent_id == Some(a))
+        .map(|e| e.event_type.as_str())
+        .collect();
+    assert!(
+        stepped.is_empty(),
+        "the lent child, parked, did nothing while its parent worked: {stepped:?}"
+    );
+    let ended = events
+        .iter()
+        .position(|e| matches!(&e.payload, DomainEvent::AgentEnded(end) if end.agent_id == a))
+        .expect("the lent child ended");
+    assert!(
+        ended > works,
+        "it was parked mid-turn when the join had what it waited for, not run to its end"
+    );
+}
+
+// (its item 12), ("a paused child keeps its running slot"): a join from the
+// woken root's code that starts children of its own counts the children the
+// wake paused against the root's running slots, so no more run at once than the
+// root may run. A defect it would catch: the join's loop counting its slots
+// from none, starting three more beside the two paused, five at once.
+#[test]
+fn a_join_from_code_in_a_woken_turn_counts_the_paused_children_against_its_slots() {
+    let servers = Servers::start();
+    let lab = Lab::on(servers.host(Kind::Children));
+    let seeded = lab.seed();
+    let root = lab.root(seeded.session_id);
+    let delegate = "from oath import agents\n\
+                    a = await agents.delegate('find where answer is defined', 'explorer', \
+                    budget={'max_calls': 2})\n\
+                    b = await agents.delegate('read the tests', 'explorer', \
+                    budget={'max_calls': 2})\n\
+                    print('delegated')\n";
+    let more = "import json\n\
+                from oath import agents\n\
+                for objective in ('read the docs', 'read the examples', 'read the build'):\n    \
+                    await agents.delegate(objective, 'explorer', budget={'max_calls': 1})\n\
+                j = await agents.join()\n\
+                print('j=' + json.dumps(len(j)))\n";
+    let mut after = vec![call(
+        "python.execute",
+        &json!({"code": more, "timeout_ms": 60_000}),
+    )];
+    after.extend(std::iter::repeat_n(text("nothing to add"), 5));
+    after.extend(std::iter::repeat_n(text("done"), 3));
+    let outcome = lab.turn(
+        &seeded,
+        &woken_by_a_question(root, delegate, &after),
+        lab.grants(),
+    );
+    assert!(
+        matches!(
+            outcome,
+            LoopOutcome::TurnComplete | LoopOutcome::TaskComplete
+        ),
+        "{outcome:?}"
+    );
+    let (_, _, observation) = lab.execution(seeded.session_id);
+    assert_eq!(printed(&observation, "j="), json!(5), "{observation}");
+    // How many of the session's children ran at once, at most.
+    let mut running = std::collections::BTreeSet::new();
+    let mut most = 0;
+    for event in lab.events(seeded.session_id) {
+        match &event.payload {
+            DomainEvent::AgentStarted(started) if started.agent_id != root => {
+                running.insert(started.agent_id);
+            }
+            DomainEvent::AgentEnded(ended) => {
+                running.remove(&ended.agent_id);
+            }
+            _ => {}
+        }
+        most = most.max(running.len());
+    }
+    assert_eq!(
+        most,
+        oath_runtime::budget::ROOT_MAX_RUNNING_CHILDREN as usize,
+        "never more than the root's running slots at once"
+    );
+}
+
 /// How many grants an answer to a question minted, in the whole store.
 fn minted_by_answers(lab: &Lab) -> usize {
     oath_store::EventStore::read(
@@ -732,6 +1078,109 @@ fn a_restart_while_a_call_waits_withdraws_the_question_and_the_call_never_runs()
             .is_empty()
     );
     assert_eq!(minted_by_answers(&lab), 0, "nothing minted");
+    assert_eq!(
+        lab.turn(
+            &seeded,
+            &[python("kept * 2"), text("restored")],
+            lab.grants()
+        ),
+        LoopOutcome::TurnComplete
+    );
+    let (_, _, said) = lab.execution(seeded.session_id);
+    assert!(
+        said.contains("result: 10"),
+        "restored from the save: {said}"
+    );
+}
+
+// (its item 11), ("a plain restart saves the namespace"), ("Ending first"): a
+// person restarts the kernel while its code waits in a join on a child whose
+// model call is held past the restart's six seconds, by an overload its
+// provider asks eight to wait out. The join, told to stop, lets the child
+// finish its turn, as it does whenever its execution ends; the restart waits
+// for that call to be answered before it counts the interrupt's grace, so the
+// code, stopping at once, is saved and the next kernel restores what it set
+// before the join. A defect it would catch: the restart's grace counted from
+// its interrupt while the host still holds the code in the join, so the kernel
+// is stopped unsaved and everything since the last save is lost.
+#[test]
+fn a_restart_while_code_joins_a_child_mid_turn_still_saves_the_namespace() {
+    let servers = Servers::start();
+    let lab = Lab::on(servers.host(Kind::Children));
+    let seeded = lab.seed();
+    let person = its_person(&lab, seeded.session_id);
+    let root = lab.root(seeded.session_id);
+    let code = "kept = 5\n\
+                from oath import agents\n\
+                child = await agents.delegate('find where answer is defined', 'explorer', \
+                budget={'max_calls': 2})\n\
+                await agents.join(child)\n\
+                print('joined')\n";
+    let held = json!({"kind": "FAIL", "class": "OVERLOADED",
+                      "message": "try again shortly", "retry_after_ms": 8_000});
+    let runtime = lab.runtime(
+        &[
+            call(
+                "python.execute",
+                &json!({"code": code, "timeout_ms": 120_000}),
+            ),
+            held,
+            text("nothing to add"),
+            text("restarted under it"),
+        ],
+        lab.grants(),
+    );
+    let seeded_up_to = lab
+        .events(seeded.session_id)
+        .iter()
+        .map(|e| e.global_seq)
+        .max()
+        .expect("the seed recorded events");
+    let (outcome, restarted) = block_on(async {
+        let turn = runtime.prompt(seeded.session_id, "go on", Cancellation::new());
+        let restart = async {
+            // The child's first model call made, and refused for an
+            // overload whose wait outlasts the restart's six seconds.
+            let deadline = Instant::now() + Duration::from_secs(180);
+            while !lab.events(seeded.session_id).iter().any(|e| {
+                e.global_seq > seeded_up_to
+                    && e.agent_id.is_some_and(|agent| agent != root)
+                    && e.event_type.as_str() == "inference.invocation.started"
+            }) {
+                assert!(
+                    Instant::now() < deadline,
+                    "the child never called its model"
+                );
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            runtime
+                .restart_kernel(person, seeded.session_id, false)
+                .await
+                .unwrap()
+        };
+        let (outcome, restarted) = tokio::join!(turn, restart);
+        let outcome = outcome.unwrap();
+        runtime.shutdown().await;
+        (outcome, restarted)
+    });
+    assert_eq!(
+        outcome.outcome,
+        LoopOutcome::TurnComplete,
+        "{:?}",
+        outcome.failure
+    );
+    assert!(
+        restarted.saved.is_some(),
+        "the namespace was saved: {restarted:?}"
+    );
+    assert!(!restarted.stopped, "never stopped unsaved");
+    let executions = operations(&lab, seeded.session_id, "python.execute");
+    let interrupted = executions.last().unwrap();
+    assert_eq!(restarted.interrupted, Some(interrupted.id));
+    assert_eq!(interrupted.status, OperationStatus::Unknown);
+    for child in lab.children_of(seeded.session_id, "explorer") {
+        assert!(child.status.is_terminal(), "{child:?}");
+    }
     assert_eq!(
         lab.turn(
             &seeded,

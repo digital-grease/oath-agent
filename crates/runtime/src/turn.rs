@@ -1647,6 +1647,9 @@ impl TurnRunner<'_> {
                 observations.insert(0, notice.clone());
             }
             observations.extend(self.recall_for(handle, progress, instruction));
+            // No call carries more image bytes than a provider takes in one
+            // request: an image past the bound goes as its line, saying why.
+            withhold_past_the_call_bound(progress);
             observations.extend(
                 self.result_fragments(&progress.results, crate::observation::Standing::CurrentTurn),
             );
@@ -2898,7 +2901,9 @@ impl TurnRunner<'_> {
         // question to its person, a join of what still runs, a wait for
         // processes that still run. Once what it waited for has come, it is
         // prepared again under its own operation, authorized again as a held
-        // call is when its turn resumes.
+        // call is when its turn resumes. What a join from code waited for, kept
+        // once it has waited (below).
+        let mut joined: Option<crate::agents::JoinTargets> = None;
         let prepared = loop {
             let mut prepared = match self.catalog.prepare(operation_id, &context, call) {
                 Ok(prepared) => prepared,
@@ -2939,6 +2944,19 @@ impl TurnRunner<'_> {
                 }
             };
 
+            // A join from code that waited inside its execution joins what
+            // it waited for, resolved once, as a held join does: one that
+            // named none would otherwise find its children, now ended, no
+            // longer running.
+            if let Some(targets) = joined.take() {
+                let wake = crate::messages::wake_messages(
+                    self.writer.database(),
+                    handle.agent_id,
+                    &targets,
+                )
+                .map_err(|e| StopReason::Failed(e.to_string()))?;
+                prepared.keep_join_targets(targets, wake);
+            }
             // A join from code is not woken again by a message an earlier
             // join of its execution showed it.
             if let CallOrigin::Sdk { shown, .. } = origin {
@@ -2975,7 +2993,10 @@ impl TurnRunner<'_> {
                             )
                             .await?
                         {
-                            None => continue,
+                            None => {
+                                joined = Some(targets);
+                                continue;
+                            }
                             Some(ended) => return Ok(Some(ended)),
                         }
                     }
@@ -5778,6 +5799,36 @@ fn withhold_images(progress: &mut TurnProgress, routing: &oath_inference::Routin
         }
     }
     withheld
+}
+
+/// Withhold each image waiting to go with its result that would take the
+/// images of the next call past [`oath_core::image::MAX_CALL_IMAGE_BYTES`]
+/// together, saying why: the first viewed go, in the order they were, and the
+/// rest go as their lines, spent with the call as a withheld image is, so the
+/// model views one again to see it. Whether the compiler then selects an
+/// image's `FULL` rendering is its own judgment; one withheld here is never
+/// offered it.
+fn withhold_past_the_call_bound(progress: &mut TurnProgress) {
+    let bound = oath_core::image::MAX_CALL_IMAGE_BYTES;
+    let mut carried: u64 = 0;
+    for result in &mut progress.results {
+        let Some(pending) = result.image.as_mut() else {
+            continue;
+        };
+        if pending.withheld.is_some() {
+            continue;
+        }
+        let bytes = pending.viewed.bytes.len() as u64;
+        if carried.saturating_add(bytes) <= bound {
+            carried = carried.saturating_add(bytes);
+            continue;
+        }
+        pending.withheld = Some(format!(
+            "with it, the images of this call would hold more than {} MiB together, more than \
+             a provider takes in one request; view it again in a later answer to see it",
+            bound / (1024 * 1024)
+        ));
+    }
 }
 
 /// The bytes of each image `context` carries, from the results that viewed

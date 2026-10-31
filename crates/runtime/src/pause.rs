@@ -44,6 +44,18 @@ impl PauseGate {
         self.paused.send_replace(false);
     }
 
+    /// Close the gate or open it, waking no one when it is so already: for a
+    /// join from the parent's code that drives the children its parent's
+    /// wake paused, opening the gate while it waits and closing it once it
+    /// has what it waits for.
+    pub(crate) fn set_paused(&self, paused: bool) {
+        self.paused.send_if_modified(|now| {
+            let changed = *now != paused;
+            *now = paused;
+            changed
+        });
+    }
+
     /// How many children are parked at the gate now.
     pub(crate) fn parked(&self) -> usize {
         self.parked.load(Ordering::SeqCst)

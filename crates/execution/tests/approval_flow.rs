@@ -487,7 +487,8 @@ fn an_unknown_question_is_not_found() {
 fn what_an_answer_minted_names_the_answer_as_its_cause() {
     // Approval events link to the grants they produced. The grant names the
     // approval as its issuer, and its issuance event names the answer as its
-    // cause, committed after it, which is the order that fails closed.
+    // cause, appended after it in the same commit, so authority never stands
+    // without its decision and the answer is never seen without its mint.
     let w = World::new();
     let (_, desk, id) = asked(&w);
     let ApprovalOutcome::Granted { grant } = desk

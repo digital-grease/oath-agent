@@ -309,6 +309,21 @@ pub struct Kernel {
     /// execution running, and any begun after, is interrupted as a
     /// cancellation's is, and says why.
     restart: tokio::sync::watch::Sender<bool>,
+    /// Raised while an execution's host call is being answered, from before
+    /// the handler is asked to the moment the code is told, and interrupted
+    /// if it is to be: what a restart waits on before it counts its
+    /// interrupt's grace, since the code hears an interrupt only once its
+    /// call is answered ([`Self::host_call_answered_within`]).
+    answering: tokio::sync::watch::Sender<bool>,
+}
+
+/// Lowers [`Kernel`]'s `answering` when dropped, however the answer ends.
+struct Answering<'k>(&'k tokio::sync::watch::Sender<bool>);
+
+impl Drop for Answering<'_> {
+    fn drop(&mut self) {
+        self.0.send_replace(false);
+    }
 }
 
 impl Kernel {
@@ -373,6 +388,7 @@ impl Kernel {
             writer: tokio::sync::Mutex::new(FrameWriter::new(stdin)),
             hello,
             restart: tokio::sync::watch::channel(false).0,
+            answering: tokio::sync::watch::channel(false).0,
         })
     }
 
@@ -401,6 +417,30 @@ impl Kernel {
     /// it is interrupted at once, since the kernel is being ended.
     pub fn interrupt_for_restart(&self) {
         self.restart.send_replace(true);
+    }
+
+    /// Wait up to `limit` until no host call of an execution is being
+    /// answered, or the kernel has ended: whether that came in time.
+    ///
+    /// A host call told to stop is still awaited, so its operation is
+    /// recorded whole, and the code is interrupted only once it is answered:
+    /// a wait for a person or for a process answers at once, and a join once
+    /// each child it runs has finished its turn. A person's restart waits for
+    /// this before it counts the interrupt's grace, so an execution whose code
+    /// would stop at once is not stopped unsaved while the host still holds it
+    /// in a call. A call begun once the restart was asked for is not answered
+    /// by the handler at all, so after [`Self::interrupt_for_restart`] nothing
+    /// new raises this.
+    pub async fn host_call_answered_within(&self, limit: Duration) -> bool {
+        let mut answering = self.answering.subscribe();
+        let answered = async {
+            let _ = answering.wait_for(|answering| !*answering).await;
+        };
+        tokio::select! {
+            () = answered => true,
+            _ = self.control.ended() => true,
+            () = tokio::time::sleep(limit) => false,
+        }
     }
 
     pub(super) async fn send(&self, frame: &ToKernel) -> Result<(), KernelError> {
@@ -548,6 +588,12 @@ impl Kernel {
                     method,
                     arguments,
                 } => {
+                    // Raised before a restart is looked for, so a restart
+                    // asked for meanwhile either finds this call answering
+                    // and waits for it, or is seen here and the call is not
+                    // made (`Self::host_call_answered_within`).
+                    self.answering.send_replace(true);
+                    let answering = Answering(&self.answering);
                     let answer = if !ours(&made_in) {
                         // Made outside this execution (a thread an earlier
                         // one left running): not attributed to this one, and
@@ -556,8 +602,9 @@ impl Kernel {
                             kind: "failed".to_owned(),
                             message: "a host call is answered only while the execution that makes it runs".to_owned(),
                         })
-                    } else if grace_until.is_some() {
-                        // Interrupted: nothing more is done on its behalf.
+                    } else if grace_until.is_some() || *restart.borrow() {
+                        // Interrupted, or about to be for a person's
+                        // restart: nothing more is done on its behalf.
                         Err(HostCallError {
                             kind: "failed".to_owned(),
                             message: "the execution was interrupted".to_owned(),
@@ -637,6 +684,7 @@ impl Kernel {
                         })
                         .await?;
                     }
+                    drop(answering);
                 }
                 // Protocol 1.1's display frames: put together per display and
                 // media type, bounded and checked, and each display handed to

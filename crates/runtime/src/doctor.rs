@@ -94,8 +94,8 @@ fn kernel_environments(
                 FindingKind::KernelEnvironmentMissing,
                 subject,
                 format!(
-                    "its directory {} is not there, so the folder's kernels run without it; \
-                     {again}",
+                    "its directory {} is not there whole, so the folder's kernels run \
+                     without it; {again}",
                     environments.dir_of(digest).display()
                 ),
                 None,

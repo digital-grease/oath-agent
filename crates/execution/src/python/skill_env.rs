@@ -202,13 +202,16 @@ impl SkillEnvironments {
 /// Rename a made environment's `staging` directory into place at `dir`,
 /// last, so an environment is there whole or not at all; another builder
 /// that made the same one meanwhile, its `marker` written, is as good, and
-/// `staging` is removed. Shared by a skill's environments and a kernel's.
+/// `staging` is removed. A skill's environment is never checked against its
+/// list once its marker is written, so one with the marker is taken as made; a
+/// kernel's is, and is placed by its own `KernelEnvironments::place`, which
+/// replaces one found altered.
 ///
 /// # Errors
 ///
 /// Returns [`ProvisionError::Io`] when the rename fails and nothing whole is
 /// at `dir`; `staging` is removed either way.
-pub(crate) fn place(staging: &Path, dir: &Path, marker: &str) -> Result<(), ProvisionError> {
+fn place(staging: &Path, dir: &Path, marker: &str) -> Result<(), ProvisionError> {
     match std::fs::rename(staging, dir) {
         Ok(()) => Ok(()),
         // Another host made the same environment meanwhile.

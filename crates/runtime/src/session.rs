@@ -1000,6 +1000,7 @@ impl InProcessSessionRuntime {
         let children = ExecutionChildren {
             runtime: self,
             identity: *identity,
+            lent: None,
         };
         // The pass after the turn stops when the turn's work is cancelled.
         let after = cancellation.clone();
@@ -1463,7 +1464,11 @@ impl InProcessSessionRuntime {
     /// for has come or the execution is ending; then no child starts or
     /// resumes, no remote task is followed further, and each child running
     /// finishes its turn, so none is left in the middle of one when the code
-    /// goes on.
+    /// goes on. Where the root's turn runs because a child's message woke it,
+    /// the children that wake paused are lent to the join ([`LentChildren`]):
+    /// they go on while it waits, counted against the root's running slots, and
+    /// pause again at their next step once it has what it waits for, as they
+    /// were before it.
     async fn run_children(
         &self,
         identity: &SessionIdentity,
@@ -1494,10 +1499,15 @@ impl InProcessSessionRuntime {
         pauses.mark_unchanged();
         // Where the parent is: its turn waiting, or its execution's code
         // waiting in a join, which says when it has what it waits for.
-        let (mut stop, done) = match parent {
-            Parent::Waiting => (None, None),
-            Parent::Executing { stop, done } => (Some(stop), Some(done)),
+        let (mut stop, done, lent) = match parent {
+            Parent::Waiting => (None, None, None),
+            Parent::Executing { stop, done, lent } => (Some(stop), Some(done), lent),
         };
+        // The children a wake paused, lent to this join: heard of as each
+        // ends or parks, and paused again however the loop ends, so the
+        // parent's code goes on with them paused, as its turn found them.
+        let mut lent_moves = lent.map(|lent| (lent.active.subscribe(), lent.gate.watch()));
+        let _repause = lent.map(|lent| Repause(lent.gate));
         let mut active: Vec<AgentId> = Vec::new();
         let mut running: FuturesUnordered<Running<'_>> = FuturesUnordered::new();
         let mut moved = false;
@@ -1557,8 +1567,19 @@ impl InProcessSessionRuntime {
                 following.clear();
                 followed.clear();
             }
-            while !paused && !draining && running.len() < slots {
-                let taken: Vec<AgentId> = active.iter().chain(&gave_up).copied().collect();
+            // The lent children go on while the join waits, and park at
+            // their next step once it has what it waits for.
+            let lent_active = lent.map(LentChildren::active).unwrap_or_default();
+            if let Some(lent) = lent {
+                lent.gate.set_paused(draining);
+            }
+            while !paused && !draining && running.len() + lent_active.len() < slots {
+                let taken: Vec<AgentId> = active
+                    .iter()
+                    .chain(&gave_up)
+                    .chain(&lent_active)
+                    .copied()
+                    .collect();
                 let Some(next) = self.next_child(identity, &taken)? else {
                     break;
                 };
@@ -1569,7 +1590,7 @@ impl InProcessSessionRuntime {
                         active.push(agent);
                         Box::pin(async move {
                             let resumed = self
-                                .resume_turn(identity, &turn, cancellation, Some(gate))
+                                .resume_turn(identity, &turn, cancellation, Some(gate), None)
                                 .await
                                 .map(|_| ());
                             (agent, resumed)
@@ -1601,7 +1622,12 @@ impl InProcessSessionRuntime {
                     }));
                 }
             }
-            if running.is_empty() && (following.is_empty() || paused || draining) {
+            // A lent child is waited for until it ends, or, once the join
+            // has what it waits for, until it parks.
+            let lent_settled = lent.is_none_or(|lent| {
+                lent_active.is_empty() || (draining && lent.gate.parked() >= lent_active.len())
+            });
+            if running.is_empty() && lent_settled && (following.is_empty() || paused || draining) {
                 break;
             }
             // A message is heard before another step is taken.
@@ -1611,6 +1637,8 @@ impl InProcessSessionRuntime {
                 Ok(()) = pauses.changed() => {}
                 // The execution whose join this serves is ending.
                 Some(()) = stop_changed(&mut stop) => {}
+                // A lent child ended or parked.
+                Some(()) = lent_moved(&mut lent_moves) => {}
                 Some(done) = running.next(), if !running.is_empty() => {
                     finished(done, &mut active, &mut gave_up, &mut first_failure);
                 }
@@ -1643,10 +1671,25 @@ impl InProcessSessionRuntime {
                     _ = parked.changed() => {}
                 }
             }
-            match self
-                .resume_turn(identity, &parent, cancellation, None)
-                .await
-            {
+            // Their futures are still driven while the parent works: parked
+            // at the gate, they wait there, and a join from the parent's
+            // code may let them go on.
+            let lent = LentChildren {
+                gate,
+                active: tokio::sync::watch::Sender::new(active.clone()),
+            };
+            let mut resumed =
+                Box::pin(self.resume_turn(identity, &parent, cancellation, None, Some(&lent)));
+            let resumed = loop {
+                tokio::select! {
+                    resumed = &mut resumed => break resumed,
+                    Some(done) = running.next(), if !running.is_empty() => {
+                        finished(done, &mut active, &mut gave_up, &mut first_failure);
+                        lent.active.send_replace(active.clone());
+                    }
+                }
+            };
+            match resumed {
                 Ok(outcome) => {
                     // A parent's turn that ends, rather than waiting again,
                     // takes its children with it, and its remote tasks.
@@ -2253,13 +2296,16 @@ impl InProcessSessionRuntime {
     }
 
     /// Resume one waiting turn of any agent, if its wait is over: its
-    /// approvals answered, or its children's results recorded.
+    /// approvals answered, or its children's results recorded. `pause` is a
+    /// child's gate; `lent`, for the root's turn a child's message woke, the
+    /// children that wake paused, which a join from its code may drive.
     async fn resume_turn(
         &self,
         identity: &SessionIdentity,
         turn: &oath_core::session::Turn,
         cancellation: &Cancellation,
         pause: Option<&crate::pause::PauseGate>,
+        lent: Option<&LentChildren<'_>>,
     ) -> RuntimeResult<TurnOutcome> {
         let agent = turn.agent_id.unwrap_or(identity.agent_id);
         let is_root = agent == identity.agent_id;
@@ -2293,6 +2339,7 @@ impl InProcessSessionRuntime {
             let children = ExecutionChildren {
                 runtime: self,
                 identity: *identity,
+                lent,
             };
             let runner = TurnRunner {
                 writer: &self.writer,
@@ -2418,7 +2465,10 @@ impl InProcessSessionRuntime {
                     .filter(|turn| turn.status == TurnStatus::Waiting)
                     .collect();
             for turn in &waiting {
-                match self.resume_turn(&identity, turn, &cancellation, None).await {
+                match self
+                    .resume_turn(&identity, turn, &cancellation, None, None)
+                    .await
+                {
                     Ok(outcome) => {
                         if turn.agent_id.is_none_or(|agent| agent == identity.agent_id) {
                             root_outcome = Some(outcome);
@@ -2565,7 +2615,59 @@ enum Parent<'w> {
     Executing {
         stop: tokio::sync::watch::Receiver<bool>,
         done: &'w (dyn Fn() -> bool + Send + Sync),
+        /// The children a wake paused while this root's turn runs, when it
+        /// runs because one woke it.
+        lent: Option<&'w LentChildren<'w>>,
     },
+}
+
+/// The children an outer [`InProcessSessionRuntime::run_children`] paused
+/// when a child's message woke their parent, lent to a join from the
+/// parent's code while its turn runs: their turns are the outer loop's, which
+/// still drives them, parked at its gate, so a join from code that names one,
+/// or counts every child, opens the gate while it waits and closes it again
+/// once it has what it waits for. Without them, such a join would start a loop
+/// of its own that could never move a child parked on another's gate, and would
+/// wait for the execution's time to run out, where the same join made by the
+/// model would have held its turn and let them finish.
+pub(crate) struct LentChildren<'g> {
+    /// The outer loop's gate.
+    gate: &'g crate::pause::PauseGate,
+    /// The children whose turns the outer loop drives, parked or not, told
+    /// afresh as each ends.
+    active: tokio::sync::watch::Sender<Vec<AgentId>>,
+}
+
+impl LentChildren<'_> {
+    /// The children still lent: their turns not yet ended.
+    fn active(&self) -> Vec<AgentId> {
+        self.active.borrow().clone()
+    }
+}
+
+/// Closes a lent gate when the join that opened it is done, however it ends.
+struct Repause<'g>(&'g crate::pause::PauseGate);
+
+impl Drop for Repause<'_> {
+    fn drop(&mut self) {
+        self.0.set_paused(true);
+    }
+}
+
+/// A lent child's end or its parking, or never without lent children.
+async fn lent_moved(
+    moves: &mut Option<(
+        tokio::sync::watch::Receiver<Vec<AgentId>>,
+        tokio::sync::watch::Receiver<u64>,
+    )>,
+) -> Option<()> {
+    match moves {
+        Some((ended, parked)) => tokio::select! {
+            changed = ended.changed() => changed.ok(),
+            changed = parked.changed() => changed.ok(),
+        },
+        None => std::future::pending().await,
+    }
 }
 
 /// `stop`'s next change, or never without one.
@@ -2582,6 +2684,9 @@ async fn stop_changed(stop: &mut Option<tokio::sync::watch::Receiver<bool>>) -> 
 struct ExecutionChildren<'r> {
     runtime: &'r InProcessSessionRuntime,
     identity: SessionIdentity,
+    /// The children a wake paused, when the root's turn runs because one
+    /// woke it.
+    lent: Option<&'r LentChildren<'r>>,
 }
 
 #[async_trait::async_trait]
@@ -2596,7 +2701,11 @@ impl crate::turn::SessionChildren for ExecutionChildren<'_> {
             .run_children(
                 &self.identity,
                 cancellation,
-                Parent::Executing { stop, done },
+                Parent::Executing {
+                    stop,
+                    done,
+                    lent: self.lent,
+                },
             )
             .await
             .map(|_| ())

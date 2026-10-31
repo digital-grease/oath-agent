@@ -25,6 +25,18 @@
 //! kernel only ever reads what was made, read-only, at
 //! [`SANDBOX_KERNEL_ENVIRONMENT`], and still has no network.
 //!
+//! **Made again whole.** An environment found altered, its directory
+//! holding another list than its digest names, or there without its
+//! marker, is never mounted, and a person's next `oath python add` builds
+//! it afresh and exchanges the new directory for the old in one step
+//! (`renameat2`'s `RENAME_EXCHANGE`), so a kernel starting meanwhile finds
+//! one or the other whole. The old one is set aside under a `.retired-`
+//! name, never removed by the command: a kernel that mounted it before it
+//! was altered still reads it through its mount, and removing it would
+//! take its packages from under it. A host's start removes what was set
+//! aside, once every sandbox a dead host left is ended
+//! ([`KernelEnvironments::remove_retired`]).
+//!
 //! **After the runtime on the path.** A kernel's path gains the
 //! environment's `site` at its end, after the runtime's `site` and the
 //! standard library, so no package in it can stand in for `oath`, IPython,
@@ -62,6 +74,10 @@ const COMPLETE: &str = "COMPLETE";
 /// The prefix of a directory an environment is built in.
 const STAGING: &str = ".staging-";
 
+/// The prefix of an environment set aside when one made again took its
+/// place.
+const RETIRED: &str = ".retired-";
+
 /// Where `uv` finds packages for a person's command.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PackageSource {
@@ -97,7 +113,9 @@ pub struct Made {
     pub lock: String,
     /// The environment.
     pub environment: KernelEnvironmentDir,
-    /// Whether this call made it, rather than finding it made.
+    /// Whether this call built it, rather than finding it made: true too
+    /// when another builder placed the same environment first and this
+    /// call's copy was dropped.
     pub newly: bool,
 }
 
@@ -110,7 +128,8 @@ pub enum OnHost {
     /// Its list was compiled against another runtime, an earlier CPython
     /// or other locked packages: a person makes it again for this one.
     OtherRuntime,
-    /// Its directory is not there.
+    /// Its directory is not there, or is there without its marker, never
+    /// completed.
     Missing,
     /// Its directory holds another list than its digest names.
     Altered,
@@ -205,7 +224,10 @@ impl KernelEnvironments {
         std::fs::create_dir_all(&self.root).map_err(io(&self.root))?;
         let staging = self.staging()?;
         let made = self.build(&uv, runtime, requirements, source, &staging);
-        if made.is_err() || staging.exists() {
+        // On success `build` has placed or removed the staging directory,
+        // or left it holding an environment it set aside, which only a
+        // host's start may remove.
+        if made.is_err() {
             let _ = std::fs::remove_dir_all(&staging);
         }
         made
@@ -252,10 +274,11 @@ impl KernelEnvironments {
             ])
             .arg(&interpreter)
             // Resolved beside the runtime's packages, which the kernel
-            // imports first, and leaving them out.
+            // imports first, and leaving out those the runtime holds here.
             .arg("--constraint")
             .arg(runtime_dir.join("requirements.lock"));
-        for name in runtime_packages() {
+        let runtime_site = runtime_dir.join(SITE);
+        for name in runtime_packages(&runtime_site).map_err(io(&runtime_site))? {
             compile.arg("--no-emit-package").arg(name);
         }
         source.apply(&mut compile);
@@ -265,6 +288,7 @@ impl KernelEnvironments {
         std::fs::remove_file(&input).map_err(io(&input))?;
         let digest = Self::digest_of(lock.as_bytes());
         if let OnHost::Made(environment) = self.on_host(&digest, lock.as_bytes()) {
+            let _ = std::fs::remove_dir_all(staging);
             return Ok(Made {
                 lock,
                 environment,
@@ -320,7 +344,7 @@ impl KernelEnvironments {
         let complete = staging.join(COMPLETE);
         std::fs::write(&complete, "").map_err(io(&complete))?;
         let dir = self.dir_of(&digest);
-        super::skill_env::place(staging, &dir, COMPLETE)?;
+        self.place(staging, &dir, &digest, lock.as_bytes())?;
         Ok(Made {
             lock,
             environment: KernelEnvironmentDir { digest, dir },
@@ -328,19 +352,80 @@ impl KernelEnvironments {
         })
     }
 
-    /// A fresh staging directory, named by this process's pid and start
-    /// time so a later host can tell a dead builder's from a live one's.
-    fn staging(&self) -> Result<PathBuf, ProvisionError> {
+    /// Put the environment built in `staging` at `dir`, last, so it is
+    /// there whole or not at all.
+    ///
+    /// Another builder's copy of the same environment, made meanwhile, is
+    /// as good, and `staging` is removed. Anything else at `dir`, an
+    /// environment altered or one never completed, is exchanged for
+    /// `staging` in one step and then set aside under a [`RETIRED`] name,
+    /// never removed here: a running kernel may have it mounted (the
+    /// module's "Made again whole").
+    fn place(
+        &self,
+        staging: &Path,
+        dir: &Path,
+        digest: &ContentDigest,
+        lock: &[u8],
+    ) -> Result<(), ProvisionError> {
+        let io = |path: &Path| {
+            let path = path.to_path_buf();
+            move |source| ProvisionError::Io { path, source }
+        };
+        let Err(refused) = std::fs::rename(staging, dir) else {
+            return Ok(());
+        };
+        if std::fs::symlink_metadata(dir).is_err() {
+            return Err(io(dir)(refused));
+        }
+        if let OnHost::Made(_) = self.on_host(digest, lock) {
+            let _ = std::fs::remove_dir_all(staging);
+            return Ok(());
+        }
+        // Named first, so nothing after the exchange can fail and leave the
+        // old one where `make` would remove it.
+        let retired = self.name_for(RETIRED)?;
+        rustix::fs::renameat_with(
+            rustix::fs::CWD,
+            staging,
+            rustix::fs::CWD,
+            dir,
+            rustix::fs::RenameFlags::EXCHANGE,
+        )
+        .map_err(|errno| io(dir)(errno.into()))?;
+        // `staging` now holds what was at `dir`.
+        if let Err(error) = std::fs::rename(staging, &retired) {
+            // Left where it is, under the builder's staging name, which a
+            // host's start removes once this command is gone.
+            tracing::warn!(%error, directory = %staging.display(),
+                "the folder's environment made again is in place, and the one it replaced \
+                 could not be set aside");
+        } else {
+            tracing::info!(directory = %retired.display(),
+                "the folder's environment was made again, and the one it replaced set aside");
+        }
+        Ok(())
+    }
+
+    /// A name under the root beginning `prefix`, then this process's pid
+    /// and start time, so a later host can tell a dead builder's from a
+    /// live one's, and an attempt's number.
+    fn name_for(&self, prefix: &str) -> Result<PathBuf, ProvisionError> {
         static ATTEMPTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let start = crate::egress::own_start_time().ok_or_else(|| ProvisionError::Failed {
             step: "making the folder's environment",
             detail: "this process's start time cannot be read".to_owned(),
         })?;
-        let staging = self.root.join(format!(
-            "{STAGING}{}-{start}-{}",
+        Ok(self.root.join(format!(
+            "{prefix}{}-{start}-{}",
             std::process::id(),
             ATTEMPTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-        ));
+        )))
+    }
+
+    /// A fresh staging directory, named by [`KernelEnvironments::name_for`].
+    fn staging(&self) -> Result<PathBuf, ProvisionError> {
+        let staging = self.name_for(STAGING)?;
         if staging.exists() {
             std::fs::remove_dir_all(&staging).map_err(|source| ProvisionError::Io {
                 path: staging.clone(),
@@ -399,6 +484,49 @@ impl KernelEnvironments {
     }
 }
 
+impl KernelEnvironments {
+    /// The environments a person's `oath python add` set aside when one
+    /// made again took their place.
+    #[must_use]
+    pub fn retired(&self) -> Vec<PathBuf> {
+        let Ok(entries) = std::fs::read_dir(&self.root) else {
+            return Vec::new();
+        };
+        let mut found: Vec<PathBuf> = entries
+            .flatten()
+            .filter(|entry| entry.file_name().to_string_lossy().starts_with(RETIRED))
+            .map(|entry| entry.path())
+            .collect();
+        found.sort();
+        found
+    }
+
+    /// Remove what [`KernelEnvironments::retired`] finds, returning what was
+    /// removed and what could not be.
+    ///
+    /// Only at a host's start, once every sandbox a dead host left is
+    /// ended: a kernel that mounted an environment before it was set aside
+    /// reads it through its mount for as long as it runs, and no kernel
+    /// runs then. A person's command never calls it.
+    #[must_use]
+    pub fn remove_retired(&self) -> (Vec<PathBuf>, Vec<String>) {
+        let mut removed = Vec::new();
+        let mut failures = Vec::new();
+        for path in self.retired() {
+            let gone = match std::fs::symlink_metadata(&path) {
+                Ok(found) if found.is_dir() => std::fs::remove_dir_all(&path),
+                Ok(_) => std::fs::remove_file(&path),
+                Err(error) => Err(error),
+            };
+            match gone {
+                Ok(()) => removed.push(path),
+                Err(e) => failures.push(format!("{} could not be removed: {e}", path.display())),
+            }
+        }
+        (removed, failures)
+    }
+}
+
 /// The pid and start time a staging directory's name gives.
 fn builder_of(name: &str) -> Option<(u32, u64)> {
     let rest = name.strip_prefix(STAGING)?;
@@ -409,10 +537,26 @@ fn builder_of(name: &str) -> Option<(u32, u64)> {
     (pid > 0).then_some((pid, start))
 }
 
-/// The names of the runtime's own locked packages, which an environment
-/// leaves out: the kernel imports the runtime's first.
-fn runtime_packages() -> Vec<String> {
-    REQUIREMENTS_LOCK
+/// The names of the runtime's own locked packages that the runtime holds
+/// on this host, in `site`, its packages' directory: what an environment
+/// leaves out, since the kernel imports the runtime's first.
+///
+/// Only those installed: a locked package whose marker is false here, as
+/// `colorama`'s is off Windows, is not in the runtime, so a requirement
+/// that needs it gets it in the folder's environment like any other
+/// dependency rather than nowhere.
+fn runtime_packages(site: &Path) -> std::io::Result<Vec<String>> {
+    let mut installed = std::collections::BTreeSet::new();
+    for entry in std::fs::read_dir(site)? {
+        let name = entry?.file_name();
+        let name = name.to_string_lossy();
+        if let Some(stem) = name.strip_suffix(".dist-info")
+            && let Some((package, _version)) = stem.split_once('-')
+        {
+            installed.insert(oath_core::kernel_environment::normalized_name(package));
+        }
+    }
+    Ok(REQUIREMENTS_LOCK
         .lines()
         .filter_map(|line| {
             let line = line.trim();
@@ -422,7 +566,8 @@ fn runtime_packages() -> Vec<String> {
             let end = line.find(|c: char| !(c.is_ascii_alphanumeric() || "._-".contains(c)))?;
             Some(oath_core::kernel_environment::normalized_name(&line[..end]))
         })
-        .collect()
+        .filter(|name| installed.contains(name))
+        .collect())
 }
 
 /// A kernel's package fingerprint: its runtime's alone, or, with its
@@ -537,11 +682,54 @@ mod tests {
         assert!(root.join("abcd").is_dir(), "an environment stays");
     }
 
+    // Item 18 (Judgment): the runtime's own locked packages constrain a
+    // folder's list and are left out of it (`--no-emit-package`), since the
+    // kernel imports the runtime's first; but only those the runtime holds on
+    // this host, so a locked package whose marker is false here is resolved
+    // into the folder's environment rather than missing from both.
     #[test]
-    fn the_runtimes_own_packages_are_left_out_of_an_environment() {
-        let names = runtime_packages();
-        assert!(names.contains(&"ipython".to_owned()), "{names:?}");
-        assert!(names.contains(&"prompt-toolkit".to_owned()), "{names:?}");
-        assert!(names.iter().all(|n| !n.is_empty() && !n.contains('=')));
+    fn only_the_runtimes_own_packages_installed_here_are_left_out_of_an_environment() {
+        let site = tempfile::tempdir().unwrap();
+        for name in [
+            "ipython-9.17.1.dist-info",
+            "prompt_toolkit-3.0.53.dist-info",
+            "IPython",
+            "unlocked-1.0.dist-info",
+        ] {
+            std::fs::create_dir(site.path().join(name)).unwrap();
+        }
+        let names = runtime_packages(site.path()).unwrap();
+        assert_eq!(names, vec!["ipython", "prompt-toolkit"], "{names:?}");
+        assert!(
+            REQUIREMENTS_LOCK.contains("colorama=="),
+            "the runtime locks a package for another platform"
+        );
+        assert!(!names.contains(&"colorama".to_owned()));
+        assert!(runtime_packages(&site.path().join("absent")).is_err());
+    }
+
+    // An environment set aside is found by its prefix alone, and removed
+    // whether a directory or not; an environment, a staging directory and the
+    // home are left.
+    #[test]
+    fn what_was_set_aside_is_found_and_removed_and_nothing_else_is() {
+        let dir = tempfile::tempdir().unwrap();
+        let environments = KernelEnvironments::new(dir.path());
+        let root = dir.path().join("kernel-environments");
+        for name in [".retired-10-99-0", ".staging-10-99-1", ".home", "abcd"] {
+            std::fs::create_dir_all(root.join(name).join("site")).unwrap();
+        }
+        std::fs::write(root.join(".retired-10-99-2"), b"a file").unwrap();
+        assert_eq!(
+            environments.retired(),
+            vec![root.join(".retired-10-99-0"), root.join(".retired-10-99-2")]
+        );
+        let (removed, failures) = environments.remove_retired();
+        assert_eq!(removed.len(), 2);
+        assert!(failures.is_empty(), "{failures:?}");
+        for name in [".staging-10-99-1", ".home", "abcd"] {
+            assert!(root.join(name).is_dir(), "{name} stays");
+        }
+        assert!(environments.retired().is_empty());
     }
 }

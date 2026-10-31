@@ -655,6 +655,8 @@ mod tests {
         }
     }
 
+    // A package is matched by its PEP 503 name, so `NumPy` and `numpy` are one
+    // package, and the text the person wrote is kept.
     #[test]
     fn a_name_is_matched_as_pep_503_normalizes_it() {
         assert_eq!(normalized_name("Zope.Interface"), "zope-interface");
@@ -689,6 +691,8 @@ mod tests {
         }
     }
 
+    // Adding replaces a package where it stands, and removing a name the folder
+    // does not have is refused, naming it, and removes nothing.
     #[test]
     fn adding_replaces_a_package_where_it_stands_and_removing_refuses_an_unknown_name() {
         let parse = |t: &str| Requirement::parse(t).unwrap();
@@ -707,6 +711,8 @@ mod tests {
         );
     }
 
+    // A record has a lock and a digest exactly when it has requirements; one
+    // with none says the folder's kernels have none.
     #[test]
     fn a_record_has_a_lock_and_a_digest_exactly_when_it_has_requirements() {
         let digest =

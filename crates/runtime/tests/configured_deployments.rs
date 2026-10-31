@@ -2572,6 +2572,103 @@ async fn a_probe_records_what_it_found_and_a_failed_verification_is_withdrawn() 
     assert!(!oath_inference::catalog::constraints_of(&model, &deployment, &held).supports_tools);
 }
 
+/// A scripted deployment of a model that declares an image.
+fn seeing_scripted(script: &Path) -> String {
+    format!(
+        "schema_version = 1\n\n[models.seeing]\nfamily = \"scripted\"\nversion = \"1\"\n\
+         context_limit = 128000\noutput_limit = 8192\nmodalities = [\"TEXT\", \"IMAGE\"]\n\
+         \n[deployments.probed]\nmodel = \"seeing\"\nprovider = \"scripted\"\nscript = \"{}\"\n",
+        script.display()
+    )
+}
+
+// (its items 4 and 7), ("where claimed"): a deployment whose model declares
+// `IMAGE` is asked the image check at every probe, however an earlier one found
+// it, so one found once not to read the image, and narrowed out of images for
+// it, is restored when a later probe finds it does. A defect it would catch:
+// the probe's adapter built over the narrowed constraints, so the check is
+// never asked again and the first finding stands for good.
+#[tokio::test]
+async fn a_deployment_found_once_not_to_read_an_image_is_asked_again_and_restored() {
+    let lab = Lab::new();
+    let run = |colour: &str| {
+        vec![
+            respond("READY"),
+            respond("READY"),
+            call("contract_echo", json!({ "text": "oath" })),
+            call("contract_echo", json!({ "text": "oath" })),
+            call("contract_sum", json!({ "a": 2, "b": 3 })),
+            respond("lantern"),
+            met(),
+            met(),
+            met(),
+            respond("READY"),
+            respond("READY"),
+            respond(colour),
+        ]
+    };
+    let routed_images = |lab: &Lab| {
+        let reader = lab.db.reader().unwrap();
+        let model = catalog::find_model(&reader, "seeing").unwrap().unwrap();
+        let deployment = catalog::find_deployment(&reader, "probed")
+            .unwrap()
+            .unwrap();
+        let held = catalog::claims(
+            &reader,
+            oath_core::inference::ClaimSubject::Deployment {
+                deployment_id: deployment.id,
+            },
+        )
+        .unwrap();
+        oath_inference::catalog::constraints_of(&model, &deployment, &held)
+            .supported_modalities
+            .contains(&oath_core::inference::Modality::Image)
+    };
+    let image_check = |probed: &oath_runtime::probe::Probed| {
+        probed
+            .report
+            .checks
+            .iter()
+            .find(|c| c.name == "images.tool_result")
+            .map(|c| c.passed)
+    };
+
+    let wrong = lab.script("wrong", &run("scarlet"));
+    lab.models(&seeing_scripted(&wrong));
+    let probed = lab
+        .runtime()
+        .probe(oath_core::principal::LOCAL_USER, "probed")
+        .await
+        .unwrap();
+    assert_eq!(image_check(&probed), Some(false), "{:#?}", probed.report);
+    assert!(!routed_images(&lab), "narrowed out by what was found");
+
+    let right = lab.script("right", &run("red"));
+    lab.models(&seeing_scripted(&right));
+    let probed = lab
+        .runtime()
+        .probe(oath_core::principal::LOCAL_USER, "probed")
+        .await
+        .unwrap();
+    assert_eq!(
+        image_check(&probed),
+        Some(true),
+        "asked again: {:#?}",
+        probed.report
+    );
+    let claims = probed_claims(&lab);
+    assert!(
+        claims.contains(&(
+            "image_tool_results".into(),
+            "DISCOVERED".into(),
+            json!(true),
+            None
+        )),
+        "{claims:?}"
+    );
+    assert!(routed_images(&lab), "restored by what was found");
+}
+
 // A run that concludes nothing records nothing; a name no file declares is not
 // found; and a host routing the flags' shorthand has no configured deployment
 // to probe.

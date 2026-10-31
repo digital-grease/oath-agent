@@ -125,8 +125,9 @@ pub enum FindingKind {
     /// start ends and removes. Doctor never ends one.
     SandboxOrphaned,
     /// A folder's current kernel environment whose directory is not on
-    /// this host, though its record says it was made: its kernels run without
-    /// it until a person makes it again.
+    /// this host whole, missing or there without its marker, though its
+    /// record says it was made: its kernels run without it until a person makes
+    /// it again.
     KernelEnvironmentMissing,
     /// A folder's current kernel environment whose directory holds another
     /// list than its record's: its kernels run without it.

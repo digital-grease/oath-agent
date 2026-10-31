@@ -40,7 +40,9 @@ pub enum KernelStatus {
 pub enum KernelEndReason {
     /// Its host or session stopped it.
     Shutdown,
-    /// It was replaced: the workspace view its session's grants give changed.
+    /// It was replaced: the workspace view its session's grants give changed,
+    /// or its folder's packages did
+    /// (item 7).
     Restarted,
     /// An interrupt, a save or a restore was not answered in time.
     Unresponsive,

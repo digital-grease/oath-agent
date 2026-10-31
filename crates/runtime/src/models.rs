@@ -754,10 +754,17 @@ pub(crate) fn probe_target(
             deployment_id: deployment.id,
         },
     )?;
-    let constraints = oath_inference::probe::probing_constraints(
+    let mut constraints = oath_inference::probe::probing_constraints(
         &constraints_of(&model, &deployment, &claims),
         deployment.provider,
     );
+    // Shown what its model declares, not what an earlier finding narrowed
+    // routing to: a deployment found once not to read an image is asked
+    // again at every probe, so a later one that passes can restore `IMAGE`
+    // ("where claimed"). One that declares no image is still never sent one.
+    constraints
+        .supported_modalities
+        .clone_from(&model.modalities);
     let adapter = adapter(
         &planned,
         &deployment,

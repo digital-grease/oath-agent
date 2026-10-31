@@ -2039,7 +2039,14 @@ fn an_add_killed_after_its_environment_is_in_place_records_nothing_and_the_next_
 
     let added = lab.succeed(&add);
     assert!(added.contains("packages  alpha"), "{added}");
-    assert_eq!(in_place(), made, "found made, built nothing again");
+    // `uv` installed nothing: the command says so, from `make`'s own
+    // account, since a second build's copy would be dropped beside the
+    // environment in place and leave its directory as it was.
+    assert!(
+        added.contains("made      already: found in place"),
+        "found made, built nothing again: {added}"
+    );
+    assert_eq!(in_place(), made, "the environment in place untouched");
     let output = lab.prompt(
         session,
         &[python("import alpha\nalpha.WHERE"), answer("done")],

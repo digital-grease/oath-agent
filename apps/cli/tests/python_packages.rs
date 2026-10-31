@@ -412,7 +412,9 @@ fn a_daemon_serving_the_folder_sees_a_package_added_at_its_next_execution() {
 
 // Doctor reports a folder's environment whose directory is gone or holds
 // another list as a defect, one made for another runtime as information, and
-// makes nothing: the person's `oath python add` makes it again.
+// makes nothing: the person's `oath python add` makes it again, an altered one
+// in place, where the add had reported the folder unchanged and left it
+// altered.
 #[test]
 fn doctor_reports_an_environment_missing_altered_or_for_another_runtime() {
     let lab = Lab::new();
@@ -429,6 +431,35 @@ fn doctor_reports_an_environment_missing_altered_or_for_another_runtime() {
     let altered = findings(&lab.doctor(), "kernel_environment_altered");
     assert_eq!(altered.len(), 1, "{altered:?}");
     assert_eq!(altered[0]["weight"], "defect");
+    let listed = succeed(lab.python("packages", &[]), "packages");
+    assert!(listed.contains("state     altered"), "{listed}");
+
+    // Made again by the person, in place, with nothing named.
+    let repaired = succeed(lab.python("add", &[]), "made again in place");
+    assert!(repaired.contains("made      now"), "{repaired}");
+    assert!(repaired.contains("was made again"), "{repaired}");
+    let report = lab.doctor();
+    assert!(
+        findings(&report, "kernel_environment_altered").is_empty(),
+        "{report}"
+    );
+    let listed = succeed(lab.python("packages", &[]), "packages");
+    assert!(listed.contains("state     made"), "{listed}");
+    assert_eq!(lab.environments(), vec![environment.clone()]);
+    // The altered one set aside, never removed by the command, since a
+    // kernel may have it mounted; a host's start removes it.
+    let set_aside = || -> Vec<String> {
+        std::fs::read_dir(lab.path("data/kernel-environments"))
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.starts_with(".retired-"))
+            .collect()
+    };
+    assert_eq!(set_aside().len(), 1, "{:?}", set_aside());
+    succeed(lab.oath(&["doctor", "--repair"]), "a host's start");
+    assert!(set_aside().is_empty(), "{:?}", set_aside());
+    assert!(environment.join("COMPLETE").is_file());
 
     std::fs::remove_dir_all(&environment).unwrap();
     let output = lab.oath(&["doctor", "--json"]);
@@ -448,6 +479,7 @@ fn doctor_reports_an_environment_missing_altered_or_for_another_runtime() {
     // Made again by the person, with nothing named.
     let again = succeed(lab.python("add", &[]), "made again");
     assert!(again.contains("unchanged"), "{again}");
+    assert!(again.contains("made      now"), "{again}");
     assert!(environment.is_dir());
     assert!(findings(&lab.doctor(), "kernel_environment_missing").is_empty());
 

@@ -200,7 +200,15 @@ impl HostRecovery {
         //    sweep that cannot read or end something says so in the log and the
         //    host starts: refusing to start would end nothing, and `oath
         //    doctor` reports what is left.
-        end_orphaned_sandboxes();
+        let every_sandbox_ended = end_orphaned_sandboxes();
+        // Then the folders' environments a person's `oath python add` set
+        // aside when it made one again, which a kernel that mounted one
+        // before could read for as long as it ran: none runs now, unless a
+        // dead host's sandbox could not be ended, when they wait for a
+        // later start (amended).
+        if every_sandbox_ended {
+            remove_retired_environments(state_dir);
+        }
         // And the egress gateways' sockets a dead host left, so a later
         // host finds no socket of a gateway nobody runs.
         remove_dead_hosts_sockets();
@@ -1010,8 +1018,8 @@ fn like(
 }
 
 /// Step 4's first part: end the sandboxes no live host owns, and log what was
-/// done and what could not be.
-fn end_orphaned_sandboxes() {
+/// done and what could not be; whether every one found was ended.
+fn end_orphaned_sandboxes() -> bool {
     #[cfg(target_os = "linux")]
     {
         let sweep = oath_execution::sandbox::orphans::end_orphaned_sandboxes();
@@ -1027,6 +1035,25 @@ fn end_orphaned_sandboxes() {
             tracing::warn!(%failure,
                 "a sandbox no live host owns could not be found or ended; the host starts anyway");
         }
+        sweep.failures.is_empty()
+    }
+    #[cfg(not(target_os = "linux"))]
+    true
+}
+
+/// Step 4's: remove the folders' environments a person's `oath python add`
+/// set aside when it made one again, and log what was done and what could
+/// not be. Nothing was recorded of them, so nothing canonical changes.
+fn remove_retired_environments(data_dir: &Path) {
+    let (removed, failures) =
+        oath_execution::python::kernel_env::KernelEnvironments::new(data_dir).remove_retired();
+    for dir in &removed {
+        tracing::info!(directory = %dir.display(),
+            "removed a folder's environment that one made again replaced");
+    }
+    for failure in &failures {
+        tracing::warn!(%failure,
+            "a folder's environment set aside could not be removed; the host starts anyway");
     }
 }
 

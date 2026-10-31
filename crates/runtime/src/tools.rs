@@ -1217,8 +1217,9 @@ impl ToolCatalog {
                           (changeset.publish), `oath.task` (`current()`, task.update) and \
                           `oath.skills`. For example `await oath.fs.read(path)`, \
                           `await oath.memory.search(query)`. A call that needs a person's \
-                          approval raises `oath.ApprovalRequired`: ask with the direct tool. \
-                          Top-level `await` works. Each result ends with a catalog of the \
+                          approval asks them and waits inside the run, raising \
+                          `oath.CapabilityDenied` if refused (`oath.ApprovalRequired` only \
+                          where no one can be asked). Top-level `await` works. Each result ends with a catalog of the \
                           namespace."
                 .into(),
             input_schema: serde_json::json!({
@@ -2468,6 +2469,23 @@ impl PreparedCall {
         match &self.request {
             PreparedRequest::Join { wake, .. } => wake,
             _ => &[],
+        }
+    }
+
+    /// Keep a join to `targets`, the children and remote tasks it was first
+    /// resolved to, with `wake` the messages from them that end it early: for
+    /// a join from code prepared again once it has waited inside its
+    /// execution, since one that names none resolves to the caller's running
+    /// children, which by then have ended. Its targets are resolved once, as a
+    /// held join's are.
+    pub fn keep_join_targets(
+        &mut self,
+        kept: crate::agents::JoinTargets,
+        woken_by: Vec<oath_core::agent::AgentMessage>,
+    ) {
+        if let PreparedRequest::Join { targets, wake } = &mut self.request {
+            *targets = kept;
+            *wake = woken_by;
         }
     }
 

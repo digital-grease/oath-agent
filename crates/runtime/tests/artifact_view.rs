@@ -704,6 +704,97 @@ async fn the_live_adapter_sends_the_image_beside_its_result_once() {
     );
 }
 
+// (its item 8), through the live Anthropic adapter over a loopback server:
+// eight views in one answer, each image just under `MAX_VIEW_BYTES`, are never
+// sent together. The call after them carries the first five, at most
+// `MAX_CALL_IMAGE_BYTES` in all, and a request well under the Messages API's 32
+// MB; the other three go as their lines, each saying why, and the turn goes on.
+// A defect it would catch: every image a context selects sent whatever they
+// hold together, so eight such views make a request of about 33.5 MB, which the
+// provider refuses and the turn fails.
+#[tokio::test]
+async fn the_images_of_one_call_never_pass_the_bound_together_and_the_rest_go_as_their_lines() {
+    let lab = Lab::new();
+    let session = lab.session().await;
+    let near_the_bound = usize::try_from(oath_core::image::MAX_VIEW_BYTES).unwrap() - 8;
+    let images: Vec<ArtifactId> = (0..8_u8)
+        .map(|i| {
+            let mut bytes = PNG.to_vec();
+            bytes.resize(near_the_bound, 0);
+            bytes.push(i);
+            lab.image(session, &bytes, "image/png")
+        })
+        .collect();
+    let uses: Vec<Value> = images
+        .iter()
+        .enumerate()
+        .map(|(i, image)| {
+            json!({ "type": "tool_use", "id": format!("t{i}"), "name": "artifact_view",
+                    "input": { "artifact_id": image } })
+        })
+        .collect();
+    let (url, seen) = messages_api(vec![
+        message(Value::Array(uses), "tool_use"),
+        message(
+            json!([{ "type": "text", "text": "five of them shown" }]),
+            "end_turn",
+        ),
+    ])
+    .await;
+    let host = lab.live(anthropic(url, &[Modality::Text, Modality::Image]));
+    let outcome = host
+        .prompt(session, "look at every plot", Cancellation::new())
+        .await
+        .unwrap();
+    assert_eq!(
+        outcome.outcome,
+        LoopOutcome::TurnComplete,
+        "{:?}",
+        outcome.failure
+    );
+    assert!(
+        lab.views(session).iter().all(Result::is_ok),
+        "every view completed"
+    );
+    let sent = seen.lock().unwrap().clone();
+    assert_eq!(sent.len(), 2, "the views, then the answer");
+    let shown = images_in(&sent[1]);
+    assert_eq!(shown.len(), 5, "the first five");
+    let carried: u64 = shown
+        .iter()
+        .map(|(_, block)| {
+            let data = block["source"]["data"].as_str().unwrap();
+            // Base64's own length, unpadded, three bytes in every four.
+            (data.trim_end_matches('=').len() as u64 * 3) / 4
+        })
+        .sum();
+    assert!(
+        carried <= oath_core::image::MAX_CALL_IMAGE_BYTES,
+        "{carried} bytes of images in one call"
+    );
+    let request = sent[1].to_string();
+    assert!(
+        request.len() < 32_000_000,
+        "a request of {} bytes",
+        request.len()
+    );
+    assert_eq!(
+        request
+            .matches("the images of this call would hold more than 16 MiB together")
+            .count(),
+        3,
+        "the other three go as their lines, saying why"
+    );
+    let turn = *lab.turns(session).last().unwrap();
+    let manifests = lab.manifests(turn);
+    let withheld = manifests[1]
+        .selected_fragments
+        .iter()
+        .filter(|f| f.reason.contains("its image withheld"))
+        .count();
+    assert_eq!(withheld, 3, "{:#?}", manifests[1].selected_fragments);
+}
+
 // A host none of whose deployments takes an image does not offer
 // `artifact.view`, a tool that could only be refused.
 #[tokio::test]
