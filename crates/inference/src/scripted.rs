@@ -183,6 +183,10 @@ pub struct RecordedInvocation {
     pub had_provider_state: bool,
     /// Whether a schema was required.
     pub required_structured_output: bool,
+    /// The bytes the host gave for the attachments its context names: an
+    /// image `artifact.view` showed, in the call after the one that viewed
+    /// it and no other.
+    pub attachments: Vec<crate::contract::AttachmentContent>,
 }
 
 /// A provider adapter that answers from a fixed script.
@@ -295,6 +299,7 @@ impl ScriptedModel {
                 tool_names: request.tools.iter().map(|t| t.name.clone()).collect(),
                 had_provider_state: request.provider_state.is_some(),
                 required_structured_output: request.output_schema.is_some(),
+                attachments: request.attachments.clone(),
             });
     }
 
@@ -354,6 +359,26 @@ impl ScriptedModel {
                     return Err(ProviderError::new(
                         ErrorClass::UnsupportedParameter,
                         format!("this model does not accept {:?} input", attachment.modality),
+                    ));
+                }
+                // As a live adapter does: an image named whose bytes the host
+                // did not give, or whose bytes are not the image it is named
+                // as, is refused, never answered without it.
+                let given = request.content_of(attachment).is_some_and(|content| {
+                    oath_core::image::inspect(&content.media_type, &content.bytes).is_ok_and(
+                        |facts| {
+                            oath_core::image::viewable(&attachment.mime_type)
+                                == Some(facts.media_type)
+                        },
+                    )
+                });
+                if attachment.modality == Modality::Image && !given {
+                    return Err(ProviderError::new(
+                        ErrorClass::InvalidRequest,
+                        format!(
+                            "image {} is named without the bytes of the image it is named as",
+                            attachment.artifact_id
+                        ),
                     ));
                 }
             }
@@ -447,7 +472,15 @@ impl ProviderAdapter for ScriptedModel {
                     .map(|t| t.description.len() + t.name.len()),
             )
             .sum();
-        Ok(chars as u64 / self.chars_per_token)
+        // Each image as the contract prices one, not by its bytes.
+        let images = request
+            .context
+            .messages
+            .iter()
+            .flat_map(|message| &message.attachments)
+            .map(|attachment| self.estimate_attachment_tokens(attachment))
+            .fold(0_u64, u64::saturating_add);
+        Ok((chars as u64 / self.chars_per_token).saturating_add(images))
     }
 
     async fn invoke(&self, request: InferenceRequest) -> Result<InferenceResult, ProviderError> {

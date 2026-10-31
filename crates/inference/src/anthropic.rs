@@ -27,10 +27,16 @@
 //! call's result arrives as a `TOOL_OBSERVATION` fragment rather than as a
 //! paired `tool_result` block, and no provider conversation state is kept.
 //!
+//! # Images
+//!
+//! An image `artifact.view` shows the model is an `image` content block of the
+//! user message, a base64 source with its media type, right after the text of
+//! the result that showed it, to a deployment that declares `IMAGE`; one that
+//! does not is refused it, and routing never sends it one.
+//!
 //! # What is not here yet
 //!
-//! Prompt-cache metadata. Images and documents: the deployment advertises text
-//! only, so routing never sends one.
+//! Prompt-cache metadata. Documents.
 //!
 //! # Streaming
 //!
@@ -57,7 +63,10 @@ use crate::contract::{
 use crate::credential::{CredentialBinding, CredentialResolver};
 use crate::error::{ErrorClass, ProviderError};
 use crate::http::{HttpResponse, HttpTransport, Reach};
-use crate::wire::{Rendered, bounded, reach, reached_through, split, tool_names, transport_error};
+use crate::wire::{
+    Images, Part, Rendered, bounded, measured, reach, reached_through, split, tool_names,
+    transport_error,
+};
 
 /// The Messages API endpoint.
 pub const DEFAULT_ENDPOINT: &str = "https://api.anthropic.com/v1/messages";
@@ -143,7 +152,17 @@ impl AnthropicAdapter {
         &self,
         request: &InferenceRequest,
     ) -> Result<(Value, HashMap<String, String>), ProviderError> {
-        let Rendered { system, user } = split(request)?;
+        self.render_with(request, Images::Sent)
+    }
+
+    /// As [`Self::render`], its images written or, to be measured, left
+    /// empty.
+    fn render_with(
+        &self,
+        request: &InferenceRequest,
+        images: Images,
+    ) -> Result<(Value, HashMap<String, String>), ProviderError> {
+        let Rendered { system, user } = split(request, &self.deployment.constraints, images)?;
         let (tools, names) = render_tools(request)?;
         let constraints = &self.deployment.constraints;
         let max_tokens = request
@@ -151,10 +170,23 @@ impl AnthropicAdapter {
             .unwrap_or(constraints.output_limit)
             .min(constraints.output_limit);
 
+        // An image is a content block of the user message after the text
+        // of the result that showed it, as the Messages API documents an
+        // image: a base64 source with its media type.
+        let content: Vec<Value> = user
+            .into_iter()
+            .map(|part| match part {
+                Part::Text(text) => json!({ "type": "text", "text": text }),
+                Part::Image { media_type, data } => json!({
+                    "type": "image",
+                    "source": { "type": "base64", "media_type": media_type, "data": data },
+                }),
+            })
+            .collect();
         let mut body = json!({
             "model": self.deployment.model,
             "max_tokens": max_tokens,
-            "messages": [{ "role": "user", "content": [{ "type": "text", "text": user }] }],
+            "messages": [{ "role": "user", "content": content }],
         });
         if !system.is_empty() {
             body["system"] = Value::String(system.join("\n\n"));
@@ -797,8 +829,13 @@ impl ProviderAdapter for AnthropicAdapter {
     }
 
     fn estimate_input_tokens(&self, request: &InferenceRequest) -> Result<u64, ProviderError> {
-        let (body, _) = self.render(request)?;
-        Ok(self.estimate_text_tokens(&body.to_string()))
+        let (body, _) = self.render_with(request, Images::Measured)?;
+        Ok(measured(
+            request,
+            &body,
+            |text| self.estimate_text_tokens(text),
+            |attachment| self.estimate_attachment_tokens(attachment),
+        ))
     }
 
     /// **Provisional.** The provider's tokenizer is not available offline.

@@ -9,7 +9,9 @@
 
 use std::collections::HashMap;
 
+use base64::Engine as _;
 use oath_core::context::SemanticRole;
+use oath_core::inference::{Modality, ModelConstraints};
 
 use crate::contract::{InferenceRequest, InferenceResult, ToolDescriptor};
 use crate::error::{ErrorClass, ProviderError};
@@ -26,40 +28,94 @@ const MAX_ERROR_MESSAGE_BYTES: usize = 512;
 pub(crate) struct Rendered<'r> {
     /// The system policy and the agent contract, in order.
     pub system: Vec<&'r str>,
-    /// Every other fragment, each wrapped in its role's element.
-    pub user: String,
+    /// Every other fragment, each wrapped in its role's element, in parts:
+    /// text, and an image after the text of the result that showed it.
+    pub user: Vec<Part>,
 }
 
-/// Split `request`'s context by standing.
+impl Rendered<'_> {
+    /// The user input as one text, where it carries nothing else: what every
+    /// adapter sent before an image could go with a result, and still sends
+    /// byte for byte when none does.
+    pub(crate) fn text_only(&self) -> Option<&str> {
+        match self.user.as_slice() {
+            [Part::Text(text)] => Some(text),
+            _ => None,
+        }
+    }
+}
+
+/// One part of the user input.
+pub(crate) enum Part {
+    /// Text.
+    Text(String),
+    /// An image, its media type and its bytes as base64: empty when the
+    /// request is rendered only to be measured.
+    Image {
+        /// Its media type.
+        media_type: &'static str,
+        /// Its bytes, as base64.
+        data: String,
+    },
+}
+
+/// Whether an image's bytes are written into a rendering or left out of one
+/// made only to be measured, each image then priced as the adapter prices
+/// one: its base64 is not text a tokenizer reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Images {
+    /// Written, to be sent.
+    Sent,
+    /// Left empty, to be measured.
+    Measured,
+}
+
+/// Split `request`'s context by standing, for a deployment of `constraints`.
+///
+/// An image a message carries, `artifact.view`'s, follows that message's text
+/// as a part of the same user input, so it sits beside the result that names it
+/// in every wire format: the renderers put a tool's result in the user input
+/// rather than in a paired tool-result block, so the image goes where its
+/// result is, the form each provider documents for an image in a user message.
 ///
 /// # Errors
 ///
-/// Returns [`ErrorClass::UnsupportedParameter`] for a message with
-/// attachments, which no live deployment carries yet, and
-/// [`ErrorClass::InvalidRequest`] for a context with nothing for the user
-/// input.
-pub(crate) fn split(request: &InferenceRequest) -> Result<Rendered<'_>, ProviderError> {
+/// Returns [`ErrorClass::UnsupportedParameter`] for an attachment this
+/// deployment does not declare it takes, anything but an image or an image
+/// where it does not declare `IMAGE`, and [`ErrorClass::InvalidRequest`] for
+/// a context with nothing for the user input, or an image whose bytes the
+/// host did not give or are not the image it names: never sent without it.
+pub(crate) fn split<'r>(
+    request: &'r InferenceRequest,
+    constraints: &ModelConstraints,
+    images: Images,
+) -> Result<Rendered<'r>, ProviderError> {
     let mut system: Vec<&str> = Vec::new();
-    let mut user = String::new();
+    let mut user: Vec<Part> = Vec::new();
+    let mut text = String::new();
     for message in &request.context.messages {
-        if !message.attachments.is_empty() {
-            return Err(ProviderError::new(
-                ErrorClass::UnsupportedParameter,
-                "this deployment carries text only, and a context message has attachments",
-            ));
-        }
         match message.role {
-            SemanticRole::SystemPolicy | SemanticRole::AgentContract => {
+            SemanticRole::SystemPolicy | SemanticRole::AgentContract
+                if message.attachments.is_empty() =>
+            {
                 system.push(&message.content);
             }
             role => {
                 let label = role_label(role);
-                if !user.is_empty() {
-                    user.push_str("\n\n");
+                if !text.is_empty() || !user.is_empty() {
+                    text.push_str("\n\n");
                 }
-                user.push_str(&format!("<{label}>\n{}\n</{label}>", message.content));
+                text.push_str(&format!("<{label}>\n{}\n</{label}>", message.content));
+                for attachment in &message.attachments {
+                    let image = image_part(request, constraints, attachment, images)?;
+                    user.push(Part::Text(std::mem::take(&mut text)));
+                    user.push(image);
+                }
             }
         }
+    }
+    if !text.is_empty() {
+        user.push(Part::Text(text));
     }
     if user.is_empty() {
         return Err(ProviderError::new(
@@ -68,6 +124,79 @@ pub(crate) fn split(request: &InferenceRequest) -> Result<Rendered<'_>, Provider
         ));
     }
     Ok(Rendered { system, user })
+}
+
+/// The part an attachment becomes, checked: an image this deployment takes,
+/// whose bytes the host gave and are the image its attachment names.
+fn image_part(
+    request: &InferenceRequest,
+    constraints: &ModelConstraints,
+    attachment: &oath_core::context::Attachment,
+    images: Images,
+) -> Result<Part, ProviderError> {
+    if attachment.modality != Modality::Image {
+        return Err(ProviderError::new(
+            ErrorClass::UnsupportedParameter,
+            format!(
+                "a context message carries {:?} input, which no adapter sends",
+                attachment.modality
+            ),
+        ));
+    }
+    if !constraints.supported_modalities.contains(&Modality::Image) {
+        return Err(ProviderError::new(
+            ErrorClass::UnsupportedParameter,
+            "this deployment does not declare IMAGE, and a context message carries an image",
+        ));
+    }
+    let content = request.content_of(attachment).ok_or_else(|| {
+        ProviderError::new(
+            ErrorClass::InvalidRequest,
+            format!(
+                "the context names image {} and the host gave none of its bytes",
+                attachment.artifact_id
+            ),
+        )
+    })?;
+    // What the bytes are, not what anything says they are: the capability
+    // checked them, and they are checked again here, where they leave the host.
+    let facts = oath_core::image::inspect(&content.media_type, &content.bytes)
+        .ok()
+        .filter(|facts| oath_core::image::viewable(&attachment.mime_type) == Some(facts.media_type))
+        .ok_or_else(|| {
+            ProviderError::new(
+                ErrorClass::InvalidRequest,
+                format!(
+                    "image {}'s bytes are not the {} it is named as",
+                    attachment.artifact_id, attachment.mime_type
+                ),
+            )
+        })?;
+    Ok(Part::Image {
+        media_type: facts.media_type,
+        data: match images {
+            Images::Sent => base64::engine::general_purpose::STANDARD.encode(&content.bytes),
+            Images::Measured => String::new(),
+        },
+    })
+}
+
+/// The tokens `request` is estimated to consume: `body`, rendered with its
+/// images left empty, as `estimate` counts text, and each image as
+/// `per_image`.
+pub(crate) fn measured(
+    request: &InferenceRequest,
+    body: &serde_json::Value,
+    estimate: impl Fn(&str) -> u64,
+    per_image: impl Fn(&oath_core::context::Attachment) -> u64,
+) -> u64 {
+    request
+        .context
+        .messages
+        .iter()
+        .flat_map(|message| &message.attachments)
+        .map(per_image)
+        .fold(estimate(&body.to_string()), u64::saturating_add)
 }
 
 /// The element name a semantic role is wrapped in.

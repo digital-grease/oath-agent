@@ -266,6 +266,11 @@ pub mod capability {
     pub const STRUCTURED_OUTPUT: &str = "structured_output";
     /// The reasoning levels it takes: a list of levels.
     pub const REASONING: &str = "reasoning";
+    /// Whether it reads an image shown beside a tool's result: a flag
+    /// (`image_tool_results`), probed only where the deployment claims `IMAGE`.
+    /// Found absent, it narrows `IMAGE` out of what the deployment is routed
+    /// for.
+    pub const IMAGE_TOOL_RESULTS: &str = "image_tool_results";
 }
 
 /// Whether `name` may name a model or a deployment in configuration: 1 to

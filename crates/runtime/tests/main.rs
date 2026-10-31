@@ -7,6 +7,7 @@ mod agent_loop;
 mod agent_messages;
 mod agent_profiles;
 mod approval_wait;
+mod artifact_view;
 mod child_agents;
 mod child_agents_regressions;
 mod child_lifecycle;

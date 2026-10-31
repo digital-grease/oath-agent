@@ -46,7 +46,7 @@ use oath_core::event::ContentRef;
 use oath_core::ids::{ArtifactId, OperationId};
 use oath_core::operation::{OperationStatus, RecoveryStrategy};
 use oath_execution::capability::artifact::{
-    ArtifactCapability, ArtifactLine, ArtifactReadRequest, ArtifactSearchRequest,
+    ArtifactCapability, ArtifactLine, ArtifactReadRequest, ArtifactSearchRequest, ViewedImage,
 };
 use oath_execution::capability::filesystem::{
     FilesystemCapability, PatchRequest, ReadRequest, SearchRequest,
@@ -121,6 +121,10 @@ pub struct ToolOutcome {
     /// returned, recorded on its `operation.completed`. `None` for every other
     /// call.
     pub evidence_authority: Option<oath_core::authority::EvidenceAuthority>,
+    /// The image an `artifact.view` read, to go with its result into the
+    /// model's next context and no later one. Held in memory alone: its bytes
+    /// are the artifact's, never the record's.
+    pub viewed: Option<Arc<ViewedImage>>,
 }
 
 impl ToolOutcome {
@@ -1170,6 +1174,31 @@ impl ToolCatalog {
         ]
     }
 
+    /// `artifact.view`, offered by a host one of whose deployments takes an
+    /// image: a host whose routes take none never offers a tool that could only
+    /// be refused.
+    #[must_use]
+    pub fn view_descriptor() -> ToolDescriptor {
+        ToolDescriptor {
+            name: "artifact.view".into(),
+            description: format!(
+                "See one image artifact of this session, such as a plot your Python code \
+                 displayed: it is shown to you once, with this call's result, in your next \
+                 step, and later steps keep only the result's line. Only {} of at most {} \
+                 bytes; refused, saying why, for anything else, and when the model serving \
+                 you takes no image.",
+                oath_core::image::VIEWABLE_MEDIA_TYPES.join(", "),
+                oath_core::image::MAX_VIEW_BYTES
+            ),
+            input_schema: serde_json::json!({
+                "type": "object",
+                "required": ["artifact_id"],
+                "additionalProperties": false,
+                "properties": { "artifact_id": { "type": "string" } }
+            }),
+        }
+    }
+
     /// `python.execute`, offered by a host that runs Python.
     #[must_use]
     pub fn python_descriptor() -> ToolDescriptor {
@@ -1297,6 +1326,19 @@ impl ToolCatalog {
                 Ok((
                     self.artifacts.authorize_read(context)?,
                     PreparedRequest::ArtifactSearch(request),
+                ))
+            }),
+            // Under `artifact.read`, as `artifact.read` is, through the same
+            // broker (invariant 7). Whether the route takes an image is the
+            // loop's to say, before it runs ([`PreparedCall::on_route`]); until
+            // it says, none does.
+            "artifact.view" => parse::<ViewRequest>(&call.arguments).and_then(|request| {
+                Ok((
+                    self.artifacts.authorize_read(context)?,
+                    PreparedRequest::ArtifactView {
+                        artifact_id: request.artifact_id,
+                        route_takes_images: false,
+                    },
                 ))
             }),
             // Running Python is running a process.
@@ -1657,6 +1699,7 @@ impl ToolCatalog {
                 read_messages: success.read_messages,
                 state: success.state,
                 evidence_authority: None,
+                viewed: success.viewed,
             },
             Err(error) => failure(operation_id, &call, &error),
         }
@@ -1706,6 +1749,7 @@ impl ToolCatalog {
                     read_messages: success.read_messages,
                     state: success.state,
                     evidence_authority: None,
+                    viewed: None,
                 }
             }
             Err(error) => failure(operation_id, &call, &error),
@@ -1946,6 +1990,7 @@ impl ToolCatalog {
                     sources: Vec::new(),
                     read_messages: Vec::new(),
                     state: Vec::new(),
+                    viewed: None,
                 }
                 .with_value(&outcome))
             }
@@ -1966,6 +2011,7 @@ impl ToolCatalog {
                     sources: Vec::new(),
                     read_messages: Vec::new(),
                     state: Vec::new(),
+                    viewed: None,
                 }
                 .with_value(&outcome))
             }
@@ -2161,8 +2207,62 @@ impl ToolCatalog {
                 Ok(Success::text(render_lines(request.artifact_id, &lines))
                     .with_value(&lines_value(request.artifact_id, &lines)))
             }
+            // Refused, saying why, where the session's route takes no image,
+            // before anything is read; then whatever is not an image of this
+            // session a model is shown.
+            PreparedRequest::ArtifactView {
+                artifact_id,
+                route_takes_images,
+            } => {
+                if !route_takes_images {
+                    return Err(CapabilityError::UnsupportedOperation {
+                        detail: format!(
+                            "this session's current route does not accept IMAGE, so no image \
+                             can be shown to it; artifact {artifact_id}'s line says what it is"
+                        ),
+                    });
+                }
+                let viewed = self
+                    .artifacts
+                    .view_authorized(&authorization, artifact_id)?;
+                let facts = viewed.facts;
+                let value = serde_json::json!({
+                    "artifact_id": artifact_id,
+                    "media_type": facts.media_type,
+                    "width": facts.width,
+                    "height": facts.height,
+                    "size": viewed.bytes.len(),
+                });
+                let mut success = Success::text(viewed_line(&viewed)).with_value(&value);
+                success.viewed = Some(Arc::new(viewed));
+                Ok(success)
+            }
         }
     }
+}
+
+/// What an `artifact.view`'s result says, in every context that carries it:
+/// the image's media type, size and artifact, and that it went once with
+/// this result into the next model call.
+fn viewed_line(viewed: &ViewedImage) -> String {
+    let facts = viewed.facts;
+    format!(
+        "artifact {}: {}, {}x{} pixels, {} bytes, viewed. The image goes with this result into \
+         the next model call only, unless that call's context leaves it out; view it again to \
+         see it again.",
+        viewed.artifact_id,
+        facts.media_type,
+        facts.width,
+        facts.height,
+        viewed.bytes.len()
+    )
+}
+
+/// `artifact.view`'s arguments.
+#[derive(Debug, Clone, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ViewRequest {
+    artifact_id: ArtifactId,
 }
 
 /// Parse a process control call: its arguments, under its tool's name.
@@ -2244,6 +2344,7 @@ fn render_control(outcome: ControlOutcome) -> Success {
                 sources: Vec::new(),
                 read_messages: Vec::new(),
                 state: Vec::new(),
+                viewed: None,
             }
         }
         ControlOutcome::Written => Success::text("written"),
@@ -2255,6 +2356,7 @@ fn render_control(outcome: ControlOutcome) -> Success {
             sources: Vec::new(),
             read_messages: Vec::new(),
             state: Vec::new(),
+            viewed: None,
         },
         // A wait's answer names each process and how it ended, or that it
         // still runs.
@@ -2280,6 +2382,7 @@ fn render_control(outcome: ControlOutcome) -> Success {
                 sources: Vec::new(),
                 read_messages: Vec::new(),
                 state: Vec::new(),
+                viewed: None,
             }
         }
     }
@@ -2375,6 +2478,18 @@ impl PreparedCall {
     pub fn without_wake(&mut self, shown: &[oath_core::ids::AgentMessageId]) {
         if let PreparedRequest::Join { wake, .. } = &mut self.request {
             wake.retain(|message| !shown.contains(&message.id));
+        }
+    }
+
+    /// Say whether the session's current route takes an image, for an
+    /// `artifact.view`, which is refused where it does not; nothing for any
+    /// other call. A view never told is refused.
+    pub fn on_route(&mut self, takes_images: bool) {
+        if let PreparedRequest::ArtifactView {
+            route_takes_images, ..
+        } = &mut self.request
+        {
+            *route_takes_images = takes_images;
         }
     }
 
@@ -2492,6 +2607,12 @@ enum PreparedRequest {
     Control(ProcessControl),
     ArtifactRead(ArtifactReadRequest),
     ArtifactSearch(ArtifactSearchRequest),
+    /// `artifact.view`, and whether the session's current route takes an
+    /// image, which the loop says.
+    ArtifactView {
+        artifact_id: ArtifactId,
+        route_takes_images: bool,
+    },
     Python(PythonRequest),
     Skill(Box<crate::skills::SkillCall>),
     Memory(crate::memory_tools::MemoryToolRequest),
@@ -2584,6 +2705,7 @@ fn failure(operation_id: OperationId, call: &ToolCall, error: &CapabilityError) 
         read_messages: Vec::new(),
         state: Vec::new(),
         evidence_authority: None,
+        viewed: None,
     }
 }
 
@@ -2594,6 +2716,7 @@ struct Success {
     sources: Vec<oath_core::context::SourceFile>,
     read_messages: Vec<oath_core::ids::AgentMessageId>,
     state: Vec<oath_store::StateMutation>,
+    viewed: Option<Arc<ViewedImage>>,
 }
 
 impl Success {
@@ -2605,6 +2728,7 @@ impl Success {
             sources: Vec::new(),
             read_messages: Vec::new(),
             state: result.state,
+            viewed: None,
         }
     }
 
@@ -2616,6 +2740,7 @@ impl Success {
             sources: Vec::new(),
             read_messages: Vec::new(),
             state: Vec::new(),
+            viewed: None,
         }
     }
 
@@ -2691,6 +2816,7 @@ pub(crate) fn recovery_for(tool: &str) -> RecoveryStrategy {
         | "inspect.search"
         | "artifact.read"
         | "artifact.search"
+        | "artifact.view"
         | "agents.join"
         | "process.read"
         | "process.status"
@@ -2903,6 +3029,29 @@ mod tests {
         assert!(offered(Mode::OverlayRw).contains(&"exec".to_owned()));
         assert!(!offered(Mode::Ephemeral).contains(&"patch".to_owned()));
         assert!(offered(Mode::Ephemeral).contains(&"exec".to_owned()));
+    }
+
+    // `artifact.view` is offered apart, by a host whose deployments take an
+    // image; it takes one artifact, is a read that is safe to retry, and is
+    // offered to a child in every view, as `artifact.read` is, whose grant
+    // decides it.
+    #[test]
+    fn the_view_is_offered_apart_and_is_a_read() {
+        assert!(!ToolCatalog::offers("artifact.view"));
+        let view = ToolCatalog::view_descriptor();
+        assert_eq!(view.name, "artifact.view");
+        assert_eq!(
+            view.input_schema["required"],
+            serde_json::json!(["artifact_id"])
+        );
+        assert_eq!(view.input_schema["additionalProperties"], false);
+        assert!(view.description.contains("image/png"));
+        assert!(!view.description.contains("svg"));
+        assert_eq!(recovery_for("artifact.view"), RecoveryStrategy::SafeRetry);
+        use oath_core::workspace::WorkspaceMode as Mode;
+        for mode in [Mode::SnapshotRo, Mode::OverlayRw, Mode::Ephemeral] {
+            assert!(child_offered(mode, "artifact.view"), "{mode:?}");
+        }
     }
 
     #[test]

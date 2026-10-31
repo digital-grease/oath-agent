@@ -32,9 +32,16 @@
 //!   output. [`Usage`] keeps cached input apart, so it is taken out of the
 //!   input here; reasoning is billed as output, so it is not reported apart.
 //!
+//! # Images
+//!
+//! An image `artifact.view` shows the model is an `input_image` part of the
+//! user input, a data URL of its bytes, right after the text of the result that
+//! showed it, to a deployment that declares `IMAGE`, on a key or on a plan
+//! alike; one that does not is refused it.
+//!
 //! # What is not here yet
 //!
-//! Images and documents. Prompt-cache keys.
+//! Documents. Prompt-cache keys.
 //!
 //! # Streaming
 //!
@@ -61,7 +68,10 @@ use crate::contract::{
 use crate::credential::{CredentialBinding, CredentialResolver, Secret, TokenError, TokenSource};
 use crate::error::{ErrorClass, ProviderError};
 use crate::http::{HttpResponse, HttpTransport, Reach};
-use crate::wire::{Rendered, bounded, reach, reached_through, split, tool_names, transport_error};
+use crate::wire::{
+    Images, Part, Rendered, bounded, measured, reach, reached_through, split, tool_names,
+    transport_error,
+};
 
 /// The Responses API endpoint.
 pub const DEFAULT_ENDPOINT: &str = "https://api.openai.com/v1/responses";
@@ -184,7 +194,17 @@ impl OpenaiAdapter {
         &self,
         request: &InferenceRequest,
     ) -> Result<(Value, HashMap<String, String>), ProviderError> {
-        let Rendered { system, user } = split(request)?;
+        self.render_with(request, Images::Sent)
+    }
+
+    /// As [`Self::render`], its images written or, to be measured, left
+    /// empty.
+    fn render_with(
+        &self,
+        request: &InferenceRequest,
+        images: Images,
+    ) -> Result<(Value, HashMap<String, String>), ProviderError> {
+        let Rendered { system, user } = split(request, &self.deployment.constraints, images)?;
         let (tools, names) = tool_names(request)?;
         let constraints = &self.deployment.constraints;
         let max_output_tokens = request
@@ -193,12 +213,26 @@ impl OpenaiAdapter {
             .min(constraints.output_limit);
         let plan = self.on_a_plan();
 
+        // An image is an `input_image` part of the user input after the
+        // text of the result that showed it, as a data URL, as the
+        // Responses API documents one; the plan route takes the same input.
+        let content: Vec<Value> = user
+            .into_iter()
+            .map(|part| match part {
+                Part::Text(text) => json!({ "type": "input_text", "text": text }),
+                Part::Image { media_type, data } => json!({
+                    "type": "input_image",
+                    "image_url": format!("data:{media_type};base64,{data}"),
+                    "detail": "auto",
+                }),
+            })
+            .collect();
         let mut body = json!({
             "model": self.deployment.model,
             "input": [{
                 "type": "message",
                 "role": "user",
-                "content": [{ "type": "input_text", "text": user }],
+                "content": content,
             }],
             // Nothing of a call is kept at the provider, so a later call never
             // depends on it.
@@ -912,8 +946,13 @@ impl ProviderAdapter for OpenaiAdapter {
     }
 
     fn estimate_input_tokens(&self, request: &InferenceRequest) -> Result<u64, ProviderError> {
-        let (body, _) = self.render(request)?;
-        Ok(self.estimate_text_tokens(&body.to_string()))
+        let (body, _) = self.render_with(request, Images::Measured)?;
+        Ok(measured(
+            request,
+            &body,
+            |text| self.estimate_text_tokens(text),
+            |attachment| self.estimate_attachment_tokens(attachment),
+        ))
     }
 
     /// **Provisional**, as the first adapter's: the provider's tokenizer is

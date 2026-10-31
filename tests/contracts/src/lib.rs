@@ -328,7 +328,9 @@ fn unknown_parameter(wire: Wire, body: &Value) -> Option<&'static str> {
     let has = |key: &str| body.get(key).is_some_and(|v| !v.is_null());
     match wire.format() {
         Wire::Messages => {
-            if has("tools") {
+            if image_in(body, "image") {
+                Some("image")
+            } else if has("tools") {
                 Some("tools")
             } else if body.pointer("/output_config/format").is_some() {
                 Some("output_config.format")
@@ -339,7 +341,9 @@ fn unknown_parameter(wire: Wire, body: &Value) -> Option<&'static str> {
             }
         }
         Wire::Responses => {
-            if has("tools") {
+            if image_in(body, "input_image") {
+                Some("input_image")
+            } else if has("tools") {
                 Some("tools")
             } else if body.pointer("/text/format").is_some() {
                 Some("text.format")
@@ -349,11 +353,26 @@ fn unknown_parameter(wire: Wire, body: &Value) -> Option<&'static str> {
                 None
             }
         }
+        Wire::ChatCompletions if image_in(body, "image_url") => Some("image_url"),
         Wire::ChatCompletions => ["tools", "response_format", "reasoning_effort"]
             .into_iter()
             .find(|key| has(key)),
         Wire::ResponsesPlan => unreachable!("a plan's format is the Responses API's"),
     }
+}
+
+/// Whether any message or input of `body` holds a content part of `kind`:
+/// an image, which a server answering text alone does not take.
+fn image_in(body: &Value, kind: &str) -> bool {
+    ["messages", "input"].iter().any(|list| {
+        body[*list].as_array().is_some_and(|items| {
+            items.iter().any(|item| {
+                item["content"]
+                    .as_array()
+                    .is_some_and(|parts| parts.iter().any(|part| part["type"] == kind))
+            })
+        })
+    })
 }
 
 /// What a capable deployment answers `body` with, in `wire`'s format.
@@ -371,6 +390,14 @@ fn answer(wire: Wire, body: &Value) -> Value {
         Reply::Call("contract_echo", json!({ "text": "oath" }))
     } else if tools && text.contains("Call the tool contract_sum") {
         Reply::Call("contract_sum", json!({ "a": 2, "b": 3 }))
+    } else if text.contains("What colour is the image") {
+        // Named only if the image is where the wire documents one, its bytes
+        // whole, right after the text of the result that showed it.
+        Reply::Text(if shown_beside_its_result(wire, body) {
+            "red".to_owned()
+        } else {
+            "I was shown no image".to_owned()
+        })
     } else if text.contains("the code word is lantern") {
         Reply::Text("lantern".to_owned())
     } else {
@@ -386,6 +413,52 @@ fn answer(wire: Wire, body: &Value) -> Value {
         }
     }
     reply
+}
+
+/// Whether `body`, a request in `wire`'s format, carries the suite's image
+/// in the form that wire documents for an image in a user message, right
+/// after the text part that ends the tool result naming it.
+#[must_use]
+pub fn shown_beside_its_result(wire: Wire, body: &Value) -> bool {
+    use base64::Engine as _;
+    let data = base64::engine::general_purpose::STANDARD.encode(oath_inference::probe::CHECK_IMAGE);
+    let url = format!("data:image/png;base64,{data}");
+    let (parts, text_kind) = match wire.format() {
+        Wire::Messages => (&body["messages"][0]["content"], "text"),
+        Wire::Responses | Wire::ResponsesPlan => (&body["input"][0]["content"], "input_text"),
+        Wire::ChatCompletions => (
+            body["messages"]
+                .as_array()
+                .and_then(|m| m.iter().find(|m| m["role"] == "user"))
+                .map_or(&Value::Null, |m| &m["content"]),
+            "text",
+        ),
+    };
+    let Some(parts) = parts.as_array() else {
+        return false;
+    };
+    let is_image = |part: &Value| match wire.format() {
+        Wire::Messages => {
+            part["type"] == "image"
+                && part["source"]["type"] == "base64"
+                && part["source"]["media_type"] == "image/png"
+                && part["source"]["data"] == data.as_str()
+        }
+        Wire::Responses | Wire::ResponsesPlan => {
+            part["type"] == "input_image" && part["image_url"] == url.as_str()
+        }
+        Wire::ChatCompletions => {
+            part["type"] == "image_url" && part["image_url"]["url"] == url.as_str()
+        }
+    };
+    parts.windows(2).any(|pair| {
+        pair[0]["type"] == text_kind
+            && pair[0]["text"].as_str().is_some_and(|text| {
+                text.ends_with("</tool_observation>")
+                    && text.contains(oath_inference::probe::CHECK_IMAGE_RESULT)
+            })
+            && is_image(&pair[1])
+    })
 }
 
 enum Reply {

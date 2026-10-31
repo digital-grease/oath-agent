@@ -220,9 +220,9 @@ pub(crate) fn describe(tool: &str, arguments: Option<&Value>, cwd: &Path) -> Des
         "process.stdin" | "process.signal" | "process.stop" => {
             (tool.to_owned(), ToolKind::Execute, Vec::new())
         }
-        "process.read" | "process.status" | "process.wait" | "artifact.read" | "history.read"
-        | "history.event" | "memory.get" | "memory.history" | "memory.as_of" | "memory.why"
-        | "memory.related" => (tool.to_owned(), ToolKind::Read, Vec::new()),
+        "process.read" | "process.status" | "process.wait" | "artifact.read" | "artifact.view"
+        | "history.read" | "history.event" | "memory.get" | "memory.history" | "memory.as_of"
+        | "memory.why" | "memory.related" => (tool.to_owned(), ToolKind::Read, Vec::new()),
         "artifact.search" | "history.search" | "memory.search" | "integrations.search_tools" => {
             match text("query") {
                 Some(query) => (

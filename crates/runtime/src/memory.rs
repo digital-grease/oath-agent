@@ -1149,7 +1149,7 @@ impl MemoryHost {
         if RELAYING_TOOLS.contains(&kind) {
             return Ok(true);
         }
-        if kind != "artifact.read" {
+        if !reads_an_artifact(kind) {
             return Ok(false);
         }
         // The artifact the read named, from its call's arguments.
@@ -2339,6 +2339,14 @@ pub const RELAYING_TOOLS: &[&str] = &[
     "artifact.search",
 ];
 
+/// Whether a call of `tool` shows one artifact it names in its arguments,
+/// which relays another agent's words when a child's or a remote task's
+/// result names that artifact: `artifact.read`, and `artifact.view`, which
+/// shows an image as a read shows lines.
+pub(crate) fn reads_an_artifact(tool: &str) -> bool {
+    matches!(tool, "artifact.read" | "artifact.view")
+}
+
 /// Whether an `artifact.read` whose call's `arguments` are these read an
 /// artifact a child's or a remote task's result names, and so may show
 /// another agent's words: what the memory pipeline asks of a cited read and an
@@ -2565,6 +2573,17 @@ mod tests {
             operation_kind: Some(kind.into()),
             recorded_authority: None,
         }
+    }
+
+    // A memory citing an `artifact.view` of an image a child's or a remote
+    // task's result names rests on that agent's words, as one citing
+    // `artifact.read` of it does.
+    #[test]
+    fn a_view_relays_as_a_read_of_the_same_artifact_does() {
+        assert!(reads_an_artifact("artifact.read"));
+        assert!(reads_an_artifact("artifact.view"));
+        assert!(!reads_an_artifact("artifact.search"));
+        assert!(!reads_an_artifact("inspect.file"));
     }
 
     // A tool's observation cited by a memory is the tool's; a join's, a

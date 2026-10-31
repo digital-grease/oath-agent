@@ -17,7 +17,11 @@
 //!
 //! Rendering is the harness's: the system policy and the agent contract as a
 //! `system` message, everything else as one `user` message. Nothing is kept at
-//! the server between calls.
+//! the server between calls. An image `artifact.view` shows the model makes
+//! that message's content a list of parts, the image an `image_url` data URL
+//! right after the text of the result that showed it, to a deployment that
+//! declares `IMAGE`: the format's tool messages carry text alone, and the
+//! result is in the user message.
 //!
 //! # Streaming
 //!
@@ -46,7 +50,10 @@ use crate::contract::{
 use crate::credential::{CredentialBinding, CredentialResolver};
 use crate::error::{ErrorClass, ProviderError};
 use crate::http::{HttpResponse, HttpTransport, Reach};
-use crate::wire::{Rendered, bounded, reach, reached_through, split, tool_names, transport_error};
+use crate::wire::{
+    Images, Part, Rendered, bounded, measured, reach, reached_through, split, tool_names,
+    transport_error,
+};
 
 /// How long one call may take, when the deployment names no limit.
 ///
@@ -128,7 +135,17 @@ impl CompatibleAdapter {
         &self,
         request: &InferenceRequest,
     ) -> Result<(Value, HashMap<String, String>), ProviderError> {
-        let Rendered { system, user } = split(request)?;
+        self.render_with(request, Images::Sent)
+    }
+
+    /// As [`Self::render`], its images written or, to be measured, left
+    /// empty.
+    fn render_with(
+        &self,
+        request: &InferenceRequest,
+        images: Images,
+    ) -> Result<(Value, HashMap<String, String>), ProviderError> {
+        let rendered = split(request, &self.deployment.constraints, images)?;
         let constraints = &self.deployment.constraints;
         if !request.tools.is_empty() && !constraints.supports_tools {
             return Err(ProviderError::new(
@@ -142,11 +159,33 @@ impl CompatibleAdapter {
             .unwrap_or(constraints.output_limit)
             .min(constraints.output_limit);
 
+        // A tool message carries text alone in this wire format, and the
+        // renderers send a tool's result in the user message anyway, so an
+        // image is an `image_url` part of that user message, a data URL of its
+        // bytes, right after the text of the result that showed it and names
+        // its call. With none, the content is the one string it always was.
+        let content = match rendered.text_only() {
+            Some(text) => Value::String(text.to_owned()),
+            None => Value::Array(
+                rendered
+                    .user
+                    .iter()
+                    .map(|part| match part {
+                        Part::Text(text) => json!({ "type": "text", "text": text }),
+                        Part::Image { media_type, data } => json!({
+                            "type": "image_url",
+                            "image_url": { "url": format!("data:{media_type};base64,{data}") },
+                        }),
+                    })
+                    .collect(),
+            ),
+        };
+        let Rendered { system, .. } = rendered;
         let mut messages = Vec::new();
         if !system.is_empty() {
             messages.push(json!({ "role": "system", "content": system.join("\n\n") }));
         }
-        messages.push(json!({ "role": "user", "content": user }));
+        messages.push(json!({ "role": "user", "content": content }));
         let mut body = json!({
             "model": self.deployment.model,
             "messages": messages,
@@ -675,8 +714,13 @@ impl ProviderAdapter for CompatibleAdapter {
     }
 
     fn estimate_input_tokens(&self, request: &InferenceRequest) -> Result<u64, ProviderError> {
-        let (body, _) = self.render(request)?;
-        Ok(self.estimate_text_tokens(&body.to_string()))
+        let (body, _) = self.render_with(request, Images::Measured)?;
+        Ok(measured(
+            request,
+            &body,
+            |text| self.estimate_text_tokens(text),
+            |attachment| self.estimate_attachment_tokens(attachment),
+        ))
     }
 
     /// **Provisional.** Whatever the server's tokenizer is, it is not known

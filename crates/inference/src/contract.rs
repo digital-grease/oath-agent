@@ -74,6 +74,14 @@ pub struct InferenceRequest {
     ///
     /// Optional by construction: correctness never depends on it.
     pub provider_state: Option<ProviderStateRef>,
+    /// The bytes of each attachment the context names, resolved by the host
+    /// before the call: the context names an image by its artifact, and an
+    /// adapter, which reads no store, puts these bytes on the wire beside the
+    /// tool's result that showed it. An attachment named with no content here
+    /// is refused, never sent without its image. Never serialized: a request is
+    /// not a record, and its images are the artifacts' own.
+    #[serde(skip)]
+    pub attachments: Vec<AttachmentContent>,
     /// Whether the call may connect only to this host's network, whatever
     /// its deployment's name resolves to now: what a denied
     /// `inference.routing.cloud` holds every call to, since the router
@@ -99,8 +107,36 @@ impl InferenceRequest {
             output_schema: None,
             max_output_tokens: None,
             provider_state: None,
+            attachments: Vec::new(),
             this_network_only: false,
         }
+    }
+
+    /// Give the call `content`, the bytes of an attachment its context
+    /// names.
+    #[must_use]
+    pub fn with_attachment(mut self, content: AttachmentContent) -> Self {
+        self.attachments.push(content);
+        self
+    }
+
+    /// The bytes of `attachment`, where the host gave them.
+    #[must_use]
+    pub fn content_of(&self, attachment: &Attachment) -> Option<&AttachmentContent> {
+        self.attachments
+            .iter()
+            .find(|content| content.artifact_id == attachment.artifact_id)
+    }
+
+    /// How many images the context carries.
+    #[must_use]
+    pub fn image_count(&self) -> usize {
+        self.context
+            .messages
+            .iter()
+            .flat_map(|message| &message.attachments)
+            .filter(|attachment| attachment.modality == oath_core::inference::Modality::Image)
+            .count()
     }
 
     /// Offer `tools` to the model.
@@ -123,6 +159,31 @@ impl InferenceRequest {
     pub const fn within_this_network(mut self, confined: bool) -> Self {
         self.this_network_only = confined;
         self
+    }
+}
+
+/// The bytes of an attachment a context names, which the host read and
+/// checked before the call.
+///
+/// `Debug` is written by hand: it says how many bytes, never what they are,
+/// so a log line about a request is not a copy of its image.
+#[derive(Clone, PartialEq, Eq)]
+pub struct AttachmentContent {
+    /// The artifact the context names.
+    pub artifact_id: oath_core::ids::ArtifactId,
+    /// Its media type, as its bytes are (`oath_core::image::inspect`).
+    pub media_type: String,
+    /// Its bytes.
+    pub bytes: std::sync::Arc<[u8]>,
+}
+
+impl std::fmt::Debug for AttachmentContent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AttachmentContent")
+            .field("artifact_id", &self.artifact_id)
+            .field("media_type", &self.media_type)
+            .field("bytes", &self.bytes.len())
+            .finish()
     }
 }
 
@@ -315,6 +376,16 @@ pub trait ProviderAdapter: Send + Sync + std::fmt::Debug {
     /// should return its best approximation rather than refuse — the budget
     /// already reserves headroom for exactly that uncertainty.
     fn estimate_text_tokens(&self, text: &str) -> u64;
+
+    /// Estimate the tokens one attachment will consume: an image shown
+    /// beside a tool's result. By default
+    /// [`oath_core::image::ESTIMATED_IMAGE_TOKENS`], **Provisional** as that
+    /// constant says; an adapter that knows how its provider counts an image
+    /// may say better.
+    fn estimate_attachment_tokens(&self, attachment: &Attachment) -> u64 {
+        let _ = attachment;
+        oath_core::image::ESTIMATED_IMAGE_TOKENS
+    }
 
     /// Whether this route can natively constrain its output to `schema`.
     ///

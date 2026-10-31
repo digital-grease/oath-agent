@@ -128,7 +128,12 @@ What works today:
   person's approval asks them and waits for the answer inside its execution,
   the time not counted against its timeout, while a command-line host says it
   waits and how to answer from another terminal, and a join from Python and
-  `ProcessHandle.wait()` wait there too, the children running meanwhile;
+  `ProcessHandle.wait()` wait there too, the children running meanwhile; and
+  `artifact.view` shows the model one image of its session, a plot its code
+  displayed among them, once, beside the call's result, where its model takes
+  images: a PNG, JPEG, GIF or WebP whose bytes are what they claim, sent by
+  each live adapter as its provider documents an image, and refused, saying
+  why, for anything else;
 - native memory: a person remembers, corrects, pins and forgets by command or
   by saying "remember" in chat, and is asked where a memory applies when they
   do not say; what an agent proposes is its inference, kept as a shadow item

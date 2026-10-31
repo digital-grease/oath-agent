@@ -578,6 +578,7 @@ fn scripted(script: &str) -> RuntimeResult<ScriptedModel> {
         .map_err(|e| RuntimeError::Configuration(format!("the model script is not valid: {e}")))?;
     let context_limit = file.context_limit;
     let structured_output = file.structured_output;
+    let modalities = file.modalities.clone();
     let model = ScriptedModel::new(file.into_turns());
     let mut constraints = model.constraints();
     if let Some(context_limit) = context_limit {
@@ -585,6 +586,9 @@ fn scripted(script: &str) -> RuntimeResult<ScriptedModel> {
     }
     if let Some(structured_output) = structured_output {
         constraints.supports_structured_output = structured_output;
+    }
+    if let Some(modalities) = modalities {
+        constraints.supported_modalities = modalities;
     }
     Ok(model.with_constraints(constraints))
 }
@@ -1074,7 +1078,10 @@ fn adapter(
                     deployment.name
                 ))
             })?;
-            if file.context_limit.is_some() || file.structured_output.is_some() {
+            if file.context_limit.is_some()
+                || file.structured_output.is_some()
+                || file.modalities.is_some()
+            {
                 return Err(RuntimeError::Configuration(format!(
                     "deployment `{}`'s script sets what models.toml declares; its window \
                      and capabilities are its model's and its deployment's",

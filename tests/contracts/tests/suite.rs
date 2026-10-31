@@ -12,11 +12,11 @@ use oath_contracts::{Behaviour, Server, Wire, adapter, declared, probing};
 use oath_core::context::{ContextAuthority, SemanticContext, SemanticMessage, SemanticRole};
 use oath_core::ids::{ContextManifestId, InvocationId};
 use oath_core::inference::{ProviderKind, ReasoningIntensity, capability};
-use oath_inference::ScriptedModel;
 use oath_inference::contract::{InferenceOutputItem, InferenceRequest};
 use oath_inference::error::ErrorClass;
 use oath_inference::probe::{self, Finding, ProbeError, mappable_reasoning};
 use oath_inference::scripted::{ScriptedResponse, ScriptedTurn};
+use oath_inference::{ProviderAdapter as _, ScriptedModel};
 use serde_json::{Value, json};
 
 fn finding<'r>(findings: &'r [Finding], name: &str) -> &'r Finding {
@@ -33,6 +33,14 @@ fn levels(provider: ProviderKind) -> Value {
 /// A scripted model answering each of the suite's checks as a capable
 /// deployment would, in the order the suite asks them.
 fn capable_script() -> ScriptedModel {
+    ScriptedModel::new(capable_script_turns()).with_constraints(probe::probing_constraints(
+        &declared(),
+        ProviderKind::Scripted,
+    ))
+}
+
+/// The answers of [`capable_script`].
+fn capable_script_turns() -> Vec<ScriptedTurn> {
     let mut turns = vec![
         ScriptedResponse::text("READY").into_turn(),
         // The streaming checks: an answer, then a call.
@@ -48,10 +56,7 @@ fn capable_script() -> ScriptedModel {
     for _ in 0..probe::REASONING_REPEATS {
         turns.push(ScriptedResponse::text("READY").into_turn());
     }
-    ScriptedModel::new(turns).with_constraints(probe::probing_constraints(
-        &declared(),
-        ProviderKind::Scripted,
-    ))
+    turns
 }
 
 // A deployment that does everything the suite asks is verified for everything,
@@ -450,6 +455,257 @@ async fn a_server_that_will_not_stream_is_read_whole() {
             server.requests()[0].body["stream"],
             true,
             "{wire:?} asked to stream"
+        );
+    }
+}
+
+// ── A tool's result with an image beside it ─────────────────────
+//
+// `artifact.view` shows the model one image of its session once, beside the
+// tool's result that viewed it, on a route that accepts `IMAGE`. Each wire
+// carries it in the form its provider documents for an image in a user message,
+// right after the result's text, since every renderer puts a tool's result in
+// the user input.
+
+/// What a deployment declaring an image declares, opened as a probe opens it.
+fn seeing(wire: Option<Wire>) -> oath_core::inference::ModelConstraints {
+    let mut declared = declared();
+    declared.supported_modalities = vec![
+        oath_core::inference::Modality::Text,
+        oath_core::inference::Modality::Image,
+    ];
+    probe::probing_constraints(
+        &declared,
+        wire.map_or(ProviderKind::Scripted, Wire::provider),
+    )
+}
+
+/// A context whose tool result shows `bytes` as `media_type`, and the
+/// request carrying it, its bytes given or not.
+fn with_image(media_type: &str, bytes: Option<&[u8]>) -> InferenceRequest {
+    let artifact_id = oath_core::ids::ArtifactId::generate();
+    let mut observation = SemanticMessage::text(
+        SemanticRole::ToolObservation,
+        ContextAuthority::ExternalEvidence,
+        probe::CHECK_IMAGE_RESULT,
+    );
+    observation
+        .attachments
+        .push(oath_core::context::Attachment {
+            artifact_id,
+            modality: oath_core::inference::Modality::Image,
+            mime_type: media_type.to_owned(),
+        });
+    let mut request = request(vec![
+        observation,
+        SemanticMessage::text(
+            SemanticRole::CurrentUser,
+            ContextAuthority::CurrentUserInstruction,
+            "What colour is the image shown with the tool's result?",
+        ),
+    ]);
+    if let Some(bytes) = bytes {
+        request = request.with_attachment(oath_inference::contract::AttachmentContent {
+            artifact_id,
+            media_type: media_type.to_owned(),
+            bytes: std::sync::Arc::from(bytes),
+        });
+    }
+    request
+}
+
+// On every adapter, a deployment declaring `IMAGE` is shown the image beside
+// the tool's result in its wire's documented form, its bytes whole, answers
+// from it, and is verified for `image_tool_results`; the scripted model is
+// given the same bytes.
+#[tokio::test]
+async fn every_adapter_shows_a_tool_results_image_beside_it_and_is_verified_for_it() {
+    let mut turns = capable_script_turns();
+    turns.push(ScriptedResponse::text("red").into_turn());
+    let scripted = ScriptedModel::new(turns).with_constraints(seeing(None));
+    let report = probe::run(&scripted, false).await.unwrap();
+    assert!(
+        report.checks.iter().all(|c| c.passed),
+        "{:?}",
+        report.checks
+    );
+    let shown = scripted.invocations().pop().unwrap();
+    assert_eq!(shown.attachments.len(), 1);
+    assert_eq!(&*shown.attachments[0].bytes, probe::CHECK_IMAGE);
+    let mut runs = vec![(None, report)];
+    for wire in Wire::ALL {
+        let server = Server::start(wire, Behaviour::Capable).await;
+        let adapted = adapter(
+            wire,
+            &server.url,
+            seeing(Some(wire)),
+            Duration::from_secs(10),
+        );
+        let report = probe::run(adapted.as_ref(), false)
+            .await
+            .unwrap_or_else(|e| panic!("{wire:?}: {e}"));
+        assert!(
+            report.checks.iter().all(|c| c.passed),
+            "{wire:?}: {:#?}",
+            report.checks
+        );
+        let sent = server.requests().pop().unwrap().body;
+        assert!(
+            oath_contracts::shown_beside_its_result(wire, &sent),
+            "{wire:?}: {sent}"
+        );
+        // Only the call that asks about it carries an image.
+        let carried = server
+            .requests()
+            .iter()
+            .filter(|r| {
+                r.body.to_string().contains("base64,") || r.body.to_string().contains("\"base64\"")
+            })
+            .count();
+        assert_eq!(carried, 1, "{wire:?}");
+        runs.push((Some(wire), report));
+    }
+    for (wire, report) in runs {
+        let found = finding(&report.findings, capability::IMAGE_TOOL_RESULTS);
+        assert_eq!(found.discovered, json!(true), "{wire:?}");
+        assert_eq!(found.verified, Some(json!(true)), "{wire:?}");
+    }
+}
+
+// ("where claimed"): a deployment that declares no image is never sent one, by
+// a probe or by a call: the adapter refuses it before anything leaves the host,
+// and the probe asks no image check of it.
+#[tokio::test]
+async fn a_deployment_that_declares_no_image_is_never_sent_one() {
+    for wire in Wire::ALL {
+        let server = Server::start(wire, Behaviour::Capable).await;
+        let adapted = adapter(wire, &server.url, declared(), Duration::from_secs(10));
+        let error = adapted
+            .invoke(with_image("image/png", Some(probe::CHECK_IMAGE)))
+            .await
+            .unwrap_err();
+        assert_eq!(error.class, ErrorClass::UnsupportedParameter, "{wire:?}");
+        assert!(server.requests().is_empty(), "{wire:?}: nothing was sent");
+        let report = probe::run(probing(wire, &server.url).as_ref(), false)
+            .await
+            .unwrap();
+        assert!(
+            report
+                .findings
+                .iter()
+                .all(|f| f.capability != capability::IMAGE_TOOL_RESULTS),
+            "{wire:?}"
+        );
+        assert!(
+            server
+                .requests()
+                .iter()
+                .all(|r| !oath_contracts::shown_beside_its_result(wire, &r.body)),
+            "{wire:?}"
+        );
+    }
+    let scripted = ScriptedModel::new(vec![ScriptedResponse::text("red").into_turn()]);
+    let error = scripted
+        .invoke(with_image("image/png", Some(probe::CHECK_IMAGE)))
+        .await
+        .unwrap_err();
+    assert_eq!(error.class, ErrorClass::UnsupportedParameter);
+}
+
+// An image is never sent without its bytes, nor with bytes that are not the
+// image it is named as: an SVG named as PNG, or a PNG named as JPEG, is refused
+// by every adapter before anything is sent.
+#[tokio::test]
+async fn an_image_named_without_its_bytes_or_with_other_bytes_is_never_sent() {
+    let svg: &[u8] = b"<svg xmlns=\"http://www.w3.org/2000/svg\"><script>alert(1)</script></svg>";
+    let cases: [(&str, Option<&[u8]>); 4] = [
+        ("image/png", None),
+        ("image/png", Some(svg)),
+        ("image/jpeg", Some(probe::CHECK_IMAGE)),
+        ("image/svg+xml", Some(svg)),
+    ];
+    for wire in Wire::ALL {
+        let server = Server::start(wire, Behaviour::Capable).await;
+        let adapted = adapter(
+            wire,
+            &server.url,
+            seeing(Some(wire)),
+            Duration::from_secs(10),
+        );
+        for (media_type, bytes) in cases {
+            let error = adapted
+                .invoke(with_image(media_type, bytes))
+                .await
+                .unwrap_err();
+            assert_eq!(
+                error.class,
+                ErrorClass::InvalidRequest,
+                "{wire:?} {media_type}: {error}"
+            );
+        }
+        assert!(server.requests().is_empty(), "{wire:?}: nothing was sent");
+    }
+    for (media_type, bytes) in cases {
+        let scripted = ScriptedModel::new(vec![ScriptedResponse::text("red").into_turn()])
+            .with_constraints(seeing(None));
+        let error = scripted
+            .invoke(with_image(media_type, bytes))
+            .await
+            .unwrap_err();
+        assert_eq!(error.class, ErrorClass::InvalidRequest, "{media_type}");
+    }
+}
+
+// A server that answers text alone, though its deployment declares an image,
+// refuses it, and is found without it: discovered absent, never verified, which
+// narrows `IMAGE` out of routing.
+#[tokio::test]
+async fn a_server_that_answers_text_alone_is_found_without_image_tool_results() {
+    for wire in Wire::ALL {
+        let server = Server::start(wire, Behaviour::TextOnly).await;
+        let adapted = adapter(
+            wire,
+            &server.url,
+            seeing(Some(wire)),
+            Duration::from_secs(10),
+        );
+        let report = probe::run(adapted.as_ref(), false)
+            .await
+            .unwrap_or_else(|e| panic!("{wire:?}: {e}"));
+        let found = finding(&report.findings, capability::IMAGE_TOOL_RESULTS);
+        assert_eq!(found.discovered, json!(false), "{wire:?}");
+        assert_eq!(found.verified, None, "{wire:?}");
+    }
+}
+
+// An image is priced as one, by every adapter, never by its bytes as text: a
+// mebibyte of image costs what a small one does in the estimate a turn's budget
+// admits a call by.
+#[tokio::test]
+async fn an_image_is_measured_as_an_image_and_never_by_its_bytes() {
+    let mut large = probe::CHECK_IMAGE.to_vec();
+    large.resize(1024 * 1024, 0);
+    for wire in Wire::ALL {
+        let adapted = adapter(
+            wire,
+            "http://127.0.0.1:9/v1",
+            seeing(Some(wire)),
+            Duration::from_secs(1),
+        );
+        let small = adapted
+            .estimate_input_tokens(&with_image("image/png", Some(probe::CHECK_IMAGE)))
+            .unwrap();
+        let big = adapted
+            .estimate_input_tokens(&with_image("image/png", Some(&large)))
+            .unwrap();
+        assert_eq!(small, big, "{wire:?}");
+        assert!(
+            small >= oath_core::image::ESTIMATED_IMAGE_TOKENS,
+            "{wire:?}: {small}"
+        );
+        assert!(
+            small < oath_core::image::ESTIMATED_IMAGE_TOKENS + 1_000,
+            "{wire:?}: {small}"
         );
     }
 }

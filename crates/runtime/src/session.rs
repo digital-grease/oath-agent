@@ -4838,6 +4838,8 @@ impl InProcessSessionRuntime {
 
         let mut history = crate::turn::TurnHistory::default();
         let mut names = std::collections::HashMap::new();
+        // The artifact each `artifact.view` named.
+        let mut viewing = std::collections::HashMap::new();
         let mut held = Vec::new();
         let mut held_joins = Vec::new();
         let mut held_waits = Vec::new();
@@ -4847,6 +4849,15 @@ impl InProcessSessionRuntime {
                 E::ToolCallRequested(requested) => {
                     names.insert(requested.operation_id, requested.tool_name.clone());
                     history.spend.tool_calls += 1;
+                    if requested.tool_name == "artifact.view"
+                        && let Some(artifact_id) = serde_json::from_str::<serde_json::Value>(
+                            &self.content_text(&requested.arguments)?,
+                        )
+                        .ok()
+                        .and_then(|v| v["artifact_id"].as_str().and_then(|id| id.parse().ok()))
+                    {
+                        viewing.insert(requested.operation_id, artifact_id);
+                    }
                     let operation =
                         oath_store::repository::operation::get(&reader, requested.operation_id)?;
                     let still_requested = operation.is_some_and(|op| {
@@ -4973,6 +4984,16 @@ impl InProcessSessionRuntime {
                         .cloned()
                         .unwrap_or_default();
                     let text = self.content_text(&completed.observation)?;
+                    // An image viewed since the turn's last answered model
+                    // call goes with its result into the next, after the
+                    // wait as it would have before it.
+                    let image = viewing
+                        .get(&completed.operation_id)
+                        .and_then(|artifact_id| self.viewed_again(*artifact_id))
+                        .map(|viewed| crate::observation::PendingImage {
+                            viewed: Arc::new(viewed),
+                            withheld: None,
+                        });
                     history.observations.push(crate::observation::Observation {
                         tool: name,
                         operation_id: completed.operation_id,
@@ -4981,6 +5002,7 @@ impl InProcessSessionRuntime {
                         sources: completed.sources.clone(),
                         failed: false,
                         evidence: completed.evidence_authority,
+                        image,
                     });
                 }
                 E::OperationFailed(_) | E::OperationCancelled(_) | E::OperationUnknown(_) => {
@@ -4997,6 +5019,7 @@ impl InProcessSessionRuntime {
                         sources: Vec::new(),
                         failed: true,
                         evidence: None,
+                        image: None,
                     });
                 }
                 // A send to a remote agent this turn already made, before it
@@ -5006,6 +5029,10 @@ impl InProcessSessionRuntime {
                 }
                 E::InferenceInvocationStarted(_) => history.spend.model_calls += 1,
                 E::InferenceInvocationCompleted(completed) => {
+                    // Its images went with that call, and no later one.
+                    for observation in &mut history.observations {
+                        observation.image = None;
+                    }
                     history.spend.input_tokens += completed.usage.input_tokens;
                     history.spend.output_tokens += completed.usage.output_tokens;
                     history.spend.cost_micros += completed.usage.cost_micros.unwrap_or(0);
@@ -5218,6 +5245,34 @@ impl InProcessSessionRuntime {
     }
 
     /// The text a content reference holds, inline or in the artifact store.
+    /// An image an `artifact.view` of a waiting turn read, read again for
+    /// the call it still goes to, and checked again as it was then: the
+    /// operation that viewed it was authorized and recorded, so this asks no
+    /// authority, and an image that can no longer be read is not sent, its
+    /// result's line kept.
+    fn viewed_again(
+        &self,
+        artifact_id: oath_core::ids::ArtifactId,
+    ) -> Option<oath_execution::capability::artifact::ViewedImage> {
+        use oath_store::artifact::ArtifactCatalog as _;
+        let record = oath_store::artifact::SqliteArtifactCatalog::new(Arc::clone(&self.db))
+            .get(artifact_id)
+            .ok()
+            .flatten()?;
+        let bytes = self.artifacts.get(artifact_id).ok()?;
+        match oath_core::image::inspect(&record.mime_type, &bytes) {
+            Ok(facts) => Some(oath_execution::capability::artifact::ViewedImage {
+                artifact_id,
+                facts,
+                bytes: Arc::from(bytes),
+            }),
+            Err(refusal) => {
+                tracing::warn!(%artifact_id, %refusal, "a viewed image is not sent after its wait");
+                None
+            }
+        }
+    }
+
     fn content_text(&self, content: &oath_core::event::ContentRef) -> RuntimeResult<String> {
         Ok(match content {
             oath_core::event::ContentRef::Inline { text, .. } => text.clone(),
@@ -5513,11 +5568,20 @@ impl oath_cognition::context::TokenEstimator for ConservativeEstimator {
             .max()
             .unwrap_or(text.len() as u64)
     }
+
+    /// The most any of them prices an image at.
+    fn estimate_attachment(&self, attachment: &oath_core::context::Attachment) -> u64 {
+        self.adapters
+            .iter()
+            .map(|adapter| adapter.estimate_attachment_tokens(attachment))
+            .max()
+            .unwrap_or(oath_core::image::ESTIMATED_IMAGE_TOKENS)
+    }
 }
 
-impl oath_cognition::context::TokenEstimator for AdapterEstimator {
-    fn estimate(&self, text: &str) -> u64 {
-        let estimate = self.adapter.estimate_text_tokens(text);
+impl AdapterEstimator {
+    /// `estimate`, scaled up by what an overflow showed.
+    fn scale(&self, estimate: u64) -> u64 {
         match self.scale {
             Some((count, of)) if of > 0 => {
                 u64::try_from((u128::from(estimate) * u128::from(count)).div_ceil(u128::from(of)))
@@ -5525,6 +5589,17 @@ impl oath_cognition::context::TokenEstimator for AdapterEstimator {
             }
             _ => estimate,
         }
+    }
+}
+
+impl oath_cognition::context::TokenEstimator for AdapterEstimator {
+    fn estimate(&self, text: &str) -> u64 {
+        self.scale(self.adapter.estimate_text_tokens(text))
+    }
+
+    /// As the route's adapter prices an image, scaled as its text is.
+    fn estimate_attachment(&self, attachment: &oath_core::context::Attachment) -> u64 {
+        self.scale(self.adapter.estimate_attachment_tokens(attachment))
     }
 }
 

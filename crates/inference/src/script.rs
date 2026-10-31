@@ -40,6 +40,11 @@ pub struct ScriptFile {
     /// deployment advertises.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub structured_output: Option<bool>,
+    /// The modalities the scripted deployment accepts, when a fixture needs
+    /// one that takes an image: text alone by default, as before the field
+    /// existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub modalities: Option<Vec<oath_core::inference::Modality>>,
 }
 
 /// One scripted turn, as data.
@@ -226,6 +231,7 @@ mod tests {
             }],
             context_limit: None,
             structured_output: None,
+            modalities: None,
         };
         let json = serde_json::to_string(&file).unwrap();
         assert_eq!(ScriptFile::parse(&json).unwrap(), file);

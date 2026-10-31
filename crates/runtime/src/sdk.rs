@@ -568,6 +568,20 @@ mod tests {
         assert_eq!(none, vec!["task.current"]);
     }
 
+    // `artifact.view` shows the model an image, which is the model's act, as
+    // asking its person is (`person.ask`): no method reaches it, so code cannot
+    // show a loop's every plot, which was set aside in answering C rather than
+    // B; a host call for it answers `unsupported`.
+    #[test]
+    fn no_method_reaches_artifact_view() {
+        assert!(method("artifacts", "view").is_none());
+        assert!(
+            SDK_METHODS
+                .iter()
+                .all(|row| row.target != Target::Tool("artifact.view"))
+        );
+    }
+
     // Item 2: `ProcessHandle.wait()` is `process.wait`, which waits inside its
     // execution.
     #[test]

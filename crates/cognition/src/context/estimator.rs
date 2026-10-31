@@ -16,6 +16,27 @@ use std::fmt;
 pub trait TokenEstimator: Send + Sync + fmt::Debug {
     /// The estimated token cost of `text`.
     fn estimate(&self, text: &str) -> u64;
+
+    /// The estimated token cost of `attachment`, an image shown beside a
+    /// tool's result (lists images among what an adapter estimates). By default
+    /// [`oath_core::image::ESTIMATED_IMAGE_TOKENS`] for an image, the most a
+    /// provider charges one it takes unscaled (**Provisional**, as that
+    /// constant says), and as much for any other kind, which no route is sent
+    /// yet.
+    fn estimate_attachment(&self, attachment: &oath_core::context::Attachment) -> u64 {
+        let _ = attachment;
+        oath_core::image::ESTIMATED_IMAGE_TOKENS
+    }
+
+    /// The estimated token cost of `rendering`: its text and what goes
+    /// with it.
+    fn estimate_rendering(&self, rendering: &super::fragment::Rendering) -> u64 {
+        rendering
+            .attachments
+            .iter()
+            .map(|attachment| self.estimate_attachment(attachment))
+            .fold(self.estimate(&rendering.text), u64::saturating_add)
+    }
 }
 
 /// An estimator that divides characters by a fixed factor.

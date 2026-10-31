@@ -21,9 +21,12 @@ the answer inside the execution, the time waited not counted against its
 timeout, and raises `CapabilityDenied` if they say no; `ApprovalRequired` is
 raised only where no one can be asked, in an evaluation lab and from a skill's
 runner. A join and `ProcessHandle.wait()` wait inside the execution too,
-counted against it. `handles.py` holds the handles a saved namespace keeps by
-identity, `ArtifactRef`, `ProcessHandle`, `MemoryRef`, `AgentHandle`, `TaskRef`
-and `ChangeSetRef`, which the host validates before a restore.
+counted against it. `oath.artifacts` has no `view`: `artifact.view`, which
+shows the model an image once, is the model's act alone (item 16), so code
+reads an artifact's lines and its own displays' lines, and the model views the
+image. `handles.py` holds the handles a saved namespace keeps by identity,
+`ArtifactRef`, `ProcessHandle`, `MemoryRef`, `AgentHandle`, `TaskRef` and
+`ChangeSetRef`, which the host validates before a restore.
 
 `runtime-sdk/` also holds `oath.plugin`, the protocol a runtime plugin
 written in Python serves: a telemetry exporter subclasses `TelemetryExporter`,

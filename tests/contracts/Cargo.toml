@@ -13,6 +13,8 @@ workspace = true
 
 [dependencies]
 async-trait = { workspace = true }
+# The image check's bytes, as each wire carries them.
+base64 = { workspace = true }
 oath-core = { workspace = true }
 oath-inference = { workspace = true }
 

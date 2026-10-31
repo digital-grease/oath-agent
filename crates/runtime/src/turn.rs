@@ -348,6 +348,10 @@ struct TurnProgress {
     /// The question this turn asked its person and waits to have answered: what
     /// `turn.waiting` names, and what is withdrawn if the turn ends instead.
     asked: Option<oath_core::ids::PersonQuestionId>,
+    /// Whether the route of the model call whose answer is being acted on
+    /// takes an image: what `artifact.view` is refused by when it does not.
+    /// None until a call is routed, and a resumed turn reads its last one's.
+    route_takes_images: Option<bool>,
 }
 
 /// A task's `result_schema`, stored once per turn so every invocation can
@@ -523,6 +527,7 @@ impl TurnRunner<'_> {
             paused: false,
             held_waits: Vec::new(),
             asked: None,
+            route_takes_images: None,
         };
         progress.output_contract = self.output_contract(&progress.task)?;
         progress.notice = self.notices(handle, turn_id, &progress.task)?;
@@ -1297,8 +1302,12 @@ impl TurnRunner<'_> {
             paused: false,
             held_waits: Vec::new(),
             asked: None,
+            route_takes_images: None,
         };
         progress.output_contract = self.output_contract(&progress.task)?;
+        // The route a held `artifact.view` is judged by is the one whose
+        // answer called it, the turn's last.
+        progress.route_takes_images = Some(self.last_route_takes_images(turn_id)?);
         // The host's notices hold for the whole turn, a resumed one's too:
         // neither was ever an event, so the rebuild from the ledger cannot
         // bring them back, and each is computed again as the turn began
@@ -1425,6 +1434,7 @@ impl TurnRunner<'_> {
                     read_messages: Vec::new(),
                     state: Vec::new(),
                     evidence_authority: None,
+                    viewed: None,
                 };
                 if let Err(reason) = self
                     .record_tool_outcome(handle, turn_id, &mut progress, &call.call, &refused)
@@ -1773,6 +1783,14 @@ impl TurnRunner<'_> {
                         steps.pop_front();
                         continue;
                     }
+                    // An image asks for a route that takes one, a hard filter
+                    // never softened; when no such route can be had, the image
+                    // is withheld, its result's line kept and saying why, and
+                    // the call is planned and routed again without it, rather
+                    // than the turn failing for content that was optional.
+                    Err(routing) if withhold_images(progress, &routing) => {
+                        continue 'attempt;
+                    }
                     // After a failure, a turn with nowhere left to go failed,
                     // naming what was excluded and why, whatever excluded it.
                     Err(routing) if attempting.is_some() => {
@@ -1931,6 +1949,14 @@ impl TurnRunner<'_> {
                 }
             };
 
+            // What `artifact.view` is judged by, for the calls this answer
+            // makes.
+            progress.route_takes_images = Some(
+                adapter
+                    .constraints()
+                    .supported_modalities
+                    .contains(&oath_core::inference::Modality::Image),
+            );
             progress.last_event = self
                 .commit(
                     NewEvent::builder(
@@ -1990,6 +2016,12 @@ impl TurnRunner<'_> {
             // With the cloud denied, the call connects only on this host's
             // network, wherever its deployment's name resolves now.
             .within_this_network(!permissions.cloud);
+            // The bytes of each image the context carries, as read when it
+            // was viewed: the adapter puts them beside the result that showed
+            // them.
+            for content in image_contents(&compiled.context, &progress.results) {
+                request = request.with_attachment(content);
+            }
             if let (Some(contract), Some(StructuredOutputMechanism::ProviderConstrained)) =
                 (&progress.output_contract, mechanism)
             {
@@ -2235,6 +2267,13 @@ impl TurnRunner<'_> {
                         Observed::Answered { latency },
                         progress,
                     )?;
+                    // Once: the call an image went to is answered, so every
+                    // later one carries its result's line alone. One the call's
+                    // context left out, or withheld, is spent too: the model
+                    // views it again to see it.
+                    for result in &mut progress.results {
+                        result.image = None;
+                    }
                     attempting = None;
                     compacted_attempts = 0;
                     overflowed_on.clear();
@@ -2986,6 +3025,10 @@ impl TurnRunner<'_> {
             break prepared;
         };
 
+        // An `artifact.view` is judged by the route whose answer called it,
+        // and refused where that route takes no image.
+        let mut prepared = prepared;
+        prepared.on_route(progress.route_takes_images.unwrap_or(false));
         // A send to a remote agent counts against the turn's external-call
         // budget once it is authorized, before it starts; one past the limit is
         // refused, and the turn stops.
@@ -3231,6 +3274,18 @@ impl TurnRunner<'_> {
         }
         if self.catalog.offers_mining() {
             tools.push(crate::eval::mining::MiningSource::descriptor());
+        }
+        // Offered where a deployment this host routes to takes an image, so
+        // a host with none never offers a tool that could only be refused;
+        // each call is judged by its own route.
+        if self.router.registry().deployments().iter().any(|entry| {
+            entry
+                .adapter
+                .constraints()
+                .supported_modalities
+                .contains(&oath_core::inference::Modality::Image)
+        }) {
+            tools.push(ToolCatalog::view_descriptor());
         }
         if self.catalog.offers_notes() {
             tools.push(ToolCatalog::note_descriptor());
@@ -3980,6 +4035,7 @@ impl TurnRunner<'_> {
             read_messages: Vec::new(),
             state: Vec::new(),
             evidence_authority: None,
+            viewed: None,
         }
     }
 
@@ -4074,6 +4130,16 @@ impl TurnRunner<'_> {
             sources: outcome.sources.clone(),
             failed: outcome.status != OperationStatus::Completed,
             evidence: outcome.evidence_authority,
+            // An image an `artifact.view` read goes with its result into
+            // the next model call alone.
+            image: outcome
+                .viewed
+                .clone()
+                .filter(|_| outcome.status == OperationStatus::Completed)
+                .map(|viewed| crate::observation::PendingImage {
+                    viewed,
+                    withheld: None,
+                }),
         });
         Ok(())
     }
@@ -4555,7 +4621,34 @@ impl TurnRunner<'_> {
     }
 
     /// What routing could not find, naming each deployment by its configured
-    /// name and why it was excluded.
+    /// name and why it was excluded. Whether the route of `turn_id`'s last
+    /// model call takes an image: the route whose answer a resumed turn's held
+    /// calls came. False where the turn made none, or its deployment is gone.
+    fn last_route_takes_images(&self, turn_id: TurnId) -> RuntimeResult<bool> {
+        let reader = self.writer.database().reader()?;
+        let Some(manifest) =
+            oath_store::repository::inference::list_manifests_for_turn(&reader, turn_id)?.pop()
+        else {
+            return Ok(false);
+        };
+        let Some(route) =
+            oath_store::repository::inference::get_route(&reader, manifest.route_decision_id)?
+        else {
+            return Ok(false);
+        };
+        Ok(self
+            .router
+            .registry()
+            .get(route.selected_deployment_id)
+            .is_some_and(|entry| {
+                entry
+                    .adapter
+                    .constraints()
+                    .supported_modalities
+                    .contains(&oath_core::inference::Modality::Image)
+            }))
+    }
+
     fn routing_detail(&self, error: &oath_inference::RoutingError) -> String {
         let exclusions = match error {
             oath_inference::RoutingError::NoCandidate { exclusions }
@@ -5669,6 +5762,49 @@ pub(crate) fn operation_ending(
 /// in the artifact.
 const MAX_REJECTION_DETAIL_BYTES: usize = 1024;
 
+/// Withhold every image waiting to go with its result, saying why, when a
+/// call that would carry one cannot be routed: true where one was waiting,
+/// so the call is planned again without it.
+fn withhold_images(progress: &mut TurnProgress, routing: &oath_inference::RoutingError) -> bool {
+    let mut withheld = false;
+    for result in &mut progress.results {
+        if let Some(pending) = result.image.as_mut()
+            && pending.withheld.is_none()
+        {
+            pending.withheld = Some(format!(
+                "no route that accepts IMAGE could be had for the call ({routing})"
+            ));
+            withheld = true;
+        }
+    }
+    withheld
+}
+
+/// The bytes of each image `context` carries, from the results that viewed
+/// them. One with none is left for the adapter to refuse, never sent without
+/// its image.
+fn image_contents(
+    context: &oath_core::context::SemanticContext,
+    results: &[crate::observation::Observation],
+) -> Vec<oath_inference::contract::AttachmentContent> {
+    context
+        .messages
+        .iter()
+        .flat_map(|message| &message.attachments)
+        .filter_map(|attachment| {
+            results
+                .iter()
+                .filter_map(|result| result.image.as_ref())
+                .find(|pending| pending.viewed.artifact_id == attachment.artifact_id)
+                .map(|pending| oath_inference::contract::AttachmentContent {
+                    artifact_id: attachment.artifact_id,
+                    media_type: pending.viewed.facts.media_type.to_owned(),
+                    bytes: std::sync::Arc::clone(&pending.viewed.bytes),
+                })
+        })
+        .collect()
+}
+
 fn bounded(text: &str, limit: usize) -> String {
     if text.len() <= limit {
         return text.to_owned();
@@ -6481,6 +6617,7 @@ fn python_outcome(
         read_messages: section.told,
         state: Vec::new(),
         evidence_authority: None,
+        viewed: None,
     })
 }
 

@@ -50,12 +50,27 @@ use crate::contract::{InferenceOutputItem, InferenceRequest, ProviderAdapter, To
 use crate::error::{ErrorClass, ProviderError};
 use crate::validation::{JsonSchemaValidator, SchemaValidator};
 
+/// The image the image check shows: 32 by 32 pixels of one red, which a
+/// model of any size can name.
+pub const CHECK_IMAGE: &[u8] = &[
+    0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52,
+    0x00, 0x00, 0x00, 0x20, 0x00, 0x00, 0x00, 0x20, 0x08, 0x02, 0x00, 0x00, 0x00, 0xFC, 0x18, 0xED,
+    0xA3, 0x00, 0x00, 0x00, 0x27, 0x49, 0x44, 0x41, 0x54, 0x78, 0xDA, 0xED, 0xCD, 0xB1, 0x09, 0x00,
+    0x00, 0x08, 0xC0, 0xB0, 0xFE, 0xFF, 0xB4, 0x5E, 0xE1, 0x20, 0x04, 0xB2, 0xA7, 0xA9, 0x53, 0x09,
+    0x04, 0x02, 0x81, 0x40, 0x20, 0x10, 0x08, 0x04, 0x82, 0x2F, 0xC1, 0x02, 0x32, 0xC3, 0xFC, 0x2E,
+    0x70, 0xFD, 0x23, 0x3D, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+];
+
+/// What the image check's tool result says before its image, as the
+/// harness says it of an `artifact.view`.
+pub const CHECK_IMAGE_RESULT: &str = "operation contract (artifact.view) viewed an artifact:                                       image/png, 32x32 pixels, 96 bytes\nthe image of this                                       result follows it";
+
 /// The suite's version, which a verified claim names.
 ///
 /// **Provisional** in form: a name and a number, raised whenever a check is
 /// added, removed or made stricter, so that a verification can be told from
 /// one made by a weaker suite.
-pub const SUITE_VERSION: &str = "oath-contract-2";
+pub const SUITE_VERSION: &str = "oath-contract-3";
 
 /// How many identical structured-output requests must each meet the schema
 /// before it is verified (not one lucky sample). **Provisional**: three is the
@@ -516,6 +531,56 @@ impl Run<'_> {
         })
     }
 
+    /// A tool's result with an image beside it (`image_tool_results`): the
+    /// image `artifact.view` shows goes after its result's text in the user
+    /// input, as the renderers put every result, and the model must answer from
+    /// it.
+    async fn images(&mut self) -> Result<Finding, ProbeError> {
+        let artifact_id = oath_core::ids::ArtifactId::generate();
+        let mut messages = instruction(
+            "What colour is the image shown with the tool's result? Answer with the colour's \
+             name alone and call no tool.",
+        );
+        let mut observation = SemanticMessage::text(
+            SemanticRole::ToolObservation,
+            ContextAuthority::ExternalEvidence,
+            CHECK_IMAGE_RESULT,
+        );
+        observation
+            .attachments
+            .push(oath_core::context::Attachment {
+                artifact_id,
+                modality: oath_core::inference::Modality::Image,
+                mime_type: "image/png".to_owned(),
+            });
+        messages.insert(1, observation);
+        let request = self
+            .request(messages, ReasoningIntensity::Off)
+            .with_attachment(crate::contract::AttachmentContent {
+                artifact_id,
+                media_type: "image/png".to_owned(),
+                bytes: std::sync::Arc::from(CHECK_IMAGE),
+            });
+        let seen = match self.call("images.tool_result", request).await? {
+            Called::Answered(result) if result.text().to_lowercase().contains("red") => {
+                (true, "named the image's colour".to_owned())
+            }
+            Called::Answered(result) => (false, described(&result)),
+            Called::Refused(error) => (false, refused(&error)),
+        };
+        let seen = self.record(
+            "images.tool_result",
+            Some(capability::IMAGE_TOOL_RESULTS),
+            seen.0,
+            seen.1,
+        );
+        Ok(Finding {
+            capability: capability::IMAGE_TOOL_RESULTS,
+            discovered: Value::Bool(seen),
+            verified: seen.then_some(Value::Bool(true)),
+        })
+    }
+
     async fn structured_output(&mut self) -> Result<Finding, ProbeError> {
         let schema = structured_schema();
         let mut met = 0;
@@ -616,11 +681,19 @@ pub async fn run(adapter: &dyn ProviderAdapter, confined: bool) -> Result<ProbeR
     };
     run.basic().await?;
     run.streaming().await?;
-    let findings = vec![
+    let mut findings = vec![
         run.tools().await?,
         run.structured_output().await?,
         run.reasoning(&constraints.supported_reasoning).await?,
     ];
+    // Where claimed: a deployment that declares no image is never sent one, by
+    // a probe as by a turn.
+    if constraints
+        .supported_modalities
+        .contains(&oath_core::inference::Modality::Image)
+    {
+        findings.push(run.images().await?);
+    }
     Ok(ProbeReport {
         checks: run.checks,
         findings,

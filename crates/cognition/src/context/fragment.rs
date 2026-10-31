@@ -7,7 +7,7 @@
 
 use oath_core::authority::EvidenceAuthority;
 use oath_core::context::{
-    ContextAuthority, ContextPriority, Fidelity, FragmentKind, Freshness, SemanticRole,
+    Attachment, ContextAuthority, ContextPriority, Fidelity, FragmentKind, Freshness, SemanticRole,
 };
 use oath_core::ids::{AgentId, SessionId, TaskId, TurnId};
 use oath_core::task::{Task, TaskState};
@@ -23,6 +23,11 @@ pub struct Rendering {
     pub fidelity: Fidelity,
     /// The text.
     pub text: String,
+    /// What goes with the text that is not text, by identity: an image
+    /// `artifact.view` shows the model once, beside its result. Each is priced
+    /// as the route's estimator prices one, and a rendering with one the route
+    /// does not accept is never chosen.
+    pub attachments: Vec<Attachment>,
 }
 
 impl Rendering {
@@ -32,7 +37,15 @@ impl Rendering {
         Self {
             fidelity,
             text: text.into(),
+            attachments: Vec::new(),
         }
+    }
+
+    /// The same rendering, with `attachment` going with its text.
+    #[must_use]
+    pub fn with_attachment(mut self, attachment: Attachment) -> Self {
+        self.attachments.push(attachment);
+        self
     }
 }
 
@@ -102,6 +115,23 @@ impl FragmentSource {
         self.renderings.push(Rendering::new(fidelity, text));
         self.renderings.sort_by_key(|r| r.fidelity);
         self
+    }
+
+    /// Add `rendering`, attachments and all, in its place by fidelity.
+    #[must_use]
+    pub fn with_full_rendering(mut self, rendering: Rendering) -> Self {
+        self.renderings.push(rendering);
+        self.renderings.sort_by_key(|r| r.fidelity);
+        self
+    }
+
+    /// Whether any rendering of it carries something that is not text, an
+    /// image among them: what a demand asks a route to accept.
+    #[must_use]
+    pub fn attaches(&self, modality: oath_core::inference::Modality) -> bool {
+        self.renderings
+            .iter()
+            .any(|r| r.attachments.iter().any(|a| a.modality == modality))
     }
 
     /// Record where the fragment's claim gets its support.

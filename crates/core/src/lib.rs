@@ -42,7 +42,9 @@
 //! process may connect, and what the egress gateway records of it, with the
 //! sandbox's cgroup limits, secret references and new mount sources in [`sandbox`],
 //! a process's limit reached and applied syscall filter in [`process`], and the
-//! `Network` and `Credential` scopes in [`capability`].
+//! `Network` and `Credential` scopes in [`capability`]. Added [`mod@image`]: which
+//! images a model may be shown by `artifact.view`, read from their bytes, and what
+//! one is estimated to cost in its context.
 
 #![forbid(unsafe_code)]
 
@@ -61,6 +63,7 @@ pub mod extension;
 pub mod failpoint;
 pub mod harness;
 pub mod ids;
+pub mod image;
 pub mod inference;
 pub mod kernel;
 pub mod memory;

@@ -51,7 +51,7 @@ pub fn plan_demand(
             mandatory += fragment
                 .renderings
                 .first()
-                .map_or(0, |rendering| estimator.estimate(&rendering.text));
+                .map_or(0, |rendering| estimator.estimate_rendering(rendering));
             if !mandatory_roles.contains(&fragment.semantic_role) {
                 mandatory_roles.push(fragment.semantic_role);
             }
@@ -60,7 +60,7 @@ pub fn plan_demand(
             desired += fragment
                 .renderings
                 .last()
-                .map_or(0, |rendering| estimator.estimate(&rendering.text));
+                .map_or(0, |rendering| estimator.estimate_rendering(rendering));
         }
         if fragment.stable {
             any_stable = true;
@@ -83,7 +83,19 @@ pub fn plan_demand(
         estimated_desired_tokens: desired,
         expected_output_tokens: DEFAULT_EXPECTED_OUTPUT_TOKENS,
         minimum_output_capacity: Some(DEFAULT_EXPECTED_OUTPUT_TOKENS),
-        modality_requirements: vec![Modality::Text],
+        // An image a fragment would carry asks for a route that accepts
+        // one: "vision missing" is a hard filter, so the demand says so before
+        // a route exists. An image the loop withheld for want of such a route
+        // is carried by no fragment, and asks for nothing.
+        modality_requirements: if situation
+            .fragments
+            .iter()
+            .any(|fragment| fragment.attaches(Modality::Image))
+        {
+            vec![Modality::Text, Modality::Image]
+        } else {
+            vec![Modality::Text]
+        },
         tool_requirements: situation.tool_requirements.clone(),
         structured_output_required: situation.structured_output_required,
         // The design makes cache affinity a routing input. The stable

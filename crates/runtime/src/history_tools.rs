@@ -417,6 +417,7 @@ fn body(event: &EventEnvelope, tools: &HashMap<OperationId, String>, chars: usiz
                     sources: Vec::new(),
                     failed: false,
                     evidence: None,
+                    image: None,
                 }
                 .by_identity()
             } else {

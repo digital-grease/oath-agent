@@ -64,12 +64,19 @@ pub fn constraints_of(
         })
         .filter(|levels| !levels.is_empty())
         .unwrap_or_else(|| vec![ReasoningIntensity::Off]);
+    // A deployment a probe found not to read an image beside a tool's
+    // result is not routed an image, whatever its model declares: a claim
+    // is not a verification.
+    let mut modalities = model.modalities.clone();
+    if flag(capability::IMAGE_TOOL_RESULTS) == Some(false) {
+        modalities.retain(|modality| *modality != oath_core::inference::Modality::Image);
+    }
     ModelConstraints {
         context_limit: deployment
             .context_override
             .map_or(model.context_limit, |limit| limit.min(model.context_limit)),
         output_limit: model.output_limit,
-        supported_modalities: model.modalities.clone(),
+        supported_modalities: modalities,
         supported_reasoning: reasoning,
         supports_tools: flag(capability::TOOLS).unwrap_or(false),
         supports_structured_output: flag(capability::STRUCTURED_OUTPUT).unwrap_or(false),
@@ -512,6 +519,41 @@ mod tests {
             [ReasoningIntensity::Off, ReasoningIntensity::High]
         );
         assert_eq!(constraints.context_limit, 32_000);
+    }
+
+    // A probe that found a deployment does not read an image beside a tool's
+    // result narrows `IMAGE` out of what it is routed for, its model's
+    // declaration notwithstanding; a finding that it does adds nothing a
+    // declaration did not.
+    #[test]
+    fn a_deployment_found_not_to_read_an_image_is_not_routed_one() {
+        use oath_core::inference::{CapabilityClaimSource as Source, ClaimSubject, Modality};
+        let mut entry = deployment(100);
+        entry.model.modalities = vec![Modality::Text, Modality::Image];
+        let of_deployment = ClaimSubject::Deployment {
+            deployment_id: entry.deployment.id,
+        };
+        let declared = constraints_of(&entry.model, &entry.deployment, &[]);
+        assert!(declared.supported_modalities.contains(&Modality::Image));
+        let absent = [claim(
+            of_deployment,
+            capability::IMAGE_TOOL_RESULTS,
+            false.into(),
+            Source::Discovered,
+        )];
+        let found = constraints_of(&entry.model, &entry.deployment, &absent);
+        assert_eq!(found.supported_modalities, [Modality::Text]);
+        entry.model.modalities = vec![Modality::Text];
+        let verified = [claim(
+            of_deployment,
+            capability::IMAGE_TOOL_RESULTS,
+            true.into(),
+            Source::Verified,
+        )];
+        assert_eq!(
+            constraints_of(&entry.model, &entry.deployment, &verified).supported_modalities,
+            [Modality::Text]
+        );
     }
 
     // A level the deployment's adapter cannot carry is not advertised, whatever

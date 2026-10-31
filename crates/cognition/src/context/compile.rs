@@ -27,7 +27,7 @@ use oath_core::inference::ModelConstraints;
 use oath_core::time::Timestamp;
 
 use super::estimator::TokenEstimator;
-use super::fragment::{FragmentSource, Situation};
+use super::fragment::{FragmentSource, Rendering, Situation};
 
 /// Tokens held back for the provider's own framing.
 ///
@@ -243,7 +243,7 @@ impl<'a> Compiler<'a> {
             .fold(0_u64, u64::saturating_add);
         let budget = TokenBudget::under(constraints, demand, extra, &self.policy);
         if self.baseline {
-            let selection = self.select_baseline(situation, &budget);
+            let selection = self.select_baseline(situation, &budget, constraints);
             return finish(
                 Header {
                     manifest_id,
@@ -314,14 +314,23 @@ impl<'a> Compiler<'a> {
             };
 
             // The best rendering that still fits, then progressively cheaper
-            // ones. Reduce fidelity before dropping content.
-            let fullest = fragment.by_descending_fidelity().next();
+            // ones. Reduce fidelity before dropping content. A rendering
+            // carrying what the route does not accept, an image to a route
+            // without `IMAGE`, is never one of them: the fragment falls to a
+            // rendering without it.
+            let refused = refused_modality(fragment, constraints);
+            let fullest = fragment
+                .by_descending_fidelity()
+                .find(|rendering| accepts(constraints, rendering));
             let first_limit =
-                fullest.and_then(|rendering| limit(self.estimator.estimate(&rendering.text)));
-            let chosen = fragment.by_descending_fidelity().find_map(|rendering| {
-                let cost = self.estimator.estimate(&rendering.text);
-                limit(cost).is_none().then_some((rendering, cost))
-            });
+                fullest.and_then(|rendering| limit(self.estimator.estimate_rendering(rendering)));
+            let chosen = fragment
+                .by_descending_fidelity()
+                .filter(|rendering| accepts(constraints, rendering))
+                .find_map(|rendering| {
+                    let cost = self.estimator.estimate_rendering(rendering);
+                    limit(cost).is_none().then_some((rendering, cost))
+                });
 
             let Some((rendering, cost)) = chosen else {
                 if mandatory {
@@ -338,8 +347,9 @@ impl<'a> Compiler<'a> {
                 // different one.
                 let cheapest_limit = fragment
                     .by_descending_fidelity()
+                    .filter(|rendering| accepts(constraints, rendering))
                     .last()
-                    .and_then(|rendering| limit(self.estimator.estimate(&rendering.text)));
+                    .and_then(|rendering| limit(self.estimator.estimate_rendering(rendering)));
                 excluded.push(ExcludedCandidate {
                     fragment_id: id,
                     source_ref: Some(fragment.source_ref.clone()),
@@ -362,6 +372,12 @@ impl<'a> Compiler<'a> {
                 .is_some_and(|fullest| fullest.fidelity != rendering.fidelity)
                 .then_some(first_limit)
                 .flatten();
+            let mut reason =
+                selection_reason(&place, rendering.fidelity, reduced_by, fragment.note());
+            if let Some(modality) = refused {
+                reason.push_str(&left_out(modality));
+            }
+            reason.push_str(&carried(rendering));
             selected.push(SelectedFragment {
                 fragment_id: id,
                 kind: fragment.kind,
@@ -369,7 +385,7 @@ impl<'a> Compiler<'a> {
                 source_ref: fragment.source_ref.clone(),
                 fidelity: rendering.fidelity,
                 token_cost: cost,
-                reason: selection_reason(&place, rendering.fidelity, reduced_by, fragment.note()),
+                reason,
                 context_authority: fragment.context_authority,
                 evidence_authority: fragment.evidence_authority,
                 freshness: fragment.freshness.clone(),
@@ -379,7 +395,7 @@ impl<'a> Compiler<'a> {
                 role: fragment.semantic_role,
                 authority: fragment.context_authority,
                 content: rendering.text.clone(),
-                attachments: Vec::new(),
+                attachments: rendering.attachments.clone(),
             });
         }
 
@@ -408,7 +424,12 @@ impl<'a> Compiler<'a> {
     /// The baseline's choice: each fragment of a kind it renders, in the
     /// full compiler's order, at its fullest rendering if that fits the
     /// input budget and otherwise not at all.
-    fn select_baseline(&self, situation: &Situation<'_>, budget: &TokenBudget) -> Selection {
+    fn select_baseline(
+        &self,
+        situation: &Situation<'_>,
+        budget: &TokenBudget,
+        constraints: &ModelConstraints,
+    ) -> Selection {
         let mut ordered: Vec<(usize, &FragmentSource)> =
             situation.fragments.iter().enumerate().collect();
         ordered.sort_by_key(|(index, fragment)| (std::cmp::Reverse(fragment.priority), *index));
@@ -429,10 +450,14 @@ impl<'a> Compiler<'a> {
                 });
                 continue;
             }
-            let Some(rendering) = fragment.by_descending_fidelity().next() else {
+            // Its fullest rendering the route accepts.
+            let Some(rendering) = fragment
+                .by_descending_fidelity()
+                .find(|rendering| accepts(constraints, rendering))
+            else {
                 continue;
             };
-            let cost = self.estimator.estimate(&rendering.text);
+            let cost = self.estimator.estimate_rendering(rendering);
             if spent + cost > budget.input_budget {
                 if fragment.priority.is_mandatory() {
                     out.unmet.push(format!(
@@ -464,6 +489,10 @@ impl<'a> Compiler<'a> {
                 reason.push_str("; ");
                 reason.push_str(note);
             }
+            if let Some(modality) = refused_modality(fragment, constraints) {
+                reason.push_str(&left_out(modality));
+            }
+            reason.push_str(&carried(rendering));
             out.selected.push(SelectedFragment {
                 fragment_id: id,
                 kind: fragment.kind,
@@ -481,7 +510,7 @@ impl<'a> Compiler<'a> {
                 role: fragment.semantic_role,
                 authority: fragment.context_authority,
                 content: rendering.text.clone(),
-                attachments: Vec::new(),
+                attachments: rendering.attachments.clone(),
             });
         }
         out
@@ -582,6 +611,59 @@ fn finish(
         },
         context: SemanticContext::new(manifest_id, messages),
     })
+}
+
+/// Whether `constraints`' route accepts everything `rendering` carries: an
+/// image only where the route takes `IMAGE`.
+fn accepts(constraints: &ModelConstraints, rendering: &Rendering) -> bool {
+    rendering.attachments.iter().all(|attachment| {
+        constraints
+            .supported_modalities
+            .contains(&attachment.modality)
+    })
+}
+
+/// The first modality a rendering of `fragment` carries that the route does
+/// not accept, which the fragment is then rendered without.
+fn refused_modality(
+    fragment: &FragmentSource,
+    constraints: &ModelConstraints,
+) -> Option<oath_core::inference::Modality> {
+    fragment
+        .renderings
+        .iter()
+        .flat_map(|rendering| &rendering.attachments)
+        .map(|attachment| attachment.modality)
+        .find(|modality| !constraints.supported_modalities.contains(modality))
+}
+
+/// What a selection's reason says of something left out for its route.
+fn left_out(modality: oath_core::inference::Modality) -> String {
+    let word = modality_name(modality);
+    format!("; its {word} left out: the route does not accept {word}")
+}
+
+/// What a selection's reason says of what its rendering carries beside its
+/// text, so a manifest records that an image was sent, and its cost
+/// includes it: nothing for text alone.
+fn carried(rendering: &Rendering) -> String {
+    let mut said = String::new();
+    for attachment in &rendering.attachments {
+        said.push_str(&format!(
+            "; with its {} {}",
+            modality_name(attachment.modality),
+            attachment.artifact_id
+        ));
+    }
+    said
+}
+
+/// A modality writes it.
+fn modality_name(modality: oath_core::inference::Modality) -> String {
+    serde_json::to_value(modality)
+        .ok()
+        .and_then(|value| value.as_str().map(str::to_owned))
+        .unwrap_or_else(|| format!("{modality:?}"))
 }
 
 /// A kind vocabulary writes it.
@@ -828,6 +910,19 @@ mod tests {
             limit: u64,
             baseline: bool,
         ) -> Result<CompiledContext, ContextUnsatisfied> {
+            self.compile_on(fragments, limit, baseline, &[Modality::Text])
+                .map(|(compiled, _)| compiled)
+        }
+
+        /// As [`Self::compile_with`], for a route accepting `modalities`,
+        /// with the demand it was planned from.
+        fn compile_on(
+            &self,
+            fragments: Vec<FragmentSource>,
+            limit: u64,
+            baseline: bool,
+            modalities: &[Modality],
+        ) -> Result<(CompiledContext, ContextDemand), ContextUnsatisfied> {
             let situation = Situation {
                 session_id: self.task.session_id,
                 turn_id: Some(TurnId::generate()),
@@ -850,15 +945,174 @@ mod tests {
             if baseline {
                 compiler = compiler.baseline();
             }
-            compiler.compile(
-                ContextManifestId::generate(),
-                RouteDecisionId::generate(),
-                &constraints(limit),
-                &demand,
-                &situation,
-                Timestamp::UNIX_EPOCH,
-            )
+            let mut route = constraints(limit);
+            route.supported_modalities = modalities.to_vec();
+            compiler
+                .compile(
+                    ContextManifestId::generate(),
+                    RouteDecisionId::generate(),
+                    &route,
+                    &demand,
+                    &situation,
+                    Timestamp::UNIX_EPOCH,
+                )
+                .map(|compiled| (compiled, demand))
         }
+    }
+
+    /// A viewed image's result: its line, and the line with its image.
+    fn viewed(line: &str) -> FragmentSource {
+        let mut fragment = FragmentSource::full(
+            FragmentKind::ToolObservation,
+            SemanticRole::ToolObservation,
+            ContextAuthority::ExternalEvidence,
+            ContextPriority::WorkingSet,
+            "operation:view (artifact.view)",
+            format!("{line}\n(the image was not sent with this context)"),
+        );
+        fragment.renderings[0].fidelity = Fidelity::Compact;
+        fragment.with_full_rendering(
+            Rendering::new(Fidelity::Full, format!("{line}\nthe image follows")).with_attachment(
+                oath_core::context::Attachment {
+                    artifact_id: oath_core::ids::ArtifactId::generate(),
+                    modality: Modality::Image,
+                    mime_type: "image/png".into(),
+                },
+            ),
+        )
+    }
+
+    // A context that would carry an image asks for a route that accepts one
+    // before a route exists, and on such a route the image is compiled with its
+    // result, priced as an image is, the provisional per-image cost, never as
+    // its bytes.
+    #[test]
+    fn an_image_asks_for_image_and_is_priced_as_one_on_a_route_that_takes_it() {
+        let bench = Bench::new();
+        let result = viewed("artifact a1: image/png, 32x32, 96 bytes");
+        let (compiled, demand) = bench
+            .compile_on(
+                vec![policy("be careful"), intent("look at the plot"), result],
+                128_000,
+                false,
+                &[Modality::Text, Modality::Image],
+            )
+            .unwrap();
+        assert_eq!(
+            demand.modality_requirements,
+            vec![Modality::Text, Modality::Image]
+        );
+        let kept = compiled
+            .manifest
+            .selected_fragments
+            .iter()
+            .find(|f| f.source_ref.contains("artifact.view"))
+            .unwrap();
+        assert_eq!(kept.fidelity, Fidelity::Full);
+        let text_cost = CharDivisorEstimator::new(4)
+            .estimate("artifact a1: image/png, 32x32, 96 bytes\nthe image follows");
+        assert_eq!(
+            kept.token_cost,
+            text_cost + oath_core::image::ESTIMATED_IMAGE_TOKENS
+        );
+        let attached: Vec<_> = compiled
+            .context
+            .messages
+            .iter()
+            .flat_map(|m| &m.attachments)
+            .collect();
+        assert_eq!(attached.len(), 1);
+        assert!(kept.reason.contains("with its IMAGE"), "{}", kept.reason);
+        // Nothing else asks for an image.
+        let (_, plain) = bench
+            .compile_on(
+                vec![policy("be careful"), intent("look")],
+                128_000,
+                false,
+                &[Modality::Text],
+            )
+            .unwrap();
+        assert_eq!(plain.modality_requirements, vec![Modality::Text]);
+    }
+
+    // A route that does not accept an image is never given one, by the full
+    // compiler or the baseline: the result falls to its line, and the manifest
+    // says why.
+    #[test]
+    fn a_route_without_image_is_given_the_results_line_and_told_why() {
+        let bench = Bench::new();
+        for baseline in [false, true] {
+            let (compiled, _) = bench
+                .compile_on(
+                    vec![
+                        policy("be careful"),
+                        intent("look at the plot"),
+                        viewed("artifact a1: image/png"),
+                    ],
+                    128_000,
+                    baseline,
+                    &[Modality::Text],
+                )
+                .unwrap();
+            assert!(
+                compiled
+                    .context
+                    .messages
+                    .iter()
+                    .all(|m| m.attachments.is_empty()),
+                "baseline {baseline}"
+            );
+            let kept = compiled
+                .manifest
+                .selected_fragments
+                .iter()
+                .find(|f| f.source_ref.contains("artifact.view"))
+                .unwrap();
+            assert!(kept.fidelity < Fidelity::Full, "baseline {baseline}");
+            assert!(
+                kept.reason
+                    .contains("its IMAGE left out: the route does not accept IMAGE"),
+                "{}",
+                kept.reason
+            );
+        }
+    }
+
+    // An image is optional content, reduced before anything is dropped: under
+    // budget pressure the result keeps its line and the image is left out, said
+    // as a reduction.
+    #[test]
+    fn under_pressure_an_image_is_reduced_to_its_line_before_the_result_is_dropped() {
+        let bench = Bench::new();
+        // Room for policy, intent and the line, not the image's 1,600.
+        let limit = 2_048 + PROVIDER_OVERHEAD_TOKENS + TOOL_RESERVE_TOKENS + 400;
+        let (compiled, _) = bench
+            .compile_on(
+                vec![
+                    policy("be careful"),
+                    intent("look at the plot"),
+                    viewed("artifact a1: image/png"),
+                ],
+                limit,
+                false,
+                &[Modality::Text, Modality::Image],
+            )
+            .unwrap();
+        let kept = compiled
+            .manifest
+            .selected_fragments
+            .iter()
+            .find(|f| f.source_ref.contains("artifact.view"))
+            .unwrap();
+        assert_eq!(kept.fidelity, Fidelity::Compact);
+        assert!(kept.reason.contains("reduced to fit"), "{}", kept.reason);
+        assert!(
+            compiled
+                .context
+                .messages
+                .iter()
+                .all(|m| m.attachments.is_empty())
+        );
     }
 
     #[test]

@@ -14,7 +14,11 @@
 //!   forgotten since is not paged back;
 //! - **freshness**: a result sourced from files carries their hash, and one
 //!   whose file has changed since is kept at `POINTER` only, saying which file
-//!   changed, so the agent reads it again under its own authority.
+//!   changed, so the agent reads it again under its own authority;
+//! - **an image, once**: an `artifact.view`'s result carries its image into
+//!   the turn's next model call, its `FULL` rendering the result with the
+//!   image beside it and its `COMPACT` the result alone, which is what every
+//!   later call is given.
 
 use oath_cognition::context::gist;
 use oath_cognition::context::{FragmentSource, Rendering};
@@ -43,6 +47,20 @@ pub struct Observation {
     /// tool's: a Python execution's whose calls returned a third party's
     /// words. A fragment carries the weaker of the two, never the stronger.
     pub evidence: Option<EvidenceAuthority>,
+    /// The image an `artifact.view` read, until the model call it goes to
+    /// has been answered: then it is dropped, and the result is its line alone.
+    pub image: Option<PendingImage>,
+}
+
+/// An image waiting to go with its `artifact.view`'s result into the next
+/// model call.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingImage {
+    /// The image, read and checked.
+    pub viewed: std::sync::Arc<oath_execution::capability::artifact::ViewedImage>,
+    /// Why it is not sent after all, when it is not: no route that takes an
+    /// image could be had for the call.
+    pub withheld: Option<String>,
 }
 
 /// Where a result stands relative to the compilation it is shown in.
@@ -184,6 +202,9 @@ impl Observation {
             Standing::CurrentTurn => ContextPriority::WorkingSet,
             Standing::EarlierTurn => ContextPriority::RecentTail,
         };
+        if let (Standing::CurrentTurn, Some(pending)) = (standing, &self.image) {
+            return self.with_image(priority, pending);
+        }
         let mut fragment = if let Some(changed) = stale {
             self.base(
                 priority,
@@ -207,6 +228,43 @@ impl Observation {
         if let Some(hash) = self.freshness_hash() {
             fragment = fragment.with_source_hash(hash);
         }
+        fragment
+    }
+
+    /// An `artifact.view`'s result with its image waiting: `FULL`, the result
+    /// with the image beside it, the line before the image naming the call it
+    /// goes with; and `COMPACT`, the result alone, saying the image was not
+    /// sent, to which the compiler falls on a route without `IMAGE` or under
+    /// pressure. Withheld, for want of a route that takes an image, it is the
+    /// result alone, saying why.
+    fn with_image(&self, priority: ContextPriority, pending: &PendingImage) -> FragmentSource {
+        let line = self.text.trim_end();
+        let without = match &pending.withheld {
+            Some(why) => format!("{line}\n(the image was not sent with this context: {why})"),
+            None => format!(
+                "{line}\n(the image was not sent with this context; view it again to see it)"
+            ),
+        };
+        let mut fragment = self.base(priority, Fidelity::Compact, without);
+        if let Some(why) = &pending.withheld {
+            return fragment.with_note(format!("its image withheld: {why}"));
+        }
+        let facts = pending.viewed.facts;
+        let attachment = oath_core::context::Attachment {
+            artifact_id: pending.viewed.artifact_id,
+            modality: oath_core::inference::Modality::Image,
+            mime_type: facts.media_type.to_owned(),
+        };
+        fragment = fragment.with_full_rendering(
+            Rendering::new(
+                Fidelity::Full,
+                format!(
+                    "{line}\nthe image of operation {} (artifact.view) follows this result",
+                    self.operation_id
+                ),
+            )
+            .with_attachment(attachment),
+        );
         fragment
     }
 
@@ -394,6 +452,7 @@ mod tests {
             sources: Vec::new(),
             failed: false,
             evidence: None,
+            image: None,
         }
     }
 
@@ -538,6 +597,62 @@ mod tests {
         other.sources = vec![b, a];
         assert_eq!(one.freshness_hash(), other.freshness_hash());
         assert!(one.freshness_hash().unwrap().starts_with("blake3:"));
+    }
+
+    fn viewed(withheld: Option<&str>) -> Observation {
+        let mut result = observation(
+            "artifact.view",
+            "artifact a: image/png, 1x1 pixels, 70 bytes, viewed.",
+        );
+        result.image = Some(PendingImage {
+            viewed: std::sync::Arc::new(oath_execution::capability::artifact::ViewedImage {
+                artifact_id: ArtifactId::generate(),
+                facts: oath_core::image::ImageFacts {
+                    media_type: "image/png",
+                    width: 1,
+                    height: 1,
+                },
+                bytes: std::sync::Arc::from(&b"\x89PNG"[..]),
+            }),
+            withheld: withheld.map(str::to_owned),
+        });
+        result
+    }
+
+    // A view's result carries its image only in the turn that viewed it, at
+    // `FULL`, the line before it naming the call; at `COMPACT` it is the line
+    // alone, saying the image was not sent; and an earlier turn's, or a
+    // withheld one, is the line alone.
+    #[test]
+    fn a_views_image_goes_with_its_result_at_full_only_while_it_waits() {
+        let result = viewed(None);
+        let fragment = result.fragment(Standing::CurrentTurn, None);
+        assert_eq!(
+            fidelities(&fragment),
+            vec![Fidelity::Compact, Fidelity::Full]
+        );
+        let full = fragment.renderings.last().unwrap();
+        assert_eq!(full.attachments.len(), 1);
+        assert_eq!(full.attachments[0].mime_type, "image/png");
+        assert!(full.text.contains(&format!(
+            "operation {} (artifact.view) follows",
+            result.operation_id
+        )));
+        assert!(fragment.renderings[0].attachments.is_empty());
+        assert!(fragment.renderings[0].text.contains("was not sent"));
+
+        let earlier = result.fragment(Standing::EarlierTurn, None);
+        assert!(earlier.renderings.iter().all(|r| r.attachments.is_empty()));
+
+        let withheld = viewed(Some("no route that accepts IMAGE could be had"));
+        let fragment = withheld.fragment(Standing::CurrentTurn, None);
+        assert_eq!(fidelities(&fragment), vec![Fidelity::Compact]);
+        assert!(
+            fragment.renderings[0]
+                .text
+                .contains("no route that accepts IMAGE")
+        );
+        assert!(fragment.note().unwrap().contains("its image withheld"));
     }
 
     fn join_of(text: &str) -> Observation {

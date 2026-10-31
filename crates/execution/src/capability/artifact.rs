@@ -7,6 +7,11 @@
 //! identity it can name.
 //!
 //! Content comes back in bounded line ranges, never whole.
+//!
+//! `artifact.view` is authorized by `artifact.read` too, and reaches the same
+//! artifacts: one image of the session, whole, for the model to be shown once,
+//! refused when it is not an image a model is shown ([`oath_core::image`]): its
+//! media type, its bytes, its size.
 
 use std::sync::Arc;
 
@@ -120,6 +125,52 @@ pub trait ArtifactCapability: Send + Sync + std::fmt::Debug {
             detail: "this host sends no artifact away".to_owned(),
         })
     }
+
+    /// An image this session's events reference, whole, for `artifact.view`
+    /// to show the model once: refused when its content is no longer held, and
+    /// when it is not an image a model is shown, by its recorded media type and
+    /// then by its bytes ([`oath_core::image`]). The default shows nothing, so
+    /// a host that has not built it refuses.
+    ///
+    /// # Errors
+    ///
+    /// As [`ArtifactCapability::read_authorized`], and
+    /// [`CapabilityError::UnsupportedOperation`], saying why, for one that
+    /// may not be shown.
+    fn view_authorized(
+        &self,
+        authorization: &Authorization,
+        artifact_id: ArtifactId,
+    ) -> CapabilityResult<ViewedImage> {
+        let _ = (authorization, artifact_id);
+        Err(CapabilityError::UnsupportedOperation {
+            detail: "this host shows the model no image".to_owned(),
+        })
+    }
+}
+
+/// An image of the session, read whole and checked, for `artifact.view` to
+/// show the model once.
+///
+/// `Debug` is written by hand: it says how many bytes, never what they are.
+#[derive(Clone, PartialEq, Eq)]
+pub struct ViewedImage {
+    /// The artifact.
+    pub artifact_id: ArtifactId,
+    /// What its bytes are: its media type and its size in pixels.
+    pub facts: oath_core::image::ImageFacts,
+    /// Its bytes.
+    pub bytes: Arc<[u8]>,
+}
+
+impl std::fmt::Debug for ViewedImage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ViewedImage")
+            .field("artifact_id", &self.artifact_id)
+            .field("facts", &self.facts)
+            .field("bytes", &self.bytes.len())
+            .finish()
+    }
 }
 
 /// A whole text artifact read to be sent beyond the host.
@@ -222,6 +273,53 @@ impl ArtifactCapability for LocalArtifacts {
             artifact_id,
             media_type: record.mime_type,
             text,
+        })
+    }
+
+    fn view_authorized(
+        &self,
+        authorization: &Authorization,
+        artifact_id: ArtifactId,
+    ) -> CapabilityResult<ViewedImage> {
+        use oath_store::artifact::ArtifactCatalog as _;
+        authorization.require(&[read_capability()])?;
+        // Another session's artifact is not found, as `artifact.read` has
+        // it, so nothing says it exists.
+        self.readable(authorization.context(), artifact_id)?;
+        let refused = |why: String| CapabilityError::UnsupportedOperation {
+            detail: format!("artifact {artifact_id} {why}"),
+        };
+        let record = oath_store::artifact::SqliteArtifactCatalog::new(Arc::clone(&self.db))
+            .get(artifact_id)?
+            .ok_or_else(|| CapabilityError::InvalidArguments {
+                detail: format!("no artifact {artifact_id} in this session"),
+            })?;
+        if record.content_state == oath_core::artifact::ArtifactContentState::Purged {
+            return Err(refused("is no longer held, its content purged".to_owned()));
+        }
+        // What it says it is, and its size, before a byte is read.
+        if oath_core::image::viewable(&record.mime_type).is_none() {
+            return Err(refused(
+                oath_core::image::ImageRefusal::NotViewable {
+                    media_type: record.mime_type,
+                }
+                .to_string(),
+            ));
+        }
+        if record.size > oath_core::image::MAX_VIEW_BYTES {
+            return Err(refused(
+                oath_core::image::ImageRefusal::TooLarge { size: record.size }.to_string(),
+            ));
+        }
+        // Then what its bytes are: the record is what a producer said, and
+        // a producer may be the model's own code.
+        let bytes = self.artifacts.get(artifact_id)?;
+        let facts = oath_core::image::inspect(&record.mime_type, &bytes)
+            .map_err(|refusal| refused(refusal.to_string()))?;
+        Ok(ViewedImage {
+            artifact_id,
+            facts,
+            bytes: Arc::from(bytes),
         })
     }
 
