@@ -21,3 +21,13 @@ fail-fast = false
 [profile.ci]
 failure-output = "immediate-final"
 retries = 0
+
+# A host's death: every host that starts on the machine ends the sandboxes a
+# dead host left, whichever test started it. A test that kills a host and
+# watches what its orphan does, and what doctor and the next host make of it, so
+# runs with nothing else of the run beside it; otherwise any test's host
+# starting at that moment could end the orphan first, and the test could not
+# tell who did. Inherited by every profile.
+[[profile.default.overrides]]
+filter = 'test(/a_host_killed_while_its_sandbox_is_built/)'
+threads-required = "num-test-threads"

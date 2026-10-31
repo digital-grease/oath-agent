@@ -8,7 +8,10 @@
 //! - every `UNKNOWN` no person has resolved, information unless `--strict`;
 //! - every grant the sweep would mark ([`crate::grant_sweep::judge`]);
 //! - the temporaries an interrupted publish left beside its paths, which
-//!   are information.
+//!   are information;
+//! - every sandbox's cgroup no live host owns on this machine, which is
+//!   information, and which the next host's start ends: doctor reads it and
+//!   never ends or changes it.
 //!
 //! Nothing here writes, and no event is recorded.
 
@@ -40,7 +43,54 @@ pub fn examine(
     publish_temporaries(db, state_dir, findings)?;
     operations(db, artifacts, state_dir, findings)?;
     grants(db, now, findings)?;
+    orphaned_sandboxes(findings);
     Ok(())
+}
+
+/// Every sandbox's cgroup no live host owns, as recovery's step 4 would find
+/// it, each information. The machine's cgroups are not the store's, so one
+/// that cannot be read is said in the log and is not a failure to look at
+/// the store.
+fn orphaned_sandboxes(findings: &mut Findings) {
+    #[cfg(target_os = "linux")]
+    match oath_execution::sandbox::orphans::orphaned_sandboxes() {
+        Ok(found) => {
+            for orphan in found {
+                findings.push(orphan_finding(&orphan));
+            }
+        }
+        Err(why) => tracing::warn!(%why, "the machine's sandbox cgroups could not be read"),
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = findings;
+}
+
+#[cfg(target_os = "linux")]
+fn orphan_finding(orphan: &oath_execution::sandbox::orphans::Orphan) -> Finding {
+    use oath_execution::sandbox::orphans::Owner;
+    let whose = match &orphan.owner {
+        Owner::DeadHost { pid, start, .. } => format!(
+            "left by the host that ran as process {pid}, started {start} clock ticks after boot, \
+             which is gone"
+        ),
+        Owner::Predecessor => {
+            "left in this host's own delegated cgroup by a previous host".to_owned()
+        }
+    };
+    let running = match orphan.processes {
+        0 => "nothing runs in it".to_owned(),
+        1 => "1 process still runs in it".to_owned(),
+        n => format!("{n} processes still run in it"),
+    };
+    Finding::new(
+        FindingKind::SandboxOrphaned,
+        orphan.cgroup.display().to_string(),
+        format!(
+            "a sandbox no live host owns, {whose}; {running}. The next host's start ends and \
+             removes it"
+        ),
+        Some(Repair::Recover),
+    )
 }
 
 fn publish_temporaries(

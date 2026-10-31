@@ -67,6 +67,19 @@ const SEED: u64 = 12;
 /// to revisit if a scenario grows.
 const PER_PROCESS: u64 = 1_000_000;
 
+/// Held for reading while a row's host runs, and for writing by the row that
+/// kills a host and watches what its sandbox does, since every host's start
+/// ends a dead host's sandboxes: nothing else of this binary may start a host
+/// meanwhile. nextest runs each row in a process of its own and gives that row
+/// the run to itself (`.config/nextest.toml`); this covers `cargo test`, which
+/// runs the rows side by side.
+static HOSTS_STARTING: std::sync::RwLock<()> = std::sync::RwLock::new(());
+
+thread_local! {
+    /// Whether this thread's row holds [`HOSTS_STARTING`] for writing.
+    static ALONE: Cell<bool> = const { Cell::new(false) };
+}
+
 /// A data directory, a project, and the processes run over them in order.
 struct Lab {
     dir: tempfile::TempDir,
@@ -108,6 +121,13 @@ impl Lab {
 
     /// Run `oath` with `failpoint` set, as the next process of the scenario.
     fn oath(&self, arguments: &[&str], failpoint: Option<&str>) -> Output {
+        // Every host's start ends a dead host's sandboxes; the row that
+        // watches one has this binary to itself (`ALONE`).
+        let _starting = (!ALONE.get()).then(|| {
+            HOSTS_STARTING
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+        });
         let process = self.processes.get();
         self.processes.set(process + 1);
         let mut command = Command::new(env!("CARGO_BIN_EXE_oath"));
@@ -3769,4 +3789,171 @@ fn a_kernel_restart_killed_between_its_interrupt_and_the_kernels_end_is_settled_
         "ran\n",
         "its effect, once"
     );
+}
+
+// ── A sandbox's setup ───────────────────────────────────────────────────────
+
+/// The hosts' slice of this user's systemd manager, where every host's scope
+/// is, read here from the file system rather than through the code under test.
+fn hosts_slice() -> PathBuf {
+    use std::os::unix::fs::MetadataExt as _;
+    let uid = std::fs::metadata("/proc/self").unwrap().uid();
+    PathBuf::from(format!(
+        "/sys/fs/cgroup/user.slice/user-{uid}.slice/user@{uid}.service/app.slice/app-oath.slice"
+    ))
+}
+
+/// The processes in the cgroup at `dir`, each with its command line.
+fn processes_in(dir: &std::path::Path) -> Vec<(u32, Vec<u8>)> {
+    std::fs::read_to_string(dir.join("cgroup.procs"))
+        .unwrap_or_default()
+        .split_whitespace()
+        .filter_map(|pid| {
+            let pid = pid.parse().ok()?;
+            Some((pid, std::fs::read(format!("/proc/{pid}/cmdline")).ok()?))
+        })
+        .collect()
+}
+
+/// Whether a command line carries `mark`.
+fn carries(line: &[u8], mark: &str) -> bool {
+    String::from_utf8_lossy(line).contains(mark)
+}
+
+/// The sandbox's cgroup, in any host's scope, holding a process that carries
+/// `mark`.
+fn sandbox_marked(mark: &str) -> Option<PathBuf> {
+    std::fs::read_dir(hosts_slice())
+        .ok()?
+        .flatten()
+        .filter(|scope| {
+            scope
+                .file_name()
+                .to_string_lossy()
+                .starts_with("oath-host-")
+        })
+        .flat_map(|scope| {
+            std::fs::read_dir(scope.path())
+                .into_iter()
+                .flatten()
+                .flatten()
+        })
+        .map(|cgroup| cgroup.path())
+        .filter(|cgroup| {
+            cgroup
+                .file_name()
+                .is_some_and(|name| name.to_string_lossy().starts_with("sandbox-"))
+        })
+        .find(|cgroup| {
+            processes_in(cgroup)
+                .iter()
+                .any(|(_, line)| carries(line, mark))
+        })
+}
+
+/// Whether any process on the machine carries `mark`.
+fn anything_carries(mark: &str) -> bool {
+    std::fs::read_dir("/proc")
+        .unwrap()
+        .flatten()
+        .filter(|entry| entry.file_name().to_string_lossy().parse::<u32>().is_ok())
+        .any(|entry| std::fs::read(entry.path().join("cmdline")).is_ok_and(|l| carries(&l, mark)))
+}
+
+/// Poll `probe` until it holds, for at most twenty seconds.
+fn within_twenty_seconds(mut probe: impl FnMut() -> bool) -> bool {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    loop {
+        if probe() {
+            return true;
+        }
+        if std::time::Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
+// "A host's death" and "The fault row": a host killed while its sandbox's
+// namespace init is held in its setup, before it asks to die with its parent,
+// as `a_sandbox_dropped_while_it_is_built_does_not_outlive_its_owner` holds it,
+// leaves an init that goes on to run the command with nobody supervising it.
+// `oath doctor` reports it and changes nothing; once another host starts,
+// nothing of it runs, its cgroup is gone, and its process is recorded lost.
+// Every host's start ends a dead host's sandboxes, so no other row's host
+// starts meanwhile (`HOSTS_STARTING`).
+#[test]
+fn a_host_killed_while_its_sandbox_is_built_leaves_nothing_running_once_another_host_starts() {
+    let _alone = HOSTS_STARTING
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    ALONE.set(true);
+    let lab = Lab::new();
+    let session = lab.session();
+    // The lab's own directory, which no other row's command carries.
+    let mark = lab.dir.path().display().to_string();
+    let command = format!("while true; do sleep 0.05; done # {mark}");
+    lab.prompt(
+        session,
+        &[
+            call(
+                "exec",
+                json!({ "argv": ["/bin/sh", "-c", command], "timeout_ms": 60_000 }),
+            ),
+            answer("done"),
+        ],
+        Some("sandbox.building"),
+    );
+    let exec = lab.operation("exec");
+
+    // The sandbox outlives its host: its init, released by its gate's closing
+    // with the host, runs the command.
+    let cgroup = sandbox_marked(&mark).expect("the killed host's sandbox is in its scope");
+    let runs = || {
+        processes_in(&cgroup)
+            .iter()
+            .any(|(_, line)| line.starts_with(b"/bin/sh\0") && carries(line, &mark))
+    };
+    assert!(
+        within_twenty_seconds(runs),
+        "the orphan never ran: the row tests nothing"
+    );
+
+    // Doctor reports it, as information, and changes nothing.
+    let report = lab.doctor();
+    let subject = cgroup.display().to_string();
+    let reported = findings(&report, "sandbox_orphaned");
+    let found = reported
+        .iter()
+        .find(|finding| finding["subject"] == subject.as_str())
+        .unwrap_or_else(|| panic!("doctor did not report {subject}: {report}"));
+    assert_eq!(found["weight"], "information", "{found}");
+    assert_eq!(found["repair"], "recover", "{found}");
+    assert!(runs(), "doctor ended nothing");
+
+    lab.start_a_host();
+    assert!(!cgroup.exists(), "its cgroup is removed");
+    assert!(
+        within_twenty_seconds(|| !anything_carries(&mark)),
+        "nothing of the sandbox runs once another host has started"
+    );
+    assert_eq!(lab.operation("exec").status, OperationStatus::Unknown);
+    let processes =
+        oath_store::repository::process::list_for_operation(&lab.db().reader().unwrap(), exec.id)
+            .unwrap();
+    assert!(!processes.is_empty(), "its process was recorded");
+    for process in processes {
+        assert_eq!(
+            process.status,
+            oath_core::process::ProcessStatus::Lost,
+            "{process:?}"
+        );
+    }
+    assert!(
+        !findings(&lab.doctor(), "sandbox_orphaned")
+            .iter()
+            .any(|finding| finding["subject"] == subject.as_str()),
+        "doctor finds nothing of it after"
+    );
+    ALONE.set(false);
 }

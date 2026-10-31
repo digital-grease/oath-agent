@@ -120,6 +120,10 @@ pub enum FindingKind {
     /// content, the evaluation store's copies or the database file's
     /// rewrite, which the next start finishes.
     DeletionUnfinished,
+    /// A sandbox's cgroup no live host owns: a dead host's, on this
+    /// machine, whichever data directory it served, which the next host's
+    /// start ends and removes. Doctor never ends one.
+    SandboxOrphaned,
 }
 
 impl FindingKind {
@@ -155,6 +159,7 @@ impl FindingKind {
             Self::LineageBroken => "lineage_broken",
             Self::SessionDeleted => "session_deleted",
             Self::DeletionUnfinished => "deletion_unfinished",
+            Self::SandboxOrphaned => "sandbox_orphaned",
         }
     }
 
@@ -166,7 +171,9 @@ impl FindingKind {
     /// content uses it. A grant whose time passed while no host ran is
     /// information, as a lapsed approval is: nothing but the clock ended it. A
     /// session's deletion, and what one left to finish, are information: a
-    /// person's act, and the next start's work.
+    /// person's act, and the next start's work. A sandbox no live host owns is
+    /// information: it is the machine's, not the store's, and the next start's
+    /// work.
     #[must_use]
     pub const fn weight(self, strict: bool) -> Weight {
         match self {
@@ -178,7 +185,8 @@ impl FindingKind {
             | Self::ArtifactTemporary
             | Self::PublishTemporary
             | Self::SessionDeleted
-            | Self::DeletionUnfinished => Weight::Information,
+            | Self::DeletionUnfinished
+            | Self::SandboxOrphaned => Weight::Information,
             _ => Weight::Defect,
         }
     }

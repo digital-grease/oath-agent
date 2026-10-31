@@ -6,8 +6,9 @@
 //! 3. workspaces: publish journals completed or rolled back, views found
 //!    gone or corrupt ended, leftover directories and the artifact store's
 //!    temporaries removed;
-//! 4. kernels, then the supervisor's processes, ended lost, then the
-//!    runtime plugins' runs they served stopped, with their grants;
+//! 4. every sandbox a dead host left running on this machine ended by its
+//!    cgroup, then kernels, then the supervisor's processes, ended lost, then the runtime
+//!    plugins' runs they served stopped, with their grants;
 //! 5. route leases ended;
 //! 6. memory's unwritten records written and its purges finished, and a
 //!    session's deletion finished: its artifacts' content and its
@@ -25,7 +26,9 @@
 //! Each step reads what the steps before it settled: an operation is settled
 //! after the journal, process or child that is its evidence, and after the
 //! turn that would have held it. A failure in any step stops the host, as a
-//! journal that can be neither completed nor undone always has.
+//! journal that can be neither completed nor undone always has, except step 4's ending of
+//! sandboxes no live host owns, which changes nothing canonical: what it cannot read or end
+//! is logged, and the host starts.
 //!
 //! Every change is caused by `recovery.started`. A daemon writes it at every
 //! start, before the first step, and `recovery.completed` with what was done
@@ -183,7 +186,15 @@ impl HostRecovery {
                 "removed artifact temporaries a previous host left"
             );
         }
-        // 4. Kernels, then processes.
+        // 4. First every sandbox a dead host left running on this machine,
+        // whichever data directory it served, ended by its cgroup, so that
+        //    what is recorded lost below is no longer running. Nothing
+        //    canonical changes, so it is not a change recovery records; and a
+        //    sweep that cannot read or end something says so in the log and the
+        //    host starts: refusing to start would end nothing, and `oath
+        //    doctor` reports what is left.
+        end_orphaned_sandboxes();
+        // Then kernels, then processes.
         self.counts.processes_lost = count(crate::workspaces::recover_processes(
             &self.db,
             &self.writer,
@@ -985,6 +996,27 @@ fn like(
         event = event.agent(agent);
     }
     event
+}
+
+/// Step 4's first part: end the sandboxes no live host owns, and log what was
+/// done and what could not be.
+fn end_orphaned_sandboxes() {
+    #[cfg(target_os = "linux")]
+    {
+        let sweep = oath_execution::sandbox::orphans::end_orphaned_sandboxes();
+        for orphan in &sweep.ended {
+            tracing::info!(cgroup = %orphan.cgroup.display(), owner = ?orphan.owner,
+                processes = orphan.processes,
+                "ended a sandbox no live host owned");
+        }
+        for scope in &sweep.scopes_stopped {
+            tracing::info!(%scope, "stopped a dead host's scope");
+        }
+        for failure in &sweep.failures {
+            tracing::warn!(%failure,
+                "a sandbox no live host owns could not be found or ended; the host starts anyway");
+        }
+    }
 }
 
 fn count(n: usize) -> u32 {

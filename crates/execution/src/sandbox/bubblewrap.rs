@@ -489,10 +489,9 @@ impl BubblewrapBackend {
         let subtree = super::cgroup::HostSubtree::host().map_err(Trial::Refused)?;
         // Named for this host process too, so a cgroup a dead predecessor
         // left in a subtree it shared is never this trial's.
-        let name = format!(
-            "preflight-{}-{}",
+        let name = super::cgroup::preflight_cgroup_name(
             std::process::id(),
-            PREFLIGHTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            PREFLIGHTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
         );
         let cgroup = subtree.sandbox(&name, &prepared.spec.limits).map_err(|e| {
             Trial::Refused(SandboxRefusal::new(
@@ -625,6 +624,72 @@ impl BubblewrapBackend {
     }
 }
 
+#[cfg(target_os = "linux")]
+impl BubblewrapBackend {
+    /// Launch `command` through the trampoline into a cgroup of its own,
+    /// `sandbox-<sandbox id>`, made with the spec's limits first.
+    fn launch(
+        &self,
+        prepared: &PreparedSandbox,
+        sandbox: SandboxId,
+        cwd: &str,
+        command: &CommandLine,
+        stdin: bool,
+    ) -> std::io::Result<Spawned> {
+        let subtree = super::cgroup::HostSubtree::host()
+            .map_err(|refusal| std::io::Error::other(refusal.detail))?;
+        let cgroup = subtree.sandbox(&cgroup_name(sandbox), &prepared.spec.limits)?;
+        let mut launch = Self::command(
+            prepared,
+            cgroup.path(),
+            cwd,
+            &command.program,
+            &command.args,
+        );
+        if stdin {
+            launch.stdin(Stdio::piped());
+        }
+        let child = launch
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        Ok(Spawned::placed(child, cgroup))
+    }
+
+    /// The fault matrix's `sandbox.building` ("The fault row"): launch with the
+    /// namespace's init held in its setup, before it asks to die with its
+    /// parent, as
+    /// `a_sandbox_dropped_while_it_is_built_does_not_outlive_its_owner` holds
+    /// it (`--file 0` copies standard input, held open, into the sandbox while
+    /// it builds it), and end the host there once the init exists. Only in a
+    /// build with the failpoints, and only when the point is set.
+    #[cfg(feature = "fault-injection")]
+    fn spawn_held(
+        &self,
+        prepared: &PreparedSandbox,
+        sandbox: SandboxId,
+        cwd: &str,
+        command: &CommandLine,
+    ) -> std::io::Result<Spawned> {
+        let mut held = prepared.clone();
+        held.options.extend(
+            ["--tmpfs", "/oath-held", "--file", "0", "/oath-held/gate"].map(OsString::from),
+        );
+        let mut spawned = self.launch(&held, sandbox, cwd, command, true)?;
+        let gate = spawned.child.stdin.take();
+        if let Some(launcher) = spawned.child.id() {
+            let deadline = std::time::Instant::now() + Duration::from_secs(20);
+            while child_of(launcher).is_none() && std::time::Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+        // Open until the host ends, here.
+        std::mem::forget(gate);
+        oath_core::failpoint!("sandbox.building");
+        Ok(spawned)
+    }
+}
+
 /// How a preflight trial failed.
 #[cfg(target_os = "linux")]
 #[derive(Debug)]
@@ -693,24 +758,11 @@ impl SandboxBackend for BubblewrapBackend {
         command: &CommandLine,
         stdin: bool,
     ) -> std::io::Result<Spawned> {
-        let subtree = super::cgroup::HostSubtree::host()
-            .map_err(|refusal| std::io::Error::other(refusal.detail))?;
-        let cgroup = subtree.sandbox(&cgroup_name(sandbox), &prepared.spec.limits)?;
-        let mut launch = Self::command(
-            prepared,
-            cgroup.path(),
-            cwd,
-            &command.program,
-            &command.args,
-        );
-        if stdin {
-            launch.stdin(Stdio::piped());
+        #[cfg(feature = "fault-injection")]
+        if oath_core::failpoint::is_set("sandbox.building") {
+            return self.spawn_held(prepared, sandbox, cwd, command);
         }
-        let child = launch
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()?;
-        Ok(Spawned::placed(child, cgroup))
+        self.launch(prepared, sandbox, cwd, command, stdin)
     }
 
     #[cfg(not(target_os = "linux"))]
@@ -781,14 +833,10 @@ impl SandboxBackend for BubblewrapBackend {
     }
 }
 
-/// A sandbox's cgroup's name: `sandbox-` and the sandbox's identity, without
-/// its kind's prefix.
+/// A sandbox's cgroup's name ([`super::cgroup::sandbox_cgroup_name`]).
+#[cfg(target_os = "linux")]
 fn cgroup_name(sandbox: SandboxId) -> String {
-    let id = sandbox.to_string();
-    format!(
-        "sandbox-{}",
-        id.strip_prefix("sandbox_").unwrap_or(id.as_str())
-    )
+    super::cgroup::sandbox_cgroup_name(sandbox)
 }
 
 /// End a sandbox by its cgroup, and return once nothing in it is running and
@@ -831,7 +879,7 @@ async fn stop_cgroup(child: &mut SandboxedChild) {
 /// A child of `parent`, read from `/proc`. A sandbox's launcher has one, the
 /// namespace's init, and the init has one, the command.
 #[cfg(target_os = "linux")]
-fn child_of(parent: u32) -> Option<u32> {
+pub(super) fn child_of(parent: u32) -> Option<u32> {
     std::fs::read_dir("/proc")
         .ok()?
         .flatten()

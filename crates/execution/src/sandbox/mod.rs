@@ -27,6 +27,8 @@ pub mod bubblewrap;
 #[cfg(target_os = "linux")]
 pub mod cgroup;
 #[cfg(target_os = "linux")]
+pub mod orphans;
+#[cfg(target_os = "linux")]
 pub mod syscall_filter;
 
 use std::path::{Path, PathBuf};

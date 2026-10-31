@@ -5,19 +5,36 @@
 //!
 //! A sandbox's cgroup is made inside a subtree the host may write, found or
 //! made once, at the host's first launch, and kept for the life of the
-//! process ([`HostSubtree::host`]). In order:
+//! process ([`HostSubtree::host`]). In order (as amended):
 //!
-//! 1. **A transient systemd scope**, asked of the user's systemd manager over
+//! 1. **The host's own cgroup, when its manager delegated it**: the cgroup
+//!    carries systemd's delegation mark, the extended attribute
+//!    `user.delegate` or `trusted.delegate` that the system manager sets on
+//!    a unit with `Delegate=yes`, or the user's systemd manager, asked over
+//!    the session bus, says the unit holding the host has `Delegate=yes` and
+//!    that cgroup is the unit's own. A daemon run as a service with
+//!    `Delegate=yes` stays in its service, so systemd ends its sandboxes with
+//!    it. The host must also be able to write the cgroup and be the only
+//!    process in it.
+//! 2. **A transient systemd scope**, asked of the user's systemd manager over
 //!    the session bus, with `Delegate=yes`, holding the host process, in a
 //!    slice of its own ([`SLICE`]) and named for the host's pid and start
 //!    time ([`scope_name`]), so a later host can tell a live host's scope
 //!    from a dead one's.
-//! 2. **The host's own cgroup**, when it is delegated to the host alone, as a
-//!    container given its cgroup is: the host may write its `cgroup.procs`
-//!    and `cgroup.subtree_control`, and is the only process in it.
-//! 3. **Otherwise nothing**, and every launch is refused as
+//! 3. **The host's own cgroup, when no user manager answers at all**, as in
+//!    a container given its cgroup: the host may write its `cgroup.procs`
+//!    and `cgroup.subtree_control`, and is the only process in it. Under a
+//!    user manager that is no evidence of delegation, since every unit's
+//!    cgroup there is the user's whether delegated or not, and taking one
+//!    the manager did not delegate would fight it; so a manager that answers
+//!    and refuses the scope leaves no third choice.
+//! 4. **Otherwise nothing**, and every launch is refused as
 //!    `RESTRICTION_UNAVAILABLE`: a sandbox without its cgroup is a sandbox
 //!    without its memory bound, and there is no weaker fallback.
+//!
+//! Taking its own cgroup, the host first ends and removes the sandboxes a
+//! dead predecessor left in it ([`super::orphans`]), refusing the cgroup if
+//! another process is in its leaf, which may be a live host's.
 //!
 //! Inside, the host moves itself into a leaf, [`HOST_LEAF`] (its whole
 //! thread group moves with it, since a pid written to `cgroup.procs` moves
@@ -42,6 +59,7 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
+use oath_core::ids::SandboxId;
 use oath_core::sandbox::{ResourceLimits, SandboxDenialReason};
 
 use super::{CgroupEvents, SandboxRefusal};
@@ -213,31 +231,173 @@ impl HostSubtree {
 fn establish() -> Result<HostSubtree, String> {
     let mount = cgroup2_mount()?;
     let pid = std::process::id();
-    let scope = match own_start_time() {
-        Some(start) => {
+    let own = own_cgroup().ok_or("the host's own cgroup cannot be read")?;
+    let own_dir = mount.join(own.trim_start_matches('/'));
+    let manager = UserManager::connect();
+    // 1. Its own cgroup, when its manager delegated it.
+    let own_first = match own_delegation(&own_dir, &own, pid, manager.as_ref().ok()) {
+        Ok(by) => match take_own(&own_dir, pid) {
+            Ok(subtree) => {
+                tracing::info!(cgroup = %own_dir.display(), delegated_by = %by,
+                    "the host's sandboxes are in its own delegated cgroup");
+                return Ok(subtree);
+            }
+            Err(why) => format!("its own cgroup is delegated ({by}), but {why}"),
+        },
+        Err(why) => why,
+    };
+    match manager {
+        // 2. A scope of its own, from the manager that answered. A manager
+        // that answers and refuses leaves no third choice: under it, a
+        // writable cgroup is no evidence of delegation.
+        Ok(manager) => {
+            let start = own_start_time().ok_or("the host's start time cannot be read")?;
             let unit = scope_name(pid, start);
-            match request_scope(&unit, pid).and_then(|()| wait_for_scope(&unit)) {
-                Ok(path) => {
-                    return HostSubtree::adopt(
-                        &mount.join(path.trim_start_matches('/')),
-                        pid,
-                        Delegation::TransientScope { unit },
-                    );
-                }
-                Err(why) => why,
+            match manager
+                .start_scope(&unit, pid)
+                .and_then(|()| wait_for_scope(&unit))
+            {
+                Ok(path) => HostSubtree::adopt(
+                    &mount.join(path.trim_start_matches('/')),
+                    pid,
+                    Delegation::TransientScope { unit },
+                ),
+                Err(why) => Err(format!(
+                    "no delegated cgroup for the host's sandboxes: {why}; and the host's own \
+                     cgroup is not delegated to it ({own_first})"
+                )),
             }
         }
-        None => "the host's start time cannot be read".to_owned(),
-    };
-    let own = own_cgroup().ok_or("the host's own cgroup cannot be read")?;
-    let dir = mount.join(own.trim_start_matches('/'));
-    match delegated_to_host_alone(&dir, pid) {
-        Ok(()) => HostSubtree::adopt(&dir, pid, Delegation::OwnCgroup),
-        Err(why) => Err(format!(
-            "no delegated cgroup for the host's sandboxes: no systemd user scope ({scope}), \
-             and the host's own cgroup is not delegated to it alone ({why})"
-        )),
+        // 3. No user manager at all, as in a container given its cgroup.
+        Err(absent) => take_own(&own_dir, pid).map_err(|why| {
+            format!(
+                "no delegated cgroup for the host's sandboxes: no systemd user manager \
+                 ({absent}), and the host's own cgroup is not delegated to it alone ({why})"
+            )
+        }),
     }
+}
+
+/// Take the host's own cgroup `dir` as its subtree: it must be the host's to
+/// write and hold no other process, and what a dead predecessor left in it
+/// is ended and removed first.
+fn take_own(dir: &Path, pid: u32) -> Result<HostSubtree, String> {
+    delegated_to_host_alone(dir, pid)?;
+    let ended = super::orphans::end_predecessors(dir, pid)?;
+    if ended > 0 {
+        tracing::info!(count = ended, cgroup = %dir.display(),
+            "ended the sandboxes a previous host left in its own cgroup");
+    }
+    HostSubtree::adopt(dir, pid, Delegation::OwnCgroup)
+}
+
+/// Whether the host's own cgroup, `dir` at `path` in the hierarchy, is one
+/// the host would take as its subtree by the module documentation's rule:
+/// delegated by its manager, or, with no user manager at all, the host's to
+/// write and its alone. What a dead predecessor left in such a cgroup is
+/// this host's to end; in any other, nothing is. `Ok` says why it is.
+///
+/// # Errors
+///
+/// Returns why it is not.
+pub(super) fn own_cgroup_is_hosts(dir: &Path, path: &str, pid: u32) -> Result<String, String> {
+    let manager = UserManager::connect();
+    match own_delegation(dir, path, pid, manager.as_ref().ok()) {
+        Ok(by) => delegated_to_host_alone(dir, pid).map(|()| by),
+        Err(why) => match manager {
+            Ok(_) => Err(why),
+            Err(absent) => delegated_to_host_alone(dir, pid).map(|()| {
+                format!("no systemd user manager ({absent}), and it is the host's alone")
+            }),
+        },
+    }
+}
+
+/// Whether the host's own cgroup, `dir` at `path` in the hierarchy, is one
+/// its manager delegated: the delegation mark systemd sets, or the user
+/// manager's word for the unit holding `pid`. `Ok` says by what.
+///
+/// # Errors
+///
+/// Returns why it is not taken to be delegated.
+pub(super) fn own_delegation(
+    dir: &Path,
+    path: &str,
+    pid: u32,
+    manager: Option<&UserManager>,
+) -> Result<String, String> {
+    if let Some(mark) = delegation_mark(dir) {
+        return Ok(format!("systemd's {mark} mark"));
+    }
+    let Some(manager) = manager else {
+        return Err("it carries no delegation mark".to_owned());
+    };
+    match manager.unit_of(pid)? {
+        Some(unit) if unit.delegate && unit.control_group == path => {
+            Ok(format!("{}, which has Delegate=yes", unit.id))
+        }
+        Some(unit) if unit.delegate => Err(format!(
+            "{} has Delegate=yes, but the host is not at its cgroup's top",
+            unit.id
+        )),
+        Some(unit) => Err(format!("{} does not have Delegate=yes", unit.id)),
+        None => Err("no unit of the user's systemd manager holds it".to_owned()),
+    }
+}
+
+/// The extended attribute systemd marks a delegated cgroup with, if `dir`
+/// carries it: `user.delegate`, readable by anyone, or `trusted.delegate`,
+/// which only a privileged reader can see. The user manager sets neither on
+/// its own units (systemd 262, read 2026-10-29); the system manager sets
+/// both on a unit with `Delegate=yes`, `user@.service` among them.
+fn delegation_mark(dir: &Path) -> Option<&'static str> {
+    ["user.delegate", "trusted.delegate"]
+        .into_iter()
+        .find(|name| {
+            let mut value = [0_u8; 8];
+            rustix::fs::getxattr(dir, *name, &mut value).is_ok_and(|n| value[..n] == *b"1")
+        })
+}
+
+/// Whether this process has already looked for its subtree, found or not:
+/// what is in it, if any, is then this host's own.
+pub(super) fn host_looked() -> bool {
+    HOST.get().is_some()
+}
+
+/// A sandbox's cgroup's name: `sandbox-` and the sandbox's identity, without
+/// its kind's prefix.
+#[must_use]
+pub fn sandbox_cgroup_name(sandbox: SandboxId) -> String {
+    let id = sandbox.to_string();
+    format!(
+        "sandbox-{}",
+        id.strip_prefix("sandbox_").unwrap_or(id.as_str())
+    )
+}
+
+/// A preflight trial's cgroup's name: the host process's and its count of
+/// trials.
+#[must_use]
+pub fn preflight_cgroup_name(pid: u32, n: u64) -> String {
+    format!("preflight-{pid}-{n}")
+}
+
+/// Whether `name` is exactly what [`sandbox_cgroup_name`] or
+/// [`preflight_cgroup_name`] makes: the only cgroups a host ends in a
+/// subtree it did not make, so a directory of any other name, whoever made
+/// it, is never touched.
+#[must_use]
+pub fn is_sandbox_cgroup_name(name: &str) -> bool {
+    if let Some(id) = name.strip_prefix("sandbox-") {
+        return format!("sandbox_{id}")
+            .parse::<SandboxId>()
+            .is_ok_and(|sandbox| sandbox_cgroup_name(sandbox) == name);
+    }
+    name.strip_prefix("preflight-")
+        .and_then(|rest| rest.split_once('-'))
+        .and_then(|(pid, n)| Some((pid.parse::<u32>().ok()?, n.parse::<u64>().ok()?)))
+        .is_some_and(|(pid, n)| preflight_cgroup_name(pid, n) == name)
 }
 
 /// The scope's name for the host `pid` started at `start`, in clock ticks
@@ -247,31 +407,177 @@ pub fn scope_name(pid: u32, start: u64) -> String {
     format!("oath-host-{pid}-{start}.scope")
 }
 
-/// Ask the user's systemd manager for the scope `unit`, holding `pid`,
-/// delegated, in [`SLICE`].
-fn request_scope(unit: &str, pid: u32) -> Result<(), String> {
-    use zbus::zvariant::Value;
-    let bus = zbus::blocking::Connection::session()
-        .map_err(|e| format!("the user's session bus cannot be reached: {e}"))?;
-    let properties: Vec<(&str, Value<'_>)> = vec![
-        ("Description", Value::from("oath host and its sandboxes")),
-        ("Slice", Value::from(SLICE)),
-        ("Delegate", Value::from(true)),
-        ("PIDs", Value::from(vec![pid])),
-        // Removed when it ends however it ends, so a failed scope is not
-        // left listed.
-        ("CollectMode", Value::from("inactive-or-failed")),
-    ];
-    let auxiliary: Vec<(&str, Vec<(&str, Value<'_>)>)> = Vec::new();
-    bus.call_method(
-        Some(SYSTEMD),
-        SYSTEMD_PATH,
-        Some(SYSTEMD_MANAGER),
-        "StartTransientUnit",
-        &(unit, "fail", properties, auxiliary),
-    )
-    .map_err(|e| format!("the user's systemd manager refused the scope: {e}"))?;
-    Ok(())
+/// The host `pid` and start time a scope's name gives, when the name is
+/// exactly one [`scope_name`] makes: no other text, no sign, no leading
+/// zero, nothing a host's scope could not be called.
+#[must_use]
+pub fn parse_scope_name(name: &str) -> Option<(u32, u64)> {
+    let (pid, start) = name
+        .strip_prefix("oath-host-")?
+        .strip_suffix(".scope")?
+        .split_once('-')?;
+    let pid: u32 = pid.parse().ok()?;
+    let start: u64 = start.parse().ok()?;
+    (pid > 0 && scope_name(pid, start) == name).then_some((pid, start))
+}
+
+/// What the user's systemd manager says of the unit holding a process.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct ManagedUnit {
+    /// The unit's name.
+    pub id: String,
+    /// Whether it has `Delegate=yes`.
+    pub delegate: bool,
+    /// Its cgroup, from the hierarchy's root.
+    pub control_group: String,
+}
+
+/// The user's systemd manager, reached over the session bus.
+#[derive(Debug)]
+pub(super) struct UserManager {
+    bus: zbus::blocking::Connection,
+}
+
+impl UserManager {
+    /// Reach it: the session bus, with the manager's name owned on it.
+    ///
+    /// # Errors
+    ///
+    /// Returns why no user manager answers: no session bus, or none on it.
+    pub(super) fn connect() -> Result<Self, String> {
+        let bus = zbus::blocking::Connection::session()
+            .map_err(|e| format!("the user's session bus cannot be reached: {e}"))?;
+        let owned: bool = bus
+            .call_method(
+                Some("org.freedesktop.DBus"),
+                "/org/freedesktop/DBus",
+                Some("org.freedesktop.DBus"),
+                "NameHasOwner",
+                &(SYSTEMD,),
+            )
+            .and_then(|reply| reply.body().deserialize())
+            .map_err(|e| format!("the user's session bus did not answer: {e}"))?;
+        if !owned {
+            return Err("no systemd manager is on the user's session bus".to_owned());
+        }
+        Ok(Self { bus })
+    }
+
+    fn call<B>(&self, method: &str, body: &B) -> zbus::Result<zbus::Message>
+    where
+        B: serde::Serialize + zbus::zvariant::DynamicType,
+    {
+        self.bus.call_method(
+            Some(SYSTEMD),
+            SYSTEMD_PATH,
+            Some(SYSTEMD_MANAGER),
+            method,
+            body,
+        )
+    }
+
+    fn property(
+        &self,
+        unit: &zbus::zvariant::OwnedObjectPath,
+        interface: &str,
+        name: &str,
+    ) -> Result<zbus::zvariant::OwnedValue, String> {
+        self.bus
+            .call_method(
+                Some(SYSTEMD),
+                unit.as_str(),
+                Some("org.freedesktop.DBus.Properties"),
+                "Get",
+                &(interface, name),
+            )
+            .and_then(|reply| reply.body().deserialize())
+            .map_err(|e| format!("the user's systemd manager did not say {name}: {e}"))
+    }
+
+    /// The unit holding `pid`, or `None` when no unit of this manager does.
+    ///
+    /// # Errors
+    ///
+    /// Returns why the manager could not be asked.
+    pub(super) fn unit_of(&self, pid: u32) -> Result<Option<ManagedUnit>, String> {
+        let path: zbus::zvariant::OwnedObjectPath = match self
+            .call("GetUnitByPID", &(pid,))
+            .and_then(|reply| reply.body().deserialize())
+        {
+            Ok(path) => path,
+            Err(zbus::Error::MethodError(name, _, _))
+                if name.as_str() == "org.freedesktop.systemd1.NoUnitForPID" =>
+            {
+                return Ok(None);
+            }
+            Err(e) => return Err(format!("the user's systemd manager was not asked: {e}")),
+        };
+        let id = String::try_from(self.property(&path, "org.freedesktop.systemd1.Unit", "Id")?)
+            .map_err(|e| e.to_string())?;
+        // Only a service and a scope hold processes the host could be.
+        let interface = if id.ends_with(".service") {
+            "org.freedesktop.systemd1.Service"
+        } else if id.ends_with(".scope") {
+            "org.freedesktop.systemd1.Scope"
+        } else {
+            return Ok(Some(ManagedUnit {
+                id,
+                delegate: false,
+                control_group: String::new(),
+            }));
+        };
+        let delegate = bool::try_from(self.property(&path, interface, "Delegate")?)
+            .map_err(|e| e.to_string())?;
+        let control_group = String::try_from(self.property(&path, interface, "ControlGroup")?)
+            .map_err(|e| e.to_string())?;
+        Ok(Some(ManagedUnit {
+            id,
+            delegate,
+            control_group,
+        }))
+    }
+
+    /// Ask for the scope `unit`, holding `pid`, delegated, in [`SLICE`].
+    ///
+    /// # Errors
+    ///
+    /// Returns the manager's refusal.
+    pub(super) fn start_scope(&self, unit: &str, pid: u32) -> Result<(), String> {
+        use zbus::zvariant::Value;
+        let properties: Vec<(&str, Value<'_>)> = vec![
+            ("Description", Value::from("oath host and its sandboxes")),
+            ("Slice", Value::from(SLICE)),
+            ("Delegate", Value::from(true)),
+            ("PIDs", Value::from(vec![pid])),
+            // Removed when it ends however it ends, so a failed scope is not
+            // left listed.
+            ("CollectMode", Value::from("inactive-or-failed")),
+        ];
+        let auxiliary: Vec<(&str, Vec<(&str, Value<'_>)>)> = Vec::new();
+        self.call("StartTransientUnit", &(unit, "fail", properties, auxiliary))
+            .map_err(|e| format!("the user's systemd manager refused the scope: {e}"))?;
+        Ok(())
+    }
+
+    /// Stop the unit `unit`: the manager ends whatever is still in it and
+    /// removes its cgroup. A unit no longer loaded is already stopped.
+    ///
+    /// # Errors
+    ///
+    /// Returns the manager's refusal.
+    pub(super) fn stop_unit(&self, unit: &str) -> Result<(), String> {
+        match self.call("StopUnit", &(unit, "replace")) {
+            Ok(_) => Ok(()),
+            Err(zbus::Error::MethodError(name, _, _))
+                if name.as_str() == "org.freedesktop.systemd1.NoSuchUnit" =>
+            {
+                Ok(())
+            }
+            Err(e) => Err(format!(
+                "the user's systemd manager did not stop {unit}: {e}"
+            )),
+        }
+    }
 }
 
 /// Wait for this process to be in the scope `unit`, and return its cgroup
@@ -297,7 +603,7 @@ fn wait_for_scope(unit: &str) -> Result<String, String> {
 /// Whether `dir`, the host's own cgroup, is delegated to it alone: it may
 /// write the cgroup's `cgroup.procs` and `cgroup.subtree_control`, and `pid`
 /// is the only process in it.
-fn delegated_to_host_alone(dir: &Path, pid: u32) -> Result<(), String> {
+pub(super) fn delegated_to_host_alone(dir: &Path, pid: u32) -> Result<(), String> {
     for file in ["cgroup.procs", "cgroup.subtree_control"] {
         rustix::fs::access(dir.join(file), rustix::fs::Access::WRITE_OK)
             .map_err(|e| format!("its {file} is not the host's to write: {e}"))?;
@@ -315,7 +621,7 @@ fn delegated_to_host_alone(dir: &Path, pid: u32) -> Result<(), String> {
 
 /// Where the unified cgroup hierarchy is mounted, from this process's mount
 /// table. A host with no cgroup v2 hierarchy has none.
-fn cgroup2_mount() -> Result<PathBuf, String> {
+pub(super) fn cgroup2_mount() -> Result<PathBuf, String> {
     let table = read(Path::new("/proc/self/mountinfo"))
         .map_err(|e| format!("the mount table cannot be read: {e}"))?;
     parse_cgroup2_mount(&table).ok_or_else(|| "cgroup v2 is not mounted".to_owned())
@@ -358,7 +664,7 @@ fn unescape_mount_path(path: &str) -> String {
 }
 
 /// This process's cgroup path in the unified hierarchy.
-fn own_cgroup() -> Option<String> {
+pub(super) fn own_cgroup() -> Option<String> {
     parse_own_cgroup(&read(Path::new("/proc/self/cgroup")).ok()?)
 }
 
@@ -377,7 +683,7 @@ fn own_start_time() -> Option<u64> {
 
 /// The start time of a `/proc/<pid>/stat` line, its fields counted from the
 /// last `)`, since the command name may hold anything.
-fn parse_start_time(line: &str) -> Option<u64> {
+pub(super) fn parse_start_time(line: &str) -> Option<u64> {
     line[line.rfind(')')? + 1..]
         .split_whitespace()
         .nth(19)?
@@ -505,7 +811,7 @@ impl Drop for SandboxCgroup {
 
 /// Whether any process is in the cgroup at `dir`; one whose events cannot be
 /// read is taken to be populated.
-fn populated_at(dir: &Path) -> bool {
+pub(super) fn populated_at(dir: &Path) -> bool {
     read(&dir.join("cgroup.events"))
         .ok()
         .and_then(|events| key_value(&events, "populated"))
@@ -520,13 +826,13 @@ fn key_value(text: &str, key: &str) -> Option<u64> {
     })
 }
 
-fn read(path: &Path) -> std::io::Result<String> {
+pub(super) fn read(path: &Path) -> std::io::Result<String> {
     std::fs::read_to_string(path)
 }
 
 /// Write `value` to a cgroup control file in one `write`, as the kernel
 /// reads each.
-fn write(path: &Path, value: &str) -> std::io::Result<()> {
+pub(super) fn write(path: &Path, value: &str) -> std::io::Result<()> {
     std::fs::write(path, value)
 }
 
@@ -698,5 +1004,173 @@ mod tests {
         let stat = "4242 (a) b) c) S 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 987654 19 20";
         assert_eq!(parse_start_time(stat), Some(987_654));
         assert_eq!(scope_name(4242, 987_654), "oath-host-4242-987654.scope");
+    }
+
+    #[test]
+    fn systemds_delegation_mark_is_read_and_nothing_else_counts_as_one() {
+        // The system manager marks a delegated cgroup with `user.delegate` (and
+        // `trusted.delegate`) set to "1".
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(delegation_mark(dir.path()), None);
+        let set = |value: &[u8]| {
+            rustix::fs::setxattr(
+                dir.path(),
+                "user.delegate",
+                value,
+                rustix::fs::XattrFlags::empty(),
+            )
+            .expect("this file system keeps user attributes");
+        };
+        set(b"0");
+        assert_eq!(delegation_mark(dir.path()), None);
+        set(b"10");
+        assert_eq!(delegation_mark(dir.path()), None);
+        set(b"1");
+        assert_eq!(delegation_mark(dir.path()), Some("user.delegate"));
+    }
+
+    /// Set for the helper below when a test runs it as a user service: where
+    /// it reports the subtree it found.
+    const IN_SERVICE: &str = "OATH_TEST_HOST_IN_SERVICE";
+
+    /// Not a test of its own: the host the next test runs as a systemd user
+    /// service. Before it looks for its subtree, it leaves a predecessor's
+    /// sandbox in its own cgroup, a cgroup named as a host names one with a
+    /// process in it, and starts as a host starts, its recovery's sweep
+    /// first; then leaves another, and looks for its subtree. It reports how
+    /// it came by its subtree, and which of the two were ended.
+    #[test]
+    #[ignore = "run by a_daemon_run_as_a_delegated_user_service_keeps_its_sandboxes_in_its_service"]
+    fn host_in_a_service() {
+        use super::super::orphans::{Owner, Proc, ProcessTable as _, end_orphaned_sandboxes};
+
+        let Some(report) = std::env::var_os(IN_SERVICE) else {
+            return;
+        };
+        let own = cgroup2_mount()
+            .unwrap()
+            .join(own_cgroup().unwrap().trim_start_matches('/'));
+        // A predecessor's sandbox: a process this one is not the parent of,
+        // in a cgroup named as a host names a sandbox's.
+        let left = || {
+            let dir = own.join(sandbox_cgroup_name(SandboxId::generate()));
+            std::fs::create_dir(&dir).unwrap();
+            let out = std::process::Command::new("/bin/sh")
+                .args(["-c", "sleep 600 >/dev/null 2>&1 & echo $!"])
+                .output()
+                .unwrap();
+            let pid: u32 = String::from_utf8(out.stdout)
+                .unwrap()
+                .trim()
+                .parse()
+                .unwrap();
+            write(&dir.join("cgroup.procs"), &pid.to_string()).unwrap();
+            (dir, pid)
+        };
+        // Ending returns once the cgroup is empty, so its process has gone
+        // by then, or is a zombie, which counts as gone; two seconds is room.
+        let ended = |dir: &Path, pid: u32| {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while Proc.start_time(pid).is_some() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            !dir.exists() && Proc.start_time(pid).is_none()
+        };
+        let (first, first_pid) = left();
+        let sweep = end_orphaned_sandboxes();
+        let recovered = ended(&first, first_pid)
+            && sweep
+                .ended
+                .iter()
+                .any(|orphan| orphan.cgroup == first && orphan.owner == Owner::Predecessor);
+        let (second, second_pid) = left();
+        let found = match HostSubtree::host() {
+            Ok(subtree) => match subtree.delegation() {
+                Delegation::OwnCgroup => format!("own {}", subtree.path().display()),
+                Delegation::TransientScope { unit } => format!("scope {unit}"),
+            },
+            Err(refusal) => format!("refused {}", refusal.detail),
+        };
+        let taken = ended(&second, second_pid);
+        std::fs::write(
+            report,
+            format!("{found}\nrecovered {recovered}\ntaken {taken}\n"),
+        )
+        .unwrap();
+    }
+
+    /// Run [`host_in_a_service`] as a transient user service, delegated or
+    /// not, and return what it reported.
+    fn host_run_as_a_user_service(delegate: bool) -> String {
+        // Its start ends every dead host's sandboxes.
+        let _starting = super::super::orphans::HOSTS_STARTING
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let dir = tempfile::tempdir().unwrap();
+        let report = dir.path().join("report");
+        let unit = format!(
+            "oath-test-host-{}-{}-{}.service",
+            std::process::id(),
+            u8::from(delegate),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let status = std::process::Command::new("systemd-run")
+            .args(["--user", "--wait", "--collect", "--quiet"])
+            .arg(format!("--unit={unit}"))
+            .arg(format!(
+                "--property=Delegate={}",
+                if delegate { "yes" } else { "no" }
+            ))
+            .arg(format!("--setenv={IN_SERVICE}={}", report.display()))
+            .arg(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "sandbox::cgroup::tests::host_in_a_service",
+                "--ignored",
+                "--test-threads=1",
+            ])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .status()
+            .expect("systemd-run is installed, as the sandbox tests need a user manager");
+        assert!(status.success(), "the service ran: {status}");
+        std::fs::read_to_string(&report).unwrap()
+    }
+
+    #[test]
+    fn a_daemon_run_as_a_delegated_user_service_keeps_its_sandboxes_in_its_service() {
+        // "Where documents disagree" item 1, resolved: a host whose user
+        // service has Delegate=yes takes its own cgroup first, so systemd ends
+        // its sandboxes with the service, and ends what a dead predecessor left
+        // in it, at its start and as it takes it. One whose service does not is
+        // given a scope of its own, though its cgroup is writable and holds it
+        // alone, since under the user manager that is no evidence of
+        // delegation, and what is in its cgroup is not its to end.
+        let delegated = host_run_as_a_user_service(true);
+        let mut lines = delegated.lines();
+        let found = lines.next().unwrap();
+        assert!(
+            found.starts_with("own ") && found.ends_with(".service"),
+            "{delegated}"
+        );
+        assert_eq!(
+            lines.collect::<Vec<_>>(),
+            ["recovered true", "taken true"],
+            "{delegated}"
+        );
+        let plain = host_run_as_a_user_service(false);
+        let mut lines = plain.lines();
+        assert!(
+            lines.next().unwrap().starts_with("scope oath-host-"),
+            "{plain}"
+        );
+        assert_eq!(
+            lines.collect::<Vec<_>>(),
+            ["recovered false", "taken false"],
+            "{plain}"
+        );
     }
 }

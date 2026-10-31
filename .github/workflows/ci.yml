@@ -52,6 +52,54 @@ jobs:
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
           bwrap --version
 
+      # Every sandbox runs in a cgroup of its own, in a subtree the host is
+      # delegated: on a desktop, a transient scope the systemd user manager
+      # makes for each test process when it asks over the user's session bus. A
+      # job runs under the system manager with no user manager of its own, so
+      # one is started for the runner's user by lingering, with the session bus
+      # it is asked on (dbus-user-session) and the memory, pids and cpu
+      # controllers delegated to it, which a drop-in names explicitly whatever
+      # the image's default. The user manager moves a job's process, which is in
+      # the system's tree, into a scope in its own by asking the system manager.
+      # Its sandbox tests fail rather than skip without it.
+      - name: Start a systemd user manager with cgroup delegation
+        run: |
+          set -eux
+          sudo apt-get install -y dbus-user-session
+          sudo mkdir -p /etc/systemd/system/user@.service.d
+          printf '[Service]\nDelegate=pids memory cpu\n' \
+            | sudo tee /etc/systemd/system/user@.service.d/oath-delegate.conf
+          sudo systemctl daemon-reload
+          uid="$(id -u)"
+          sudo loginctl enable-linger "$USER"
+          # Restarted, so the drop-in and the session bus apply even if the
+          # manager was already running.
+          sudo systemctl restart "user@${uid}.service"
+          for _ in $(seq 1 60); do
+            if systemctl is-active --quiet "user@${uid}.service" \
+              && [ -S "/run/user/${uid}/bus" ]; then
+              break
+            fi
+            sleep 1
+          done
+          systemctl is-active "user@${uid}.service"
+          test -S "/run/user/${uid}/bus"
+          echo "XDG_RUNTIME_DIR=/run/user/${uid}" >> "$GITHUB_ENV"
+          echo "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/${uid}/bus" >> "$GITHUB_ENV"
+
+      # What the user manager was given, and a delegated scope made the way a
+      # host makes one, so a failure of the sandbox tests is easy to read.
+      - name: Show the user manager's delegation
+        run: |
+          set -x
+          uid="$(id -u)"
+          systemctl --version | head -n 1
+          systemctl show "user@${uid}.service" -p Delegate -p DelegateControllers
+          cat "/sys/fs/cgroup/user.slice/user-${uid}.slice/user@${uid}.service/cgroup.controllers"
+          cat "/sys/fs/cgroup/user.slice/user-${uid}.slice/user@${uid}.service/cgroup.subtree_control"
+          systemd-run --user --scope --quiet -p Delegate=yes --slice=app-oath.slice \
+            sh -c 'cat /proc/self/cgroup; cat "/sys/fs/cgroup$(sed -n "s/^0:://p" /proc/self/cgroup)/cgroup.controllers"'
+
       # The managed Python runtime. The host looks for uv only in system
       # directories, so it is installed into one, at a pinned version. The
       # kernel's tests provision a runtime, which downloads once per cache; like

@@ -152,6 +152,10 @@ pub const POINTS: &[(&str, &str)] = &[
         "store.commit",
         "every ledger commit, the event writer's, before it commits: an abort, or a store error",
     ),
+    (
+        "sandbox.building",
+        "a sandbox launched and its namespace's init held in its setup, before it asks to die with its parent",
+    ),
 ];
 
 /// What a point does when it acts.
@@ -279,6 +283,15 @@ mod armed {
         }
     }
 
+    /// Whether `name` is the point set for this run, whatever its hit or
+    /// action, without reaching it: for a point that must prepare the state
+    /// it is reached in, as `sandbox.building` holds a sandbox's setup open
+    /// before it aborts.
+    #[must_use]
+    pub fn is_set(name: &'static str) -> bool {
+        setting().is_some_and(|setting| setting.name == name)
+    }
+
     /// Reach `name` at a point that can only abort: any action set there
     /// aborts.
     pub fn abort_at(name: &'static str) {
@@ -294,7 +307,7 @@ mod armed {
 }
 
 #[cfg(feature = "fault-injection")]
-pub use armed::{abort_at, fire};
+pub use armed::{abort_at, fire, is_set};
 
 /// A named failpoint (see the module documentation).
 ///
