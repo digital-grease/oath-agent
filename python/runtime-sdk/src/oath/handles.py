@@ -108,6 +108,19 @@ class ProcessHandle:
         none."""
         return await _channel.call("proc", "status", {"process_id": self.id})
 
+    async def wait(self):
+        """Wait for it to end, as `process.wait` does, inside the execution,
+        counted against its timeout: at once if it has ended. Returns what
+        the host said, naming the operation: `processes`, each with its
+        `status` and `exit_code`, as `status()` gives them.
+
+        Needs `process.spawn_background`, as `status` does; never asks the
+        person. Raises `NotFound` for a process that is not this agent's,
+        or `HostError` when the execution ends first, the process going on
+        (item
+        2)."""
+        return await _channel.call("proc", "wait", {"process_ids": [self.id]})
+
     def __repr__(self):
         return "ProcessHandle(%r)" % self.id
 

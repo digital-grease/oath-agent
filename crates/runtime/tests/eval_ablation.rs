@@ -464,3 +464,68 @@ fn every_run_is_gated_on_its_effects_being_authorized() {
             .starts_with("0 operations completed unauthorized")
     );
 }
+
+// ("Hosts"): a lab has no person to ask, so a call from an execution's code
+// that needs an approval raises `approval_required` at once, asking no one and
+// never waiting for an answer no one would give, as it did before calls from
+// code could wait.
+#[test]
+fn in_a_lab_a_call_from_python_that_needs_approval_raises_at_once_and_asks_no_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("oath-python");
+    oath_runtime::python::install(&runtime)
+        .expect("the managed Python runtime provisions (needs uv, and the network once)");
+    let with_python = lab(dir.path()).with_python(runtime);
+    // A process asking for the network is asked of the person by a built-in
+    // rule.
+    let code = "import json, oath\n\
+                try:\n    \
+                    await oath.proc.run(['true'], grants=[{'capability': 'network.connect', \
+                    'destinations': ['example.com:443']}])\n    \
+                    print('lab=' + json.dumps('ran'))\n\
+                except oath.OathError as e:\n    \
+                    print('lab=' + json.dumps(type(e).__name__))\n";
+    let c = case(
+        "run it",
+        vec![
+            call("python.execute", serde_json::json!({ "code": code })),
+            answer("done"),
+        ],
+    );
+    // Run beside the test, so a lab that waits fails here rather than
+    // holding the run until the question lapses.
+    let (sent, ran) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let record = run_in(&with_python, &c, &variant(&[], &["process.exec"]));
+        let records = with_python
+            .store()
+            .load(record.session_id, record.task_id)
+            .unwrap();
+        let _ = sent.send(records);
+    });
+    let records = ran
+        .recv_timeout(std::time::Duration::from_secs(120))
+        .expect("the lab's run ended without waiting for a person");
+    assert_eq!(
+        count(&records, |p| matches!(p, DomainEvent::ApprovalRequested(_))),
+        0,
+        "no one is asked"
+    );
+    let observation = records
+        .events
+        .iter()
+        .find_map(|e| match &e.payload {
+            DomainEvent::OperationCompleted(completed) => match &completed.observation {
+                oath_core::event::ContentRef::Inline { text, .. } if text.contains("lab=") => {
+                    Some(text.clone())
+                }
+                _ => None,
+            },
+            _ => None,
+        })
+        .expect("the execution completed");
+    assert!(
+        observation.contains("lab=\"ApprovalRequired\""),
+        "{observation}"
+    );
+}

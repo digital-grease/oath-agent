@@ -24,6 +24,7 @@ mod eval_live;
 mod eval_metrics;
 mod eval_mining;
 mod eval_proposals;
+mod execution_waits;
 mod extension_tools;
 mod harness_experiments;
 mod harness_policy;

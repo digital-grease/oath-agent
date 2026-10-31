@@ -150,8 +150,8 @@ async def call(tool, /, **arguments):
 
     Needs `integration.mcp.read`, or `.write` for a tool its integration
     classes as writing, which the host asks the person about unless they
-    have answered for it, and so raises `ApprovalRequired` without a
-    standing answer. Returns `ToolResult`, its server's words. Raises
+    have answered for it, and then waits for the answer. Returns
+    `ToolResult`, its server's words. Raises
     `NotFound` for a tool not selected for the task (select it with `use`),
     `InvalidArguments` for arguments its schema refuses, `CapabilityDenied`,
     or `HostError` for the tool's own failure.

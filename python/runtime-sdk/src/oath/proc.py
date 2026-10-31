@@ -70,8 +70,10 @@ async def run(argv, cwd=None, timeout_ms=None, grants=None, env_refs=None):
     declared with destinations puts a stand-in there, which the host swaps
     for the credential in requests to those destinations alone. The kernel
     itself never holds either.
-    May ask the person; raises `oath.CapabilityDenied` when refused and
-    `oath.InvalidArguments` for a grant or reference out of bounds."""
+    May ask the person, and then waits for the answer, the time waited not
+    counted against the execution's timeout; raises `oath.CapabilityDenied`
+    when refused or denied and `oath.InvalidArguments` for a grant or
+    reference out of bounds."""
     arguments = {"argv": list(argv), "cwd": cwd, "timeout_ms": timeout_ms}
     arguments.update(_elevation(grants, env_refs))
     fields = await _channel.call("proc", "run", arguments)

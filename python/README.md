@@ -16,7 +16,12 @@ record (`_records.py`), a `RunResult` or `ProcessHandle` from `proc`, or the
 value as a dict from `fs` and `artifacts`. A skill export's answer is the
 export's own value, and names none. A value that names nothing where a call
 wants an identity, or that JSON cannot write, raises `InvalidArguments` before
-anything is sent. `handles.py` holds the handles a saved namespace keeps by
+anything is sent. A call that needs a person's approval asks them and waits for
+the answer inside the execution, the time waited not counted against its
+timeout, and raises `CapabilityDenied` if they say no; `ApprovalRequired` is
+raised only where no one can be asked, in an evaluation lab and from a skill's
+runner. A join and `ProcessHandle.wait()` wait inside the execution too,
+counted against it. `handles.py` holds the handles a saved namespace keeps by
 identity, `ArtifactRef`, `ProcessHandle`, `MemoryRef`, `AgentHandle`, `TaskRef`
 and `ChangeSetRef`, which the host validates before a restore.
 

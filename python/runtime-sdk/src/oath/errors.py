@@ -18,8 +18,12 @@ class CapabilityDenied(OathError):
 
 
 class ApprovalRequired(OathError):
-    """The call needs a person's approval, which a Python call cannot wait for
-    in this build: ask for it through a direct tool, then try again."""
+    """The call needs a person's approval and cannot wait for it here: on a
+    host with no person to ask, an evaluation lab's, or from an executable
+    skill's runner. Everywhere else a call that needs an approval asks the
+    person and waits for the answer inside its execution, and raises
+    `CapabilityDenied` if they deny it
+(item 3)."""
 
     kind = "approval_required"
 

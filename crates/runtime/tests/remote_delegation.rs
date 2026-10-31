@@ -285,6 +285,37 @@ impl Lab {
         self.runtime_curating(turns, max_external_calls, None)
     }
 
+    /// A runtime that also runs Python, in the managed runtime every test
+    /// shares.
+    fn runtime_with_python(&self, turns: &[Value]) -> InProcessSessionRuntime {
+        let data = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("oath-python");
+        oath_runtime::python::install(&data)
+            .expect("the managed Python runtime provisions (needs uv, and the network once)");
+        let config = RuntimeConfig::new(
+            self.dir.path().join("workspace"),
+            ModelSource::Scripted {
+                script: json!({ "turns": turns }).to_string(),
+            },
+        )
+        .granting(tool_capabilities())
+        .unwrap()
+        .with_state_dir(self.dir.path().join("state"))
+        .with_extension_directories(ExtensionDirectories {
+            system: None,
+            user: Some(self.dir.path().join("config")),
+            project: false,
+        })
+        .with_python(data);
+        InProcessSessionRuntime::new(
+            Arc::clone(&self.db),
+            Arc::clone(&self.writer),
+            Arc::clone(&self.artifacts),
+            self.clock.clone(),
+            config,
+        )
+        .unwrap()
+    }
+
     /// A runtime whose memory a model curator also curates, answering
     /// `curator` in turn, when it is given.
     fn runtime_curating(
@@ -1325,5 +1356,190 @@ async fn reading_a_remote_result_back_never_makes_it_a_tools_observation() {
                 && edge.authority != EvidenceAuthority::ExternalAgentAssertion
         }),
         "{evidence:?}"
+    );
+}
+
+// A delegation from Python is asked about as the model's is, the code waiting
+// inside its execution for the person's answer; and a join from Python of the
+// remote task it made waits there while the host follows the task, by asking,
+// until it ends, and reads back the remote agent's assertion. The turn never
+// waits.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_delegation_and_a_join_from_python_wait_inside_the_execution_while_the_task_is_followed()
+{
+    let agent = Agent::start(Box::new(|request: &Received| match request.method() {
+        "card" => card(port_of(request), false),
+        "SendMessage" => rpc(request, json!({"task": task_in("TASK_STATE_SUBMITTED")})),
+        "GetTask" => rpc(request, completed()),
+        _ => Answer::Hang,
+    }))
+    .await;
+    let lab = Lab::new(&agent);
+    let code = "import json, oath\n\
+                from oath import agents\n\
+                task = await agents.delegate_remote('reviewer', 'review the parser change')\n\
+                joined = await agents.join(remote_tasks=[task])\n\
+                print('r=' + json.dumps([[r.status for r in joined], joined.results[0].authority, \
+                joined.still_running['remote_task_ids']]))\n";
+    let rt = lab.runtime_with_python(&[
+        call(
+            "python.execute",
+            json!({ "code": code, "timeout_ms": 60_000 }),
+        ),
+        text("reviewed"),
+    ]);
+    lab.enable_reviewer(&rt).await;
+    let session_id = rt.create_session("review").await.unwrap();
+    // The person, beside the execution, answers for the session.
+    let answering = {
+        let db = Arc::clone(&lab.db);
+        let writer = Arc::clone(&lab.writer);
+        let clock: Arc<dyn Clock> = lab.clock.clone();
+        std::thread::spawn(move || {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(180);
+            let question = loop {
+                if let Some(question) =
+                    approval::list_pending_for_session(&db.reader().unwrap(), session_id)
+                        .unwrap()
+                        .pop()
+                {
+                    break question;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "no question was asked"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            };
+            ApprovalDesk::new(db, writer, clock)
+                .resolve(question.id, ApprovalResolution::AllowedSession, LOCAL_USER)
+                .unwrap();
+            question.capability.to_string()
+        })
+    };
+    let outcome = rt
+        .prompt(session_id, "review it", Cancellation::new())
+        .await
+        .unwrap();
+    rt.shutdown().await;
+    assert_eq!(
+        answering.join().unwrap(),
+        "integration.a2a.delegate",
+        "asked about, as the model's delegation is"
+    );
+    assert_eq!(outcome.outcome, LoopOutcome::TurnComplete, "{outcome:?}");
+    let executed = lab.observed(session_id, "python.execute");
+    assert!(executed[0].0, "{executed:?}");
+    let said = executed[0]
+        .1
+        .lines()
+        .find_map(|line| line.strip_prefix("r="))
+        .unwrap_or_else(|| panic!("{executed:?}"));
+    assert_eq!(
+        serde_json::from_str::<Value>(said).unwrap(),
+        json!([["COMPLETED"], "EXTERNAL_AGENT_ASSERTION", []])
+    );
+    assert!(!agent.calls("GetTask").is_empty(), "followed by asking");
+    assert!(
+        !lab.events(session_id)
+            .iter()
+            .any(|e| e.event_type.as_str() == "turn.waiting"),
+        "the turn never waited"
+    );
+}
+
+// A join from Python returns once what it names has ended, the remote task it
+// does not name still followed by no one until the turn's own join: the loop
+// that ran the children for it stops following and starting work as soon as the
+// join has what it waits for, rather than holding the code until all of the
+// session's work is done.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_join_from_python_returns_once_its_child_ends_while_a_remote_task_it_does_not_name_runs_on()
+ {
+    let sent_at: Arc<Mutex<Option<std::time::Instant>>> = Arc::new(Mutex::new(None));
+    let sent = Arc::clone(&sent_at);
+    let agent = Agent::start(Box::new(move |request: &Received| match request.method() {
+        "card" => card(port_of(request), false),
+        "SendMessage" => {
+            *sent.lock().unwrap() = Some(std::time::Instant::now());
+            rpc(request, json!({"task": task_in("TASK_STATE_WORKING")}))
+        }
+        // Working for fifteen seconds, then done.
+        "GetTask" => {
+            let done = sent
+                .lock()
+                .unwrap()
+                .is_some_and(|at| at.elapsed() > std::time::Duration::from_secs(15));
+            if done {
+                rpc(request, completed())
+            } else {
+                rpc(request, task_in("TASK_STATE_WORKING"))
+            }
+        }
+        _ => Answer::Hang,
+    }))
+    .await;
+    let lab = Lab::new(&agent);
+    let code = "import json, time, oath\n\
+                from oath import agents\n\
+                await agents.delegate_remote('reviewer', 'review the parser change')\n\
+                child = await agents.delegate('find where add is defined', 'explorer', \
+                budget={'max_calls': 2})\n\
+                began = time.monotonic()\n\
+                joined = await agents.join(child)\n\
+                print('r=' + json.dumps([len(joined.results), time.monotonic() - began < 10]))\n";
+    let rt = lab.runtime_with_python(&[
+        call(
+            "python.execute",
+            json!({ "code": code, "timeout_ms": 60_000 }),
+        ),
+        text("nothing to add"),
+        text("joined the child"),
+        text("reviewed"),
+        text("reviewed"),
+    ]);
+    lab.enable_reviewer(&rt).await;
+    let session_id = rt.create_session("review").await.unwrap();
+    let answering = {
+        let db = Arc::clone(&lab.db);
+        let writer = Arc::clone(&lab.writer);
+        let clock: Arc<dyn Clock> = lab.clock.clone();
+        std::thread::spawn(move || {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(180);
+            let question = loop {
+                if let Some(question) =
+                    approval::list_pending_for_session(&db.reader().unwrap(), session_id)
+                        .unwrap()
+                        .pop()
+                {
+                    break question;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "no question was asked"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            };
+            ApprovalDesk::new(db, writer, clock)
+                .resolve(question.id, ApprovalResolution::AllowedSession, LOCAL_USER)
+                .unwrap();
+        })
+    };
+    rt.prompt(session_id, "review it", Cancellation::new())
+        .await
+        .unwrap();
+    rt.shutdown().await;
+    answering.join().unwrap();
+    let executed = lab.observed(session_id, "python.execute");
+    assert!(executed[0].0, "{executed:?}");
+    let said = executed[0]
+        .1
+        .lines()
+        .find_map(|line| line.strip_prefix("r="))
+        .unwrap_or_else(|| panic!("{executed:?}"));
+    assert_eq!(
+        serde_json::from_str::<Value>(said).unwrap(),
+        json!([1, true]),
+        "the join returned with its child, not once the remote task ended"
     );
 }

@@ -6,11 +6,12 @@
 //! scripted model; a client on the socket that asks and attaches as an
 //! editor or the shell does; and the store, opened beside the daemon's, for
 //! the records no client is shown. The runtime's acceptance
-//! (`crates/runtime/tests/sdk_acceptance.rs`) holds the other criteria and
-//! lists those that wait on s: the model's sight of a display beyond its line.
-//! The restart through `oath python restart` is
-//! `apps/cli/tests/kernel_restart_commands.rs`', over a daemon and on a
-//! command-line host; a display in the shell is `apps/tui/src/render.rs`'
+//! (`crates/runtime/tests/sdk_acceptance.rs`) holds the other criteria,
+//! names where wait for a person is tested, a daemon's among them
+//! (`apps/cli/tests/execution_waits.rs`), and lists those that wait on s: the
+//! model's sight of a display beyond its line. The restart through `oath python
+//! restart` is `apps/cli/tests/kernel_restart_commands.rs`', over a daemon and
+//! on a command-line host; a display in the shell is `apps/tui/src/render.rs`'
 //! `a_display_reads_as_its_representations_and_its_text_form`, and in an editor
 //! `apps/cli/tests/acp.rs`'
 //! `an_editor_sees_an_image_display_as_an_image_and_html_as_a_link`.

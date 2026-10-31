@@ -795,6 +795,37 @@ impl Lab {
         (started, printed, observation.clone())
     }
 
+    /// The execution `operation_id`'s start, and what its code printed as
+    /// a probe's result and in all, when it completed.
+    pub(crate) fn execution_of(
+        &self,
+        session_id: SessionId,
+        operation_id: OperationId,
+    ) -> (EventEnvelope, Value, String) {
+        let events = self.events(session_id);
+        let started = events
+            .iter()
+            .find(|e| {
+                matches!(&e.payload, DomainEvent::OperationStarted(s) if s.operation_id == operation_id)
+            })
+            .expect("the execution started")
+            .clone();
+        let observation = events
+            .iter()
+            .find_map(|e| match &e.payload {
+                DomainEvent::OperationCompleted(c) if c.operation_id == operation_id => {
+                    Some(inline(&c.observation))
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("execution {operation_id} completed"));
+        let printed = observation
+            .lines()
+            .find(|line| line.starts_with("{\"ok\""))
+            .map_or(Value::Null, |line| serde_json::from_str(line).unwrap());
+        (started, printed, observation)
+    }
+
     /// The operation a call of `tool` became, after `after`, caused by
     /// `cause` when it is given: the model's call has its turn's events
     /// before it, and code's its execution's start.
@@ -1113,7 +1144,7 @@ pub(crate) fn learned_names(host: Host) -> Names {
 /// Code that calls `service.method` with `arguments` through the channel
 /// every module uses, and prints what came back: whether it succeeded, the
 /// operation it names, its keys, or the error's kind and message.
-fn probe(service: &str, method: &str, arguments: &Value) -> String {
+pub(crate) fn probe(service: &str, method: &str, arguments: &Value) -> String {
     let arguments = serde_json::to_string(&arguments.to_string()).unwrap();
     format!(
         "import json\n\
@@ -1472,6 +1503,10 @@ parity! {
     proc_status_of_no_process_is_refused_as_process_status_is:
         "proc"."status" is "process.status",
         |_| json!({"process_id": unknown::<oath_core::ids::ProcessId>()}),
+        Expect::Fails("not_found"), Shown::Same;
+    proc_wait_for_no_process_is_refused_as_process_wait_is:
+        "proc"."wait" is "process.wait",
+        |_| json!({"process_ids": [unknown::<oath_core::ids::ProcessId>()]}),
         Expect::Fails("not_found"), Shown::Same;
     artifacts_read_of_no_artifact_of_this_session_is_refused_as_artifact_read_is:
         "artifacts"."read" is "artifact.read",
@@ -1888,12 +1923,12 @@ fn a_call_from_python_is_refused_exactly_when_its_direct_tool_is() {
     }
 }
 
-// (unanswered, so as built): a call that needs a person's approval reaches the
-// same decision from Python as from the model, for the same capability; the
-// model's turn waits on the question, and code is told `approval_required` and
-// no question is raised behind the model's back.
+// A call that needs a person's approval reaches the same decision from Python
+// as from the model, the same question about the same capability; the model's
+// turn waits on it, and code waits inside its execution, the turn running, and
+// is told the person's answer, here a refusal.
 #[test]
-fn a_call_that_needs_approval_is_decided_alike_and_only_the_model_asks() {
+fn a_call_that_needs_approval_asks_alike_and_code_waits_inside_its_execution() {
     let direct = Lab::new();
     let code = Lab::new();
     let seeded = direct.seed();
@@ -1908,36 +1943,60 @@ fn a_call_that_needs_approval_is_decided_alike_and_only_the_model_asks() {
         tool_capabilities(),
     );
     assert_eq!(waited, LoopOutcome::Waiting);
-    let asked: Vec<String> = direct
-        .events(seeded.session_id)
-        .into_iter()
-        .filter(|e| e.event_type.as_str() == "approval.requested")
-        .map(|e| serde_json::to_string(&e.payload).unwrap())
-        .collect();
-    assert_eq!(asked.len(), 1);
-    assert!(asked[0].contains("filesystem.read"), "{asked:?}");
+    let asked = |lab: &Lab| -> Vec<String> {
+        lab.events(seeded.session_id)
+            .into_iter()
+            .filter_map(|e| match e.payload {
+                DomainEvent::ApprovalRequested(r) => Some(r.capability.to_string()),
+                _ => None,
+            })
+            .collect()
+    };
+    assert_eq!(asked(&direct), ["filesystem.read"]);
 
+    // The person, beside the execution, says no.
+    let answering = {
+        let db = Arc::clone(&code.db);
+        let writer = Arc::clone(&code.writer);
+        let clock: Arc<dyn Clock> = code.clock.clone();
+        let session_id = seeded.session_id;
+        std::thread::spawn(move || {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(180);
+            let question = loop {
+                if let Some(question) = oath_store::repository::approval::list_pending_for_session(
+                    &db.reader().unwrap(),
+                    session_id,
+                )
+                .unwrap()
+                .pop()
+                {
+                    break question;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "no question was asked"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            };
+            oath_execution::ApprovalDesk::new(db, writer, clock)
+                .resolve(
+                    question.id,
+                    oath_core::capability::ApprovalResolution::Denied,
+                    LOCAL_USER,
+                )
+                .unwrap();
+        })
+    };
     let finished = code.turn(
         &seeded,
         &[python(&probe("fs", "read", &arguments)), text("done")],
         tool_capabilities(),
     );
-    assert_eq!(finished, LoopOutcome::TurnComplete, "nothing waits");
+    answering.join().unwrap();
+    assert_eq!(finished, LoopOutcome::TurnComplete, "the turn never waits");
+    assert_eq!(asked(&code), ["filesystem.read"], "the same question");
     let (started, result, _) = code.execution(seeded.session_id);
-    assert_eq!(result["kind"], "approval_required", "{result}");
-    assert!(
-        result["message"]
-            .as_str()
-            .unwrap()
-            .contains("filesystem.read"),
-        "the same capability: {result}"
-    );
-    let events = code.events(seeded.session_id);
-    assert!(
-        !events
-            .iter()
-            .any(|e| e.event_type.as_str() == "approval.requested")
-    );
+    assert_eq!(result["kind"], "denied", "{result}");
     let ours = code.decided(
         seeded.session_id,
         code.call_of(

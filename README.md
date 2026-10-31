@@ -124,7 +124,11 @@ What works today:
   kept as artifacts, recorded as each display is made and shown to clients: an
   editor sees an image in the tool call, the shell a line with the display's
   text form, the model a line per display, and `artifact.get` reads any
-  artifact's bytes in bounded slices;
+  artifact's bytes in bounded slices; and a call from Python that needs a
+  person's approval asks them and waits for the answer inside its execution,
+  the time not counted against its timeout, while a command-line host says it
+  waits and how to answer from another terminal, and a join from Python and
+  `ProcessHandle.wait()` wait there too, the children running meanwhile;
 - native memory: a person remembers, corrects, pins and forgets by command or
   by saying "remember" in chat, and is asked where a memory applies when they
   do not say; what an agent proposes is its inference, kept as a shadow item

@@ -252,6 +252,7 @@ pub mod situation;
 pub mod skills;
 pub mod tools;
 pub mod turn;
+pub mod waits;
 pub mod working_memory;
 pub mod workspaces;
 

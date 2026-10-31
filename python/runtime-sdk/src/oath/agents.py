@@ -17,10 +17,11 @@ is: a child is admitted with the same attenuation, within the session's
 bound on children running at once, its budget allocated from this agent's, and
 never reached but by its parent (invariant 8). A child's result is its
 inference, and a remote agent's its assertion, never this host's evidence. A
-child runs while its parent waits, so in this build a join from code whose
-children still run raises `Unsupported`; the host joins them when the turn
-would end, as it joins any. Where this agent cannot delegate, each function
-raises `Unsupported`.
+child runs while its parent waits, and a join from code is its parent waiting:
+the children run, and remote tasks are followed, while the join waits inside
+the execution, counted against its timeout. A call that asks the person waits
+for the answer, which is not counted. Where this agent cannot delegate, each
+function raises `Unsupported`.
 """
 
 from . import _channel
@@ -213,10 +214,12 @@ async def join(*agents, remote_tasks=None):
     with its message, which is then read; the execution's result tells the
     model what the code read.
 
-    Needs `agents.spawn`; never asks the person. Returns `Joined`. In this
-    build, a join whose children or remote tasks still run raises
-    `Unsupported`. Raises `InvalidArguments` for one that is not this
-    agent's, `CapabilityDenied`, or `Unsupported` where it has none.
+    Needs `agents.spawn`; never asks the person. Waits inside the execution
+    while the children run and the remote tasks are followed, until each
+    named has ended or one's message ends it early, counted against the
+    execution's timeout; returns `Joined`. Raises `InvalidArguments` for
+    one that is not this agent's, `CapabilityDenied`, `Unsupported` where
+    it has none, or `HostError` when the execution ends first.
     """
     fields = await _channel.call(
         "agents",
@@ -271,9 +274,9 @@ async def message(
     delegation is.
 
     Needs `agents.message`, or for a remote task `integration.a2a.delegate`,
-    which may ask the person and so raises `ApprovalRequired` without a
-    standing answer. Returns `Sent`. Raises `InvalidArguments`,
-    `CapabilityDenied` or `Unsupported`.
+    which may ask the person, and then waits for the answer. Returns
+    `Sent`. Raises `InvalidArguments`, `CapabilityDenied` (refused, or
+    denied by the person) or `Unsupported`.
     """
     return Sent(
         await _channel.call(
@@ -308,10 +311,10 @@ async def delegate_remote(
     and nothing else.
 
     Needs `integration.a2a.delegate`, which asks the person unless they have
-    answered for it, and so raises `ApprovalRequired` without a standing
-    answer. Returns a `RemoteTask`, whose words are the remote agent's
-    assertion. Raises `InvalidArguments`, `CapabilityDenied`, or
-    `Unsupported` where no remote agent takes part.
+    answered for it, and then waits for the answer. Returns a `RemoteTask`,
+    whose words are the remote agent's assertion. Raises
+    `InvalidArguments`, `CapabilityDenied` (refused, or denied by the
+    person), or `Unsupported` where no remote agent takes part.
     """
     return RemoteTask(
         await _channel.call(

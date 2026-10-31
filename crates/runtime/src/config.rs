@@ -222,6 +222,11 @@ pub struct RuntimeConfig {
     /// fall outside any turn and so outside the bound a case's cost is held.
     /// The rules curate there alone.
     pub(crate) model_curator: bool,
+    /// Whether a person may be asked for an approval a call from an
+    /// execution's code needs, the call waiting inside its execution for
+    /// the answer: true but in an evaluation lab, which has no person, and
+    /// where such a call raises `approval_required` at once.
+    pub(crate) asks_a_person: bool,
     /// What mining found, for the eval agent's `history.mine`; set only by
     /// the host's mining lab.
     pub(crate) mining: Option<std::sync::Arc<crate::eval::mining::MiningSource>>,
@@ -285,8 +290,18 @@ impl RuntimeConfig {
             harness: oath_core::harness::HarnessPolicy::BUILTIN,
             root_profile: crate::profiles::ROOT.to_owned(),
             model_curator: true,
+            asks_a_person: true,
             mining: None,
         }
+    }
+
+    /// A host with no person to ask, an evaluation lab's: a call from an
+    /// execution's code that needs an approval raises `approval_required` at
+    /// once rather than waiting for an answer no one would give.
+    #[must_use]
+    pub(crate) const fn without_a_person(mut self) -> Self {
+        self.asks_a_person = false;
+        self
     }
 
     /// The configuration of the host's proposer: its session's root made from

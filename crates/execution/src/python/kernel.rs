@@ -157,6 +157,100 @@ pub struct Restored {
     pub failure: Option<String>,
 }
 
+/// How long an execution's calls have waited for a person, and whether one
+/// waits now: time spent waiting for a person's answer is added to the
+/// execution's deadline, and nothing else is.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PersonWaits {
+    /// When the wait now under way began, if one is.
+    pub since: Option<tokio::time::Instant>,
+    /// The waits that have ended, in all.
+    pub waited: Duration,
+}
+
+/// The clock a handler keeps of its waits for a person, which an execution
+/// reads to move its deadline ([`HostCallHandler::person_waits`]).
+#[derive(Debug)]
+pub struct PersonClock(tokio::sync::watch::Sender<PersonWaits>);
+
+impl Default for PersonClock {
+    fn default() -> Self {
+        Self(tokio::sync::watch::Sender::new(PersonWaits::default()))
+    }
+}
+
+impl PersonClock {
+    /// A clock that has counted nothing.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// A wait for a person begins. A second begin while one is under way
+    /// changes nothing.
+    pub fn begin(&self) {
+        self.0.send_modify(|waits| {
+            if waits.since.is_none() {
+                waits.since = Some(tokio::time::Instant::now());
+            }
+        });
+    }
+
+    /// The wait under way, if one is, ends, and its time is counted.
+    pub fn end(&self) {
+        self.0.send_modify(|waits| {
+            if let Some(since) = waits.since.take() {
+                waits.waited += since.elapsed();
+            }
+        });
+    }
+
+    /// What it has counted.
+    #[must_use]
+    pub fn read(&self) -> PersonWaits {
+        *self.0.borrow()
+    }
+
+    /// A receiver an execution watches.
+    #[must_use]
+    pub fn watch(&self) -> tokio::sync::watch::Receiver<PersonWaits> {
+        self.0.subscribe()
+    }
+}
+
+/// Wait until an execution's time, `timeout` from `started`, runs out, its
+/// time waiting for a person not counted: while a wait is under way the
+/// deadline does not pass, and once it ends the deadline has moved by its
+/// length. Without a clock, `started + timeout` alone.
+async fn time_runs_out(
+    deadline: tokio::time::Instant,
+    person: &mut Option<tokio::sync::watch::Receiver<PersonWaits>>,
+) {
+    let Some(person) = person.as_mut() else {
+        tokio::time::sleep_until(deadline).await;
+        return;
+    };
+    loop {
+        let waits = *person.borrow_and_update();
+        if waits.since.is_some() {
+            // A person is being waited for: no time runs out meanwhile.
+            if person.changed().await.is_err() {
+                std::future::pending::<()>().await;
+            }
+            continue;
+        }
+        tokio::select! {
+            () = tokio::time::sleep_until(deadline + waits.waited) => return,
+            changed = person.changed() => {
+                if changed.is_err() {
+                    tokio::time::sleep_until(deadline + waits.waited).await;
+                    return;
+                }
+            }
+        }
+    }
+}
+
 /// What answers the host calls an execution makes.
 ///
 /// The kernel's identity is the handler's, set by whoever made it: nothing
@@ -164,8 +258,10 @@ pub struct Restored {
 #[async_trait::async_trait]
 pub trait HostCallHandler: Send {
     /// Answer one call. `stop` becomes `true` when the execution's time runs
-    /// out or it is cancelled: the handler ends what it started, as a direct
-    /// tool's call does, and still answers, so what it did is recorded.
+    /// out, it is cancelled, its kernel is restarted, or its kernel's
+    /// process ends while the call runs: the handler ends what it started, as
+    /// a direct tool's call does, withdraws a question it waits on, and
+    /// still answers, so what it did is recorded.
     async fn call(
         &mut self,
         service: &str,
@@ -190,6 +286,14 @@ pub trait HostCallHandler: Send {
     ) -> Result<Vec<oath_core::kernel::DisplayRepresentation>, String> {
         let _ = display;
         Err("this host keeps no displays".to_owned())
+    }
+
+    /// The clock of this handler's waits for a person, whose time an
+    /// execution does not count against its timeout. By default none: a handler
+    /// that never waits for a person, a skill's runner's or a test's, is held
+    /// to its timeout as it always was.
+    fn person_waits(&self) -> Option<tokio::sync::watch::Receiver<PersonWaits>> {
+        None
     }
 }
 
@@ -343,10 +447,11 @@ impl Kernel {
         // and each kept as it is whole.
         let mut assembly = Assembly::new(execution_id);
         let deadline = tokio::time::Instant::now() + timeout;
+        // The handler's waits for a person, which move the deadline.
+        let mut person = handler.person_waits();
         let mut grace_until: Option<tokio::time::Instant> = None;
         let mut restart = self.restart.subscribe();
         loop {
-            let limit = grace_until.unwrap_or(deadline);
             let cancelled = async {
                 match cancel.as_mut() {
                     Some(cancel) if grace_until.is_none() => {
@@ -362,9 +467,15 @@ impl Kernel {
                     std::future::pending::<()>().await;
                 }
             };
+            let limit = async {
+                match grace_until {
+                    Some(grace) => tokio::time::sleep_until(grace).await,
+                    None => time_runs_out(deadline, &mut person).await,
+                }
+            };
             let frame = tokio::select! {
                 frame = reader.read() => frame?,
-                () = tokio::time::sleep_until(limit) => {
+                () = limit => {
                     if grace_until.is_some() {
                         return Err(KernelError::Unresponsive);
                     }
@@ -459,8 +570,14 @@ impl Kernel {
                         // The call runs inside the execution's time: past it,
                         // on a cancellation, or on a person's restart, it is
                         // told to stop, and still awaited, so its operation is
-                        // recorded whole.
-                        loop {
+                        // recorded whole. Time it spends waiting for a person
+                        // is not counted. And when the kernel's process ends
+                        // while the call runs, nothing more is done for an
+                        // execution no one will hear from: the call is told to
+                        // stop, a question it waits on withdrawn, and the
+                        // execution ends lost, its outcome unknown.
+                        let mut lost = false;
+                        let answer = loop {
                             let cancelled = async {
                                 match cancel.as_mut() {
                                     Some(cancel) if !*stop_tx.borrow() => {
@@ -477,10 +594,20 @@ impl Kernel {
                                     std::future::pending::<()>().await;
                                 }
                             };
+                            let ended = async {
+                                if lost {
+                                    std::future::pending::<()>().await;
+                                }
+                                let _ = self.control.ended().await;
+                            };
                             tokio::select! {
                                 answer = &mut call => break answer,
-                                () = tokio::time::sleep_until(deadline), if !stopping => {
+                                () = time_runs_out(deadline, &mut person), if !stopping => {
                                     execution.interrupted = Some(Interrupted::Timeout);
+                                    let _ = stop_tx.send(true);
+                                }
+                                () = ended, if !lost => {
+                                    lost = true;
                                     let _ = stop_tx.send(true);
                                 }
                                 () = cancelled, if !stopping => {
@@ -492,7 +619,13 @@ impl Kernel {
                                     let _ = stop_tx.send(true);
                                 }
                             }
+                        };
+                        // Its kernel is gone: no one reads the answer, and
+                        // the execution's outcome is lost with it.
+                        if lost {
+                            return Err(KernelError::Channel(ChannelError::Closed));
                         }
+                        answer
                     };
                     self.reply(call_id, answer).await?;
                     // Time ran out, or the turn or the kernel was ended, while

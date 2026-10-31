@@ -759,6 +759,9 @@ pub struct InProcessSessionRuntime {
     /// What resolves a live deployment's credential, kept for a probe, which
     /// builds an adapter of its own.
     resolver: Arc<dyn oath_inference::credential::CredentialResolver>,
+    /// How a call from an execution's code waits inside its execution, and
+    /// who hears of each question it waits on.
+    waits: crate::waits::ExecutionWaits,
 }
 
 /// The children a host is running now, by agent.
@@ -993,6 +996,11 @@ impl InProcessSessionRuntime {
         let estimator = self.estimator();
         let catalog = self.catalog_for(identity)?;
         let approvals = self.approval_desk();
+        // What runs its children while its execution waits in a join.
+        let children = ExecutionChildren {
+            runtime: self,
+            identity: *identity,
+        };
         // The pass after the turn stops when the turn's work is cancelled.
         let after = cancellation.clone();
         let runner = TurnRunner {
@@ -1015,6 +1023,8 @@ impl InProcessSessionRuntime {
             model_slots: &self.model_slots,
             retry_timing: self.config.retry_timing,
             pause: None,
+            waits: &self.waits,
+            children: Some(&children),
         };
         let outcome = runner
             .run(&handle, task, state, instruction, trigger)
@@ -1447,10 +1457,18 @@ impl InProcessSessionRuntime {
     /// turn runs, and they go on when it waits again; a parent's turn that
     /// ends instead takes its children with it. Returns whether any child
     /// moved and the root's outcome, if it was woken.
+    ///
+    /// While the root's execution waits in a join from its code
+    /// ([`Parent::Executing`]), they run the same way until what the join waits
+    /// for has come or the execution is ending; then no child starts or
+    /// resumes, no remote task is followed further, and each child running
+    /// finishes its turn, so none is left in the middle of one when the code
+    /// goes on.
     async fn run_children(
         &self,
         identity: &SessionIdentity,
         cancellation: &Cancellation,
+        parent: Parent<'_>,
     ) -> RuntimeResult<(bool, Option<TurnOutcome>)> {
         use futures_util::stream::{FuturesUnordered, StreamExt as _};
         type Running<'r> = std::pin::Pin<
@@ -1474,6 +1492,12 @@ impl InProcessSessionRuntime {
         // that its session was paused.
         let mut pauses = self.pauses.subscribe();
         pauses.mark_unchanged();
+        // Where the parent is: its turn waiting, or its execution's code
+        // waiting in a join, which says when it has what it waits for.
+        let (mut stop, done) = match parent {
+            Parent::Waiting => (None, None),
+            Parent::Executing { stop, done } => (Some(stop), Some(done)),
+        };
         let mut active: Vec<AgentId> = Vec::new();
         let mut running: FuturesUnordered<Running<'_>> = FuturesUnordered::new();
         let mut moved = false;
@@ -1525,7 +1549,15 @@ impl InProcessSessionRuntime {
             // leaving the remote tasks it follows to be followed again when the
             // session is resumed.
             let paused = self.session_status(identity.session_id)? == SessionStatus::Paused;
-            while !paused && running.len() < slots {
+            // The execution's join has what it waits for, or the execution
+            // is ending: what runs finishes its turn, and nothing more
+            // starts.
+            let draining = done.is_some_and(|done| done());
+            if draining {
+                following.clear();
+                followed.clear();
+            }
+            while !paused && !draining && running.len() < slots {
                 let taken: Vec<AgentId> = active.iter().chain(&gave_up).copied().collect();
                 let Some(next) = self.next_child(identity, &taken)? else {
                     break;
@@ -1553,7 +1585,7 @@ impl InProcessSessionRuntime {
                 };
                 running.push(future);
             }
-            if let Some(extensions) = self.extensions.as_ref().filter(|_| !paused) {
+            if let Some(extensions) = self.extensions.as_ref().filter(|_| !paused && !draining) {
                 for remote in extensions.open_remote_tasks(identity.session_id)? {
                     if followed.contains(&remote.id) || stopped_following.contains(&remote.id) {
                         continue;
@@ -1569,7 +1601,7 @@ impl InProcessSessionRuntime {
                     }));
                 }
             }
-            if running.is_empty() && (following.is_empty() || paused) {
+            if running.is_empty() && (following.is_empty() || paused || draining) {
                 break;
             }
             // A message is heard before another step is taken.
@@ -1577,6 +1609,8 @@ impl InProcessSessionRuntime {
                 biased;
                 Ok(()) = sent.changed() => {}
                 Ok(()) = pauses.changed() => {}
+                // The execution whose join this serves is ending.
+                Some(()) = stop_changed(&mut stop) => {}
                 Some(done) = running.next(), if !running.is_empty() => {
                     finished(done, &mut active, &mut gave_up, &mut first_failure);
                 }
@@ -1589,6 +1623,11 @@ impl InProcessSessionRuntime {
                         first_failure.get_or_insert(error);
                     }
                 }
+            }
+            // An execution's join hears a wake by `done`, and nothing here
+            // resumes its turn, which is running.
+            if done.is_some() {
+                continue;
             }
             // A child's question or block wakes its parent's join: the children
             // pause, each once its step is done, and the parent works.
@@ -1899,6 +1938,8 @@ impl InProcessSessionRuntime {
             model_slots: &self.model_slots,
             retry_timing: self.config.retry_timing,
             pause: Some(pause),
+            waits: &self.waits,
+            children: None,
         };
         let outcome = within_grace(
             runner.run(
@@ -2249,6 +2290,10 @@ impl InProcessSessionRuntime {
                 trigger_event: turn.trigger_event_id,
             };
             let catalog = self.catalog_for(identity)?;
+            let children = ExecutionChildren {
+                runtime: self,
+                identity: *identity,
+            };
             let runner = TurnRunner {
                 writer: &self.writer,
                 events: &self.events,
@@ -2269,6 +2314,8 @@ impl InProcessSessionRuntime {
                 model_slots: &self.model_slots,
                 retry_timing: self.config.retry_timing,
                 pause: None,
+                waits: &self.waits,
+                children: Some(&children),
             };
             return runner.resume(&handle, resumption).await;
         }
@@ -2313,6 +2360,8 @@ impl InProcessSessionRuntime {
             model_slots: &self.model_slots,
             retry_timing: self.config.retry_timing,
             pause,
+            waits: &self.waits,
+            children: None,
         };
         let outcome = within_grace(
             runner.resume(&scope.handle, resumption),
@@ -2355,7 +2404,9 @@ impl InProcessSessionRuntime {
         // turn resumed under a cancellation ends cancelled, and so does a
         // child run under one, so the loop ends when nothing is left waiting.
         loop {
-            let (mut moved, woken) = self.run_children(&identity, &cancellation).await?;
+            let (mut moved, woken) = self
+                .run_children(&identity, &cancellation, Parent::Waiting)
+                .await?;
             if let Some(outcome) = woken {
                 root_outcome = Some(outcome);
                 refusal = None;
@@ -2500,6 +2551,56 @@ enum NextChild {
     Resume(oath_core::session::Turn),
     /// A child admitted and not yet run.
     Start(AgentInstance),
+}
+
+/// Where a session's root is while its children run
+/// ([`InProcessSessionRuntime::run_children`]).
+enum Parent<'w> {
+    /// Its turn waits, durably, for them: a message that wakes its join
+    /// resumes it.
+    Waiting,
+    /// Its execution's code waits in a join from its code: they run until
+    /// `done` says the join has what it waits for, which counts `stop`, raised
+    /// as the execution ends, among it.
+    Executing {
+        stop: tokio::sync::watch::Receiver<bool>,
+        done: &'w (dyn Fn() -> bool + Send + Sync),
+    },
+}
+
+/// `stop`'s next change, or never without one.
+async fn stop_changed(stop: &mut Option<tokio::sync::watch::Receiver<bool>>) -> Option<()> {
+    match stop {
+        Some(stop) => stop.changed().await.ok(),
+        None => std::future::pending().await,
+    }
+}
+
+/// What runs a session's children while its root's execution waits in a
+/// join: the runtime's own [`InProcessSessionRuntime::run_children`], for the
+/// root's turn alone.
+struct ExecutionChildren<'r> {
+    runtime: &'r InProcessSessionRuntime,
+    identity: SessionIdentity,
+}
+
+#[async_trait::async_trait]
+impl crate::turn::SessionChildren for ExecutionChildren<'_> {
+    async fn run_while_joined(
+        &self,
+        cancellation: &Cancellation,
+        stop: tokio::sync::watch::Receiver<bool>,
+        done: &(dyn Fn() -> bool + Send + Sync),
+    ) -> RuntimeResult<()> {
+        self.runtime
+            .run_children(
+                &self.identity,
+                cancellation,
+                Parent::Executing { stop, done },
+            )
+            .await
+            .map(|_| ())
+    }
 }
 
 /// What a child's turn runs.
@@ -2907,6 +3008,7 @@ impl InProcessSessionRuntime {
                 .map_err(oath_execution::isolation::WorkspaceError::from)
             })
             .transpose()?;
+        let config_asks_a_person = config.asks_a_person;
         let mut built = Self {
             db,
             writer,
@@ -2929,6 +3031,7 @@ impl InProcessSessionRuntime {
             messages_sent: Arc::new(tokio::sync::watch::Sender::new(0)),
             pauses: Arc::new(tokio::sync::watch::Sender::new(0)),
             resolver,
+            waits: crate::waits::ExecutionWaits::new(config_asks_a_person),
         };
         built.python = built.python_host();
         built.launch_local_servers();
@@ -3160,6 +3263,15 @@ impl InProcessSessionRuntime {
                 http,
             }),
         ))
+    }
+
+    /// How a call from an execution's code waits inside its execution, and
+    /// where a host whose person reads its terminal hears of each question
+    /// one waits on: an embedded command prints it, with the `oath approval
+    /// resolve` line that answers it from another terminal.
+    #[must_use]
+    pub const fn execution_waits(&self) -> &crate::waits::ExecutionWaits {
+        &self.waits
     }
 
     /// The host's extensions, when it reads any: shared, so finding them

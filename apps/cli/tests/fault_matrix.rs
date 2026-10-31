@@ -1900,6 +1900,83 @@ fn a_kernels_death_leaves_its_host_running_and_its_execution_unknown() {
     )));
 }
 
+/// The person's own rule asking them before any file is read, in their
+/// policy directory, as `oath` reads it.
+fn asking_to_read(lab: &Lab) {
+    let policies = lab.dir.path().join("config/oath/policies");
+    std::fs::create_dir_all(&policies).unwrap();
+    std::fs::write(
+        policies.join("ask.toml"),
+        "schema_version = 1\n[[rule]]\neffect = \"require_approval\"\n\
+         capability = \"filesystem.read\"\n",
+    )
+    .unwrap();
+}
+
+// Row: a host killed while a call from an execution's code waits for its person
+// leaves the execution `UNKNOWN`, as a lost kernel's is, its question
+// withdrawn, and the call never run; and the task continues, as recovery
+// continues any.
+#[test]
+fn a_host_killed_while_a_call_from_python_waits_for_its_person_leaves_the_execution_unknown() {
+    let lab = Lab::new();
+    with_python(&lab);
+    asking_to_read(&lab);
+    let session = lab.session();
+    lab.prompt(
+        session,
+        &[
+            python("import oath\nawait oath.fs.read('src/lib.rs')"),
+            answer("read it"),
+        ],
+        Some("sdk.waiting_for_answer"),
+    );
+    let turn = first_turn(&lab, session);
+    assert_eq!(turn.status, TurnStatus::Running, "the turn never waited");
+    let questions = || {
+        let reader = lab.db().reader().unwrap();
+        let task = session_repo::get(&reader, session)
+            .unwrap()
+            .unwrap()
+            .current_task_id
+            .unwrap();
+        oath_store::repository::approval::list_for_task(&reader, task).unwrap()
+    };
+    let asked = questions();
+    assert_eq!(asked.len(), 1, "{asked:?}");
+    assert_eq!(
+        asked[0].status,
+        oath_core::capability::ApprovalStatus::Pending,
+        "asked, and the host gone before an answer"
+    );
+    assert_eq!(
+        lab.operation("inspect.file").status,
+        OperationStatus::Requested
+    );
+
+    lab.start_a_host();
+    assert_eq!(
+        lab.operation("python.execute").status,
+        OperationStatus::Unknown
+    );
+    let read = lab.operation("inspect.file");
+    assert_eq!(read.status, OperationStatus::Cancelled);
+    assert!(
+        !lab.events().iter().any(|e| matches!(
+            &e.payload,
+            DomainEvent::OperationAuthorized(a) if a.operation_id == read.id
+        )),
+        "the call was never run"
+    );
+    assert_eq!(
+        questions()[0].status,
+        oath_core::capability::ApprovalStatus::Cancelled,
+        "its question withdrawn"
+    );
+    assert_eq!(lab.outcome(turn.id), LoopOutcome::Interrupted);
+    continues(&lab, session, turn.id);
+}
+
 /// An executable skill whose one export writes a file through the host,
 /// installed by a person as `oath extension install` installs one.
 fn with_a_skill(lab: &Lab) {

@@ -1063,27 +1063,22 @@ except ValueError as e:
     );
 }
 
-// Item 5: leaving a group's block joins its children; a child runs only while
-// its parent waits, which an execution does only, so as built the join raises
-// `Unsupported` naming it, nothing is cancelled, and the host joins the
-// children as the turn would end, as it joins any.
+// Item 5: leaving a group's block joins its children, the join waiting inside
+// the execution while they run, as a child runs while its parent waits; nothing
+// is cancelled, and `joined` holds each child's result.
 #[test]
-fn leaving_a_group_joins_its_children_which_waits_from_the_fifth_unit() {
+fn leaving_a_group_joins_its_children_inside_the_execution() {
     let servers = Servers::start();
     let lab = Lab::on(servers.host(Kind::Children));
     let seeded = lab.seed();
-    let body = r#"try:
-    async with agents.group() as g:
-        await g.delegate("read the parser", "explorer", budget={"max_calls": 2})
-    print("g=" + json.dumps("joined"))
-except oath.Unsupported as e:
-    print("g=" + json.dumps(str(e)[:200]))
+    let body = r#"async with agents.group() as g:
+    await g.delegate("read the parser", "explorer", budget={"max_calls": 2})
+print("g=" + json.dumps([len(g.joined.results), g.joined.still_running["agent_ids"]]))
 "#;
     lab.turn(
         &seeded,
         &[
             python(&code(body)),
-            text("done"),
             text("nothing to add"),
             text("done"),
             text("done"),
@@ -1091,11 +1086,7 @@ except oath.Unsupported as e:
         lab.grants(),
     );
     let (_, _, observation) = lab.execution(seeded.session_id);
-    let said = printed(&observation, "g=");
-    assert!(
-        said.as_str().unwrap().contains("fifth unit"),
-        "{observation}"
-    );
+    assert_eq!(printed(&observation, "g="), json!([1, []]), "{observation}");
     let children = lab.children_of(seeded.session_id, "explorer");
     let delegated = children.last().unwrap();
     assert_ne!(
@@ -1107,7 +1098,7 @@ except oath.Unsupported as e:
         agent::result_for_agent(&lab.db.reader().unwrap(), delegated.id)
             .unwrap()
             .is_some(),
-        "the host joined it as the turn ended"
+        "the group's join read its result"
     );
 }
 

@@ -101,10 +101,9 @@ impl SdkMethod {
 
 /// The SDK's methods, a closed list.
 ///
-/// `proc.wait`, `ProcessHandle.wait()`, is one row not here: a wait for a
-/// process that still runs holds a direct call's turn, and a call from Python
-/// waits inside its execution only from the milestone's, so until then the pair
-/// answers `unsupported` as any pair absent from the table does.
+/// `proc.wait` is `ProcessHandle.wait()`: a wait for a process that still
+/// runs, which holds a direct call's turn, waits inside its execution from
+/// code (item 2).
 pub const SDK_METHODS: &[SdkMethod] = &[
     SdkMethod::tool("fs", "read", "inspect.file"),
     SdkMethod::tool("fs", "search", "inspect.search"),
@@ -116,6 +115,7 @@ pub const SDK_METHODS: &[SdkMethod] = &[
     SdkMethod::tool("proc", "signal", "process.signal"),
     SdkMethod::tool("proc", "stop", "process.stop"),
     SdkMethod::tool("proc", "status", "process.status"),
+    SdkMethod::tool("proc", "wait", "process.wait"),
     SdkMethod::tool("artifacts", "read", "artifact.read"),
     SdkMethod::tool("artifacts", "search", "artifact.search"),
     SdkMethod::export("skills", "invoke"),
@@ -568,12 +568,14 @@ mod tests {
         assert_eq!(none, vec!["task.current"]);
     }
 
-    // `proc.wait` waits inside its execution only, so the table does not map it
-    // yet.
+    // Item 2: `ProcessHandle.wait()` is `process.wait`, which waits inside its
+    // execution.
     #[test]
-    fn a_process_wait_is_not_mapped_until_an_execution_can_wait() {
-        assert!(method("proc", "wait").is_none());
-        assert!(method("proc", "status").is_some());
+    fn a_process_wait_is_the_process_wait_tool() {
+        assert_eq!(
+            method("proc", "wait").map(|row| row.target),
+            Some(Target::Tool("process.wait"))
+        );
     }
 
     // A pair absent from the table reaches nothing.

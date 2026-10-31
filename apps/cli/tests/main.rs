@@ -11,6 +11,7 @@ mod detach_attach;
 mod doctor;
 mod egress_forwarder;
 mod eval_commands;
+mod execution_waits;
 mod harness_commands;
 mod home_folder;
 mod inherited_descriptors;

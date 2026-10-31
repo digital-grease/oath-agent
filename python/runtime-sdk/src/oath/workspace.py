@@ -30,11 +30,11 @@ async def publish(changeset_id):
     publishes.
 
     Needs `workspace.publish`, which the host asks the person about before
-    every publish unless they have answered for it, and so raises
-    `ApprovalRequired` without a standing answer. Returns `Published`.
-    Raises `InvalidArguments` for one not verified or not this agent's
-    children's, `CapabilityDenied`, or `Unsupported` where this agent
-    cannot delegate.
+    every publish unless they have answered for it, and then waits for the
+    answer, the time waited not counted against the execution's timeout.
+    Returns `Published`. Raises `InvalidArguments` for one not verified or
+    not this agent's children's, `CapabilityDenied` (refused, or denied by
+    the person), or `Unsupported` where this agent cannot delegate.
     """
     return Published(
         await _channel.call("workspace", "publish", {"changeset_id": ident(changeset_id)})

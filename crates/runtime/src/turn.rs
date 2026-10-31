@@ -251,6 +251,31 @@ pub(crate) struct TurnRunner<'a> {
     /// The gate a child passes at each step boundary, closed while its
     /// parent works after an early wake. A root's turn has none.
     pub(crate) pause: Option<&'a crate::pause::PauseGate>,
+    /// How a call from an execution's code waits inside its execution: whether
+    /// a person may be asked, and who is told of each question.
+    pub(crate) waits: &'a crate::waits::ExecutionWaits,
+    /// What runs the session's children and follows its remote tasks while
+    /// an execution's join waits for them: a root's turn has it; a child's,
+    /// which runs no Python, has none.
+    pub(crate) children: Option<&'a dyn SessionChildren>,
+}
+
+/// Runs a session's children, and follows its remote tasks, while its
+/// root's execution waits for them in a join: a child runs while its parent waits, and a
+/// parent's code waiting in a join is its parent waiting, as its turn's wait is.
+#[async_trait::async_trait]
+pub(crate) trait SessionChildren: Send + Sync {
+    /// Run them until `done` says what the join waits for has come, `stop`
+    /// is raised, or nothing more can move now, and then let each child
+    /// running finish its turn, starting none: none is left in the middle of
+    /// a turn when the parent's code goes on, so a parent's work never runs
+    /// beside its children's (`crate::agents::AgentHost::cancel_child`).
+    async fn run_while_joined(
+        &self,
+        cancellation: &Cancellation,
+        stop: tokio::sync::watch::Receiver<bool>,
+        done: &(dyn Fn() -> bool + Send + Sync),
+    ) -> RuntimeResult<()>;
 }
 
 /// State carried between iterations of one turn.
@@ -2796,8 +2821,10 @@ impl TurnRunner<'_> {
     /// does; and for an execution's call of a method, which is its tool's
     /// call made from code: the same preparation, authorization, journal and
     /// outcome, and the same handler for a harness action's. Such a call is
-    /// never held: what would hold the model's is answered to the code instead
-    /// (`origin`).
+    /// never held by its turn: what would hold the model's holds it inside its
+    /// execution instead, a question to its person, a join of what still runs,
+    /// a wait for a process, and it is prepared again once what it waited for
+    /// has come (`origin`).
     #[allow(clippy::too_many_arguments)]
     async fn authorize_and_run(
         &self,
@@ -2827,69 +2854,137 @@ impl TurnRunner<'_> {
         // recorded by the broker, naming this operation, and the operation fails
         // without ever starting; an authorization is journaled, with its grants,
         // before `operation.started`.
-        let mut prepared = match self.catalog.prepare(operation_id, &context, call) {
-            Ok(prepared) => prepared,
-            Err(refused) => {
-                // Code cannot wait for a person yet: the question is the
-                // model's to ask, and the call answers `approval_required`
-                // (which builds).
-                if let Some(asked) = &refused.approval_required
-                    && origin.can_wait()
-                {
-                    self.hold(handle, progress, operation_id, call, asked)?;
-                    return Ok(None);
+        //
+        // What would hold the model's call holds code's inside its execution: a
+        // question to its person, a join of what still runs, a wait for
+        // processes that still run. Once what it waited for has come, it is
+        // prepared again under its own operation, authorized again as a held
+        // call is when its turn resumes.
+        let prepared = loop {
+            let mut prepared = match self.catalog.prepare(operation_id, &context, call) {
+                Ok(prepared) => prepared,
+                Err(refused) => {
+                    if let Some(asked) = &refused.approval_required {
+                        if origin.can_wait() {
+                            self.hold(handle, progress, operation_id, call, asked)?;
+                            return Ok(None);
+                        }
+                        // Code waits for its person's answer inside its
+                        // execution, where there is a person to ask; a host
+                        // with none, an evaluation lab's, and a skill's
+                        // runner answer `approval_required` at once.
+                        if let Some(inside) = origin.inside()
+                            && self.waits.asks_a_person()
+                        {
+                            match self
+                                .wait_for_answer(
+                                    handle,
+                                    turn_id,
+                                    progress,
+                                    operation_id,
+                                    call,
+                                    asked,
+                                    origin,
+                                    inside,
+                                )
+                                .await?
+                            {
+                                None => continue,
+                                Some(ended) => return Ok(Some(ended)),
+                            }
+                        }
+                    }
+                    self.record_call_outcome(handle, turn_id, progress, call, &refused, origin)?;
+                    self.activate_recorded_constraints(handle, turn_id, progress)?;
+                    return Ok(Some(*refused));
                 }
-                self.record_call_outcome(handle, turn_id, progress, call, &refused, origin)?;
-                self.activate_recorded_constraints(handle, turn_id, progress)?;
-                return Ok(Some(*refused));
-            }
-        };
+            };
 
-        // A join from code is not woken again by a message an earlier join
-        // of its execution showed it.
-        if let CallOrigin::Sdk { shown, .. } = origin {
-            prepared.without_wake(shown);
-        }
-        // A join whose children have not all ended is held, as a call that
-        // needs an answer is: the turn waits for them, holding nothing, and
-        // runs the join when they have. A child's unread question or block ends
-        // it at once, without waiting.
-        if let Some(targets) = prepared.join_targets() {
-            let pending = self
-                .catalog
-                .pending_children(targets)
-                .map_err(|e| StopReason::Failed(e.to_string()))?;
-            if !pending.is_empty() && prepared.join_wake().is_empty() {
-                if !origin.can_wait() {
+            // A join from code is not woken again by a message an earlier
+            // join of its execution showed it.
+            if let CallOrigin::Sdk { shown, .. } = origin {
+                prepared.without_wake(shown);
+            }
+            // A join whose children have not all ended is held, as a call that
+            // needs an answer is: the turn waits for them, holding nothing, and
+            // runs the join when they have. A child's unread question or block
+            // ends it at once, without waiting.
+            if let Some(targets) = prepared.join_targets() {
+                let pending = self
+                    .catalog
+                    .pending_children(targets)
+                    .map_err(|e| StopReason::Failed(e.to_string()))?;
+                if !pending.is_empty() && prepared.join_wake().is_empty() {
+                    if origin.can_wait() {
+                        progress.held_joins.push((operation_id, targets.clone()));
+                        return Ok(None);
+                    }
+                    // Code waits inside its execution while the children
+                    // run and the remote tasks are followed.
+                    if let (Some(_), Some(children)) = (origin.inside(), self.children) {
+                        let targets = targets.clone();
+                        match self
+                            .join_inside(
+                                handle,
+                                turn_id,
+                                progress,
+                                operation_id,
+                                call,
+                                origin,
+                                children,
+                                &targets,
+                            )
+                            .await?
+                        {
+                            None => continue,
+                            Some(ended) => return Ok(Some(ended)),
+                        }
+                    }
                     return self
                         .cannot_wait(handle, turn_id, progress, operation_id, call, origin, {
-                            "a join from Python whose children or remote tasks still run waits \
-                             inside its execution only in a later build; join them \
-                             with a direct agents.join, or once they have ended"
+                            "a join from code that runs outside an execution, a skill's \
+                             runner's, does not wait for what still runs"
                         })
                         .map(Some);
                 }
-                progress.held_joins.push((operation_id, targets.clone()));
-                return Ok(None);
             }
-        }
-        // A wait whose processes all still run is held as a join is: the
-        // turn waits durably, holding nothing, and runs the wait once one
-        // of them has ended, when it answers with how each did. One with a
-        // process already ended answers at once.
-        if self.catalog.waits_for_processes(&prepared) {
-            if !origin.can_wait() {
+            // A wait whose processes all still run is held as a join is: the
+            // turn waits durably, holding nothing, and runs the wait once one
+            // of them has ended, when it answers with how each did. One with a
+            // process already ended answers at once.
+            if self.catalog.waits_for_processes(&prepared) {
+                if origin.can_wait() {
+                    let process_ids = prepared.waited_processes().unwrap_or_default().to_vec();
+                    progress.held_waits.push((operation_id, process_ids));
+                    return Ok(None);
+                }
+                // Code waits inside its execution until one ends (item 2).
+                if origin.inside().is_some() {
+                    match self
+                        .wait_for_processes(
+                            handle,
+                            turn_id,
+                            progress,
+                            operation_id,
+                            call,
+                            origin,
+                            &prepared,
+                        )
+                        .await?
+                    {
+                        None => continue,
+                        Some(ended) => return Ok(Some(ended)),
+                    }
+                }
                 return self
                     .cannot_wait(handle, turn_id, progress, operation_id, call, origin, {
-                        "a wait from Python for processes that still run waits inside its \
-                         execution only in a later build"
+                        "a wait from code that runs outside an execution, a skill's runner's, \
+                         does not wait for processes that still run"
                     })
                     .map(Some);
             }
-            let process_ids = prepared.waited_processes().unwrap_or_default().to_vec();
-            progress.held_waits.push((operation_id, process_ids));
-            return Ok(None);
-        }
+            break prepared;
+        };
 
         // A send to a remote agent counts against the turn's external-call
         // budget once it is authorized, before it starts; one past the limit is
@@ -3232,7 +3327,8 @@ impl TurnRunner<'_> {
         let started = progress.last_event;
         self.record_dispatch(handle, turn_id, progress, operation_id, Vec::new())?;
         let mut calls = SdkCalls::new(self, handle, turn_id, progress, budget, started, None)
-            .displaying(session.record.id, operation_id);
+            .displaying(session.record.id, operation_id)
+            .waiting_inside();
         let ran = session
             .kernel
             .execute(
@@ -3463,9 +3559,12 @@ impl TurnRunner<'_> {
     /// takes. Nothing reaches the model: the code that made the call receives
     /// the result.
     ///
-    /// A call that needs approval is not held. The execution cannot wait for a
-    /// person yet, so the call fails with `approval_required`, and the code may
-    /// ask through a direct tool.
+    /// A call that needs approval waits inside its execution for its
+    /// person's answer, where `inside` says it can and the host has a person
+    /// to ask, and runs once, under the grant the answer minted, or is refused;
+    /// otherwise it fails with `approval_required`. An "allow once" answer is
+    /// held for its operation, so its outcome's commit spends or ends it, as
+    /// for any call.
     #[allow(clippy::too_many_arguments)]
     async fn run_sdk_call(
         &self,
@@ -3477,6 +3576,7 @@ impl TurnRunner<'_> {
         call: &oath_inference::contract::ToolCall,
         stop: tokio::sync::watch::Receiver<bool>,
         shown: Vec<oath_core::ids::AgentMessageId>,
+        inside: Option<Inside>,
     ) -> Result<ToolOutcome, StopReason> {
         let operation_id =
             self.request_operation(handle, turn_id, progress, call, execution_started)?;
@@ -3488,7 +3588,11 @@ impl TurnRunner<'_> {
                 budget,
                 operation_id,
                 call,
-                &CallOrigin::Sdk { stop, shown },
+                &CallOrigin::Sdk {
+                    stop,
+                    shown,
+                    inside,
+                },
             )
             .await?;
         Ok(outcome.expect("a call from code is answered, never held"))
@@ -3513,10 +3617,11 @@ impl TurnRunner<'_> {
         }
     }
 
-    /// Answer code's call of what would hold the model's turn, a join or a
-    /// wait for what still runs, with `unsupported`, recorded as the call's
-    /// failure: an execution waits inside itself only. The model's call of the
-    /// same tool waits.
+    /// Answer a call of what would hold the model's turn with `unsupported`,
+    /// recorded as the call's failure, where the code that made it cannot
+    /// wait: a skill's runner's, which runs outside any execution, and
+    /// `python.execute` from code. An execution's code waits inside it instead;
+    /// the model's call of the same tool waits in its turn.
     #[allow(clippy::too_many_arguments)]
     fn cannot_wait(
         &self,
@@ -3539,12 +3644,8 @@ impl TurnRunner<'_> {
         Ok(refused)
     }
 
-    /// Raise an approval for a held call.
-    ///
-    /// The question names the capability the broker asked about, over the
-    /// workspace it was asked over (a child's view for what acts on its
-    /// files), and the operation it holds, so the grant an answer mints is for
-    /// exactly this.
+    /// Raise an approval for a held call, and hold it: what `turn.waiting`
+    /// names.
     fn hold(
         &self,
         handle: &SessionHandle,
@@ -3557,6 +3658,31 @@ impl TurnRunner<'_> {
             oath_core::capability::ResourceScope,
         ),
     ) -> Result<(), StopReason> {
+        let raised = self.raise_question(handle, progress, operation_id, call, asked, false)?;
+        progress.held.push((raised.id, operation_id));
+        Ok(())
+    }
+
+    /// Raise the question a call needs answered: a held call's, or one an
+    /// execution's code waits on (`from_code`), which says so.
+    ///
+    /// The question names the capability the broker asked about, over the
+    /// workspace it was asked over (a child's view for what acts on its
+    /// files), and the operation it holds, so the grant an answer mints is for
+    /// exactly this.
+    fn raise_question(
+        &self,
+        handle: &SessionHandle,
+        progress: &TurnProgress,
+        operation_id: OperationId,
+        call: &oath_inference::contract::ToolCall,
+        asked: &(
+            oath_core::capability::Capability,
+            oath_core::ids::WorkspaceId,
+            oath_core::capability::ResourceScope,
+        ),
+        from_code: bool,
+    ) -> Result<oath_core::capability::ApprovalRequest, StopReason> {
         let (capability, workspace_id, resource_scope) = asked;
         let workspace_id = *workspace_id;
         let request = oath_execution::CapabilityRequest {
@@ -3597,6 +3723,7 @@ impl TurnRunner<'_> {
         };
         let reason = question_reason(
             &call.name,
+            from_code,
             capability,
             resource_scope,
             binding_name.as_deref(),
@@ -3616,8 +3743,244 @@ impl TurnRunner<'_> {
                 oath_execution::ApprovalError::Store(error) => StopReason::Host(error.into()),
                 other => StopReason::Host(RuntimeError::Refused(other.to_string())),
             })?;
-        progress.held.push((raised.id, operation_id));
-        Ok(())
+        Ok(raised)
+    }
+
+    /// Wait inside an execution for the person's answer to the question a
+    /// call from its code needs: raised as a held call's is, its operation
+    /// `REQUESTED`, the question told to the session's clients by
+    /// `approval.requested` and to a host whose person reads its terminal
+    /// ([`crate::waits::ExecutionWaits::subscribe`]); the time waited is added
+    /// to the execution's deadline.
+    ///
+    /// `None` when the answer allowed the call: it is authorized again
+    /// under its own operation and run. Otherwise the outcome it ended with,
+    /// recorded, the call never run: denied, or past its time, or its task
+    /// ended, as a held call's answer refuses it (`denied`, so code raises
+    /// `oath.CapabilityDenied`); or its execution ended first, which
+    /// withdraws the question and ends the call `CANCELLED`.
+    #[allow(clippy::too_many_arguments)]
+    async fn wait_for_answer(
+        &self,
+        handle: &SessionHandle,
+        turn_id: TurnId,
+        progress: &mut TurnProgress,
+        operation_id: OperationId,
+        call: &oath_inference::contract::ToolCall,
+        asked: &(
+            oath_core::capability::Capability,
+            oath_core::ids::WorkspaceId,
+            oath_core::capability::ResourceScope,
+        ),
+        origin: &CallOrigin,
+        inside: &Inside,
+    ) -> Result<Option<ToolOutcome>, StopReason> {
+        use crate::waits::Answer;
+        let raised = self.raise_question(handle, progress, operation_id, call, asked, true)?;
+        self.waits.tell(crate::waits::WaitingQuestion {
+            session_id: handle.session_id,
+            approval_id: raised.id,
+            operation_id,
+            tool: call.name.clone(),
+            capability: raised.capability.to_string(),
+            reason: raised.reason.clone(),
+        });
+        // Asked, and nothing of the call run: a host that ends here leaves
+        // the execution `UNKNOWN`, the question withdrawn and the call
+        // never run (fault row).
+        oath_core::failpoint!("sdk.waiting_for_answer");
+        let mut stop = origin.stop(self);
+        inside.person.begin();
+        let answered = crate::waits::answer(
+            self.writer,
+            self.approvals,
+            self.clock,
+            raised.id,
+            &mut stop,
+        )
+        .await;
+        inside.person.end();
+        let (why, status) = match answered.map_err(StopReason::Host)? {
+            Answer::Granted if progress.state.status.is_terminal() => (
+                "its task ended before it could run",
+                OperationStatus::Failed,
+            ),
+            Answer::Granted => return Ok(None),
+            Answer::Denied => ("the person asked denied it", OperationStatus::Failed),
+            Answer::Lapsed => (
+                "the approval it waited for expired without an answer",
+                OperationStatus::Failed,
+            ),
+            Answer::Withdrawn => (
+                "its question was withdrawn before it was answered",
+                OperationStatus::Failed,
+            ),
+            Answer::Stopped => {
+                match self.approvals.cancel(raised.id) {
+                    // Answered, expired or withdrawn meanwhile: either way
+                    // it no longer waits, and the call is not run.
+                    Ok(()) | Err(oath_execution::ApprovalError::NotPending { .. }) => {}
+                    Err(oath_execution::ApprovalError::Store(error)) => {
+                        return Err(StopReason::Host(error.into()));
+                    }
+                    Err(other) => {
+                        return Err(StopReason::Host(RuntimeError::Refused(other.to_string())));
+                    }
+                }
+                (
+                    "its execution ended before its question was answered, and the question \
+                     was withdrawn",
+                    OperationStatus::Cancelled,
+                )
+            }
+        };
+        let ended = self.unrun(operation_id, call, why, status);
+        self.record_call_outcome(handle, turn_id, progress, call, &ended, origin)?;
+        // A person's no is a constraint, recorded with the answer, which
+        // binds the task's next request alike.
+        self.activate_recorded_constraints(handle, turn_id, progress)?;
+        Ok(Some(ended))
+    }
+
+    /// Wait inside an execution for what a join from its code names: the
+    /// session's children run and its remote tasks are followed while the code
+    /// waits, as while a turn waits, until each it names has ended or a message
+    /// from one wakes it, or the execution ends first. Counted against the
+    /// execution's timeout, since no person is waited for.
+    ///
+    /// `None` when the join is to be prepared again and run; otherwise its
+    /// outcome, recorded, never run: the execution ended first.
+    #[allow(clippy::too_many_arguments)]
+    async fn join_inside(
+        &self,
+        handle: &SessionHandle,
+        turn_id: TurnId,
+        progress: &mut TurnProgress,
+        operation_id: OperationId,
+        call: &oath_inference::contract::ToolCall,
+        origin: &CallOrigin,
+        children: &dyn SessionChildren,
+        targets: &crate::agents::JoinTargets,
+    ) -> Result<Option<ToolOutcome>, StopReason> {
+        let shown: Vec<oath_core::ids::AgentMessageId> = match origin {
+            CallOrigin::Sdk { shown, .. } => shown.clone(),
+            CallOrigin::Model => Vec::new(),
+        };
+        let mut stop = origin.stop(self);
+        let watching = stop.clone();
+        let catalog = self.catalog;
+        let database = self.writer.database();
+        let agent_id = handle.agent_id;
+        // What the join waits for has come: each it names has ended, or one
+        // sent a message that wakes it, which the code has not been shown;
+        // or the execution is ending. A store that cannot be read ends the
+        // wait, and the join's own preparation then says why.
+        let done = move || -> bool {
+            *watching.borrow()
+                || catalog
+                    .pending_children(targets)
+                    .is_ok_and(|pending| pending.is_empty())
+                || crate::messages::wake_messages(database, agent_id, targets)
+                    .is_ok_and(|wake| wake.iter().any(|message| !shown.contains(&message.id)))
+        };
+        let mut bus = self.writer.subscribe();
+        let session_id = handle.session_id;
+        while !done() {
+            children
+                .run_while_joined(&self.cancellation, stop.clone(), &done)
+                .await
+                .map_err(StopReason::Host)?;
+            if done() {
+                break;
+            }
+            // Nothing moves now: a child waits for its person, or a remote
+            // task on its agent. Something in the session may move it.
+            crate::waits::something_changes(&mut bus, &mut stop, |event| {
+                event.session_id == Some(session_id)
+            })
+            .await;
+        }
+        if !*stop.borrow() {
+            return Ok(None);
+        }
+        let ended = self.unrun(
+            operation_id,
+            call,
+            "its execution ended before what it joins had",
+            OperationStatus::Cancelled,
+        );
+        self.record_call_outcome(handle, turn_id, progress, call, &ended, origin)?;
+        Ok(Some(ended))
+    }
+
+    /// Wait inside an execution until one of the processes a wait from its
+    /// code names ends (item 2), heard from the supervisor's record of its end;
+    /// counted against the execution's timeout.
+    ///
+    /// `None` when the wait is to be prepared again and run; otherwise its
+    /// outcome, recorded, never run: the execution ended first, and the
+    /// processes go on.
+    #[allow(clippy::too_many_arguments)]
+    async fn wait_for_processes(
+        &self,
+        handle: &SessionHandle,
+        turn_id: TurnId,
+        progress: &mut TurnProgress,
+        operation_id: OperationId,
+        call: &oath_inference::contract::ToolCall,
+        origin: &CallOrigin,
+        prepared: &crate::tools::PreparedCall,
+    ) -> Result<Option<ToolOutcome>, StopReason> {
+        let mut stop = origin.stop(self);
+        let mut bus = self.writer.subscribe();
+        while self.catalog.waits_for_processes(prepared) {
+            if *stop.borrow() {
+                let ended = self.unrun(
+                    operation_id,
+                    call,
+                    "its execution ended before any process it waited for did; the processes \
+                     go on",
+                    OperationStatus::Cancelled,
+                );
+                self.record_call_outcome(handle, turn_id, progress, call, &ended, origin)?;
+                return Ok(Some(ended));
+            }
+            crate::waits::something_changes(&mut bus, &mut stop, |event| {
+                matches!(event.payload, DomainEvent::ProcessEnded(_))
+            })
+            .await;
+        }
+        Ok(None)
+    }
+
+    /// The outcome of a call that was never run, saying `why`: `CANCELLED`
+    /// as a call its turn ended is, or refused (`denied`) as a held call its
+    /// answer refused is.
+    fn unrun(
+        &self,
+        operation_id: OperationId,
+        call: &oath_inference::contract::ToolCall,
+        why: &str,
+        status: OperationStatus,
+    ) -> ToolOutcome {
+        let cancelled = status == OperationStatus::Cancelled;
+        ToolOutcome {
+            operation_id,
+            kind: call.name.clone(),
+            recovery_strategy: self.catalog.recovery_of(&call.name, &call.arguments),
+            status,
+            observation: format!("{} was not run: {why}", call.name),
+            error: Some(why.to_owned()),
+            artifacts: Vec::new(),
+            denied: !cancelled,
+            approval_required: None,
+            value: None,
+            error_kind: Some(if cancelled { "failed" } else { "denied" }),
+            sources: Vec::new(),
+            read_messages: Vec::new(),
+            state: Vec::new(),
+            evidence_authority: None,
+        }
     }
 
     /// Bring recorded constraints into force, and load the ones in force.
@@ -5337,22 +5700,45 @@ enum CallOrigin {
     /// The model: its turn may wait, durably, for an answer, a child or a
     /// process.
     Model,
-    /// An execution's code, through an SDK method: it is told instead, and
-    /// `stop` ends what the call started when the execution's time runs out
-    /// or it is cancelled. `shown` are the messages its joins showed the
-    /// code already, which its model has yet to be told of: they stay
-    /// unread until it is, and a later join from the code is not woken by
-    /// them again.
+    /// An execution's code, through an SDK method, or a skill's runner: its
+    /// turn never waits for it, and `stop` ends what the call started, and
+    /// withdraws a question it waits on, when the execution's time runs out,
+    /// it is cancelled, its kernel is restarted or its kernel ends. `shown`
+    /// are the messages its joins showed the code already, which its model
+    /// has yet to be told of: they stay unread until it is, and a later join
+    /// from the code is not woken by them again. `inside` is how it waits
+    /// inside its execution, `None` for a skill's runner's call, which never
+    /// waits.
     Sdk {
         stop: tokio::sync::watch::Receiver<bool>,
         shown: Vec<oath_core::ids::AgentMessageId>,
+        inside: Option<Inside>,
     },
+}
+
+/// How a call from an execution's code waits inside its execution.
+#[derive(Debug, Clone)]
+struct Inside {
+    /// The execution's clock of its waits for a person, whose time is not
+    /// counted against its timeout.
+    person: Arc<oath_execution::python::kernel::PersonClock>,
 }
 
 impl CallOrigin {
     /// Whether the turn may hold the call for what it waits on.
     const fn can_wait(&self) -> bool {
         matches!(self, Self::Model)
+    }
+
+    /// How the call waits inside its execution, if it can.
+    const fn inside(&self) -> Option<&Inside> {
+        match self {
+            Self::Sdk {
+                inside: Some(inside),
+                ..
+            } => Some(inside),
+            _ => None,
+        }
     }
 
     /// What ends the call early: the turn's cancellation for the model's,
@@ -5421,6 +5807,9 @@ struct SdkCalls<'r, 'a> {
     /// recorded as they arrive; `None` for a skill's invocation, whose runner
     /// displays nothing, so a display it sends is refused.
     displaying: Option<(oath_core::ids::KernelId, OperationId)>,
+    /// How these calls wait inside their execution; `None` for a skill's
+    /// invocation, whose calls never wait.
+    inside: Option<Inside>,
 }
 
 impl<'r, 'a> SdkCalls<'r, 'a> {
@@ -5448,7 +5837,18 @@ impl<'r, 'a> SdkCalls<'r, 'a> {
             completed: Vec::new(),
             joined: crate::sdk::JoinRead::new(),
             displaying: None,
+            inside: None,
         }
+    }
+
+    /// Let these calls wait inside their execution: for a person's answer, the
+    /// time not counted against its timeout, and for what a join or a process
+    /// wait names.
+    fn waiting_inside(mut self) -> Self {
+        self.inside = Some(Inside {
+            person: Arc::new(oath_execution::python::kernel::PersonClock::new()),
+        });
+        self
     }
 
     /// Record the displays of `operation_id`, an execution in `kernel_id`.
@@ -5743,6 +6143,7 @@ impl HostCallHandler for SdkCalls<'_, '_> {
                 &call,
                 stop,
                 self.joined.shown(),
+                self.inside.clone(),
             )
             .await;
         match ran {
@@ -5839,6 +6240,14 @@ impl HostCallHandler for SdkCalls<'_, '_> {
                 Err("the host could not record the display".to_owned())
             }
         }
+    }
+
+    /// The execution's clock of its waits for a person, which it adds to
+    /// its deadline.
+    fn person_waits(
+        &self,
+    ) -> Option<tokio::sync::watch::Receiver<oath_execution::python::kernel::PersonWaits>> {
+        self.inside.as_ref().map(|inside| inside.person.watch())
     }
 }
 
@@ -6647,22 +7056,31 @@ async fn streamed(
 /// Anything else, the tool and the capability.
 fn question_reason(
     tool: &str,
+    from_code: bool,
     capability: &oath_core::capability::Capability,
     scope: &oath_core::capability::ResourceScope,
     binding_name: Option<&str>,
 ) -> String {
     use oath_core::capability::ResourceScope;
+    // A call from an execution's code says so, so a person knows the
+    // question comes from Python and not from the model's own call
+    // ("`changeset.publish` from Python needs `workspace.publish` for ...").
+    let tool = if from_code {
+        format!("`{tool}` from Python")
+    } else {
+        format!("`{tool}`")
+    };
     let named = |binding_id: &oath_core::ids::CredentialBindingId| {
         binding_name.map_or_else(|| binding_id.to_string(), str::to_owned)
     };
     match (capability.to_string().as_str(), scope) {
         ("secrets.reveal", ResourceScope::Credential { binding_id }) => format!(
-            "`{tool}` asks for the value of credential binding {}, in its process's \
+            "{tool} asks for the value of credential binding {}, in its process's \
              environment, for this process alone (secrets.reveal)",
             named(binding_id)
         ),
         ("secrets.use", ResourceScope::Credential { binding_id }) => format!(
-            "`{tool}` asks that its process use credential binding {} through a stand-in, \
+            "{tool} asks that its process use credential binding {} through a stand-in, \
              which the host's egress gateway swaps for the credential only in requests to the \
              binding's own destinations (secrets.use)",
             named(binding_id)
@@ -6670,7 +7088,7 @@ fn question_reason(
         ("network.connect", ResourceScope::Network { destinations }) => {
             let named: Vec<String> = destinations.iter().map(ToString::to_string).collect();
             format!(
-                "`{tool}` asks that its process reach {} through the host's egress gateway \
+                "{tool} asks that its process reach {} through the host's egress gateway \
                  (network.connect)",
                 named.join(", ")
             )
@@ -6689,11 +7107,11 @@ fn question_reason(
                 })
                 .collect();
             format!(
-                "`{tool}` would write {path}, a protected path, which no write reaches \
+                "{tool} would write {path}, a protected path, which no write reaches \
                  without a person's answer (workspace.protected_path_write)"
             )
         }
-        _ => format!("`{tool}` needs {capability}"),
+        _ => format!("{tool} needs {capability}"),
     }
 }
 
@@ -6712,6 +7130,7 @@ mod tests {
         let credential = ResourceScope::Credential { binding_id };
         let reveal = question_reason(
             "exec",
+            false,
             &"secrets.reveal".parse().unwrap(),
             &credential,
             Some("signer"),
@@ -6720,16 +7139,24 @@ mod tests {
         assert!(reveal.contains("for this process alone"), "{reveal}");
         let used = question_reason(
             "exec",
+            false,
             &"secrets.use".parse().unwrap(),
             &credential,
             Some("deploy-token"),
         );
         assert!(used.contains("credential binding deploy-token"), "{used}");
         assert!(used.contains("stand-in"), "{used}");
-        let unnamed = question_reason("exec", &"secrets.use".parse().unwrap(), &credential, None);
+        let unnamed = question_reason(
+            "exec",
+            false,
+            &"secrets.use".parse().unwrap(),
+            &credential,
+            None,
+        );
         assert!(unnamed.contains(&binding_id.to_string()), "{unnamed}");
         let network = question_reason(
             "process.start",
+            false,
             &"network.connect".parse().unwrap(),
             &ResourceScope::Network {
                 destinations: vec![
@@ -6746,6 +7173,7 @@ mod tests {
         let workspace = oath_core::ids::WorkspaceId::generate();
         let path = question_reason(
             "fs.write",
+            false,
             &"workspace.protected_path_write".parse().unwrap(),
             &ResourceScope::workspace_path(workspace, "sub/.git/config\nallowed").unwrap(),
             None,
@@ -6755,6 +7183,7 @@ mod tests {
         assert_eq!(
             question_reason(
                 "patch",
+                false,
                 &"filesystem.write".parse().unwrap(),
                 &ResourceScope::Workspace {
                     workspace_id: workspace
@@ -6762,6 +7191,19 @@ mod tests {
                 None,
             ),
             "`patch` needs filesystem.write"
+        );
+        // A question from an execution's code says it comes from Python.
+        assert_eq!(
+            question_reason(
+                "changeset.publish",
+                true,
+                &"workspace.publish".parse().unwrap(),
+                &ResourceScope::Workspace {
+                    workspace_id: workspace
+                },
+                None,
+            ),
+            "`changeset.publish` from Python needs workspace.publish"
         );
     }
 

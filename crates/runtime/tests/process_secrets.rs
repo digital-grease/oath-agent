@@ -324,11 +324,11 @@ fn a_root_agents_exec_names_a_reference_and_its_process_alone_holds_the_value() 
 }
 
 // `oath.proc.run` takes `exec`'s `grants` and `env_refs`, and reaches the same
-// decisions: a reference asked of the person, which code in an execution cannot
-// wait for yet (`approval_required`), recorded as the direct call's is; one
+// decisions: a reference asked of the person, the code waiting inside its
+// execution for the answer, and run once allowed, as the direct call's is; one
 // naming no binding refused; and `network.connect`, asked of the person as the
-// direct call's is, since the egress gateway enforces it. The kernel itself
-// holds neither.
+// direct call's is, since the egress gateway enforces it, and refused when they
+// deny it. The kernel itself holds neither.
 #[test]
 fn oath_proc_run_takes_grants_and_env_refs_as_exec_does() {
     let lab = Lab::new();
@@ -343,6 +343,35 @@ fn oath_proc_run_takes_grants_and_env_refs_as_exec_does() {
         \x20   except oath.OathError as e:\n\
         \x20       out.append(type(e).__name__ + ':' + str(e)[:80])\n\
         print('got=' + '|'.join(out))\n";
+    // The person, beside the turn: the value allowed once, the network
+    // denied, each as it is asked.
+    let answering = {
+        let db = Arc::clone(&lab.db);
+        let writer = Arc::clone(&lab.writer);
+        let clock: Arc<dyn Clock> = lab.clock.clone();
+        std::thread::spawn(move || {
+            let desk = ApprovalDesk::new(Arc::clone(&db), writer, clock);
+            let mut asked = Vec::new();
+            for answer in [ApprovalResolution::AllowedOnce, ApprovalResolution::Denied] {
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(180);
+                let question = loop {
+                    if let Some(question) =
+                        approval::list_pending(&db.reader().unwrap()).unwrap().pop()
+                    {
+                        break question;
+                    }
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "no question was asked"
+                    );
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                };
+                asked.push(question.capability.to_string());
+                desk.resolve(question.id, answer, LOCAL_USER).unwrap();
+            }
+            asked
+        })
+    };
     let rt = lab.runtime(&[
         call("1", "python.execute", json!({ "code": code })),
         text("done"),
@@ -350,17 +379,23 @@ fn oath_proc_run_takes_grants_and_env_refs_as_exec_does() {
     let session_id = tokio_block(rt.create_session("deploy")).unwrap();
     let ran = tokio_block(rt.prompt(session_id, "check", Cancellation::new())).unwrap();
     assert_eq!(ran.outcome, LoopOutcome::TurnComplete);
+    let asked = answering.join().unwrap();
+    assert_eq!(
+        asked,
+        ["secrets.reveal", "network.connect"],
+        "asked, as the direct calls are"
+    );
     let observed = lab.observed("python.execute").pop().unwrap();
     let got = observed
         .split("got=")
         .nth(1)
         .unwrap_or_else(|| panic!("{observed}"));
     let parts: Vec<&str> = got.lines().next().unwrap().split('|').collect();
-    assert!(parts[0].starts_with("ApprovalRequired"), "{observed}");
+    assert_eq!(parts[0], "ran", "run once allowed: {observed}");
     assert!(parts[1].starts_with("InvalidArguments"), "{observed}");
     assert!(
-        parts[2].starts_with("ApprovalRequired") && parts[2].contains("network.connect"),
-        "asked, as the direct call is: {observed}"
+        parts[2].starts_with("CapabilityDenied"),
+        "denied by the person: {observed}"
     );
     assert!(
         lab.events()

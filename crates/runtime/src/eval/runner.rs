@@ -471,7 +471,11 @@ impl Lab {
             // reads no one's profile files, so a run is the variant's alone.
             .with_profile_overrides(variant.profiles.clone())
             // Its harness policy, whole, for the same reason.
-            .with_harness(variant.policy_in_effect());
+            .with_harness(variant.policy_in_effect())
+            // No person is at a lab: a call from an execution's code that
+            // needs an approval raises `approval_required` at once, rather
+            // than waiting for an answer no one would give.
+            .without_a_person();
         if let Some(data_dir) = &self.python {
             config = config.with_python(data_dir);
         }

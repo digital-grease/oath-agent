@@ -1770,10 +1770,9 @@ fn run(cli: &Cli) -> Result<(), CliError> {
                 println!("run `oath session resume {session}` to let its turn go on");
                 return Ok(());
             }
-            let outcome = run_then_shut_down(
-                &runtime,
-                SessionRuntime::resume(&runtime, *session, Cancellation::new()),
-            )?;
+            let outcome = run_turn_telling(&runtime, |cancellation| {
+                SessionRuntime::resume(&runtime, *session, cancellation)
+            })?;
             report_turn(&outcome, *session, cli)
         }
 
@@ -2479,10 +2478,11 @@ fn run(cli: &Cli) -> Result<(), CliError> {
             }
 
             // This host ends with the command: what it started ends with it.
-            let outcome = run_then_shut_down(
-                &runtime,
-                runtime.prompt(*session, instruction, Cancellation::new()),
-            );
+            // A call from Python that asks its person waits inside its
+            // execution, and so does this command, saying so.
+            let outcome = run_turn_telling(&runtime, |cancellation| {
+                runtime.prompt(*session, instruction, cancellation)
+            });
             report_turn(&outcome?, *session, cli)
         }
 
@@ -2558,14 +2558,9 @@ fn run(cli: &Cli) -> Result<(), CliError> {
             refuse_if_a_daemon_is_serving(cli)?;
             let runtime = build_runtime(cli, run)?;
             // As the person: a paused session is resumed first.
-            let outcome = run_then_shut_down(
-                &runtime,
-                runtime.resume_as(
-                    oath_core::principal::LOCAL_USER,
-                    *session,
-                    Cancellation::new(),
-                ),
-            )?;
+            let outcome = run_turn_telling(&runtime, |cancellation| {
+                runtime.resume_as(oath_core::principal::LOCAL_USER, *session, cancellation)
+            })?;
             match outcome {
                 Some(outcome) => report_turn(&outcome, *session, cli),
                 None => {
@@ -3550,6 +3545,84 @@ fn run_then_shut_down<T>(
         Ok(outcome)
     })?
     .map_err(CliError::Runtime)
+}
+
+/// Run a turn of this command's own host as [`run_then_shut_down`] does,
+/// saying at the terminal each question a call from an execution's code
+/// waits on, and how to answer it from another terminal, since the command
+/// waits with it. A Ctrl-C cancels the turn, which withdraws a question it
+/// waits on; a second ends the command at once, as an interrupted process ends.
+fn run_turn_telling<T, Fut>(
+    runtime: &InProcessSessionRuntime,
+    turn: impl FnOnce(Cancellation) -> Fut,
+) -> Result<T, CliError>
+where
+    Fut: std::future::Future<Output = oath_runtime::RuntimeResult<T>>,
+{
+    let cancellation = Cancellation::new();
+    let mut heard = runtime.execution_waits().subscribe();
+    block_on(async {
+        let turn = turn(cancellation.clone());
+        tokio::pin!(turn);
+        let mut listening = true;
+        let mut interrupted = false;
+        let outcome = loop {
+            tokio::select! {
+                outcome = &mut turn => break outcome,
+                question = heard.recv(), if listening => match question {
+                    Ok(question) => print_waiting(&question),
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => listening = false,
+                },
+                stop = tokio::signal::ctrl_c() => {
+                    if stop.is_err() || interrupted {
+                        std::process::exit(130);
+                    }
+                    interrupted = true;
+                    eprintln!(
+                        "oath: cancelling the turn; a question it waits on is withdrawn (Ctrl-C \
+                         again ends the command now)"
+                    );
+                    cancellation.cancel();
+                }
+            }
+        };
+        runtime.shutdown().await;
+        Ok(outcome)
+    })?
+    .map_err(CliError::Runtime)
+}
+
+/// Say a question an execution's call waits on, and the answers the host
+/// takes for it, each an `oath approval resolve` line another terminal can
+/// run.
+fn print_waiting(question: &oath_runtime::waits::WaitingQuestion) {
+    use oath_core::capability::ApprovalResolution as Resolution;
+    let asked: Option<oath_core::capability::Capability> = question.capability.parse().ok();
+    let offered: Vec<&str> = [
+        ("once", Resolution::AllowedOnce),
+        ("task", Resolution::AllowedTask),
+        ("session", Resolution::AllowedSession),
+        ("policy", Resolution::AllowedPolicy),
+        ("deny", Resolution::Denied),
+    ]
+    .into_iter()
+    .filter(|(_, resolution)| {
+        asked
+            .as_ref()
+            .is_none_or(|capability| oath_core::capability::answer_offered(capability, *resolution))
+    })
+    .map(|(word, _)| word)
+    .collect();
+    println!();
+    println!("waiting   approval {}", question.approval_id);
+    println!("{}", question.reason);
+    println!(
+        "the code waits for the answer; answer it from another terminal with \
+         `oath approval resolve {} <{}>`, or press Ctrl-C to cancel the turn",
+        question.approval_id,
+        offered.join("|")
+    );
 }
 
 fn print_python(runtime: &oath_runtime::python::Runtime) {

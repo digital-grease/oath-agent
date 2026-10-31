@@ -1,5 +1,5 @@
-//! The Python SDK and kernel acceptance: the Python SDK and kernel, for the criteria that
-//! hold whatever the maintainer answers.
+//! The Python SDK and kernel acceptance: the Python SDK and kernel, for the criteria that hold
+//! whatever the maintainer answers.
 //!
 //! One test or a few per criterion, each named `criterion_N_<what it
 //! protects>`, each the story its criterion tells, end to end through a
@@ -10,41 +10,47 @@
 //!
 //! # What is here
 //!
-//! - Parity end to end: one session's kernel reaches all six modules and gets typed records,
-//!   and each call is its direct tool's in a twin store seeded alike, refusals included. The
+//! - Parity end to end: one session's kernel reaches all six modules and gets typed records, and
+//!   each call is its direct tool's in a twin store seeded alike, refusals included. The
 //!   per-method frame is `sdk_host`'s, whose machinery these share.
 //! - Nothing in Python decides authority: hostile code writing raw frames to the channel,
 //!   through `oath._channel` and to the descriptor itself, naming another session's agent,
-//!   child, task, memory, artifact and process, and rebuilding their handles; and an
-//!   executable skill's runner refusing every module but `fs` and `artifacts`.
+//!   child, task, memory, artifact and process, and rebuilding their handles; and an executable
+//!   skill's runner refusing every module but `fs` and `artifacts`.
 //! - The restart, is the daemon's file, over the socket; the runtime's own detail is
 //!   `kernel_restart.rs`, and the command line's `apps/cli/tests/kernel_restart_commands.rs`.
 //! - 's answer-free part is the daemon's file too; the records are `kernel_displays.rs`', the
 //!   shell's line `apps/tui/src/render.rs`'
-//!   `a_display_reads_as_its_representations_and_its_text_form`, and the editor's image and
-//!   link `apps/cli/tests/acp.rs`'
-//!   `an_editor_sees_an_image_display_as_an_image_and_html_as_a_link`.
+//!   `a_display_reads_as_its_representations_and_its_text_form`, and the editor's image and link
+//!   `apps/cli/tests/acp.rs`' `an_editor_sees_an_image_display_as_an_image_and_html_as_a_link`.
 //! - Handles of every kind across a person's restart.
-//! - 's answer-free part is cited, not repeated: the memory tests for, for proposals made
-//!   from Python, are `sdk_modules.rs`': provenance,
+//! - 's answer-free part is cited, not repeated: the memory tests for, for proposals made from
+//!   Python, are `sdk_modules.rs`': provenance,
 //!   `a_proposal_from_code_cites_what_its_execution_read_and_stays_a_proposal` and
 //!   `a_proposal_from_code_resting_on_an_mcp_answer_is_external_evidence_never_more`; scope,
 //!   `a_proposal_citing_another_sessions_operation_is_refused_from_code_as_from_the_model`;
-//!   hallucination, `a_claim_code_proposes_is_recalled_only_as_an_unverified_shadow_item`;
-//!   and the bound, `an_execution_makes_at_most_sixteen_proposals`. The fault matrix's row
-//!   for a restart while an execution runs is `apps/cli/tests/fault_matrix.rs`'
+//!   hallucination, `a_claim_code_proposes_is_recalled_only_as_an_unverified_shadow_item`; and
+//!   the bound, `an_execution_makes_at_most_sixteen_proposals`. The fault matrix's row for a
+//!   restart while an execution runs is `apps/cli/tests/fault_matrix.rs`'
 //!   `a_kernel_restart_killed_between_its_interrupt_and_the_kernels_end_is_settled_at_start`.
 //!   The adversarial suite and the two sweeps are, not tests.
 //!
+//! - An SDK call that waits for a person's approval inside its execution, is
+//!   `execution_waits.rs`': allowed, it runs once in the same execution; denied, it raises
+//!   `CapabilityDenied` and the same request is refused unasked; the time waited is not counted;
+//!   one question at a time; and an execution that ends first withdraws its question. The same
+//!   question from the model and from code is `sdk_host`'s
+//!   `a_call_that_needs_approval_asks_alike_and_code_waits_inside_its_execution`; the question
+//!   answered from a command line and through a daemon is `apps/cli/tests/execution_waits.rs`';
+//!   fault row for a host killed while a call waits for a person is
+//!   `apps/cli/tests/fault_matrix.rs`'
+//!   `a_host_killed_while_a_call_from_python_waits_for_its_person_leaves_the_execution_unknown`.
+//!
 //! # What is not here, waiting on the maintainer
 //!
-//! - An SDK call that waits for a person's approval inside its execution, waits on (not
-//!   built). As built, such a call raises `approval_required` and asks no one (`sdk_host`'s
-//!   `a_call_that_needs_approval_is_decided_alike_and_only_the_model_asks`).
-//! - 's other half, what the model sees of a display beyond its line, waits on (second half,
-//!   not built).
-//! - Packages a person adds to a folder's kernels, waits on (not built). So does fault row
-//!   for a host killed while a call waits for a person, which needs wait.
+//! - 's other half, what the model sees of a display beyond its line, waits on (second half, not
+//!   built).
+//! - Packages a person adds to a folder's kernels, waits on (not built).
 //!
 //! Identities are seeded and time is fixed, as `sdk_host`'s labs make them.
 //! Every sandboxed process a test starts, a kernel included, ends before

@@ -453,10 +453,11 @@ fn an_execution_past_its_timeout_is_unknown_and_the_kernel_lives_on() {
 }
 
 #[test]
-fn an_sdk_call_that_needs_approval_fails_typed_and_holds_nothing() {
-    // An execution cannot wait for a person, so a call that needs an approval
-    // is not held; it raises `ApprovalRequired` in the code, and no question is
-    // raised behind the model's back.
+fn an_sdk_call_that_needs_approval_asks_and_waits_inside_its_execution() {
+    // Deferred holding an execution across an approval, which the design
+    // decides: a call that needs an approval asks the person as the model's
+    // call would, and the code waits for the answer inside its execution; the
+    // turn never waits, and the answer lets the call run.
     use oath_core::capability::{
         GrantConstraints, PolicyEffect, PolicyLayer, PolicyMatcher, PolicyRule, PolicyScope,
         ResourceMatch,
@@ -504,16 +505,52 @@ fn an_sdk_call_that_needs_approval_fails_typed_and_holds_nothing() {
         text("needs approval"),
     ]);
     let session_id = block_on(runtime.create_session("read")).unwrap();
+    // The person, beside the execution, allows it for the task.
+    let answering = {
+        let db = std::sync::Arc::clone(&lab.db);
+        let writer = std::sync::Arc::clone(&lab.writer);
+        let clock: std::sync::Arc<dyn Clock> = lab.clock.clone();
+        std::thread::spawn(move || {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(180);
+            let question = loop {
+                if let Some(question) = oath_store::repository::approval::list_pending_for_session(
+                    &db.reader().unwrap(),
+                    session_id,
+                )
+                .unwrap()
+                .pop()
+                {
+                    break question;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "no question was asked"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            };
+            oath_execution::ApprovalDesk::new(db, writer, clock)
+                .resolve(
+                    question.id,
+                    oath_core::capability::ApprovalResolution::AllowedTask,
+                    oath_core::principal::LOCAL_USER,
+                )
+                .unwrap();
+        })
+    };
     let outcome = block_on(runtime.prompt(session_id, "read lib.rs", Cancellation::new())).unwrap();
-    assert_eq!(outcome.outcome, LoopOutcome::TurnComplete, "nothing waits");
+    answering.join().unwrap();
+    assert_eq!(
+        outcome.outcome,
+        LoopOutcome::TurnComplete,
+        "the turn never waits"
+    );
     let observations = lab.observations(session_id);
     assert!(
-        observations
-            .iter()
-            .any(|o| o.contains("result: 'ask first'")),
+        observations.iter().any(|o| o.contains("result: 'read'")),
         "{observations:?}"
     );
-    assert_eq!(lab.count(session_id, "approval.requested"), 0);
+    assert_eq!(lab.count(session_id, "approval.requested"), 1);
+    assert_eq!(lab.count(session_id, "turn.waiting"), 0);
     block_on(runtime.shutdown());
 }
 

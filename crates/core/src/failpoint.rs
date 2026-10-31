@@ -145,6 +145,10 @@ pub const POINTS: &[(&str, &str)] = &[
         "an execution a person's kernel restart interrupted has ended, its outcome not recorded, the kernel neither saved nor ended",
     ),
     (
+        "sdk.waiting_for_answer",
+        "a call from an execution's code asked its person and waits inside the execution, nothing of it run",
+    ),
+    (
         "drafts.case_saved",
         "an accepted draft's case kept, its acceptance not recorded",
     ),
