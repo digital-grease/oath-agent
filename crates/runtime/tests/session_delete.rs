@@ -1299,6 +1299,7 @@ fn left_running(lab: &Lab, session_id: SessionId, agent: AgentId) -> oath_core::
         plugin_instance_id: None,
         spec_digest: ContentDigest::new(DigestAlgorithm::Blake3, vec![3; 32]).unwrap(),
         spec: SandboxSpec {
+            secrets: Vec::new(),
             mounts: vec![SandboxMount {
                 target: "/workspace".into(),
                 source: MountSource::Workspace,
@@ -1307,6 +1308,10 @@ fn left_running(lab: &Lab, session_id: SessionId, agent: AgentId) -> oath_core::
             }],
             network: NetworkPolicy::Off,
             limits: ResourceLimits {
+                tasks_max: None,
+                cpu_weight: None,
+                memory_max_bytes: None,
+                memory_swap_max_bytes: None,
                 max_processes: 256,
                 max_open_files: 1024,
                 max_file_size_bytes: 1 << 30,
@@ -1320,6 +1325,8 @@ fn left_running(lab: &Lab, session_id: SessionId, agent: AgentId) -> oath_core::
         ended_at: None,
     };
     let process = Process {
+        applied_syscall_filter: None,
+        limit_reached: None,
         id: lab.writer.ids().next(),
         owner_agent_id: Some(agent),
         task_id: Some(task_id),
@@ -1347,6 +1354,7 @@ fn left_running(lab: &Lab, session_id: SessionId, agent: AgentId) -> oath_core::
                 StreamRef::task(task_id),
                 now,
                 DomainEvent::ProcessStarted(ProcessStarted {
+                    applied_syscall_filter: None,
                     process_id: process.id,
                     sandbox_id: sandbox.id,
                     backend: sandbox.backend,
@@ -1378,6 +1386,7 @@ fn end(lab: &Lab, session_id: SessionId, process_id: oath_core::ids::ProcessId) 
         .unwrap()
         .unwrap();
     let end = ProcessEnd {
+        limit_reached: None,
         status: ProcessStatus::Exited,
         exit_code: Some(0),
         stdout_artifact_id: None,
@@ -1389,6 +1398,7 @@ fn end(lab: &Lab, session_id: SessionId, process_id: oath_core::ids::ProcessId) 
                 StreamRef::task(process.task_id.unwrap()),
                 lab.clock.now(),
                 DomainEvent::ProcessEnded(oath_core::event::ProcessEnded {
+                    limit_reached: None,
                     process_id,
                     status: end.status,
                     exit_code: end.exit_code,

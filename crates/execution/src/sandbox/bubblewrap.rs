@@ -125,6 +125,7 @@ impl BubblewrapBackend {
         spec: &SandboxSpec,
         bindings: &HostBindings,
     ) -> Result<Vec<OsString>, SandboxRefusal> {
+        refuse_unenforced(spec)?;
         let mut out: Vec<OsString> = Vec::new();
         let mut push =
             |parts: &[&std::ffi::OsStr]| out.extend(parts.iter().map(|p| (*p).to_owned()));
@@ -246,6 +247,14 @@ impl BubblewrapBackend {
                 MountSource::PrivateTmpfs => push(&["--tmpfs".as_ref(), target]),
                 MountSource::Proc => push(&["--proc".as_ref(), target]),
                 MountSource::Dev => push(&["--dev".as_ref(), target]),
+                // Refused above, by `refuse_unenforced`, until the unit that
+                // binds each.
+                MountSource::ProtectedPath
+                | MountSource::CertificateBundle
+                | MountSource::EgressSocket
+                | MountSource::HostBinary => {
+                    return Err(unenforced("a mount source this build does not bind"));
+                }
             }
             // A merged-`/usr` host's top-level links point into `/usr`, so
             // they follow it.
@@ -257,7 +266,60 @@ impl BubblewrapBackend {
         }
         Ok(out)
     }
+}
 
+/// A spec naming a record this build does not yet enforce is refused, as
+/// `RESTRICTION_UNAVAILABLE`, rather than launched without it (invariant 7).
+///
+/// The records arrive and their enforcement in the units after it: the cgroup's
+/// limits in the second, protected paths in the fourth, secret references in
+/// the fifth, the gateway and its mounts in the sixth. No spec this build
+/// derives names any of them; the refusal is for one that does, so a spec never
+/// says a sandbox was asked for something it could not have had. Each unit
+/// removes its part of this check as it builds what it names.
+fn refuse_unenforced(spec: &SandboxSpec) -> Result<(), SandboxRefusal> {
+    let limits = spec.limits;
+    if limits.memory_max_bytes.is_some()
+        || limits.memory_swap_max_bytes.is_some()
+        || limits.tasks_max.is_some()
+        || limits.cpu_weight.is_some()
+    {
+        return Err(unenforced(
+            "a cgroup limit, which this build does not apply",
+        ));
+    }
+    if spec.network != oath_core::sandbox::NetworkPolicy::Off {
+        return Err(unenforced(
+            "network through the egress gateway, which this build has not",
+        ));
+    }
+    if !spec.secrets.is_empty() {
+        return Err(unenforced(
+            "a secret reference, which this build does not deliver",
+        ));
+    }
+    if spec.mounts.iter().any(|m| {
+        matches!(
+            m.source,
+            MountSource::ProtectedPath
+                | MountSource::CertificateBundle
+                | MountSource::EgressSocket
+                | MountSource::HostBinary
+        )
+    }) {
+        return Err(unenforced("a mount source this build does not bind"));
+    }
+    Ok(())
+}
+
+fn unenforced(what: &str) -> SandboxRefusal {
+    SandboxRefusal::new(
+        SandboxDenialReason::RestrictionUnavailable,
+        format!("the spec names {what}"),
+    )
+}
+
+impl BubblewrapBackend {
     /// The limit-setting prefix that runs inside the sandbox, ending in `--`.
     #[must_use]
     pub fn wrapper(spec: &SandboxSpec) -> Vec<OsString> {
@@ -944,6 +1006,54 @@ mod tests {
         });
         let refused = BubblewrapBackend::options(&spec, &bindings()).unwrap_err();
         assert_eq!(refused.reason, SandboxDenialReason::BackendFailed);
+    }
+
+    #[test]
+    fn a_spec_naming_a_record_this_build_does_not_enforce_is_refused() {
+        // Invariant 7: the cgroup's limits, the gateway, a secret reference and
+        // the new mount sources are records before they are enforced, and a
+        // spec naming one is refused as RESTRICTION_UNAVAILABLE rather than
+        // launched without it.
+        let base = derive_spec(WorkspaceAccess::Hidden, false, &bindings().layout);
+        BubblewrapBackend::options(&base, &bindings()).unwrap();
+        let mut refused = Vec::new();
+        let mut limit = base.clone();
+        limit.limits.memory_max_bytes = Some(1 << 30);
+        refused.push(limit);
+        let mut cpu = base.clone();
+        cpu.limits.cpu_weight = Some(50);
+        refused.push(cpu);
+        let mut gateway = base.clone();
+        gateway.network = oath_core::sandbox::NetworkPolicy::Gateway {
+            destinations: vec!["crates.io:443".parse().unwrap()],
+        };
+        refused.push(gateway);
+        let mut secret = base.clone();
+        secret.secrets.push(oath_core::sandbox::SecretReference {
+            variable: "TOKEN".into(),
+            binding_id: oath_core::ids::CredentialBindingId::generate(),
+            form: oath_core::sandbox::SecretForm::StandIn,
+        });
+        refused.push(secret);
+        for source in [
+            MountSource::ProtectedPath,
+            MountSource::CertificateBundle,
+            MountSource::EgressSocket,
+            MountSource::HostBinary,
+        ] {
+            let mut mount = base.clone();
+            mount.mounts.push(oath_core::sandbox::SandboxMount {
+                target: "/x".into(),
+                source,
+                host_path: None,
+                access: MountAccess::ReadOnly,
+            });
+            refused.push(mount);
+        }
+        for spec in refused {
+            let refusal = BubblewrapBackend::options(&spec, &bindings()).unwrap_err();
+            assert_eq!(refusal.reason, SandboxDenialReason::RestrictionUnavailable);
+        }
     }
 
     #[test]

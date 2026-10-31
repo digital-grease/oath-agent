@@ -426,6 +426,7 @@ fn left_running_by_a_crashed_host(lab: &Lab, like: ProcessId) -> ProcessId {
                 StreamRef::task(left.task_id.unwrap()),
                 left.started_at,
                 DomainEvent::ProcessStarted(ProcessStarted {
+                    applied_syscall_filter: None,
                     process_id: left.id,
                     sandbox_id: left.sandbox_id,
                     backend: sandbox.backend,

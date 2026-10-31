@@ -578,12 +578,17 @@ pub const WITHHELD: &[&str] = &[
     // client renders. A client sees a session's pause, archive and fork through the
     // session events it is sent.
     "runtime.checkpoint.created",
-    // ── Catalogued but not yet emitted ──────────────────────────────────────
-    // catalogues these; no `DomainEvent` variant writes one yet. They are
-    // listed because makes `WITHHELD` the default and makes the registry a
-    // decision about every catalogued event, not only the ones that happen to
-    // exist. Recording the default now is what stops the work that emits them
-    // from exposing them by not thinking about it.
+    // ── Sandbox completion, ──────────────────────────────────── A protected
+    // path a process created and its quarantine, the egress gateway's refusals
+    // and its use, and a process asking for a secret's value. Withheld, as
+    // `sandbox.denied` is: they name destinations, addresses, workspace paths
+    // and credential bindings, which are how this host confines code and what
+    // it holds, infrastructure off the wire. A client sees what a call did
+    // through the tool and operation events it is sent, and a reveal's question
+    // through the approval it raises.
+    "workspace.protected_path.attempted",
+    "egress.denied",
+    "egress.used",
     "secret.reveal.requested",
 ];
 

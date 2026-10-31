@@ -12,7 +12,8 @@
 use serde::{Deserialize, Serialize};
 
 use crate::artifact::ContentDigest;
-use crate::ids::{PluginInstanceId, SandboxId, TaskId, WorkspaceId};
+use crate::egress::NetworkDestination;
+use crate::ids::{CredentialBindingId, PluginInstanceId, SandboxId, TaskId, WorkspaceId};
 use crate::time::Timestamp;
 
 /// The mechanism that enforced a sandbox.
@@ -64,6 +65,23 @@ pub enum MountSource {
     ExtensionPackage,
     /// An executable skill's environment, always read-only.
     ExtensionEnvironment,
+    /// A path that must not be changed, bound read-only over a writable
+    /// workspace: a nested repository's `.git`, or a path a policy file
+    /// classifies as protected. Its target names the path inside the sandbox;
+    /// no host path is recorded.
+    ProtectedPath,
+    /// The certificate roots a process with network trusts, always
+    /// read-only: the host's system bundle, and with it the host's own
+    /// authority for a process holding a stand-in. Symbolic: where the bundle
+    /// is on the host is not recorded.
+    CertificateBundle,
+    /// The Unix socket of the process's egress gateway, which the forwarder
+    /// inside relays. Symbolic: the socket's path in the host's runtime
+    /// directory is not recorded.
+    EgressSocket,
+    /// The installed `oath` binary, always read-only, for the forwarder it
+    /// starts inside the sandbox. Symbolic, like the Python runtime.
+    HostBinary,
     /// A host system path, such as `/usr`. The only source with a host path.
     HostSystem,
     /// A private, empty, writable filesystem that ends with the sandbox.
@@ -102,15 +120,28 @@ pub struct SandboxMount {
 
 /// A sandbox's network policy. Closed.
 ///
-/// One member, because no `network.*` capability is enforced yet (invariant 8)
-/// and raw network is off by default. A member arrives with the egress work
-/// that enforces it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+/// Raw network is off by default. `GATEWAY` is the member promised the egress
+/// work: the sandbox keeps a network namespace of its own with loopback alone,
+/// and reaches the destinations named, and nothing else, through the host's
+/// egress gateway.
+///
+/// Serialized externally tagged, so `OFF` stays the bare string a spec
+/// recorded, and a gateway policy is `{"GATEWAY":{"destinations":[...]}}`; the
+/// spec digest covers the destinations. As built, no spec names `GATEWAY`: the
+/// gateway is its sixth.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum NetworkPolicy {
     /// No network at all: a fresh network namespace with nothing in it.
     Off,
+    /// Loopback alone inside, and the named destinations through the
+    /// host's egress gateway.
+    Gateway {
+        /// Where the process may connect, at least one, each covered by a
+        /// `network.connect` the process holds.
+        destinations: Vec<NetworkDestination>,
+    },
 }
 
 /// Which syscall filter a sandbox asks for, by name. Closed.
@@ -143,6 +174,13 @@ pub struct SyscallFilter {
 }
 
 /// The resource limits a sandbox applies.
+///
+/// The first four are rlimits, applied inside. The last four are the sandbox's
+/// cgroup's, each optional: absent from a spec recorded, whose sandbox had no
+/// cgroup, and left out of the serialization when absent, so such a spec reads
+/// back with its own digest. As built no spec names them yet, since no cgroup is
+/// made; fills them with the values it applies, so a spec never names a limit
+/// nothing enforced.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct ResourceLimits {
@@ -154,6 +192,52 @@ pub struct ResourceLimits {
     pub max_file_size_bytes: u64,
     /// The largest core dump. Zero disables them.
     pub core_dump_bytes: u64,
+    /// The cgroup's `memory.max`: the most memory the sandbox's processes,
+    /// and its private tmpfs's pages, may hold together.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_max_bytes: Option<u64>,
+    /// The cgroup's `memory.swap.max`: the most swap they may use.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_swap_max_bytes: Option<u64>,
+    /// The cgroup's `pids.max`: the most tasks, processes and threads,
+    /// the kernel counts in the sandbox, whatever their user.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tasks_max: Option<u64>,
+    /// The cgroup's `cpu.weight`, 1 to 10000, 100 being the kernel's
+    /// default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_weight: Option<u64>,
+}
+
+/// What a secret reference puts in a process's environment. Closed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum SecretForm {
+    /// A stand-in, a token bound to the process and the binding that only
+    /// the process's egress gateway can swap for the credential, at the
+    /// binding's declared destinations alone. The default, under
+    /// `secrets.use`.
+    StandIn,
+    /// The credential's value itself, under `secrets.reveal`, for a binding
+    /// declared for revealing, asked of the person for each process.
+    Value,
+}
+
+/// One secret reference a process was given: which variable, which
+/// binding, and in which form.
+///
+/// Never a value and never a stand-in: a spec names what a process was
+/// given, not what it holds.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct SecretReference {
+    /// The environment variable it is put in.
+    pub variable: String,
+    /// The `process:<name>` binding it refers.
+    pub binding_id: CredentialBindingId,
+    /// What the variable holds.
+    pub form: SecretForm,
 }
 
 /// What a sandbox was asked to enforce.
@@ -176,15 +260,25 @@ pub struct SandboxSpec {
     /// A spec built in this build names `DEFAULT` at version 1, but no
     /// process is filtered yet. The filter's program is built and checked
     /// before every launch, and a spec naming no filter, or one this host
-    /// cannot build, is refused; how the program then reaches bubblewrap
-    /// waits on, and until it is built a process runs with no syscall filter
-    /// whatever its spec names.
+    /// cannot build, is refused; the program reaches bubblewrap through the
+    /// trampoline, which builds, and until then a process runs with no syscall
+    /// filter whatever its spec names. What was applied to a process is its own
+    /// record's, [`crate::process::Process::applied_syscall_filter`].
     ///
     /// Absent from a spec recorded, whose process ran with no filter. Left out
     /// of the serialization when absent, so such a spec reads back with none
     /// and its recorded digest is still the digest of the spec read back.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub syscall_filter: Option<SyscallFilter>,
+    /// The secret references the process was given, in the order requested.
+    /// Their variables are not repeated in [`Self::environment`], which names
+    /// what the backend sets.
+    ///
+    /// Empty for every spec recorded, and for every spec built lets a process
+    /// name references. Left out of the serialization when empty, so such a
+    /// spec reads back with its own digest.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub secrets: Vec<SecretReference>,
 }
 
 impl SandboxSpec {
@@ -201,8 +295,8 @@ impl SandboxSpec {
     ///
     /// # Panics
     ///
-    /// Never: every field is a string, an integer or a unit enum, which
-    /// `serde_json` always serializes.
+    /// Never: every field is a string, an integer, an enum or a list of
+    /// them, which `serde_json` always serializes.
     #[must_use]
     pub fn canonical_bytes(&self) -> Vec<u8> {
         serde_json::to_vec(self).expect("a sandbox spec always serializes")
@@ -274,6 +368,24 @@ pub enum SandboxDenialReason {
     RestrictionUnavailable,
 }
 
+/// What made a path protected, as `workspace.protected_path.attempted`
+/// records it. Closed.
+///
+/// The fixed two and the classified: no path beyond a `.git` and the root's
+/// `.oath` is protected unless a policy file says so (list is examples of what
+/// policy may guard).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum ProtectedPathKind {
+    /// A `.git` at any depth: a directory, a git file or a link.
+    Git,
+    /// The workspace root's `.oath`, its project's policy files.
+    PolicyConfiguration,
+    /// A path a policy file's `protected_paths` names.
+    Classified,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -292,13 +404,67 @@ mod tests {
                 max_open_files: 2,
                 max_file_size_bytes: 3,
                 core_dump_bytes: 0,
+                memory_max_bytes: None,
+                memory_swap_max_bytes: None,
+                tasks_max: None,
+                cpu_weight: None,
             },
             environment: vec!["PATH".into()],
             syscall_filter: Some(SyscallFilter {
                 name: SyscallFilterName::Default,
                 version: 1,
             }),
+            secrets: Vec::new(),
         }
+    }
+
+    /// A spec naming every record: the cgroup's limits, a gateway with two
+    /// destinations, a secret reference of each form, and the new mount
+    /// sources.
+    fn completed() -> SandboxSpec {
+        let mut spec = spec();
+        spec.limits.memory_max_bytes = Some(8 << 30);
+        spec.limits.memory_swap_max_bytes = Some(0);
+        spec.limits.tasks_max = Some(512);
+        spec.limits.cpu_weight = Some(50);
+        spec.network = NetworkPolicy::Gateway {
+            destinations: vec![
+                "crates.io:443".parse().unwrap(),
+                "*.githubusercontent.com:443".parse().unwrap(),
+            ],
+        };
+        let binding: CredentialBindingId = "credential_00000000-0000-4000-8000-000000000001"
+            .parse()
+            .unwrap();
+        spec.secrets = vec![
+            SecretReference {
+                variable: "GITHUB_TOKEN".into(),
+                binding_id: binding,
+                form: SecretForm::StandIn,
+            },
+            SecretReference {
+                variable: "SIGNING_KEY".into(),
+                binding_id: binding,
+                form: SecretForm::Value,
+            },
+        ];
+        for (target, source) in [
+            ("/workspace/sub/.git", MountSource::ProtectedPath),
+            (
+                "/etc/ssl/certs/ca-certificates.crt",
+                MountSource::CertificateBundle,
+            ),
+            ("/run/oath/egress.sock", MountSource::EgressSocket),
+            ("/opt/oath/bin/oath", MountSource::HostBinary),
+        ] {
+            spec.mounts.push(SandboxMount {
+                target: target.into(),
+                source,
+                host_path: None,
+                access: MountAccess::ReadOnly,
+            });
+        }
+        spec
     }
 
     #[test]
@@ -350,6 +516,98 @@ mod tests {
         let mut expected = spec();
         expected.syscall_filter = None;
         assert_eq!(read, expected);
+    }
+
+    #[test]
+    fn a_spec_recorded_before_milestone_17s_records_reads_back_with_its_own_digest() {
+        // The cgroup's limits, the secret references and the gateway are
+        // optional, absent from a spec recorded before them, and left out of
+        // the serialization when absent, so such a spec, filter and all, reads
+        // back unchanged and serializes to the bytes it was recorded as: no
+        // recorded digest changes.
+        let recorded = concat!(
+            r#"{"mounts":[{"target":"/workspace","source":"WORKSPACE","access":"READ_ONLY"}],"#,
+            r#""network":"OFF","#,
+            r#""limits":{"max_processes":1,"max_open_files":2,"max_file_size_bytes":3,"core_dump_bytes":0},"#,
+            r#""environment":["PATH"],"#,
+            r#""syscall_filter":{"name":"DEFAULT","version":1}}"#
+        );
+        let read: SandboxSpec = serde_json::from_str(recorded).unwrap();
+        assert_eq!(read, spec());
+        assert_eq!(read.canonical_bytes(), recorded.as_bytes());
+        assert_eq!(read.limits.memory_max_bytes, None);
+        assert!(read.secrets.is_empty());
+        assert_eq!(read.network, NetworkPolicy::Off);
+    }
+
+    #[test]
+    fn the_spec_digest_covers_every_milestone_17_record() {
+        // Two sandboxes differing in a cgroup limit, a destination, a
+        // reference's form or a mount's source are different confinements, so
+        // they serialize differently.
+        let base = completed();
+        let text = String::from_utf8(base.canonical_bytes()).unwrap();
+        assert!(text.contains(r#""network":{"GATEWAY":{"destinations":[{"kind":"HOST","host":"crates.io","port":443}"#), "{text}");
+        assert!(text.contains(r#""memory_max_bytes":8589934592"#), "{text}");
+        assert!(text.contains(r#""form":"STAND_IN""#), "{text}");
+        let read: SandboxSpec = serde_json::from_slice(&base.canonical_bytes()).unwrap();
+        assert_eq!(read, base);
+        assert_eq!(read.canonical_bytes(), base.canonical_bytes());
+
+        let mut variants = Vec::new();
+        let mut limit = completed();
+        limit.limits.memory_max_bytes = Some(4 << 30);
+        variants.push(limit);
+        let mut tasks = completed();
+        tasks.limits.tasks_max = None;
+        variants.push(tasks);
+        let mut port = completed();
+        port.network = NetworkPolicy::Gateway {
+            destinations: vec![
+                "crates.io:80".parse().unwrap(),
+                "*.githubusercontent.com:443".parse().unwrap(),
+            ],
+        };
+        variants.push(port);
+        let mut off = completed();
+        off.network = NetworkPolicy::Off;
+        variants.push(off);
+        let mut form = completed();
+        form.secrets[0].form = SecretForm::Value;
+        variants.push(form);
+        let mut source = completed();
+        let last = source.mounts.len() - 1;
+        source.mounts[last].source = MountSource::HostSystem;
+        variants.push(source);
+        for variant in variants {
+            assert_ne!(variant.canonical_bytes(), base.canonical_bytes());
+        }
+    }
+
+    #[test]
+    fn a_spec_never_records_a_secrets_value() {
+        // A reference names its variable, its binding and its form, and nothing
+        // a value could be put in.
+        let text = String::from_utf8(completed().canonical_bytes()).unwrap();
+        let reference = serde_json::to_value(&completed().secrets[0]).unwrap();
+        let keys: Vec<&String> = reference.as_object().unwrap().keys().collect();
+        assert_eq!(keys, ["variable", "binding_id", "form"]);
+        assert!(!text.contains("\"value\""), "{text}");
+    }
+
+    #[test]
+    fn a_gateway_or_a_form_outside_the_vocabulary_does_not_decode() {
+        // The network policy, a destination's kind and a reference's form are
+        // closed, so a row naming another is corrupt.
+        let mut value = serde_json::to_value(completed()).unwrap();
+        value["network"] = "OPEN".into();
+        assert!(serde_json::from_value::<SandboxSpec>(value).is_err());
+        let mut value = serde_json::to_value(completed()).unwrap();
+        value["secrets"][0]["form"] = "PLAINTEXT".into();
+        assert!(serde_json::from_value::<SandboxSpec>(value).is_err());
+        let mut value = serde_json::to_value(completed()).unwrap();
+        value["mounts"][1]["source"] = "HOST_HOME".into();
+        assert!(serde_json::from_value::<SandboxSpec>(value).is_err());
     }
 
     #[test]

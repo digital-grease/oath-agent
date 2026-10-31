@@ -435,6 +435,8 @@ impl ProcessSupervisor {
             ended_at: None,
         };
         let process = Process {
+            applied_syscall_filter: None,
+            limit_reached: None,
             id: self.writer.ids().next(),
             owner_agent_id: None,
             task_id: None,
@@ -498,6 +500,7 @@ impl ProcessSupervisor {
                 stream,
                 now,
                 DomainEvent::ProcessStarted(ProcessStarted {
+                    applied_syscall_filter: None,
                     process_id,
                     sandbox_id: sandbox.id,
                     backend: sandbox.backend,
@@ -650,6 +653,8 @@ impl ProcessSupervisor {
             ended_at: None,
         };
         let process = Process {
+            applied_syscall_filter: None,
+            limit_reached: None,
             id: self.writer.ids().next(),
             owner_agent_id: Some(context.agent_id),
             task_id: Some(context.task_id),
@@ -676,6 +681,7 @@ impl ProcessSupervisor {
                 self.stream(context),
                 now,
                 DomainEvent::ProcessStarted(ProcessStarted {
+                    applied_syscall_filter: None,
                     process_id: process.id,
                     sandbox_id: sandbox.id,
                     backend: sandbox.backend,
@@ -782,6 +788,7 @@ impl ProcessSupervisor {
             context,
             process_id,
             ProcessEnd {
+                limit_reached: None,
                 status,
                 exit_code,
                 stdout_artifact_id: stdout.artifact_id(),
@@ -1052,6 +1059,7 @@ fn keep(bytes: &[u8], kind: ArtifactKind, artifacts: &Arc<dyn ArtifactStore>) ->
 
 const fn empty_end(status: ProcessStatus) -> ProcessEnd {
     ProcessEnd {
+        limit_reached: None,
         status,
         exit_code: None,
         stdout_artifact_id: None,

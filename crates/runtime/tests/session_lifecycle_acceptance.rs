@@ -351,9 +351,14 @@ impl Lab {
             plugin_instance_id: None,
             spec_digest: ContentDigest::new(DigestAlgorithm::Blake3, vec![7; 32]).unwrap(),
             spec: SandboxSpec {
+                secrets: Vec::new(),
                 mounts: Vec::new(),
                 network: NetworkPolicy::Off,
                 limits: ResourceLimits {
+                    tasks_max: None,
+                    cpu_weight: None,
+                    memory_max_bytes: None,
+                    memory_swap_max_bytes: None,
                     max_processes: 256,
                     max_open_files: 1024,
                     max_file_size_bytes: 1 << 30,
@@ -367,6 +372,8 @@ impl Lab {
             ended_at: None,
         };
         let process = Process {
+            applied_syscall_filter: None,
+            limit_reached: None,
             id: self.writer.ids().next(),
             owner_agent_id: Some(agent),
             task_id: Some(task_id),
@@ -394,6 +401,7 @@ impl Lab {
                     StreamRef::task(task_id),
                     now,
                     DomainEvent::ProcessStarted(ProcessStarted {
+                        applied_syscall_filter: None,
                         process_id: process.id,
                         sandbox_id: sandbox.id,
                         backend: sandbox.backend,
@@ -421,6 +429,7 @@ impl Lab {
     fn end(&self, session_id: SessionId, process_id: ProcessId, exit_code: i32) {
         let process = self.process(process_id);
         let end = ProcessEnd {
+            limit_reached: None,
             status: ProcessStatus::Exited,
             exit_code: Some(exit_code),
             stdout_artifact_id: None,
@@ -432,6 +441,7 @@ impl Lab {
                     StreamRef::task(process.task_id.unwrap()),
                     self.clock.now(),
                     DomainEvent::ProcessEnded(ProcessEnded {
+                        limit_reached: None,
                         process_id,
                         status: end.status,
                         exit_code: end.exit_code,

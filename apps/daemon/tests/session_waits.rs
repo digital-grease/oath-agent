@@ -257,9 +257,14 @@ fn left_running(harness: &Harness, session_id: SessionId, process_id: ProcessId)
         )
         .unwrap(),
         spec: oath_core::sandbox::SandboxSpec {
+            secrets: Vec::new(),
             mounts: Vec::new(),
             network: oath_core::sandbox::NetworkPolicy::Off,
             limits: oath_core::sandbox::ResourceLimits {
+                tasks_max: None,
+                cpu_weight: None,
+                memory_max_bytes: None,
+                memory_swap_max_bytes: None,
                 max_processes: 256,
                 max_open_files: 1024,
                 max_file_size_bytes: 1 << 30,
@@ -273,6 +278,8 @@ fn left_running(harness: &Harness, session_id: SessionId, process_id: ProcessId)
         ended_at: None,
     };
     let process = Process {
+        applied_syscall_filter: None,
+        limit_reached: None,
         id: process_id,
         owner_agent_id: session.root_agent_id,
         task_id: Some(task_id),
@@ -300,6 +307,7 @@ fn left_running(harness: &Harness, session_id: SessionId, process_id: ProcessId)
                 StreamRef::task(task_id),
                 now,
                 DomainEvent::ProcessStarted(ProcessStarted {
+                    applied_syscall_filter: None,
                     process_id,
                     sandbox_id: sandbox.id,
                     backend: sandbox.backend,

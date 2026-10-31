@@ -70,6 +70,8 @@ fn record(writer: &EventWriter, clock: &FixedClock, binding: &CredentialBinding,
 
 fn binding(name: &str, integration: &str) -> CredentialBinding {
     CredentialBinding {
+        destinations: Vec::new(),
+        reveal: false,
         id: oath_core::ids::CredentialBindingId::generate(),
         name: name.into(),
         credential_type: CredentialType::ApiKey,
@@ -151,4 +153,30 @@ fn a_revoked_or_unknown_binding_resolves_nothing() {
         resolve_stored(&db, &Echo, "missing", "github"),
         Err(StoredCredentialError::Unknown(_))
     ));
+}
+
+// A binding for processes, recorded `process:<name>`, is never handed to an
+// integration, a deployment or a plugin's destination, whatever name each asks
+// with, its own included.
+#[test]
+fn a_binding_for_processes_is_refused_to_every_other_kind_of_target() {
+    let (_dir, db, writer, clock) = store();
+    let target = oath_core::process::process_binding_target("gh-token");
+    let mut process = binding("gh-token", &target);
+    process.reveal = true;
+    record(&writer, &clock, &process, true);
+    for asked in [
+        "gh-token".to_owned(),
+        "github".to_owned(),
+        oath_core::inference::deployment_binding_target("gh-token"),
+        oath_core::plugin::plugin_binding_target("gh-token"),
+    ] {
+        assert!(
+            matches!(
+                resolve_stored(&db, &Echo, "gh-token", &asked),
+                Err(StoredCredentialError::OtherIntegration { .. })
+            ),
+            "{asked}"
+        );
+    }
 }

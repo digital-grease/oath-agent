@@ -14,7 +14,8 @@ use oath_core::Timestamp;
 use oath_core::ids::{
     AgentId, ArtifactId, OperationId, ProcessId, SandboxId, SessionId, TaskId, WorkspaceId,
 };
-use oath_core::process::{Process, ProcessStatus, SupervisorIdentity};
+use oath_core::process::{LimitReached, Process, ProcessStatus, SupervisorIdentity};
+use oath_core::sandbox::{SyscallFilter, SyscallFilterName};
 
 use super::{
     classify_insert_error, column, enum_from_sql, enum_to_sql, id_from_sql, json_from_sql,
@@ -28,7 +29,8 @@ const ENTITY: &str = "process";
 const COLUMNS: &str = "id, owner_agent_id, task_id, workspace_id, sandbox_id, operation_id, \
      command, lifecycle_class, supervisor_backend, supervisor_identity_backend, \
      supervisor_identity_handle, status, started_at, ended_at, stdout_artifact_id, \
-     stderr_artifact_id, exit_code, plugin_instance_id";
+     stderr_artifact_id, exit_code, plugin_instance_id, limit_reached, \
+     applied_syscall_filter_name, applied_syscall_filter_version";
 
 /// How a process ended, as `process.ended` records it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -42,6 +44,8 @@ pub struct ProcessEnd {
     pub stdout_artifact_id: Option<ArtifactId>,
     /// Captured stderr, likewise.
     pub stderr_artifact_id: Option<ArtifactId>,
+    /// Which cgroup limit it reached, if any (migration 0035).
+    pub limit_reached: Option<LimitReached>,
 }
 
 /// Record a process.
@@ -60,10 +64,14 @@ pub(crate) fn insert(tx: &Transaction<'_>, process: &Process) -> StoreResult<()>
         None => (None, None),
     };
     process.validate()?;
+    let (filter_name, filter_version) = match &process.applied_syscall_filter {
+        Some(filter) => (Some(enum_to_sql(&filter.name)?), Some(filter.version)),
+        None => (None, None),
+    };
     let result = tx.execute(
         &format!(
             "INSERT INTO processes ({COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, \
-             ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)"
+             ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21)"
         ),
         params![
             process.id.to_string(),
@@ -87,6 +95,9 @@ pub(crate) fn insert(tx: &Transaction<'_>, process: &Process) -> StoreResult<()>
             process.stderr_artifact_id.map(|id| id.to_string()),
             process.exit_code,
             process.plugin_instance_id.map(|id| id.to_string()),
+            process.limit_reached.map(|l| enum_to_sql(&l)).transpose()?,
+            filter_name,
+            filter_version,
         ],
     );
     result
@@ -122,14 +133,15 @@ pub(crate) fn end(
         .execute(
             "UPDATE processes
              SET status = ?1, ended_at = ?2, exit_code = ?3, stdout_artifact_id = ?4,
-                 stderr_artifact_id = ?5
-             WHERE id = ?6 AND ended_at IS NULL",
+                 stderr_artifact_id = ?5, limit_reached = ?6
+             WHERE id = ?7 AND ended_at IS NULL",
             params![
                 enum_to_sql(&end.status)?,
                 ended_at.to_rfc3339(),
                 end.exit_code,
                 end.stdout_artifact_id.map(|a| a.to_string()),
                 end.stderr_artifact_id.map(|a| a.to_string()),
+                end.limit_reached.map(|l| enum_to_sql(&l)).transpose()?,
                 &id,
             ],
         )
@@ -257,6 +269,26 @@ fn from_row(row: &rusqlite::Row<'_>) -> StoreResult<Process> {
             ));
         }
     };
+    let applied_syscall_filter = match (opt_text(row, 19)?, column::<Option<i64>>(row, 20)?) {
+        (Some(name), Some(version)) => Some(SyscallFilter {
+            name: enum_from_sql::<SyscallFilterName>(TABLE, "applied_syscall_filter_name", &name)?,
+            version: u32::try_from(version).map_err(|_| {
+                StoreError::corrupt(
+                    TABLE,
+                    "applied_syscall_filter_version",
+                    "a filter's version is a positive 32-bit number",
+                )
+            })?,
+        }),
+        (None, None) => None,
+        _ => {
+            return Err(StoreError::corrupt(
+                TABLE,
+                "applied_syscall_filter_name",
+                "an applied filter has its name and its version, or neither",
+            ));
+        }
+    };
     Ok(Process {
         id: id_from_sql::<ProcessId>(TABLE, "id", &column::<String>(row, 0)?)?,
         owner_agent_id: opt_id_from_sql::<AgentId>(TABLE, "owner_agent_id", opt_text(row, 1)?)?,
@@ -277,5 +309,9 @@ fn from_row(row: &rusqlite::Row<'_>) -> StoreResult<Process> {
         stdout_artifact_id: opt_id_from_sql(TABLE, "stdout_artifact_id", opt_text(row, 14)?)?,
         stderr_artifact_id: opt_id_from_sql(TABLE, "stderr_artifact_id", opt_text(row, 15)?)?,
         exit_code: column(row, 16)?,
+        limit_reached: opt_text(row, 18)?
+            .map(|raw| enum_from_sql(TABLE, "limit_reached", &raw))
+            .transpose()?,
+        applied_syscall_filter,
     })
 }

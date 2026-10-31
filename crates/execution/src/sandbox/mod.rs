@@ -79,6 +79,12 @@ pub const LIMITS: ResourceLimits = ResourceLimits {
     max_open_files: 1024,
     max_file_size_bytes: 1 << 30,
     core_dump_bytes: 0,
+    // The cgroup's, recorded only once applied: a sandbox its cgroup and these
+    // their values.
+    memory_max_bytes: None,
+    memory_swap_max_bytes: None,
+    tasks_max: None,
+    cpu_weight: None,
 };
 
 /// The syscall filter every spec names: `DEFAULT`, at version 1.
@@ -403,6 +409,7 @@ pub fn derive_spec(
         }
     }
     SandboxSpec {
+        secrets: Vec::new(),
         mounts,
         network: NetworkPolicy::Off,
         limits: LIMITS,

@@ -35,8 +35,8 @@ use crate::inference::{
 };
 use crate::kernel::{KernelEndReason, KernelSnapshot, PythonKernel, SkippedVariable};
 use crate::operation::{OperationResolution, OperationStatus, RecoveryStrategy};
-use crate::process::{CommandLine, ProcessLifecycleClass, ProcessStatus};
-use crate::sandbox::{SandboxBackendKind, SandboxDenialReason};
+use crate::process::{CommandLine, LimitReached, ProcessLifecycleClass, ProcessStatus};
+use crate::sandbox::{ProtectedPathKind, SandboxBackendKind, SandboxDenialReason, SyscallFilter};
 use crate::session::{LoopOutcome, TurnStatus};
 use crate::task::{TaskStateField, TaskStatus};
 use crate::time::Timestamp;
@@ -1892,6 +1892,12 @@ pub struct ProcessStarted {
     /// The operation that ran it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub operation_id: Option<OperationId>,
+    /// The syscall filter its launch applies, the `Process`'s
+    /// `applied_syscall_filter?`. Absent means none, which is every launch
+    /// delivers the filter; additive, so an event written before decodes
+    /// unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub applied_syscall_filter: Option<SyscallFilter>,
 }
 
 /// A registered process reached a terminal status.
@@ -1914,6 +1920,11 @@ pub struct ProcessEnded {
     /// Captured stderr, likewise.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stderr_artifact_id: Option<ArtifactId>,
+    /// Which cgroup limit it reached, if any: `MEMORY` on a `FAILED` ending,
+    /// `TASKS` on any. Absent a sandbox its cgroup; additive, so an event
+    /// written before decodes unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit_reached: Option<LimitReached>,
 }
 
 /// The host refused to launch a process it could not confine.
@@ -1939,6 +1950,157 @@ pub struct SandboxDenied {
     /// The operation it refused, when the launch belonged to one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub operation_id: Option<OperationId>,
+}
+
+// ── Sandbox completion ──────────────────────────────────────
+//
+// Rows. Their records land, each payload only until the unit that emits it: a
+// protected path a process created, the fourth; secret references, the fifth;
+// the egress gateway, the sixth. Each is withheld from clients, as
+// `sandbox.denied` is.
+
+/// A protected path one process created without authority, found when the
+/// host walked its workspace afterwards. Display form `ProtectedPathAttempt`.
+///
+/// Each one found was quarantined, moved into the host's data directory
+/// under the process that made it; nothing is deleted. The quarantine's place
+/// is derived from the process and the path, so no host path is recorded. On
+/// the stream of the operation that ran the process, or its task's, as
+/// `process.ended` is.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct ProtectedPathAttempt {
+    /// The process that created them.
+    pub process_id: ProcessId,
+    /// The workspace they were created in.
+    pub workspace_id: WorkspaceId,
+    /// The operation that ran the process, when one did.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operation_id: Option<OperationId>,
+    /// The first [`ProtectedPathAttempt::LISTED_PATHS`] found, in the order
+    /// the walk found them.
+    pub paths: Vec<ProtectedPathFound>,
+    /// How many were found in all.
+    pub count: u32,
+}
+
+/// One protected path a process created, relative to its workspace's root.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct ProtectedPathFound {
+    /// The path, relative to the workspace's root, `/`-separated.
+    pub path: String,
+    /// What made it protected.
+    pub kind: ProtectedPathKind,
+}
+
+impl ProtectedPathAttempt {
+    /// How many paths are named.
+    ///
+    /// **Provisional**, as [`ChangeSetConflicted::LISTED_PATHS`] is: a
+    /// process can create more protected paths than an event may be large;
+    /// sixty-four shows a person what happened, and `count` says how many there
+    /// were.
+    pub const LISTED_PATHS: usize = 64;
+
+    /// An attempt naming at most [`Self::LISTED_PATHS`] of `found`.
+    #[must_use]
+    pub fn new(
+        process_id: ProcessId,
+        workspace_id: WorkspaceId,
+        operation_id: Option<OperationId>,
+        found: &[ProtectedPathFound],
+    ) -> Self {
+        Self {
+            process_id,
+            workspace_id,
+            operation_id,
+            paths: found.iter().take(Self::LISTED_PATHS).cloned().collect(),
+            count: u32::try_from(found.len()).unwrap_or(u32::MAX),
+        }
+    }
+}
+
+/// The egress gateway refused a process's connection. Display form
+/// `EgressDenied`.
+///
+/// Recorded for the first refusal of a destination by a process, with
+/// `refusals` 1; the refusals of that destination after it are counted and,
+/// when there were any, recorded once more when the process ends, with
+/// their number, so a retrying tool cannot flood the ledger (**Provisional**,
+/// reading "the first per destination per process with a count of the rest").
+/// Never a request's body or headers. On the stream of the operation that ran
+/// the process, or its task's.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct EgressDenied {
+    /// The process refused.
+    pub process_id: ProcessId,
+    /// The operation that ran it, when one did.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operation_id: Option<OperationId>,
+    /// The host the process asked for, a name or a literal address, as it
+    /// asked, cut to [`crate::egress::MAX_HOST_NAME_BYTES`] bytes.
+    pub host: String,
+    /// The port it asked for.
+    pub port: u16,
+    /// The address refused, for `ADDRESS_REFUSED`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub address: Option<std::net::IpAddr>,
+    /// Why.
+    pub reason: crate::egress::EgressDenialReason,
+    /// How many refusals of this destination this event accounts for.
+    pub refusals: u32,
+}
+
+/// What one process sent to and received from one destination through its
+/// egress gateway, recorded when the process ends. Display form `EgressUsed`.
+///
+/// One per destination the process reached. Never a body. On the stream of
+/// the operation that ran the process, or its task's, before its
+/// `process.ended`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct EgressUsed {
+    /// The process.
+    pub process_id: ProcessId,
+    /// The operation that ran it, when one did.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operation_id: Option<OperationId>,
+    /// The host it asked for, a name or a literal address, as it asked.
+    pub host: String,
+    /// The port.
+    pub port: u16,
+    /// The connections it made there.
+    pub connections: u32,
+    /// The bytes it sent there.
+    pub bytes_sent: u64,
+    /// The bytes it received from there.
+    pub bytes_received: u64,
+    /// When its first connection there opened.
+    pub first_at: Timestamp,
+    /// When its last connection there closed.
+    pub last_at: Timestamp,
+    /// The binding a stand-in was swapped for there, when one was.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub binding_id: Option<crate::ids::CredentialBindingId>,
+}
+
+/// A process asked for a credential's value, recorded before the decision.
+/// Display form `SecretRevealRequested`.
+///
+/// Names the binding and the variable, never the value. On the stream of
+/// the operation that asks, before its authorization is decided: the person
+/// is asked for each process, and no standing rule waives it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct SecretRevealRequested {
+    /// The operation whose process would hold the value.
+    pub operation_id: OperationId,
+    /// The `process:<name>` binding asked for.
+    pub binding_id: crate::ids::CredentialBindingId,
+    /// The environment variable the value would be put in.
+    pub variable: String,
 }
 
 /// A structured value satisfied the task's `result_schema`.
@@ -2681,6 +2843,18 @@ pub enum DomainEvent {
     /// See [`SandboxDenied`].
     #[serde(rename = "sandbox.denied")]
     SandboxDenied(SandboxDenied),
+    /// See [`ProtectedPathAttempt`].
+    #[serde(rename = "workspace.protected_path.attempted")]
+    ProtectedPathAttempt(ProtectedPathAttempt),
+    /// See [`EgressDenied`].
+    #[serde(rename = "egress.denied")]
+    EgressDenied(EgressDenied),
+    /// See [`EgressUsed`].
+    #[serde(rename = "egress.used")]
+    EgressUsed(EgressUsed),
+    /// See [`SecretRevealRequested`].
+    #[serde(rename = "secret.reveal.requested")]
+    SecretRevealRequested(SecretRevealRequested),
     /// See [`TaskDeliverableProduced`].
     #[serde(rename = "task.deliverable.produced")]
     TaskDeliverableProduced(TaskDeliverableProduced),
@@ -3035,6 +3209,10 @@ impl DomainEvent {
             Self::ProcessStarted(_) => "process.started",
             Self::ProcessEnded(_) => "process.ended",
             Self::SandboxDenied(_) => "sandbox.denied",
+            Self::ProtectedPathAttempt(_) => "workspace.protected_path.attempted",
+            Self::EgressDenied(_) => "egress.denied",
+            Self::EgressUsed(_) => "egress.used",
+            Self::SecretRevealRequested(_) => "secret.reveal.requested",
             Self::TaskDeliverableProduced(_) => "task.deliverable.produced",
             Self::InferenceOutputRejected(_) => "inference.output.rejected",
             Self::WorkspaceCreated(_) => "workspace.created",
@@ -3420,6 +3598,7 @@ mod tests {
                 grant_ids: vec![GrantId::generate()],
             }),
             DomainEvent::ProcessStarted(ProcessStarted {
+                applied_syscall_filter: None,
                 process_id: ProcessId::generate(),
                 sandbox_id: SandboxId::generate(),
                 backend: SandboxBackendKind::Bubblewrap,
@@ -3432,6 +3611,7 @@ mod tests {
                 operation_id: Some(OperationId::generate()),
             }),
             DomainEvent::ProcessEnded(ProcessEnded {
+                limit_reached: None,
                 process_id: ProcessId::generate(),
                 status: ProcessStatus::Exited,
                 exit_code: Some(0),
@@ -3881,6 +4061,8 @@ mod tests {
             }),
             DomainEvent::CredentialBindingRecorded(CredentialBindingRecorded {
                 binding: crate::inference::CredentialBinding {
+                    destinations: Vec::new(),
+                    reveal: false,
                     id: crate::ids::CredentialBindingId::generate(),
                     name: "github".into(),
                     credential_type: crate::inference::CredentialType::ApiKey,
@@ -4069,6 +4251,41 @@ mod tests {
                 }],
                 Some("<Figure size 640x480 with 1 Axes>"),
             )),
+            DomainEvent::ProtectedPathAttempt(ProtectedPathAttempt::new(
+                ProcessId::generate(),
+                WorkspaceId::generate(),
+                Some(OperationId::generate()),
+                &[ProtectedPathFound {
+                    path: "vendor/lib/.git".into(),
+                    kind: ProtectedPathKind::Git,
+                }],
+            )),
+            DomainEvent::EgressDenied(EgressDenied {
+                process_id: ProcessId::generate(),
+                operation_id: Some(OperationId::generate()),
+                host: "metadata.example.internal".into(),
+                port: 80,
+                address: Some("169.254.169.254".parse().unwrap()),
+                reason: crate::egress::EgressDenialReason::AddressRefused,
+                refusals: 1,
+            }),
+            DomainEvent::EgressUsed(EgressUsed {
+                process_id: ProcessId::generate(),
+                operation_id: Some(OperationId::generate()),
+                host: "crates.io".into(),
+                port: 443,
+                connections: 3,
+                bytes_sent: 2_048,
+                bytes_received: 1 << 20,
+                first_at: Timestamp::UNIX_EPOCH,
+                last_at: Timestamp::UNIX_EPOCH,
+                binding_id: None,
+            }),
+            DomainEvent::SecretRevealRequested(SecretRevealRequested {
+                operation_id: OperationId::generate(),
+                binding_id: crate::ids::CredentialBindingId::generate(),
+                variable: "SIGNING_KEY".into(),
+            }),
         ]
     }
 
@@ -4284,11 +4501,15 @@ mod tests {
                 DomainEvent::PersonQuestionWithdrawn(_) => 129,
                 DomainEvent::KernelNamespaceDiscarded(_) => 130,
                 DomainEvent::KernelDisplayProduced(_) => 131,
+                DomainEvent::ProtectedPathAttempt(_) => 132,
+                DomainEvent::EgressDenied(_) => 133,
+                DomainEvent::EgressUsed(_) => 134,
+                DomainEvent::SecretRevealRequested(_) => 135,
             }
         }
         let listed: std::collections::BTreeSet<usize> =
             all_variants().iter().map(ordinal).collect();
-        assert_eq!(listed.len(), 132);
+        assert_eq!(listed.len(), 136);
     }
 
     #[test]
@@ -4320,6 +4541,7 @@ mod tests {
         let stdout = ArtifactId::generate();
         let stderr = ArtifactId::generate();
         let ended = DomainEvent::ProcessEnded(ProcessEnded {
+            limit_reached: None,
             process_id: ProcessId::generate(),
             status: ProcessStatus::Exited,
             exit_code: Some(1),
@@ -4343,8 +4565,9 @@ mod tests {
         // release three plugin rows, an approval's presentation, a remote
         // agent's card and five remote task rows; five session lifecycle rows,
         // a runtime checkpoint and three person-question rows; namespace
-        // discard and display rows.
-        assert_eq!(all_variants().len(), 132);
+        // discard and display rows; protected path, two egress rows and a
+        // secret's reveal.
+        assert_eq!(all_variants().len(), 136);
     }
 
     #[test]
@@ -4411,6 +4634,8 @@ mod tests {
                 "context.demand.planned",
                 "credential.binding.recorded",
                 "credential.binding.revoked",
+                "egress.denied",
+                "egress.used",
                 "extension.disabled",
                 "extension.enabled",
                 "extension.installed",
@@ -4478,6 +4703,7 @@ mod tests {
                 "remote_task.updated",
                 "runtime.checkpoint.created",
                 "sandbox.denied",
+                "secret.reveal.requested",
                 "session.archived",
                 "session.assistant_message.completed",
                 "session.closed",
@@ -4506,6 +4732,7 @@ mod tests {
                 "working_memory.item.expired",
                 "workspace.created",
                 "workspace.ended",
+                "workspace.protected_path.attempted",
                 "workspace.trust.granted",
                 "workspace.trust.revoked",
             ]
@@ -4562,6 +4789,11 @@ mod tests {
                         // A runtime checkpoint is a durable object of the session's
                         // runtime, not a context checkpoint.
                         | "runtime"
+                        // The egress gateway's audit and a secret's reveal;
+                        // fixed `secret.*`'s identifier before it had a
+                        // milestone.
+                        | "egress"
+                        | "secret"
                 ),
                 "unexpected namespace {:?}",
                 ty.namespace()

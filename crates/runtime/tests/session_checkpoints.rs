@@ -713,9 +713,14 @@ fn record_a_kernel_save(lab: &Lab, session_id: SessionId) -> oath_core::ids::Art
         task_id: Some(task_id),
         spec_digest: ContentDigest::new(DigestAlgorithm::Blake3, vec![3; 32]).unwrap(),
         spec: SandboxSpec {
+            secrets: Vec::new(),
             mounts: Vec::new(),
             network: NetworkPolicy::Off,
             limits: ResourceLimits {
+                tasks_max: None,
+                cpu_weight: None,
+                memory_max_bytes: None,
+                memory_swap_max_bytes: None,
                 max_processes: 256,
                 max_open_files: 1024,
                 max_file_size_bytes: 1 << 30,
@@ -730,6 +735,8 @@ fn record_a_kernel_save(lab: &Lab, session_id: SessionId) -> oath_core::ids::Art
         plugin_instance_id: None,
     };
     let process = Process {
+        applied_syscall_filter: None,
+        limit_reached: None,
         id: ids.next(),
         owner_agent_id: Some(agent_id),
         task_id: Some(task_id),
@@ -753,6 +760,7 @@ fn record_a_kernel_save(lab: &Lab, session_id: SessionId) -> oath_core::ids::Art
     };
     commit(
         DomainEvent::ProcessStarted(oath_core::event::ProcessStarted {
+            applied_syscall_filter: None,
             process_id: process.id,
             sandbox_id: sandbox.id,
             backend: sandbox.backend,

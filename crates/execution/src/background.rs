@@ -370,6 +370,7 @@ impl HeldProcesses {
             let stdout_artifact_id = store(&held.stdout, ArtifactKind::ProcessStdout, &artifacts);
             let stderr_artifact_id = store(&held.stderr, ArtifactKind::ProcessStderr, &artifacts);
             let end = ProcessEnd {
+                limit_reached: None,
                 status,
                 exit_code,
                 stdout_artifact_id,
@@ -672,6 +673,7 @@ pub(crate) fn supervise_channel(adoption: Adoption) -> Channelled {
         let _ = err.await;
         let stderr_artifact_id = store(&stderr, ArtifactKind::ProcessStderr, &artifacts);
         let end = ProcessEnd {
+            limit_reached: None,
             status,
             exit_code,
             stdout_artifact_id: None,
@@ -711,6 +713,7 @@ pub fn recover_processes(
     let mut lost = Vec::new();
     for process in process_repo::list_unended(&db.reader()?)? {
         let end = ProcessEnd {
+            limit_reached: None,
             status: ProcessStatus::Lost,
             exit_code: None,
             stdout_artifact_id: None,
@@ -732,6 +735,7 @@ pub fn recover_processes(
             stream,
             clock.now(),
             DomainEvent::ProcessEnded(ProcessEnded {
+                limit_reached: end.limit_reached,
                 process_id: process.id,
                 status: end.status,
                 exit_code: None,
@@ -788,6 +792,7 @@ pub(crate) fn record_end(
                 StreamRef::extension(*extension_id),
                 clock.now(),
                 DomainEvent::ProcessEnded(ProcessEnded {
+                    limit_reached: end.limit_reached,
                     process_id,
                     status: end.status,
                     exit_code: end.exit_code,
@@ -812,6 +817,7 @@ pub(crate) fn record_end(
         stream,
         clock.now(),
         DomainEvent::ProcessEnded(ProcessEnded {
+            limit_reached: end.limit_reached,
             process_id,
             status: end.status,
             exit_code: end.exit_code,
@@ -921,6 +927,7 @@ impl Drop for Abandoned {
             &end.owner,
             end.process_id,
             ProcessEnd {
+                limit_reached: None,
                 status: ProcessStatus::Cancelled,
                 exit_code: None,
                 stdout_artifact_id,

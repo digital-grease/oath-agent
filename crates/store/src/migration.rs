@@ -240,6 +240,13 @@ pub const MIGRATIONS: &[Migration] = &[
         sql: include_str!("migrations/0034_python_sdk_and_kernel.sql"),
         rebuilds_tables: true,
     },
+    // The pre-Milestone-17 reconciliation's "0034", renumbered.
+    Migration {
+        version: 35,
+        name: "sandbox_completion",
+        sql: include_str!("migrations/0035_sandbox_completion.sql"),
+        rebuilds_tables: false,
+    },
 ];
 
 /// Every migration of the evaluation store, `eval.db`, in ascending version
@@ -1089,5 +1096,144 @@ mod tests {
         );
         discard("ksnapshot_2").unwrap();
         assert!(discard("ksnapshot_none").is_err(), "a discard names a save");
+    }
+
+    #[test]
+    fn a_limit_a_filter_and_a_process_binding_are_recorded_and_an_older_store_keeps_its_rows() {
+        // 0035 adds a process's limit reached and applied filter, and a
+        // binding's destinations and reveal, every existing row taking the
+        // value that says nothing happened, and each column's rule held.
+        let connection = connection();
+        connection
+            .execute_batch(
+                "CREATE TABLE schema_migrations (
+                     version    INTEGER PRIMARY KEY,
+                     name       TEXT    NOT NULL,
+                     checksum   TEXT    NOT NULL,
+                     applied_at TEXT    NOT NULL
+                 ) STRICT;",
+            )
+            .unwrap();
+        for migration in MIGRATIONS.iter().take_while(|m| m.version < 35) {
+            if migration.rebuilds_tables {
+                connection
+                    .pragma_update(None, "foreign_keys", "OFF")
+                    .unwrap();
+            }
+            apply_one(&connection, migration, &checksum(migration.sql)).unwrap();
+            if migration.rebuilds_tables {
+                connection
+                    .pragma_update(None, "foreign_keys", "ON")
+                    .unwrap();
+            }
+        }
+        connection
+            .execute_batch(
+                r#"INSERT INTO principals (id, kind, display_name, tenant_scope, status, created_at)
+                   VALUES ('principal_1', 'USER', 'local', NULL, 'ACTIVE', '2026-01-01T00:00:00Z');
+                   INSERT INTO sessions (id, principal_id, status, created_at, updated_at)
+                   VALUES ('session_a', 'principal_1', 'ACTIVE', '2026-01-01T00:00:00Z',
+                           '2026-01-01T00:00:00Z');
+                   INSERT INTO tasks (id, session_id, objective, created_at)
+                   VALUES ('task_1', 'session_a', 'x', '2026-01-01T00:00:00Z');
+                   INSERT INTO sandboxes (id, backend, workspace_id, task_id, spec_digest, spec,
+                                          status, created_at)
+                   VALUES ('sandbox_1', 'BUBBLEWRAP', 'workspace_1', 'task_1', 'blake3:00', '{}',
+                           'ACTIVE', '2026-01-01T00:00:00Z');
+                   INSERT INTO processes (id, owner_agent_id, task_id, workspace_id, sandbox_id,
+                                          command, lifecycle_class, status, started_at)
+                   VALUES ('process_old', 'agent_1', 'task_1', 'workspace_1', 'sandbox_1', '{}',
+                           'ATTACHED', 'RUNNING', '2026-01-01T00:00:00Z');
+                   INSERT INTO credential_bindings (id, name, credential_type,
+                       provider_or_integration, principal_id, storage_ref, status)
+                   VALUES ('binding_old', 'github', 'API_KEY', 'github', 'principal_1',
+                           '[{"kind":"ENVIRONMENT","variable":"GITHUB_TOKEN"}]', 'ACTIVE');"#,
+            )
+            .unwrap();
+
+        apply_all(&connection).unwrap();
+
+        let (limit, filter): (Option<String>, Option<String>) = connection
+            .query_row(
+                "SELECT limit_reached, applied_syscall_filter_name FROM processes
+                 WHERE id = 'process_old'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            (limit, filter),
+            (None, None),
+            "no process reached or applied anything"
+        );
+        let (destinations, reveal): (String, i64) = connection
+            .query_row(
+                "SELECT destinations, reveal FROM credential_bindings WHERE id = 'binding_old'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!((destinations.as_str(), reveal), ("[]", 0));
+
+        // A process's limit, on its ending alone, and `MEMORY` on `FAILED`.
+        let process = |id: &str, status: &str, limit: Option<&str>| {
+            connection.execute(
+                "INSERT INTO processes (id, owner_agent_id, task_id, workspace_id, sandbox_id,
+                     command, lifecycle_class, status, started_at, ended_at, limit_reached)
+                 VALUES (?1, 'agent_1', 'task_1', 'workspace_1', 'sandbox_1', '{}', 'ATTACHED',
+                         ?2, '2026-01-01T00:00:00Z',
+                         CASE WHEN ?2 = 'RUNNING' THEN NULL ELSE '2026-01-01T00:00:01Z' END, ?3)",
+                rusqlite::params![id, status, limit],
+            )
+        };
+        process("oom", "FAILED", Some("MEMORY")).unwrap();
+        process("forkbomb", "EXITED", Some("TASKS")).unwrap();
+        assert!(process("running", "RUNNING", Some("TASKS")).is_err());
+        assert!(process("exited-oom", "EXITED", Some("MEMORY")).is_err());
+        assert!(process("disk", "FAILED", Some("DISK")).is_err());
+
+        // An applied filter, its name and version together.
+        let filtered = |id: &str, name: Option<&str>, version: Option<i64>| {
+            connection.execute(
+                "INSERT INTO processes (id, owner_agent_id, task_id, workspace_id, sandbox_id,
+                     command, lifecycle_class, status, started_at,
+                     applied_syscall_filter_name, applied_syscall_filter_version)
+                 VALUES (?1, 'agent_1', 'task_1', 'workspace_1', 'sandbox_1', '{}', 'ATTACHED',
+                         'RUNNING', '2026-01-01T00:00:00Z', ?2, ?3)",
+                rusqlite::params![id, name, version],
+            )
+        };
+        filtered("filtered", Some("DEFAULT"), Some(1)).unwrap();
+        assert!(filtered("nameless", None, Some(1)).is_err());
+        assert!(filtered("versionless", Some("DEFAULT"), None).is_err());
+        assert!(filtered("zero", Some("DEFAULT"), Some(0)).is_err());
+        assert!(filtered("permissive", Some("PERMISSIVE"), Some(1)).is_err());
+
+        // A binding for processes: destinations or reveal, exactly one, an
+        // API key; no other binding declares either.
+        let binding = |id: &str, kind: &str, target: &str, destinations: &str, reveal: i64| {
+            connection.execute(
+                "INSERT INTO credential_bindings (id, name, credential_type,
+                     provider_or_integration, principal_id, storage_ref, status, destinations,
+                     reveal)
+                 VALUES (?1, ?1, ?2, ?3, 'principal_1',
+                         '[{\"kind\":\"ENVIRONMENT\",\"variable\":\"X\"}]', 'ACTIVE', ?4, ?5)",
+                rusqlite::params![id, kind, target, destinations, reveal],
+            )
+        };
+        let one = r#"[{"kind":"HOST","host":"api.github.com","port":443}]"#;
+        binding("stand-in", "API_KEY", "process:stand-in", one, 0).unwrap();
+        binding("revealed", "API_KEY", "process:revealed", "[]", 1).unwrap();
+        assert!(binding("neither", "API_KEY", "process:neither", "[]", 0).is_err());
+        assert!(binding("both", "API_KEY", "process:both", one, 1).is_err());
+        assert!(binding("oauth", "OAUTH", "process:oauth", "[]", 1).is_err());
+        assert!(binding("integration", "API_KEY", "github", one, 0).is_err());
+        assert!(binding("deployment", "API_KEY", "deployment:sonnet", "[]", 1).is_err());
+        assert!(binding("object", "API_KEY", "process:object", "{}", 0).is_err());
+        let nine = format!(
+            "[{}]",
+            [r#"{"kind":"HOST","host":"a.example.com","port":443}"#; 9].join(",")
+        );
+        assert!(binding("nine", "API_KEY", "process:nine", &nine, 0).is_err());
     }
 }

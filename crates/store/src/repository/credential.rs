@@ -5,6 +5,10 @@
 //! material. A binding is declared in configuration and stored when the host is
 //! built; one no longer declared is kept, `REVOKED`, so what an earlier call
 //! used stays named.
+//!
+//! (migration 0035) a binding for processes, recorded `process:<name>`, also
+//! holds the destinations its stand-in may be swapped at, or that it was
+//! declared for revealing.
 
 use rusqlite::{Connection, OptionalExtension as _, Transaction, params};
 
@@ -21,14 +25,16 @@ const TABLE: &str = "credential_bindings";
 const ENTITY: &str = "credential binding";
 
 const COLUMNS: &str = "id, name, credential_type, provider_or_integration, principal_id, \
-                       storage_ref, policy_tags, status";
+                       storage_ref, policy_tags, status, destinations, reveal";
 
 /// Record a binding as declared, or what changed in it. Commits with
 /// `credential.binding.recorded`.
 ///
 /// # Errors
 ///
-/// Returns [`StoreError::Domain`] for a binding with no name,
+/// Returns [`StoreError::Domain`] for a binding with no name, or whose
+/// process half does not hold together
+/// ([`CredentialBinding::validate`]),
 /// [`StoreError::AlreadyExists`] for a name another binding has, and
 /// [`StoreError::MissingReference`] for an unknown principal.
 pub(crate) fn record(tx: &Transaction<'_>, binding: &CredentialBinding) -> StoreResult<()> {
@@ -39,15 +45,17 @@ pub(crate) fn record(tx: &Transaction<'_>, binding: &CredentialBinding) -> Store
         }
         .into());
     }
+    binding.validate()?;
     tx.execute(
         &format!(
             "INSERT INTO credential_bindings ({COLUMNS})
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
              ON CONFLICT(id) DO UPDATE SET
                 name = excluded.name, credential_type = excluded.credential_type,
                 provider_or_integration = excluded.provider_or_integration,
                 principal_id = excluded.principal_id, storage_ref = excluded.storage_ref,
-                policy_tags = excluded.policy_tags, status = excluded.status"
+                policy_tags = excluded.policy_tags, status = excluded.status,
+                destinations = excluded.destinations, reveal = excluded.reveal"
         ),
         params![
             binding.id.to_string(),
@@ -58,6 +66,8 @@ pub(crate) fn record(tx: &Transaction<'_>, binding: &CredentialBinding) -> Store
             json_to_sql(TABLE, "storage_ref", &binding.storage_ref)?,
             json_to_sql(TABLE, "policy_tags", &binding.policy_tags)?,
             enum_to_sql(&binding.status)?,
+            json_to_sql(TABLE, "destinations", &binding.destinations)?,
+            binding.reveal,
         ],
     )
     .map(|_| ())
@@ -135,5 +145,7 @@ fn from_row(row: &rusqlite::Row<'_>) -> StoreResult<CredentialBinding> {
         storage_ref: json_from_sql(TABLE, "storage_ref", &column::<String>(row, 5)?)?,
         policy_tags: json_from_sql(TABLE, "policy_tags", &column::<String>(row, 6)?)?,
         status: enum_from_sql(TABLE, "status", &column::<String>(row, 7)?)?,
+        destinations: json_from_sql(TABLE, "destinations", &column::<String>(row, 8)?)?,
+        reveal: column(row, 9)?,
     })
 }

@@ -667,6 +667,8 @@ fn a_credential_binding_names_its_sources_and_is_kept_when_revoked() {
     let h = Harness::new();
     let b = h.bootstrap();
     let binding = CredentialBinding {
+        destinations: Vec::new(),
+        reveal: false,
         id: h.world.next_id(),
         name: "github".into(),
         credential_type: CredentialType::ApiKey,
@@ -1682,4 +1684,150 @@ fn a_remote_tasks_result_and_question_name_it_in_place_of_a_child() {
         };
         assert!(outcome.is_err(), "{sql}");
     }
+}
+
+// A binding for processes, recorded `process:<name>`, is stored with the
+// destinations its stand-in may be swapped at, or that it may be revealed, and
+// read back whole; one that declares neither, both, or declares either for
+// another target is refused by the domain before the store, event and all.
+#[test]
+fn a_binding_for_processes_round_trips_and_one_that_does_not_hold_together_is_refused() {
+    let h = Harness::new();
+    let b = h.bootstrap();
+    let binding = CredentialBinding {
+        id: h.world.next_id(),
+        name: "gh-token".into(),
+        credential_type: CredentialType::ApiKey,
+        provider_or_integration: oath_core::process::process_binding_target("gh-token"),
+        principal_id: b.principal_id,
+        storage_ref: vec![CredentialSource::Environment {
+            variable: "GH_TOKEN".into(),
+        }],
+        policy_tags: Vec::new(),
+        status: CredentialStatus::Active,
+        destinations: vec![
+            "api.github.com:443".parse().unwrap(),
+            "*.githubusercontent.com:443".parse().unwrap(),
+        ],
+        reveal: false,
+    };
+    let record = |binding: &CredentialBinding| {
+        commit(
+            &h,
+            StreamRef::system(),
+            DomainEvent::CredentialBindingRecorded(CredentialBindingRecorded {
+                binding: binding.clone(),
+            }),
+            vec![StateMutation::RecordCredentialBinding(Box::new(
+                binding.clone(),
+            ))],
+        )
+    };
+    record(&binding).unwrap();
+    let connection = h.db.reader().unwrap();
+    assert_eq!(
+        credential::find(&connection, "gh-token").unwrap().as_ref(),
+        Some(&binding)
+    );
+
+    let mut revealed = binding.clone();
+    revealed.id = h.world.next_id();
+    revealed.name = "signing".into();
+    revealed.provider_or_integration = oath_core::process::process_binding_target("signing");
+    revealed.destinations.clear();
+    revealed.reveal = true;
+    record(&revealed).unwrap();
+    assert!(
+        credential::find(&connection, "signing")
+            .unwrap()
+            .unwrap()
+            .reveal
+    );
+
+    let mut refused = Vec::new();
+    let mut both = revealed.clone();
+    both.destinations = binding.destinations.clone();
+    refused.push(both);
+    let mut neither = revealed.clone();
+    neither.reveal = false;
+    refused.push(neither);
+    let mut integration = binding.clone();
+    integration.provider_or_integration = "github".into();
+    refused.push(integration);
+    for (n, mut bad) in refused.into_iter().enumerate() {
+        bad.id = h.world.next_id();
+        bad.name = format!("bad-{n}");
+        assert!(
+            matches!(record(&bad), Err(StoreError::Domain(_))),
+            "{bad:?}"
+        );
+        assert!(credential::find(&connection, &bad.name).unwrap().is_none());
+    }
+}
+
+// A grant held by a process, over a network or a credential scope, is stored
+// and read back whole, and its scope covers no more than it names.
+#[test]
+fn a_process_grant_over_a_network_or_credential_scope_round_trips() {
+    use oath_core::capability::{
+        CapabilityGrant, DelegationPolicy, GrantConstraints, GrantIssuer, GrantLifetime,
+        GrantStatus, GrantSubject,
+    };
+    use oath_core::event::CapabilityGrantIssued;
+    use oath_store::repository::grant;
+    let h = Harness::new();
+    let b = h.bootstrap();
+    let subject = GrantSubject::Process(h.world.next_id());
+    let network = ResourceScope::Network {
+        destinations: vec!["*.crates.io:443".parse().unwrap()],
+    };
+    let credential = ResourceScope::Credential {
+        binding_id: h.world.next_id(),
+    };
+    for (capability, scope) in [
+        ("network.connect", network.clone()),
+        ("secrets.use", credential.clone()),
+    ] {
+        let issued = CapabilityGrant {
+            id: h.world.next_id(),
+            principal_id: b.principal_id,
+            subject,
+            capability: capability.parse::<Capability>().unwrap(),
+            resource_scope: scope,
+            constraints: GrantConstraints::default(),
+            issued_by: GrantIssuer::Approval {
+                approval_id: h.world.next_id(),
+            },
+            reason: "a test fixture".into(),
+            parent_grant_id: None,
+            lifetime: GrantLifetime::Operation,
+            delegation_policy: DelegationPolicy::default(),
+            created_at: h.now(),
+            expires_at: None,
+            consumed_at: None,
+            held_for_operation_id: None,
+            status: GrantStatus::Active,
+        };
+        commit(
+            &h,
+            StreamRef::capability(issued.id),
+            DomainEvent::CapabilityGrantIssued(CapabilityGrantIssued::from(&issued)),
+            vec![StateMutation::InsertCapabilityGrant(Box::new(
+                issued.clone(),
+            ))],
+        )
+        .unwrap();
+        let connection = h.db.reader().unwrap();
+        assert_eq!(grant::get(&connection, issued.id).unwrap().unwrap(), issued);
+    }
+    let held = grant::list_active_for_subject(&h.db.reader().unwrap(), subject).unwrap();
+    assert_eq!(held.len(), 2);
+    let asked = ResourceScope::Network {
+        destinations: vec!["static.crates.io:443".parse().unwrap()],
+    };
+    assert!(held.iter().any(|g| g.resource_scope.contains(&asked)));
+    let wider = ResourceScope::Network {
+        destinations: vec!["crates.io:443".parse().unwrap()],
+    };
+    assert!(!held.iter().any(|g| g.resource_scope.contains(&wider)));
 }

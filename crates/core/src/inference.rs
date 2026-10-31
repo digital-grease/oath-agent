@@ -559,7 +559,10 @@ pub struct CredentialBinding {
     /// What kind of credential this is.
     pub credential_type: CredentialType,
     /// Which provider or integration it authenticates to: an integration's
-    /// name, or [`deployment_binding_target`] of a deployment's.
+    /// name, [`deployment_binding_target`] of a deployment's,
+    /// [`crate::plugin::plugin_binding_target`] of an exporter's
+    /// destination's, or [`crate::process::process_binding_target`] of a
+    /// binding for processes.
     pub provider_or_integration: String,
     /// Whose credential it is.
     pub principal_id: PrincipalId,
@@ -570,6 +573,68 @@ pub struct CredentialBinding {
     pub policy_tags: Vec<String>,
     /// Whether it may currently be used.
     pub status: CredentialStatus,
+    /// For a `process:<name>` binding, the destinations its stand-in may be
+    /// swapped at by the process's egress gateway, at most
+    /// [`MAX_BINDING_DESTINATIONS`]. Empty for every other binding, and left
+    /// out of the serialization when empty, so a binding recorded reads back as
+    /// it was.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub destinations: Vec<crate::egress::NetworkDestination>,
+    /// For a `process:<name>` binding, whether it was declared for
+    /// revealing: its value may be put in a process's environment, under
+    /// `secrets.reveal`, asked of the person for each process. False for every
+    /// other binding, and left out when false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub reveal: bool,
+}
+
+/// The most destinations a `process:<name>` binding declares.
+///
+/// **Provisional**: the per-process bound on destinations, since a process that
+/// holds the binding's stand-in needs `network.connect` to each, eight at most,
+/// and a person reads the binding's destinations in that approval.
+pub const MAX_BINDING_DESTINATIONS: usize = 8;
+
+impl CredentialBinding {
+    /// Refuse a binding whose process half does not hold together: a
+    /// `process:<name>` binding declares either destinations or `reveal`,
+    /// exactly one, at most [`MAX_BINDING_DESTINATIONS`] destinations, and is
+    /// an `API_KEY`; no other binding declares either.
+    ///
+    /// **Provisional**: exactly one, where "`destinations` ... or `reveal =
+    /// true`". A binding that may be revealed would make its stand-in
+    /// pointless, since a process could ask for the value instead, so the two
+    /// are kept to separate bindings.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::error::DomainError::Malformed`] naming the rule.
+    pub fn validate(&self) -> Result<(), crate::error::DomainError> {
+        let malformed = |reason| {
+            Err(crate::error::DomainError::Malformed {
+                field: "credential_binding.process",
+                reason,
+            })
+        };
+        if !crate::process::is_process_binding_target(&self.provider_or_integration) {
+            if !self.destinations.is_empty() || self.reveal {
+                return malformed("only a binding for processes declares destinations or reveal");
+            }
+            return Ok(());
+        }
+        if self.credential_type != CredentialType::ApiKey {
+            return malformed("a binding for processes is an API_KEY");
+        }
+        if self.destinations.is_empty() == !self.reveal {
+            return malformed(
+                "a binding for processes declares destinations or reveal, exactly one",
+            );
+        }
+        if self.destinations.len() > MAX_BINDING_DESTINATIONS {
+            return malformed("a binding for processes declares at most eight destinations");
+        }
+        Ok(())
+    }
 }
 
 /// What a deployment's binding records as its `provider_or_integration`:

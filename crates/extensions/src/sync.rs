@@ -232,6 +232,8 @@ fn sync_bindings(
             storage_ref: declaration.storage_ref.clone(),
             policy_tags: existing.map(|b| b.policy_tags.clone()).unwrap_or_default(),
             status: CredentialStatus::Active,
+            destinations: declaration.destinations.clone(),
+            reveal: declaration.reveal,
         };
         if existing == Some(&binding) {
             continue;

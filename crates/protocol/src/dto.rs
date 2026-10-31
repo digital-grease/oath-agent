@@ -2137,6 +2137,8 @@ mod tests {
     fn a_running_process_is_shown_without_its_command_or_sandbox() {
         // Identity, agent, call, class and start, and never what it runs.
         let process = oath_core::process::Process {
+            applied_syscall_filter: None,
+            limit_reached: None,
             id: oath_core::ids::ProcessId::generate(),
             owner_agent_id: Some(AgentId::generate()),
             task_id: Some(TaskId::generate()),

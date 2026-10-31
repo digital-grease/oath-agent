@@ -260,6 +260,20 @@ pub enum ResourceScope {
         /// The most it may see.
         visibility: crate::plugin::ExportVisibility,
     },
+    /// Where `network.connect` may reach, through the egress gateway
+    /// (`crates.io:443`).
+    Network {
+        /// The destinations, at least one; a scope naming none covers
+        /// nothing.
+        destinations: Vec<crate::egress::NetworkDestination>,
+    },
+    /// One credential binding, for `secrets.use` or `secrets.reveal` held by
+    /// a process. Names a `process:<name>` binding; which one is the authority,
+    /// so it is named by identity.
+    Credential {
+        /// The binding.
+        binding_id: crate::ids::CredentialBindingId,
+    },
 }
 
 impl ResourceScope {
@@ -312,6 +326,28 @@ impl ResourceScope {
                         Some(tool) => asked_tool.as_ref() == Some(tool),
                     }
             }
+            // Every destination asked for is covered by one granted, on its
+            // own port. A request naming none asks for nothing a grant could
+            // cover.
+            (
+                Self::Network {
+                    destinations: granted,
+                },
+                Self::Network {
+                    destinations: asked,
+                },
+            ) => {
+                !asked.is_empty()
+                    && asked
+                        .iter()
+                        .all(|asked| granted.iter().any(|granted| granted.covers(asked)))
+            }
+            (
+                Self::Credential {
+                    binding_id: granted,
+                },
+                Self::Credential { binding_id: asked },
+            ) => granted == asked,
             _ => false,
         }
     }
@@ -2040,5 +2076,49 @@ mod tests {
         };
         assert!(server.covers(&at(github, Some("a"))));
         assert!(!server.covers(&ResourceScope::Nothing));
+    }
+
+    // A network scope covers a request only when every destination asked for
+    // lies within one granted, on its own port; a narrower request is covered
+    // and a wider one never is, so a grant attenuates and never widens. A
+    // request naming no destination asks for nothing and is covered by nothing.
+    #[test]
+    fn a_network_scope_covers_only_destinations_within_it() {
+        let at = |texts: &[&str]| ResourceScope::Network {
+            destinations: texts.iter().map(|t| t.parse().unwrap()).collect(),
+        };
+        let granted = at(&["*.crates.io:443", "crates.io:443"]);
+        assert!(granted.contains(&at(&["crates.io:443"])));
+        assert!(granted.contains(&at(&["static.crates.io:443", "crates.io:443"])));
+        assert!(!granted.contains(&at(&["crates.io:443", "pypi.org:443"])));
+        assert!(!granted.contains(&at(&["crates.io:80"])));
+        assert!(!granted.contains(&at(&[])));
+        assert!(!at(&[]).contains(&at(&["crates.io:443"])));
+        assert!(!at(&["crates.io:443"]).contains(&at(&["*.crates.io:443"])));
+        let workspace = ResourceScope::Workspace {
+            workspace_id: WorkspaceId::generate(),
+        };
+        assert!(!granted.contains(&workspace));
+        assert!(!workspace.contains(&granted));
+    }
+
+    // A credential scope names one binding, and covers that binding alone; it
+    // covers no network destination nor one it.
+    #[test]
+    fn a_credential_scope_covers_its_own_binding_alone() {
+        let one = crate::ids::CredentialBindingId::generate();
+        let other = crate::ids::CredentialBindingId::generate();
+        let at = |binding_id| ResourceScope::Credential { binding_id };
+        assert!(at(one).contains(&at(one)));
+        assert!(!at(one).contains(&at(other)));
+        let network = ResourceScope::Network {
+            destinations: vec!["crates.io:443".parse().unwrap()],
+        };
+        assert!(!at(one).contains(&network));
+        assert!(!network.contains(&at(one)));
+        let json = serde_json::to_value(at(one)).unwrap();
+        assert_eq!(json["kind"], "CREDENTIAL");
+        let json = serde_json::to_value(network).unwrap();
+        assert_eq!(json["kind"], "NETWORK");
     }
 }

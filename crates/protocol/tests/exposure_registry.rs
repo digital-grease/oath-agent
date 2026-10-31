@@ -573,3 +573,58 @@ fn a_namespace_discard_is_withheld_as_the_kernel_s_life_is() {
         "a restart's ending stays withheld"
     );
 }
+
+#[test]
+fn sandbox_completions_events_are_withheld_as_a_sandbox_refusal_is() {
+    // A protected path a process created, the gateway's refusals and use, and a
+    // reveal's request name workspace paths, destinations, addresses and
+    // bindings, which are how the host confines code; none reaches a client and
+    // none has a frame body.
+    let process = oath_core::ids::ProcessId::generate();
+    let events = [
+        DomainEvent::ProtectedPathAttempt(oath_core::event::ProtectedPathAttempt::new(
+            process,
+            oath_core::ids::WorkspaceId::generate(),
+            None,
+            &[oath_core::event::ProtectedPathFound {
+                path: "sub/.git".into(),
+                kind: oath_core::sandbox::ProtectedPathKind::Git,
+            }],
+        )),
+        DomainEvent::EgressDenied(oath_core::event::EgressDenied {
+            process_id: process,
+            operation_id: None,
+            host: "169.254.169.254".into(),
+            port: 80,
+            address: Some("169.254.169.254".parse().unwrap()),
+            reason: oath_core::egress::EgressDenialReason::AddressRefused,
+            refusals: 1,
+        }),
+        DomainEvent::EgressUsed(oath_core::event::EgressUsed {
+            process_id: process,
+            operation_id: None,
+            host: "crates.io".into(),
+            port: 443,
+            connections: 1,
+            bytes_sent: 1,
+            bytes_received: 1,
+            first_at: oath_core::Timestamp::UNIX_EPOCH,
+            last_at: oath_core::Timestamp::UNIX_EPOCH,
+            binding_id: None,
+        }),
+        DomainEvent::SecretRevealRequested(oath_core::event::SecretRevealRequested {
+            operation_id: OperationId::generate(),
+            binding_id: oath_core::ids::CredentialBindingId::generate(),
+            variable: "SIGNING_KEY".into(),
+        }),
+    ];
+    for event in events {
+        assert_eq!(public_name(&event), None, "{}", event.type_name());
+        assert!(
+            WITHHELD.contains(&event.type_name()),
+            "{}",
+            event.type_name()
+        );
+        assert_eq!(oath_protocol::event_body(&event), None);
+    }
+}

@@ -538,6 +538,21 @@ fn attributes_of(payload: &DomainEvent) -> Vec<(&'static str, String)> {
         // thing an execution displayed; never the display's text or its bytes,
         // which are a body.
         DomainEvent::KernelEnded(e) => put("reason", word(&e.reason)),
+        // The design records: which cgroup limit a process reached, why the
+        // gateway refused a connection, and what kinds of path a process created
+        // that were protected. Each is a word of a closed vocabulary; never a
+        // destination, an address, a path, a binding or a variable, which say
+        // what the host confines and holds.
+        DomainEvent::ProcessEnded(e) => {
+            put("limit_reached", e.limit_reached.as_ref().and_then(word))
+        }
+        DomainEvent::EgressDenied(e) => put("reason", word(&e.reason)),
+        DomainEvent::ProtectedPathAttempt(e) => {
+            let mut kinds: Vec<String> = e.paths.iter().filter_map(|p| word(&p.kind)).collect();
+            kinds.sort();
+            kinds.dedup();
+            put("kinds", Some(kinds.join(",")));
+        }
         DomainEvent::KernelDisplayProduced(e) => put(
             "media_types",
             Some(
@@ -792,6 +807,69 @@ mod tests {
             project_event(&display, ExportVisibility::Metadata, &NoLookup)
                 .attributes
                 .is_empty()
+        );
+    }
+
+    // A limit reached, a refusal's reason and a protected path's kind are named
+    // at SAFE; never the destination, the address, the path or the binding.
+    #[test]
+    fn sandbox_completions_records_add_words_and_never_what_they_name() {
+        let ended = envelope(
+            DomainEvent::ProcessEnded(oath_core::event::ProcessEnded {
+                process_id: oath_core::ids::ProcessId::generate(),
+                status: oath_core::process::ProcessStatus::Failed,
+                exit_code: None,
+                stdout_artifact_id: None,
+                stderr_artifact_id: None,
+                limit_reached: Some(oath_core::process::LimitReached::Memory),
+            }),
+            Sensitivity::Normal,
+        );
+        let record = project_event(&ended, ExportVisibility::Safe, &NoLookup);
+        assert_eq!(record.attributes["limit_reached"], "MEMORY");
+        let denied = envelope(
+            DomainEvent::EgressDenied(oath_core::event::EgressDenied {
+                process_id: oath_core::ids::ProcessId::generate(),
+                operation_id: None,
+                host: "internal-billing.example.com".into(),
+                port: 443,
+                address: Some("10.1.2.3".parse().unwrap()),
+                reason: oath_core::egress::EgressDenialReason::AddressRefused,
+                refusals: 1,
+            }),
+            Sensitivity::Normal,
+        );
+        let record = project_event(&denied, ExportVisibility::Safe, &NoLookup);
+        assert_eq!(record.attributes["reason"], "ADDRESS_REFUSED");
+        let text = serde_json::to_string(&record).unwrap();
+        assert!(
+            !text.contains("internal-billing") && !text.contains("10.1.2.3"),
+            "{text}"
+        );
+        let attempt = envelope(
+            DomainEvent::ProtectedPathAttempt(oath_core::event::ProtectedPathAttempt::new(
+                oath_core::ids::ProcessId::generate(),
+                oath_core::ids::WorkspaceId::generate(),
+                None,
+                &[
+                    oath_core::event::ProtectedPathFound {
+                        path: "secret-project/.git".into(),
+                        kind: oath_core::sandbox::ProtectedPathKind::Git,
+                    },
+                    oath_core::event::ProtectedPathFound {
+                        path: "deploy/keys.pem".into(),
+                        kind: oath_core::sandbox::ProtectedPathKind::Classified,
+                    },
+                ],
+            )),
+            Sensitivity::Normal,
+        );
+        let record = project_event(&attempt, ExportVisibility::Safe, &NoLookup);
+        assert_eq!(record.attributes["kinds"], "CLASSIFIED,GIT");
+        let text = serde_json::to_string(&record).unwrap();
+        assert!(
+            !text.contains("secret-project") && !text.contains("keys.pem"),
+            "{text}"
         );
     }
 

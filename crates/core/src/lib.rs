@@ -38,7 +38,11 @@
 //! evaluation store indexes cases, runs and comparisons by, and its held-out audit,
 //! [`harness`]: the typed policy a measured experiment may tune and a person
 //! promotes; and [`mining`]: what the daemon's mining queries find in the person's
-//! sessions, and the drafts made from it.
+//! sessions, and the drafts made from it. Added [`egress`]: where a sandboxed
+//! process may connect, and what the egress gateway records of it, with the
+//! sandbox's cgroup limits, secret references and new mount sources in [`sandbox`],
+//! a process's limit reached and applied syscall filter in [`process`], and the
+//! `Network` and `Credential` scopes in [`capability`].
 
 #![forbid(unsafe_code)]
 
@@ -49,6 +53,7 @@ pub mod budget;
 pub mod capability;
 pub mod checkpoint;
 pub mod context;
+pub mod egress;
 pub mod error;
 pub mod eval;
 pub mod event;

@@ -55,6 +55,9 @@ pub use payload::{
     SkillReferenceLoaded,
 };
 pub use payload::{
+    EgressDenied, EgressUsed, ProtectedPathAttempt, ProtectedPathFound, SecretRevealRequested,
+};
+pub use payload::{
     EmbeddingSpaceCreated, MemoryConsolidationCompleted, MemoryConsolidationStarted, MemoryCreated,
     MemoryCurated, MemoryEvidenceAdded, MemoryExpired, MemoryForgotten, MemoryIndexRebuilt,
     MemoryProposalCreated, MemoryProposalRefused, MemoryRecalled, MemoryRelationAdded,

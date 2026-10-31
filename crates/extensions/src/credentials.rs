@@ -21,14 +21,32 @@
 //! deployment = "gpt-plan"                              # a deployment served on
 //! type = "SUBSCRIPTION"                                # a ChatGPT plan, read from
 //! account = "chatgpt"                                  # the account `oath model login` keeps
+//!
+//! [credentials.gh-token]
+//! process = true                                       # or for processes, recorded
+//! destinations = ["api.github.com:443"]                # `process:gh-token`: a stand-in
+//! keyring = { service = "oath", account = "gh" }       # swapped at these alone
+//!
+//! [credentials.signing-key]
+//! process = true                                       # or its value, revealed to a
+//! reveal = true                                        # process the person approves
+//! environment = "SIGNING_KEY"
 //! ```
+//!
+//! A binding for processes is named by a process's secret reference, recorded `process:<its
+//! own name>`, a form no integration's, deployment's or plugin's name takes, so it reaches
+//! nothing of theirs and theirs reach no process. It declares `destinations`, where its
+//! stand-in may be swapped, or `reveal = true`, exactly one, and is an `API_KEY`.
+//! **Provisional**: it is declared `process = true` rather than naming anything, since the
+//! name a process's reference uses is the binding's own; and it may not declare both, since a
+//! binding that may be revealed would make its stand-in pointless.
 //!
 //! A `SUBSCRIPTION` is for a deployment alone and is read from its `account`
 //! alone; an `API_KEY` has no account.
 //!
-//! A binding is for one integration, one deployment or one exporter's
-//! destination, never two, and never both, and is recorded so that neither can be handed the
-//! other's: a deployment's names [`deployment_binding_target`] as what it is for.
+//! A binding is for one integration, one deployment, one exporter's
+//! destination or processes, never two, and never both, and is recorded so that neither can be
+//! handed the other's: a deployment's names [`deployment_binding_target`] as what it is for.
 //!
 //! A binding names where its material is read from and never holds it: a key that could carry
 //! a secret, `token`, `value`, `secret`, `password` or anything else unknown, refuses the
@@ -38,7 +56,10 @@
 
 use std::collections::BTreeMap;
 
-use oath_core::inference::{CredentialSource, CredentialType, deployment_binding_target};
+use oath_core::egress::NetworkDestination;
+use oath_core::inference::{
+    CredentialSource, CredentialType, MAX_BINDING_DESTINATIONS, deployment_binding_target,
+};
 
 use crate::refusal::Refusal;
 
@@ -58,6 +79,9 @@ pub enum BindingTarget {
     /// A telemetry exporter's destination, by its plugin's name in
     /// `plugins.toml`.
     Plugin(String),
+    /// Processes, by a secret reference naming the binding, whose own name
+    /// this carries.
+    Process(String),
 }
 
 impl BindingTarget {
@@ -68,6 +92,7 @@ impl BindingTarget {
             Self::Integration(name) => name.clone(),
             Self::Deployment(name) => deployment_binding_target(name),
             Self::Plugin(name) => oath_core::plugin::plugin_binding_target(name),
+            Self::Process(name) => oath_core::process::process_binding_target(name),
         }
     }
 }
@@ -84,6 +109,10 @@ pub struct Declared {
     pub credential_type: CredentialType,
     /// Where its material is read from, in order.
     pub storage_ref: Vec<CredentialSource>,
+    /// For processes, where its stand-in may be swapped; empty otherwise.
+    pub destinations: Vec<NetworkDestination>,
+    /// For processes, whether it was declared for revealing.
+    pub reveal: bool,
 }
 
 /// A file's bindings, and those it refused, by name.
@@ -154,6 +183,9 @@ fn binding(name: &str, entry: &toml::Value) -> Result<Declared, Refusal> {
             "integration"
                 | "deployment"
                 | "plugin"
+                | "process"
+                | "destinations"
+                | "reveal"
                 | "type"
                 | "keyring"
                 | "environment"
@@ -161,30 +193,38 @@ fn binding(name: &str, entry: &toml::Value) -> Result<Declared, Refusal> {
         )
     }) {
         return Err(refuse(
-            "a binding names `integration`, `deployment` or `plugin`, `type`, `keyring`, \
-             `environment` and `account` only, never the material",
+            "a binding names `integration`, `deployment`, `plugin` or `process`, \
+             `destinations`, `reveal`, `type`, `keyring`, `environment` and `account` only, \
+             never the material",
         ));
     }
     let target = match (
         entry.get("integration"),
         entry.get("deployment"),
         entry.get("plugin"),
+        entry.get("process"),
     ) {
-        (None, None, Some(plugin)) => BindingTarget::Plugin(
+        (None, None, None, Some(process)) => {
+            if process.as_bool() != Some(true) {
+                return Err(refuse("a binding for processes says `process = true`"));
+            }
+            BindingTarget::Process(name.to_owned())
+        }
+        (None, None, Some(plugin), None) => BindingTarget::Plugin(
             plugin
                 .as_str()
                 .filter(|p| oath_core::extension::valid_skill_name(p))
                 .ok_or_else(|| refuse("a binding names the `plugin` it is for"))?
                 .to_owned(),
         ),
-        (Some(integration), None, None) => BindingTarget::Integration(
+        (Some(integration), None, None, None) => BindingTarget::Integration(
             integration
                 .as_str()
                 .filter(|i| crate::integration::valid_name(i))
                 .ok_or_else(|| refuse("a binding names the `integration` it is for"))?
                 .to_owned(),
         ),
-        (None, Some(deployment), None) => BindingTarget::Deployment(
+        (None, Some(deployment), None, None) => BindingTarget::Deployment(
             deployment
                 .as_str()
                 .filter(|d| oath_core::inference::valid_catalog_name(d))
@@ -193,10 +233,12 @@ fn binding(name: &str, entry: &toml::Value) -> Result<Declared, Refusal> {
         ),
         _ => {
             return Err(refuse(
-                "a binding names the one `integration`, `deployment` or `plugin` it is for",
+                "a binding names the one `integration`, `deployment`, `plugin` or `process` it \
+                 is for",
             ));
         }
     };
+    let (destinations, reveal) = process_half(&target, entry)?;
     let credential_type = match entry.get("type").map(|v| v.as_str()) {
         None | Some(Some("API_KEY")) => CredentialType::ApiKey,
         Some(Some("SUBSCRIPTION")) => CredentialType::Subscription,
@@ -236,6 +278,8 @@ fn binding(name: &str, entry: &toml::Value) -> Result<Declared, Refusal> {
             storage_ref: vec![CredentialSource::Account {
                 account: account.to_owned(),
             }],
+            destinations,
+            reveal,
         });
     }
     if entry.contains_key("account") {
@@ -284,7 +328,69 @@ fn binding(name: &str, entry: &toml::Value) -> Result<Declared, Refusal> {
         target,
         credential_type,
         storage_ref,
+        destinations,
+        reveal,
     })
+}
+
+/// A binding's `destinations` and `reveal`: declared by a binding for
+/// processes, exactly one of them, and by no other.
+fn process_half(
+    target: &BindingTarget,
+    entry: &toml::Table,
+) -> Result<(Vec<NetworkDestination>, bool), Refusal> {
+    let declares = entry.contains_key("destinations") || entry.contains_key("reveal");
+    if !matches!(target, BindingTarget::Process(_)) {
+        if declares {
+            return Err(refuse(
+                "only a binding for processes declares `destinations` or `reveal`",
+            ));
+        }
+        return Ok((Vec::new(), false));
+    }
+    let reveal = match entry.get("reveal") {
+        None => false,
+        Some(toml::Value::Boolean(true)) => true,
+        Some(_) => {
+            return Err(refuse(
+                "`reveal` is `true`, or left out for a binding with `destinations`",
+            ));
+        }
+    };
+    let destinations = match entry.get("destinations") {
+        None => Vec::new(),
+        Some(toml::Value::Array(items)) => {
+            if items.is_empty() || items.len() > MAX_BINDING_DESTINATIONS {
+                return Err(refuse(
+                    "`destinations` names one to eight `host:port`, `*.domain:port` or \
+                     `address:port`",
+                ));
+            }
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                let destination = item
+                    .as_str()
+                    .and_then(|text| text.parse::<NetworkDestination>().ok())
+                    .ok_or_else(|| {
+                        refuse(
+                            "each of `destinations` is `host:port`, `*.domain:port`, \
+                             `address:port` or `address/prefix:port`",
+                        )
+                    })?;
+                if !out.contains(&destination) {
+                    out.push(destination);
+                }
+            }
+            out
+        }
+        Some(_) => return Err(refuse("`destinations` is a list")),
+    };
+    if destinations.is_empty() == !reveal {
+        return Err(refuse(
+            "a binding for processes declares `destinations` or `reveal = true`, exactly one",
+        ));
+    }
+    Ok((destinations, reveal))
 }
 
 /// Bindings from the system's and the user's files together. A name both
@@ -430,6 +536,62 @@ mod tests {
             "schema_version = 1\n[credentials.plan]\ndeployment = \"gpt-plan\"\ntype = \"SUBSCRIPTION\"\naccount = \"../keys\"\n",
             // An API key naming an account.
             "schema_version = 1\n[credentials.key]\ndeployment = \"gpt\"\naccount = \"chatgpt\"\nenvironment = \"OPENAI_API_KEY\"\n",
+        ] {
+            let declared = read(refused).unwrap();
+            assert!(declared.bindings.is_empty(), "{refused}");
+            assert_eq!(declared.refused.len(), 1, "{refused}");
+        }
+    }
+
+    // A binding for processes is recorded `process:<its name>`, a form no other
+    // binding's takes, and declares its destinations or that it may be
+    // revealed.
+    #[test]
+    fn a_binding_for_processes_is_recorded_apart_with_its_destinations() {
+        let text = "schema_version = 1\n[credentials.gh-token]\nprocess = true\ndestinations = [\"API.github.com:443\", \"*.githubusercontent.com:443\"]\nenvironment = \"GH_TOKEN\"\n";
+        let declared = read(text).unwrap();
+        assert!(declared.refused.is_empty(), "{:?}", declared.refused);
+        let binding = &declared.bindings[0];
+        assert_eq!(binding.target, BindingTarget::Process("gh-token".into()));
+        assert_eq!(binding.target.recorded(), "process:gh-token");
+        assert_eq!(binding.credential_type, CredentialType::ApiKey);
+        assert!(!binding.reveal);
+        let shown: Vec<String> = binding
+            .destinations
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        assert_eq!(shown, ["api.github.com:443", "*.githubusercontent.com:443"]);
+
+        let reveal = "schema_version = 1\n[credentials.signing]\nprocess = true\nreveal = true\nenvironment = \"SIGNING_KEY\"\n";
+        let binding = &read(reveal).unwrap().bindings[0];
+        assert!(binding.reveal);
+        assert!(binding.destinations.is_empty());
+    }
+
+    // (provisional): exactly one of `destinations` and `reveal`, at most eight
+    // destinations, each well formed; never on a binding for anything else;
+    // never a subscription; and a process binding names nothing but itself.
+    #[test]
+    fn a_binding_for_processes_that_does_not_hold_together_is_refused() {
+        for refused in [
+            // Neither.
+            "schema_version = 1\n[credentials.p]\nprocess = true\nenvironment = \"X\"\n",
+            // Both.
+            "schema_version = 1\n[credentials.p]\nprocess = true\nreveal = true\ndestinations = [\"crates.io:443\"]\nenvironment = \"X\"\n",
+            // A reveal that says false, or a process that is not `true`.
+            "schema_version = 1\n[credentials.p]\nprocess = true\nreveal = false\nenvironment = \"X\"\n",
+            "schema_version = 1\n[credentials.p]\nprocess = \"gh\"\nreveal = true\nenvironment = \"X\"\n",
+            // An empty list, a malformed destination, nine of them.
+            "schema_version = 1\n[credentials.p]\nprocess = true\ndestinations = []\nenvironment = \"X\"\n",
+            "schema_version = 1\n[credentials.p]\nprocess = true\ndestinations = [\"localhost:443\"]\nenvironment = \"X\"\n",
+            "schema_version = 1\n[credentials.p]\nprocess = true\ndestinations = [\"a1.example.com:443\", \"a2.example.com:443\", \"a3.example.com:443\", \"a4.example.com:443\", \"a5.example.com:443\", \"a6.example.com:443\", \"a7.example.com:443\", \"a8.example.com:443\", \"a9.example.com:443\"]\nenvironment = \"X\"\n",
+            // For an integration as well, or declaring a reveal for one.
+            "schema_version = 1\n[credentials.p]\nprocess = true\nintegration = \"github\"\nreveal = true\nenvironment = \"X\"\n",
+            "schema_version = 1\n[credentials.p]\nintegration = \"github\"\nreveal = true\nenvironment = \"X\"\n",
+            "schema_version = 1\n[credentials.p]\ndeployment = \"sonnet\"\ndestinations = [\"crates.io:443\"]\nenvironment = \"X\"\n",
+            // A plan, which is a deployment's alone.
+            "schema_version = 1\n[credentials.p]\nprocess = true\nreveal = true\ntype = \"SUBSCRIPTION\"\naccount = \"chatgpt\"\n",
         ] {
             let declared = read(refused).unwrap();
             assert!(declared.bindings.is_empty(), "{refused}");

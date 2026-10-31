@@ -52,6 +52,7 @@ fn process(h: &Harness, b: &Bootstrap) -> Process {
         task_id: Some(b.task_id),
         spec_digest: ContentDigest::new(DigestAlgorithm::Blake3, vec![3; 32]).unwrap(),
         spec: SandboxSpec {
+            secrets: Vec::new(),
             mounts: vec![SandboxMount {
                 target: "/opt/oath/python".into(),
                 source: MountSource::PythonRuntime,
@@ -60,6 +61,10 @@ fn process(h: &Harness, b: &Bootstrap) -> Process {
             }],
             network: NetworkPolicy::Off,
             limits: ResourceLimits {
+                tasks_max: None,
+                cpu_weight: None,
+                memory_max_bytes: None,
+                memory_swap_max_bytes: None,
                 max_processes: 256,
                 max_open_files: 1024,
                 max_file_size_bytes: 1 << 30,
@@ -74,6 +79,8 @@ fn process(h: &Harness, b: &Bootstrap) -> Process {
         plugin_instance_id: None,
     };
     let process = Process {
+        applied_syscall_filter: None,
+        limit_reached: None,
         id: h.world.next_id(),
         owner_agent_id: Some(b.agent_id),
         task_id: Some(b.task_id),
@@ -99,6 +106,7 @@ fn process(h: &Harness, b: &Bootstrap) -> Process {
         .commit(
             NewEvent::builder(StreamRef::task(b.task_id), h.now(), {
                 DomainEvent::ProcessStarted(ProcessStarted {
+                    applied_syscall_filter: None,
                     process_id: process.id,
                     sandbox_id: sandbox.id,
                     backend: sandbox.backend,
