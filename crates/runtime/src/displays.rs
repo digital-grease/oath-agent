@@ -12,10 +12,9 @@
 //!
 //! What the model reads of a display is [`section`]'s line, its media types,
 //! sizes and artifacts, and its plain-text form cut to
-//! [`DISPLAY_TEXT_BYTES`]: the line holds s A and C, and under B whenever the
-//! route does not take `IMAGE`. Neither the tool-result image of B nor
-//! `artifact.view` of C is built; the seam each would fill is named where it
-//! is.
+//! [`DISPLAY_TEXT_BYTES`]. The line is all an execution's observation carries,
+//! and the model sees an image only when it asks, with `artifact.view` naming
+//! the artifact the line names (`observation.rs`).
 
 use std::fmt::Write as _;
 use std::sync::Arc;
@@ -86,9 +85,13 @@ pub(crate) fn record(
     let text = display.text();
     let mut stored: Vec<DisplayRepresentation> = Vec::new();
     for representation in &display.representations {
+        // Attributed to the execution's start, which the session's history
+        // holds, so a host that ends before the display's event commits
+        // leaves nothing a deletion of the session cannot find.
         let put = recorder.artifacts.put(
             &representation.bytes,
-            PutRequest::new(ArtifactKind::Display, representation.media_type.as_str()),
+            PutRequest::new(ArtifactKind::Display, representation.media_type.as_str())
+                .created_by(caused_by),
         );
         match put {
             Ok(artifact) => stored.push(DisplayRepresentation {
@@ -105,6 +108,9 @@ pub(crate) fn record(
             }
         }
     }
+    // Every representation stored and the display not yet recorded: a host
+    // that ends here leaves them named by no event.
+    oath_core::failpoint!("kernel.display_stored");
     let handle = recorder.handle;
     let built = NewEvent::builder(
         StreamRef::session(handle.session_id),
@@ -165,11 +171,9 @@ pub(crate) struct Section {
 /// `text/plain` artifact the observation names, the line naming it said
 /// whenever `room` is at least [`LISTING_BYTES`].
 ///
-/// The model reads a display as text under every answer. Under B, an image
-/// display up to its bound would also be sent to a route that takes `IMAGE` as
-/// a tool-result image, from the stored artifacts this line names; under C,
-/// `artifact.view` would show one on request. Neither is built until the
-/// maintainer answers, and this line is all the model reads.
+/// The model reads a display as this line: an image is shown to it only when it
+/// asks, with `artifact.view` naming the artifact this line names, never sent
+/// with the execution's result.
 ///
 /// # Errors
 ///

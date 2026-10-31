@@ -18,12 +18,12 @@ use oath_store::{Database, DatabaseConfig, EventQuery, EventStore as _, SqliteEv
 
 /// A data directory, a project, the managed Python runtime, and the
 /// person's own rule asking before any file is read.
-struct Lab {
+pub(crate) struct Lab {
     dir: tempfile::TempDir,
 }
 
 impl Lab {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();
         for sub in ["data", "repo/src", "run", "state", "config/oath/policies"] {
             std::fs::create_dir_all(dir.path().join(sub)).unwrap();
@@ -48,15 +48,15 @@ impl Lab {
         Self { dir }
     }
 
-    fn path(&self, sub: &str) -> PathBuf {
+    pub(crate) fn path(&self, sub: &str) -> PathBuf {
         self.dir.path().join(sub)
     }
 
-    fn repo(&self) -> String {
+    pub(crate) fn repo(&self) -> String {
         self.path("repo").display().to_string()
     }
 
-    fn command(&self, arguments: &[&str]) -> Command {
+    pub(crate) fn command(&self, arguments: &[&str]) -> Command {
         let mut command = Command::new(env!("CARGO_BIN_EXE_oath"));
         command
             .arg("--data-dir")
@@ -70,11 +70,11 @@ impl Lab {
         command
     }
 
-    fn oath(&self, arguments: &[&str]) -> Output {
+    pub(crate) fn oath(&self, arguments: &[&str]) -> Output {
         self.command(arguments).output().expect("run oath")
     }
 
-    fn script(&self, name: &str) -> String {
+    pub(crate) fn script(&self, name: &str) -> String {
         let read = serde_json::json!({
             "kind": "RESPOND", "finish_reason": "TOOL_CALL",
             "items": [{ "kind": "TOOL_CALL", "call_id": "1", "name": "python.execute",
@@ -96,7 +96,7 @@ impl Lab {
         path.display().to_string()
     }
 
-    fn session(&self) -> SessionId {
+    pub(crate) fn session(&self) -> SessionId {
         let repo = self.repo();
         succeed(
             self.oath(&[
@@ -114,7 +114,7 @@ impl Lab {
         .unwrap()
     }
 
-    fn events(&self) -> Vec<EventEnvelope> {
+    pub(crate) fn events(&self) -> Vec<EventEnvelope> {
         SqliteEventStore::new(
             Arc::new(Database::open(DatabaseConfig::new(self.path("data/state.db"))).unwrap()),
             Arc::new(oath_core::event::UpcasterRegistry::builtin()),
@@ -124,7 +124,7 @@ impl Lab {
     }
 
     /// The question pending, once one is.
-    fn question(&self) -> ApprovalRequestId {
+    pub(crate) fn question(&self) -> ApprovalRequestId {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(180);
         loop {
             let pending = oath_store::repository::approval::list_pending(
@@ -147,7 +147,7 @@ impl Lab {
 
     /// How the one `inspect.file` call ended, and whether the session's
     /// turn ever waited.
-    fn read_and_waited(&self) -> (OperationStatus, bool) {
+    pub(crate) fn read_and_waited(&self) -> (OperationStatus, bool) {
         let events = self.events();
         let read = events
             .iter()
@@ -176,7 +176,7 @@ impl Lab {
 }
 
 /// A daemon, stopped as a service manager stops it when dropped.
-struct Daemon(Child);
+pub(crate) struct Daemon(pub(crate) Child);
 
 impl Drop for Daemon {
     fn drop(&mut self) {
@@ -195,7 +195,7 @@ impl Drop for Daemon {
     }
 }
 
-fn succeed(output: Output, what: &str) -> String {
+pub(crate) fn succeed(output: Output, what: &str) -> String {
     let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
     assert!(
         output.status.success(),

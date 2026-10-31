@@ -387,6 +387,12 @@ impl FolderPackages {
                 made.newly,
             )
         };
+        if lock.is_some() {
+            // The environment in place and its lock stored, the folder's
+            // record not committed (row): the folder keeps what it had, and the
+            // person's next `add` finds it made.
+            oath_core::failpoint!("kernel_environment.placed");
+        }
         let record = KernelEnvironment {
             id: self.writer.ids().next(),
             workspace_id,

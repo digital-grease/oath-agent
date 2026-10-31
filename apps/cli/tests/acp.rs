@@ -26,9 +26,9 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
 const WAIT: Duration = Duration::from_secs(30);
 
 /// A daemon serving a socket, its sessions' folders' policy files read.
-struct Host {
-    dir: tempfile::TempDir,
-    endpoint: Endpoint,
+pub(crate) struct Host {
+    pub(crate) dir: tempfile::TempDir,
+    pub(crate) endpoint: Endpoint,
     shutdown: Shutdown,
     server: tokio::task::JoinHandle<()>,
 }
@@ -52,7 +52,7 @@ impl Host {
 
     /// A host that runs Python, in the managed runtime every test in the
     /// workspace shares (what an execution displays).
-    async fn start_with_python(script: &str) -> Self {
+    pub(crate) async fn start_with_python(script: &str) -> Self {
         Self::start_configured(tempfile::tempdir().unwrap(), script, true).await
     }
 
@@ -110,7 +110,7 @@ impl Host {
 
     /// A folder of its own, holding `notes.txt`; its project's policy makes
     /// every write ask first when `asking`, and the person trusts it.
-    async fn folder(&self, name: &str, asking: bool) -> PathBuf {
+    pub(crate) async fn folder(&self, name: &str, asking: bool) -> PathBuf {
         let folder = self.dir.path().join(name);
         std::fs::create_dir_all(folder.join(".oath/policies")).unwrap();
         std::fs::write(folder.join("notes.txt"), "hello\n").unwrap();
@@ -133,13 +133,13 @@ impl Host {
     }
 
     /// The person, through a client of their own.
-    async fn person(&self) -> (Client, EventStream) {
+    pub(crate) async fn person(&self) -> (Client, EventStream) {
         Client::connect(&self.endpoint, "oath", Vec::new())
             .await
             .unwrap()
     }
 
-    async fn stop(self) {
+    pub(crate) async fn stop(self) {
         self.shutdown.trigger();
         let _ = tokio::time::timeout(WAIT, self.server).await;
     }
@@ -163,16 +163,16 @@ impl oath_acp::Connector for Direct {
 }
 
 /// An editor: writes the adapter's input, reads its output.
-struct Editor {
+pub(crate) struct Editor {
     input: tokio::io::WriteHalf<tokio::io::DuplexStream>,
     output: tokio::sync::mpsc::UnboundedReceiver<Value>,
-    held: VecDeque<Value>,
+    pub(crate) held: VecDeque<Value>,
     next_id: i64,
     served: tokio::task::JoinHandle<std::io::Result<()>>,
 }
 
 impl Editor {
-    fn start(endpoint: &Endpoint) -> Self {
+    pub(crate) fn start(endpoint: &Endpoint) -> Self {
         let (editor, agent) = tokio::io::duplex(4 << 20);
         let (agent_in, agent_out) = tokio::io::split(agent);
         let served = tokio::spawn(oath_acp::serve(
@@ -202,14 +202,14 @@ impl Editor {
         }
     }
 
-    async fn send(&mut self, message: Value) {
+    pub(crate) async fn send(&mut self, message: Value) {
         let mut line = message.to_string();
         line.push('\n');
         self.input.write_all(line.as_bytes()).await.unwrap();
     }
 
     /// Send a request; its id.
-    async fn ask(&mut self, method: &str, params: Value) -> i64 {
+    pub(crate) async fn ask(&mut self, method: &str, params: Value) -> i64 {
         self.next_id += 1;
         let id = self.next_id;
         self.send(json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params }))
@@ -229,7 +229,7 @@ impl Editor {
     }
 
     /// The answer to request `id`, everything before it kept in `seen`.
-    async fn answer(&mut self, id: i64, seen: &mut Vec<Value>) -> Result<Value, Value> {
+    pub(crate) async fn answer(&mut self, id: i64, seen: &mut Vec<Value>) -> Result<Value, Value> {
         loop {
             let message = self.next().await;
             if message.get("id") == Some(&json!(id)) && message.get("method").is_none() {
@@ -254,7 +254,7 @@ impl Editor {
     }
 
     /// The next message satisfying `wanted`, others kept for later.
-    async fn until(&mut self, wanted: impl Fn(&Value) -> bool) -> Value {
+    pub(crate) async fn until(&mut self, wanted: impl Fn(&Value) -> bool) -> Value {
         let mut skipped = Vec::new();
         let found = loop {
             let message = self.next().await;
@@ -269,7 +269,7 @@ impl Editor {
         found
     }
 
-    async fn initialize(&mut self) -> Value {
+    pub(crate) async fn initialize(&mut self) -> Value {
         self.call(
             "initialize",
             json!({
@@ -283,7 +283,7 @@ impl Editor {
         .expect("initialized")
     }
 
-    async fn open(&mut self, folder: &Path) -> String {
+    pub(crate) async fn open(&mut self, folder: &Path) -> String {
         let created = self
             .call(
                 "session/new",
@@ -296,7 +296,7 @@ impl Editor {
     }
 
     /// The editor closes: its input ends.
-    async fn close(mut self) {
+    pub(crate) async fn close(mut self) {
         self.input.shutdown().await.unwrap();
         tokio::time::timeout(WAIT, self.served)
             .await
@@ -306,7 +306,10 @@ impl Editor {
     }
 }
 
-fn updates<'a>(seen: &'a [Value], kind: &'a str) -> impl Iterator<Item = &'a Value> + 'a {
+pub(crate) fn updates<'a>(
+    seen: &'a [Value],
+    kind: &'a str,
+) -> impl Iterator<Item = &'a Value> + 'a {
     seen.iter().filter(move |message| {
         message["method"] == "session/update"
             && message["params"]["update"]["sessionUpdate"] == kind

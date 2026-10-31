@@ -145,8 +145,20 @@ pub const POINTS: &[(&str, &str)] = &[
         "an execution a person's kernel restart interrupted has ended, its outcome not recorded, the kernel neither saved nor ended",
     ),
     (
+        "kernel.display_stored",
+        "a display's representations stored as artifacts, its event not committed",
+    ),
+    (
+        "kernel.namespace_discarded",
+        "a person's clean restart of a running kernel, the namespace set aside and the kernel not yet ended",
+    ),
+    (
         "kernel_environment.installing",
         "a folder's packages installed in their staging directory, not yet in place nor recorded",
+    ),
+    (
+        "kernel_environment.placed",
+        "a folder's packages in place under their digest and their lock stored, the folder's record not committed",
     ),
     (
         "sdk.waiting_for_answer",

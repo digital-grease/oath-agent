@@ -1953,6 +1953,113 @@ fn an_add_killed_before_its_environment_is_in_place_records_nothing_and_a_start_
     );
 }
 
+// ("the record and its lock are written only once the environment is in
+// place"): a person's `oath python add` killed with the folder's packages in
+// place under their digest and their lock stored, the folder's record not
+// committed. The folder keeps what it had: no record, so `oath python packages`
+// says none and a session's kernel is given nothing, and doctor finds no
+// defect. The person's add, run again, finds the environment made, builds
+// nothing a second time, and records it, and a session's kernel imports from
+// it.
+#[test]
+fn an_add_killed_after_its_environment_is_in_place_records_nothing_and_the_next_add_finds_it() {
+    let lab = Lab::new();
+    with_python(&lab);
+    let wheels_dir = lab.dir.path().join("wheels");
+    wheels::Wheel::module(
+        "alpha",
+        "1.0",
+        &[("alpha/__init__.py", "WHERE = 'the folder'\n")],
+    )
+    .write(&wheels_dir);
+    let repo = lab.repo().display().to_string();
+    let wheels_arg = wheels_dir.display().to_string();
+    let add = [
+        "python",
+        "add",
+        "alpha",
+        "--workspace",
+        repo.as_str(),
+        "--wheels",
+        wheels_arg.as_str(),
+    ];
+    lab.crash("kernel_environment.placed", &add);
+    let root = lab.data().join("kernel-environments");
+    let in_place = || -> Vec<(String, std::time::SystemTime)> {
+        std::fs::read_dir(&root)
+            .map(|found| {
+                found
+                    .flatten()
+                    .filter(|e| !e.file_name().to_string_lossy().starts_with('.'))
+                    .map(|e| {
+                        (
+                            e.file_name().to_string_lossy().into_owned(),
+                            e.metadata().unwrap().modified().unwrap(),
+                        )
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let made = in_place();
+    assert_eq!(made.len(), 1, "the environment is in place: {made:?}");
+    let listed = lab.succeed(&["python", "packages", "--workspace", &repo]);
+    assert!(
+        listed.contains("packages  none"),
+        "nothing recorded: {listed}"
+    );
+    assert!(
+        !lab.events()
+            .iter()
+            .any(|e| e.event_type.as_str() == "kernel.environment.recorded")
+    );
+    let report = lab.doctor();
+    for kind in [
+        "kernel_environment_missing",
+        "kernel_environment_altered",
+        "kernel_environment_temporary",
+        "ledger_gap",
+        "foreign_key",
+    ] {
+        assert!(findings(&report, kind).is_empty(), "{kind}: {report}");
+    }
+    let session = lab.session();
+    let unmounted = lab.prompt(
+        session,
+        &[python("import alpha"), answer("not there")],
+        None,
+    );
+    assert!(unmounted.status.success());
+    assert!(
+        lab.events().iter().any(|e| matches!(&e.payload,
+            DomainEvent::OperationCompleted(c)
+                if format!("{:?}", c.observation).contains("ModuleNotFoundError"))),
+        "a kernel is given nothing the folder has no record of"
+    );
+
+    let added = lab.succeed(&add);
+    assert!(added.contains("packages  alpha"), "{added}");
+    assert_eq!(in_place(), made, "found made, built nothing again");
+    let output = lab.prompt(
+        session,
+        &[python("import alpha\nalpha.WHERE"), answer("done")],
+        None,
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        lab.events().iter().any(|event| matches!(
+            &event.payload,
+            DomainEvent::OperationCompleted(completed)
+                if format!("{:?}", completed.observation).contains("result: 'the folder'")
+        )),
+        "recorded, and imported from"
+    );
+}
+
 // Item 7: a kernel's death is the kernel's, not the host's: the host goes on,
 // and the execution the kernel died in is `UNKNOWN`.
 #[test]
@@ -2060,6 +2167,97 @@ fn a_host_killed_while_a_call_from_python_waits_for_its_person_leaves_the_execut
     );
     assert_eq!(lab.outcome(turn.id), LoopOutcome::Interrupted);
     continues(&lab, session, turn.id);
+}
+
+/// The `DISPLAY` artifacts the catalog holds, by identity.
+fn display_artifacts(lab: &Lab) -> Vec<String> {
+    let reader = lab.db().reader().unwrap();
+    let mut statement = reader
+        .prepare("SELECT id FROM artifacts WHERE kind = 'DISPLAY' ORDER BY id")
+        .unwrap();
+    statement
+        .query_map([], |row| row.get::<_, String>(0))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect()
+}
+
+// ("What is kept"): a host killed with a display's representations stored as
+// artifacts and its `kernel.display.produced` not committed. The next start
+// settles the execution `UNKNOWN` and interrupts the turn, as for any execution
+// its host lost; no event names the display, so no client is shown it and the
+// model reads no line of it, and doctor finds no defect. Its artifacts are
+// attributed to the execution's start, so the person's deletion of the session
+// removes them with everything else it held, though no event references them.
+#[test]
+fn a_display_killed_before_its_event_is_shown_to_no_one_and_goes_with_its_session() {
+    let lab = Lab::new();
+    with_python(&lab);
+    let session = lab.session();
+    let draws = "import base64\nfrom IPython.display import Image, display\n\
+                 display(Image(data=base64.b64decode('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==')))\n\
+                 print('drawn')";
+    lab.prompt(
+        session,
+        &[python(draws), answer("drawn")],
+        Some("kernel.display_stored"),
+    );
+    let turn = first_turn(&lab, session);
+    let stored = display_artifacts(&lab);
+    assert!(!stored.is_empty(), "its representations were stored");
+    let produced = |lab: &Lab| {
+        lab.events()
+            .iter()
+            .any(|e| e.event_type.as_str() == "kernel.display.produced")
+    };
+    assert!(!produced(&lab), "and its event never committed");
+
+    lab.start_a_host();
+    assert_eq!(
+        lab.operation("python.execute").status,
+        OperationStatus::Unknown
+    );
+    assert_eq!(lab.outcome(turn.id), LoopOutcome::Interrupted);
+    assert!(!produced(&lab), "no event names it: no client is shown it");
+    let unknown = lab
+        .events()
+        .iter()
+        .find_map(|e| match &e.payload {
+            DomainEvent::OperationUnknown(unknown) => Some(unknown.reason.clone()),
+            _ => None,
+        })
+        .unwrap();
+    assert!(
+        stored.iter().all(|id| !unknown.contains(id.as_str())),
+        "the model reads no line of it: {unknown}"
+    );
+    let report = lab.doctor();
+    for kind in [
+        "ledger_gap",
+        "stream_gap",
+        "foreign_key",
+        "artifact_missing",
+    ] {
+        assert!(findings(&report, kind).is_empty(), "{kind}: {report}");
+    }
+
+    let repo = lab.repo().display().to_string();
+    lab.succeed(&[
+        "session",
+        "delete",
+        &session.to_string(),
+        "--yes",
+        "--workspace",
+        &repo,
+    ]);
+    let left: Vec<String> = display_artifacts(&lab)
+        .into_iter()
+        .filter(|id| stored.contains(id))
+        .collect();
+    assert!(
+        left.is_empty(),
+        "the session's deletion removed what its code displayed: {left:?}"
+    );
 }
 
 /// An executable skill whose one export writes a file through the host,
@@ -3950,6 +4148,98 @@ fn a_kernel_restart_killed_between_its_interrupt_and_the_kernels_end_is_settled_
         std::fs::read_to_string(lab.repo().join("ran")).unwrap(),
         "ran\n",
         "its effect, once"
+    );
+}
+
+// ("Clean"), ("The discard is recorded before the kernel ends"): a person's
+// clean restart of a daemon's running kernel, the host killed with the
+// namespace set aside and the kernel not yet ended. The discard stands,
+// recorded with who asked; the next start records the kernel lost with its
+// host, never `REQUESTED`; and the session's next kernel restores nothing, as
+// the person asked.
+#[test]
+fn a_clean_restart_killed_between_its_discard_and_the_kernels_end_leaves_the_discard_standing() {
+    let lab = Lab::new();
+    with_python(&lab);
+    let session = lab.session();
+    let (mut daemon, said) = lab.daemon_at(
+        &[python("kept = 7"), answer("set")],
+        Some("kernel.namespace_discarded"),
+    );
+    lab.succeed(&[
+        "--daemon",
+        "session",
+        "prompt",
+        &session.to_string(),
+        "set it",
+    ]);
+    let restart = lab.oath(
+        &[
+            "--daemon",
+            "python",
+            "restart",
+            &session.to_string(),
+            "--clean",
+        ],
+        None,
+    );
+    assert!(
+        !restart.status.success(),
+        "its host was killed before it answered"
+    );
+    daemon.ended_at("kernel.namespace_discarded", &said);
+    drop(daemon);
+    let discards = |lab: &Lab| -> Vec<oath_core::event::KernelNamespaceDiscarded> {
+        lab.events()
+            .iter()
+            .filter_map(|e| match &e.payload {
+                DomainEvent::KernelNamespaceDiscarded(discarded) => Some(discarded.clone()),
+                _ => None,
+            })
+            .collect()
+    };
+    let ends = |lab: &Lab| -> Vec<oath_core::kernel::KernelEndReason> {
+        lab.events()
+            .iter()
+            .filter_map(|e| match &e.payload {
+                DomainEvent::KernelEnded(ended) => Some(ended.reason),
+                _ => None,
+            })
+            .collect()
+    };
+    let set_aside = discards(&lab);
+    assert_eq!(set_aside.len(), 1, "the discard committed");
+    assert!(ends(&lab).is_empty(), "the kernel never ended");
+
+    lab.start_a_host();
+    assert_eq!(discards(&lab), set_aside, "it stands, and no other is made");
+    assert_eq!(
+        ends(&lab),
+        vec![oath_core::kernel::KernelEndReason::HostLost],
+        "lost with its host"
+    );
+    let output = lab.prompt(session, &[python("'kept' in dir()"), answer("clean")], None);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let executions = lab.operations("python.execute");
+    let observed = lab
+        .events()
+        .iter()
+        .find_map(|e| match &e.payload {
+            DomainEvent::OperationCompleted(completed)
+                if completed.operation_id == executions.last().unwrap().id =>
+            {
+                Some(format!("{:?}", completed.observation))
+            }
+            _ => None,
+        })
+        .unwrap();
+    assert!(
+        observed.contains("result: False") && !observed.contains("restored from the last save"),
+        "the next kernel restores nothing: {observed}"
     );
 }
 

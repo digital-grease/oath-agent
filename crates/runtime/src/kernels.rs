@@ -1159,6 +1159,10 @@ impl PythonHost {
         } else {
             None
         };
+        if clean {
+            // Set aside, the kernel not yet ended (row).
+            oath_core::failpoint!("kernel.namespace_discarded");
+        }
         let saved_whole = report.as_ref().is_none_or(|report| report.ended.is_none());
         if ended_itself {
             // Nothing to ask or stop.

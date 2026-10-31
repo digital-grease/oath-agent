@@ -1,56 +1,65 @@
-//! The Python SDK and kernel acceptance: the Python SDK and kernel, for the criteria that hold
-//! whatever the maintainer answers.
+//! The Python SDK and kernel acceptance: the Python SDK and kernel on 2026-10-29 (2.1 A, 2.2 C,
+//! 2.3 B, 2.4 B).
 //!
-//! One test or a few per criterion, each named `criterion_N_<what it
+//! One test or a few per criterion here, each named `criterion_N_<what it
 //! protects>`, each the story its criterion tells, end to end through a
 //! real kernel in a real sandbox, the store and the runtime's public
-//! surface; the focused tests the detail, and each test here names the ones that already tell
-//! part of its story. The daemon's half, a person's restart and a display over the socket, is
-//! `apps/daemon/tests/sdk_acceptance.rs`.
+//! surface; the focused tests the detail. This comment is the map from every criterion to the
+//! tests that hold it, wherever they are.
 //!
-//! # What is here
+//! # The map
 //!
-//! - Parity end to end: one session's kernel reaches all six modules and gets typed records, and
-//!   each call is its direct tool's in a twin store seeded alike, refusals included. The
-//!   per-method frame is `sdk_host`'s, whose machinery these share.
-//! - Nothing in Python decides authority: hostile code writing raw frames to the channel,
-//!   through `oath._channel` and to the descriptor itself, naming another session's agent,
-//!   child, task, memory, artifact and process, and rebuilding their handles; and an executable
-//!   skill's runner refusing every module but `fs` and `artifacts`.
-//! - The restart, is the daemon's file, over the socket; the runtime's own detail is
-//!   `kernel_restart.rs`, and the command line's `apps/cli/tests/kernel_restart_commands.rs`.
-//! - 's answer-free part is the daemon's file too; the records are `kernel_displays.rs`', the
-//!   shell's line `apps/tui/src/render.rs`'
-//!   `a_display_reads_as_its_representations_and_its_text_form`, and the editor's image and link
+//! - Each method its direct tool:
+//!   `one_kernel_reaches_every_module_and_each_call_is_its_direct_tool` here, end to end in a
+//!   twin store; the per-method frame is `sdk_host.rs`' `parity!` and `parity_on!` cases; the
+//!   parameters are `sdk_modules.rs`'.
+//! - Nothing in Python decides authority:
+//!   `frames_forged_in_a_kernel_reach_nothing_its_agent_could_not` and
+//!   `an_executable_skills_runner_refuses_every_call_but_fs_and_artifacts` here; `sdk_host.rs`'
+//!   `nothing_python_says_authorizes_a_call`; `sdk_modules.rs`'
+//!   `a_handle_of_another_session_or_of_something_gone_is_dropped_at_a_restore`.
+//! - Waiting for a person: `execution_waits.rs`' (allowed, run once; denied, `CapabilityDenied`
+//!   and the repeat refused unasked; the time waited not counted; one question at a time; an
+//!   execution that ends first withdrawing its question); `sdk_host.rs`'
+//!   `a_call_that_needs_approval_asks_alike_and_code_waits_inside_its_execution`; presented and
+//!   answered from the command line, `apps/cli/tests/execution_waits.rs`'
+//!   `a_command_line_host_says_its_code_waits_and_takes_the_answer_from_another_terminal` and
+//!   `a_daemon_wakes_a_call_from_python_from_the_answer_it_is_given`; from the shell and from an
+//!   editor, `apps/cli/tests/sdk_acceptance.rs`'
+//!   `the_shell_presents_a_question_from_python_as_a_direct_calls_and_shows_its_answer` and
+//!   `an_editor_is_put_a_question_from_python_and_its_answer_runs_the_call_once`.
+//! - A person's restart: `apps/daemon/tests/sdk_acceptance.rs`'
+//!   `a_persons_restart_over_the_socket_interrupts_saves_and_restores`; `kernel_restart.rs`;
+//!   `apps/cli/tests/kernel_restart_commands.rs`.
+//! - What an execution displays: `apps/daemon/tests/sdk_acceptance.rs`'
+//!   `a_display_reaches_a_client_recorded_as_artifacts_fetched_in_slices`; the model's line and
+//!   `artifact.view`, `the_model_reads_a_displays_line_and_sees_its_image_once_when_it_asks`
+//!   here; `kernel_displays.rs`, `artifact_view.rs`; the shell's line, `apps/tui/src/render.rs`'
+//!   `a_display_reads_as_its_representations_and_its_text_form`; an editor's image and link,
 //!   `apps/cli/tests/acp.rs`' `an_editor_sees_an_image_display_as_an_image_and_html_as_a_link`.
-//! - Handles of every kind across a person's restart.
-//! - 's answer-free part is cited, not repeated: the memory tests for, for proposals made from
-//!   Python, are `sdk_modules.rs`': provenance,
+//! - Handles across a restart:
+//!   `every_kind_of_handle_survives_a_persons_restart_where_valid_and_no_other` here;
+//!   `sdk_modules.rs`' handle tests.
+//! - Packages a person adds: `apps/cli/tests/sdk_acceptance.rs`'
+//!   `a_person_adds_a_folders_package_its_kernel_imports_it_and_nothing_else_installs_one`;
+//!   `apps/cli/tests/python_packages.rs`; `kernel_environments.rs`.
+//! - The memory tests for proposals from Python are `sdk_modules.rs`': provenance,
 //!   `a_proposal_from_code_cites_what_its_execution_read_and_stays_a_proposal` and
 //!   `a_proposal_from_code_resting_on_an_mcp_answer_is_external_evidence_never_more`; scope,
 //!   `a_proposal_citing_another_sessions_operation_is_refused_from_code_as_from_the_model`;
 //!   hallucination, `a_claim_code_proposes_is_recalled_only_as_an_unverified_shadow_item`; and
-//!   the bound, `an_execution_makes_at_most_sixteen_proposals`. The fault matrix's row for a
-//!   restart while an execution runs is `apps/cli/tests/fault_matrix.rs`'
-//!   `a_kernel_restart_killed_between_its_interrupt_and_the_kernels_end_is_settled_at_start`.
-//!   The adversarial suite and the two sweeps are, not tests.
-//!
-//! - An SDK call that waits for a person's approval inside its execution, is
-//!   `execution_waits.rs`': allowed, it runs once in the same execution; denied, it raises
-//!   `CapabilityDenied` and the same request is refused unasked; the time waited is not counted;
-//!   one question at a time; and an execution that ends first withdraws its question. The same
-//!   question from the model and from code is `sdk_host`'s
-//!   `a_call_that_needs_approval_asks_alike_and_code_waits_inside_its_execution`; the question
-//!   answered from a command line and through a daemon is `apps/cli/tests/execution_waits.rs`';
-//!   fault row for a host killed while a call waits for a person is
-//!   `apps/cli/tests/fault_matrix.rs`'
-//!   `a_host_killed_while_a_call_from_python_waits_for_its_person_leaves_the_execution_unknown`.
-//!
-//! # What is not here, waiting on the maintainer
-//!
-//! - 's other half, what the model sees of a display beyond its line, waits on (second half, not
-//!   built).
-//! - Packages a person adds to a folder's kernels, waits on (not built).
+//!   the bound, `an_execution_makes_at_most_sixteen_proposals`. The fault matrix's rows
+//!   (`apps/cli/tests/fault_matrix.rs`): a host killed while a call waits for its person,
+//!   `a_host_killed_while_a_call_from_python_waits_for_its_person_leaves_the_execution_unknown`;
+//!   a restart while an execution runs,
+//!   `a_kernel_restart_killed_between_its_interrupt_and_the_kernels_end_is_settled_at_start`; a
+//!   display killed before its event, a clean restart killed between its discard and the
+//!   kernel's end, and a person's `oath python add` killed before or after its environment is in
+//!   place. The adversarial suite is the units' adversarial tests 's, across the units:
+//!   `execution_waits.rs`' restart while a call waits, frames forged while a call waits, and a
+//!   question withdrawn as its answer comes in; `kernel_environments.rs`' packages changed while
+//!   a call waits and a package's own code at its import; `child_agents.rs`' child's view; and
+//!   the other session's display test here. The two sweeps are, not tests.
 //!
 //! Identities are seeded and time is fixed, as `sdk_host`'s labs make them.
 //! Every sandboxed process a test starts, a kernel included, ends before
@@ -1189,4 +1198,190 @@ print("r=" + json.dumps({"present": present, "memory": got.content,
     ];
     expected.sort();
     assert_eq!(dropped, expected);
+}
+
+/// The `image/png` artifact the last display of `session_id` kept.
+fn displayed_png(lab: &Lab, session_id: SessionId) -> oath_core::ids::ArtifactId {
+    lab.events(session_id)
+        .iter()
+        .rev()
+        .find_map(|e| match &e.payload {
+            DomainEvent::KernelDisplayProduced(d) => d
+                .representations
+                .iter()
+                .find(|r| r.media_type.as_str() == "image/png")
+                .map(|r| r.artifact_id),
+            _ => None,
+        })
+        .unwrap_or_else(|| {
+            panic!(
+                "the display kept its image: {:?}",
+                lab.execution(session_id).2
+            )
+        })
+}
+
+/// The ending of each `artifact.view` of `session_id`: its observation, or
+/// its error.
+fn views(lab: &Lab, session_id: SessionId) -> Vec<Result<String, String>> {
+    let events = lab.events(session_id);
+    events
+        .iter()
+        .filter_map(|e| match &e.payload {
+            DomainEvent::ToolCallRequested(r) if r.tool_name == "artifact.view" => {
+                Some(r.operation_id)
+            }
+            _ => None,
+        })
+        .map(|operation| {
+            events
+                .iter()
+                .find_map(|e| match &e.payload {
+                    DomainEvent::OperationCompleted(c) if c.operation_id == operation => {
+                        Some(Ok(crate::sdk_host::inline(&c.observation)))
+                    }
+                    payload => payload
+                        .operation_ending()
+                        .filter(|(id, _, _)| *id == operation)
+                        .map(|(_, _, error)| Err(error.to_owned())),
+                })
+                .expect("the view ended")
+        })
+        .collect()
+}
+
+// "To the model": what a real kernel displays reaches the model as a line
+// naming its media type, size and artifact, never the image; the model asks to
+// see it with `artifact.view`, and the next model call alone carries it,
+// through the live Anthropic adapter over a loopback server, as exactly the
+// bytes the code displayed, right after the result that showed it; the call
+// after carries the line again and no image. A display another session's kernel
+// made is not the session's: its view is refused as not found, and nothing of
+// it is sent. (`artifact_view.rs` holds the rest: routing and the budget, the
+// wait, a route that takes no image, the withheld image.)
+#[test]
+fn the_model_reads_a_displays_line_and_sees_its_image_once_when_it_asks() {
+    use crate::artifact_view::{FixedKey, PNG_BASE64, anthropic, images_in, message, messages_api};
+    use oath_core::inference::Modality;
+
+    let lab = Lab::new();
+    let seeded = lab.seed();
+    let draws = format!(
+        "import base64\nfrom IPython.display import Image, display\n\
+         display(Image(data=base64.b64decode('{PNG_BASE64}')))\nprint('drawn')"
+    );
+    assert_eq!(
+        lab.turn(&seeded, &[python(&draws), text("drawn")], lab.grants()),
+        oath_core::session::LoopOutcome::TurnComplete
+    );
+    let ours = displayed_png(&lab, seeded.session_id);
+    let (_, _, observed) = lab.execution(seeded.session_id);
+    assert!(
+        observed.contains(&ours.to_string()) && observed.contains("image/png"),
+        "the model reads the display's line: {observed}"
+    );
+    assert!(
+        !observed.contains(PNG_BASE64),
+        "and never the image in it: {observed}"
+    );
+    // Another session's kernel displays other bytes, so an image of it sent
+    // anywhere would be told from ours.
+    let elsewhere = another_session(&lab);
+    let draws_theirs = draws.replace("')))\nprint", "') + b'theirs', format='png'))\nprint");
+    assert_ne!(draws_theirs, draws);
+    assert_eq!(
+        lab.turn(
+            &elsewhere,
+            &[python(&draws_theirs), text("drawn")],
+            lab.grants()
+        ),
+        oath_core::session::LoopOutcome::TurnComplete
+    );
+    let theirs = displayed_png(&lab, elsewhere.session_id);
+    assert_ne!(ours, theirs);
+
+    let view = |id: &str, artifact: oath_core::ids::ArtifactId| {
+        message(
+            json!([{ "type": "tool_use", "id": id, "name": "artifact_view",
+                     "input": { "artifact_id": artifact } }]),
+            "tool_use",
+        )
+    };
+    let tokio = tokio::runtime::Runtime::new().unwrap();
+    let sent = tokio.block_on(async {
+        let (url, seen) = messages_api(vec![
+            view("t1", theirs),
+            view("t2", ours),
+            message(
+                json!([{ "type": "tool_use", "id": "t3", "name": "inspect_file",
+                         "input": { "path": "src/lib.rs" } }]),
+                "tool_use",
+            ),
+            message(json!([{ "type": "text", "text": "one pixel" }]), "end_turn"),
+        ])
+        .await;
+        let host = oath_runtime::InProcessSessionRuntime::with_credential_resolver(
+            std::sync::Arc::clone(&lab.db),
+            std::sync::Arc::clone(&lab.writer),
+            std::sync::Arc::clone(&lab.artifacts),
+            lab.clock.clone(),
+            oath_runtime::RuntimeConfig::new(
+                lab.dir.path().join("workspace"),
+                anthropic(url, &[Modality::Text, Modality::Image]),
+            )
+            .granting(lab.grants())
+            .unwrap(),
+            std::sync::Arc::new(FixedKey),
+        )
+        .unwrap();
+        let outcome = host
+            .prompt(
+                seeded.session_id,
+                "what did you draw?",
+                oath_runtime::Cancellation::new(),
+            )
+            .await
+            .unwrap();
+        host.shutdown().await;
+        assert_eq!(
+            outcome.outcome,
+            oath_core::session::LoopOutcome::TurnComplete,
+            "{:?}",
+            outcome.failure
+        );
+        seen.lock().unwrap().clone()
+    });
+    assert_eq!(sent.len(), 4, "two views, a read, the answer");
+    let ended = views(&lab, seeded.session_id);
+    let [Err(refused), Ok(shown)] = ended.as_slice() else {
+        panic!("{ended:?}");
+    };
+    assert!(refused.contains("no artifact"), "{refused}");
+    assert!(shown.contains("image/png, 1x1 pixels, 70 bytes"), "{shown}");
+    assert!(images_in(&sent[0]).is_empty() && images_in(&sent[1]).is_empty());
+    let carried = images_in(&sent[2]);
+    assert_eq!(carried.len(), 1, "the one view's image, once: {}", sent[2]);
+    let (before, image) = &carried[0];
+    assert_eq!(image["source"]["data"], PNG_BASE64, "the bytes displayed");
+    assert_eq!(image["source"]["media_type"], "image/png");
+    assert!(
+        before.contains("(artifact.view) follows this result"),
+        "{before}"
+    );
+    assert!(images_in(&sent[3]).is_empty(), "once: {}", sent[3]);
+    assert!(
+        sent[3]
+            .to_string()
+            .contains("image/png, 1x1 pixels, 70 bytes"),
+        "the line stays"
+    );
+    let every: Vec<Value> = sent
+        .iter()
+        .flat_map(|body| images_in(body).into_iter().map(|(_, image)| image))
+        .collect();
+    assert_eq!(
+        every.len(),
+        1,
+        "nothing of the other session's display is sent"
+    );
 }

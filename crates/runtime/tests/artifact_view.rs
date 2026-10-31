@@ -484,11 +484,13 @@ async fn with_no_route_that_takes_an_image_left_the_image_is_withheld_and_the_tu
 }
 
 /// [`PNG`], as base64.
-const PNG_BASE64: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+pub(crate) const PNG_BASE64: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
 
 /// A loopback Messages API answering `replies` in order, and every request
 /// body it was sent.
-async fn messages_api(replies: Vec<Value>) -> (String, Arc<std::sync::Mutex<Vec<Value>>>) {
+pub(crate) async fn messages_api(
+    replies: Vec<Value>,
+) -> (String, Arc<std::sync::Mutex<Vec<Value>>>) {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}/v1/messages", listener.local_addr().unwrap());
@@ -552,7 +554,7 @@ async fn messages_api(replies: Vec<Value>) -> (String, Arc<std::sync::Mutex<Vec<
     (url, seen)
 }
 
-fn message(content: Value, stop: &str) -> Value {
+pub(crate) fn message(content: Value, stop: &str) -> Value {
     json!({
         "id": "msg_view", "type": "message", "role": "assistant", "model": "m",
         "content": content, "stop_reason": stop,
@@ -560,7 +562,7 @@ fn message(content: Value, stop: &str) -> Value {
     })
 }
 
-fn anthropic(url: String, modalities: &[Modality]) -> ModelSource {
+pub(crate) fn anthropic(url: String, modalities: &[Modality]) -> ModelSource {
     ModelSource::Anthropic(oath_inference::anthropic::AnthropicDeployment {
         model: "claude-view-test".to_owned(),
         endpoint: url,
@@ -583,7 +585,7 @@ fn anthropic(url: String, modalities: &[Modality]) -> ModelSource {
 }
 
 #[derive(Debug)]
-struct FixedKey;
+pub(crate) struct FixedKey;
 
 impl oath_inference::credential::CredentialResolver for FixedKey {
     fn resolve(
@@ -616,7 +618,7 @@ impl Lab {
 
 /// The images a Messages API request's user message carries, and the text
 /// part each follows.
-fn images_in(body: &Value) -> Vec<(String, Value)> {
+pub(crate) fn images_in(body: &Value) -> Vec<(String, Value)> {
     let parts = body["messages"][0]["content"]
         .as_array()
         .cloned()

@@ -23,12 +23,12 @@ use serde_json::Value;
 mod wheels;
 use wheels::Wheel;
 
-struct Lab {
+pub(crate) struct Lab {
     dir: tempfile::TempDir,
 }
 
 impl Lab {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();
         for sub in ["data", "repo", "run", "state", "config"] {
             std::fs::create_dir_all(dir.path().join(sub)).unwrap();
@@ -54,15 +54,15 @@ impl Lab {
         lab
     }
 
-    fn path(&self, sub: &str) -> PathBuf {
+    pub(crate) fn path(&self, sub: &str) -> PathBuf {
         self.dir.path().join(sub)
     }
 
-    fn repo(&self) -> String {
+    pub(crate) fn repo(&self) -> String {
         self.path("repo").display().to_string()
     }
 
-    fn oath(&self, arguments: &[&str]) -> Output {
+    pub(crate) fn oath(&self, arguments: &[&str]) -> Output {
         Command::new(env!("CARGO_BIN_EXE_oath"))
             .arg("--data-dir")
             .arg(self.path("data"))
@@ -76,7 +76,7 @@ impl Lab {
     }
 
     /// `oath python <command> ...` on the lab's folder, from its wheels.
-    fn python(&self, command: &str, arguments: &[&str]) -> Output {
+    pub(crate) fn python(&self, command: &str, arguments: &[&str]) -> Output {
         let mut all = vec!["python", command];
         all.extend_from_slice(arguments);
         let repo = self.repo();
@@ -99,7 +99,7 @@ impl Lab {
         })
     }
 
-    fn environments(&self) -> Vec<PathBuf> {
+    pub(crate) fn environments(&self) -> Vec<PathBuf> {
         std::fs::read_dir(self.path("data/kernel-environments"))
             .map(|entries| {
                 entries
@@ -111,7 +111,7 @@ impl Lab {
             .unwrap_or_default()
     }
 
-    fn events(&self) -> Vec<EventEnvelope> {
+    pub(crate) fn events(&self) -> Vec<EventEnvelope> {
         SqliteEventStore::new(
             Arc::new(Database::open(DatabaseConfig::new(self.path("data/state.db"))).unwrap()),
             Arc::new(oath_core::event::UpcasterRegistry::builtin()),
@@ -120,7 +120,7 @@ impl Lab {
         .unwrap()
     }
 
-    fn script(&self, name: &str, turns: &[Value]) -> String {
+    pub(crate) fn script(&self, name: &str, turns: &[Value]) -> String {
         let path = self.path(name);
         std::fs::write(&path, serde_json::json!({ "turns": turns }).to_string()).unwrap();
         path.display().to_string()

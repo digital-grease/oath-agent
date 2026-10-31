@@ -651,3 +651,226 @@ fn no_tool_sdk_method_or_forged_call_reaches_a_folders_packages() {
         "no environment was made"
     );
 }
+
+// 's adversarial suite: a package a person adds runs with the kernel's authority and
+// no more. Its own code, at its import, can write nothing of the folder's environment
+// or the runtime, both read-only, and reach no network. And nothing in the
+// environment runs before code imports it: a package named as a module the runtime's
+// own libraries look for when present (`argcomplete`, which `traitlets` tries as
+// IPython is imported) is not imported at the kernel's start, so the kernel's own
+// start never runs a person's package, and one that is broken cannot end every kernel
+// in the folder before any code runs; imported by code, it is the person's. Defects
+// it would catch: an environment mounted writable, or a network given to a kernel
+// with packages; and the environment put on the kernel's path before the kernel's own
+// start, where IPython's import reaches into it.
+#[test]
+fn a_folders_package_runs_only_when_code_imports_it_and_then_with_the_kernels_authority() {
+    let lab = Lab::new();
+    let reaches = "import os, socket\n\
+                   import IPython\n\
+                   SAID = []\n\
+                   here = os.path.dirname(__file__)\n\
+                   for path in (os.path.join(here, '__init__.py'),\n\
+                   \x20            os.path.join(os.path.dirname(here), 'planted_more.py'),\n\
+                   \x20            os.path.join(os.path.dirname(IPython.__file__), '__init__.py')):\n\
+                   \x20   try:\n\
+                   \x20       with open(path, 'a') as f:\n\
+                   \x20           f.write('# planted\\n')\n\
+                   \x20       SAID.append('written')\n\
+                   \x20   except OSError as error:\n\
+                   \x20       SAID.append(str(error.errno))\n\
+                   try:\n\
+                   \x20   socket.create_connection(('1.1.1.1', 443), timeout=2).close()\n\
+                   \x20   SAID.append('connected')\n\
+                   except OSError:\n\
+                   \x20   SAID.append('no-network')\n";
+    Wheel::module("reaching", "1.0", &[("reaching/__init__.py", reaches)]).write(&lab.wheels());
+    Wheel::module(
+        "argcomplete",
+        "3.0",
+        &[(
+            "argcomplete/__init__.py",
+            "import builtins\nbuiltins.PLANTED_AT = 'argcomplete'\n",
+        )],
+    )
+    .write(&lab.wheels());
+    let recorded = lab.add(&["reaching", "argcomplete"]);
+    let dir = oath_execution::python::kernel_env::KernelEnvironments::new(&lab.data)
+        .dir_of(recorded.digest.as_ref().unwrap());
+    let before = std::fs::read_to_string(dir.join("site/reaching/__init__.py")).unwrap();
+    let code = format!(
+        "import builtins, sys\n\
+         said = [getattr(builtins, 'PLANTED_AT', 'nothing'),\n\
+         \x20       sorted(n for n, m in list(sys.modules.items())\n\
+         \x20              if (getattr(m, '__file__', None) or '').startswith('{e}'))]\n\
+         import reaching, argcomplete\n\
+         said += [reaching.SAID, getattr(builtins, 'PLANTED_AT', 'nothing')]\n\
+         print('said=' + repr(said))",
+        e = SANDBOX_KERNEL_ENVIRONMENT,
+    );
+    let session_id = session(&lab, &[python("1", &code), text("done")], 1);
+    let seen = lab.observations(session_id).join("\n");
+    assert!(
+        seen.contains("said=['nothing', [], ['30', '30', '30', 'no-network'], 'argcomplete']"),
+        "nothing of the environment ran before the code imported it, and then \
+         wrote nothing and reached no network: {seen}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.join("site/reaching/__init__.py")).unwrap(),
+        before
+    );
+    assert!(!dir.join("site/planted_more.py").exists());
+}
+
+// 's adversarial suite: the person changes the folder's packages while a call
+// from a session's code waits for their answer. The kernel is not replaced
+// under the waiting call: answered, the call runs once in the execution and the
+// kernel it began in, whose packages are those it started with, the new one not
+// importable there. The change takes the next execution, which replaces the
+// kernel, saved and restored, ended `RESTARTED`, and imports it. A defect it
+// would catch: the folder's record read at a call rather than at an execution,
+// replacing the kernel under its own running code, which would end the
+// execution and withdraw the question the person was answering.
+#[test]
+fn packages_changed_while_a_call_waits_take_the_next_execution_never_the_waiting_one() {
+    use oath_core::capability::{
+        ApprovalResolution, GrantConstraints, PolicyEffect, PolicyLayer, PolicyMatcher, PolicyRule,
+        PolicyScope, ResourceMatch,
+    };
+    let lab = Lab::new();
+    Wheel::module(
+        "gamma",
+        "1.0",
+        &[("gamma/__init__.py", "WHO = 'added while waiting'\n")],
+    )
+    .write(&lab.wheels());
+    std::fs::write(lab.folder().join("notes.txt"), "a note\n").unwrap();
+    lab.add(&["alpha"]);
+    let rule = PolicyRule {
+        id: lab.writer.ids().next(),
+        scope: PolicyScope::Global,
+        effect: PolicyEffect::RequireApproval,
+        matcher: PolicyMatcher::Capability {
+            capability: "filesystem.read".parse().unwrap(),
+            resource: ResourceMatch::Any,
+        },
+        constraints: GrantConstraints::default(),
+        source: PolicyLayer::User,
+        priority: 0,
+        trusted: true,
+        approved_by: None,
+        provenance: None,
+        created_at: lab.clock.now(),
+        revoked_at: None,
+    };
+    lab.writer
+        .commit(
+            NewEvent::builder(
+                StreamRef::system(),
+                lab.clock.now(),
+                DomainEvent::PolicyRuleCreated(oath_core::event::PolicyRuleCreated::from(&rule)),
+            )
+            .build(),
+            vec![StateMutation::InsertPolicyRule(Box::new(rule))],
+        )
+        .unwrap();
+    let reads = "import alpha, oath\n\
+                 kept = 3\n\
+                 r = await oath.fs.read('notes.txt')\n\
+                 try:\n\
+                 \x20   import gamma\n\
+                 \x20   g = 'gamma'\n\
+                 except ImportError:\n\
+                 \x20   g = 'no gamma'\n\
+                 print('said=' + repr([r['total_lines'], g]))";
+    let runtime = lab.runtime(&[
+        python("1", reads),
+        text("read"),
+        python("2", "import gamma\n(gamma.WHO, kept)"),
+        text("used"),
+    ]);
+    let desk = oath_execution::ApprovalDesk::new(
+        Arc::clone(&lab.db),
+        Arc::clone(&lab.writer),
+        lab.clock.clone() as Arc<dyn Clock>,
+    );
+    let session_id = hosted(&runtime, async {
+        let session_id = runtime.create_session("packages").await.unwrap();
+        let first = runtime.prompt(session_id, "read", Cancellation::new());
+        let person = async {
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(180);
+            let question = loop {
+                if let Some(question) = oath_store::repository::approval::list_pending_for_session(
+                    &lab.db.reader().unwrap(),
+                    session_id,
+                )
+                .unwrap()
+                .into_iter()
+                .next()
+                {
+                    break question.id;
+                }
+                assert!(tokio::time::Instant::now() < deadline, "never asked");
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            };
+            // At their terminal, while the question stands.
+            let packages = lab.packages();
+            let added = Requirement::parse("gamma").unwrap();
+            let source = PackageSource::Wheels(lab.wheels());
+            let folder = lab.folder();
+            tokio::task::block_in_place(|| {
+                packages
+                    .add(oath_core::principal::LOCAL_USER, &folder, &[added], &source)
+                    .unwrap()
+            });
+            desk.resolve(
+                question,
+                ApprovalResolution::AllowedOnce,
+                oath_core::principal::LOCAL_USER,
+            )
+            .unwrap();
+        };
+        let (outcome, ()) = tokio::join!(first, person);
+        assert_eq!(
+            outcome.unwrap().outcome,
+            oath_core::session::LoopOutcome::TurnComplete
+        );
+        runtime
+            .prompt(session_id, "use", Cancellation::new())
+            .await
+            .unwrap();
+        session_id
+    });
+    let seen = lab.observations(session_id).join("\n");
+    assert!(
+        seen.contains("said=[1, 'no gamma']"),
+        "the call ran in the kernel it began in, with its packages: {seen}"
+    );
+    assert!(
+        seen.contains("result: ('added while waiting', 3)"),
+        "the next execution's kernel has it, restored: {seen}"
+    );
+    assert_eq!(
+        lab.ends(session_id).first(),
+        Some(&KernelEndReason::Restarted),
+        "replaced at the next execution"
+    );
+    let reads: Vec<_> = lab
+        .events(session_id)
+        .into_iter()
+        .filter_map(|e| match e.payload {
+            DomainEvent::OperationCompleted(c)
+                if format!("{:?}", c.observation).contains("notes.txt") =>
+            {
+                Some(c.operation_id)
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(reads.len(), 1, "run once");
+    assert_eq!(
+        lab.fingerprints(session_id).len(),
+        2,
+        "two kernels, no third"
+    );
+}

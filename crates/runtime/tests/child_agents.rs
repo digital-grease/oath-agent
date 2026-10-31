@@ -586,3 +586,187 @@ async fn a_schema_task_completes_only_with_its_result_delivered() {
         }
     }
 }
+
+/// A one-pixel PNG.
+const ONE_PIXEL: &[u8] = &[
+    0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52,
+    0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1F, 0x15, 0xC4,
+    0x89, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x44, 0x41, 0x54, 0x78, 0xDA, 0x63, 0x64, 0xF8, 0xCF, 0x50,
+    0x0F, 0x00, 0x03, 0x86, 0x01, 0x80, 0x5A, 0x34, 0x7D, 0x6B, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45,
+    0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+];
+
+impl Lab {
+    /// A host whose one scripted deployment takes an image.
+    fn seeing(&self, turns: &[serde_json::Value]) -> InProcessSessionRuntime {
+        let config = RuntimeConfig::new(
+            self.dir.path().join("workspace"),
+            ModelSource::Scripted {
+                script: serde_json::json!({
+                    "turns": turns, "structured_output": true, "modalities": ["TEXT", "IMAGE"]
+                })
+                .to_string(),
+            },
+        )
+        .granting(tool_capabilities())
+        .unwrap()
+        .with_state_dir(self.dir.path().join("state"));
+        InProcessSessionRuntime::new(
+            Arc::clone(&self.db),
+            Arc::clone(&self.writer),
+            Arc::clone(&self.artifacts),
+            self.clock.clone(),
+            config,
+        )
+        .unwrap()
+    }
+
+    /// An image of `session_id`, as an execution's display is: stored, and
+    /// referenced by the session's events.
+    fn image_of(&self, session_id: SessionId) -> oath_core::ids::ArtifactId {
+        use oath_core::time::Clock as _;
+        let id = self
+            .artifacts
+            .put(
+                ONE_PIXEL,
+                oath_store::artifact::PutRequest::new(
+                    oath_core::artifact::ArtifactKind::Display,
+                    "image/png",
+                ),
+            )
+            .unwrap()
+            .id;
+        self.writer
+            .commit(
+                oath_core::event::NewEvent::builder(
+                    oath_core::event::StreamRef::session(session_id),
+                    self.clock.now(),
+                    DomainEvent::UserMessageReceived(oath_core::event::UserMessageReceived {
+                        content: ContentRef::inline("here is a plot").unwrap(),
+                        attachments: Vec::new(),
+                    }),
+                )
+                .session(session_id)
+                .artifact(oath_core::artifact::ArtifactRef::new(
+                    id,
+                    oath_core::artifact::ArtifactRole::Output,
+                ))
+                .build(),
+                Vec::new(),
+            )
+            .unwrap();
+        id
+    }
+}
+
+// 's adversarial suite, ("Children"), invariant 8: a child's `artifact.view` is
+// decided by the `artifact.read` its parent delegated it, never by its parent's own.
+// A child delegated without it is refused the view of an image of its session, as a
+// denial, and shown nothing; a child delegated it views the same image, its next
+// model call alone carrying it. A defect it would catch: the view decided as the
+// session's root, or by the parent's grant, so a child could see what its parent
+// chose not to hand it.
+#[tokio::test]
+async fn a_childs_view_is_decided_by_what_its_parent_delegated_it_never_by_its_parents_own() {
+    let placeholder: TaskId = "task_00000000-0000-7000-8000-000000000000".parse().unwrap();
+    let turns = |first: TaskId, second: TaskId, image: oath_core::ids::ArtifactId| {
+        let view = call("artifact.view", serde_json::json!({ "artifact_id": image }));
+        let delegate = |capabilities: Option<&[&str]>| {
+            let mut arguments = serde_json::json!({
+                "profile": "explorer", "objective": "look at the plot",
+                "success_criteria": ["the plot is described"],
+                "budget": { "max_calls": 6 }
+            });
+            if let Some(capabilities) = capabilities {
+                arguments["capabilities"] = serde_json::json!(capabilities);
+            }
+            call("agents.delegate", arguments)
+        };
+        let mut turns = vec![
+            delegate(Some(&["filesystem.read"])),
+            call("agents.join", serde_json::json!({})),
+            view.clone(),
+        ];
+        turns.extend(complete(first, found()));
+        turns.extend([
+            delegate(None),
+            call("agents.join", serde_json::json!({})),
+            view,
+        ]);
+        turns.extend(complete(second, found()));
+        turns.push(answer("one saw it"));
+        turns
+    };
+    // A first run learns the two children's tasks.
+    let probe = Lab::new();
+    let session_id = probe.seeing(&[]).create_session("plots").await.unwrap();
+    let image = probe.image_of(session_id);
+    let host = probe.seeing(&turns(placeholder, placeholder, image));
+    let _ = host.prompt(session_id, "look", Cancellation::new()).await;
+    let learned: Vec<TaskId> =
+        agent::list_children(&probe.db.reader().unwrap(), probe.root(session_id))
+            .unwrap()
+            .into_iter()
+            .map(|child| child.task_id)
+            .collect();
+    assert_eq!(learned.len(), 2, "{learned:?}");
+
+    let lab = Lab::new();
+    let session_id = lab.seeing(&[]).create_session("plots").await.unwrap();
+    let image = lab.image_of(session_id);
+    let host = lab.seeing(&turns(learned[0], learned[1], image));
+    let outcome = host
+        .prompt(session_id, "look", Cancellation::new())
+        .await
+        .unwrap();
+    assert_eq!(outcome.outcome, LoopOutcome::TurnComplete, "{outcome:?}");
+    let children = agent::list_children(&lab.db.reader().unwrap(), lab.root(session_id)).unwrap();
+    assert_eq!(
+        children.iter().map(|c| c.task_id).collect::<Vec<_>>(),
+        learned,
+        "the second run admitted the same children"
+    );
+    let events = lab.events(session_id);
+    let ending = |agent: AgentId| -> Result<String, String> {
+        let operation = events
+            .iter()
+            .find_map(|e| match &e.payload {
+                DomainEvent::ToolCallRequested(r)
+                    if r.tool_name == "artifact.view" && e.agent_id == Some(agent) =>
+                {
+                    Some(r.operation_id)
+                }
+                _ => None,
+            })
+            .expect("the child viewed");
+        events
+            .iter()
+            .find_map(|e| match &e.payload {
+                DomainEvent::OperationCompleted(c) if c.operation_id == operation => {
+                    Some(Ok(format!("{:?}", c.observation)))
+                }
+                payload => payload
+                    .operation_ending()
+                    .filter(|(id, _, _)| *id == operation)
+                    .map(|(_, _, error)| Err(error.to_owned())),
+            })
+            .expect("the view ended")
+    };
+    let refused = ending(children[0].id).expect_err("the child not delegated it is refused");
+    assert!(
+        refused.contains("artifact.read"),
+        "refused for want of artifact.read: {refused}"
+    );
+    let shown = ending(children[1].id).expect("the child delegated it views");
+    assert!(shown.contains("image/png, 1x1 pixels, 70 bytes"), "{shown}");
+    let carried = |agent: AgentId| {
+        lab.manifests_of(session_id, agent).iter().any(|m| {
+            m.selected_fragments
+                .iter()
+                .any(|f| f.reason.contains(&format!("with its IMAGE {image}")))
+        })
+    };
+    assert!(!carried(children[0].id), "shown nothing");
+    assert!(carried(children[1].id), "its next call carried the image");
+    assert!(!carried(lab.root(session_id)), "the parent viewed nothing");
+}

@@ -25,6 +25,7 @@ mod proposal_commands;
 mod python_packages;
 mod remote_agents;
 mod sandbox_completion_acceptance;
+mod sdk_acceptance;
 mod session_delete_commands;
 mod session_lifecycle_commands;
 mod vertical_slice;
