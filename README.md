@@ -20,7 +20,7 @@ Model        = replaceable reasoning engine
 
 ## Status
 
-**Complete**, the second of four from what milestones carried forward. An agent
+**Complete**, the third of four from what milestones carried forward. An agent
 works one task in one workspace, end to end and durably, under capabilities and
 a Linux sandbox; a client reaches it over a socket without owning any of it;
 and a person answers its questions, trusts its workspaces and writes its
@@ -64,7 +64,13 @@ bounds, and a host's death leaves none running; a process cannot change a
 nested repository or a path a policy protects, and one it creates is set aside
 and recorded; and a process reaches the network only through a gateway on the
 host, to the destinations it was granted, holding a stand-in the gateway swaps
-for the real credential at that credential's own destinations alone.
+for the real credential at that credential's own destinations alone. Code in a
+session's kernel reaches memory, history, child agents, extensions, change sets
+and its task through the same tools and checks the model's own calls go
+through; a call from code that needs a person's approval waits for their
+answer, and a person restarts a kernel, sees what its code displays, shows the
+model an image of it when the model asks, and adds the packages that code
+imports, which no agent can.
 
 A milestone is complete only after two sweeps: an adversarial review whose
 findings survive independent refutation, and a documentation adherence check:
@@ -109,7 +115,7 @@ What works today:
   the host; the `oath` SDK reaches files, processes and artifacts through the
   same capability checks the direct tools use, each call recorded as an
   operation; long-running processes are started, read, written to and stopped
-  as direct tools or from Python. In progress, adds `oath.memory`,
+  as direct tools or from Python. The design adds `oath.memory`,
   `oath.history`, `oath.agents`, `oath.integrations`, `oath.workspace` and
   `oath.task`: each method the direct tool it names, taking that tool's
   arguments and answering a typed record, a selected MCP tool called by a
@@ -401,6 +407,10 @@ $ cargo nextest run -p oath-cli --features fault-injection --test fault_matrix -
 
 ## Milestone records
 
+- The Python SDK and kernel: the six modules and their parity with the direct
+  tools, handles and restoring them, a person's restart, display data, waiting
+  inside an execution, an image on request, packages a person adds, and what
+  its sweep found.
 - Sandbox completion: the trampoline, cgroups and the syscall filter for every
   sandboxed process, a dead host's sandboxes, folders and protected paths,
   per-process grants and secret references, the egress gateway and its
