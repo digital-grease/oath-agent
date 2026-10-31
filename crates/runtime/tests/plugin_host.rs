@@ -531,7 +531,7 @@ async fn a_plugin_runs_filtered_and_bounded_and_its_record_says_so() {
     .await;
     let processes = lab.processes(lab.run(id).id);
     assert_eq!(processes.len(), 1);
-    crate::sandbox_reach::assert_confined(&lab.db, &lab.writer, &processes[0]);
+    crate::sandbox_reach::assert_confined(&lab.db, &lab.writer, &processes[0]).await;
     host.stop_all().await;
 }
 

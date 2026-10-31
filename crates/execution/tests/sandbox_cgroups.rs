@@ -252,6 +252,25 @@ fn sleeping(marker: &str) -> Vec<u32> {
         .collect()
 }
 
+/// The one host process whose command line is `sleep <marker>`, once the
+/// sandbox's shell has become it.
+///
+/// A script that ends `echo ready; exec sleep <marker>` says `ready` before
+/// its `exec`, so when the host reads `ready` the command may still be the
+/// shell; under load it stays the shell for a while. The `exec` keeps the
+/// pid, so what is waited for is the command line changing, for at most
+/// twenty seconds.
+fn the_command(marker: &str) -> u32 {
+    let mut found = Vec::new();
+    let became = within_twenty_seconds(|| {
+        found = sleeping(marker);
+        !found.is_empty()
+    });
+    assert!(became, "the command never became `sleep {marker}`");
+    assert_eq!(found.len(), 1, "one command: {found:?}");
+    found[0]
+}
+
 /// A marker no other test's sleep uses.
 fn marker(salt: u32) -> String {
     format!("{}.{salt}", 3000 + std::process::id() % 1000)
@@ -387,6 +406,9 @@ fn every_process_of_a_sandbox_is_born_in_its_cgroup_with_the_specs_limits() {
     );
     let cgroup = spawned.cgroup().unwrap().path().to_owned();
     assert!(cgroup.starts_with(subtree().path()));
+    // The cgroup is read once the shell has become the command, so every
+    // process listed is one that stays.
+    let command = the_command(&mark);
     let launcher = spawned.child.id().unwrap();
     let procs: Vec<u32> = std::fs::read_to_string(cgroup.join("cgroup.procs"))
         .unwrap()
@@ -398,9 +420,7 @@ fn every_process_of_a_sandbox_is_born_in_its_cgroup_with_the_specs_limits() {
         procs.len() >= 3,
         "bubblewrap, its init, the command: {procs:?}"
     );
-    let command = sleeping(&mark);
-    assert_eq!(command.len(), 1, "{command:?}");
-    assert!(procs.contains(&command[0]), "the command: {procs:?}");
+    assert!(procs.contains(&command), "the command: {procs:?}");
     for pid in &procs {
         assert_eq!(cgroup_of_pid(*pid).as_deref(), Some(cgroup.as_path()));
     }
@@ -458,10 +478,9 @@ fn a_process_inside_can_neither_raise_its_own_memory_max_nor_leave_its_cgroup() 
         spec.limits.memory_max_bytes.unwrap().to_string(),
         "its memory bound is as the host wrote it"
     );
-    let command = sleeping(&mark);
-    assert_eq!(command.len(), 1);
+    let command = the_command(&mark);
     assert_eq!(
-        cgroup_of_pid(command[0]).as_deref(),
+        cgroup_of_pid(command).as_deref(),
         Some(cgroup.as_path()),
         "still in its cgroup"
     );

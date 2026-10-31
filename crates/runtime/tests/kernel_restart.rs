@@ -196,8 +196,21 @@ async fn running(workspace: &Path) {
     }
 }
 
-/// Whether the file at `path`, which a loop rewrites every 50 ms while it
-/// runs, is still being rewritten: read, and read again 400 ms later.
+/// A shell loop that rewrites `name` in its working directory with the time
+/// every 50 ms, by a whole file renamed into place.
+///
+/// Never `date > name`: the redirection empties the file before `date`
+/// writes it, and a process killed between the two, as a raw subprocess is
+/// when its kernel ends, leaves it empty for good, which [`changing`] would
+/// read as never written.
+fn rewrites(name: &str) -> String {
+    format!("while true; do date +%s%N > {name}.next && mv {name}.next {name}; sleep 0.05; done")
+}
+
+/// Whether the file at `path`, which [`rewrites`]'s loop rewrites every
+/// 50 ms while it runs, is still being rewritten: read, and read again
+/// 400 ms later. An empty file is one the loop has not yet written, which
+/// holds only because the loop never leaves it empty once it has.
 async fn changing(path: PathBuf) -> bool {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
     loop {
@@ -526,14 +539,16 @@ async fn a_kernel_that_does_not_finish_in_time_is_stopped_unsaved_and_the_latest
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn attached_processes_survive_a_restart_and_a_raw_subprocess_ends_with_the_kernel() {
     let lab = Lab::new();
-    let start = "import oath, subprocess\n\
-                 server = await oath.proc.start(['/bin/sh', '-c', \
-                 'while true; do date +%s%N > attached; sleep 0.05; done'])\n\
-                 raw = subprocess.Popen(['/bin/sh', '-c', \
-                 'while true; do date +%s%N > raw; sleep 0.05; done'])\n\
-                 'started'";
+    let start = format!(
+        "import oath, subprocess\n\
+         server = await oath.proc.start(['/bin/sh', '-c', '{attached}'])\n\
+         raw = subprocess.Popen(['/bin/sh', '-c', '{raw}'])\n\
+         'started'",
+        attached = rewrites("attached"),
+        raw = rewrites("raw"),
+    );
     let host = lab.python_host(&[
-        python(start),
+        python(&start),
         text("started"),
         python("(await server.status())['status']"),
         text("asked"),

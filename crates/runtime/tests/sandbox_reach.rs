@@ -352,8 +352,9 @@ impl Lab {
 /// Assert what of a running `process`: its sandbox's every process but
 /// bubblewrap's own under exactly one filter, in the cgroup `sandbox-<id>` of
 /// this host's subtree with the limits its recorded spec names, and its record
-/// and `process.started` naming the filter applied.
-pub(crate) fn assert_confined(db: &Database, writer: &EventWriter, process: &Process) {
+/// and `process.started` naming the filter applied. Its processes are looked at
+/// once its launch has settled ([`settled`]).
+pub(crate) async fn assert_confined(db: &Database, writer: &EventWriter, process: &Process) {
     let reader = db.reader().unwrap();
     let spec = sandbox::get(&reader, process.sandbox_id)
         .unwrap()
@@ -386,18 +387,8 @@ pub(crate) fn assert_confined(db: &Database, writer: &EventWriter, process: &Pro
     assert_eq!(read("cpu.weight"), limits.cpu_weight.unwrap().to_string());
 
     let mut filtered = Vec::new();
-    for pid in read("cgroup.procs").split_whitespace() {
-        // A process may end between the listing and the reading.
-        let Ok(status) = std::fs::read_to_string(format!("/proc/{pid}/status")) else {
-            continue;
-        };
-        let field = |name: &str| {
-            status
-                .lines()
-                .find_map(|l| l.strip_prefix(name)?.strip_prefix(':'))
-                .map(|v| v.trim().to_owned())
-                .unwrap_or_default()
-        };
+    for (pid, status) in settled(&cgroup).await {
+        let field = |name: &str| field(&status, name);
         if field("Name") == "bwrap" {
             continue;
         }
@@ -422,6 +413,61 @@ pub(crate) fn assert_confined(db: &Database, writer: &EventWriter, process: &Pro
         })
         .expect("its process.started");
     assert_eq!(started.applied_syscall_filter, Some(SYSCALL_FILTER));
+}
+
+/// A field of a `/proc/<pid>/status` text.
+fn field(status: &str, name: &str) -> String {
+    status
+        .lines()
+        .find_map(|l| l.strip_prefix(name)?.strip_prefix(':'))
+        .map(|v| v.trim().to_owned())
+        .unwrap_or_default()
+}
+
+/// The processes in the sandbox cgroup `cgroup`, each with its
+/// `/proc/<pid>/status`, once the launch has settled, waited for for at
+/// most twenty seconds.
+///
+/// A process is recorded running once it is spawned, and the launch goes on
+/// from there: the launcher is the trampoline, a shell outside the filter,
+/// until it becomes bubblewrap, and the command is bubblewrap's fork until
+/// it is exec'd, under the filter. Under load the test can look between
+/// the two, finding the trampoline unfiltered or nothing but bubblewrap.
+/// Settled is the launcher, the one process whose parent is outside the
+/// cgroup, named `bwrap`, and some process not named `bwrap`: from then on
+/// every process but bubblewrap's own is one exec'd under the filter.
+async fn settled(cgroup: &Path) -> Vec<(String, String)> {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        let procs = std::fs::read_to_string(cgroup.join("cgroup.procs")).unwrap();
+        let listed: Vec<(String, String)> = procs
+            .split_whitespace()
+            .filter_map(|pid| {
+                // A process may end between the listing and the reading.
+                let status = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
+                Some((pid.to_owned(), status))
+            })
+            .collect();
+        let pids: Vec<&str> = listed.iter().map(|(pid, _)| pid.as_str()).collect();
+        let launcher_is_bubblewrap = listed.iter().any(|(_, status)| {
+            !pids.contains(&field(status, "PPid").as_str()) && field(status, "Name") == "bwrap"
+        });
+        let command_execd = listed
+            .iter()
+            .any(|(_, status)| field(status, "Name") != "bwrap");
+        if launcher_is_bubblewrap && command_execd {
+            return listed;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the launch in {cgroup:?} never settled: {:?}",
+            listed
+                .iter()
+                .map(|(pid, status)| format!("{pid} {}", field(status, "Name")))
+                .collect::<Vec<_>>()
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
 }
 
 fn text(message: &str) -> Value {
@@ -474,7 +520,7 @@ async fn each_denied_class_is_denied_from_a_shell_whose_exec_runs_filtered_and_b
     let watch = async {
         let exec = lab.running("oath_filter_probe").await;
         assert_eq!(exec.command.program, "/bin/sh");
-        assert_confined(&lab.db, &lab.writer, &exec);
+        assert_confined(&lab.db, &lab.writer, &exec).await;
         lab.release();
     };
     let (outcome, ()) = tokio::join!(host.prompt(session, "probe", Cancellation::new()), watch);
@@ -502,7 +548,7 @@ async fn each_denied_class_is_denied_from_python_in_a_kernel_running_filtered_an
         filter_probe::expected()
     );
     let kernel = lab.running("oath_kernel").await;
-    assert_confined(&lab.db, &lab.writer, &kernel);
+    assert_confined(&lab.db, &lab.writer, &kernel).await;
     host.shutdown().await;
 }
 
@@ -520,7 +566,7 @@ async fn each_denied_class_is_denied_from_an_executable_skill_running_filtered_a
     let session = host.create_session("probe").await.unwrap();
     let watch = async {
         let runner = lab.running("oath.skill_runner").await;
-        assert_confined(&lab.db, &lab.writer, &runner);
+        assert_confined(&lab.db, &lab.writer, &runner).await;
         lab.release();
     };
     let (outcome, ()) = tokio::join!(host.prompt(session, "probe", Cancellation::new()), watch);
@@ -555,7 +601,7 @@ async fn each_denied_class_is_denied_from_a_local_mcp_server_running_filtered_an
         filter_probe::expected()
     );
     let server = lab.running("server.py").await;
-    assert_confined(&lab.db, &lab.writer, &server);
+    assert_confined(&lab.db, &lab.writer, &server).await;
     host.shutdown().await;
 }
 
@@ -620,7 +666,7 @@ async fn a_background_process_runs_filtered_and_bounded_and_its_record_says_so()
         .unwrap();
     let background = lab.running("oath_filter_probe").await;
     assert!(background.operation_id.is_some(), "started by an operation");
-    assert_confined(&lab.db, &lab.writer, &background);
+    assert_confined(&lab.db, &lab.writer, &background).await;
     lab.release();
     host.shutdown().await;
 }
