@@ -26,6 +26,10 @@
 pub mod bubblewrap;
 #[cfg(target_os = "linux")]
 pub mod cgroup;
+// The syscall filter's probe, for the adversarial suites alone.
+#[cfg(target_os = "linux")]
+#[doc(hidden)]
+pub mod filter_probe;
 #[cfg(target_os = "linux")]
 pub mod orphans;
 #[cfg(target_os = "linux")]

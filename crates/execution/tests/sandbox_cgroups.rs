@@ -698,3 +698,200 @@ fn the_filter_the_trampoline_opens_cannot_be_changed_or_inherited() {
         "the path names the host's own memfd"
     );
 }
+
+/// The bubblewrap backend, given a spec missing what `strip` takes from it:
+/// what a host holding a spec it cannot fully enforce launches with.
+#[derive(Debug)]
+struct Stripped {
+    inner: BubblewrapBackend,
+    strip: fn(&mut SandboxSpec),
+}
+
+#[async_trait]
+impl SandboxBackend for Stripped {
+    fn kind(&self) -> SandboxBackendKind {
+        self.inner.kind()
+    }
+
+    async fn probe(&self) -> Result<(), SandboxRefusal> {
+        self.inner.probe().await
+    }
+
+    async fn prepare(
+        &self,
+        spec: &SandboxSpec,
+        bindings: &HostBindings,
+    ) -> Result<PreparedSandbox, SandboxRefusal> {
+        let mut spec = spec.clone();
+        (self.strip)(&mut spec);
+        self.inner.prepare(&spec, bindings).await
+    }
+
+    fn spawn(
+        &self,
+        prepared: &PreparedSandbox,
+        sandbox: SandboxId,
+        cwd: &str,
+        command: &CommandLine,
+        stdin: bool,
+    ) -> std::io::Result<Spawned> {
+        self.inner.spawn(prepared, sandbox, cwd, command, stdin)
+    }
+
+    fn signal(&self, launcher_pid: u32, signal: ProcessSignal) -> std::io::Result<()> {
+        self.inner.signal(launcher_pid, signal)
+    }
+
+    async fn stop(&self, child: &mut SandboxedChild) {
+        self.inner.stop(child).await;
+    }
+
+    fn abandon(&self, child: &mut SandboxedChild) {
+        self.inner.abandon(child);
+    }
+}
+
+impl Lab {
+    /// Launch `script` with `backend`, which must refuse it: the refusal is
+    /// `RESTRICTION_UNAVAILABLE`, recorded as `sandbox.denied` on the task's
+    /// stream, and nothing is registered or run.
+    fn refused(&self, backend: Arc<dyn SandboxBackend>, mark: &str) {
+        use oath_core::sandbox::SandboxDenialReason;
+        use oath_execution::CapabilityError;
+        let context = self.context();
+        let supervisor = self.supervisor(backend);
+        let script = format!("exec sleep {mark}");
+        let refused = runtime()
+            .block_on(supervisor.run(self.launch(&context, &script)))
+            .unwrap_err();
+        assert!(
+            matches!(
+                refused,
+                CapabilityError::SandboxDenied {
+                    reason: SandboxDenialReason::RestrictionUnavailable
+                }
+            ),
+            "{refused}"
+        );
+        let reader = self.world.db.reader().unwrap();
+        assert!(
+            process_repo::list_for_task(&reader, self.world.task_id)
+                .unwrap()
+                .is_empty(),
+            "no process registered"
+        );
+        assert!(
+            oath_store::repository::sandbox::list_for_task(&reader, self.world.task_id)
+                .unwrap()
+                .is_empty(),
+            "no sandbox registered"
+        );
+        let denied: Vec<_> = self
+            .events()
+            .into_iter()
+            .filter_map(|e| match e.payload {
+                DomainEvent::SandboxDenied(d) => Some(d),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(denied.len(), 1, "{denied:?}");
+        assert_eq!(
+            denied[0].reason,
+            SandboxDenialReason::RestrictionUnavailable
+        );
+        assert_eq!(denied[0].task_id, self.world.task_id);
+        assert!(sleeping(mark).is_empty(), "the command never ran");
+    }
+}
+
+#[test]
+fn a_host_that_cannot_give_a_sandbox_its_filter_or_its_limits_runs_nothing_and_records_it() {
+    // A spec naming no filter, one naming a version this host has no program
+    // for, and one missing any cgroup limit are each refused by the real
+    // backend before anything runs, and the supervisor records `sandbox.denied`
+    // with no process.
+    let strips: [fn(&mut SandboxSpec); 6] = [
+        |spec| spec.syscall_filter = None,
+        |spec| {
+            spec.syscall_filter = Some(oath_core::sandbox::SyscallFilter {
+                name: oath_core::sandbox::SyscallFilterName::Default,
+                version: 2,
+            });
+        },
+        |spec| spec.limits.memory_max_bytes = None,
+        |spec| spec.limits.memory_swap_max_bytes = None,
+        |spec| spec.limits.tasks_max = None,
+        |spec| spec.limits.cpu_weight = None,
+    ];
+    for (n, strip) in strips.into_iter().enumerate() {
+        let lab = Lab::new();
+        let backend = Arc::new(Stripped {
+            inner: bubblewrap(),
+            strip,
+        });
+        lab.refused(backend, &marker(31 + u32::try_from(n).unwrap()));
+    }
+}
+
+/// The marker the helper below runs its command with.
+const NO_CGROUP_MARK: &str = "3999.71";
+
+/// Where the helper below writes what it saw: set only by the test that
+/// runs it, so the helper run any other way does nothing.
+const NO_CGROUP_REPORT: &str = "OATH_TEST_NO_CGROUP_REPORT";
+
+#[test]
+#[ignore = "run by a_host_without_a_delegated_cgroup_runs_nothing_and_records_it, as the host \
+            with none"]
+fn a_host_without_a_delegated_cgroup() {
+    // In a process given no session bus, so no user manager answers, and
+    // started in its parent's cgroup, which holds its parent too, so it is
+    // not this host's alone: no subtree, by every step.
+    let Some(report) = std::env::var_os(NO_CGROUP_REPORT) else {
+        return;
+    };
+    let refusal = HostSubtree::host().expect_err("no delegated cgroup");
+    assert_eq!(
+        refusal.reason,
+        oath_core::sandbox::SandboxDenialReason::RestrictionUnavailable
+    );
+    let lab = Lab::new();
+    lab.refused(Arc::new(BubblewrapBackend::locate()), NO_CGROUP_MARK);
+    std::fs::write(report, refusal.detail).unwrap();
+}
+
+#[test]
+fn a_host_without_a_delegated_cgroup_runs_nothing_and_records_it() {
+    // A host that cannot find or be given a delegated cgroup refuses every
+    // launch, recorded as `sandbox.denied`, with no process run. A host's
+    // subtree is found once a process, so the host here is this binary run
+    // again as the helper above, with no session bus.
+    bubblewrap();
+    let dir = tempfile::tempdir().unwrap();
+    let report = dir.path().join("report");
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "sandbox_cgroups::a_host_without_a_delegated_cgroup",
+            "--ignored",
+            "--test-threads=1",
+        ])
+        .env(NO_CGROUP_REPORT, &report)
+        .env(
+            "DBUS_SESSION_BUS_ADDRESS",
+            "unix:path=/nonexistent/oath-test-bus",
+        )
+        .env_remove("XDG_RUNTIME_DIR")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{:?}\n{}\n{}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let said = std::fs::read_to_string(&report).expect("the helper ran to its end");
+    assert!(said.contains("no delegated cgroup"), "{said}");
+    assert!(sleeping(NO_CGROUP_MARK).is_empty());
+}

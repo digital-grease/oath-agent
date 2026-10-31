@@ -22,8 +22,11 @@
 //! **These tests need `/usr/bin/python3`, and fail without it**, as the
 //! sandbox's own adversarial tests fail without bubblewrap: a skip would let a
 //! host report a filter it never checked. Every existing suite now runs its
-//! sandboxes under the filter; the rest compatibility tests, a Rust and a
-//! Python project built and tested under it, are 's.
+//! sandboxes under the filter. The calls each class denies are the table
+//! every surface's probe shares (`oath_execution::sandbox::filter_probe`);
+//! `crates/runtime/tests/sandbox_reach.rs` runs that probe from each surface,
+//! and `sandbox_compatibility.rs` builds and tests a Rust and a Python project
+//! under the filter.
 
 use std::collections::BTreeMap;
 use std::os::unix::process::ExitStatusExt as _;
@@ -31,6 +34,7 @@ use std::path::PathBuf;
 
 use oath_core::sandbox::{SandboxDenialReason, SyscallFilter, SyscallFilterName};
 use oath_execution::BubblewrapBackend;
+use oath_execution::sandbox::filter_probe::{self, Probe, allowed};
 use oath_execution::sandbox::syscall_filter::{
     DenyClass, SyscallFilterProgram, program, program_for_launch, program_from,
 };
@@ -65,347 +69,15 @@ const NATIVE: u32 = AUDIT_ARCH_AARCH64;
 const EPERM: u32 = libc::EPERM.unsigned_abs();
 const ENOSYS: u32 = libc::ENOSYS.unsigned_abs();
 
-/// One call a probe makes: its class, or none for one the filter allows, and
-/// its number and arguments. Each is harmless if the filter were to let it
-/// through: a null pointer, a closed descriptor, a query.
-#[derive(Debug, Clone, Copy)]
-struct Probe {
-    class: Option<DenyClass>,
-    name: &'static str,
-    nr: i64,
-    args: [i64; 6],
-}
-
-const fn probe(class: DenyClass, name: &'static str, nr: i64, args: [i64; 6]) -> Probe {
-    Probe {
-        class: Some(class),
-        name,
-        nr,
-        args,
-    }
-}
-
-const fn allowed(name: &'static str, nr: i64, args: [i64; 6]) -> Probe {
-    Probe {
-        class: None,
-        name,
-        nr,
-        args,
-    }
-}
-
 const NONE: [i64; 6] = [0; 6];
 const NO_FD: i64 = -1;
-const AT_FDCWD: i64 = -100;
 const SIGCHLD: i64 = libc::SIGCHLD as i64;
 
-/// Every class's calls, each class with at least one, and the argument forms
-/// the rules turn on: each namespace flag, each terminal command with high
-/// bits set as well as without, a personality, and socket families outside
-/// the allowed ones for `socket` and for `socketpair`.
+/// Every class's calls, from the table every surface's probe shares
+/// (`oath_execution::sandbox::filter_probe`): each class with at least one,
+/// and the argument forms the rules turn on.
 fn denied_probes() -> Vec<Probe> {
-    use DenyClass as C;
-    let pair = |name, family: i64, kind: i32| {
-        probe(
-            C::SocketFamilies,
-            name,
-            libc::SYS_socketpair,
-            [family, i64::from(kind), 0, 0, 0, 0],
-        )
-    };
-    let ns = |name, flag: i32| {
-        probe(
-            C::Namespaces,
-            name,
-            libc::SYS_clone,
-            [i64::from(flag) | SIGCHLD, 0, 0, 0, 0, 0],
-        )
-    };
-    vec![
-        probe(
-            C::ModulesAndKexec,
-            "init_module",
-            libc::SYS_init_module,
-            NONE,
-        ),
-        probe(
-            C::ModulesAndKexec,
-            "finit_module",
-            libc::SYS_finit_module,
-            [NO_FD, 0, 0, 0, 0, 0],
-        ),
-        probe(
-            C::ModulesAndKexec,
-            "delete_module",
-            libc::SYS_delete_module,
-            NONE,
-        ),
-        probe(C::ModulesAndKexec, "kexec_load", libc::SYS_kexec_load, NONE),
-        probe(
-            C::ModulesAndKexec,
-            "kexec_file_load",
-            libc::SYS_kexec_file_load,
-            [NO_FD, NO_FD, 0, 0, 0, 0],
-        ),
-        probe(C::HostAdministration, "reboot", libc::SYS_reboot, NONE),
-        probe(C::HostAdministration, "swapon", libc::SYS_swapon, NONE),
-        probe(C::HostAdministration, "swapoff", libc::SYS_swapoff, NONE),
-        probe(
-            C::HostAdministration,
-            "acct",
-            libc::SYS_acct,
-            [1, 0, 0, 0, 0, 0],
-        ),
-        probe(C::HostAdministration, "quotactl", libc::SYS_quotactl, NONE),
-        probe(
-            C::HostAdministration,
-            "quotactl_fd",
-            libc::SYS_quotactl_fd,
-            [NO_FD, 0, 0, 0, 0, 0],
-        ),
-        // `SYSLOG_ACTION_SIZE_BUFFER`, which only asks.
-        probe(
-            C::HostAdministration,
-            "syslog",
-            libc::SYS_syslog,
-            [10, 0, 0, 0, 0, 0],
-        ),
-        probe(
-            C::HostAdministration,
-            "settimeofday",
-            libc::SYS_settimeofday,
-            [1, 0, 0, 0, 0, 0],
-        ),
-        probe(
-            C::HostAdministration,
-            "clock_settime",
-            libc::SYS_clock_settime,
-            [0, 1, 0, 0, 0, 0],
-        ),
-        probe(
-            C::HostAdministration,
-            "clock_adjtime",
-            libc::SYS_clock_adjtime,
-            [0, 1, 0, 0, 0, 0],
-        ),
-        probe(
-            C::HostAdministration,
-            "adjtimex",
-            libc::SYS_adjtimex,
-            [1, 0, 0, 0, 0, 0],
-        ),
-        probe(C::Mounts, "mount", libc::SYS_mount, NONE),
-        probe(C::Mounts, "umount2", libc::SYS_umount2, NONE),
-        probe(C::Mounts, "pivot_root", libc::SYS_pivot_root, NONE),
-        probe(C::Mounts, "fsopen", libc::SYS_fsopen, NONE),
-        probe(
-            C::Mounts,
-            "fsconfig",
-            libc::SYS_fsconfig,
-            [NO_FD, 0, 0, 0, 0, 0],
-        ),
-        probe(
-            C::Mounts,
-            "fsmount",
-            libc::SYS_fsmount,
-            [NO_FD, 0, 0, 0, 0, 0],
-        ),
-        probe(
-            C::Mounts,
-            "fspick",
-            libc::SYS_fspick,
-            [NO_FD, 0, 0, 0, 0, 0],
-        ),
-        probe(
-            C::Mounts,
-            "move_mount",
-            libc::SYS_move_mount,
-            [NO_FD, 0, NO_FD, 0, 0, 0],
-        ),
-        probe(
-            C::Mounts,
-            "open_tree",
-            libc::SYS_open_tree,
-            [NO_FD, 0, 0, 0, 0, 0],
-        ),
-        probe(C::Mounts, "open_tree_attr", 467, [NO_FD, 0, 0, 0, 0, 0]),
-        probe(
-            C::Mounts,
-            "mount_setattr",
-            libc::SYS_mount_setattr,
-            [NO_FD, 0, 0, 0, 0, 0],
-        ),
-        probe(
-            C::Namespaces,
-            "setns",
-            libc::SYS_setns,
-            [NO_FD, 0, 0, 0, 0, 0],
-        ),
-        ns("clone_newns", libc::CLONE_NEWNS),
-        ns("clone_newcgroup", libc::CLONE_NEWCGROUP),
-        ns("clone_newuts", libc::CLONE_NEWUTS),
-        ns("clone_newipc", libc::CLONE_NEWIPC),
-        ns("clone_newuser", libc::CLONE_NEWUSER),
-        ns("clone_newpid", libc::CLONE_NEWPID),
-        ns("clone_newnet", libc::CLONE_NEWNET),
-        probe(C::Keyrings, "add_key", libc::SYS_add_key, NONE),
-        probe(C::Keyrings, "request_key", libc::SYS_request_key, NONE),
-        // `KEYCTL_GET_KEYRING_ID` of the session keyring, which only asks.
-        probe(C::Keyrings, "keyctl", libc::SYS_keyctl, [0, -3, 0, 0, 0, 0]),
-        probe(C::KernelInterfaces, "bpf", libc::SYS_bpf, NONE),
-        probe(
-            C::KernelInterfaces,
-            "perf_event_open",
-            libc::SYS_perf_event_open,
-            [0, 0, -1, -1, 0, 0],
-        ),
-        // `UFFD_USER_MODE_ONLY`, which an unprivileged process may ask for.
-        probe(
-            C::KernelInterfaces,
-            "userfaultfd",
-            libc::SYS_userfaultfd,
-            [1, 0, 0, 0, 0, 0],
-        ),
-        probe(C::IoUring, "io_uring_setup", libc::SYS_io_uring_setup, NONE),
-        probe(
-            C::IoUring,
-            "io_uring_enter",
-            libc::SYS_io_uring_enter,
-            [NO_FD, 0, 0, 0, 0, 0],
-        ),
-        probe(
-            C::IoUring,
-            "io_uring_register",
-            libc::SYS_io_uring_register,
-            [NO_FD, 0, 0, 0, 0, 0],
-        ),
-        probe(
-            C::FileHandles,
-            "name_to_handle_at",
-            libc::SYS_name_to_handle_at,
-            [AT_FDCWD, 0, 0, 0, 0, 0],
-        ),
-        probe(
-            C::FileHandles,
-            "open_by_handle_at",
-            libc::SYS_open_by_handle_at,
-            [NO_FD, 0, 0, 0, 0, 0],
-        ),
-        probe(
-            C::TerminalInjection,
-            "ioctl_tiocsti",
-            libc::SYS_ioctl,
-            [NO_FD, 0x5412, 0, 0, 0, 0],
-        ),
-        // The kernel reads the command's low 32 bits, so the filter must too.
-        probe(
-            C::TerminalInjection,
-            "ioctl_tiocsti_high_bits",
-            libc::SYS_ioctl,
-            [NO_FD, 0x5412 | (1 << 32), 0, 0, 0, 0],
-        ),
-        probe(
-            C::TerminalInjection,
-            "ioctl_tioclinux",
-            libc::SYS_ioctl,
-            [NO_FD, 0x541c, 0, 0, 0, 0],
-        ),
-        // `ADDR_NO_RANDOMIZE`.
-        probe(
-            C::Personality,
-            "personality_no_randomize",
-            libc::SYS_personality,
-            [0x0004_0000, 0, 0, 0, 0, 0],
-        ),
-        probe(
-            C::SocketFamilies,
-            "socket_packet",
-            libc::SYS_socket,
-            [
-                i64::from(libc::AF_PACKET),
-                i64::from(libc::SOCK_RAW),
-                0,
-                0,
-                0,
-                0,
-            ],
-        ),
-        probe(
-            C::SocketFamilies,
-            "socket_alg",
-            libc::SYS_socket,
-            [
-                i64::from(libc::AF_ALG),
-                i64::from(libc::SOCK_SEQPACKET),
-                0,
-                0,
-                0,
-                0,
-            ],
-        ),
-        probe(
-            C::SocketFamilies,
-            "socket_vsock",
-            libc::SYS_socket,
-            [
-                i64::from(libc::AF_VSOCK),
-                i64::from(libc::SOCK_STREAM),
-                0,
-                0,
-                0,
-                0,
-            ],
-        ),
-        probe(
-            C::SocketFamilies,
-            "socket_packet_high_bits",
-            libc::SYS_socket,
-            [
-                i64::from(libc::AF_PACKET) | (1 << 32),
-                i64::from(libc::SOCK_RAW),
-                0,
-                0,
-                0,
-                0,
-            ],
-        ),
-        // `socketpair`, with no vector for the pair: the kernel, given the
-        // call, fails it with `EFAULT` before it creates either socket, so in
-        // the runs with no filter or with this class removed no family's
-        // module is loaded (each family here is built in or already loaded by
-        // the `socket` probes above). Under the filter the vector is never
-        // read: the family alone refuses it.
-        pair(
-            "socketpair_packet",
-            i64::from(libc::AF_PACKET),
-            libc::SOCK_DGRAM,
-        ),
-        pair(
-            "socketpair_alg",
-            i64::from(libc::AF_ALG),
-            libc::SOCK_SEQPACKET,
-        ),
-        pair(
-            "socketpair_packet_high_bits",
-            i64::from(libc::AF_PACKET) | (1 << 32),
-            libc::SOCK_DGRAM,
-        ),
-        // Unix's number with the word's top bit set is another family to the
-        // kernel, and not one the filter allows.
-        pair(
-            "socketpair_unix_bit_31",
-            i64::from(libc::AF_UNIX) | (1 << 31),
-            libc::SOCK_STREAM,
-        ),
-        // Last: were it let through, it would move the probe into a namespace
-        // of its own for the calls after it.
-        probe(
-            C::Namespaces,
-            "unshare",
-            libc::SYS_unshare,
-            [i64::from(libc::CLONE_NEWUSER), 0, 0, 0, 0, 0],
-        ),
-    ]
+    filter_probe::denied_probes()
 }
 
 /// Calls the filter allows, each answering as it would with no filter.
@@ -947,6 +619,51 @@ print("ok")
         String::from_utf8_lossy(&output.stderr)
     );
     assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "ok");
+}
+
+/// The report the shared probe prints under `program`, or under none.
+fn shared_report(program: Option<&SyscallFilterProgram>) -> BTreeMap<String, i64> {
+    let output = under(program, &filter_probe::script(), &[]);
+    assert!(
+        output.status.success(),
+        "{:?}: {}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    );
+    filter_probe::parse(&String::from_utf8_lossy(&output.stdout)).expect("a report")
+}
+
+#[test]
+fn the_probe_every_surface_shares_reports_exactly_the_filters_answers() {
+    // The program every surface runs, under the filter as built, reports each
+    // denied call EPERM, clone3 ENOSYS and one filter, which is what each
+    // surface is held to.
+    let built = program(SYSCALL_FILTER).unwrap();
+    assert_eq!(shared_report(Some(&built)), filter_probe::expected());
+}
+
+#[test]
+fn the_shared_probe_tells_the_filters_eperm_from_the_kernels_for_all_but_one_class() {
+    // A surface sees only errnos, and the kernel refuses an unprivileged
+    // process many of these calls with the filter's own EPERM. Without the
+    // filter, each class but modules and kexec has a call the kernel answers
+    // otherwise, so a surface that lost the class would be seen; modules and
+    // kexec check their privilege first, so only the program's own tests catch
+    // that class's removal (a kernel built without kexec answers ENOSYS there,
+    // which is not asked of it here).
+    let unfiltered = shared_report(None);
+    assert_eq!(unfiltered["seccomp"], 0, "no filter");
+    for class in DenyClass::ALL {
+        if *class == DenyClass::ModulesAndKexec {
+            continue;
+        }
+        assert!(
+            filter_probe::probes_of(*class)
+                .iter()
+                .any(|p| unfiltered[p.name] != i64::from(libc::EPERM)),
+            "{class:?}: {unfiltered:?}"
+        );
+    }
 }
 
 /// A probe killed by the filter: ended by `SIGSYS`, as bubblewrap will

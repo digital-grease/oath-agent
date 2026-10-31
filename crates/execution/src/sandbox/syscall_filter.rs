@@ -111,9 +111,11 @@ const MAX_INSTRUCTIONS: usize = 4096;
 
 /// A class of calls the filter denies, each with why.
 ///
-/// **Provisional**, every one: settles the list until it is corrected, and the
-/// compatibility tests for, every existing suite run under the filter, wait for
-/// it to be delivered.
+/// **Provisional**, every one: settles the list until it is corrected. Every
+/// existing suite runs under it, and a small Rust and Python project build and
+/// pass their tests under it (`tests/sandbox_compatibility.rs`). Each class
+/// needs its calls in [`super::filter_probe::probes_of`], whose match is
+/// exhaustive, and is then checked from every surface.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum DenyClass {
     /// Loading and unloading kernel modules, and `kexec`.

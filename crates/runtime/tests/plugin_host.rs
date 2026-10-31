@@ -512,6 +512,29 @@ async fn an_enabled_plugin_runs_under_its_grant_and_stops_when_disabled() {
     assert!(host.running().await.is_empty());
 }
 
+// A runtime plugin's run, launched through `start_plugin` and not an agent's
+// path, is filtered and bounded as every sandbox is: its process under exactly
+// one filter, in the cgroup `sandbox-<id>` of this host's subtree with its
+// spec's limits, and its record and `process.started` naming the filter
+// applied.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_plugin_runs_filtered_and_bounded_and_its_record_says_so() {
+    let lab = Lab::new();
+    let id = lab.plugin("well", "well", &[], ExportVisibility::Metadata);
+    let host = lab.host(quick());
+    host.start_enabled().await.unwrap();
+    until("it runs", || {
+        lab.runs(id)
+            .first()
+            .is_some_and(|r| r.status == PluginInstanceStatus::Running)
+    })
+    .await;
+    let processes = lab.processes(lab.run(id).id);
+    assert_eq!(processes.len(), 1);
+    crate::sandbox_reach::assert_confined(&lab.db, &lab.writer, &processes[0]);
+    host.stop_all().await;
+}
+
 // Enabling again at another visibility replaces the rule, and the run is
 // started again under a grant the new rule mints.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

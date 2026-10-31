@@ -1,0 +1,11 @@
+# A project built and tested inside a sandbox, under its syscall filter. No
+# dependencies, so nothing is fetched.
+
+[package]
+name = "oath-compat-fixture"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+# Its own workspace root, wherever it is built.
+[workspace]

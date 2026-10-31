@@ -52,6 +52,7 @@ mod policy_files;
 mod python_execution;
 mod remote_delegation;
 mod root_grants;
+mod sandbox_reach;
 mod sdk_acceptance;
 mod sdk_host;
 mod sdk_modules;

@@ -21,6 +21,8 @@ mod python_runtime;
 mod sandbox_adversarial;
 #[cfg(target_os = "linux")]
 mod sandbox_cgroups;
+#[cfg(target_os = "linux")]
+mod sandbox_compatibility;
 mod stored_credentials;
 #[cfg(target_os = "linux")]
 mod syscall_filter;

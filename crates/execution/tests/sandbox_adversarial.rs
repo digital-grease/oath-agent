@@ -17,7 +17,9 @@
 //! `child_agents_acceptance.rs` and `write_isolated_children.rs` in the same
 //! directory, an executable skill's own code in
 //! `crates/runtime/tests/skill_invocations.rs`, and a local MCP server in
-//! `crates/runtime/tests/skills_and_mcp_acceptance.rs`.
+//! `crates/runtime/tests/skills_and_mcp_acceptance.rs`. The syscall filter's
+//! every denied class is shown denied from all five, each through the host's
+//! own path, in `crates/runtime/tests/sandbox_reach.rs`.
 
 use crate::common;
 
