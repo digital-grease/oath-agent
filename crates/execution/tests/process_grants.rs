@@ -8,10 +8,10 @@
 //! minted is the process's, the `PROCESS` subject for that operation. A
 //! binding declared for revealing gives the value, asked of the person for
 //! each process and waived by no standing answer; one giving a stand-in is
-//! refused until the egress gateway. The value is in the granted process's
-//! environment and nowhere else: on no command line, in no record, event,
-//! log or artifact, and scrubbed from what it prints. These tests need
-//! bubblewrap for the cases that launch, and fail without it.
+//! refused until the egress gateway terminates TLS to swap it. The value is in
+//! the granted process's environment and nowhere else: on no command line, in
+//! no record, event, log or artifact, and scrubbed from what it prints. These
+//! tests need bubblewrap for the cases that launch, and fail without it.
 
 use crate::common;
 
@@ -79,18 +79,10 @@ struct Lab {
     artifacts: Arc<dyn ArtifactStore>,
 }
 
-/// The capabilities this build enforces and `network.connect`, which the
-/// egress gateway, will: for the cases that show how a process's network is
-/// authorized, and that a process authorized it still gets no network until
-/// then.
+/// The capabilities this build enforces, `network.connect` among them since
+/// the egress gateway.
 fn with_network() -> SupportedCapabilities {
-    let mut names: Vec<String> = SupportedCapabilities::this_build()
-        .capabilities()
-        .map(ToString::to_string)
-        .collect();
-    names.push("network.connect".to_owned());
-    let names: Vec<&str> = names.iter().map(String::as_str).collect();
-    SupportedCapabilities::of(&names)
+    SupportedCapabilities::this_build()
 }
 
 impl Lab {
@@ -885,16 +877,24 @@ fn an_agent_asking_for_a_processs_capability_for_itself_is_answered_unsupported(
     }
 }
 
-// Until the egress gateway, `network.connect` is not enforced, so this build
-// answers a process asking for it unsupported; and a process authorized it
-// still gets no network: its sandbox is refused, that process alone, recorded,
-// and nothing runs.
+// `network.connect` is supported since the egress gateway enforces it, and a
+// build that does not enforce it answers a process asking for it unsupported;
+// and a process authorized it on a host that runs no gateway still gets no
+// network: its sandbox is refused, that process alone, recorded, and nothing
+// runs (row).
 #[cfg(target_os = "linux")]
 #[test]
-fn a_process_asking_for_network_gets_none_until_the_gateway() {
+fn a_process_granted_network_on_a_host_with_no_gateway_gets_none() {
     let lab = Lab::new();
+    assert!(SupportedCapabilities::this_build().contains(&"network.connect".parse().unwrap()));
+    let without: Vec<String> = SupportedCapabilities::this_build()
+        .capabilities()
+        .map(ToString::to_string)
+        .filter(|c| c != "network.connect")
+        .collect();
+    let without: Vec<&str> = without.iter().map(String::as_str).collect();
     let unsupported = lab
-        .process(SupportedCapabilities::this_build())
+        .process(SupportedCapabilities::of(&without))
         .authorize_exec(
             &lab.context(lab.operation("exec")),
             &network(&["crates.io:443"]),
@@ -1576,6 +1576,7 @@ fn a_launch_delivers_only_the_values_its_spec_names() {
         python_runtime: None,
         extensions: Default::default(),
         reserved: Default::default(),
+        egress: None,
     };
     let rt = runtime();
     let plain = rt

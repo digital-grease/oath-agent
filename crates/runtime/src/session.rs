@@ -2638,9 +2638,10 @@ pub(crate) fn build_embedder(
 }
 
 /// The host's process supervisor over `backend`: refusing a workspace
-/// binding that is or holds a reserved directory, and quarantining the
+/// binding that is or holds a reserved directory, quarantining the
 /// protected paths a process creates in the host's data directory, or, for
-/// a runtime that keeps none, renaming each in place.
+/// a runtime that keeps none, renaming each in place, and running each
+/// network process's egress gateway.
 fn supervisor_over(
     backend: Arc<dyn SandboxBackend>,
     writer: &Arc<EventWriter>,
@@ -2656,14 +2657,27 @@ fn supervisor_over(
         .map_or_else(oath_execution::protected::Quarantine::none, |dir| {
             oath_execution::protected::Quarantine::in_data_dir(dir)
         });
-    ProcessSupervisor::new(
+    let supervisor = ProcessSupervisor::new(
         backend,
         Arc::clone(writer),
         Arc::clone(clock),
         Arc::clone(artifacts),
     )
     .with_reserved(reserved.clone())
-    .with_quarantine(quarantine)
+    .with_quarantine(quarantine);
+    // An egress gateway for each process granted `network.connect`, its
+    // socket in the host's runtime directory, when the host names a
+    // forwarder and the platform a runtime directory; otherwise none, and
+    // such a process is refused its sandbox.
+    match (
+        config.egress_forwarder.clone(),
+        oath_execution::egress::default_root(),
+    ) {
+        (Some(forwarder), Some(root)) => supervisor.with_egress(Arc::new(
+            oath_execution::egress::EgressHost::new(root, forwarder),
+        )),
+        _ => supervisor,
+    }
 }
 
 impl InProcessSessionRuntime {

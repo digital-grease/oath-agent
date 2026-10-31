@@ -10,6 +10,8 @@ mod attenuation;
 mod capability_sdk;
 mod denial_constraints;
 mod dispatch_mark;
+#[cfg(target_os = "linux")]
+mod egress_gateway;
 mod integration_authority;
 mod kernel_displays;
 mod long_running_processes;

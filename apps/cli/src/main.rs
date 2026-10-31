@@ -244,6 +244,15 @@ enum Command {
     /// outcome is unknown, one a waiting turn holds, and a leftover
     /// temporary are listed for information and fail nothing.
     Doctor(doctor::DoctorArgs),
+
+    /// The egress forwarder a sandbox with network runs inside, before its
+    /// command, relaying the proxy's port to its gateway's socket. Run only by
+    /// a sandbox's launch, so it is hidden.
+    #[command(name = "__egress-forwarder", hide = true)]
+    EgressForwarder {
+        /// `start` or `serve`.
+        step: String,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -1294,6 +1303,12 @@ fn main() -> ExitCode {
     // may reach a process it starts, the sandbox's included.
     descriptors::close_inherited_on_exec();
     let cli = Cli::parse();
+    // Inside a sandbox: no log, no data directory, nothing but the relay.
+    if let Command::EgressForwarder { .. } = &cli.command {
+        let arguments: Vec<std::ffi::OsString> = std::env::args_os().collect();
+        let status = oath_runtime::run_egress_forwarder(&arguments);
+        return ExitCode::from(u8::try_from(status).unwrap_or(FAILURE));
+    }
     // ACP owns `oath acp`'s standard output; a log line there would be a
     // message its editor cannot read.
     if matches!(cli.command, Command::Acp) {
@@ -2957,6 +2972,8 @@ fn run(cli: &Cli) -> Result<(), CliError> {
 
         // `main` runs it, for its own exit codes; reached only if it did not.
         Command::Doctor(args) => std::process::exit(i32::from(doctor::run(cli, args))),
+        // Run by `main` before anything else.
+        Command::EgressForwarder { .. } => Ok(()),
 
         Command::Eval(command) => eval::run(cli, command),
         Command::Profile(command) => profile::run(cli, command),
@@ -3208,6 +3225,12 @@ fn runtime_config(
     // works where they are kept.
     if let Some(state) = accounts::state_root() {
         config = config.reserving(state, "the host's state directory");
+    }
+    // The forwarder a process granted network runs inside its sandbox is
+    // this binary's hidden subcommand; a binary that cannot say where it is
+    // runs no gateway, and such a process is refused.
+    if let Ok(executable) = std::env::current_exe() {
+        config = config.with_egress_forwarder(oath_runtime::EgressForwarder::installed(executable));
     }
     config.granting(allow).map_err(CliError::Runtime)
 }

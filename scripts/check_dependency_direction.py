@@ -214,6 +214,14 @@ def main() -> int:
 
         dependencies = declared_dependencies(manifest)
         internal = {d for d in dependencies if d.startswith("oath-")}
+        # A crate's own tests may turn on a feature of the crate itself by
+        # naming it among its dev-dependencies, as oath-execution does for
+        # the egress gateway's test seam. That is no edge between crates; naming
+        # itself anywhere else would be.
+        if name in internal and name in manifest.get("dev-dependencies", {}) and not any(
+            name in manifest.get(section, {}) for section in ("dependencies", "build-dependencies")
+        ):
+            internal.discard(name)
         for edge in sorted(internal - ALLOWED[name]):
             problems.append(
                 f"{name} -> {edge}: forbidden dependency direction "

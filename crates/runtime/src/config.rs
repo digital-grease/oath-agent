@@ -180,6 +180,12 @@ pub struct RuntimeConfig {
     /// a plan deployment may name: OpenAI's, unless a test points it at a
     /// fake.
     pub plan_issuer: PlanIssuer,
+    /// The forwarder a process granted `network.connect` runs inside its
+    /// sandbox, for its egress gateway: the installed binary's hidden
+    /// subcommand, which the command line names. `None`, as in a library's
+    /// tests, which have no installed binary: the host then runs no gateway,
+    /// and such a process is refused its sandbox.
+    pub egress_forwarder: Option<oath_execution::egress::forwarder::Forwarder>,
     /// Where memory's vectors come from, if anywhere. `None`: recall runs its
     /// exact and full-text channels only.
     pub embedding: Option<EmbeddingConfig>,
@@ -263,6 +269,7 @@ impl RuntimeConfig {
             reserved_paths: Vec::new(),
             accounts: None,
             plan_issuer: PlanIssuer::default(),
+            egress_forwarder: None,
             embedding: None,
             curator: None,
             retry_timing: oath_inference::chain::RetryTiming::default(),
@@ -391,6 +398,17 @@ impl RuntimeConfig {
     #[must_use]
     pub fn reserving(mut self, path: impl Into<PathBuf>, what: impl Into<String>) -> Self {
         self.reserved_paths.push((path.into(), what.into()));
+        self
+    }
+
+    /// Run an egress gateway for each process granted `network.connect`,
+    /// its sandbox starting `forwarder`.
+    #[must_use]
+    pub fn with_egress_forwarder(
+        mut self,
+        forwarder: oath_execution::egress::forwarder::Forwarder,
+    ) -> Self {
+        self.egress_forwarder = Some(forwarder);
         self
     }
 

@@ -276,6 +276,12 @@ pub mod embedding {
 }
 pub use error::{RuntimeError, RuntimeResult};
 pub use kernels::{KernelRestarted, KernelSaved};
+/// The egress forwarder's body, which the installed binary's hidden
+/// subcommand runs inside a sandbox with network.
+pub use oath_execution::egress::forwarder::{
+    Forwarder as EgressForwarder, SUBCOMMAND as EGRESS_FORWARDER_SUBCOMMAND,
+    run as run_egress_forwarder,
+};
 pub use session::{
     AgentCancellation, AnsweredQuestion, Archived, ChangesetPublication, Deleted, Forked,
     InProcessSessionRuntime, InitialTask, SessionHandle, SessionRecords, SessionRuntime,

@@ -1,0 +1,1178 @@
+//! The egress gateway: a process's only way out of its sandbox.
+//!
+//! A process granted `network.connect` keeps a network namespace of its own
+//! with loopback alone, so nothing it does routes out. Its sandbox shows it
+//! one Unix socket, bound read-only at [`SOCKET_TARGET`], whose other end is
+//! an [`EgressGateway`] the host runs for that process alone; and a
+//! forwarder inside ([`forwarder`]), started before the command, under the
+//! same filter and in the same cgroup, listens on `127.0.0.1:`[`PROXY_PORT`]
+//! and relays each connection to it, since tools speak to a TCP proxy and an
+//! unprivileged host cannot listen inside another user namespace's network.
+//! The proxy variables ([`PROXY_ENVIRONMENT`]) are constants of the backend.
+//!
+//! # What the gateway does with a connection
+//!
+//! 1. Reads one request head, strictly and within bounds ([`request`]):
+//!    `CONNECT host:port` for TLS, or an absolute-form request for plain
+//!    HTTP. Anything else is refused, `PROTOCOL_REFUSED`.
+//! 2. Checks the destination against the process's grant
+//!    ([`oath_core::egress::NetworkDestination::covers`]): a name against its
+//!    `HOST` and `HOST_SUFFIX` destinations, a literal address against its
+//!    `ADDRESS_RANGE` ones. `NOT_GRANTED` otherwise, and nothing resolved.
+//! 3. Applies the process's limits ([`LIMITS`]): connections at once, new
+//!    connections a minute, bytes each way. `LIMIT_REACHED`.
+//! 4. Resolves a name with the host's resolver, only now, and checks every
+//!    address ([`address`]); one refused refuses the name,
+//!    `ADDRESS_REFUSED`, and no address is `NOT_RESOLVED`. A literal is
+//!    checked the same way.
+//! 5. Connects to an address it checked, never resolving again, which closes
+//!    rebinding; answers `CONNECT` and tunnels, or forwards the plain HTTP
+//!    request in origin form; and relays ([`relay`]) until either end
+//!    closes, the budget is spent, or nothing moves for the idle bound.
+//!
+//! The host a `CONNECT` names is not tied to the name the client's TLS then
+//! sends, so a shared front can carry another site's traffic: accepted, not
+//! closed, and every address check still holds.
+//!
+//! # What it records
+//!
+//! `egress.denied` for a refusal, at once for the first of each destination
+//! and reason, the rest counted and recorded once more when the process
+//! ends; and, when it ends, one `egress.used` per destination it reached:
+//! connections, bytes each way, first and last. Never a body or a header. The
+//! records go through an [`EgressSink`], the ledger's in production.
+//!
+//! # Terminating TLS
+//!
+//! Not in this build: every `CONNECT` is tunnelled untouched. A stand-in
+//! reference is refused by the backend until then. The tunnel's one place, the
+//! gateway's private `tunnel`, is where a terminated connection would be relayed
+//! instead, by the same [`relay::relay`].
+
+pub mod address;
+pub mod forwarder;
+pub mod relay;
+pub mod request;
+pub mod resolve;
+#[cfg(any(test, feature = "egress-test-seam"))]
+#[doc(hidden)]
+pub mod seam;
+
+use std::collections::{BTreeMap, VecDeque};
+use std::io;
+use std::net::{IpAddr, SocketAddr};
+use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, PermissionsExt as _};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
+
+use oath_core::egress::{AddressRange, EgressDenialReason, HostName, NetworkDestination, Port};
+use oath_core::ids::ProcessId;
+use oath_core::time::{Clock, Timestamp};
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+use tokio::net::{UnixListener, UnixStream};
+
+use self::relay::{Budget, Direction, Ended};
+use self::request::{Request, Target};
+use self::resolve::{Connector, DirectConnector, Resolver, SystemResolver};
+
+/// The port the forwarder listens on inside a sandbox, on loopback alone.
+/// **Provisional**: the port squid made the convention.
+pub const PROXY_PORT: u16 = 3128;
+
+/// The proxy every tool inside is pointed at.
+pub const PROXY_URL: &str = "http://127.0.0.1:3128";
+
+/// The proxy variables a sandbox with network gets, constants of the
+/// backend, its names recorded in the spec: the uppercase forms, the lowercase
+/// ones some tools read alone (curl reads no uppercase `HTTP_PROXY`), and an
+/// empty `NO_PROXY`, so nothing is sent around the gateway, which nothing could
+/// reach anyway.
+pub const PROXY_ENVIRONMENT: &[(&str, &str)] = &[
+    ("HTTP_PROXY", PROXY_URL),
+    ("HTTPS_PROXY", PROXY_URL),
+    ("http_proxy", PROXY_URL),
+    ("https_proxy", PROXY_URL),
+    ("NO_PROXY", ""),
+];
+
+/// Where a sandbox with network shows its gateway's socket, read-only.
+pub const SOCKET_TARGET: &str = "/run/oath/egress.sock";
+
+/// Where a sandbox with network shows the forwarder's executable, the
+/// installed binary, read-only.
+pub const FORWARDER_TARGET: &str = "/opt/oath/bin/oath";
+
+/// A process's egress limits (rate limiting).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EgressLimits {
+    /// Connections open at once, through the gateway to a server.
+    pub concurrent: usize,
+    /// New connections in any minute.
+    pub per_minute: usize,
+    /// Bytes each way, across every connection of the process.
+    pub bytes_each_way: u64,
+    /// How long a connection may carry nothing either way.
+    pub idle: Duration,
+    /// Connections whose request has not been read yet, at once.
+    pub pending: usize,
+    /// How long a connection has to send its whole request head.
+    pub head_deadline: Duration,
+    /// How long resolving a name, and connecting, may each take.
+    pub connect_timeout: Duration,
+}
+
+/// The limits every gateway applies.
+///
+/// **Provisional**: 32 connections at once, 120 new a minute, 4 GiB each way
+/// and five minutes idle, so a dependency install fits and a process cannot use
+/// the host as an unmetered pipe. Beside them, bounds of this unit's own: 32
+/// connections waiting to be read, 30 seconds to send a request's head, and 30
+/// seconds to resolve or to connect.
+pub const LIMITS: EgressLimits = EgressLimits {
+    concurrent: 32,
+    per_minute: 120,
+    bytes_each_way: 4 << 30,
+    idle: Duration::from_secs(5 * 60),
+    pending: 32,
+    head_deadline: Duration::from_secs(30),
+    connect_timeout: Duration::from_secs(30),
+};
+
+/// One refusal the gateway made, or the rest of one destination's, counted.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EgressRefusal {
+    /// The host the process asked for, as it asked, or empty when no request
+    /// could be read.
+    pub host: String,
+    /// The port, or 0 when no request could be read.
+    pub port: u16,
+    /// The refused address, for `ADDRESS_REFUSED`.
+    pub address: Option<IpAddr>,
+    /// Why.
+    pub reason: EgressDenialReason,
+    /// How many refusals this accounts for.
+    pub refusals: u32,
+}
+
+/// What a process sent to and received from one destination.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EgressUsage {
+    /// The host, as it asked.
+    pub host: String,
+    /// The port.
+    pub port: u16,
+    /// Its connections there.
+    pub connections: u32,
+    /// The bytes it sent there.
+    pub bytes_sent: u64,
+    /// The bytes it received from there.
+    pub bytes_received: u64,
+    /// When its first connection opened.
+    pub first_at: Timestamp,
+    /// When its last connection closed.
+    pub last_at: Timestamp,
+}
+
+/// What a gateway left to record when its process ended.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct EgressSummary {
+    /// Each destination it reached.
+    pub used: Vec<EgressUsage>,
+    /// The refusals after each destination's first, counted.
+    pub refusals: Vec<EgressRefusal>,
+}
+
+/// Where a gateway's records go: the ledger's, in production.
+pub trait EgressSink: Send + Sync {
+    /// A destination's first refusal of its kind, at once.
+    fn denied(&self, refusal: &EgressRefusal);
+    /// What is left to record, when the process ends.
+    fn finished(&self, summary: &EgressSummary);
+}
+
+/// The host's side of every gateway: where their sockets are made, and how
+/// names are resolved and addresses reached.
+pub struct EgressHost {
+    root: PathBuf,
+    forwarder: forwarder::Forwarder,
+    directory: OnceLock<Result<PathBuf, String>>,
+    resolver: Arc<dyn Resolver>,
+    connector: Arc<dyn Connector>,
+    limits: EgressLimits,
+}
+
+impl std::fmt::Debug for EgressHost {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EgressHost")
+            .field("root", &self.root)
+            .field("forwarder", &self.forwarder)
+            .field("limits", &self.limits)
+            .finish_non_exhaustive()
+    }
+}
+
+/// The directory every host's gateway sockets go under: `egress` in the
+/// host's runtime directory, `$XDG_RUNTIME_DIR/oath`. `None` when the platform
+/// names no runtime directory: no gateway is then run, and a process granted
+/// network is refused its sandbox.
+#[must_use]
+pub fn default_root() -> Option<PathBuf> {
+    std::env::var_os("XDG_RUNTIME_DIR")
+        .filter(|v| !v.is_empty())
+        .map(|dir| PathBuf::from(dir).join("oath").join("egress"))
+}
+
+impl EgressHost {
+    /// The host's gateways under `root`, each process's forwarder
+    /// `forwarder`, resolving with the host's resolver, connecting directly,
+    /// with [`LIMITS`]: the only way a build that serves a person makes one.
+    #[must_use]
+    pub fn new(root: impl Into<PathBuf>, forwarder: forwarder::Forwarder) -> Self {
+        Self {
+            root: root.into(),
+            forwarder,
+            directory: OnceLock::new(),
+            resolver: Arc::new(SystemResolver),
+            connector: Arc::new(DirectConnector),
+            limits: LIMITS,
+        }
+    }
+
+    /// A test's gateways: its resolver, its connector and its limits, the
+    /// address policy unchanged ([`seam`]).
+    #[cfg(any(test, feature = "egress-test-seam"))]
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_seam(
+        root: impl Into<PathBuf>,
+        forwarder: forwarder::Forwarder,
+        resolver: Arc<dyn Resolver>,
+        connector: Arc<dyn Connector>,
+        limits: EgressLimits,
+    ) -> Self {
+        Self {
+            root: root.into(),
+            forwarder,
+            directory: OnceLock::new(),
+            resolver,
+            connector,
+            limits,
+        }
+    }
+
+    /// This host's own directory of sockets, made `0700` at its first use:
+    /// `<root>/<pid>-<start time>`, named so a later host can tell a dead
+    /// host's from a live one's ([`remove_dead_hosts`]).
+    ///
+    /// # Errors
+    ///
+    /// Returns why no socket can be made: a directory that is not this
+    /// user's alone, or one that cannot be made.
+    pub fn directory(&self) -> Result<&Path, String> {
+        self.directory
+            .get_or_init(|| {
+                let start = own_start_time().ok_or("this host's start time cannot be read")?;
+                let directory = self
+                    .root
+                    .join(host_directory_name(std::process::id(), start));
+                private_directory(&self.root)?;
+                private_directory(&directory)?;
+                Ok(directory)
+            })
+            .as_deref()
+            .map_err(Clone::clone)
+    }
+
+    /// Start `process`'s gateway, reaching `destinations` alone, recording
+    /// through `sink`. Must be called within a Tokio runtime, whose tasks
+    /// serve it until it is finished or dropped.
+    ///
+    /// # Errors
+    ///
+    /// Returns why its socket could not be made.
+    pub fn open(
+        &self,
+        process: ProcessId,
+        destinations: Vec<NetworkDestination>,
+        clock: Arc<dyn Clock>,
+        sink: Arc<dyn EgressSink>,
+    ) -> io::Result<EgressGateway> {
+        let directory = self.directory().map_err(io::Error::other)?;
+        let socket = directory.join(format!("{process}.sock"));
+        let listener = UnixListener::bind(&socket)?;
+        // The directory is this user's alone; the socket is too.
+        std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600))?;
+        let shared = Arc::new(Shared {
+            destinations,
+            resolver: Arc::clone(&self.resolver),
+            connector: Arc::clone(&self.connector),
+            limits: self.limits,
+            clock,
+            sink,
+            budget: Budget::new(self.limits.bytes_each_way),
+            established: AtomicUsize::new(0),
+            pending: AtomicUsize::new(0),
+            state: Mutex::new(State::default()),
+        });
+        let (stop, stopped) = tokio::sync::watch::channel(false);
+        let accept = tokio::spawn(accept(Arc::clone(&shared), listener, stopped));
+        Ok(EgressGateway {
+            socket,
+            shared,
+            accept: Some(accept),
+            stop,
+            finished: false,
+        })
+    }
+}
+
+/// The name of a host's own directory of sockets.
+#[must_use]
+pub fn host_directory_name(pid: u32, start: u64) -> String {
+    format!("{pid}-{start}")
+}
+
+/// The pid and start time a host's directory's name gives, when the name is
+/// exactly one [`host_directory_name`] makes.
+#[must_use]
+pub fn parse_host_directory_name(name: &str) -> Option<(u32, u64)> {
+    let (pid, start) = name.split_once('-')?;
+    let pid: u32 = pid.parse().ok()?;
+    let start: u64 = start.parse().ok()?;
+    (pid > 0 && host_directory_name(pid, start) == name).then_some((pid, start))
+}
+
+/// `path` as a directory of this user's alone: made `0700` if it is not
+/// there, and refused if it is a link, not a directory, another's, or open
+/// to anyone else.
+fn private_directory(path: &Path) -> Result<(), String> {
+    match std::fs::DirBuilder::new().mode(0o700).create(path) {
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            std::fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(path)
+                .map_err(|e| format!("{} could not be made: {e}", path.display()))?;
+        }
+        Err(e) => return Err(format!("{} could not be made: {e}", path.display())),
+    }
+    let metadata = std::fs::symlink_metadata(path)
+        .map_err(|e| format!("{} could not be read: {e}", path.display()))?;
+    if !metadata.is_dir() {
+        return Err(format!("{} is not a directory", path.display()));
+    }
+    if metadata.uid() != rustix::process::getuid().as_raw() {
+        return Err(format!("{} is not this user's", path.display()));
+    }
+    if metadata.mode() & 0o077 != 0 {
+        return Err(format!("{} is open to other users", path.display()));
+    }
+    Ok(())
+}
+
+/// This process's start time, in clock ticks since boot.
+fn own_start_time() -> Option<u64> {
+    let line = std::fs::read_to_string("/proc/self/stat").ok()?;
+    line[line.rfind(')')? + 1..]
+        .split_whitespace()
+        .nth(19)?
+        .parse()
+        .ok()
+}
+
+/// What [`remove_dead_hosts`] did.
+#[derive(Debug, Default)]
+pub struct Sweep {
+    /// The dead hosts' directories removed.
+    pub removed: Vec<PathBuf>,
+    /// What could not be read or removed.
+    pub failures: Vec<String>,
+}
+
+/// Remove, under `root`, the directory of every host whose process, by pid
+/// and start time, is gone, with the sockets it left: a host that died
+/// never removed its own. A live host's is left alone, and so is anything not
+/// named exactly as a host names its directory, a link, or a file; within a
+/// dead host's, only sockets are removed, and the directory only once it is
+/// empty.
+#[must_use]
+pub fn remove_dead_hosts(
+    root: &Path,
+    processes: &dyn crate::sandbox::orphans::ProcessTable,
+) -> Sweep {
+    let mut sweep = Sweep::default();
+    let entries = match std::fs::read_dir(root) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return sweep,
+        Err(e) => {
+            sweep
+                .failures
+                .push(format!("{} could not be read: {e}", root.display()));
+            return sweep;
+        }
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some((pid, start)) = entry
+            .file_name()
+            .to_str()
+            .and_then(parse_host_directory_name)
+        else {
+            continue;
+        };
+        if !std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_dir()) {
+            continue;
+        }
+        if processes.start_time(pid) == Some(start) {
+            continue;
+        }
+        match remove_sockets(&path) {
+            Ok(()) => sweep.removed.push(path),
+            Err(e) => sweep
+                .failures
+                .push(format!("{} could not be removed: {e}", path.display())),
+        }
+    }
+    sweep
+}
+
+fn remove_sockets(directory: &Path) -> io::Result<()> {
+    use std::os::unix::fs::FileTypeExt as _;
+    for entry in std::fs::read_dir(directory)? {
+        let entry = entry?;
+        if entry.file_type()?.is_socket() {
+            std::fs::remove_file(entry.path())?;
+        }
+    }
+    std::fs::remove_dir(directory)
+}
+
+/// One process's gateway. Finishing it, or dropping it, stops it, removes
+/// its socket and records what is left; a gateway never outlives its
+/// process's end.
+pub struct EgressGateway {
+    socket: PathBuf,
+    shared: Arc<Shared>,
+    accept: Option<tokio::task::JoinHandle<()>>,
+    stop: tokio::sync::watch::Sender<bool>,
+    finished: bool,
+}
+
+impl std::fmt::Debug for EgressGateway {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EgressGateway")
+            .field("socket", &self.socket)
+            .field("destinations", &self.shared.destinations)
+            .finish_non_exhaustive()
+    }
+}
+
+impl EgressGateway {
+    /// Its socket on the host, which the sandbox binds at [`SOCKET_TARGET`].
+    #[must_use]
+    pub fn socket(&self) -> &Path {
+        &self.socket
+    }
+
+    /// What its process's sandbox binds: its socket, and the forwarder
+    /// `host` runs.
+    #[must_use]
+    pub fn binding(&self, host: &EgressHost) -> crate::sandbox::EgressBinding {
+        crate::sandbox::EgressBinding {
+            socket: self.socket.clone(),
+            forwarder: host.forwarder.clone(),
+        }
+    }
+
+    /// Stop it once its process has ended: no new connection is taken, those
+    /// still open are ended and waited for, the socket is removed, and what
+    /// is left is recorded.
+    pub async fn finish(mut self) {
+        let _ = self.stop.send(true);
+        if let Some(accept) = self.accept.take() {
+            let _ = accept.await;
+        }
+        self.close();
+    }
+
+    fn close(&mut self) {
+        if self.finished {
+            return;
+        }
+        self.finished = true;
+        if let Some(accept) = self.accept.take() {
+            accept.abort();
+        }
+        let _ = std::fs::remove_file(&self.socket);
+        let summary = self.shared.summary();
+        self.shared.sink.finished(&summary);
+    }
+}
+
+impl Drop for EgressGateway {
+    fn drop(&mut self) {
+        // Dropped unfinished, as a host stopping drops its tasks: ended at
+        // once, its socket removed and its records kept.
+        let _ = self.stop.send(true);
+        self.close();
+    }
+}
+
+/// What one gateway's connections share.
+struct Shared {
+    destinations: Vec<NetworkDestination>,
+    resolver: Arc<dyn Resolver>,
+    connector: Arc<dyn Connector>,
+    limits: EgressLimits,
+    clock: Arc<dyn Clock>,
+    sink: Arc<dyn EgressSink>,
+    budget: Budget,
+    established: AtomicUsize,
+    pending: AtomicUsize,
+    state: Mutex<State>,
+}
+
+#[derive(Default)]
+struct State {
+    /// When each connection admitted in the last minute was.
+    recent: VecDeque<tokio::time::Instant>,
+    /// Each destination reached.
+    used: BTreeMap<(String, u16), Used>,
+    /// Each destination refused, by reason: how many after the first.
+    refused: BTreeMap<(String, u16, Reason), Refused>,
+}
+
+/// A refusal's reason, ordered, for a map's key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Reason {
+    NotGranted,
+    AddressRefused,
+    NotResolved,
+    ProtocolRefused,
+    LimitReached,
+}
+
+impl Reason {
+    const fn recorded(self) -> EgressDenialReason {
+        match self {
+            Self::NotGranted => EgressDenialReason::NotGranted,
+            Self::AddressRefused => EgressDenialReason::AddressRefused,
+            Self::NotResolved => EgressDenialReason::NotResolved,
+            Self::ProtocolRefused => EgressDenialReason::ProtocolRefused,
+            Self::LimitReached => EgressDenialReason::LimitReached,
+        }
+    }
+
+    /// What the process is told, and with which status.
+    const fn status(self) -> (u16, &'static str, &'static str) {
+        match self {
+            Self::NotGranted => (
+                403,
+                "Forbidden",
+                "no network.connect this process holds covers",
+            ),
+            Self::AddressRefused => (403, "Forbidden", "an address of a refused class is"),
+            Self::NotResolved => (502, "Bad Gateway", "no address was found for"),
+            Self::ProtocolRefused => (400, "Bad Request", "the request was not one served, for"),
+            Self::LimitReached => (429, "Too Many Requests", "an egress limit was reached, for"),
+        }
+    }
+}
+
+struct Used {
+    connections: u32,
+    open: u32,
+    bytes_sent: u64,
+    bytes_received: u64,
+    first_at: Timestamp,
+    last_at: Timestamp,
+}
+
+struct Refused {
+    address: Option<IpAddr>,
+    more: u32,
+}
+
+/// Decrements its counter when dropped.
+struct Slot<'a>(&'a AtomicUsize);
+
+impl Drop for Slot<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// Take a slot of `counter`'s `limit`, if one is free.
+fn slot(counter: &AtomicUsize, limit: usize) -> Option<Slot<'_>> {
+    let before = counter.fetch_add(1, Ordering::SeqCst);
+    let slot = Slot(counter);
+    (before < limit).then_some(slot)
+}
+
+impl Shared {
+    fn lock(&self) -> std::sync::MutexGuard<'_, State> {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Refuse `host:port` for `reason`: recorded at once the first time,
+    /// counted after.
+    fn refuse(&self, host: &str, port: u16, reason: Reason, address: Option<IpAddr>) {
+        let host = cut(host);
+        let first = {
+            let mut state = self.lock();
+            match state.refused.get_mut(&(host.clone(), port, reason)) {
+                Some(refused) => {
+                    refused.more = refused.more.saturating_add(1);
+                    false
+                }
+                None => {
+                    state
+                        .refused
+                        .insert((host.clone(), port, reason), Refused { address, more: 0 });
+                    true
+                }
+            }
+        };
+        tracing::debug!(%host, port, ?reason, ?address, "the egress gateway refused a connection");
+        if first {
+            self.sink.denied(&EgressRefusal {
+                host,
+                port,
+                address,
+                reason: reason.recorded(),
+                refusals: 1,
+            });
+        }
+    }
+
+    fn summary(&self) -> EgressSummary {
+        let now = self.clock.now();
+        let state = self.lock();
+        EgressSummary {
+            used: state
+                .used
+                .iter()
+                .map(|((host, port), used)| EgressUsage {
+                    host: host.clone(),
+                    port: *port,
+                    connections: used.connections,
+                    bytes_sent: used.bytes_sent,
+                    bytes_received: used.bytes_received,
+                    first_at: used.first_at,
+                    // A connection still open when its process ended closed
+                    // then.
+                    last_at: if used.open > 0 { now } else { used.last_at },
+                })
+                .collect(),
+            refusals: state
+                .refused
+                .iter()
+                .filter(|(_, refused)| refused.more > 0)
+                .map(|((host, port, reason), refused)| EgressRefusal {
+                    host: host.clone(),
+                    port: *port,
+                    address: refused.address,
+                    reason: reason.recorded(),
+                    refusals: refused.more,
+                })
+                .collect(),
+        }
+    }
+
+    /// Admit one more connection under the rate limit, or say it is past it.
+    fn admit(&self) -> bool {
+        let now = tokio::time::Instant::now();
+        let mut state = self.lock();
+        while state
+            .recent
+            .front()
+            .is_some_and(|at| now.duration_since(*at) >= Duration::from_secs(60))
+        {
+            state.recent.pop_front();
+        }
+        if state.recent.len() >= self.limits.per_minute {
+            return false;
+        }
+        state.recent.push_back(now);
+        true
+    }
+
+    fn opened(&self, host: &str, port: u16) {
+        let now = self.clock.now();
+        let mut state = self.lock();
+        let used = state.used.entry((host.to_owned(), port)).or_insert(Used {
+            connections: 0,
+            open: 0,
+            bytes_sent: 0,
+            bytes_received: 0,
+            first_at: now,
+            last_at: now,
+        });
+        used.connections = used.connections.saturating_add(1);
+        used.open = used.open.saturating_add(1);
+    }
+
+    fn counted(&self, host: &str, port: u16, direction: Direction, n: u64) {
+        let mut state = self.lock();
+        if let Some(used) = state.used.get_mut(&(host.to_owned(), port)) {
+            match direction {
+                Direction::Sent => used.bytes_sent = used.bytes_sent.saturating_add(n),
+                Direction::Received => used.bytes_received = used.bytes_received.saturating_add(n),
+            }
+        }
+    }
+
+    fn closed(&self, host: &str, port: u16) {
+        let now = self.clock.now();
+        let mut state = self.lock();
+        if let Some(used) = state.used.get_mut(&(host.to_owned(), port)) {
+            used.open = used.open.saturating_sub(1);
+            used.last_at = now;
+        }
+    }
+
+    /// Whether a destination a process holds covers `target:port`.
+    fn granted(&self, target: &Target, port: u16) -> bool {
+        let Ok(port) = Port::new(port) else {
+            return false;
+        };
+        let requested = match target {
+            Target::Name(name) => match HostName::new(name) {
+                Ok(host) => NetworkDestination::Host { host, port },
+                Err(_) => return false,
+            },
+            Target::Address(address) => {
+                let prefix = if address.is_ipv4() { 32 } else { 128 };
+                match AddressRange::new(*address, prefix) {
+                    Ok(range) => NetworkDestination::AddressRange { range, port },
+                    Err(_) => return false,
+                }
+            }
+        };
+        self.destinations.iter().any(|d| d.covers(&requested))
+    }
+
+    /// Serve one connection from the sandbox.
+    async fn serve(self: Arc<Self>, mut stream: UnixStream) {
+        let Some(waiting) = slot(&self.pending, self.limits.pending) else {
+            self.refuse("", 0, Reason::LimitReached, None);
+            answer(&mut stream, Reason::LimitReached, "").await;
+            return;
+        };
+        let read = tokio::time::timeout(self.limits.head_deadline, read_head(&mut stream)).await;
+        drop(waiting);
+        let (head, leftover) = match read {
+            Ok(Ok(Some(read))) => read,
+            // Closed, or failed, before it asked anything: nothing to refuse.
+            Ok(Ok(None) | Err(HeadError::Io)) => return,
+            Err(_) | Ok(Err(HeadError::TooLong)) => {
+                self.refuse("", 0, Reason::ProtocolRefused, None);
+                answer(&mut stream, Reason::ProtocolRefused, "").await;
+                return;
+            }
+        };
+        let request = match request::parse(&head) {
+            Ok(request) => request,
+            Err(why) => {
+                self.refuse("", 0, Reason::ProtocolRefused, None);
+                answer(&mut stream, Reason::ProtocolRefused, why.0).await;
+                return;
+            }
+        };
+        let (target, port) = request.destination();
+        let (target, port) = (target.clone(), port);
+        let host = target.display();
+        if !self.granted(&target, port) {
+            self.refuse(&host, port, Reason::NotGranted, None);
+            answer(&mut stream, Reason::NotGranted, &format!("{host}:{port}")).await;
+            return;
+        }
+        let Some(_established) = (!self.budget.exhausted())
+            .then(|| slot(&self.established, self.limits.concurrent))
+            .flatten()
+            .filter(|_| self.admit())
+        else {
+            self.refuse(&host, port, Reason::LimitReached, None);
+            answer(&mut stream, Reason::LimitReached, &format!("{host}:{port}")).await;
+            return;
+        };
+        let addresses = match &target {
+            Target::Address(address) => vec![*address],
+            Target::Name(name) => {
+                let resolved = tokio::time::timeout(
+                    self.limits.connect_timeout,
+                    self.resolver.resolve(name, port),
+                )
+                .await;
+                match resolved {
+                    Ok(Ok(addresses)) if !addresses.is_empty() => addresses,
+                    _ => {
+                        self.refuse(&host, port, Reason::NotResolved, None);
+                        answer(&mut stream, Reason::NotResolved, &format!("{host}:{port}")).await;
+                        return;
+                    }
+                }
+            }
+        };
+        // Every address checked before any is used; one refused refuses
+        // the name.
+        if let Some(bad) = addresses
+            .iter()
+            .copied()
+            .find(|a| address::refused(*a).is_some())
+        {
+            self.refuse(&host, port, Reason::AddressRefused, Some(bad));
+            answer(
+                &mut stream,
+                Reason::AddressRefused,
+                &format!("{host}:{port}"),
+            )
+            .await;
+            return;
+        }
+        let mut server = None;
+        for checked in addresses {
+            let to = SocketAddr::new(address::canonical(checked), port);
+            if let Ok(connected) = self
+                .connector
+                .connect(to, self.limits.connect_timeout)
+                .await
+            {
+                server = Some(connected);
+                break;
+            }
+        }
+        let Some(mut server) = server else {
+            tracing::debug!(%host, port, "the egress gateway could not reach a granted destination");
+            let _ = stream
+                .write_all(&response(
+                    502,
+                    "Bad Gateway",
+                    "the server could not be reached",
+                ))
+                .await;
+            return;
+        };
+        self.opened(&host, port);
+        let to_server = match request {
+            Request::Connect { .. } => {
+                if stream
+                    .write_all(b"HTTP/1.1 200 Connection established\r\n\r\n")
+                    .await
+                    .is_err()
+                {
+                    self.closed(&host, port);
+                    return;
+                }
+                leftover
+            }
+            Request::Forward { head, .. } => {
+                let mut out = head;
+                out.extend_from_slice(&leftover);
+                out
+            }
+        };
+        let ended = if to_server.is_empty() {
+            Ended::Closed
+        } else if !self.budget.take(Direction::Sent, to_server.len() as u64) {
+            Ended::Exhausted(Direction::Sent)
+        } else if server.write_all(&to_server).await.is_ok() {
+            self.counted(&host, port, Direction::Sent, to_server.len() as u64);
+            Ended::Closed
+        } else {
+            self.closed(&host, port);
+            return;
+        };
+        let ended = if ended == Ended::Closed {
+            self.tunnel(stream, server, &host, port).await
+        } else {
+            ended
+        };
+        if matches!(ended, Ended::Exhausted(_)) {
+            self.refuse(&host, port, Reason::LimitReached, None);
+        }
+        self.closed(&host, port);
+    }
+
+    /// Relay a connection the gateway has opened, untouched. Unit 6b's
+    /// termination for a stand-in's destinations relays its decrypted
+    /// streams through [`relay::relay`] in this one place.
+    async fn tunnel(
+        &self,
+        client: UnixStream,
+        server: tokio::net::TcpStream,
+        host: &str,
+        port: u16,
+    ) -> Ended {
+        let counted = |direction: Direction, n: u64| self.counted(host, port, direction, n);
+        relay::relay(client, server, &self.budget, self.limits.idle, &counted).await
+    }
+}
+
+/// A host as a record holds it, cut to the longest a host name may be.
+fn cut(host: &str) -> String {
+    let mut end = host.len().min(oath_core::egress::MAX_HOST_NAME_BYTES);
+    while !host.is_char_boundary(end) {
+        end -= 1;
+    }
+    host[..end].to_owned()
+}
+
+enum HeadError {
+    TooLong,
+    Io,
+}
+
+impl From<io::Error> for HeadError {
+    fn from(_: io::Error) -> Self {
+        Self::Io
+    }
+}
+
+/// Read one request head, and what followed it in the same reads. `None`
+/// for a connection closed before it was whole.
+async fn read_head(stream: &mut UnixStream) -> Result<Option<(Vec<u8>, Vec<u8>)>, HeadError> {
+    let mut buffer: Vec<u8> = Vec::with_capacity(1024);
+    let mut chunk = [0u8; 2048];
+    loop {
+        let read = stream.read(&mut chunk).await?;
+        if read == 0 {
+            return Ok(None);
+        }
+        let searched_from = buffer.len().saturating_sub(3);
+        buffer.extend_from_slice(&chunk[..read]);
+        if let Some(end) = request::head_end(&buffer[searched_from..]).map(|e| e + searched_from) {
+            let leftover = buffer.split_off(end);
+            return Ok(Some((buffer, leftover)));
+        }
+        if buffer.len() > request::MAX_HEAD_BYTES {
+            return Err(HeadError::TooLong);
+        }
+    }
+}
+
+fn response(status: u16, phrase: &str, text: &str) -> Vec<u8> {
+    let body = format!("oath egress gateway: {text}\n");
+    format!(
+        "HTTP/1.1 {status} {phrase}\r\nContent-Type: text/plain; charset=utf-8\r\n\
+         Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    )
+    .into_bytes()
+}
+
+async fn answer(stream: &mut UnixStream, reason: Reason, what: &str) {
+    let (status, phrase, text) = reason.status();
+    let text = if what.is_empty() {
+        text.trim_end_matches(", for").to_owned()
+    } else {
+        format!("{text} {what}")
+    };
+    let _ = stream.write_all(&response(status, phrase, &text)).await;
+    let _ = stream.shutdown().await;
+}
+
+/// Take connections until told to stop, then end those still open.
+async fn accept(
+    shared: Arc<Shared>,
+    listener: UnixListener,
+    mut stop: tokio::sync::watch::Receiver<bool>,
+) {
+    let mut connections = tokio::task::JoinSet::new();
+    loop {
+        tokio::select! {
+            changed = stop.changed() => {
+                if changed.is_err() || *stop.borrow() {
+                    break;
+                }
+            }
+            accepted = listener.accept() => match accepted {
+                Ok((stream, _)) => {
+                    connections.spawn(Arc::clone(&shared).serve(stream));
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "the egress gateway could not take a connection");
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            },
+            Some(_) = connections.join_next(), if !connections.is_empty() => {}
+        }
+    }
+    connections.shutdown().await;
+}
+
+/// The ledger's sink: `egress.denied` and `egress.used` on the stream of the
+/// operation that ran the process, or its task's, attributed as its
+/// `process.started` is.
+pub(crate) struct LedgerSink {
+    pub writer: Arc<oath_store::EventWriter>,
+    pub clock: Arc<dyn Clock>,
+    pub context: crate::capability::CapabilityContext,
+    pub process_id: ProcessId,
+}
+
+impl LedgerSink {
+    fn commit(&self, events: Vec<oath_core::event::DomainEvent>) {
+        use oath_core::event::{NewEvent, StreamRef};
+        let context = &self.context;
+        let stream = match context.operation {
+            Some(operation) => StreamRef::operation(operation.operation_id),
+            None => StreamRef::task(context.task_id),
+        };
+        let now = self.clock.now();
+        let batch = events
+            .into_iter()
+            .map(|event| {
+                let builder = NewEvent::builder(stream.clone(), now, event)
+                    .principal(context.principal_id)
+                    .session(context.session_id)
+                    .task(context.task_id)
+                    .agent(context.agent_id)
+                    .workspace(context.workspace_id);
+                let event = match context.operation {
+                    Some(operation) => builder.caused_by(operation.requested_by),
+                    None => builder,
+                }
+                .build();
+                (event, Vec::new())
+            })
+            .collect::<Vec<_>>();
+        if batch.is_empty() {
+            return;
+        }
+        if let Err(error) = self.writer.commit_all(batch) {
+            tracing::warn!(%error, "could not record the egress gateway's audit");
+        }
+    }
+
+    fn denial(&self, refusal: &EgressRefusal) -> oath_core::event::DomainEvent {
+        oath_core::event::DomainEvent::EgressDenied(oath_core::event::EgressDenied {
+            process_id: self.process_id,
+            operation_id: self.context.operation.map(|o| o.operation_id),
+            host: refusal.host.clone(),
+            port: refusal.port,
+            address: refusal.address,
+            reason: refusal.reason,
+            refusals: refusal.refusals,
+        })
+    }
+}
+
+impl EgressSink for LedgerSink {
+    fn denied(&self, refusal: &EgressRefusal) {
+        self.commit(vec![self.denial(refusal)]);
+    }
+
+    fn finished(&self, summary: &EgressSummary) {
+        let mut events: Vec<_> = summary
+            .used
+            .iter()
+            .map(|used| {
+                oath_core::event::DomainEvent::EgressUsed(oath_core::event::EgressUsed {
+                    process_id: self.process_id,
+                    operation_id: self.context.operation.map(|o| o.operation_id),
+                    host: used.host.clone(),
+                    port: used.port,
+                    connections: used.connections,
+                    bytes_sent: used.bytes_sent,
+                    bytes_received: used.bytes_received,
+                    first_at: used.first_at,
+                    last_at: used.last_at,
+                    binding_id: None,
+                })
+            })
+            .collect();
+        events.extend(summary.refusals.iter().map(|r| self.denial(r)));
+        self.commit(events);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_hosts_directory_name_reads_back_only_as_a_host_writes_it() {
+        assert_eq!(
+            parse_host_directory_name("4242-1234567"),
+            Some((4242, 1234567))
+        );
+        for name in [
+            "0-1", "+1-2", "01-2", "1-02", "1-2-3", "a-1", "1-", "-1", "1", "",
+        ] {
+            assert_eq!(parse_host_directory_name(name), None, "{name}");
+        }
+    }
+
+    #[derive(Default)]
+    struct Table(BTreeMap<u32, u64>);
+
+    impl crate::sandbox::orphans::ProcessTable for Table {
+        fn start_time(&self, pid: u32) -> Option<u64> {
+            self.0.get(&pid).copied()
+        }
+    }
+
+    #[test]
+    fn a_dead_hosts_sockets_are_removed_and_a_live_hosts_and_anything_else_left() {
+        // A host's death leaves no socket a later host trips over, and nothing
+        // but a dead host's is touched.
+        let root = tempfile::tempdir().unwrap();
+        let dead = root.path().join("100-5");
+        let reused = root.path().join("200-5");
+        let live = root.path().join("300-7");
+        let odd = root.path().join("not-a-host");
+        for dir in [&dead, &reused, &live, &odd] {
+            std::fs::create_dir(dir).unwrap();
+        }
+        let listeners: Vec<_> = [&dead, &reused, &live, &odd]
+            .iter()
+            .map(|dir| std::os::unix::net::UnixListener::bind(dir.join("p.sock")).unwrap())
+            .collect();
+        std::fs::write(dead.join("kept-file"), b"x").unwrap();
+        std::os::unix::fs::symlink(&live, root.path().join("400-9")).unwrap();
+        let table = Table(BTreeMap::from([(200, 6), (300, 7), (400, 1)]));
+        let sweep = remove_dead_hosts(root.path(), &table);
+        // The dead host's directory still holds a file it did not make as a
+        // socket: its sockets are gone and the directory is left.
+        assert!(!dead.join("p.sock").exists());
+        assert!(dead.join("kept-file").exists());
+        assert_eq!(sweep.failures.len(), 1, "{sweep:?}");
+        // A pid reused by a process started at another time is a dead host.
+        assert!(!reused.exists());
+        assert!(sweep.removed.contains(&reused));
+        assert!(live.join("p.sock").exists(), "a live host's");
+        assert!(odd.join("p.sock").exists(), "not a host's");
+        assert!(root.path().join("400-9").exists(), "a link is not followed");
+        drop(listeners);
+    }
+
+    #[test]
+    fn a_hosts_socket_directory_is_its_users_alone_or_refused() {
+        let root = tempfile::tempdir().unwrap();
+        let made = root.path().join("a/b");
+        private_directory(&made).unwrap();
+        assert_eq!(std::fs::metadata(&made).unwrap().mode() & 0o777, 0o700);
+        let open = root.path().join("open");
+        std::fs::create_dir(&open).unwrap();
+        std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(
+            private_directory(&open)
+                .unwrap_err()
+                .contains("open to other users")
+        );
+        let link = root.path().join("link");
+        std::os::unix::fs::symlink(&made, &link).unwrap();
+        assert!(
+            private_directory(&link)
+                .unwrap_err()
+                .contains("not a directory")
+        );
+    }
+}

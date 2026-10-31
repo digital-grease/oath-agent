@@ -296,6 +296,9 @@ pub(crate) struct Adoption {
     /// What its output is scrubbed of before it is kept: its secrets'
     /// values; [`crate::scrub::Scrubber::none`] for a process holding none.
     pub scrubber: crate::scrub::Scrubber,
+    /// Its egress gateway, for a process granted network, ended with it
+    /// and recorded before its end.
+    pub egress: Option<crate::egress::EgressGateway>,
 }
 
 impl HeldProcesses {
@@ -325,6 +328,7 @@ impl HeldProcesses {
             artifacts,
             protected,
             scrubber,
+            egress,
         } = adoption;
         // A held process is an agent's: a plugin's is channelled, never held.
         let ProcessOwner::Agent(context) = owner else {
@@ -362,7 +366,8 @@ impl HeldProcesses {
                 (Arc::clone(&held.stdout), ArtifactKind::ProcessStdout),
                 (Arc::clone(&held.stderr), ArtifactKind::ProcessStderr),
             ],
-        );
+        )
+        .holding(egress);
         tokio::spawn(async move {
             let abandoned = abandoned;
             // Scrubbed as it arrives, so no read, report or artifact ever
@@ -403,6 +408,9 @@ impl HeldProcesses {
                 stdout_artifact_id,
                 stderr_artifact_id,
             };
+            // Its gateway ends with it, and what it reached is recorded
+            // before its end.
+            let abandoned = abandoned.finish_egress().await;
             abandoned.disarm();
             record_end(&writer, clock.as_ref(), &owner, process_id, end);
             let found = last_walk(protected, &writer, clock.as_ref()).await;
@@ -656,6 +664,9 @@ pub(crate) fn supervise_channel(adoption: Adoption) -> Channelled {
         artifacts,
         protected,
         scrubber,
+        // A channelled process, a kernel's, a local server's or a skill's
+        // runner's, never holds network of its own.
+        egress: _,
     } = adoption;
     let stdin = child
         .stdin
@@ -1034,6 +1045,8 @@ struct Abandoned {
 }
 
 struct AbandonedEnd {
+    /// The process's egress gateway, ended and recorded before its end.
+    egress: Option<crate::egress::EgressGateway>,
     writer: Arc<EventWriter>,
     clock: Arc<dyn Clock>,
     artifacts: Arc<dyn ArtifactStore>,
@@ -1053,6 +1066,7 @@ impl Abandoned {
     ) -> Self {
         Self {
             armed: Some(AbandonedEnd {
+                egress: None,
                 writer: Arc::clone(writer),
                 clock: Arc::clone(clock),
                 artifacts: Arc::clone(artifacts),
@@ -1063,6 +1077,23 @@ impl Abandoned {
         }
     }
 
+    /// The same, holding the process's egress gateway, which ends, and is
+    /// recorded, before the process's end however the task ends.
+    fn holding(mut self, egress: Option<crate::egress::EgressGateway>) -> Self {
+        if let Some(end) = self.armed.as_mut() {
+            end.egress = egress;
+        }
+        self
+    }
+
+    /// End the process's egress gateway, recording what it reached.
+    async fn finish_egress(mut self) -> Self {
+        if let Some(egress) = self.armed.as_mut().and_then(|end| end.egress.take()) {
+            egress.finish().await;
+        }
+        self
+    }
+
     /// The task is recording the end itself.
     fn disarm(mut self) {
         self.armed = None;
@@ -1071,9 +1102,11 @@ impl Abandoned {
 
 impl Drop for Abandoned {
     fn drop(&mut self) {
-        let Some(end) = self.armed.take() else {
+        let Some(mut end) = self.armed.take() else {
             return;
         };
+        // Its gateway first, so what it reached is recorded before its end.
+        drop(end.egress.take());
         let (mut stdout_artifact_id, mut stderr_artifact_id) = (None, None);
         for (stream, kind) in &end.streams {
             let stored = store(stream, kind.clone(), &end.artifacts);

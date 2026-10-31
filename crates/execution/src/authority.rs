@@ -134,11 +134,14 @@ impl SupportedCapabilities {
             "integration.a2a.delegate",
             // A process's own `secrets.reveal`, the value of a binding declared
             // for revealing put in its environment, asked of the person for
-            // each process. Not `network.connect` or `secrets.use` yet: the
-            // egress gateway that enforces the one and swaps the other's
-            // stand-in is, so until it lands a process asking for either is
-            // answered unsupported.
+            // each process.
             "secrets.reveal",
+            // A process's own `network.connect`, enforced by its egress
+            // gateway, which reaches its granted destinations alone. Not
+            // `secrets.use` yet: the stand-in it authorizes is swapped only by
+            // the gateway's termination, so a process asking for it is answered
+            // unsupported until then.
+            "network.connect",
         ])
     }
 

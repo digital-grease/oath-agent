@@ -93,6 +93,7 @@ pub mod capability;
 pub mod credential;
 pub mod delegation;
 mod denial;
+pub mod egress;
 pub mod error;
 mod grant;
 pub mod isolation;

@@ -292,6 +292,10 @@ pub struct ProcessSupervisor {
     watches: std::sync::Mutex<
         std::collections::HashMap<ProcessId, Arc<crate::protected::ProtectedWatch>>,
     >,
+    /// The host's side of each process's egress gateway: `None` for a host
+    /// that runs none, whose every process granted network is refused its
+    /// sandbox.
+    egress: Option<Arc<crate::egress::EgressHost>>,
 }
 
 impl ProcessSupervisor {
@@ -313,7 +317,16 @@ impl ProcessSupervisor {
             reserved: crate::reserved::ReservedDirectories::default(),
             quarantine: crate::protected::Quarantine::none(),
             watches: std::sync::Mutex::default(),
+            egress: None,
         }
+    }
+
+    /// The same supervisor, running an egress gateway through `egress` for
+    /// each process granted `network.connect`.
+    #[must_use]
+    pub fn with_egress(mut self, egress: Arc<crate::egress::EgressHost>) -> Self {
+        self.egress = Some(egress);
+        self
     }
 
     /// The same supervisor, refusing a workspace binding that is or holds one
@@ -413,7 +426,7 @@ impl ProcessSupervisor {
     /// reports.
     pub async fn run(&self, mut launch: Launch<'_>) -> CapabilityResult<Supervised> {
         let context = launch.context;
-        let (prepared, process_id, sandbox_id, protected) = self
+        let (prepared, process_id, sandbox_id, protected, egress) = self
             .register(
                 context,
                 launch.access,
@@ -450,7 +463,9 @@ impl ProcessSupervisor {
             }
         };
         let supervised = self
-            .supervise(launch, context, process_id, sandbox_id, began, &mut child)
+            .supervise(
+                launch, context, process_id, sandbox_id, began, &mut child, egress,
+            )
             .await;
         // Nothing of its sandbox runs before its workspace is walked again; a
         // stop of a sandbox whose launcher has exited only waits for the rest
@@ -485,7 +500,7 @@ impl ProcessSupervisor {
                 detail: HeldError::TooMany.to_string(),
             });
         }
-        let (prepared, process_id, sandbox_id, protected) = self
+        let (prepared, process_id, sandbox_id, protected, egress) = self
             .register(
                 context,
                 launch.access,
@@ -530,6 +545,7 @@ impl ProcessSupervisor {
             artifacts: Arc::clone(&self.artifacts),
             protected,
             scrubber: launch.elevated.scrubber(),
+            egress,
         });
         Ok(process_id)
     }
@@ -554,7 +570,7 @@ impl ProcessSupervisor {
                 detail: "a channelled process holds no grant or secret of its own".to_owned(),
             });
         }
-        let (prepared, process_id, sandbox_id, protected) = self
+        let (prepared, process_id, sandbox_id, protected, _no_network) = self
             .register(
                 context,
                 launch.access,
@@ -599,6 +615,7 @@ impl ProcessSupervisor {
             artifacts: Arc::clone(&self.artifacts),
             protected,
             scrubber: crate::scrub::Scrubber::none(),
+            egress: None,
         }))
     }
 
@@ -637,6 +654,7 @@ impl ProcessSupervisor {
             python_runtime: launch.python_runtime.clone(),
             extensions: crate::sandbox::extension_bindings(&extensions),
             reserved: self.reserved.clone(),
+            egress: None,
         };
         let prepared = self
             .backend
@@ -785,6 +803,7 @@ impl ProcessSupervisor {
             artifacts: Arc::clone(&self.artifacts),
             protected: None,
             scrubber: crate::scrub::Scrubber::none(),
+            egress: None,
         }))
     }
 
@@ -872,22 +891,26 @@ impl ProcessSupervisor {
         ProcessId,
         SandboxId,
         Option<Arc<crate::protected::ProtectedWatch>>,
+        Option<crate::egress::EgressGateway>,
     )> {
         let git_metadata = std::fs::symlink_metadata(workspace_root.join(".git")).is_ok();
         let mut spec = derive_spec(access, git_metadata, &self.layout);
         // What the process holds of its own: each reference by variable,
-        // binding and form, and its destinations, which the digest covers;
-        // never a value.
+        // binding and form, and its destinations through the egress gateway,
+        // which the digest covers; never a value.
         spec.secrets = elevated
             .secrets
             .iter()
             .map(|(reference, _)| reference.clone())
             .collect();
-        if !elevated.destinations.is_empty() {
-            spec.network = oath_core::sandbox::NetworkPolicy::Gateway {
-                destinations: elevated.destinations.clone(),
-            };
-        }
+        spec = crate::sandbox::with_gateway(spec, &elevated.destinations, &self.layout);
+        // The identity its own grants were minted for, when it asked for
+        // any; a process granted network always did.
+        let gateway_process = (!elevated.destinations.is_empty()).then(|| {
+            elevated
+                .process_id
+                .unwrap_or_else(|| self.writer.ids().next())
+        });
         let base_digest = oath_store::artifact::content_digest(&spec.canonical_bytes());
         // Before a writable workspace is mounted, its protected paths are
         // found through directory handles; one the sandbox cannot bind
@@ -932,12 +955,41 @@ impl ProcessSupervisor {
         }
         spec = crate::sandbox::with_extensions(spec, extensions);
         let spec_digest = oath_store::artifact::content_digest(&spec.canonical_bytes());
+        // Its gateway, listening before its sandbox is built, since the
+        // sandbox binds its socket; a host that runs none, or cannot make
+        // one, leaves the spec unbound, and the backend refuses it
+        // (row).
+        let gateway = gateway_process.and_then(|process_id| {
+            let host = self.egress.as_ref()?;
+            let sink = Arc::new(crate::egress::LedgerSink {
+                writer: Arc::clone(&self.writer),
+                clock: Arc::clone(&self.clock),
+                context: *context,
+                process_id,
+            });
+            match host.open(
+                process_id,
+                elevated.destinations.clone(),
+                Arc::clone(&self.clock),
+                sink,
+            ) {
+                Ok(gateway) => Some(gateway),
+                Err(error) => {
+                    tracing::warn!(%error, "a process's egress gateway could not be started");
+                    None
+                }
+            }
+        });
         let bindings = HostBindings {
             workspace_root: PathBuf::from(workspace_root),
             layout: self.layout.clone(),
             python_runtime: python_runtime.map(Path::to_path_buf),
             extensions: crate::sandbox::extension_bindings(extensions),
             reserved: self.reserved.clone(),
+            egress: gateway
+                .as_ref()
+                .zip(self.egress.as_deref())
+                .map(|(gateway, host)| gateway.binding(host)),
         };
 
         let prepared = match self.backend.prepare(&spec, &bindings).await {
@@ -971,8 +1023,8 @@ impl ProcessSupervisor {
             limit_reached: None,
             // The identity its own grants were minted for, when it asked for
             // any.
-            id: elevated
-                .process_id
+            id: gateway_process
+                .or(elevated.process_id)
                 .unwrap_or_else(|| self.writer.ids().next()),
             owner_agent_id: Some(context.agent_id),
             task_id: Some(context.task_id),
@@ -1033,11 +1085,13 @@ impl ProcessSupervisor {
                 .insert(process_id, Arc::clone(&watch));
             watch
         });
-        Ok((prepared, process_id, sandbox_id, protected))
+        Ok((prepared, process_id, sandbox_id, protected, gateway))
     }
 
     /// Wait for a launched one-shot process, under its timeout and
-    /// cancellation, and record how it ended.
+    /// cancellation, and record how it ended, its egress gateway's use
+    /// first.
+    #[allow(clippy::too_many_arguments)]
     async fn supervise(
         &self,
         launch: Launch<'_>,
@@ -1046,6 +1100,7 @@ impl ProcessSupervisor {
         sandbox_id: SandboxId,
         began: Instant,
         child: &mut SandboxedChild,
+        egress: Option<crate::egress::EgressGateway>,
     ) -> CapabilityResult<Supervised> {
         let stdout_pipe = child.stdout.take();
         let stderr_pipe = child.stderr.take();
@@ -1121,6 +1176,11 @@ impl ProcessSupervisor {
         // ended.
         let stdout = keep(&out, ArtifactKind::ProcessStdout, &self.artifacts);
         let stderr = keep(&err, ArtifactKind::ProcessStderr, &self.artifacts);
+        // Its gateway ends with it, and what it reached is recorded before
+        // its end.
+        if let Some(egress) = egress {
+            egress.finish().await;
+        }
         self.ended(
             context,
             process_id,

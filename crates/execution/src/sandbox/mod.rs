@@ -262,6 +262,12 @@ pub struct SystemLayout {
     /// not, and recording it would make the spec describe a host's packaging
     /// rather than a confinement.
     links: Vec<(String, String)>,
+    /// The host's certificate roots, found where the system keeps them,
+    /// bound read-only at the same place into a sandbox with network alone
+    /// ("System roots"): each directory of [`CERTIFICATE_DIRECTORIES`] there,
+    /// then each bundle of [`CERTIFICATE_BUNDLES`] there that none of them
+    /// holds.
+    certificates: Vec<String>,
 }
 
 /// Top-level system directories, which are a link or a directory by host.
@@ -281,6 +287,32 @@ const ETC_FILES: &[&str] = &[
     "/etc/ld.so.conf.d",
     "/etc/alternatives",
     "/etc/localtime",
+];
+
+/// Where the common distributions keep their certificate bundle, one file
+/// of every root: Debian, Ubuntu, Arch and Gentoo; Fedora and RHEL; openSUSE;
+/// OpenELEC; RHEL 7's extracted bundle; and Alpine's and OpenSSL's default.
+///
+/// **Provisional**: the list Go's `crypto/x509` reads, which covers what
+/// OpenSSL, curl, Python and git look for on each.
+pub const CERTIFICATE_BUNDLES: &[&str] = &[
+    "/etc/ssl/certs/ca-certificates.crt",
+    "/etc/pki/tls/certs/ca-bundle.crt",
+    "/etc/ssl/ca-bundle.pem",
+    "/etc/pki/tls/cacert.pem",
+    "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem",
+    "/etc/ssl/cert.pem",
+];
+
+/// The directories of single roots and the bundles' own extracted trees,
+/// which OpenSSL's hashed lookup and the bundles' links reach: never a
+/// directory a private key is kept in (`/etc/ssl/private`,
+/// `/etc/pki/tls/private`). **Provisional**, as the bundles are.
+pub const CERTIFICATE_DIRECTORIES: &[&str] = &[
+    "/etc/ssl/certs",
+    "/etc/pki/tls/certs",
+    "/etc/ca-certificates/extracted",
+    "/etc/pki/ca-trust/extracted",
 ];
 
 impl SystemLayout {
@@ -317,13 +349,36 @@ impl SystemLayout {
                 mounts.push((*file).to_owned());
             }
         }
-        Self { mounts, links }
+        let mut certificates: Vec<String> = CERTIFICATE_DIRECTORIES
+            .iter()
+            .filter(|dir| host(dir).is_dir())
+            .map(|dir| (*dir).to_owned())
+            .collect();
+        for bundle in CERTIFICATE_BUNDLES {
+            let within = certificates
+                .iter()
+                .any(|dir| Path::new(bundle).starts_with(dir));
+            if !within && host(bundle).is_file() {
+                certificates.push((*bundle).to_owned());
+            }
+        }
+        Self {
+            mounts,
+            links,
+            certificates,
+        }
     }
 
     /// The links to recreate, as `(path, target)`.
     #[must_use]
     pub fn links(&self) -> &[(String, String)] {
         &self.links
+    }
+
+    /// The certificate roots a sandbox with network is shown.
+    #[must_use]
+    pub fn certificates(&self) -> &[String] {
+        &self.certificates
     }
 }
 
@@ -425,6 +480,50 @@ pub fn with_protected(
         access: MountAccess::ReadOnly,
     });
     spec.mounts.splice(after..after, protected);
+    spec
+}
+
+/// `spec` with network through the egress gateway to `destinations`: the
+/// `GATEWAY` policy naming them, which the digest covers; the proxy variables'
+/// names beside the constants'; and, after everything else, the host's
+/// certificate roots, the gateway's socket and the forwarder's executable, each
+/// read-only and symbolic. A spec with no destination is returned as it was: a
+/// process holds what it names, and one that named nothing has no network.
+#[must_use]
+pub fn with_gateway(
+    mut spec: SandboxSpec,
+    destinations: &[oath_core::egress::NetworkDestination],
+    layout: &SystemLayout,
+) -> SandboxSpec {
+    if destinations.is_empty() {
+        return spec;
+    }
+    spec.network = NetworkPolicy::Gateway {
+        destinations: destinations.to_vec(),
+    };
+    spec.environment.extend(
+        crate::egress::PROXY_ENVIRONMENT
+            .iter()
+            .map(|(name, _)| (*name).to_owned()),
+    );
+    let read_only = |target: &str, source: MountSource| SandboxMount {
+        target: target.to_owned(),
+        source,
+        host_path: None,
+        access: MountAccess::ReadOnly,
+    };
+    for certificates in &layout.certificates {
+        spec.mounts
+            .push(read_only(certificates, MountSource::CertificateBundle));
+    }
+    spec.mounts.push(read_only(
+        crate::egress::SOCKET_TARGET,
+        MountSource::EgressSocket,
+    ));
+    spec.mounts.push(read_only(
+        crate::egress::FORWARDER_TARGET,
+        MountSource::HostBinary,
+    ));
     spec
 }
 
@@ -541,6 +640,20 @@ pub struct HostBindings {
     /// ("At prepare"): the home whoever built it, and the host's directories
     /// its host named.
     pub reserved: crate::reserved::ReservedDirectories,
+    /// The process's egress gateway, for [`MountSource::EgressSocket`] and
+    /// [`MountSource::HostBinary`]: `None` for a process with no network,
+    /// and for one whose host runs no gateway, whose `GATEWAY` spec is then
+    /// refused.
+    pub egress: Option<EgressBinding>,
+}
+
+/// Where a process's gateway and the forwarder it starts are on the host.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EgressBinding {
+    /// The gateway's socket.
+    pub socket: PathBuf,
+    /// The forwarder's executable and how it is run.
+    pub forwarder: crate::egress::forwarder::Forwarder,
 }
 
 /// A signal a person or an agent may send a long-running process. Closed: these
@@ -931,6 +1044,7 @@ mod tests {
         SystemLayout {
             mounts: vec!["/usr".into()],
             links: vec![("/bin".into(), "usr/bin".into())],
+            certificates: vec!["/etc/ssl/certs".into(), "/etc/ssl/cert.pem".into()],
         }
     }
 

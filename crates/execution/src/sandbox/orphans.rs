@@ -733,6 +733,7 @@ mod tests {
             python_runtime: None,
             extensions: Default::default(),
             reserved: Default::default(),
+            egress: None,
         };
         let backend = BubblewrapBackend::locate();
         let mut prepared = runtime

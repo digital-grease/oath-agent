@@ -1970,6 +1970,7 @@ dependencies = [
  "keyring-core",
  "libc",
  "oath-core",
+ "oath-execution",
  "oath-store",
  "rustix",
  "seccompiler",

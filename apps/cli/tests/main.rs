@@ -9,6 +9,7 @@ mod changeset_commands;
 mod daemon_client;
 mod detach_attach;
 mod doctor;
+mod egress_forwarder;
 mod eval_commands;
 mod harness_commands;
 mod home_folder;

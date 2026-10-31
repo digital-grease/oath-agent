@@ -307,6 +307,7 @@ fn launched(
         python_runtime: None,
         extensions: Default::default(),
         reserved: Default::default(),
+        egress: None,
     };
     let prepared = runtime
         .block_on(backend.prepare(&spec, &bindings))

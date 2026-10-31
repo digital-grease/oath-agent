@@ -194,6 +194,9 @@ impl HostRecovery {
         //    host starts: refusing to start would end nothing, and `oath
         //    doctor` reports what is left.
         end_orphaned_sandboxes();
+        // And the egress gateways' sockets a dead host left, so a later
+        // host finds no socket of a gateway nobody runs.
+        remove_dead_hosts_sockets();
         // Then kernels, then processes.
         self.counts.processes_lost = count(crate::workspaces::recover_processes(
             &self.db,
@@ -1016,6 +1019,25 @@ fn end_orphaned_sandboxes() {
             tracing::warn!(%failure,
                 "a sandbox no live host owns could not be found or ended; the host starts anyway");
         }
+    }
+}
+
+/// Step 4's second part: remove the directories of egress gateway sockets
+/// every dead host left in the runtime directory, and log what was done and
+/// what could not be. Nothing canonical changes, as with the sandboxes.
+fn remove_dead_hosts_sockets() {
+    let Some(root) = oath_execution::egress::default_root() else {
+        return;
+    };
+    let sweep =
+        oath_execution::egress::remove_dead_hosts(&root, &oath_execution::sandbox::orphans::Proc);
+    for removed in &sweep.removed {
+        tracing::info!(directory = %removed.display(),
+            "removed the egress gateway sockets a dead host left");
+    }
+    for failure in &sweep.failures {
+        tracing::warn!(%failure,
+            "the egress gateway sockets a dead host left could not be removed; the host starts anyway");
     }
 }
 

@@ -326,8 +326,9 @@ fn a_root_agents_exec_names_a_reference_and_its_process_alone_holds_the_value() 
 // `oath.proc.run` takes `exec`'s `grants` and `env_refs`, and reaches the same
 // decisions: a reference asked of the person, which code in an execution cannot
 // wait for yet (`approval_required`), recorded as the direct call's is; one
-// naming no binding refused; and `network.connect`, unsupported until the
-// egress gateway. The kernel itself holds neither.
+// naming no binding refused; and `network.connect`, asked of the person as the
+// direct call's is, since the egress gateway enforces it. The kernel itself
+// holds neither.
 #[test]
 fn oath_proc_run_takes_grants_and_env_refs_as_exec_does() {
     let lab = Lab::new();
@@ -358,8 +359,8 @@ fn oath_proc_run_takes_grants_and_env_refs_as_exec_does() {
     assert!(parts[0].starts_with("ApprovalRequired"), "{observed}");
     assert!(parts[1].starts_with("InvalidArguments"), "{observed}");
     assert!(
-        parts[2].contains("network.connect"),
-        "unsupported until the gateway: {observed}"
+        parts[2].starts_with("ApprovalRequired") && parts[2].contains("network.connect"),
+        "asked, as the direct call is: {observed}"
     );
     assert!(
         lab.events()

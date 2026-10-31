@@ -157,6 +157,50 @@ exec "$@" 3< "$filter"
 /// The trampoline's own name, its `$0`.
 const TRAMPOLINE_NAME: &str = "oath-sandbox";
 
+/// What a sandbox with network runs inside, before its command, as `sh -c
+/// EGRESS_SCRIPT oath-egress <n> <the forwarder's n words>
+/// <the command...>`.
+///
+/// A literal, every word a positional parameter, as the trampoline's is. It
+/// runs the forwarder's first step ([`crate::egress::forwarder`]) with its
+/// standard input empty and its output captured, and waits for it to end:
+/// it binds the proxy's port, starts the server that relays it, and says
+/// [`crate::egress::forwarder::READY`]. Only then does the script replace
+/// itself with the command, so the command's first connection waits in the
+/// listening socket's backlog rather than racing the forwarder, and the
+/// command keeps the place, the namespace init's first child, a signal
+/// looks for it at. A forwarder that fails, or says anything else, ends the
+/// launch with [`TRAMPOLINE_REFUSED`] and a line on standard error, before
+/// the command runs.
+pub const EGRESS_SCRIPT: &str = r#"set -eu
+n=$1
+shift
+if ! said=$(
+  i=0
+  for word do
+    if [ "$i" -eq 0 ]; then set --; fi
+    if [ "$i" -lt "$n" ]; then set -- "$@" "$word"; fi
+    i=$((i + 1))
+  done
+  exec "$@" </dev/null 2>&1
+); then
+  printf '%s\n' "oath-sandbox: the egress forwarder could not start: $said" >&2
+  exit 125
+fi
+case $said in
+  *"oath-egress-forwarder: listening"*) ;;
+  *)
+    printf '%s\n' "oath-sandbox: the egress forwarder did not start: $said" >&2
+    exit 125
+    ;;
+esac
+shift "$n"
+exec "$@"
+"#;
+
+/// The forwarder script's own name, its `$0`.
+const EGRESS_SCRIPT_NAME: &str = "oath-egress";
+
 /// The status the trampoline ends with when it cannot place or filter the
 /// sandbox. bubblewrap's own failures are 1, and a trial's command is `true`,
 /// so in a preflight this status is the trampoline's alone.
@@ -214,6 +258,7 @@ impl BubblewrapBackend {
         bindings: &HostBindings,
     ) -> Result<Vec<OsString>, SandboxRefusal> {
         refuse_unenforced(spec)?;
+        check_gateway(spec, bindings)?;
         require_cgroup_limits(spec)?;
         refuse_reserved_workspace(spec, bindings)?;
         let protected = spec
@@ -256,6 +301,12 @@ impl BubblewrapBackend {
         }
         for (name, value) in ENVIRONMENT {
             push(&["--setenv".as_ref(), name.as_ref(), value.as_ref()]);
+        }
+        // The proxy, for a sandbox with network: constants too.
+        if spec.network != oath_core::sandbox::NetworkPolicy::Off {
+            for (name, value) in crate::egress::PROXY_ENVIRONMENT {
+                push(&["--setenv".as_ref(), name.as_ref(), value.as_ref()]);
+            }
         }
 
         let workspace = bindings.workspace_root.as_path();
@@ -396,12 +447,25 @@ impl BubblewrapBackend {
                 MountSource::PrivateTmpfs => push(&["--tmpfs".as_ref(), target]),
                 MountSource::Proc => push(&["--proc".as_ref(), target]),
                 MountSource::Dev => push(&["--dev".as_ref(), target]),
-                // Refused above, by `refuse_unenforced`, until the unit that
-                // binds each.
-                MountSource::CertificateBundle
-                | MountSource::EgressSocket
-                | MountSource::HostBinary => {
-                    return Err(unenforced("a mount source this build does not bind"));
+                // The host's own roots, at the same place, read-only
+                // whatever the spec says; only those the host keeps, checked
+                // above.
+                MountSource::CertificateBundle => {
+                    push(&["--ro-bind".as_ref(), target, target]);
+                }
+                // The gateway's socket and the forwarder's executable, each
+                // read-only whatever the spec says, from the gateway the
+                // host runs for this process alone, checked above.
+                MountSource::EgressSocket | MountSource::HostBinary => {
+                    let Some(egress) = &bindings.egress else {
+                        return Err(unenforced("network through an egress gateway"));
+                    };
+                    let host = if mount.source == MountSource::EgressSocket {
+                        egress.socket.as_path()
+                    } else {
+                        egress.forwarder.executable()
+                    };
+                    push(&["--ro-bind".as_ref(), host.as_os_str(), target]);
                 }
             }
             // A merged-`/usr` host's top-level links point into `/usr`, so
@@ -420,26 +484,20 @@ impl BubblewrapBackend {
 /// `RESTRICTION_UNAVAILABLE`, rather than launched without it (invariant 7).
 ///
 /// The records arrive and their enforcement in the units after it: the cgroup's
-/// limits in the second, protected paths in the fourth and a secret reference's
-/// value in the fifth, now built; a reference's stand-in, the gateway and its
-/// mounts in the sixth. Until then a spec naming any of those is refused, so a
-/// spec never says a sandbox was asked for something it could not have had, and
-/// a process granted `network.connect` has no network: refused here, that
-/// process alone (row for the gateway). Each unit removes its part of this
-/// check as it builds what it names.
+/// limits in the second, protected paths in the fourth, a secret reference's
+/// value in the fifth, and the egress gateway and its mounts in the sixth's
+/// first half, now built ([`check_gateway`]); a reference's stand-in, which
+/// only a gateway that terminates TLS can swap, in the sixth's second half.
+/// Until then a spec naming a stand-in is refused, so a spec never says a
+/// sandbox was asked for something it could not have had.
 fn refuse_unenforced(spec: &SandboxSpec) -> Result<(), SandboxRefusal> {
-    if spec.network != oath_core::sandbox::NetworkPolicy::Off {
-        return Err(unenforced(
-            "network through the egress gateway, which this build has not",
-        ));
-    }
-    // A value is delivered; a stand-in waits for the egress gateway that swaps
-    // it.
+    // A value is delivered; a stand-in waits for the egress gateway's
+    // termination.
     for reference in &spec.secrets {
         if reference.form != oath_core::sandbox::SecretForm::Value {
             return Err(unenforced(
-                "a secret reference's stand-in, which only the egress gateway this build has \
-                 not can swap",
+                "a secret reference's stand-in, which only the egress gateway's termination, \
+                 which this build has not, can swap",
             ));
         }
         if let Err(why) = crate::capability::process::check_variable(&reference.variable) {
@@ -455,13 +513,80 @@ fn refuse_unenforced(spec: &SandboxSpec) -> Result<(), SandboxRefusal> {
             "the spec names one variable for two secret references",
         ));
     }
-    if spec.mounts.iter().any(|m| {
-        matches!(
-            m.source,
-            MountSource::CertificateBundle | MountSource::EgressSocket | MountSource::HostBinary
-        )
-    }) {
-        return Err(unenforced("a mount source this build does not bind"));
+    Ok(())
+}
+
+/// A spec's network is enforced as it says, or refused.
+///
+/// `OFF` names none of the gateway's mounts or variables. `GATEWAY` names at
+/// least one destination, the proxy variables beside the constants, the
+/// gateway's socket and the forwarder's executable once each at their fixed
+/// places, and certificate roots only where the host keeps them; and it
+/// needs a gateway, which only a host that runs one binds: without one it is
+/// refused `RESTRICTION_UNAVAILABLE`, that process alone (row).
+fn check_gateway(spec: &SandboxSpec, bindings: &HostBindings) -> Result<(), SandboxRefusal> {
+    use oath_core::sandbox::NetworkPolicy;
+    let failed = |why: &str| SandboxRefusal::new(SandboxDenialReason::BackendFailed, why);
+    let count = |source: MountSource| spec.mounts.iter().filter(|m| m.source == source).count();
+    let mut environment: Vec<&str> = ENVIRONMENT.iter().map(|(name, _)| *name).collect();
+    match &spec.network {
+        NetworkPolicy::Off => {
+            if count(MountSource::EgressSocket)
+                + count(MountSource::HostBinary)
+                + count(MountSource::CertificateBundle)
+                > 0
+            {
+                return Err(failed(
+                    "a sandbox with no network names the gateway's mounts",
+                ));
+            }
+        }
+        NetworkPolicy::Gateway { destinations } => {
+            if destinations.is_empty() {
+                return Err(failed("a sandbox's gateway names no destination"));
+            }
+            environment.extend(
+                crate::egress::PROXY_ENVIRONMENT
+                    .iter()
+                    .map(|(name, _)| *name),
+            );
+            let at = |source: MountSource, target: &str| {
+                spec.mounts
+                    .iter()
+                    .filter(|m| m.source == source)
+                    .all(|m| m.target == target && m.access == MountAccess::ReadOnly)
+                    && count(source) == 1
+            };
+            if !at(MountSource::EgressSocket, crate::egress::SOCKET_TARGET)
+                || !at(MountSource::HostBinary, crate::egress::FORWARDER_TARGET)
+            {
+                return Err(failed(
+                    "a sandbox's gateway is not one socket and one forwarder, read-only, at \
+                     their places",
+                ));
+            }
+            if spec
+                .mounts
+                .iter()
+                .filter(|m| m.source == MountSource::CertificateBundle)
+                .any(|m| {
+                    m.access != MountAccess::ReadOnly
+                        || !bindings.layout.certificates().contains(&m.target)
+                })
+            {
+                return Err(failed(
+                    "a certificate root is not one the host keeps, or is not read-only",
+                ));
+            }
+            if bindings.egress.is_none() {
+                return Err(unenforced(
+                    "network through an egress gateway, which this host does not run for it",
+                ));
+            }
+        }
+    }
+    if spec.environment.iter().map(String::as_str).ne(environment) {
+        return Err(failed("the spec's environment is not the backend's"));
     }
     Ok(())
 }
@@ -552,6 +677,33 @@ impl BubblewrapBackend {
             both("core", limits.core_dump_bytes),
             "--".into(),
         ]
+    }
+
+    /// [`BubblewrapBackend::wrapper`], and for a sandbox with network the
+    /// forwarder's start before the command ([`EGRESS_SCRIPT`]): `/bin/sh`
+    /// inside the sandbox, under its filter, in its cgroup and its limits,
+    /// runs the forwarder's first step and waits for it to say it is
+    /// listening, then replaces itself with the command, which so keeps the
+    /// place the namespace's init gave it.
+    #[must_use]
+    pub fn wrapper_with(spec: &SandboxSpec, bindings: &HostBindings) -> Vec<OsString> {
+        let mut out = Self::wrapper(spec);
+        if spec.network == oath_core::sandbox::NetworkPolicy::Off {
+            return out;
+        }
+        let Some(egress) = &bindings.egress else {
+            return out;
+        };
+        let start = egress.forwarder.start_command();
+        out.extend([
+            TRAMPOLINE_SHELL.into(),
+            "-c".into(),
+            EGRESS_SCRIPT.into(),
+            EGRESS_SCRIPT_NAME.into(),
+            start.len().to_string().into(),
+        ]);
+        out.extend(start);
+        out
     }
 
     /// The trampoline's argument vector, after the shell: the script, its
@@ -714,7 +866,7 @@ impl BubblewrapBackend {
             spec: spec.clone(),
             launcher: self.launcher.clone(),
             options: Self::options(spec, bindings)?,
-            wrapper: Self::wrapper(spec),
+            wrapper: Self::wrapper_with(spec, bindings),
             syscall_filter,
             sealed_filter,
         })
@@ -892,6 +1044,7 @@ impl SandboxBackend for BubblewrapBackend {
             python_runtime: None,
             extensions: Default::default(),
             reserved: Default::default(),
+            egress: None,
         };
         let prepared = self.prepared(&spec, &bindings)?;
         #[cfg(target_os = "linux")]
@@ -982,7 +1135,7 @@ impl SandboxBackend for BubblewrapBackend {
             // nothing to signal yet, or any more.
             return Ok(());
         };
-        let Some(command) = child_of(init) else {
+        let Some(command) = command_of(init) else {
             return Ok(());
         };
         let Some(pid) = rustix::process::Pid::from_raw(i32::try_from(command).unwrap_or(-1)) else {
@@ -1074,6 +1227,46 @@ pub(super) fn child_of(parent: u32) -> Option<u32> {
         .flatten()
         .filter_map(|entry| entry.file_name().to_str()?.parse::<u32>().ok())
         .find(|&pid| parent_of(pid) == Some(parent))
+}
+
+/// The command a sandbox's namespace init `init` runs: its child the PID
+/// namespace numbers 2, the first the init made. A sandbox with network
+/// also has its forwarder's server as the init's child, which the command
+/// is told from by that number; with no number to read, an init with one
+/// child alone is answered.
+#[cfg(target_os = "linux")]
+fn command_of(init: u32) -> Option<u32> {
+    let children: Vec<u32> = std::fs::read_dir("/proc")
+        .ok()?
+        .flatten()
+        .filter_map(|entry| entry.file_name().to_str()?.parse::<u32>().ok())
+        .filter(|&pid| parent_of(pid) == Some(init))
+        .collect();
+    if let Some(command) = children.iter().copied().find(|&pid| {
+        std::fs::read_to_string(format!("/proc/{pid}/status"))
+            .ok()
+            .and_then(|status| innermost_pid(&status))
+            == Some(2)
+    }) {
+        return Some(command);
+    }
+    match children.as_slice() {
+        [only] => Some(*only),
+        _ => None,
+    }
+}
+
+/// The last pid a `/proc/<pid>/status`'s `NSpid` line names: the process's
+/// number in its innermost PID namespace.
+#[cfg(any(target_os = "linux", test))]
+fn innermost_pid(status: &str) -> Option<u32> {
+    status
+        .lines()
+        .find_map(|line| line.strip_prefix("NSpid:"))?
+        .split_whitespace()
+        .last()?
+        .parse()
+        .ok()
 }
 
 /// The parent of `pid`, from `/proc/<pid>/stat`.
@@ -1186,6 +1379,7 @@ mod tests {
             python_runtime: None,
             extensions: Default::default(),
             reserved: Default::default(),
+            egress: None,
         };
         let backend = BubblewrapBackend::locate();
         let mut prepared = runtime
@@ -1244,6 +1438,7 @@ mod tests {
             python_runtime: None,
             extensions: Default::default(),
             reserved: Default::default(),
+            egress: None,
         }
     }
 
@@ -1321,6 +1516,7 @@ mod tests {
             python_runtime: None,
             extensions: Default::default(),
             reserved: Default::default(),
+            egress: None,
         };
         let spec = derive_spec(WorkspaceAccess::ReadWrite, true, &bindings.layout);
         let rw: Vec<String> = BubblewrapBackend::options(&spec, &bindings)
@@ -1346,6 +1542,7 @@ mod tests {
             python_runtime: None,
             extensions: Default::default(),
             reserved: Default::default(),
+            egress: None,
         };
         let spec = derive_spec(WorkspaceAccess::ReadWrite, false, &bindings.layout);
         Ok(BubblewrapBackend::options(&spec, &bindings)?
@@ -1426,6 +1623,7 @@ mod tests {
             python_runtime: None,
             extensions: Default::default(),
             reserved,
+            egress: None,
         };
         let context = crate::capability::CapabilityContext {
             principal_id: oath_core::ids::PrincipalId::generate(),
@@ -1501,6 +1699,7 @@ mod tests {
             python_runtime: None,
             extensions: Default::default(),
             reserved: Default::default(),
+            egress: None,
         };
         let mut spec = derive_spec(WorkspaceAccess::ReadWrite, false, &bindings.layout);
         spec.mounts.push(oath_core::sandbox::SandboxMount {
@@ -1589,6 +1788,7 @@ mod tests {
             python_runtime: None,
             extensions: Default::default(),
             reserved: Default::default(),
+            egress: None,
         };
         let mut spec = derive_spec(WorkspaceAccess::ReadWrite, false, &bindings.layout);
         for n in 0..=crate::protected::MAX_BOUND_PATHS {
@@ -1624,46 +1824,305 @@ mod tests {
 
     #[test]
     fn a_spec_naming_a_record_this_build_does_not_enforce_is_refused() {
-        // Invariant 7: the gateway, a secret reference's stand-in and the new
-        // mount sources are records before they are enforced, and a spec naming
+        // Invariant 7: a secret reference's stand-in is a record before it is
+        // enforced, the swap being the gateway's termination, and a spec naming
         // one is refused as RESTRICTION_UNAVAILABLE rather than launched
-        // without it. The cgroup's limits, enforced, the protected paths, bound
-        // since its fourth, and a reference's value, delivered since its fifth,
-        // are not. The gateway's refusal is what leaves a process granted
-        // `network.connect` with no network until the sixth.
+        // without it. The cgroup's limits, the protected paths, a reference's
+        // value and the gateway, enforced, are not.
         let base = derive_spec(WorkspaceAccess::Hidden, false, &bindings().layout);
         BubblewrapBackend::options(&base, &bindings()).unwrap();
-        let mut refused = Vec::new();
-        let mut gateway = base.clone();
-        gateway.network = oath_core::sandbox::NetworkPolicy::Gateway {
-            destinations: vec!["crates.io:443".parse().unwrap()],
-        };
-        refused.push(gateway);
         let mut secret = base.clone();
         secret.secrets.push(oath_core::sandbox::SecretReference {
             variable: "TOKEN".into(),
             binding_id: oath_core::ids::CredentialBindingId::generate(),
             form: oath_core::sandbox::SecretForm::StandIn,
         });
-        refused.push(secret);
-        for source in [
-            MountSource::CertificateBundle,
-            MountSource::EgressSocket,
-            MountSource::HostBinary,
+        let refusal = BubblewrapBackend::options(&secret, &bindings()).unwrap_err();
+        assert_eq!(refusal.reason, SandboxDenialReason::RestrictionUnavailable);
+    }
+
+    /// A layout with the host's certificate roots where this test says.
+    fn gateway_layout() -> SystemLayout {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(root.path().join("etc/ssl/certs")).unwrap();
+        std::fs::write(root.path().join("etc/ssl/cert.pem"), b"roots").unwrap();
+        std::fs::write(
+            root.path().join("etc/ssl/certs/ca-certificates.crt"),
+            b"roots",
+        )
+        .unwrap();
+        SystemLayout::discover_under(root.path())
+    }
+
+    fn gateway_bindings(egress: bool) -> HostBindings {
+        HostBindings {
+            layout: gateway_layout(),
+            egress: egress.then(|| crate::sandbox::EgressBinding {
+                socket: PathBuf::from("/run/user/1000/oath/egress/1-2/p.sock"),
+                forwarder: crate::egress::forwarder::Forwarder::installed("/usr/local/bin/oath"),
+            }),
+            ..bindings()
+        }
+    }
+
+    fn gateway_spec() -> SandboxSpec {
+        crate::sandbox::with_gateway(
+            derive_spec(WorkspaceAccess::ReadWrite, false, &gateway_layout()),
+            &["crates.io:443".parse().unwrap()],
+            &gateway_layout(),
+        )
+    }
+
+    #[test]
+    fn a_gateway_spec_binds_its_socket_forwarder_and_roots_and_sets_the_proxy() {
+        // The socket and the installed binary, read-only at their places; the
+        // host's roots where the system keeps them, a bundle inside a bound
+        // directory not bound twice; the proxy variables, constants; and still
+        // a network namespace of its own.
+        let spec = gateway_spec();
+        assert_eq!(
+            spec.environment,
+            [
+                "PATH",
+                "LANG",
+                "HOME",
+                "HTTP_PROXY",
+                "HTTPS_PROXY",
+                "http_proxy",
+                "https_proxy",
+                "NO_PROXY"
+            ]
+        );
+        let options: Vec<String> = BubblewrapBackend::options(&spec, &gateway_bindings(true))
+            .unwrap()
+            .into_iter()
+            .map(|o| o.to_string_lossy().into_owned())
+            .collect();
+        assert!(options.iter().any(|o| o == "--unshare-net"));
+        assert!(contains_run(
+            &options,
+            &[
+                "--ro-bind",
+                "/run/user/1000/oath/egress/1-2/p.sock",
+                crate::egress::SOCKET_TARGET
+            ]
+        ));
+        assert!(contains_run(
+            &options,
+            &[
+                "--ro-bind",
+                "/usr/local/bin/oath",
+                crate::egress::FORWARDER_TARGET
+            ]
+        ));
+        assert!(contains_run(
+            &options,
+            &["--ro-bind", "/etc/ssl/certs", "/etc/ssl/certs"]
+        ));
+        assert!(contains_run(
+            &options,
+            &["--ro-bind", "/etc/ssl/cert.pem", "/etc/ssl/cert.pem"]
+        ));
+        assert!(
+            !options
+                .iter()
+                .any(|o| o == "/etc/ssl/certs/ca-certificates.crt")
+        );
+        for (name, value) in crate::egress::PROXY_ENVIRONMENT {
+            assert!(contains_run(&options, &["--setenv", name, value]), "{name}");
+        }
+        // A sandbox with no network has none of it.
+        let off = derive_spec(WorkspaceAccess::ReadWrite, false, &gateway_layout());
+        let plain: Vec<String> = BubblewrapBackend::options(&off, &gateway_bindings(true))
+            .unwrap()
+            .into_iter()
+            .map(|o| o.to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            !plain
+                .iter()
+                .any(|o| o.contains("proxy") || o.contains("PROXY"))
+        );
+        assert!(!plain.iter().any(|o| o == crate::egress::SOCKET_TARGET));
+    }
+
+    #[test]
+    fn a_gateway_spec_is_refused_without_its_gateway_or_when_it_does_not_hold_together() {
+        // Row: a process granted network on a host that runs no gateway for it
+        // is refused RESTRICTION_UNAVAILABLE; a spec whose network and mounts
+        // disagree is malformed, BACKEND_FAILED.
+        let spec = gateway_spec();
+        assert_eq!(
+            BubblewrapBackend::options(&spec, &gateway_bindings(false))
+                .unwrap_err()
+                .reason,
+            SandboxDenialReason::RestrictionUnavailable
+        );
+        let mut malformed = Vec::new();
+        let mut no_destination = spec.clone();
+        no_destination.network = oath_core::sandbox::NetworkPolicy::Gateway {
+            destinations: Vec::new(),
+        };
+        malformed.push(no_destination);
+        let mut no_socket = spec.clone();
+        no_socket
+            .mounts
+            .retain(|m| m.source != MountSource::EgressSocket);
+        malformed.push(no_socket);
+        let mut elsewhere = spec.clone();
+        for mount in &mut elsewhere.mounts {
+            if mount.source == MountSource::HostBinary {
+                mount.target = "/workspace/oath".into();
+            }
+        }
+        malformed.push(elsewhere);
+        let mut writable = spec.clone();
+        for mount in &mut writable.mounts {
+            if mount.source == MountSource::EgressSocket {
+                mount.access = MountAccess::ReadWrite;
+            }
+        }
+        malformed.push(writable);
+        let mut foreign_roots = spec.clone();
+        foreign_roots.mounts.push(oath_core::sandbox::SandboxMount {
+            target: "/home/person/.ssh".into(),
+            source: MountSource::CertificateBundle,
+            host_path: None,
+            access: MountAccess::ReadOnly,
+        });
+        malformed.push(foreign_roots);
+        let mut no_proxy = spec.clone();
+        no_proxy.environment.truncate(3);
+        malformed.push(no_proxy);
+        let mut off_with_mounts = spec.clone();
+        off_with_mounts.network = oath_core::sandbox::NetworkPolicy::Off;
+        off_with_mounts.environment.truncate(3);
+        malformed.push(off_with_mounts);
+        let mut off_with_proxy = derive_spec(WorkspaceAccess::Hidden, false, &gateway_layout());
+        off_with_proxy.environment.push("HTTPS_PROXY".into());
+        malformed.push(off_with_proxy);
+        for (n, spec) in malformed.iter().enumerate() {
+            assert_eq!(
+                BubblewrapBackend::options(spec, &gateway_bindings(true))
+                    .unwrap_err()
+                    .reason,
+                SandboxDenialReason::BackendFailed,
+                "{n}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_gateway_sandbox_starts_its_forwarder_inside_before_its_command() {
+        // Inside, under the filter, in the cgroup and its rlimits, `/bin/sh`
+        // runs the forwarder's first step, waits, then becomes the command; a
+        // sandbox with no network runs none.
+        let spec = gateway_spec();
+        let wrapper: Vec<String> = BubblewrapBackend::wrapper_with(&spec, &gateway_bindings(true))
+            .into_iter()
+            .map(|o| o.to_string_lossy().into_owned())
+            .collect();
+        let prlimit = BubblewrapBackend::wrapper(&spec).len();
+        assert_eq!(wrapper[prlimit - 1], "--", "after the limits");
+        assert_eq!(
+            &wrapper[prlimit..],
+            [
+                TRAMPOLINE_SHELL,
+                "-c",
+                EGRESS_SCRIPT,
+                EGRESS_SCRIPT_NAME,
+                "3",
+                crate::egress::FORWARDER_TARGET,
+                crate::egress::forwarder::SUBCOMMAND,
+                crate::egress::forwarder::START
+            ]
+        );
+        assert!(EGRESS_SCRIPT.contains(crate::egress::forwarder::READY));
+        let off = derive_spec(WorkspaceAccess::Hidden, false, &gateway_layout());
+        assert_eq!(
+            BubblewrapBackend::wrapper_with(&off, &gateway_bindings(true)),
+            BubblewrapBackend::wrapper(&off)
+        );
+    }
+
+    /// Run the forwarder script on the host with `forwarder`, a shell
+    /// script standing in for it, and the command `echo command-ran "$@"`.
+    #[cfg(target_os = "linux")]
+    fn run_egress_script(forwarder: &str, extra: &[&str]) -> (Option<i32>, String, String) {
+        let mut forwarder_argv = vec!["/bin/sh", "-c", forwarder, "fake-forwarder"];
+        forwarder_argv.extend(extra);
+        let output = std::process::Command::new(TRAMPOLINE_SHELL)
+            .arg("-c")
+            .arg(EGRESS_SCRIPT)
+            .arg(EGRESS_SCRIPT_NAME)
+            .arg(forwarder_argv.len().to_string())
+            .args(&forwarder_argv)
+            .args([
+                "/bin/sh",
+                "-c",
+                "echo command-ran \"$@\"",
+                "cmd",
+                "a b",
+                "$(touch pwned)",
+            ])
+            .env_clear()
+            .output()
+            .unwrap();
+        (
+            output.status.code(),
+            String::from_utf8_lossy(&output.stdout).into_owned(),
+            String::from_utf8_lossy(&output.stderr).into_owned(),
+        )
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_command_runs_only_after_its_forwarder_says_it_is_listening() {
+        // The forwarder first, waited for; one that fails or says anything else
+        // ends the launch with 125 before the command runs; every word a
+        // parameter, never script.
+        let dir = tempfile::tempdir().unwrap();
+        let ready = format!("echo '{}'", crate::egress::forwarder::READY);
+        let (code, out, err) = run_egress_script(&ready, &[]);
+        assert_eq!(code, Some(0), "{err}");
+        assert_eq!(out, "command-ran a b $(touch pwned)\n");
+        // The forwarder's own output never reaches the command's.
+        assert!(!out.contains("listening"));
+        for (forwarder, why) in [
+            ("exit 1", "could not start"),
+            ("echo 'something else'", "did not start"),
+            ("true", "did not start"),
         ] {
-            let mut mount = base.clone();
-            mount.mounts.push(oath_core::sandbox::SandboxMount {
-                target: "/x".into(),
-                source,
-                host_path: None,
-                access: MountAccess::ReadOnly,
-            });
-            refused.push(mount);
+            let (code, out, err) = run_egress_script(forwarder, &[]);
+            assert_eq!(code, Some(TRAMPOLINE_REFUSED), "{forwarder}: {err}");
+            assert!(err.contains(why), "{forwarder}: {err}");
+            assert_eq!(out, "", "{forwarder}: the command never ran");
         }
-        for spec in refused {
-            let refusal = BubblewrapBackend::options(&spec, &bindings()).unwrap_err();
-            assert_eq!(refusal.reason, SandboxDenialReason::RestrictionUnavailable);
-        }
+        assert!(!Path::new("pwned").exists());
+        // The forwarder's words reach it as words, and the command's are
+        // not among them.
+        let saw = dir.path().join("saw");
+        let record = format!(
+            "printf '%s|' \"$@\" > '{}'; echo 'oath-egress-forwarder: listening'",
+            saw.display()
+        );
+        let (code, _, err) = run_egress_script(&record, &["x y", "$(touch pwned2)"]);
+        assert_eq!(code, Some(0), "{err}");
+        assert_eq!(
+            std::fs::read_to_string(&saw).unwrap(),
+            "x y|$(touch pwned2)|"
+        );
+        assert!(!Path::new("pwned2").exists());
+    }
+
+    #[test]
+    fn the_command_is_told_from_the_forwarder_by_its_number_in_the_namespace() {
+        // A signal goes to the init's child the namespace numbers 2, the
+        // command, not the forwarder's server beside it.
+        let status = "Name:\tpython3\nNSpid:\t48211\t2\nNSsid:\t1\n";
+        assert_eq!(innermost_pid(status), Some(2));
+        assert_eq!(innermost_pid("NSpid:\t4242\n"), Some(4242));
+        assert_eq!(innermost_pid("Name:\tx\n"), None);
     }
 
     #[test]

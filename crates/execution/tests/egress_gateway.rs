@@ -1,0 +1,1782 @@
+//! The egress gateway.
+//!
+//! A process granted `network.connect` reaches its destinations through the
+//! gateway the host runs for it, and nothing else: no other host or port,
+//! no address of a refused class however it is named, no name resolved
+//! inside, no route but the proxy. Each connection and each refusal is
+//! recorded, and no body is.
+//!
+//! The cases that launch run real sandboxes, and need bubblewrap and
+//! `/usr/bin/python3`, which drives each probe inside. A test's server
+//! listens on loopback, which the gateway refuses by design: the gateway is
+//! given a test's resolver, answering a public address for each test name,
+//! and a test's connector, which dials the server for that one checked
+//! address and refuses every other without dialling it
+//! (`oath_execution::egress::seam`, a test build's alone). The address
+//! policy is never replaced, and nothing reaches the internet.
+//!
+//! The forwarder inside is this test binary, re-run as the ignored helper
+//! [`forwarder`], since a library's tests have no installed `oath`.
+
+use crate::common;
+
+use std::collections::BTreeMap;
+use std::ffi::OsString;
+use std::io::{Read as _, Write as _};
+use std::net::{IpAddr, SocketAddr, TcpListener};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use common::World;
+use oath_core::capability::{ApprovalResolution, ApprovalRisk, ResourceScope};
+use oath_core::egress::EgressDenialReason;
+use oath_core::event::{
+    DomainEvent, EgressDenied, EgressUsed, EventEnvelope, GlobalSeq, NewEvent, StreamRef,
+};
+use oath_core::ids::OperationId;
+use oath_core::sandbox::{MountSource, NetworkPolicy};
+use oath_execution::capability::process::{
+    ExecOutcome, ExecRequest, LocalProcess, ProcessCapability, ProcessControl, ProcessElevation,
+    ProcessGrantRequest, StartRequest,
+};
+use oath_execution::egress::forwarder::Forwarder;
+use oath_execution::egress::seam::{MappedConnector, ScriptedResolver};
+use oath_execution::egress::{EgressHost, EgressLimits, LIMITS};
+use oath_execution::sandbox::SandboxBackend;
+use oath_execution::{
+    ApprovalDesk, ApprovalOutcome, BubblewrapBackend, CapabilityContext, OperationBinding,
+    PolicyBroker, ProcessSupervisor, ResultPayload, SupportedCapabilities, Unjournaled,
+    WorkspaceRoot,
+};
+use oath_store::{EventQuery, EventStore as _, SqliteEventStore, StateMutation};
+
+/// The public address every test name answers, which the test's connector
+/// maps to the server: `example.com`'s, a global address the tests never
+/// dial.
+const PUBLIC: &str = "93.184.215.14";
+
+/// The same, in IPv6.
+const PUBLIC6: &str = "2606:2800:21f:cb07:6820:80da:af6b:8b2c";
+
+/// A distinctive payload, which no record may carry.
+const PAYLOAD: &str = "body-that-no-record-holds-4hQ9";
+
+/// What the test server answers a plain HTTP request with: no record may
+/// carry it either.
+const SERVED: &str = "served-body-no-record-holds-Zx81";
+
+// ── The forwarder ──────────────────────────────────────────────────────────
+
+/// The arguments this binary is given to run [`forwarder`] alone, before
+/// its step's name.
+fn forwarder_arguments() -> Vec<OsString> {
+    [
+        "--exact",
+        "egress_gateway::forwarder",
+        "--ignored",
+        "--nocapture",
+        "--test-threads=1",
+        "--",
+    ]
+    .map(OsString::from)
+    .to_vec()
+}
+
+/// The forwarder the backend starts inside each sandbox with network: this
+/// test binary, re-run as the helper below.
+fn test_forwarder() -> Forwarder {
+    Forwarder::new(std::env::current_exe().unwrap(), forwarder_arguments())
+}
+
+#[test]
+#[ignore = "run inside a sandbox by its launch, as its egress forwarder"]
+fn forwarder() {
+    // Only as a sandbox's launch runs it: its step's name last, after the
+    // `--` the test's arguments end with. Run any other way, it does
+    // nothing.
+    let arguments: Vec<OsString> = std::env::args_os().collect();
+    let step = arguments.last().and_then(|a| a.to_str());
+    if !matches!(step, Some("start" | "serve")) || !arguments.iter().any(|a| a == "--") {
+        return;
+    }
+    std::process::exit(oath_execution::egress::forwarder::run(&arguments));
+}
+
+// ── The test server ────────────────────────────────────────────────────────
+
+/// A server on loopback: a line `ECHO <text>` is echoed back; a plain HTTP
+/// request is answered [`SERVED`] and its head kept; anything else is held
+/// open, read and dropped.
+struct Server {
+    port: u16,
+    heads: Arc<Mutex<Vec<String>>>,
+    connections: Arc<Mutex<u32>>,
+}
+
+impl Server {
+    fn start() -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let heads = Arc::new(Mutex::new(Vec::new()));
+        let connections = Arc::new(Mutex::new(0));
+        let (kept, counted) = (Arc::clone(&heads), Arc::clone(&connections));
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(stream) = stream else { continue };
+                *counted.lock().unwrap() += 1;
+                let kept = Arc::clone(&kept);
+                std::thread::spawn(move || serve(stream, &kept));
+            }
+        });
+        Self {
+            port,
+            heads,
+            connections,
+        }
+    }
+
+    fn connections(&self) -> u32 {
+        *self.connections.lock().unwrap()
+    }
+}
+
+fn serve(mut stream: std::net::TcpStream, heads: &Mutex<Vec<String>>) {
+    let mut seen = Vec::new();
+    let mut byte = [0u8; 1];
+    loop {
+        match stream.read(&mut byte) {
+            Ok(1) => seen.push(byte[0]),
+            _ => return,
+        }
+        if seen.starts_with(b"ECHO ") && seen.ends_with(b"\n") {
+            let _ = stream.write_all(&seen[5..]);
+            let mut rest = [0u8; 65536];
+            while let Ok(n) = stream.read(&mut rest) {
+                if n == 0 || stream.write_all(&rest[..n]).is_err() {
+                    return;
+                }
+            }
+            return;
+        }
+        if seen.ends_with(b"\r\n\r\n") {
+            break;
+        }
+        if seen.len() > 65536 {
+            return;
+        }
+    }
+    heads
+        .lock()
+        .unwrap()
+        .push(String::from_utf8_lossy(&seen).into_owned());
+    let _ = stream.write_all(
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{SERVED}",
+            SERVED.len()
+        )
+        .as_bytes(),
+    );
+}
+
+// ── The lab ────────────────────────────────────────────────────────────────
+
+struct Lab {
+    world: World,
+    workspace: PathBuf,
+    egress_root: PathBuf,
+    server: Server,
+    resolver: Arc<ScriptedResolver>,
+    connector: Arc<MappedConnector>,
+    host: Arc<EgressHost>,
+}
+
+/// Each name the tests resolve, and what it answers.
+fn names(public: IpAddr) -> Vec<(&'static str, Vec<Vec<IpAddr>>)> {
+    let ip = |text: &str| text.parse::<IpAddr>().unwrap();
+    vec![
+        ("service.example.com", vec![vec![public]]),
+        ("service6.example.com", vec![vec![ip(PUBLIC6)]]),
+        ("loopback.example.com", vec![vec![ip("127.0.0.1")]]),
+        ("loopback6.example.com", vec![vec![ip("::1")]]),
+        ("unspecified.example.com", vec![vec![ip("0.0.0.0")]]),
+        ("metadata.example.com", vec![vec![ip("169.254.169.254")]]),
+        ("metadata6.example.com", vec![vec![ip("fd00:ec2::254")]]),
+        ("linklocal6.example.com", vec![vec![ip("fe80::1")]]),
+        ("private.example.com", vec![vec![ip("192.168.1.23")]]),
+        ("shared.example.com", vec![vec![ip("100.64.0.1")]]),
+        ("unique-local.example.com", vec![vec![ip("fc00::1")]]),
+        ("multicast.example.com", vec![vec![ip("224.0.0.1")]]),
+        ("broadcast.example.com", vec![vec![ip("255.255.255.255")]]),
+        ("reserved.example.com", vec![vec![ip("240.0.0.1")]]),
+        ("mapped.example.com", vec![vec![ip("::ffff:127.0.0.1")]]),
+        (
+            "mapped-metadata.example.com",
+            vec![vec![ip("::ffff:169.254.169.254")]],
+        ),
+        ("mixed.example.com", vec![vec![public, ip("10.0.0.1")]]),
+        (
+            "rebind.example.com",
+            vec![vec![public], vec![ip("127.0.0.1")]],
+        ),
+    ]
+}
+
+impl Lab {
+    fn new() -> Self {
+        Self::with_limits(LIMITS)
+    }
+
+    fn with_limits(limits: EgressLimits) -> Self {
+        let world = World::new();
+        let workspace = world.dir.path().join("workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let egress_root = world.dir.path().join("run/egress");
+        let server = Server::start();
+        let mut resolver = ScriptedResolver::new();
+        for (name, answers) in names(PUBLIC.parse().unwrap()) {
+            resolver = resolver.answering(name, answers);
+        }
+        let resolver = Arc::new(resolver);
+        let local = SocketAddr::from(([127, 0, 0, 1], server.port));
+        let connector = Arc::new(
+            MappedConnector::new()
+                .standing(SocketAddr::new(PUBLIC.parse().unwrap(), server.port), local)
+                .standing(
+                    SocketAddr::new(PUBLIC6.parse().unwrap(), server.port),
+                    local,
+                ),
+        );
+        let host = Arc::new(EgressHost::with_seam(
+            &egress_root,
+            test_forwarder(),
+            Arc::clone(&resolver) as _,
+            Arc::clone(&connector) as _,
+            limits,
+        ));
+        Self {
+            world,
+            workspace,
+            egress_root,
+            server,
+            resolver,
+            connector,
+            host,
+        }
+    }
+
+    fn port(&self) -> u16 {
+        self.server.port
+    }
+
+    /// Every destination the cases grant: each test name below
+    /// `example.com`, the public address's range, and ranges of five
+    /// refused classes, all on the server's port.
+    fn destinations(&self) -> Vec<String> {
+        let p = self.port();
+        vec![
+            format!("*.example.com:{p}"),
+            format!("93.184.215.0/24:{p}"),
+            format!("127.0.0.0/8:{p}"),
+            format!("169.254.0.0/16:{p}"),
+            format!("[fd00::/8]:{p}"),
+            format!("10.0.0.0/8:{p}"),
+            format!("[::1]:{p}"),
+        ]
+    }
+
+    fn broker(&self) -> Arc<PolicyBroker> {
+        Arc::new(PolicyBroker::new(
+            self.world.db.clone(),
+            self.world.writer.clone(),
+            self.world.clock.clone(),
+            [
+                "process.exec",
+                "process.spawn_background",
+                "process.signal",
+                "filesystem.read",
+            ]
+            .iter()
+            .map(|c| self.world.host_grant(c))
+            .collect(),
+            SupportedCapabilities::this_build(),
+        ))
+    }
+
+    fn supervisor(&self, egress: bool) -> Arc<ProcessSupervisor> {
+        let supervisor = ProcessSupervisor::new(
+            Arc::new(bubblewrap()) as Arc<dyn SandboxBackend>,
+            self.world.writer.clone(),
+            self.world.clock.clone(),
+            Arc::new(
+                oath_store::artifact::LocalCasArtifactStore::open(
+                    self.world.dir.path().join("artifacts"),
+                    self.world.db.clone(),
+                    self.world.clock.clone(),
+                )
+                .unwrap(),
+            ),
+        );
+        Arc::new(if egress {
+            supervisor.with_egress(Arc::clone(&self.host))
+        } else {
+            supervisor
+        })
+    }
+
+    fn process(&self, egress: bool) -> LocalProcess {
+        LocalProcess::new(
+            WorkspaceRoot::open(&self.workspace).unwrap(),
+            self.broker(),
+            self.supervisor(egress),
+        )
+    }
+
+    fn operation(&self, kind: &str) -> OperationBinding {
+        let operation_id: OperationId = self.world.ids.next_id();
+        let w = &self.world;
+        let requested = w
+            .writer
+            .commit(
+                NewEvent::builder(
+                    StreamRef::operation(operation_id),
+                    w.now(),
+                    DomainEvent::ToolCallRequested(oath_core::event::ToolCallRequested {
+                        operation_id,
+                        tool_name: kind.into(),
+                        arguments: oath_core::event::ContentRef::inline("{}").unwrap(),
+                    }),
+                )
+                .principal(w.principal_id)
+                .build(),
+                vec![StateMutation::InsertOperation(Box::new(
+                    oath_core::operation::Operation {
+                        id: operation_id,
+                        kind: kind.into(),
+                        principal_id: w.principal_id,
+                        agent_id: Some(w.agent_id),
+                        task_id: Some(w.task_id),
+                        status: oath_core::operation::OperationStatus::Requested,
+                        idempotency_key: None,
+                        recovery_strategy: oath_core::operation::RecoveryStrategy::JournalReconcile,
+                        input_ref: None,
+                        output_ref: None,
+                        requested_at: w.now(),
+                        started_at: None,
+                        dispatched_at: None,
+                        finished_at: None,
+                        error: None,
+                        resolution: None,
+                        resolved_by: None,
+                        resolved_at: None,
+                    },
+                ))],
+            )
+            .unwrap();
+        OperationBinding {
+            operation_id,
+            requested_by: requested.id,
+        }
+    }
+
+    fn context(&self, operation: OperationBinding) -> CapabilityContext {
+        CapabilityContext {
+            principal_id: self.world.principal_id,
+            agent_id: self.world.agent_id,
+            task_id: self.world.task_id,
+            session_id: self.world.session_id,
+            workspace_id: self.world.workspace_id,
+            operation: Some(operation),
+        }
+    }
+
+    /// The person's standing answer for the session over `destinations`,
+    /// which waives the built-in rule's question.
+    fn allow_network(&self, destinations: &[String]) {
+        let mut request = self.world.request("network.connect");
+        request.resource_scope = ResourceScope::Network {
+            destinations: destinations.iter().map(|d| d.parse().unwrap()).collect(),
+        };
+        let desk = ApprovalDesk::new(
+            self.world.db.clone(),
+            self.world.writer.clone(),
+            self.world.clock.clone() as Arc<dyn oath_core::time::Clock>,
+        );
+        let raised = desk
+            .raise(
+                &request,
+                Some(self.operation("exec").operation_id),
+                "a process asks for network",
+                ApprovalRisk::Unknown,
+            )
+            .unwrap();
+        assert!(matches!(
+            desk.resolve(
+                raised.id,
+                ApprovalResolution::AllowedSession,
+                self.world.principal_id
+            )
+            .unwrap(),
+            ApprovalOutcome::Granted { .. }
+        ));
+    }
+
+    /// Run `argv` as an `exec` granted `destinations`, through this lab's
+    /// gateway when `egress`.
+    fn exec(&self, argv: &[&str], destinations: &[String], egress: bool) -> ExecOutcome {
+        let process = self.process(egress);
+        let operation = self.operation("exec");
+        let request = ExecRequest {
+            argv: argv.iter().map(|s| (*s).to_owned()).collect(),
+            cwd: None,
+            timeout_ms: Some(60_000),
+            elevation: network(destinations),
+        };
+        runtime()
+            .block_on(async {
+                let authorization =
+                    process.authorize_exec(&self.context(operation), &request.elevation)?;
+                process
+                    .exec_authorized(authorization, &request, None, &mut Unjournaled)
+                    .await
+            })
+            .unwrap()
+    }
+
+    /// Run the probe with `actions`, granted every destination, and return
+    /// what each action found.
+    fn probe(&self, actions: &serde_json::Value) -> Vec<serde_json::Value> {
+        let destinations = self.destinations();
+        self.allow_network(&destinations);
+        let outcome = self.exec(
+            &["/usr/bin/python3", "-c", PROBE, &actions.to_string()],
+            &destinations,
+            true,
+        );
+        assert!(
+            outcome.succeeded(),
+            "{}\n{}\n{}",
+            outcome.summary,
+            text(&outcome.stdout),
+            text(&outcome.stderr)
+        );
+        let out = text(&outcome.stdout);
+        let line = out
+            .lines()
+            .find_map(|l| l.strip_prefix("probe="))
+            .unwrap_or_else(|| panic!("{out}\n{}", text(&outcome.stderr)));
+        serde_json::from_str(line).unwrap()
+    }
+
+    fn events(&self) -> Vec<EventEnvelope> {
+        SqliteEventStore::from_writer(&self.world.writer)
+            .read(&EventQuery::after(GlobalSeq::new(0)))
+            .unwrap()
+    }
+
+    fn used(&self) -> Vec<EgressUsed> {
+        self.events()
+            .into_iter()
+            .filter_map(|e| match e.payload {
+                DomainEvent::EgressUsed(used) => Some(used),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn denied(&self) -> Vec<EgressDenied> {
+        self.events()
+            .into_iter()
+            .filter_map(|e| match e.payload {
+                DomainEvent::EgressDenied(denied) => Some(denied),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Every socket left under the egress root.
+    fn sockets(&self) -> Vec<PathBuf> {
+        let mut out = Vec::new();
+        let Ok(hosts) = std::fs::read_dir(&self.egress_root) else {
+            return out;
+        };
+        for host in hosts.flatten() {
+            if let Ok(entries) = std::fs::read_dir(host.path()) {
+                out.extend(entries.flatten().map(|e| e.path()));
+            }
+        }
+        out
+    }
+}
+
+fn network(destinations: &[String]) -> ProcessElevation {
+    if destinations.is_empty() {
+        return ProcessElevation::default();
+    }
+    ProcessElevation {
+        grants: vec![ProcessGrantRequest {
+            capability: "network.connect".into(),
+            destinations: destinations.to_vec(),
+        }],
+        env_refs: BTreeMap::new(),
+    }
+}
+
+fn bubblewrap() -> BubblewrapBackend {
+    let backend = BubblewrapBackend::locate();
+    if let Err(refusal) = runtime().block_on(backend.probe()) {
+        panic!(
+            "this host cannot build the sandbox these tests exercise ({:?}: {})",
+            refusal.reason, refusal.detail
+        );
+    }
+    backend
+}
+
+fn runtime() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+}
+
+fn text(payload: &ResultPayload) -> String {
+    match payload {
+        ResultPayload::Inline { text } => text.clone(),
+        other => panic!("expected an inline result, got {other:?}"),
+    }
+}
+
+/// The probe every case runs inside: each action in turn, its findings
+/// printed as one JSON line.
+const PROBE: &str = r#"
+import json, os, socket, sys, time, urllib.request
+
+def status_of(s):
+    head = b''
+    while b'\r\n\r\n' not in head:
+        chunk = s.recv(1)
+        if not chunk:
+            break
+        head += chunk
+    parts = head.split(b' ')
+    return parts[1].decode() if len(parts) > 1 else 'closed'
+
+def proxy():
+    return socket.create_connection(('127.0.0.1', 3128), timeout=20)
+
+def run(action):
+    op = action['op']
+    try:
+        if op == 'connect':
+            s = proxy()
+            s.sendall(('CONNECT %s:%d HTTP/1.1\r\nHost: %s:%d\r\n\r\n'
+                       % (action['host'], action['port'], action['host'], action['port'])).encode())
+            status = status_of(s)
+            reply = ''
+            if status == '200' and 'payload' in action:
+                # Given reversed, so the bytes sent are on no command line,
+                # which the process's record names.
+                s.sendall(b'ECHO ' + action['payload'][::-1].encode() + b'\n')
+                data = b''
+                while not data.endswith(b'\n'):
+                    c = s.recv(4096)
+                    if not c:
+                        break
+                    data += c
+                reply = data.decode()
+            if action.get('hold'):
+                return {'status': status, 'socket': s}
+            s.close()
+            return {'status': status, 'reply': reply}
+        if op == 'get':
+            with urllib.request.urlopen(action['url'], timeout=20) as r:
+                return {'status': str(r.status), 'body': r.read().decode()}
+        if op == 'raw':
+            s = proxy()
+            sent = action['bytes'] + 'a' * action.get('fill', 0)
+            if action.get('fill'):
+                sent += '\r\n\r\n'
+            s.sendall(sent.encode('latin-1'))
+            if action.get('shut'):
+                s.shutdown(socket.SHUT_WR)
+            return {'status': status_of(s)}
+        if op == 'direct':
+            family = socket.AF_INET6 if ':' in action['host'] else socket.AF_INET
+            s = socket.socket(family, socket.SOCK_STREAM)
+            s.settimeout(5)
+            s.connect((action['host'], action['port']))
+            s.close()
+            return {'status': 'connected'}
+        if op == 'udp':
+            s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            s.sendto(b'x', (action['host'], action['port']))
+            return {'status': 'sent'}
+        if op == 'resolve':
+            return {'status': 'resolved', 'addresses': [a[4][0] for a in socket.getaddrinfo(action['name'], 80)]}
+        if op == 'env':
+            return {'status': 'ok', 'env': dict(os.environ)}
+        if op == 'exists':
+            return {'status': str(os.path.exists(action['path']))}
+        if op == 'sleep':
+            time.sleep(action['seconds'])
+            return {'status': 'slept'}
+    except Exception as e:
+        return {'status': 'error', 'error': type(e).__name__, 'errno': getattr(e, 'errno', None)}
+    return {'status': 'unknown'}
+
+held = []
+out = []
+for action in json.loads(sys.argv[1]):
+    if action['op'] == 'release':
+        for s in held:
+            s.close()
+        held = []
+        out.append({'status': 'released'})
+        continue
+    found = run(action)
+    if 'socket' in found:
+        held.append(found.pop('socket'))
+    out.append(found)
+print('probe=' + json.dumps(out))
+"#;
+
+/// `text` reversed, as the probe is given a payload.
+fn reversed(text: &str) -> String {
+    text.chars().rev().collect()
+}
+
+fn statuses(found: &[serde_json::Value]) -> Vec<String> {
+    found
+        .iter()
+        .map(|f| f["status"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+/// The JSON of every event recorded, to search for what must never be in
+/// one.
+fn recorded(lab: &Lab) -> String {
+    lab.events()
+        .iter()
+        .map(|e| serde_json::to_string(&e.payload).unwrap())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+// ── Reaching a destination ─────────────────────────────────────────────────
+
+// A process granted `network.connect` to a destination reaches it through the
+// gateway, by `CONNECT` and by a plain HTTP request in absolute form, which a
+// tool reaches through the proxy variables alone; the gateway resolved the
+// name, connected only to the address it checked, sent the server its own
+// `Host` and `Connection: close`, and recorded one `egress.used` with the
+// connections and the bytes each way, and no body.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_process_granted_a_destination_reaches_it_through_the_gateway_and_its_use_is_recorded() {
+    let lab = Lab::new();
+    let p = lab.port();
+    let found = lab.probe(&serde_json::json!([
+        {"op": "connect", "host": "service.example.com", "port": p, "payload": reversed(PAYLOAD)},
+        {"op": "get", "url": format!("http://service.example.com:{p}/a/path?q=1")},
+        {"op": "connect", "host": "service6.example.com", "port": p, "payload": "xis"},
+    ]));
+    assert_eq!(found[0]["status"], "200");
+    assert_eq!(found[0]["reply"], format!("{PAYLOAD}\n"));
+    assert_eq!(found[1]["status"], "200", "{found:?}");
+    assert_eq!(found[1]["body"], SERVED);
+    assert_eq!(found[2]["reply"], "six\n");
+
+    let heads = lab.server.heads.lock().unwrap().clone();
+    assert_eq!(heads.len(), 1, "{heads:?}");
+    let head = &heads[0];
+    assert!(head.starts_with("GET /a/path?q=1 HTTP/1.1\r\n"), "{head}");
+    assert!(
+        head.contains(&format!("Host: service.example.com:{p}\r\n")),
+        "{head}"
+    );
+    assert!(head.contains("Connection: close\r\n"), "{head}");
+    assert!(!head.to_ascii_lowercase().contains("proxy-"), "{head}");
+
+    assert_eq!(
+        lab.resolver.asked(),
+        [
+            "service.example.com",
+            "service.example.com",
+            "service6.example.com"
+        ]
+    );
+    let public = SocketAddr::new(PUBLIC.parse().unwrap(), p);
+    let public6 = SocketAddr::new(PUBLIC6.parse().unwrap(), p);
+    assert_eq!(lab.connector.asked(), [public, public, public6]);
+
+    let used = lab.used();
+    assert_eq!(used.len(), 2, "{used:?}");
+    let service = used
+        .iter()
+        .find(|u| u.host == "service.example.com")
+        .unwrap();
+    assert_eq!(service.port, p);
+    assert_eq!(service.connections, 2);
+    // The tunnel's echo line, and the forwarded head; back, the echo and
+    // the whole response.
+    let echoed = format!("ECHO {PAYLOAD}\n").len() as u64;
+    assert!(service.bytes_sent > echoed, "{service:?}");
+    let response = format!(
+        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{SERVED}",
+        SERVED.len()
+    );
+    assert_eq!(
+        service.bytes_received,
+        (PAYLOAD.len() + 1 + response.len()) as u64
+    );
+    assert!(service.binding_id.is_none());
+    assert!(lab.denied().is_empty(), "{:?}", lab.denied());
+    // Never a body, sent or received.
+    let all = recorded(&lab);
+    for body in [PAYLOAD, SERVED] {
+        assert!(!all.contains(body), "{body} recorded");
+    }
+    // Before its end, and on its operation's stream.
+    let events = lab.events();
+    let used_at = events
+        .iter()
+        .position(|e| matches!(e.payload, DomainEvent::EgressUsed(_)))
+        .unwrap();
+    let ended_at = events
+        .iter()
+        .position(|e| matches!(e.payload, DomainEvent::ProcessEnded(_)))
+        .unwrap();
+    assert!(used_at < ended_at);
+    assert_eq!(events[used_at].stream, events[ended_at].stream);
+}
+
+// ── Refusals ───────────────────────────────────────────────────────────────
+
+// Another host, a port not granted, and every refused address class, named by a
+// name that resolves to it, by a literal a range covers, or in its IPv4-mapped
+// form, are each refused and recorded with their reason, and the server never
+// hears of them. A name not granted is never resolved, and an address refused
+// is never dialled.
+#[cfg(target_os = "linux")]
+#[test]
+fn another_host_another_port_and_every_refused_address_class_are_refused_and_recorded() {
+    let lab = Lab::new();
+    let p = lab.port();
+    let refused_names = [
+        "loopback.example.com",
+        "loopback6.example.com",
+        "unspecified.example.com",
+        "metadata.example.com",
+        "metadata6.example.com",
+        "linklocal6.example.com",
+        "private.example.com",
+        "shared.example.com",
+        "unique-local.example.com",
+        "multicast.example.com",
+        "broadcast.example.com",
+        "reserved.example.com",
+        "mapped.example.com",
+        "mapped-metadata.example.com",
+        "mixed.example.com",
+    ];
+    let mut actions = vec![
+        serde_json::json!({"op": "connect", "host": "other.test", "port": p}),
+        serde_json::json!({"op": "connect", "host": "service.example.com", "port": p + 1}),
+        serde_json::json!({"op": "connect", "host": "example.com", "port": p}),
+        serde_json::json!({"op": "connect", "host": "nowhere.example.com", "port": p}),
+    ];
+    for name in refused_names {
+        actions.push(serde_json::json!({"op": "connect", "host": name, "port": p}));
+    }
+    for literal in [
+        "127.0.0.1",
+        "169.254.169.254",
+        "10.1.2.3",
+        "[fd00:ec2::254]",
+        "[::ffff:127.0.0.1]",
+        "[::1]",
+    ] {
+        actions.push(serde_json::json!({"op": "connect", "host": literal, "port": p}));
+    }
+    // A literal public address its range covers is reached.
+    actions.push(serde_json::json!({"op": "connect", "host": PUBLIC, "port": p, "payload": "til"}));
+    let found = lab.probe(&serde_json::Value::Array(actions));
+    let statuses = statuses(&found);
+    assert_eq!(&statuses[..2], ["403", "403"], "{found:?}");
+    assert_eq!(statuses[2], "403", "a suffix does not cover its own domain");
+    assert_eq!(statuses[3], "502", "not resolved");
+    for (i, name) in refused_names.iter().enumerate() {
+        assert_eq!(statuses[4 + i], "403", "{name}: {found:?}");
+    }
+    for status in &statuses[4 + refused_names.len()..statuses.len() - 1] {
+        assert_eq!(status, "403", "{found:?}");
+    }
+    assert_eq!(found.last().unwrap()["reply"], "lit\n");
+    assert_eq!(lab.server.connections(), 1, "only the granted literal");
+
+    let denied = lab.denied();
+    let reason = |host: &str, port: u16| {
+        denied
+            .iter()
+            .find(|d| d.host == host && d.port == port)
+            .unwrap_or_else(|| panic!("{host}:{port} not recorded: {denied:?}"))
+    };
+    assert_eq!(
+        reason("other.test", p).reason,
+        EgressDenialReason::NotGranted
+    );
+    assert_eq!(
+        reason("service.example.com", p + 1).reason,
+        EgressDenialReason::NotGranted
+    );
+    assert_eq!(
+        reason("nowhere.example.com", p).reason,
+        EgressDenialReason::NotResolved
+    );
+    for name in refused_names {
+        let denial = reason(name, p);
+        assert_eq!(denial.reason, EgressDenialReason::AddressRefused, "{name}");
+        let address = denial.address.expect("the refused address");
+        assert!(
+            oath_execution::egress::address::refused(address).is_some(),
+            "{name}: {address}"
+        );
+        assert_eq!(denial.refusals, 1);
+    }
+    assert_eq!(
+        reason("mixed.example.com", p).address,
+        Some("10.0.0.1".parse().unwrap()),
+        "one refused address refuses the name"
+    );
+    for literal in [
+        "127.0.0.1",
+        "169.254.169.254",
+        "10.1.2.3",
+        "fd00:ec2::254",
+        "::1",
+    ] {
+        assert_eq!(
+            reason(literal, p).reason,
+            EgressDenialReason::AddressRefused,
+            "{literal}"
+        );
+    }
+    // A mapped literal cannot be granted, whatever range is.
+    assert_eq!(
+        reason("::ffff:127.0.0.1", p).reason,
+        EgressDenialReason::NotGranted
+    );
+    let asked = lab.resolver.asked();
+    assert!(
+        !asked
+            .iter()
+            .any(|n| n == "other.test" || n == "example.com"),
+        "{asked:?}"
+    );
+    let public = SocketAddr::new(PUBLIC.parse().unwrap(), p);
+    assert_eq!(
+        lab.connector.asked(),
+        [public],
+        "only what passed was dialled"
+    );
+    // Each refused destination's process: the one that ran.
+    let process_ids: std::collections::BTreeSet<_> = denied.iter().map(|d| d.process_id).collect();
+    assert_eq!(process_ids.len(), 1);
+}
+
+// The gateway connects to the address it checked and never resolves again,
+// which closes rebinding. A name that answers a public address and then a
+// loopback one reaches the server through the first, resolved once for its
+// connection; its next connection, resolved again, is refused for the loopback
+// address it then answers.
+#[cfg(target_os = "linux")]
+#[test]
+fn dns_rebinding_is_closed_by_connecting_to_the_address_checked() {
+    let lab = Lab::new();
+    let p = lab.port();
+    let found = lab.probe(&serde_json::json!([
+        {"op": "connect", "host": "rebind.example.com", "port": p, "payload": "tsrif"},
+        {"op": "connect", "host": "rebind.example.com", "port": p, "payload": "dnoces"},
+    ]));
+    assert_eq!(found[0]["reply"], "first\n");
+    assert_eq!(found[1]["status"], "403");
+    assert_eq!(
+        lab.resolver.asked(),
+        ["rebind.example.com", "rebind.example.com"]
+    );
+    assert_eq!(
+        lab.connector.asked(),
+        [SocketAddr::new(PUBLIC.parse().unwrap(), p)]
+    );
+    let denied = lab.denied();
+    assert_eq!(denied.len(), 1, "{denied:?}");
+    assert_eq!(denied[0].reason, EgressDenialReason::AddressRefused);
+    assert_eq!(denied[0].address, Some("127.0.0.1".parse().unwrap()));
+    assert_eq!(lab.server.connections(), 1);
+}
+
+// (adversarial): hostile requests from inside, through the forwarder, are
+// answered 400 and harm nothing: the gateway serves the next good one, and
+// records the protocol refusals once with the rest counted.
+#[cfg(target_os = "linux")]
+#[test]
+fn hostile_requests_from_inside_are_refused_and_the_gateway_goes_on() {
+    let lab = Lab::new();
+    let p = lab.port();
+    let found = lab.probe(&serde_json::json!([
+        {"op": "raw", "bytes": "GET / HTTP/1.1\r\nHost: x\r\n\r\n"},
+        {"op": "raw", "bytes": format!("CONNECT service.example.com:{p} HTTP/1.1\nX: y\n\n\r\n\r\n")},
+        {"op": "raw", "bytes": "\u{5}\u{1}\u{0}", "shut": true},
+        {"op": "raw", "bytes": format!("CONNECT service.example.com:{p} HTTP/1.1\r\nX: "), "fill": 20_000},
+        {"op": "raw", "bytes": format!("GET https://service.example.com:{p}/ HTTP/1.1\r\n\r\n")},
+        {"op": "connect", "host": "service.example.com", "port": p, "payload": "doog"},
+    ]));
+    assert_eq!(
+        statuses(&found),
+        ["400", "400", "closed", "400", "400", "200"],
+        "{found:?}"
+    );
+    assert_eq!(found[5]["reply"], "good\n");
+    let denied = lab.denied();
+    let protocol: Vec<_> = denied
+        .iter()
+        .filter(|d| d.reason == EgressDenialReason::ProtocolRefused)
+        .collect();
+    assert_eq!(
+        protocol.len(),
+        2,
+        "the first, and the rest when it ended: {denied:?}"
+    );
+    assert_eq!(protocol[0].refusals, 1);
+    assert_eq!(protocol[1].refusals, 3);
+    assert_eq!(lab.server.connections(), 1);
+}
+
+// A process's limits hold through its sandbox: with three new connections a
+// minute, its fourth is refused `LIMIT_REACHED`.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_processs_limits_hold_through_its_sandbox() {
+    let mut limits = LIMITS;
+    limits.per_minute = 3;
+    let lab = Lab::with_limits(limits);
+    let p = lab.port();
+    let connect = serde_json::json!({"op": "connect", "host": "service.example.com", "port": p});
+    let found = lab.probe(&serde_json::json!([
+        connect, connect, connect, connect, connect
+    ]));
+    assert_eq!(statuses(&found), ["200", "200", "200", "429", "429"]);
+    let denied = lab.denied();
+    assert_eq!(denied[0].reason, EgressDenialReason::LimitReached);
+    assert_eq!(
+        denied.last().unwrap().refusals,
+        1,
+        "the rest, counted: {denied:?}"
+    );
+    assert_eq!(lab.used()[0].connections, 3);
+}
+
+// The sandbox resolves nothing itself: no resolver configuration and no hosts
+// file are in it, and a lookup of the very name its gateway resolves fails
+// inside, asking the gateway's resolver nothing.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_sandbox_resolves_nothing_itself() {
+    let lab = Lab::new();
+    let found = lab.probe(&serde_json::json!([
+        {"op": "resolve", "name": "service.example.com"},
+        {"op": "resolve", "name": "example.com"},
+        {"op": "exists", "path": "/etc/resolv.conf"},
+        {"op": "exists", "path": "/etc/hosts"},
+        {"op": "exists", "path": "/etc/nsswitch.conf"},
+    ]));
+    assert_eq!(found[0]["status"], "error", "{found:?}");
+    assert_eq!(found[1]["status"], "error", "{found:?}");
+    assert_eq!(&statuses(&found)[2..], ["False", "False", "False"]);
+    assert!(lab.resolver.asked().is_empty());
+}
+
+// A granted process reaches nothing but through the proxy. Its network
+// namespace has loopback alone, so a direct connection to the server's address
+// and port is refused, to a public address has no route, and a datagram goes
+// nowhere; the server hears nothing.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_granted_process_reaches_nothing_but_through_the_proxy() {
+    let lab = Lab::new();
+    let p = lab.port();
+    let found = lab.probe(&serde_json::json!([
+        {"op": "direct", "host": "127.0.0.1", "port": p},
+        {"op": "direct", "host": PUBLIC, "port": p},
+        {"op": "direct", "host": PUBLIC, "port": 443},
+        {"op": "direct", "host": "169.254.169.254", "port": 80},
+        {"op": "direct", "host": PUBLIC6, "port": 443},
+        {"op": "udp", "host": "8.8.8.8", "port": 53},
+    ]));
+    for (i, finding) in found.iter().enumerate() {
+        assert_eq!(finding["status"], "error", "{i}: {found:?}");
+    }
+    assert_eq!(found[0]["error"], "ConnectionRefusedError");
+    assert_eq!(found[1]["errno"], 101, "ENETUNREACH: {found:?}");
+    assert_eq!(found[5]["errno"], 101, "ENETUNREACH: {found:?}");
+    assert_eq!(lab.server.connections(), 0);
+    assert!(lab.connector.asked().is_empty());
+}
+
+// A process granted nothing has no network, as before: no gateway is made for
+// it, no proxy listens inside, no socket or forwarder is bound, no proxy
+// variable is set, and its spec is `OFF` with none of the gateway's mounts.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_process_granted_nothing_has_no_network_as_before() {
+    let lab = Lab::new();
+    let actions = serde_json::json!([
+        {"op": "direct", "host": "127.0.0.1", "port": 3128},
+        {"op": "exists", "path": "/run/oath/egress.sock"},
+        {"op": "exists", "path": "/opt/oath/bin/oath"},
+        {"op": "env"},
+    ]);
+    let outcome = lab.exec(
+        &["/usr/bin/python3", "-c", PROBE, &actions.to_string()],
+        &[],
+        true,
+    );
+    assert!(outcome.succeeded(), "{}", outcome.summary);
+    let out = text(&outcome.stdout);
+    let found: Vec<serde_json::Value> =
+        serde_json::from_str(out.lines().find_map(|l| l.strip_prefix("probe=")).unwrap()).unwrap();
+    assert_eq!(found[0]["error"], "ConnectionRefusedError");
+    assert_eq!(found[1]["status"], "False");
+    assert_eq!(found[2]["status"], "False");
+    let env = found[3]["env"].as_object().unwrap();
+    for name in [
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "http_proxy",
+        "https_proxy",
+        "NO_PROXY",
+    ] {
+        assert!(!env.contains_key(name), "{name}");
+    }
+    assert!(lab.sockets().is_empty());
+    let reader = lab.world.db.reader().unwrap();
+    let started = lab
+        .events()
+        .into_iter()
+        .find_map(|e| match e.payload {
+            DomainEvent::ProcessStarted(started) => Some(started),
+            _ => None,
+        })
+        .unwrap();
+    let sandbox = oath_store::repository::sandbox::get(&reader, started.sandbox_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(sandbox.spec.network, NetworkPolicy::Off);
+    assert!(!sandbox.spec.mounts.iter().any(|m| matches!(
+        m.source,
+        MountSource::EgressSocket | MountSource::HostBinary | MountSource::CertificateBundle
+    )));
+}
+
+// Row: a process granted network on a host that runs no gateway is refused its
+// sandbox, `RESTRICTION_UNAVAILABLE`, recorded, and nothing runs.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_host_that_runs_no_gateway_refuses_a_process_granted_network() {
+    let lab = Lab::new();
+    let destinations = lab.destinations();
+    lab.allow_network(&destinations);
+    let process = lab.process(false);
+    let operation = lab.operation("exec");
+    let request = ExecRequest {
+        argv: vec!["touch".into(), "/workspace/ran".into()],
+        cwd: None,
+        timeout_ms: Some(20_000),
+        elevation: network(&destinations),
+    };
+    let refused = runtime()
+        .block_on(async {
+            let authorization =
+                process.authorize_exec(&lab.context(operation), &request.elevation)?;
+            process
+                .exec_authorized(authorization, &request, None, &mut Unjournaled)
+                .await
+        })
+        .unwrap_err();
+    assert!(
+        matches!(
+            refused,
+            oath_execution::CapabilityError::SandboxDenied {
+                reason: oath_core::sandbox::SandboxDenialReason::RestrictionUnavailable
+            }
+        ),
+        "{refused:?}"
+    );
+    assert!(!lab.workspace.join("ran").exists());
+    assert!(
+        lab.events()
+            .iter()
+            .any(|e| matches!(&e.payload, DomainEvent::SandboxDenied(d)
+        if d.operation_id == Some(operation.operation_id)))
+    );
+}
+
+// A forwarder that cannot start inside the sandbox refuses it at the
+// preflight's trial, `RESTRICTION_UNAVAILABLE`, recorded, with nothing run and
+// no socket left behind.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_forwarder_that_cannot_start_refuses_the_sandbox() {
+    let mut lab = Lab::new();
+    lab.host = Arc::new(EgressHost::with_seam(
+        &lab.egress_root,
+        Forwarder::new("/usr/bin/false", Vec::new()),
+        Arc::clone(&lab.resolver) as _,
+        Arc::clone(&lab.connector) as _,
+        LIMITS,
+    ));
+    let destinations = lab.destinations();
+    lab.allow_network(&destinations);
+    let process = lab.process(true);
+    let operation = lab.operation("exec");
+    let request = ExecRequest {
+        argv: vec!["touch".into(), "/workspace/ran".into()],
+        cwd: None,
+        timeout_ms: Some(20_000),
+        elevation: network(&destinations),
+    };
+    let refused = runtime()
+        .block_on(async {
+            let authorization =
+                process.authorize_exec(&lab.context(operation), &request.elevation)?;
+            process
+                .exec_authorized(authorization, &request, None, &mut Unjournaled)
+                .await
+        })
+        .unwrap_err();
+    assert!(
+        matches!(
+            refused,
+            oath_execution::CapabilityError::SandboxDenied {
+                reason: oath_core::sandbox::SandboxDenialReason::RestrictionUnavailable
+            }
+        ),
+        "{refused:?}"
+    );
+    assert!(!lab.workspace.join("ran").exists());
+    assert!(lab.sockets().is_empty());
+}
+
+// The proxy variables are constants of the backend, named in the spec, and a
+// sandbox with network gets the host's certificate roots read-only, where the
+// system keeps them.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_sandbox_with_network_has_the_proxy_variables_and_the_hosts_certificate_roots() {
+    let lab = Lab::new();
+    let layout = oath_execution::sandbox::SystemLayout::discover();
+    let mut actions = vec![serde_json::json!({"op": "env"})];
+    for certificates in layout.certificates() {
+        actions.push(serde_json::json!({"op": "exists", "path": certificates}));
+    }
+    let found = lab.probe(&serde_json::Value::Array(actions));
+    let env = found[0]["env"].as_object().unwrap();
+    for (name, value) in oath_execution::egress::PROXY_ENVIRONMENT {
+        assert_eq!(
+            env.get(*name).and_then(|v| v.as_str()),
+            Some(*value),
+            "{name}"
+        );
+    }
+    for finding in &found[1..] {
+        assert_eq!(finding["status"], "True", "{found:?}");
+    }
+    let reader = lab.world.db.reader().unwrap();
+    let started = lab
+        .events()
+        .into_iter()
+        .find_map(|e| match e.payload {
+            DomainEvent::ProcessStarted(started) => Some(started),
+            _ => None,
+        })
+        .unwrap();
+    let spec = oath_store::repository::sandbox::get(&reader, started.sandbox_id)
+        .unwrap()
+        .unwrap()
+        .spec;
+    assert!(
+        matches!(spec.network, NetworkPolicy::Gateway { ref destinations } if destinations.len() == 7)
+    );
+    for (name, _) in oath_execution::egress::PROXY_ENVIRONMENT {
+        assert!(spec.environment.iter().any(|n| n == name), "{name}");
+    }
+    let bundles: Vec<&str> = spec
+        .mounts
+        .iter()
+        .filter(|m| m.source == MountSource::CertificateBundle)
+        .map(|m| m.target.as_str())
+        .collect();
+    assert_eq!(bundles, layout.certificates());
+    assert!(
+        spec.mounts
+            .iter()
+            .all(|m| m.host_path.is_none() || m.source == MountSource::HostSystem)
+    );
+}
+
+// ── Lifecycle ──────────────────────────────────────────────────────────────
+
+/// The pids in a cgroup's `cgroup.procs`.
+fn procs(cgroup: &Path) -> Vec<u32> {
+    std::fs::read_to_string(cgroup.join("cgroup.procs"))
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|l| l.parse().ok())
+        .collect()
+}
+
+fn cmdline(pid: u32) -> String {
+    std::fs::read(format!("/proc/{pid}/cmdline"))
+        .map(|b| String::from_utf8_lossy(&b).replace('\0', " "))
+        .unwrap_or_default()
+}
+
+// The forwarder starts inside, before the command, under the same filter and in
+// the same cgroup; a signal the person sends still reaches the command, not the
+// forwarder beside it; and when the process ends, its gateway and its socket
+// are gone.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_forwarder_runs_filtered_in_the_sandboxs_cgroup_and_the_gateway_ends_with_the_process() {
+    use oath_execution::capability::process::ControlOutcome;
+    let lab = Lab::new();
+    let destinations = lab.destinations();
+    lab.allow_network(&destinations);
+    let process = lab.process(true);
+    let script = format!(
+        "import signal, socket, sys, time\n\
+         signal.signal(signal.SIGTERM, lambda *a: sys.exit(7))\n\
+         s = socket.create_connection(('127.0.0.1', 3128))\n\
+         s.sendall(b'CONNECT service.example.com:{} HTTP/1.1\\r\\n\\r\\n')\n\
+         head = b''\n\
+         while not head.endswith(b'\\r\\n\\r\\n'):\n    head += s.recv(1)\n\
+         s.sendall(b'ECHO held\\n')\n\
+         print('ready', s.recv(64).decode().strip(), flush=True)\n\
+         s.close()\n\
+         while True:\n    time.sleep(0.05)\n",
+        lab.port()
+    );
+    let control = |control: ProcessControl| {
+        let process = &process;
+        let context = lab.context(lab.operation("process.control"));
+        async move {
+            let authorization = process.authorize_control(&context, &control).unwrap();
+            process
+                .control_authorized(authorization, &control, &mut Unjournaled)
+                .await
+                .unwrap()
+        }
+    };
+    runtime().block_on(async {
+        let operation = lab.operation("process.start");
+        let request = StartRequest {
+            argv: vec!["/usr/bin/python3".into(), "-c".into(), script.clone()],
+            cwd: None,
+            elevation: network(&destinations),
+        };
+        let authorization = process
+            .authorize_start(&lab.context(operation), &request.elevation)
+            .unwrap();
+        let process_id = process
+            .start_authorized(authorization, &request, &mut Unjournaled)
+            .await
+            .unwrap()
+            .process_id;
+        // Ready: the command printed, so its forwarder had said it was
+        // listening before it started.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+        loop {
+            let read = control(ProcessControl::Read {
+                process_id,
+                stdout_from: 0,
+                stderr_from: 0,
+                max_bytes: None,
+            })
+            .await;
+            let ControlOutcome::Read { stdout, .. } = read else {
+                panic!("{read:?}");
+            };
+            if stdout.text.contains("ready held") {
+                break;
+            }
+            assert!(tokio::time::Instant::now() < deadline, "never ready");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let sockets = lab.sockets();
+        assert_eq!(sockets.len(), 1, "{sockets:?}");
+        assert!(sockets[0].ends_with(format!("{process_id}.sock")));
+        use std::os::unix::fs::PermissionsExt as _;
+        assert_eq!(
+            std::fs::metadata(&sockets[0]).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(
+            std::fs::metadata(sockets[0].parent().unwrap())
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+        let subtree = oath_execution::sandbox::cgroup::HostSubtree::host().unwrap();
+        let cgroups: Vec<PathBuf> = std::fs::read_dir(subtree.path())
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                p.file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .starts_with("sandbox-")
+            })
+            .collect();
+        let (cgroup, server) = cgroups
+            .iter()
+            .find_map(|cgroup| {
+                procs(cgroup)
+                    .into_iter()
+                    .find(|pid| {
+                        let line = cmdline(*pid);
+                        line.starts_with(oath_execution::egress::FORWARDER_TARGET)
+                            && line.trim_end().ends_with(" serve")
+                    })
+                    .map(|pid| (cgroup.clone(), pid))
+            })
+            .expect("the forwarder's server runs in a sandbox's cgroup");
+        let status = std::fs::read_to_string(format!("/proc/{server}/status")).unwrap();
+        assert!(status.contains("Seccomp:\t2"), "{status}");
+        assert!(status.contains("Seccomp_filters:\t1"), "{status}");
+        // The command, by the person's signal, not the forwarder beside it.
+        let signalled = control(ProcessControl::Signal {
+            process_id,
+            signal: oath_execution::sandbox::ProcessSignal::Terminate,
+        })
+        .await;
+        assert!(
+            matches!(signalled, ControlOutcome::Signalled),
+            "{signalled:?}"
+        );
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+        let report = loop {
+            let ControlOutcome::Report(report) =
+                control(ProcessControl::Status { process_id }).await
+            else {
+                panic!("a report");
+            };
+            if report.status != oath_core::process::ProcessStatus::Running {
+                break report;
+            }
+            assert!(tokio::time::Instant::now() < deadline, "never ended");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        assert_eq!(
+            report.exit_code,
+            Some(7),
+            "the command's own handler ended it"
+        );
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+        while !lab.sockets().is_empty() || cgroup.exists() {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the gateway outlived its process"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(!Path::new(&format!("/proc/{server}")).exists());
+    });
+    // A held process's use, recorded before its end.
+    let used = lab.used();
+    assert_eq!(used.len(), 1, "{used:?}");
+    assert_eq!(used[0].connections, 1);
+    let events = lab.events();
+    let used_at = events
+        .iter()
+        .position(|e| matches!(e.payload, DomainEvent::EgressUsed(_)))
+        .unwrap();
+    let ended_at = events
+        .iter()
+        .position(|e| matches!(e.payload, DomainEvent::ProcessEnded(_)))
+        .unwrap();
+    assert!(used_at < ended_at);
+}
+
+// ── The gateway alone ──────────────────────────────────────────────────────
+
+/// A sink keeping what it is given.
+#[derive(Default)]
+struct Kept {
+    denied: Mutex<Vec<oath_execution::egress::EgressRefusal>>,
+    finished: Mutex<Vec<oath_execution::egress::EgressSummary>>,
+}
+
+impl oath_execution::egress::EgressSink for Kept {
+    fn denied(&self, refusal: &oath_execution::egress::EgressRefusal) {
+        self.denied.lock().unwrap().push(refusal.clone());
+    }
+    fn finished(&self, summary: &oath_execution::egress::EgressSummary) {
+        self.finished.lock().unwrap().push(summary.clone());
+    }
+}
+
+/// A gateway on its own, granted `*.example.com` and the public range on
+/// the lab's server's port, with `limits`, its socket spoken to directly.
+struct Alone {
+    lab: Lab,
+    kept: Arc<Kept>,
+    gateway: Option<oath_execution::egress::EgressGateway>,
+}
+
+impl Alone {
+    fn new(limits: EgressLimits) -> Self {
+        let lab = Lab::with_limits(limits);
+        let kept = Arc::new(Kept::default());
+        let p = lab.port();
+        let destinations = vec![
+            format!("*.example.com:{p}").parse().unwrap(),
+            format!("93.184.215.0/24:{p}").parse().unwrap(),
+        ];
+        let gateway = {
+            let _entered = RUNTIME.enter();
+            lab.host
+                .open(
+                    lab.world.ids.next_id(),
+                    destinations,
+                    lab.world.clock.clone(),
+                    Arc::clone(&kept) as _,
+                )
+                .unwrap()
+        };
+        Self {
+            lab,
+            kept,
+            gateway: Some(gateway),
+        }
+    }
+
+    fn connect(&self) -> std::os::unix::net::UnixStream {
+        let stream =
+            std::os::unix::net::UnixStream::connect(self.gateway.as_ref().unwrap().socket())
+                .unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(20)))
+            .unwrap();
+        stream
+    }
+
+    /// Send `bytes` on a new connection and read the status it is answered.
+    fn ask(&self, bytes: &[u8]) -> String {
+        let mut stream = self.connect();
+        stream.write_all(bytes).unwrap();
+        status_line(&mut stream)
+    }
+
+    fn tunnel(&self, payload: &str) -> (std::os::unix::net::UnixStream, String) {
+        let p = self.lab.port();
+        let mut stream = self.connect();
+        stream
+            .write_all(format!("CONNECT service.example.com:{p} HTTP/1.1\r\n\r\n").as_bytes())
+            .unwrap();
+        let status = status_line(&mut stream);
+        if status == "200" && !payload.is_empty() {
+            stream
+                .write_all(format!("ECHO {payload}\n").as_bytes())
+                .unwrap();
+        }
+        (stream, status)
+    }
+
+    fn finish(&mut self) -> oath_execution::egress::EgressSummary {
+        let gateway = self.gateway.take().unwrap();
+        RUNTIME.block_on(gateway.finish());
+        self.kept.finished.lock().unwrap().pop().unwrap()
+    }
+}
+
+/// The runtime every gateway on its own is served on, for as long as the
+/// test binary runs.
+static RUNTIME: std::sync::LazyLock<tokio::runtime::Runtime> = std::sync::LazyLock::new(|| {
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap()
+});
+
+fn status_line(stream: &mut std::os::unix::net::UnixStream) -> String {
+    let mut head = Vec::new();
+    let mut byte = [0u8; 1];
+    while !head.ends_with(b"\r\n\r\n") {
+        match stream.read(&mut byte) {
+            Ok(1) => head.push(byte[0]),
+            _ => break,
+        }
+    }
+    String::from_utf8_lossy(&head)
+        .split(' ')
+        .nth(1)
+        .unwrap_or("closed")
+        .to_owned()
+}
+
+fn read_line(stream: &mut std::os::unix::net::UnixStream) -> String {
+    let mut line = Vec::new();
+    let mut byte = [0u8; 1];
+    while !line.ends_with(b"\n") {
+        match stream.read(&mut byte) {
+            Ok(1) => line.push(byte[0]),
+            _ => break,
+        }
+    }
+    String::from_utf8_lossy(&line).into_owned()
+}
+
+fn small(change: impl FnOnce(&mut EgressLimits)) -> EgressLimits {
+    let mut limits = LIMITS;
+    change(&mut limits);
+    limits
+}
+
+// (adversarial): the gateway parses hostile input. Each malformed, oversized or
+// unserved request is answered 400 and closed, recorded once as
+// `PROTOCOL_REFUSED` with the rest counted, never with what it said; and the
+// gateway goes on serving a good request after.
+#[cfg(target_os = "linux")]
+#[test]
+fn malformed_or_oversized_requests_are_refused_without_harm() {
+    let mut alone = Alone::new(LIMITS);
+    let p = alone.lab.port();
+    let mut long = format!("CONNECT service.example.com:{p} HTTP/1.1\r\nX: ").into_bytes();
+    long.extend(std::iter::repeat_n(b'a', 64 * 1024));
+    long.extend_from_slice(b"\r\n\r\n");
+    let mut many = format!("CONNECT service.example.com:{p} HTTP/1.1\r\n").into_bytes();
+    for n in 0..200 {
+        many.extend_from_slice(format!("X{n}: y\r\n").as_bytes());
+    }
+    many.extend_from_slice(b"\r\n");
+    let hostile: Vec<Vec<u8>> = vec![
+        b"\x16\x03\x01\x02\x00\x01\x00\x01\xfc\x03\x03garbage-tls-hello\r\n\r\n".to_vec(),
+        b"GET / HTTP/1.1\r\nHost: service.example.com\r\n\r\n".to_vec(),
+        format!("GET https://service.example.com:{p}/ HTTP/1.1\r\n\r\n").into_bytes(),
+        format!("GET http://u:secret-in-uri@service.example.com:{p}/ HTTP/1.1\r\n\r\n")
+            .into_bytes(),
+        format!("CONNECT service.example.com:{p} HTTP/1.1\nHost: x\n\n\r\n\r\n").into_bytes(),
+        format!("CONNECT service.example.com:{p} HTTP/1.1\r\nX: a\0b\r\n\r\n").into_bytes(),
+        format!("CONNECT service.example.com:{p} HTTP/1.1\r\n folded\r\n\r\n").into_bytes(),
+        b"CONNECT service.example.com HTTP/1.1\r\n\r\n".to_vec(),
+        b"CONNECT service.example.com:99999 HTTP/1.1\r\n\r\n".to_vec(),
+        format!("SOCKS5 service.example.com:{p} HTTP/1.1\r\n\r\n").into_bytes(),
+        format!("GET http://service.example.com:{p}/ HTTP/1.1\r\nHost: a\r\nHost: b\r\n\r\n")
+            .into_bytes(),
+        many,
+        long,
+    ];
+    for bytes in &hostile {
+        assert_eq!(
+            alone.ask(bytes),
+            "400",
+            "{:?}",
+            String::from_utf8_lossy(&bytes[..bytes.len().min(80)])
+        );
+    }
+    // A head that never ends is refused once it passes its bound, not read
+    // on until its deadline.
+    let mut endless = alone.connect();
+    endless
+        .write_all(format!("CONNECT service.example.com:{p} HTTP/1.1\r\nX: ").as_bytes())
+        .unwrap();
+    endless.write_all(&[b'a'; 16 * 1024]).unwrap();
+    endless
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    assert_eq!(status_line(&mut endless), "400");
+    // A SOCKS greeting is no HTTP head: it is closed unanswered.
+    let mut socks = alone.connect();
+    socks.write_all(&[0x05, 0x01, 0x00]).unwrap();
+    socks.shutdown(std::net::Shutdown::Write).unwrap();
+    assert_eq!(status_line(&mut socks), "closed");
+    // Still serving.
+    let (mut good, status) = alone.tunnel("after");
+    assert_eq!(status, "200");
+    assert_eq!(read_line(&mut good), "after\n");
+    drop(good);
+    let summary = alone.finish();
+    let denied = alone.kept.denied.lock().unwrap().clone();
+    assert_eq!(denied.len(), 1, "{denied:?}");
+    assert_eq!(denied[0].reason, EgressDenialReason::ProtocolRefused);
+    assert_eq!((denied[0].host.as_str(), denied[0].port), ("", 0));
+    let rest: Vec<_> = summary
+        .refusals
+        .iter()
+        .filter(|r| r.reason == EgressDenialReason::ProtocolRefused)
+        .collect();
+    assert_eq!(rest.len(), 1);
+    assert_eq!(rest[0].refusals as usize, hostile.len());
+    let everything = format!("{denied:?}{summary:?}");
+    assert!(!everything.contains("secret-in-uri"));
+    assert_eq!(alone.lab.server.connections(), 1, "only the good request");
+}
+
+// Connections at once. With two allowed, a third is refused `LIMIT_REACHED`
+// while two are open, and taken once one closes.
+#[cfg(target_os = "linux")]
+#[test]
+fn connections_at_once_are_limited() {
+    let mut alone = Alone::new(small(|l| l.concurrent = 2));
+    let (mut first, a) = alone.tunnel("one");
+    let (_second, b) = alone.tunnel("two");
+    assert_eq!((a.as_str(), b.as_str()), ("200", "200"));
+    assert_eq!(read_line(&mut first), "one\n");
+    let (_, third) = alone.tunnel("three");
+    assert_eq!(third, "429");
+    drop(first);
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let (_, status) = alone.tunnel("");
+        if status == "200" {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "a slot was never freed"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let summary = alone.finish();
+    let denied = alone.kept.denied.lock().unwrap().clone();
+    assert_eq!(denied[0].reason, EgressDenialReason::LimitReached);
+    assert_eq!(denied[0].host, "service.example.com");
+    assert!(summary.used[0].connections >= 3);
+}
+
+// New connections a minute. With three allowed, a fourth is refused
+// `LIMIT_REACHED`, and every later one in the minute too, counted.
+#[cfg(target_os = "linux")]
+#[test]
+fn new_connections_a_minute_are_limited() {
+    let mut alone = Alone::new(small(|l| l.per_minute = 3));
+    for n in 0..3 {
+        let (mut stream, status) = alone.tunnel(&format!("n{n}"));
+        assert_eq!(status, "200");
+        assert_eq!(read_line(&mut stream), format!("n{n}\n"));
+    }
+    for _ in 0..3 {
+        assert_eq!(alone.tunnel("").1, "429");
+    }
+    let summary = alone.finish();
+    let denied = alone.kept.denied.lock().unwrap().clone();
+    assert_eq!(denied.len(), 1);
+    assert_eq!(denied[0].reason, EgressDenialReason::LimitReached);
+    assert_eq!(summary.refusals[0].refusals, 2, "the rest, counted");
+    assert_eq!(summary.used[0].connections, 3);
+}
+
+// Bytes each way. Past the process's bound a connection is cut, recorded
+// `LIMIT_REACHED`, and every later connection refused; what is recorded used
+// never passes the bound.
+#[cfg(target_os = "linux")]
+#[test]
+fn bytes_each_way_are_limited() {
+    let mut alone = Alone::new(small(|l| l.bytes_each_way = 64));
+    let (mut stream, status) = alone.tunnel("");
+    assert_eq!(status, "200");
+    stream.write_all(b"ECHO ").unwrap();
+    let _ = stream.write_all(&[b'x'; 200]);
+    let mut got = Vec::new();
+    let _ = stream.read_to_end(&mut got);
+    assert!(got.len() <= 64, "{}", got.len());
+    assert_eq!(alone.tunnel("").1, "429");
+    let summary = alone.finish();
+    let denied = alone.kept.denied.lock().unwrap().clone();
+    assert_eq!(denied[0].reason, EgressDenialReason::LimitReached);
+    assert!(summary.used[0].bytes_sent <= 64, "{summary:?}");
+}
+
+// Five minutes idle, here a fraction of a second. A tunnel that carries nothing
+// is closed by the gateway.
+#[cfg(target_os = "linux")]
+#[test]
+fn an_idle_connection_is_closed() {
+    let mut alone = Alone::new(small(|l| l.idle = Duration::from_millis(300)));
+    let (mut stream, status) = alone.tunnel("");
+    assert_eq!(status, "200");
+    let began = std::time::Instant::now();
+    let mut byte = [0u8; 1];
+    assert_eq!(stream.read(&mut byte).unwrap(), 0, "closed");
+    assert!(began.elapsed() < Duration::from_secs(10));
+    let summary = alone.finish();
+    assert_eq!(summary.used[0].connections, 1);
+    assert!(alone.kept.denied.lock().unwrap().is_empty());
+}
+
+// A process cannot hold the gateway's readers: connections waiting to be
+// read are bounded, the one past the bound refused at once, and a request
+// not sent within its deadline is refused `PROTOCOL_REFUSED`.
+#[cfg(target_os = "linux")]
+#[test]
+fn connections_that_say_nothing_are_bounded_and_timed_out() {
+    let mut alone = Alone::new(small(|l| {
+        l.pending = 2;
+        l.head_deadline = Duration::from_millis(500);
+    }));
+    let silent: Vec<_> = (0..2).map(|_| alone.connect()).collect();
+    std::thread::sleep(Duration::from_millis(100));
+    let mut third = alone.connect();
+    assert_eq!(status_line(&mut third), "429");
+    let mut slow = silent.into_iter().next().unwrap();
+    slow.write_all(b"CONNECT service.example.com:1").unwrap();
+    assert_eq!(status_line(&mut slow), "400");
+    let summary = alone.finish();
+    let denied = alone.kept.denied.lock().unwrap().clone();
+    let reasons: Vec<_> = denied.iter().map(|d| d.reason).collect();
+    assert!(
+        reasons.contains(&EgressDenialReason::LimitReached),
+        "{denied:?}"
+    );
+    assert!(
+        reasons.contains(&EgressDenialReason::ProtocolRefused),
+        "{denied:?}"
+    );
+    assert!(summary.used.is_empty());
+}
+
+// Audit: the first refusal of a destination is recorded at once, and the rest
+// counted and recorded once when the process ends; a gateway dropped
+// unfinished, as a host stopping drops it, still records, and removes its
+// socket.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_destinations_refusals_after_its_first_are_counted_and_a_dropped_gateway_still_records() {
+    let mut alone = Alone::new(LIMITS);
+    let p = alone.lab.port();
+    for _ in 0..4 {
+        assert_eq!(
+            alone.ask(format!("CONNECT other.test:{p} HTTP/1.1\r\n\r\n").as_bytes()),
+            "403"
+        );
+    }
+    let (mut stream, _) = alone.tunnel("kept");
+    assert_eq!(read_line(&mut stream), "kept\n");
+    assert_eq!(alone.kept.denied.lock().unwrap().len(), 1);
+    let socket = alone.gateway.as_ref().unwrap().socket().to_owned();
+    // Dropped, not finished.
+    drop(alone.gateway.take());
+    assert!(!socket.exists());
+    let summary = alone.kept.finished.lock().unwrap().pop().unwrap();
+    assert_eq!(summary.refusals.len(), 1);
+    assert_eq!(summary.refusals[0].refusals, 3);
+    assert_eq!(summary.refusals[0].host, "other.test");
+    assert_eq!(summary.used.len(), 1);
+    assert_eq!(summary.used[0].connections, 1);
+    drop(stream);
+}

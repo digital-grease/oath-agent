@@ -28,8 +28,9 @@
 //! binding declared for revealing puts its value in the process's environment
 //! under `secrets.reveal`, asked of the person for each process; a binding that
 //! declares destinations would give a stand-in the egress gateway swaps, and is
-//! refused until the gateway is built. Only a root agent's process names either:
-//! a child's call naming one is refused, and a Python kernel never asks.
+//! refused until the gateway terminates TLS for its destinations. Only a root
+//! agent's process names either: a child's call naming one is refused, and a
+//! Python kernel never asks.
 //!
 //! # What this does not do
 //!
@@ -707,7 +708,7 @@ impl LocalProcess {
     /// Asking for nothing, this is `base` alone, as before. Otherwise: a
     /// child's call is refused; the elevation is checked; each reference's
     /// binding is found, a revoked one refused and one giving a stand-in
-    /// refused until the egress gateway is built; the process's identity is
+    /// refused until the egress gateway can swap it; the process's identity is
     /// minted, for the grants to name; `secret.reveal.requested` is
     /// recorded for each value asked for, before any decision; and `base`,
     /// `network.connect` over every destination and `secrets.reveal` over
@@ -765,12 +766,15 @@ impl LocalProcess {
                     ),
                 });
             };
-            // The stand-in's swap is the egress gateway's; until it is built no
+            // The stand-in's swap is the egress gateway's, once it
+            // terminates TLS for the binding's destinations; until then no
             // process is given one.
             if form == SecretForm::StandIn {
                 return Err(CapabilityError::UnsupportedOperation {
                     detail: format!(
-                        "credential binding {name} gives a stand-in, which only the egress                          gateway swaps for the credential, and this build has no egress gateway                          yet"
+                        "credential binding {name} gives a stand-in, which only the egress \
+                         gateway swaps for the credential, and this build's gateway does not \
+                         yet terminate TLS to swap it"
                     ),
                 });
             }
