@@ -141,6 +141,35 @@ pub const GATEWAY_VARIABLES: &[&str] = &[
     "GIT_SSL_CAINFO",
 ];
 
+/// The variables set by what runs inside a sandbox before its command,
+/// which no reference may name either, since a value put there would be
+/// overwritten before the command saw it ("none the backend sets"): `PWD`,
+/// which bubblewrap sets from `--chdir` after every `--setenv`, and what a
+/// POSIX shell sets for itself, as the egress script's `/bin/sh` runs before
+/// the command in a sandbox with network: `OLDPWD`, `SHLVL`, which bash exports
+/// even when unset, and `_`, which bash sets.
+///
+/// **Provisional**, as a list: it names what bubblewrap and the shells this
+/// project has been run with (bash, dash) set, and a shell that sets more
+/// would overwrite more; the command's environment is still exactly the
+/// spec's in a sandbox without network, since `--clearenv` empties
+/// whatever the trampoline's shell exported.
+pub const LAUNCH_VARIABLES: &[&str] = &["PWD", "OLDPWD", "SHLVL", "_"];
+
+/// Whether `variable` is one the sandbox sets, which no reference may name:
+/// the sandbox's constant environment ([`crate::sandbox::ENVIRONMENT`]), the
+/// gateway's ([`GATEWAY_VARIABLES`]) and what runs before the command
+/// ([`LAUNCH_VARIABLES`]). The one place the backend's own refusal and a
+/// request's checking both read.
+#[must_use]
+pub fn is_reserved_variable(variable: &str) -> bool {
+    crate::sandbox::ENVIRONMENT
+        .iter()
+        .any(|(name, _)| *name == variable)
+        || GATEWAY_VARIABLES.contains(&variable)
+        || LAUNCH_VARIABLES.contains(&variable)
+}
+
 /// What a process asks for itself, beyond running: `grants` and `env_refs`.
 /// Empty for a process that asks for nothing, which is every process, every
 /// child's and every kernel's.
@@ -253,8 +282,9 @@ pub fn check_elevation(elevation: &ProcessElevation) -> CapabilityResult<Checked
 }
 
 /// Whether `variable` may hold a secret: `[A-Z_][A-Z0-9_]*`, at most
-/// [`MAX_VARIABLE_BYTES`], none the backend sets and no `LD_*`, which
-/// would let a value choose what the dynamic loader runs.
+/// [`MAX_VARIABLE_BYTES`], none the sandbox sets ([`is_reserved_variable`])
+/// and no `LD_*`, which would let a value choose what the dynamic loader
+/// runs.
 ///
 /// # Errors
 ///
@@ -276,11 +306,7 @@ pub fn check_variable(variable: &str) -> Result<(), String> {
             "{variable} is the dynamic loader's, which no reference may set"
         ));
     }
-    if crate::sandbox::ENVIRONMENT
-        .iter()
-        .any(|(name, _)| *name == variable)
-        || GATEWAY_VARIABLES.contains(&variable)
-    {
+    if is_reserved_variable(variable) {
         return Err(format!(
             "{variable} is set by the sandbox itself, which no reference may replace"
         ));
@@ -1322,8 +1348,10 @@ impl ProcessCapability for LocalProcess {
     }
 }
 
-/// What an agent is told of a bound its process's sandbox reached.
-const fn limit_notice(limit: oath_core::process::LimitReached) -> &'static str {
+/// What an agent is told of a bound its process's sandbox reached: in `exec`'s
+/// summary, and in a background process's report once it has ended.
+#[must_use]
+pub const fn limit_notice(limit: oath_core::process::LimitReached) -> &'static str {
     match limit {
         oath_core::process::LimitReached::Memory => {
             "Its sandbox reached its memory limit, and the host's kernel ended every process \

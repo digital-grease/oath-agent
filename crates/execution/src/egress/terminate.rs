@@ -11,16 +11,17 @@
 //! HTTP/1.1 requests one after another on the connection, for as long as
 //! both ends keep it open, each read and written by hyper:
 //!
-//! - a request for another host than the `CONNECT` named, or to upgrade or
-//!   tunnel, is refused, `PROTOCOL_REFUSED`, or `STAND_IN_ELSEWHERE` when it
-//!   carries a stand-in;
+//! - a request for another host than the `CONNECT` named, one with two
+//!   `Host` headers, or one to upgrade or tunnel, is refused,
+//!   `PROTOCOL_REFUSED`, or `STAND_IN_ELSEWHERE` when it carries a stand-in;
 //! - a stand-in in the request's target, in a header other than the one its
 //!   binding's form names, beside another stand-in in one header, or of a
 //!   binding that does not cover this destination is refused,
-//!   `STAND_IN_ELSEWHERE`; one whose binding was revoked or no longer
-//!   covers the destination, or whose process no longer holds `secrets.use`
-//!   for it, is refused, `STAND_IN_REVOKED`, at the first request after,
-//!   since each request asks;
+//!   `STAND_IN_ELSEWHERE`; one whose binding was revoked, no longer covers
+//!   the destination or writes its credential in another form than at the
+//!   launch, or whose process no longer holds `secrets.use` for it, that
+//!   grant's whole authority chain live, is refused, `STAND_IN_REVOKED`, at
+//!   the first request after, since each request asks;
 //! - otherwise the value of each header holding a stand-in is replaced by
 //!   the credential written in its binding's form, and `Accept-Encoding` is
 //!   set to `identity`, the one other change, so the response's body is one
@@ -30,9 +31,11 @@
 //!   reach the server, `STAND_IN_ELSEWHERE`; a body in a content coding is
 //!   sent unsearched;
 //! - the response's headers and body have every form of each credential
-//!   replaced, byte for byte, so its length and its chunks still hold; a
-//!   response whose body is in a content coding, which the gateway asked
-//!   not to be sent, is refused, `PROTOCOL_REFUSED`.
+//!   replaced, byte for byte, so its length and its chunks still hold, and
+//!   its status line carries the canonical reason, never the server's own;
+//!   a response whose body is in a content coding, which the gateway asked
+//!   not to be sent, or with a header named by a credential, is refused,
+//!   `PROTOCOL_REFUSED`.
 //!
 //! Bytes are counted, and the process's budget spent, as the gateway writes
 //! them to the server and reads them from it, as for a tunnel; the
@@ -352,9 +355,12 @@ impl Session {
                     .any(|(_, value)| !stand_ins.found_in(value.as_bytes()).is_empty())
         };
         // Only what HTTP/1.1 carries over this connection, to the host its
-        // `CONNECT` named.
+        // `CONNECT` named, and named once: a second `Host`, which a front
+        // might route by, is refused whatever it names, as RFC 9112 and the
+        // plain HTTP parser refuse it.
         if request.method() == Method::CONNECT
             || request.headers().contains_key(UPGRADE)
+            || request.headers().get_all(HOST).iter().nth(1).is_some()
             || !self.names_this_host(request.uri().authority(), request.headers().get(HOST))
         {
             let reason = if carries() {
@@ -491,6 +497,12 @@ impl Session {
             let Some(in_force) = stand_ins.in_force(termination.process, index) else {
                 return Swap::Refused(Reason::StandInRevoked);
             };
+            // Its binding's form changed since the launch: the launched
+            // stand-in is ended as a revocation ends it, since the response's
+            // scrub knows the forms written as launched.
+            if in_force.injection != *stand_in.injection() {
+                return Swap::Refused(Reason::StandInRevoked);
+            }
             if !in_force
                 .destinations
                 .iter()
@@ -556,6 +568,23 @@ impl Session {
             return refused;
         }
         let (mut parts, body) = response.into_parts();
+        // The server's own reason phrase, which hyper keeps beside the
+        // headers and would write back as it came: dropped, so the status
+        // line carries the status's canonical reason and no byte the scrub
+        // has not seen. Its headers' names, kept in the case they were sent,
+        // are checked below.
+        parts.extensions.remove::<hyper::ext::ReasonPhrase>();
+        if parts.headers.keys().any(|name| {
+            self.termination()
+                .stand_ins
+                .names_a_credential(name.as_str().as_bytes())
+        }) {
+            // A header named by the credential: no scrub can keep the name
+            // and lose the credential.
+            self.shared
+                .refuse(&self.host, self.port, Reason::ProtocolRefused, None);
+            return self.unanswered();
+        }
         scrub_headers(&mut parts.headers, &scrubber);
         Response::from_parts(
             parts,

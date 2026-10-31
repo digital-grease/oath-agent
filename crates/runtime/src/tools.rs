@@ -2197,6 +2197,11 @@ fn render_control(outcome: ControlOutcome) -> Success {
             "{} ({}) is {status}; {} bytes stdout and {} bytes stderr so far",
             report.process_id, report.program, report.stdout_total, report.stderr_total
         );
+        // A bound its sandbox reached, as `exec`'s summary says it.
+        if let Some(limit) = report.limit_reached {
+            described.push('\n');
+            described.push_str(oath_execution::capability::process::limit_notice(limit));
+        }
         // What it created that the host set aside, told where its end is.
         if let Some(notice) = oath_execution::protected::notice(&report.protected_paths) {
             described.push('\n');
@@ -2280,9 +2285,11 @@ fn render_control(outcome: ControlOutcome) -> Success {
     }
 }
 
-/// A held process's report, as a host call returns it.
+/// A held process's report, as a host call returns it: `limit_reached`
+/// beside its status once it ended at a bound, left out otherwise, as
+/// `exec`'s is.
 fn report_value(report: &oath_execution::background::Report) -> serde_json::Value {
-    serde_json::json!({
+    let mut value = serde_json::json!({
         "process_id": report.process_id,
         "program": report.program,
         "status": report.status,
@@ -2290,7 +2297,11 @@ fn report_value(report: &oath_execution::background::Report) -> serde_json::Valu
         "stdout_total": report.stdout_total,
         "stderr_total": report.stderr_total,
         "artifacts": report.artifacts,
-    })
+    });
+    if let (Some(limit), Some(object)) = (report.limit_reached, value.as_object_mut()) {
+        object.insert("limit_reached".to_owned(), serde_json::json!(limit));
+    }
+    value
 }
 
 /// Artifact lines, as a host call returns them.
@@ -2780,6 +2791,51 @@ fn truncate(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Carried: a background process ended at a bound says so in its report, in
+    // the words `exec`'s summary uses and in the value beside them, and one
+    // that reached none says nothing more than before.
+    #[test]
+    fn a_background_processs_report_names_the_bound_it_reached() {
+        use oath_core::process::{LimitReached, ProcessStatus};
+        let report = |limit_reached| oath_execution::background::Report {
+            process_id: oath_core::ids::ProcessId::generate(),
+            program: "python3".to_owned(),
+            status: ProcessStatus::Failed,
+            exit_code: None,
+            limit_reached,
+            stdout_total: 0,
+            stderr_total: 0,
+            artifacts: Vec::new(),
+            protected_paths: Vec::new(),
+        };
+        let ended = render_control(ControlOutcome::Report(report(Some(LimitReached::Memory))));
+        assert!(
+            ended
+                .observation
+                .contains(oath_execution::capability::process::limit_notice(
+                    LimitReached::Memory
+                )),
+            "{}",
+            ended.observation
+        );
+        assert_eq!(ended.value.unwrap()["limit_reached"], "MEMORY");
+        let waited = render_control(ControlOutcome::Reports(vec![report(Some(
+            LimitReached::Tasks,
+        ))]));
+        assert!(waited.observation.contains("limit on processes"));
+        assert_eq!(
+            waited.value.unwrap()["processes"][0]["limit_reached"],
+            "TASKS"
+        );
+        let plain = render_control(ControlOutcome::Report(report(None)));
+        assert!(
+            !plain.observation.contains("limit"),
+            "{}",
+            plain.observation
+        );
+        assert!(plain.value.unwrap().get("limit_reached").is_none());
+    }
 
     #[test]
     fn the_catalogue_offers_exactly_the_tools_that_exist() {

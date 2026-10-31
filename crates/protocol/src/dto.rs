@@ -1071,9 +1071,40 @@ pub fn describe_resource(
                 None => format!("integration {integration}"),
             }
         }
+        // The design scopes, each named as what is approved: the destinations a
+        // process may reach, the binding it may use or have the value of, the
+        // protected path a write reaches. Eight destinations at most, a size a
+        // question can be read at.
+        ResourceScope::Network { destinations } => {
+            let named: Vec<String> = destinations.iter().map(ToString::to_string).collect();
+            match named.as_slice() {
+                [] => "no destination".to_owned(),
+                [one] => format!("destination {one}"),
+                many => format!("destinations {}", many.join(", ")),
+            }
+        }
+        ResourceScope::Credential { binding_id } => format!("credential binding {binding_id}"),
+        ResourceScope::WorkspacePath { workspace_id, path } => {
+            format!("{} in workspace {workspace_id}", visible(path))
+        }
         // A scope added later is not described until someone decides how.
         _ => "another resource".to_owned(),
     }
+}
+
+/// `text` as a person may be shown it on one line: a control character,
+/// which a path may hold, written as its escape, so it cannot end the line
+/// a question is on or make another look like the host's.
+fn visible(text: &str) -> String {
+    text.chars()
+        .map(|c| {
+            if c.is_control() {
+                c.escape_default().to_string()
+            } else {
+                c.to_string()
+            }
+        })
+        .collect()
 }
 
 /// How much a question puts at stake (risk, in the protocol's own spelling).
@@ -1796,6 +1827,55 @@ mod tests {
             resolved_by: None,
             extension_id,
             resolved_via: None,
+        }
+    }
+
+    // A question over scopes names what it would approve, the destinations, the
+    // binding, the protected path, and never "another resource"; a path cannot
+    // break the line it is shown on.
+    #[test]
+    fn a_question_over_a_processs_scopes_names_its_destinations_binding_and_path() {
+        let shown = |scope: ResourceScope| PendingApproval::from_domain(&request(scope, None));
+        let network = shown(ResourceScope::Network {
+            destinations: vec![
+                "crates.io:443".parse().unwrap(),
+                "*.github.com:443".parse().unwrap(),
+            ],
+        });
+        assert_eq!(
+            network.resource,
+            "destinations crates.io:443, *.github.com:443"
+        );
+        let one = shown(ResourceScope::Network {
+            destinations: vec!["evil.example.com:443".parse().unwrap()],
+        });
+        assert_eq!(one.resource, "destination evil.example.com:443");
+        let binding = oath_core::ids::CredentialBindingId::generate();
+        assert_eq!(
+            shown(ResourceScope::Credential {
+                binding_id: binding
+            })
+            .resource,
+            format!("credential binding {binding}")
+        );
+        let workspace = oath_core::ids::WorkspaceId::generate();
+        let path =
+            shown(ResourceScope::workspace_path(workspace, "sub/.git/hooks/pre-commit").unwrap());
+        assert_eq!(
+            path.resource,
+            format!("sub/.git/hooks/pre-commit in workspace {workspace}")
+        );
+        let forged = shown(
+            ResourceScope::workspace_path(workspace, "a\napproval  apr_1 filesystem.read").unwrap(),
+        );
+        assert!(!forged.resource.contains('\n'), "{}", forged.resource);
+        assert!(
+            forged.resource.starts_with("a\\napproval"),
+            "{}",
+            forged.resource
+        );
+        for described in [network, one, path, forged] {
+            assert!(!described.resource.contains("another resource"));
         }
     }
 

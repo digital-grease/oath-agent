@@ -812,28 +812,10 @@ struct Gate<'a> {
 
 impl Gate<'_> {
     /// Whether the invocation's grant for `capability` is usable now: active,
-    /// and every grant it derives from active and unexpired.
+    /// unexpired, and every grant it derives from too, by the one rule every
+    /// check at use shares.
     fn live(&self, grant_id: GrantId) -> bool {
-        let now = self.clock.now();
-        let Ok(reader) = self.db.reader() else {
-            return false;
-        };
-        let mut next = Some(grant_id);
-        for _ in 0..16 {
-            let Some(id) = next else {
-                return true;
-            };
-            match grant_repo::get(&reader, id) {
-                Ok(Some(grant))
-                    if grant.status == GrantStatus::Active
-                        && grant.expires_at.is_none_or(|at| at > now) =>
-                {
-                    next = grant.parent_grant_id;
-                }
-                _ => return false,
-            }
-        }
-        next.is_none()
+        crate::grants::stored_grant_is_live(self.db, grant_id, self.clock.now())
     }
 }
 
@@ -979,6 +961,191 @@ mod tests {
             ambiguous(CapabilityError::Cancelled),
             CapabilityError::Cancelled
         ));
+    }
+
+    /// A handler that answers every call, so a refusal is the gate's.
+    struct Answers;
+
+    #[async_trait::async_trait]
+    impl HostCallHandler for Answers {
+        async fn call(
+            &mut self,
+            _service: &str,
+            _method: &str,
+            _arguments: serde_json::Value,
+            _stop: tokio::sync::watch::Receiver<bool>,
+        ) -> Result<serde_json::Value, HostCallError> {
+            Ok(serde_json::json!("read"))
+        }
+    }
+
+    /// A store holding the caller's `filesystem.read`, lasting until
+    /// `expires_at`, and an invocation's grant derived from it.
+    fn derived(
+        expires_at: Option<oath_core::time::Timestamp>,
+    ) -> (
+        tempfile::TempDir,
+        Arc<Database>,
+        Arc<oath_store::EventWriter>,
+        Arc<oath_core::time::FixedClock>,
+        CapabilityGrant,
+        Intersection,
+    ) {
+        use oath_core::capability::GrantConstraints;
+        use oath_core::time::{Clock as _, FixedClock, Timestamp};
+        let dir = tempfile::tempdir().unwrap();
+        let db = Arc::new(
+            Database::open(oath_store::DatabaseConfig::new(dir.path().join("state.db"))).unwrap(),
+        );
+        let clock = Arc::new(FixedClock::new(Timestamp::UNIX_EPOCH, 1_000_000));
+        let writer = Arc::new(oath_store::EventWriter::new(
+            Arc::clone(&db),
+            clock.clone(),
+            64,
+        ));
+        let grant = |subject, parent: Option<GrantId>, lifetime, expires_at| CapabilityGrant {
+            id: writer.ids().next(),
+            principal_id: oath_core::principal::LOCAL_USER,
+            subject,
+            capability: named("filesystem.read"),
+            resource_scope: ResourceScope::Nothing,
+            constraints: GrantConstraints::default(),
+            issued_by: parent.map_or(
+                GrantIssuer::Policy {
+                    rule_id: oath_core::ids::PolicyRuleId::generate(),
+                },
+                |parent_grant_id| GrantIssuer::Delegation { parent_grant_id },
+            ),
+            reason: "a test".into(),
+            parent_grant_id: parent,
+            lifetime,
+            delegation_policy: DelegationPolicy::default(),
+            created_at: Timestamp::UNIX_EPOCH,
+            expires_at,
+            consumed_at: None,
+            held_for_operation_id: None,
+            status: GrantStatus::Active,
+        };
+        let caller = grant(
+            GrantSubject::Agent(oath_core::ids::AgentId::generate()),
+            None,
+            if expires_at.is_some() {
+                GrantLifetime::TimeLease
+            } else {
+                GrantLifetime::Session
+            },
+            expires_at,
+        );
+        let invocation = grant(
+            GrantSubject::SkillInvocation(OperationId::generate()),
+            Some(caller.id),
+            GrantLifetime::Operation,
+            None,
+        );
+        // The principal the grants name, recorded with the first.
+        let mut principal = Some(StateMutation::InsertPrincipal(Box::new(
+            oath_core::principal::Principal {
+                id: oath_core::principal::LOCAL_USER,
+                kind: oath_core::principal::PrincipalKind::User,
+                display_name: None,
+                tenant_scope: None,
+                status: oath_core::principal::PrincipalStatus::Active,
+                created_at: Timestamp::UNIX_EPOCH,
+            },
+        )));
+        for stored in [&caller, &invocation] {
+            writer
+                .commit(
+                    NewEvent::builder(
+                        StreamRef::capability(stored.id),
+                        clock.now(),
+                        DomainEvent::CapabilityGrantIssued(CapabilityGrantIssued::from(stored)),
+                    )
+                    .build(),
+                    principal
+                        .take()
+                        .into_iter()
+                        .chain([StateMutation::InsertCapabilityGrant(Box::new(
+                            stored.clone(),
+                        ))])
+                        .collect(),
+                )
+                .unwrap();
+        }
+        let intersection = Intersection {
+            held: vec![(named("filesystem.read"), invocation.id)],
+        };
+        (dir, db, writer, clock, caller, intersection)
+    }
+
+    /// What the gate answers a skill's `fs.read`.
+    async fn read_through(
+        db: &Database,
+        clock: &dyn oath_core::time::Clock,
+        intersection: &Intersection,
+    ) -> Result<serde_json::Value, HostCallError> {
+        let mut inner = Answers;
+        let mut gate = Gate {
+            db,
+            clock,
+            intersection,
+            inner: &mut inner,
+            denied: false,
+        };
+        let (_stop, stopped) = tokio::sync::watch::channel(false);
+        let answer = gate
+            .call("fs", "read", serde_json::json!({}), stopped)
+            .await;
+        assert_eq!(gate.denied, answer.is_err(), "{answer:?}");
+        answer
+    }
+
+    // ("One rule for a grant's chain"): an invocation's grant is usable only
+    // while the caller's grant it was derived from is, so a person revoking the
+    // caller's grant, or its lease lapsing, refuses the skill's next call
+    // though the invocation's own record is still ACTIVE.
+    #[tokio::test]
+    async fn a_skills_call_is_refused_once_the_grant_its_own_derives_from_is_revoked_or_lapsed() {
+        use oath_core::time::{Clock as _, Timestamp};
+        let (_dir, db, writer, clock, caller, intersection) = derived(None);
+        assert!(
+            read_through(&db, clock.as_ref(), &intersection)
+                .await
+                .is_ok()
+        );
+        writer
+            .commit(
+                NewEvent::builder(
+                    StreamRef::capability(caller.id),
+                    clock.now(),
+                    DomainEvent::CapabilityGrantRevoked(oath_core::event::CapabilityGrantRevoked {
+                        grant_id: caller.id,
+                        reason: "a person withdrew it".into(),
+                    }),
+                )
+                .build(),
+                vec![StateMutation::RevokeCapabilityGrant {
+                    grant_id: caller.id,
+                }],
+            )
+            .unwrap();
+        let refused = read_through(&db, clock.as_ref(), &intersection)
+            .await
+            .unwrap_err();
+        assert_eq!(refused.kind, "denied", "revoked: {refused:?}");
+
+        let lease = Timestamp::UNIX_EPOCH.saturating_add(Duration::from_secs(3_600));
+        let (_dir, db, _writer, clock, _caller, intersection) = derived(Some(lease));
+        assert!(
+            read_through(&db, clock.as_ref(), &intersection)
+                .await
+                .is_ok()
+        );
+        clock.advance(Duration::from_secs(7_200));
+        let refused = read_through(&db, clock.as_ref(), &intersection)
+            .await
+            .unwrap_err();
+        assert_eq!(refused.kind, "denied", "lapsed: {refused:?}");
     }
 
     #[test]

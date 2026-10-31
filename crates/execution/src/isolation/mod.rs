@@ -1172,6 +1172,22 @@ impl WorkspaceService {
             )));
         }
         let dir = self.directory(&target);
+        // Nor does one change, or complete, a directory git takes as a
+        // repository without any `.git`, whose `config` git runs when a
+        // person types a git command there: git metadata whatever it is
+        // named.
+        if let Some(repository) = crate::protected::repository_written(
+            &dir,
+            changeset
+                .file_changes
+                .iter()
+                .map(|change| change.path.as_str()),
+        ) {
+            return Err(refused(&format!(
+                "the change set changes {repository}, which git takes as a repository, or \
+                 makes it one; a change set never publishes git metadata"
+            )));
+        }
         // The journal's identity is chosen first: the publish's correlation is
         // made from it, and a conflict found before any journal is written is
         // still one publish's event.

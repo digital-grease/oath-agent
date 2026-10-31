@@ -931,14 +931,16 @@ impl FilesystemCapability for LocalFilesystem {
         }
         for operation in &request.operations {
             if let PatchOperation::Rename { to } = operation
-                && (WorkspaceRoot::is_protected(to) || self.resolves_protected(to)?)
+                && (WorkspaceRoot::is_protected(to)
+                    || self.resolves_protected(to)?
+                    || self.writes_repository(to)?)
             {
                 return Err(CapabilityError::ProtectedPath { path: to.clone() });
             }
         }
 
         let resolved = self.root.resolve(&request.path)?;
-        if self.resolves_protected(&request.path)? {
+        if self.resolves_protected(&request.path)? || self.writes_repository(&request.path)? {
             return Err(CapabilityError::ProtectedPath {
                 path: request.path.clone(),
             });
@@ -1096,6 +1098,22 @@ impl LocalFilesystem {
                 None
             }
         }
+    }
+
+    /// Whether a write at `relative`, as named or resolved through any link
+    /// in the root, changes or completes a directory git takes as a
+    /// repository without any `.git`: git metadata whatever it is named,
+    /// refused as one under a `.git` is.
+    fn writes_repository(&self, relative: &str) -> CapabilityResult<bool> {
+        if crate::protected::repository_written(self.root.path(), [relative]).is_some() {
+            return Ok(true);
+        }
+        let resolved = self.root.resolve(relative)?;
+        Ok(self.root.relativize(&resolved).is_some_and(|inside| {
+            !inside.is_empty()
+                && crate::protected::repository_written(self.root.path(), [inside.as_str()])
+                    .is_some()
+        }))
     }
 
     /// Whether `relative`, resolved through any link in the root, lands in a

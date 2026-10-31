@@ -268,13 +268,9 @@ impl ApprovalDesk {
         }
         // A secret's value is the person's to give for each process: once, or
         // not at all. Any wider answer is refused before it is recorded, and
-        // the question stays open.
-        if oath_core::capability::is_reveal(&request.capability)
-            && !matches!(
-                resolution,
-                ApprovalResolution::AllowedOnce | ApprovalResolution::Denied
-            )
-        {
+        // the question stays open. The rule clients offer their answers by, so
+        // none offers what this refuses.
+        if !oath_core::capability::answer_offered(&request.capability, resolution) {
             return Err(ApprovalError::AnswerNotOffered {
                 approval_id,
                 resolution,

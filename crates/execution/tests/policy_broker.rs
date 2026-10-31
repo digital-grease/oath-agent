@@ -421,6 +421,96 @@ fn a_delegated_task_grant_answers_its_holders_task_only_while_it_is_live() {
     );
 }
 
+// ("One rule for a grant's chain"): a delegated grant is refused once an
+// ancestor is revoked or has lapsed, its own record still ACTIVE and unexpired,
+// by every one of the broker's three checks: a decision, what a view is derived
+// from (`holds`), and a preview.
+#[test]
+fn a_delegated_grant_is_refused_once_an_ancestor_is_revoked_or_lapsed() {
+    use oath_core::capability::{CapabilityGrant, GrantSubject, ResourceScope};
+    use oath_core::event::{CapabilityGrantRevoked, DomainEvent, NewEvent, StreamRef};
+    use oath_execution::CapabilityRequest;
+    use oath_store::StateMutation;
+
+    fn delegated_from(w: &World, parent: &CapabilityGrant) -> CapabilityRequest {
+        let child = w.child_of(w.agent_id);
+        let mut delegated = w.grant(
+            "filesystem.read",
+            GrantLifetime::Task,
+            GrantIssuer::Delegation {
+                parent_grant_id: parent.id,
+            },
+        );
+        delegated.subject = GrantSubject::Agent(child);
+        delegated.parent_grant_id = Some(parent.id);
+        delegated.resource_scope = ResourceScope::Workspace {
+            workspace_id: w.workspace_id,
+        };
+        w.store_grant(&delegated);
+        let mut request = w.request("filesystem.read");
+        request.agent_id = child;
+        request
+    }
+    fn answers(w: &World, request: &CapabilityRequest) -> [bool; 3] {
+        let broker = w.broker(Vec::new());
+        [
+            matches!(
+                broker.authorize(request),
+                AuthorizationDecision::Authorized { .. }
+            ),
+            broker.holds(request),
+            broker.preview(request) == Some(true),
+        ]
+    }
+
+    // Revoked.
+    let w = World::new();
+    let parent = w.host_grant("filesystem.read");
+    w.store_grant(&parent);
+    let request = delegated_from(&w, &parent);
+    assert_eq!(answers(&w, &request), [true; 3], "before the revocation");
+    w.writer
+        .commit(
+            NewEvent::builder(
+                StreamRef::capability(parent.id),
+                w.now(),
+                DomainEvent::CapabilityGrantRevoked(CapabilityGrantRevoked {
+                    grant_id: parent.id,
+                    reason: "a person withdrew it".into(),
+                }),
+            )
+            .build(),
+            vec![StateMutation::RevokeCapabilityGrant {
+                grant_id: parent.id,
+            }],
+        )
+        .unwrap();
+    assert_eq!(answers(&w, &request), [false; 3], "the parent revoked");
+
+    // Lapsed: nothing marks it, its time alone ends it.
+    let w = World::new();
+    let mut parent = w.grant(
+        "filesystem.read",
+        GrantLifetime::TimeLease,
+        GrantIssuer::Policy {
+            rule_id: w.ids.next_id(),
+        },
+    );
+    parent.expires_at = Some(
+        w.now()
+            .saturating_add(std::time::Duration::from_secs(3_600)),
+    );
+    w.store_grant(&parent);
+    let request = delegated_from(&w, &parent);
+    assert_eq!(answers(&w, &request), [true; 3], "before the lease lapses");
+    w.clock.advance(std::time::Duration::from_secs(7_200));
+    assert_eq!(
+        answers(&w, &request),
+        [false; 3],
+        "the parent's lease lapsed"
+    );
+}
+
 // ── Failing closed ─────────────────────────────────────────────────────────
 
 #[test]

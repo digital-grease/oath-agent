@@ -840,6 +840,89 @@ fn a_value_is_asked_for_each_process_and_no_standing_answer_waives_it() {
     ));
 }
 
+// A person's once, for a value, answers the call it was asked for and no other.
+// Recovery releases a one-use answer whose call was never sent, held for none,
+// for the continuing turn's equivalent call; a reveal's scope names its binding
+// and not its command, so a released answer must answer no reveal, or the next
+// process naming the binding, whatever it runs, would get the value with no one
+// asked.
+#[test]
+fn a_reveal_answer_released_by_recovery_answers_no_other_process() {
+    let lab = Lab::new();
+    let process = lab.process(SupportedCapabilities::this_build());
+    let binding = lab.binding();
+    let credential = ResourceScope::Credential {
+        binding_id: binding.id,
+    };
+    let first = lab.operation("exec");
+    assert!(matches!(
+        process.authorize_exec(&lab.context(first), &reference(VARIABLE, BINDING)),
+        Err(CapabilityError::ApprovalRequired { .. })
+    ));
+    lab.answer(
+        "secrets.reveal",
+        credential.clone(),
+        first,
+        ApprovalResolution::AllowedOnce,
+    )
+    .unwrap();
+    let reader = lab.world.db.reader().unwrap();
+    let answer =
+        grant_repo::list_active_for_subject(&reader, GrantSubject::Agent(lab.world.agent_id))
+            .unwrap()
+            .into_iter()
+            .find(|g| g.capability.to_string() == "secrets.reveal")
+            .expect("the person's once is a grant");
+    assert_eq!(answer.held_for_operation_id, Some(first.operation_id));
+    assert_eq!(answer.lifetime, GrantLifetime::OneUse);
+
+    // The host stops before the call is sent; at its next start, recovery
+    // settles the call and releases the answer held for it, as
+    // `crates/runtime/src/grants.rs` does.
+    lab.world
+        .writer
+        .commit(
+            NewEvent::builder(
+                StreamRef::capability(answer.id),
+                lab.world.now(),
+                DomainEvent::CapabilityGrantReleased(oath_core::event::CapabilityGrantReleased {
+                    grant_id: answer.id,
+                    operation_id: first.operation_id,
+                }),
+            )
+            .principal(lab.world.principal_id)
+            .build(),
+            vec![StateMutation::ReleaseCapabilityGrant {
+                grant_id: answer.id,
+                operation_id: first.operation_id,
+            }],
+        )
+        .unwrap();
+    let released = grant_repo::get(&lab.world.db.reader().unwrap(), answer.id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(released.status, GrantStatus::Active);
+    assert_eq!(released.held_for_operation_id, None);
+
+    // The continuing turn's next process names the same binding: the person
+    // is asked again, and the released answer is neither held nor spent.
+    let second = lab.operation("exec");
+    assert!(matches!(
+        process.authorize_exec(&lab.context(second), &reference(VARIABLE, BINDING)),
+        Err(CapabilityError::ApprovalRequired { capability, .. })
+            if capability.to_string() == "secrets.reveal"
+    ));
+    let after = grant_repo::get(&lab.world.db.reader().unwrap(), answer.id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(after.held_for_operation_id, None, "held for nothing still");
+    assert_eq!(after.status, GrantStatus::Active);
+    assert!(
+        lab.process_grants().is_empty(),
+        "no process holds the value's grant"
+    );
+}
+
 // Item 3: no agent holds a process's capabilities, so an agent asking for one
 // for itself is answered unsupported, whatever a policy file or a grant says.
 #[test]
@@ -1010,6 +1093,12 @@ fn a_processs_grants_and_references_are_bounded_and_their_names_checked() {
         "LD_LIBRARY_PATH",
         "HTTPS_PROXY",
         "SSL_CERT_FILE",
+        // Set inside the sandbox before the command runs, so a value there
+        // never reaches it.
+        "PWD",
+        "OLDPWD",
+        "SHLVL",
+        "_",
         "lowercase",
         "1LEADING",
         "WITH-DASH",

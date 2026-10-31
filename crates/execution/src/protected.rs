@@ -2,12 +2,14 @@
 //!
 //! # What is protected
 //!
-//! Fixed: a `.git` at any depth, a directory, a git file or a link, and a
-//! `.oath` at any depth. Classified: the paths a policy file's `protected_paths`
-//! globs name, at any layer, a project's honoured before trust since it
-//! restricts. A path is classified when it, or a directory it lies within,
-//! matches one. Nothing else is protected unless a policy file says so: list is
-//! examples.
+//! Fixed: a `.git` at any depth, a directory, a git file or a link; a
+//! `.oath` at any depth; and a directory git takes as a repository without
+//! any `.git`, a `HEAD` with `objects` and `refs` or with a `commondir`,
+//! whose `config` git runs as it would a `.git`'s. Classified: the paths a
+//! policy file's `protected_paths` globs name, at any layer, a project's
+//! honoured before trust since it restricts. A path is classified when it, or a
+//! directory it lies within, matches one. Nothing else is protected unless a
+//! policy file says so: list is examples.
 //!
 //! # Two planes
 //!
@@ -68,8 +70,9 @@
 //! host's recovery ends it `LOST` and walks its workspace with
 //! [`recover`], judging by what its recorded spec bound.
 
+use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
-use std::os::fd::{AsFd, OwnedFd};
+use std::os::fd::OwnedFd;
 use std::os::unix::ffi::OsStrExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
@@ -358,26 +361,20 @@ pub enum FoundType {
     Other,
 }
 
-/// One protected path a walk found.
+/// One protected path a launch's walk found.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FoundPath {
     /// The path relative to the workspace's root, `/`-separated.
     pub relative: String,
-    /// Its components, as the filesystem names them.
-    components: Vec<OsString>,
     /// What made it protected.
     pub kind: ProtectedPathKind,
     /// What stands there.
     pub file_type: FoundType,
     /// Which file it is: its device and inode.
     identity: (u64, u64),
-}
-
-impl FoundPath {
-    /// Whether its path is UTF-8, so a sandbox's spec can name it.
-    fn named(&self) -> bool {
-        self.components.iter().all(|c| c.to_str().is_some())
-    }
+    /// Whether every component of its path is UTF-8, so a sandbox's spec
+    /// can name it.
+    named: bool,
 }
 
 /// Why a launch's walk refused its sandbox.
@@ -401,195 +398,965 @@ pub enum WalkRefusal {
     /// What the walk found changed under it.
     #[error("{0} changed while the workspace was walked")]
     Changed(String),
+    /// A directory whose path is longer than [`MAX_WALKED_PATH_BYTES`],
+    /// which the walk does not enter, so a protected path within it could
+    /// not be bound.
+    #[error(
+        "{0} lies deeper than the {MAX_WALKED_PATH_BYTES} bytes of path a workspace's walk enters"
+    )]
+    TooDeep(String),
+    /// The workspace's root is itself a directory git takes as a
+    /// repository, whose configuration a writable sandbox could change.
+    #[error(
+        "the workspace's root holds HEAD, objects and refs, so git takes it as a repository, which a writable sandbox cannot protect"
+    )]
+    RootRepository,
     /// The workspace could not be read.
     #[error("the workspace could not be walked: {0}")]
     Io(String),
 }
 
-/// What one walk found: the protected paths, and the directories whose
-/// owner's read and search it gave back to look inside them.
-#[derive(Debug, Default)]
-struct Found {
-    paths: Vec<FoundPath>,
+/// The longest path, relative to a workspace's root, of a directory the
+/// walk enters. A directory deeper than this refuses a launch, and one a
+/// process made is set aside whole afterwards, as one the walk cannot look
+/// inside is ([`ProtectedPathKind::Unreadable`]).
+///
+/// **Provisional**: it bounds what one entry costs the walk, the path a glob is
+/// matched against and the one a found path is recorded by, so a process that
+/// nests directories without end cannot hold the host for minutes. 3,072 bytes
+/// leaves room under the kernel's 4,096-byte path for the workspace's own
+/// folder in front of it, which a sandbox's bind names, and is deeper than any
+/// project a person keeps.
+pub const MAX_WALKED_PATH_BYTES: usize = 3072;
+
+/// How many directories on its way down one walk keeps open, besides the
+/// root's; one let go is opened again through `..` from its child when the
+/// walk comes back to it, checked to be the same directory.
+///
+/// **Provisional**: a handle for each directory still to be entered ran a host
+/// at the usual limit of 1,024 descriptors out of them in a directory a
+/// thousand wide, and one for each directory on the way would in a chain a
+/// thousand deep. Sixteen is deeper than most projects, so the walk rarely
+/// opens anything again.
+const HELD_DIRECTORIES: usize = 16;
+
+/// How many times a walk afterwards that could not look everywhere is made
+/// again at once, before it is left for a later one.
+const WALK_ATTEMPTS: usize = 3;
+
+/// How many fresh names a path renamed in its own directory is tried under
+/// before it is left in place.
+const RENAME_ATTEMPTS: usize = 8;
+
+/// Whether `errno` says the host is short of something for now, descriptors
+/// or memory, rather than anything about the directory: a walk afterwards
+/// that meets it has not looked everywhere, and is made again.
+const fn transient(errno: rustix::io::Errno) -> bool {
+    matches!(
+        errno,
+        rustix::io::Errno::MFILE
+            | rustix::io::Errno::NFILE
+            | rustix::io::Errno::NOMEM
+            | rustix::io::Errno::NOBUFS
+            | rustix::io::Errno::INTR
+            | rustix::io::Errno::AGAIN
+    )
+}
+
+/// Whether a directory holding `names` is one git takes as a repository
+/// without any `.git`: a `HEAD`, with `objects` and `refs`, or a
+/// `commondir` naming where those are (git's `is_git_directory`, which a
+/// bare repository and a worktree's administrative directory both pass).
+/// git runs such a directory's `config`, `core.fsmonitor` and hooks
+/// included, when a person types a git command in it.
+///
+/// Judged by names alone, in any ASCII case as a `.git` is, and whatever
+/// each is: git follows a link to `objects`, and a filesystem that folds
+/// case finds `head` as `HEAD`. A directory holding these that is not a
+/// repository is not one a project keeps.
+fn holds_git_directory<'a>(names: impl Iterator<Item = &'a OsStr>) -> bool {
+    let (mut head, mut objects, mut refs, mut common) = (false, false, false, false);
+    for name in names {
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        head |= name.eq_ignore_ascii_case("HEAD");
+        objects |= name.eq_ignore_ascii_case("objects");
+        refs |= name.eq_ignore_ascii_case("refs");
+        common |= name.eq_ignore_ascii_case("commondir");
+    }
+    head && ((objects && refs) || common)
+}
+
+/// One directory on the walk's way down.
+struct Frame {
+    /// Its handle: held for the root and the deepest
+    /// [`HELD_DIRECTORIES`] on the way, `None` for one let go.
+    fd: Option<OwnedFd>,
+    /// Which directory it is, checked when it is opened again.
+    identity: (u64, u64),
+    /// Its name in its parent, empty for the root.
+    name: OsString,
+    /// The length of the walk's path at its parent.
+    parent_len: usize,
+    /// Its subdirectories still to be entered, each with whether it lies
+    /// within a classified directory the process may write.
+    pending: Vec<(OsString, bool)>,
+    /// Whether it lies within a classified directory the process may write.
+    within: bool,
+    /// Whether every component of its path is UTF-8.
+    named: bool,
+}
+
+/// What a walk afterwards does with each protected path it finds: moves it
+/// aside, at once, from the handle of the directory holding it.
+struct Mover<'a> {
+    /// What the launch bound, by place.
+    bound: HashMap<&'a str, &'a Bound>,
+    quarantine: &'a Quarantine,
+    process_id: ProcessId,
+    /// The walk's number, asked for only once something is to be moved.
+    number: &'a mut dyn FnMut() -> u32,
+    /// The walk's own directory in the quarantine: not yet made, made, or
+    /// not to be had.
+    walk_root: Option<Option<OwnedFd>>,
+    /// The directory in the quarantine for the walk's directory at this
+    /// depth, always one on the walk's way down.
+    dest: Option<(OwnedFd, usize)>,
+    /// What was found, and what became of each.
+    found: Vec<ProtectedPathFound>,
+}
+
+/// One walk of a workspace: at launch it finds what to bind, and refuses
+/// the sandbox for anything it cannot judge; afterwards it moves what it
+/// finds aside as it goes, and, for anything it cannot judge, goes on and
+/// says it did not look everywhere.
+struct Walk<'a> {
+    rules: &'a Rules,
+    me: u32,
+    /// The current directory's path, relative to the root, `/`-separated,
+    /// a name that is not UTF-8 shown with its bytes replaced.
+    path: String,
+    frames: Vec<Frame>,
+    /// At launch: what was found.
+    found: Vec<FoundPath>,
+    /// Afterwards: what to do with what is found.
+    mover: Option<Mover<'a>>,
+    /// The directories whose owner's read and search, or write, the walk
+    /// gave back.
     restored: Vec<String>,
+    /// Afterwards: whether something could not be looked at or moved.
+    incomplete: bool,
+}
+
+impl<'a> Walk<'a> {
+    fn launching(&self) -> bool {
+        self.mover.is_none()
+    }
+
+    /// At launch, refuse; afterwards, log it and go on, the walk not
+    /// complete.
+    fn fail(&mut self, refusal: WalkRefusal) -> Result<(), WalkRefusal> {
+        if self.launching() {
+            return Err(refusal);
+        }
+        tracing::warn!(%refusal, "a workspace's walk for protected paths could not look everywhere");
+        self.incomplete = true;
+        Ok(())
+    }
+
+    fn shown_path(&self) -> String {
+        if self.path.is_empty() {
+            ".".to_owned()
+        } else {
+            self.path.clone()
+        }
+    }
+
+    /// Add `name` to the walk's path, returning the length to cut it back
+    /// to.
+    fn push_name(&mut self, name: &OsStr) -> usize {
+        let len = self.path.len();
+        if !self.path.is_empty() {
+            self.path.push('/');
+        }
+        self.path.push_str(&name.to_string_lossy());
+        len
+    }
+
+    fn run(&mut self, root: &Path) -> Result<(), WalkRefusal> {
+        let io = |e: rustix::io::Errno| WalkRefusal::Io(std::io::Error::from(e).to_string());
+        let top = if self.launching() {
+            rustix::fs::open(root, DIRECTORY, Mode::empty()).map_err(io)?
+        } else {
+            let handle = match rustix::fs::open(root, HANDLE, Mode::empty()) {
+                Ok(handle) => handle,
+                // A folder gone holds nothing to set aside.
+                Err(rustix::io::Errno::NOENT) => return Ok(()),
+                Err(errno) => return Err(io(errno)),
+            };
+            match searchable(&handle, self.me) {
+                Searchable::Open(top, changed) => {
+                    if changed {
+                        self.restored.push(".".to_owned());
+                    }
+                    top
+                }
+                // The root cannot be set aside: the walk fails, and is
+                // logged.
+                Searchable::Unrestorable(errno)
+                | Searchable::Refused(errno)
+                | Searchable::Short(errno) => return Err(io(errno)),
+            }
+        };
+        let identity = identity(&rustix::fs::fstat(&top).map_err(io)?);
+        self.frames.push(Frame {
+            fd: Some(top),
+            identity,
+            name: OsString::new(),
+            parent_len: 0,
+            pending: Vec::new(),
+            within: false,
+            named: true,
+        });
+        self.list()?;
+        while let Some(top) = self.frames.last_mut() {
+            match top.pending.pop() {
+                Some((name, within)) => self.descend(&name, within)?,
+                None => self.ascend()?,
+            }
+        }
+        Ok(())
+    }
+
+    /// List the directory on top and judge each entry: a protected path
+    /// found, a directory to enter later, or nothing. A directory git takes
+    /// as a repository is itself found, and nothing in it judged.
+    fn list(&mut self) -> Result<(), WalkRefusal> {
+        let at_root = self.frames.len() == 1;
+        let listed = {
+            let top = self.frames.last().expect("a directory on top");
+            let fd = top.fd.as_ref().expect("the top directory is held");
+            read_entries(fd)
+        };
+        let entries = match listed {
+            Ok(entries) => entries,
+            Err(errno) => {
+                let refusal = WalkRefusal::Io(format!(
+                    "{}: {}",
+                    self.shown_path(),
+                    std::io::Error::from(errno)
+                ));
+                return self.fail(refusal);
+            }
+        };
+        if holds_git_directory(entries.iter().map(|(name, _)| name.as_os_str())) {
+            if at_root {
+                if self.launching() {
+                    return Err(WalkRefusal::RootRepository);
+                }
+                // Afterwards the root cannot be moved: its `HEAD`, without
+                // which git takes it for no repository, is.
+                if let Some((head, _)) = entries.iter().find(|(name, _)| {
+                    name.to_str()
+                        .is_some_and(|name| name.eq_ignore_ascii_case("HEAD"))
+                }) {
+                    let head = head.clone();
+                    let len = self.push_name(&head);
+                    self.judge_found(&head, ProtectedPathKind::Git)?;
+                    self.path.truncate(len);
+                }
+            } else {
+                // Found whole from its parent, as a `.git` is, and not
+                // entered.
+                let frame = self.frames.pop().expect("a directory on top");
+                self.leave(&frame);
+                let len = self.push_name(&frame.name);
+                self.found_at(
+                    &frame.name,
+                    ProtectedPathKind::Git,
+                    FoundType::Directory,
+                    frame.identity,
+                )?;
+                self.path.truncate(len);
+                return Ok(());
+            }
+        }
+        for (name, listed) in entries {
+            self.entry(name, listed)?;
+        }
+        Ok(())
+    }
+
+    /// Judge one entry of the directory on top.
+    fn entry(&mut self, name: OsString, listed: FileType) -> Result<(), WalkRefusal> {
+        let at_root = self.frames.len() == 1;
+        let text = name.to_str();
+        let git = text.is_some_and(is_git_name);
+        let oath = text.is_some_and(is_oath_name);
+        if (git || oath) && at_root {
+            // The root's own, which the backend binds whatever is there.
+            return Ok(());
+        }
+        let within = self.frames.last().expect("a directory on top").within;
+        let len = self.push_name(&name);
+        let mut child_within = within;
+        let kind = if git {
+            Some(ProtectedPathKind::Git)
+        } else if oath {
+            Some(ProtectedPathKind::PolicyConfiguration)
+        } else if within
+            || self
+                .rules
+                .globs
+                .iter()
+                .any(|g| crate::capability::glob::matches(g, &self.path))
+        {
+            // Classified: it or a directory it lies within matches, each
+            // directory on the way judged on its own way down.
+            if self.rules.granted(&self.path) {
+                child_within = true;
+                None
+            } else {
+                Some(ProtectedPathKind::Classified)
+            }
+        } else {
+            None
+        };
+        let result = match kind {
+            Some(kind) => self.judge_found(&name, kind),
+            None => {
+                let directory = match listed {
+                    FileType::Directory => true,
+                    FileType::Unknown => {
+                        let fd = self.frames.last().and_then(|f| f.fd.as_ref());
+                        fd.is_some_and(|fd| {
+                            rustix::fs::statat(fd, name.as_os_str(), AtFlags::SYMLINK_NOFOLLOW)
+                                .is_ok_and(|stat| {
+                                    FileType::from_raw_mode(stat.st_mode) == FileType::Directory
+                                })
+                        })
+                    }
+                    _ => false,
+                };
+                if directory {
+                    self.frames
+                        .last_mut()
+                        .expect("a directory on top")
+                        .pending
+                        .push((name, child_within));
+                }
+                Ok(())
+            }
+        };
+        self.path.truncate(len);
+        result
+    }
+
+    /// A protected path, `name` in the directory on top: what stands there,
+    /// then found.
+    fn judge_found(&mut self, name: &OsStr, kind: ProtectedPathKind) -> Result<(), WalkRefusal> {
+        let stat = {
+            let fd = self
+                .frames
+                .last()
+                .and_then(|f| f.fd.as_ref())
+                .expect("the top directory is held");
+            rustix::fs::statat(fd, name, AtFlags::SYMLINK_NOFOLLOW)
+        };
+        match stat {
+            Ok(stat) => self.found_at(
+                name,
+                kind,
+                found_type(FileType::from_raw_mode(stat.st_mode)),
+                identity(&stat),
+            ),
+            // Gone under the walk: nothing to bind, or to move.
+            Err(rustix::io::Errno::NOENT) => Ok(()),
+            Err(errno) => {
+                let refusal = WalkRefusal::Io(format!(
+                    "{}: {}",
+                    self.shown_path(),
+                    std::io::Error::from(errno)
+                ));
+                self.fail(refusal)
+            }
+        }
+    }
+
+    /// `name` in the directory on top, at the walk's path, is protected: at
+    /// launch, to be bound; afterwards, moved aside unless it is what the
+    /// launch bound there.
+    fn found_at(
+        &mut self,
+        name: &OsStr,
+        kind: ProtectedPathKind,
+        file_type: FoundType,
+        identity: (u64, u64),
+    ) -> Result<(), WalkRefusal> {
+        let named = self.frames.last().is_some_and(|f| f.named) && name.to_str().is_some();
+        let Some(mover) = self.mover.as_ref() else {
+            self.found.push(FoundPath {
+                relative: self.path.clone(),
+                kind,
+                file_type,
+                identity,
+                named,
+            });
+            // Past the bound nothing more is needed to refuse.
+            if self.found.len() > MAX_BOUND_PATHS {
+                return Err(WalkRefusal::TooMany);
+            }
+            return Ok(());
+        };
+        if mover
+            .bound
+            .get(self.path.as_str())
+            .is_some_and(|bound| bound.identity.is_none_or(|known| known == identity))
+        {
+            return Ok(());
+        }
+        // The fault matrix's host killed during a walk afterwards: something
+        // found, nothing yet moved.
+        oath_core::failpoint!("protected.quarantining");
+        #[cfg(test)]
+        tests::BEFORE_MOVE.with(|hook| {
+            if let Some(hook) = hook.borrow_mut().as_mut() {
+                hook();
+            }
+        });
+        if let Some(outcome) = self.move_aside(name, file_type) {
+            if outcome == QuarantineOutcome::LeftInPlace {
+                tracing::error!(path = %self.path,
+                    "a protected path a process created could not be set aside and is left in place; a later walk tries again");
+                self.incomplete = true;
+            }
+            let path = self.path.clone();
+            if let Some(mover) = self.mover.as_mut() {
+                mover.found.push(ProtectedPathFound {
+                    path,
+                    kind,
+                    outcome,
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// Enter the subdirectory `name` of the directory on top.
+    fn descend(&mut self, name: &OsStr, within: bool) -> Result<(), WalkRefusal> {
+        let len = self.push_name(name);
+        let result = self.open_and_list(name, within, len);
+        if self
+            .frames
+            .last()
+            .is_none_or(|f| f.parent_len != len || f.name != name)
+        {
+            // Not entered: back to the parent's path.
+            self.path.truncate(len);
+        }
+        result
+    }
+
+    fn open_and_list(&mut self, name: &OsStr, within: bool, len: usize) -> Result<(), WalkRefusal> {
+        if self.path.len() > MAX_WALKED_PATH_BYTES {
+            if self.launching() {
+                return Err(WalkRefusal::TooDeep(self.path.clone()));
+            }
+            tracing::warn!(path = %self.path,
+                "a directory in a workspace lies deeper than the walk enters; setting it aside whole");
+            return self.judge_found(name, ProtectedPathKind::Unreadable);
+        }
+        let opened = {
+            let parent = self
+                .frames
+                .last()
+                .and_then(|f| f.fd.as_ref())
+                .expect("the top directory is held");
+            if self.mover.is_none() {
+                Opened::from_launch(parent, name, self.me)
+            } else {
+                Opened::from_handle(parent, name, self.me)
+            }
+        };
+        let fd = match opened {
+            Opened::Dir(fd, changed) => {
+                if changed {
+                    tracing::warn!(path = %self.path,
+                        "a directory in a workspace was made unreadable; its owner's read and search were given back");
+                    self.restored.push(self.path.clone());
+                }
+                fd
+            }
+            Opened::Gone => return Ok(()),
+            Opened::OthersUnreadable(errno) => {
+                tracing::warn!(path = %self.path, %errno,
+                    "a directory in a workspace another user owns could not be read for protected paths");
+                return Ok(());
+            }
+            Opened::OwnUnreadable => {
+                return Err(WalkRefusal::Unreadable(self.path.clone()));
+            }
+            Opened::Changed => {
+                let refusal = WalkRefusal::Changed(self.path.clone());
+                return self.fail(refusal);
+            }
+            Opened::Unrestorable(errno, identity) => {
+                tracing::warn!(path = %self.path, %errno,
+                    "a directory in a workspace was made unreadable and its mode could not be given back; setting it aside whole");
+                return self.found_at(
+                    name,
+                    ProtectedPathKind::Unreadable,
+                    FoundType::Directory,
+                    identity,
+                );
+            }
+            Opened::Failed(errno) => {
+                let refusal =
+                    WalkRefusal::Io(format!("{}: {}", self.path, std::io::Error::from(errno)));
+                return self.fail(refusal);
+            }
+        };
+        let identity = match rustix::fs::fstat(&fd) {
+            Ok(stat) => identity(&stat),
+            Err(errno) => {
+                let refusal = WalkRefusal::Io(std::io::Error::from(errno).to_string());
+                return self.fail(refusal);
+            }
+        };
+        let named = self.frames.last().is_some_and(|f| f.named) && name.to_str().is_some();
+        self.frames.push(Frame {
+            fd: Some(fd),
+            identity,
+            name: name.to_owned(),
+            parent_len: len,
+            pending: Vec::new(),
+            within,
+            named,
+        });
+        // Only the deepest are held, and the root.
+        let depth = self.frames.len() - 1;
+        if depth > HELD_DIRECTORIES {
+            self.frames[depth - HELD_DIRECTORIES].fd = None;
+        }
+        self.list()
+    }
+
+    /// Leave the directory on top, which has nothing left to enter, for its
+    /// parent, opened again if it was let go.
+    fn ascend(&mut self) -> Result<(), WalkRefusal> {
+        let child = self.frames.pop().expect("a directory on top");
+        self.leave(&child);
+        let Some(parent) = self.frames.len().checked_sub(1) else {
+            return Ok(());
+        };
+        if self.frames[parent].fd.is_some() {
+            return Ok(());
+        }
+        let expected = self.frames[parent].identity;
+        let through_parent = child.fd.as_ref().and_then(|fd| {
+            rustix::fs::openat(fd, c"..", DIRECTORY, Mode::empty())
+                .ok()
+                .filter(|fd| rustix::fs::fstat(fd).is_ok_and(|s| identity(&s) == expected))
+        });
+        let reopened = through_parent.or_else(|| self.reopen(parent));
+        if let Some(fd) = reopened {
+            self.frames[parent].fd = Some(fd);
+            return Ok(());
+        }
+        let refusal = WalkRefusal::Changed(self.shown_path());
+        self.fail(refusal)?;
+        // Afterwards: what is left of it cannot be reached, and is left to
+        // a later walk.
+        self.frames[parent].pending.clear();
+        Ok(())
+    }
+
+    /// The walk's path and the quarantine's cursor back at the parent of
+    /// `frame`, which was on top.
+    fn leave(&mut self, frame: &Frame) {
+        self.path.truncate(frame.parent_len);
+        let depth = self.frames.len();
+        if let Some(mover) = self.mover.as_mut()
+            && let Some((dest, at)) = mover.dest.take()
+        {
+            mover.dest = if at == depth {
+                // Up with the walk; the root's is let go as the walk ends.
+                depth.checked_sub(1).and_then(|up| {
+                    rustix::fs::openat(&dest, c"..", DIRECTORY, Mode::empty())
+                        .ok()
+                        .map(|fd| (fd, up))
+                })
+            } else {
+                Some((dest, at))
+            };
+        }
+    }
+
+    /// Open the directory at `index` again by name from the nearest held
+    /// directory above it, each the same directory it was.
+    fn reopen(&self, index: usize) -> Option<OwnedFd> {
+        let from = (0..index).rev().find(|&i| self.frames[i].fd.is_some())?;
+        let mut current = rustix::fs::openat(
+            self.frames[from].fd.as_ref()?,
+            c".",
+            DIRECTORY,
+            Mode::empty(),
+        )
+        .ok()?;
+        for frame in &self.frames[from + 1..=index] {
+            current =
+                rustix::fs::openat(&current, frame.name.as_os_str(), DIRECTORY, Mode::empty())
+                    .ok()?;
+            if rustix::fs::fstat(&current).map(|s| identity(&s)).ok()? != frame.identity {
+                return None;
+            }
+        }
+        Some(current)
+    }
+
+    /// Move `name`, in the directory on top, aside: into the quarantine at
+    /// its place, or, when that is on another filesystem, refused, or there
+    /// is none, renamed in its own directory. `None` when nothing is there
+    /// any more.
+    ///
+    /// The directory it is moved out of, and a directory moved itself, that
+    /// the host's user owns and cannot write, are given their owner's write
+    /// first, each through its own handle, and named in `restored`: a
+    /// process could otherwise keep a `.git` where it is by taking write
+    /// away from it or from the directory holding it (**Provisional**).
+    fn move_aside(&mut self, name: &OsStr, file_type: FoundType) -> Option<QuarantineOutcome> {
+        #[cfg(test)]
+        if tests::REFUSE_MOVING.with(std::cell::Cell::get) {
+            return Some(QuarantineOutcome::LeftInPlace);
+        }
+        let top = self.frames.len() - 1;
+        let parent = self.frames[top]
+            .fd
+            .as_ref()
+            .expect("the top directory is held");
+        // The walk's path is the found path's; its directory's is the part
+        // before its last component, `.` for the root.
+        let parent_shown = match self.path.rsplit_once('/') {
+            Some((dir, _)) if top > 0 => dir.to_owned(),
+            _ => ".".to_owned(),
+        };
+        match writable(parent) {
+            Ok(false) => {}
+            Ok(true) => {
+                tracing::warn!(path = %parent_shown,
+                    "a directory in a workspace was made unwritable; its owner's write was given back");
+                self.restored.push(parent_shown);
+            }
+            Err(errno) => {
+                tracing::warn!(%errno, path = %self.path,
+                    "a protected path's directory could not be made writable to set it aside");
+                return Some(QuarantineOutcome::LeftInPlace);
+            }
+        }
+        if file_type == FoundType::Directory
+            && let Ok(handle) = rustix::fs::openat(parent, name, HANDLE, Mode::empty())
+            && let Ok(stat) = rustix::fs::fstat(&handle)
+        {
+            const OWNER_WRITE: u32 = 0o200;
+            let mode = stat.st_mode & 0o7777;
+            if stat.st_uid == self.me
+                && mode & OWNER_WRITE == 0
+                && give_back(&handle, mode | OWNER_WRITE).is_ok()
+            {
+                tracing::warn!(path = %self.path,
+                    "a protected directory was made unwritable; its owner's write was given back to move it");
+                self.restored.push(self.path.clone());
+            }
+        }
+        if let Some(target) = self.destination() {
+            let parent = self.frames[top]
+                .fd
+                .as_ref()
+                .expect("the top directory is held");
+            match rustix::fs::renameat_with(parent, name, &target, name, RenameFlags::NOREPLACE) {
+                Ok(()) => return Some(QuarantineOutcome::Moved),
+                Err(rustix::io::Errno::NOENT) => return None,
+                // Another filesystem; a directory whose own mode still
+                // refuses it the change of parent (its `..` is rewritten,
+                // which needs write on it); or a path already moved there by
+                // this walk: renamed in place below, which needs neither.
+                Err(
+                    rustix::io::Errno::XDEV | rustix::io::Errno::ACCESS | rustix::io::Errno::EXIST,
+                ) => {}
+                Err(errno) => {
+                    tracing::warn!(%errno, path = %self.path,
+                        "a protected path could not be moved into quarantine");
+                    return Some(QuarantineOutcome::LeftInPlace);
+                }
+            }
+        }
+        let parent = self.frames[top]
+            .fd
+            .as_ref()
+            .expect("the top directory is held");
+        let mover = self.mover.as_mut().expect("a walk afterwards");
+        let walk = (mover.number)();
+        for _ in 0..RENAME_ATTEMPTS {
+            let Some(renamed) = renamed_in_place(name, mover.process_id, walk) else {
+                break;
+            };
+            match rustix::fs::renameat_with(parent, name, parent, &renamed, RenameFlags::NOREPLACE)
+            {
+                Ok(()) => return Some(QuarantineOutcome::RenamedInPlace),
+                Err(rustix::io::Errno::NOENT) => return None,
+                // A name a process made ready: another one.
+                Err(rustix::io::Errno::EXIST) => {}
+                Err(errno) => {
+                    tracing::warn!(%errno, path = %self.path,
+                        "a protected path could not be renamed in place");
+                    break;
+                }
+            }
+        }
+        Some(QuarantineOutcome::LeftInPlace)
+    }
+
+    /// The directory in the quarantine for the directory on top, each one
+    /// on the way made `0700` where missing; `None` when there is no
+    /// quarantine, or it cannot be made.
+    fn destination(&mut self) -> Option<OwnedFd> {
+        let top = self.frames.len() - 1;
+        let mover = self.mover.as_mut()?;
+        if mover.walk_root.is_none() {
+            let made = mover.quarantine.process_dir(mover.process_id).and_then(|dir| {
+                match walk_dir(&dir, (mover.number)()) {
+                    Ok(fd) => Some(fd),
+                    Err(error) => {
+                        tracing::warn!(%error, "the quarantine could not be made; renaming in place");
+                        None
+                    }
+                }
+            });
+            mover.walk_root = Some(made);
+        }
+        let walk_root = mover.walk_root.as_ref()?.as_ref()?;
+        let (mut current, mut at) = match mover.dest.take() {
+            Some(dest) => dest,
+            None => (
+                rustix::fs::openat(walk_root, c".", DIRECTORY, Mode::empty()).ok()?,
+                0,
+            ),
+        };
+        while at < top {
+            let name = self.frames[at + 1].name.as_os_str();
+            match rustix::fs::mkdirat(&current, name, Mode::from_raw_mode(0o700)) {
+                Ok(()) | Err(rustix::io::Errno::EXIST) => {}
+                Err(errno) => {
+                    tracing::warn!(%errno, "a directory in the quarantine could not be made");
+                    mover.dest = Some((current, at));
+                    return None;
+                }
+            }
+            match rustix::fs::openat(&current, name, DIRECTORY, Mode::empty()) {
+                Ok(next) => {
+                    current = next;
+                    at += 1;
+                }
+                Err(errno) => {
+                    tracing::warn!(%errno, "a directory in the quarantine could not be opened");
+                    mover.dest = Some((current, at));
+                    return None;
+                }
+            }
+        }
+        let target = rustix::fs::openat(&current, c".", DIRECTORY, Mode::empty()).ok();
+        mover.dest = Some((current, at));
+        target
+    }
+}
+
+/// How the directory a walk is to enter was opened.
+enum Opened {
+    /// Opened to be listed, and whether its owner's read and search had to
+    /// be given back first.
+    Dir(OwnedFd, bool),
+    /// Gone, or no longer a directory, with nothing to enter.
+    Gone,
+    /// Another user owns it and it cannot be opened: skipped, as the
+    /// process could neither have made it nor read it.
+    OthersUnreadable(rustix::io::Errno),
+    /// At launch: the host's user owns it and cannot read it.
+    OwnUnreadable,
+    /// At launch: it became a link or a file under the walk.
+    Changed,
+    /// Afterwards: the host's user owns it and cannot read or search it,
+    /// and its mode could not be given back; and which file it is.
+    Unrestorable(rustix::io::Errno, (u64, u64)),
+    /// It could not be opened for another reason: the host short of
+    /// descriptors or memory among them.
+    Failed(rustix::io::Errno),
+}
+
+impl Opened {
+    /// At launch: opened as a directory, never through a link.
+    fn from_launch(parent: &OwnedFd, name: &OsStr, me: u32) -> Self {
+        match rustix::fs::openat(parent, name, DIRECTORY, Mode::empty()) {
+            Ok(fd) => Self::Dir(fd, false),
+            Err(rustix::io::Errno::NOENT) => Self::Gone,
+            Err(errno @ rustix::io::Errno::ACCESS) => {
+                let owner =
+                    rustix::fs::statat(parent, name, AtFlags::SYMLINK_NOFOLLOW).map(|s| s.st_uid);
+                // One another user owns cannot be read by the process
+                // either, which has this host's user's credentials, nor its
+                // mode changed; one the host's user owns can.
+                if owner.is_ok_and(|uid| uid == me) {
+                    Self::OwnUnreadable
+                } else {
+                    Self::OthersUnreadable(errno)
+                }
+            }
+            Err(rustix::io::Errno::LOOP | rustix::io::Errno::NOTDIR) => Self::Changed,
+            Err(errno) => Self::Failed(errno),
+        }
+    }
+
+    /// Afterwards: taken hold of through a handle that names it without
+    /// reading it, never through a link, its owner's read and search given
+    /// back where a process took them away, then opened through that
+    /// handle.
+    fn from_handle(parent: &OwnedFd, name: &OsStr, me: u32) -> Self {
+        let handle = match rustix::fs::openat(parent, name, HANDLE, Mode::empty()) {
+            Ok(handle) => handle,
+            Err(rustix::io::Errno::NOENT | rustix::io::Errno::LOOP | rustix::io::Errno::NOTDIR) => {
+                return Self::Gone;
+            }
+            Err(errno) => return Self::Failed(errno),
+        };
+        match searchable(&handle, me) {
+            Searchable::Open(fd, changed) => Self::Dir(fd, changed),
+            Searchable::Unrestorable(errno) => match rustix::fs::fstat(&handle) {
+                Ok(stat) => Self::Unrestorable(errno, identity(&stat)),
+                Err(errno) => Self::Failed(errno),
+            },
+            Searchable::Refused(errno) => Self::OthersUnreadable(errno),
+            Searchable::Short(errno) => Self::Failed(errno),
+        }
+    }
+}
+
+/// The entries of the directory `fd` holds, but `.` and `..`, each with the
+/// type the listing gave.
+fn read_entries(fd: &OwnedFd) -> rustix::io::Result<Vec<(OsString, FileType)>> {
+    let mut entries = Vec::new();
+    let mut listing = rustix::fs::Dir::read_from(fd)?;
+    for entry in listing.by_ref() {
+        let entry = entry?;
+        let name = entry.file_name();
+        if name == c"." || name == c".." {
+            continue;
+        }
+        entries.push((
+            OsStr::from_bytes(name.to_bytes()).to_owned(),
+            entry.file_type(),
+        ));
+    }
+    Ok(entries)
+}
+
+/// A name for `leaf` renamed in its own directory: one no rule treats as a
+/// `.git` or a `.oath`, naming the process and the walk, and ending in
+/// sixteen random hexadecimal digits a process cannot foresee, so it cannot
+/// make the name ready beforehand and keep the path where it is. `None` when
+/// the system has no randomness to give.
+fn renamed_in_place(leaf: &OsStr, process_id: ProcessId, walk: u32) -> Option<OsString> {
+    let mut bits = [0_u8; 8];
+    ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut bits).ok()?;
+    let random: String = bits.iter().map(|b| format!("{b:02x}")).collect();
+    let mut renamed = leaf.to_owned();
+    renamed.push(format!("{RENAMED_SUFFIX}{process_id}-{walk}-{random}"));
+    Some(renamed)
 }
 
 /// Walk `root` before a writable sandbox is mounted over it, and find every
 /// protected path to bind read-only: each nested `.git`, each nested `.oath`,
-/// and each classified path `rules` does not leave writable. The root's own
-/// `.git` and `.oath` are not among them: the backend binds those whatever is
-/// there.
+/// each directory git takes as a repository without one, and each classified
+/// path `rules` does not leave writable. The root's own `.git` and `.oath` are
+/// not among them: the backend binds those whatever is there.
 ///
-/// Afterwards (`launching` false), a directory the host's user owns that
-/// its owner cannot read or search was made so while the process ran,
-/// since the launch refuses one: the process, as that user, could hide a
-/// `.git` from the walk by `chmod 000` and the person would meet it once
-/// they restored the mode. Its owner's read and search are given back
-/// through a handle that follows no link, and it is walked as any other;
-/// one whose mode cannot be given back is found whole, as
-/// [`ProtectedPathKind::Unreadable`], and set aside (**Provisional**). One
-/// another user owns is skipped, as the process can neither have made it nor
-/// read it.
-fn walk(root: &Path, rules: &Rules, launching: bool) -> Result<Found, WalkRefusal> {
-    let io = |e: std::io::Error| WalkRefusal::Io(e.to_string());
-    let me = rustix::process::getuid().as_raw();
-    let mut restored = Vec::new();
-    let top = if launching {
-        rustix::fs::open(root, DIRECTORY, Mode::empty()).map_err(|e| io(e.into()))?
-    } else {
-        let handle = rustix::fs::open(root, HANDLE, Mode::empty()).map_err(|e| io(e.into()))?;
-        match searchable(&handle, me) {
-            Searchable::Open(top, changed) => {
-                if changed {
-                    restored.push(".".to_owned());
-                }
-                top
-            }
-            // The root cannot be set aside: the walk fails, and is logged.
-            Searchable::Unrestorable(errno) | Searchable::Refused(errno) => {
-                return Err(io(errno.into()));
-            }
-        }
+/// Through directory handles, following no link, holding no more than
+/// [`HELD_DIRECTORIES`] of them however wide or deep the workspace, and
+/// entering no directory deeper than [`MAX_WALKED_PATH_BYTES`]. Each entry
+/// costs the walk once, and a glob is matched against its path alone, so
+/// the walk is linear in the entries it lists, each bounded by the path's
+/// bound.
+fn launch_paths(root: &Path, rules: &Rules) -> Result<Vec<FoundPath>, WalkRefusal> {
+    let mut walk = Walk {
+        rules,
+        me: rustix::process::getuid().as_raw(),
+        path: String::new(),
+        frames: Vec::new(),
+        found: Vec::new(),
+        mover: None,
+        restored: Vec::new(),
+        incomplete: false,
     };
-    let mut found = Vec::new();
-    let mut stack: Vec<(OwnedFd, Vec<OsString>)> = vec![(top, Vec::new())];
-    while let Some((dir, prefix)) = stack.pop() {
-        let mut entries: Vec<(OsString, FileType)> = Vec::new();
-        let mut listing = rustix::fs::Dir::read_from(&dir).map_err(|e| io(e.into()))?;
-        for entry in listing.by_ref() {
-            let entry = entry.map_err(|e| io(e.into()))?;
-            let name = entry.file_name();
-            if name == c"." || name == c".." {
-                continue;
-            }
-            entries.push((
-                OsStr::from_bytes(name.to_bytes()).to_owned(),
-                entry.file_type(),
-            ));
-        }
-        drop(listing);
-        for (name, listed) in entries {
-            let mut components = prefix.clone();
-            components.push(name.clone());
-            let relative = shown(&components);
-            let text = name.to_str();
-            let at_top = prefix.is_empty();
-            let git = text.is_some_and(is_git_name);
-            let oath = text.is_some_and(is_oath_name);
-            if (git || oath) && at_top {
-                // The root's own, which the backend binds whatever is there.
-                continue;
-            }
-            let kind = if git {
-                Some(ProtectedPathKind::Git)
-            } else if oath {
-                Some(ProtectedPathKind::PolicyConfiguration)
-            } else if classified_by(&rules.globs, &relative) && !rules.granted(&relative) {
-                Some(ProtectedPathKind::Classified)
-            } else {
-                None
-            };
-            if let Some(kind) = kind {
-                let stat =
-                    match rustix::fs::statat(&dir, name.as_os_str(), AtFlags::SYMLINK_NOFOLLOW) {
-                        Ok(stat) => stat,
-                        // Gone under the walk: nothing to bind, or to move.
-                        Err(rustix::io::Errno::NOENT) => continue,
-                        Err(errno) => return Err(io(errno.into())),
-                    };
-                found.push(FoundPath {
-                    relative,
-                    components,
-                    kind,
-                    file_type: found_type(FileType::from_raw_mode(stat.st_mode)),
-                    identity: identity(&stat),
-                });
-                // No `.git`, no `.oath` and no path bound read-only is
-                // entered: what lies below it is covered by it.
-                continue;
-            }
-            let directory = match listed {
-                FileType::Directory => true,
-                FileType::Unknown => {
-                    match rustix::fs::statat(&dir, name.as_os_str(), AtFlags::SYMLINK_NOFOLLOW) {
-                        Ok(stat) => FileType::from_raw_mode(stat.st_mode) == FileType::Directory,
-                        Err(_) => false,
-                    }
-                }
-                _ => false,
-            };
-            if !directory {
-                continue;
-            }
-            if !launching {
-                let handle = match rustix::fs::openat(&dir, name.as_os_str(), HANDLE, Mode::empty())
-                {
-                    Ok(handle) => handle,
-                    // Gone, or no longer a directory: nothing to enter.
-                    Err(
-                        rustix::io::Errno::NOENT
-                        | rustix::io::Errno::LOOP
-                        | rustix::io::Errno::NOTDIR,
-                    ) => continue,
-                    Err(errno) => return Err(io(errno.into())),
-                };
-                match searchable(&handle, me) {
-                    Searchable::Open(next, changed) => {
-                        if changed {
-                            tracing::warn!(path = %relative,
-                                "a directory in a workspace was made unreadable; its owner's read and search were given back");
-                            restored.push(relative.clone());
-                        }
-                        stack.push((next, components));
-                    }
-                    Searchable::Unrestorable(errno) => {
-                        tracing::warn!(path = %relative, %errno,
-                            "a directory in a workspace was made unreadable and its mode could not be given back; setting it aside whole");
-                        let Ok(stat) = rustix::fs::fstat(&handle) else {
-                            continue;
-                        };
-                        found.push(FoundPath {
-                            relative,
-                            components,
-                            kind: ProtectedPathKind::Unreadable,
-                            file_type: FoundType::Directory,
-                            identity: identity(&stat),
-                        });
-                    }
-                    Searchable::Refused(errno) => {
-                        tracing::warn!(path = %relative, %errno,
-                            "a directory in a workspace another user owns could not be read for protected paths");
-                    }
-                }
-                continue;
-            }
-            match rustix::fs::openat(&dir, name.as_os_str(), DIRECTORY, Mode::empty()) {
-                Ok(next) => stack.push((next, components)),
-                Err(rustix::io::Errno::NOENT) => {}
-                Err(rustix::io::Errno::ACCESS) => {
-                    let owner =
-                        rustix::fs::statat(&dir, name.as_os_str(), AtFlags::SYMLINK_NOFOLLOW)
-                            .map(|s| s.st_uid);
-                    // One another user owns cannot be read by the process
-                    // either, which has this host's user's credentials, nor
-                    // its mode changed; one the host's user owns can.
-                    if owner.is_ok_and(|uid| uid == me) {
-                        return Err(WalkRefusal::Unreadable(relative));
-                    }
-                    tracing::warn!(path = %relative, "a directory in a workspace could not be read for protected paths");
-                }
-                Err(rustix::io::Errno::LOOP | rustix::io::Errno::NOTDIR) => {
-                    return Err(WalkRefusal::Changed(relative));
-                }
-                Err(errno) => return Err(io(errno.into())),
-            }
-        }
-    }
+    walk.run(root)?;
+    let mut found = walk.found;
     found.sort_by(|a, b| a.relative.cmp(&b.relative));
-    Ok(Found {
-        paths: found,
-        restored,
-    })
+    Ok(found)
+}
+
+/// Walk `launch`'s workspace afterwards and move aside each protected path
+/// that is not what it bound, as it is found.
+///
+/// A directory the host's user owns that its owner cannot read or search
+/// was made so while the process ran, since the launch refuses one: the
+/// process, as that user, could hide a `.git` from the walk by `chmod 000`
+/// and the person would meet it once they restored the mode. Its owner's
+/// read and search are given back through a handle that follows no link,
+/// and it is walked as any other; one whose mode cannot be given back, and
+/// one deeper than the walk enters, is set aside whole, as
+/// [`ProtectedPathKind::Unreadable`] (**Provisional**). One another user owns
+/// is skipped, as the process can neither have made it nor read it.
+///
+/// Whatever it cannot look at, or move, it logs and goes past, and says the
+/// walk is incomplete; what it found and moved is kept.
+fn after_walk(
+    launch: &ProtectedLaunch,
+    process_id: ProcessId,
+    quarantine: &Quarantine,
+    number: &mut dyn FnMut() -> u32,
+) -> Walked {
+    let bound = launch
+        .bound
+        .iter()
+        .map(|b| (b.relative.as_str(), b))
+        .collect();
+    let mut walk = Walk {
+        rules: &launch.rules,
+        me: rustix::process::getuid().as_raw(),
+        path: String::new(),
+        frames: Vec::new(),
+        found: Vec::new(),
+        mover: Some(Mover {
+            bound,
+            quarantine,
+            process_id,
+            number,
+            walk_root: None,
+            dest: None,
+            found: Vec::new(),
+        }),
+        restored: Vec::new(),
+        incomplete: false,
+    };
+    if let Err(refusal) = walk.run(&launch.root) {
+        tracing::warn!(process = %process_id, %refusal,
+            "a process's workspace could not be walked for protected paths");
+        walk.incomplete = true;
+    }
+    let found = walk.mover.map(|m| m.found).unwrap_or_default();
+    Walked {
+        found,
+        restored: walk.restored,
+        incomplete: walk.incomplete,
+    }
 }
 
 /// What became of a directory the walk afterwards took hold of.
@@ -602,6 +1369,9 @@ enum Searchable {
     Unrestorable(rustix::io::Errno),
     /// Another user owns it and it cannot be opened.
     Refused(rustix::io::Errno),
+    /// It could not be opened because the host is short of descriptors or
+    /// memory, whoever owns it: not judged, and the walk not complete.
+    Short(rustix::io::Errno),
 }
 
 /// Open the directory `handle` names to list it, first giving its owner
@@ -609,9 +1379,14 @@ enum Searchable {
 /// either. The mode is changed through `handle` itself, which follows no
 /// link and names the one directory judged, and the directory is opened
 /// through it, so what is changed and what is entered are the same file.
+///
+/// Only a directory another user owns is ever skipped: one the host's user
+/// owns that cannot be opened is set aside whole, unless the host is short
+/// of descriptors or memory, which says nothing of the directory.
 fn searchable(handle: &OwnedFd, me: u32) -> Searchable {
     let stat = match rustix::fs::fstat(handle) {
         Ok(stat) => stat,
+        Err(errno) if transient(errno) => return Searchable::Short(errno),
         Err(errno) => return Searchable::Refused(errno),
     };
     let owned = stat.st_uid == me;
@@ -619,16 +1394,18 @@ fn searchable(handle: &OwnedFd, me: u32) -> Searchable {
     let mut changed = false;
     if owned && mode & OWNER_READ_SEARCH != OWNER_READ_SEARCH {
         if let Err(errno) = give_back(handle, mode | OWNER_READ_SEARCH) {
+            if transient(errno) {
+                return Searchable::Short(errno);
+            }
             return Searchable::Unrestorable(errno);
         }
         changed = true;
     }
     match rustix::fs::openat(handle, c".", DIRECTORY, Mode::empty()) {
         Ok(dir) => Searchable::Open(dir, changed),
+        Err(errno) if transient(errno) => Searchable::Short(errno),
         // Changed again since, or refused despite its mode: not judged.
-        Err(errno @ (rustix::io::Errno::ACCESS | rustix::io::Errno::PERM)) if owned => {
-            Searchable::Unrestorable(errno)
-        }
+        Err(errno) if owned => Searchable::Unrestorable(errno),
         Err(errno) => Searchable::Refused(errno),
     }
 }
@@ -661,16 +1438,6 @@ const fn found_type(file_type: FileType) -> FoundType {
     }
 }
 
-/// Components as a `/`-separated path, a name that is not UTF-8 shown with
-/// its bytes replaced.
-fn shown(components: &[OsString]) -> String {
-    components
-        .iter()
-        .map(|c| c.to_string_lossy().into_owned())
-        .collect::<Vec<_>>()
-        .join("/")
-}
-
 /// What a launch protected: the paths it binds read-only, and what the walk
 /// afterwards judges by.
 #[derive(Debug, Clone)]
@@ -690,17 +1457,6 @@ struct Bound {
     identity: Option<(u64, u64)>,
 }
 
-impl Bound {
-    /// Whether `found` is this bound path still: at its place, and, when
-    /// its file is known, the same file.
-    fn is(&self, found: &FoundPath) -> bool {
-        self.relative == found.relative
-            && self
-                .identity
-                .is_none_or(|identity| identity == found.identity)
-    }
-}
-
 impl ProtectedLaunch {
     /// The paths to bind read-only, relative to the workspace's root.
     #[must_use]
@@ -717,19 +1473,20 @@ impl ProtectedLaunch {
 /// Returns why the sandbox is refused: a protected path that is a link,
 /// more than [`MAX_BOUND_PATHS`] of them, a directory the host's user owns
 /// that cannot be read, a protected path whose name is not UTF-8, a
-/// directory that changed under the walk, or a workspace that cannot be
-/// read.
+/// directory that changed under the walk, one deeper than
+/// [`MAX_WALKED_PATH_BYTES`], a root git takes as a repository, or a
+/// workspace that cannot be read.
 pub fn launch_walk(
     root: &Path,
     protection: &Protection,
     context: &CapabilityContext,
 ) -> Result<ProtectedLaunch, WalkRefusal> {
     let rules = protection.rules(context);
-    let bound = walk(root, &rules, true)?.paths;
+    let bound = launch_paths(root, &rules)?;
     if let Some(link) = bound.iter().find(|f| f.file_type == FoundType::Link) {
         return Err(WalkRefusal::Link(link.relative.clone()));
     }
-    if bound.iter().any(|f| !f.named()) {
+    if bound.iter().any(|f| !f.named) {
         return Err(WalkRefusal::Unnamed);
     }
     if bound.len() > MAX_BOUND_PATHS {
@@ -791,6 +1548,10 @@ pub struct ProtectedWatch {
     /// How many walks found anything, so each gets a directory of its own;
     /// held across a walk, so two never overlap.
     walks: Mutex<u32>,
+    /// Whether the process has ended, its last walk asked for: every walk
+    /// from then on is a last one.
+    ended: std::sync::atomic::AtomicBool,
+    /// Whether a last walk looked everywhere, after which none is made.
     finished: std::sync::atomic::AtomicBool,
 }
 
@@ -809,6 +1570,7 @@ impl ProtectedWatch {
             launch,
             quarantine,
             walks: Mutex::new(0),
+            ended: std::sync::atomic::AtomicBool::new(false),
             finished: std::sync::atomic::AtomicBool::new(false),
         }
     }
@@ -825,7 +1587,8 @@ impl ProtectedWatch {
         &self.context
     }
 
-    /// Whether its last walk, at its end, has been made.
+    /// Whether a walk after its end looked everywhere, so none is made
+    /// again.
     #[must_use]
     pub fn finished(&self) -> bool {
         self.finished.load(std::sync::atomic::Ordering::Acquire)
@@ -833,10 +1596,16 @@ impl ProtectedWatch {
 
     /// Walk the workspace again and quarantine every protected path not
     /// bound at launch, the same file at the same path. `last` at the process's
-    /// end, after which no turn's end walks it again. Returns what was found
-    /// and what became of each, in the order found, and the directories whose
-    /// owner's read and search the walk gave back; empty when there were none,
-    /// or when the workspace cannot be read, which is logged.
+    /// end. Returns what was found and what became of each, by path, the
+    /// directories whose owner's read and search the walk gave back, and
+    /// whether it could not look everywhere.
+    ///
+    /// A walk that could not look everywhere, or left something in place,
+    /// is made again at once, three times in all (`WALK_ATTEMPTS`), under the
+    /// same number, what each found kept. One after the process's end that
+    /// still could not leaves the watch unfinished, so the walk at its
+    /// session's next root turn's end makes it again (**Provisional**); a last
+    /// walk that did leaves it finished.
     pub fn check(&self, last: bool) -> Walked {
         let mut walks = self
             .walks
@@ -846,73 +1615,69 @@ impl ProtectedWatch {
             return Walked::default();
         }
         if last {
+            self.ended.store(true, std::sync::atomic::Ordering::Release);
+        }
+        let last = self.ended.load(std::sync::atomic::Ordering::Acquire);
+        let walked = walk_again(&self.launch, self.process_id, &self.quarantine, || {
+            *walks += 1;
+            *walks
+        });
+        if last && !walked.incomplete {
             self.finished
                 .store(true, std::sync::atomic::Ordering::Release);
         }
-        walk_again(&self.launch, self.process_id, &self.quarantine, || {
-            *walks += 1;
-            *walks
-        })
+        walked
     }
 }
 
 /// Walk `launch`'s workspace again and quarantine every protected path that
 /// is not one it bound, numbering the walk by `number` only when there is
-/// something to move.
+/// something to move, again while it could not look everywhere, up to
+/// [`WALK_ATTEMPTS`] times, every attempt's findings kept.
 fn walk_again(
     launch: &ProtectedLaunch,
     process_id: ProcessId,
     quarantine: &Quarantine,
     number: impl FnOnce() -> u32,
 ) -> Walked {
-    let Found { paths, restored } = match walk(&launch.root, &launch.rules, false) {
-        Ok(found) => found,
-        Err(refusal) => {
-            tracing::warn!(process = %process_id, %refusal,
-                "a process's workspace could not be walked for protected paths");
-            return Walked::default();
+    let mut number = Some(number);
+    let mut assigned = None;
+    let mut numbered =
+        || *assigned.get_or_insert_with(|| number.take().map_or(1, |number| number()));
+    let mut walked = Walked::default();
+    // By path, a later attempt's outcome for a path standing in place still
+    // taking the earlier's.
+    let mut found = std::collections::BTreeMap::new();
+    for attempt in 1..=WALK_ATTEMPTS {
+        let this = after_walk(launch, process_id, quarantine, &mut numbered);
+        found.extend(this.found.into_iter().map(|f| (f.path.clone(), f)));
+        walked.restored.extend(this.restored);
+        walked.incomplete = this.incomplete;
+        if !this.incomplete {
+            break;
         }
-    };
-    let created: Vec<FoundPath> = paths
-        .into_iter()
-        .filter(|f| !launch.bound.iter().any(|b| b.is(f)))
-        .collect();
-    if created.is_empty() {
-        return Walked {
-            found: Vec::new(),
-            restored,
-        };
+        tracing::warn!(process = %process_id, attempt,
+            "a process's workspace could not be walked everywhere for protected paths");
     }
-    // The fault matrix's host killed during a walk afterwards: something
-    // found, nothing yet moved.
-    oath_core::failpoint!("protected.quarantining");
-    let mut restored = restored;
-    let found = quarantine_all(
-        &launch.root,
-        &created,
-        process_id,
-        number(),
-        quarantine,
-        &mut restored,
-    );
-    restored.sort();
-    restored.dedup();
-    Walked { found, restored }
+    walked.found = found.into_values().collect();
+    walked.restored.sort();
+    walked.restored.dedup();
+    walked
 }
 
 /// Walk, for a host's recovery, the workspace at `root` of a process whose
 /// host stopped before walking it at the process's end, and quarantine
-/// every `.git` and `.oath` at any depth that is not at a place `bound`
-/// names, the paths its recorded spec bound read-only, relative to the
-/// workspace's root.
+/// every `.git`, `.oath` and directory git takes as a repository at any
+/// depth that is not at a place `bound` names, the paths its recorded spec
+/// bound read-only, relative to the workspace's root.
 ///
 /// Judged by place alone, since a spec records no file's identity, and by
-/// the fixed two alone, since a classified path is a policy's and recovery
-/// reads none (**Provisional**). The process has ended: its sandbox was
-/// ended first by the recovery's sweep. The walk's number in the quarantine
-/// follows any its process's earlier walks made. Returns what was found and
-/// what became of each, as [`ProtectedWatch::check`] does; empty when the
-/// workspace cannot be read, which is logged.
+/// the fixed kinds alone, since a classified path is a policy's and
+/// recovery reads none (**Provisional**). The process has ended: its
+/// sandbox was ended first by the recovery's sweep. The walk's number in
+/// the quarantine follows any its process's earlier walks made. Returns
+/// what was found and what became of each, as [`ProtectedWatch::check`]
+/// does, and whether it could not look everywhere, which is logged.
 #[must_use]
 pub fn recover(
     root: &Path,
@@ -962,73 +1727,20 @@ pub struct Walked {
     /// became of it.
     pub found: Vec<ProtectedPathFound>,
     /// The directories, relative to the workspace's root (`.` for the root),
-    /// that a process had made unreadable to their owner and whose owner's
-    /// read and search the walk gave back to look inside.
+    /// that a process had made unreadable or unwritable to their owner and
+    /// whose owner's read and search, or write, the walk gave back.
     pub restored: Vec<String>,
+    /// Whether the walk could not look everywhere, or left a protected path
+    /// in place: the workspace is not known to hold no other, and a later
+    /// walk tries again.
+    pub incomplete: bool,
 }
 
 impl Walked {
     /// Whether there is nothing to record.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.found.is_empty() && self.restored.is_empty()
-    }
-}
-
-/// Move each of `created` aside, through directory handles from `root`, and
-/// say what became of it. The walk's number, `walk`, names its directory in
-/// the quarantine and the suffix of a path renamed in place.
-fn quarantine_all(
-    root: &Path,
-    created: &[FoundPath],
-    process_id: ProcessId,
-    walk: u32,
-    quarantine: &Quarantine,
-    restored: &mut Vec<String>,
-) -> Vec<ProtectedPathFound> {
-    let top = match rustix::fs::open(root, DIRECTORY, Mode::empty()) {
-        Ok(top) => top,
-        Err(errno) => {
-            tracing::warn!(%errno, "a workspace could not be opened to quarantine protected paths");
-            return created
-                .iter()
-                .map(|f| record(f, QuarantineOutcome::LeftInPlace))
-                .collect();
-        }
-    };
-    // The walk's own directory in the quarantine, made only now that there
-    // is something to put in it.
-    let destination =
-        quarantine
-            .process_dir(process_id)
-            .and_then(|dir| match walk_dir(&dir, walk) {
-                Ok(fd) => Some(fd),
-                Err(error) => {
-                    tracing::warn!(%error, "the quarantine could not be made; renaming in place");
-                    None
-                }
-            });
-    let mut out = Vec::with_capacity(created.len());
-    for found in created {
-        // Gone before it could be moved: nothing is there to protect.
-        if let Some(outcome) = move_aside(
-            &top,
-            found,
-            destination.as_ref(),
-            (process_id, walk),
-            restored,
-        ) {
-            out.push(record(found, outcome));
-        }
-    }
-    out
-}
-
-fn record(found: &FoundPath, outcome: QuarantineOutcome) -> ProtectedPathFound {
-    ProtectedPathFound {
-        path: found.relative.clone(),
-        kind: found.kind,
-        outcome,
+        self.found.is_empty() && self.restored.is_empty() && !self.incomplete
     }
 }
 
@@ -1054,105 +1766,6 @@ fn walk_dir(process_dir: &Path, walk: u32) -> std::io::Result<OwnedFd> {
     )?)
 }
 
-/// Move one path aside: into `destination` at its relative place, or, when
-/// that is on another filesystem or there is none, renamed in its own
-/// directory. `None` when nothing is there any more.
-///
-/// A directory the path is moved out of that the host's user owns and
-/// cannot write is given its owner's write first, through its own handle,
-/// and named in `restored`: a process could otherwise keep a `.git` it made
-/// where it is by taking write away from the directory holding it
-/// (**Provisional**).
-fn move_aside(
-    top: &OwnedFd,
-    found: &FoundPath,
-    destination: Option<&OwnedFd>,
-    (process_id, walk): (ProcessId, u32),
-    restored: &mut Vec<String>,
-) -> Option<QuarantineOutcome> {
-    let Some((leaf, dirs)) = found.components.split_last() else {
-        return Some(QuarantineOutcome::LeftInPlace);
-    };
-    // Each directory on the way, from the root's handle, never through a
-    // link: a directory swapped for one since the walk leaves the path
-    // where it is rather than moving something elsewhere.
-    let mut parent = match rustix::fs::openat(top, c".", DIRECTORY, Mode::empty()) {
-        Ok(fd) => fd,
-        Err(_) => return Some(QuarantineOutcome::LeftInPlace),
-    };
-    for dir in dirs {
-        parent = match rustix::fs::openat(&parent, dir.as_os_str(), DIRECTORY, Mode::empty()) {
-            Ok(fd) => fd,
-            Err(rustix::io::Errno::NOENT) => return None,
-            Err(_) => return Some(QuarantineOutcome::LeftInPlace),
-        };
-    }
-    match writable(&parent) {
-        Ok(false) => {}
-        Ok(true) => {
-            let named = if dirs.is_empty() {
-                ".".to_owned()
-            } else {
-                shown(dirs)
-            };
-            tracing::warn!(path = %named,
-                "a directory in a workspace was made unwritable; its owner's write was given back");
-            restored.push(named);
-        }
-        Err(errno) => {
-            tracing::warn!(%errno, path = %found.relative,
-                "a protected path's directory could not be made writable to set it aside");
-            return Some(QuarantineOutcome::LeftInPlace);
-        }
-    }
-    if let Some(destination) = destination {
-        match into(destination, dirs) {
-            Ok(target) => {
-                match rustix::fs::renameat_with(
-                    &parent,
-                    leaf.as_os_str(),
-                    &target,
-                    leaf.as_os_str(),
-                    RenameFlags::NOREPLACE,
-                ) {
-                    Ok(()) => return Some(QuarantineOutcome::Moved),
-                    Err(rustix::io::Errno::NOENT) => return None,
-                    // Another filesystem, or a directory whose own mode
-                    // refuses it the change of parent (its `..` is
-                    // rewritten, which needs write on it): renamed in
-                    // place below, which needs neither.
-                    Err(rustix::io::Errno::XDEV | rustix::io::Errno::ACCESS) => {}
-                    Err(errno) => {
-                        tracing::warn!(%errno, path = %found.relative,
-                            "a protected path could not be moved into quarantine");
-                        return Some(QuarantineOutcome::LeftInPlace);
-                    }
-                }
-            }
-            Err(error) => {
-                tracing::warn!(%error, "a directory in the quarantine could not be made");
-            }
-        }
-    }
-    let mut renamed = leaf.clone();
-    renamed.push(format!("{RENAMED_SUFFIX}{process_id}-{walk}"));
-    match rustix::fs::renameat_with(
-        &parent,
-        leaf.as_os_str(),
-        &parent,
-        renamed.as_os_str(),
-        RenameFlags::NOREPLACE,
-    ) {
-        Ok(()) => Some(QuarantineOutcome::RenamedInPlace),
-        Err(rustix::io::Errno::NOENT) => None,
-        Err(errno) => {
-            tracing::warn!(%errno, path = %found.relative,
-                "a protected path could not be renamed in place");
-            Some(QuarantineOutcome::LeftInPlace)
-        }
-    }
-}
-
 /// Give the directory `dir` holds its owner's write when the host's user
 /// owns it and lacks it, through the handle itself, which names the one
 /// directory and follows no link. Whether it was given.
@@ -1167,26 +1780,83 @@ fn writable(dir: &OwnedFd) -> rustix::io::Result<bool> {
     Ok(true)
 }
 
-/// The directory in the walk's quarantine directory that `dirs` name, each
-/// made `0700` where missing, never through a link.
-fn into(destination: &OwnedFd, dirs: &[OsString]) -> std::io::Result<OwnedFd> {
-    let mut current = rustix::fs::openat(destination.as_fd(), c".", DIRECTORY, Mode::empty())?;
-    for dir in dirs {
-        match rustix::fs::mkdirat(&current, dir.as_os_str(), Mode::from_raw_mode(0o700)) {
-            Ok(()) | Err(rustix::io::Errno::EXIST) => {}
-            Err(errno) => return Err(errno.into()),
+/// The first directory, relative to `root` (`.` for the root itself), that
+/// writing `paths` there would leave a directory git takes as a repository
+/// while changing something within it: a `HEAD` with `objects` and `refs`,
+/// or with a `commondir`, standing there or among `paths`. `None` when there is
+/// none.
+///
+/// A file tool's write, and a change set's publish, is refused for it, as
+/// one under a `.git` is: such a directory's `config` runs `core.fsmonitor` and
+/// its hooks when a person types a git command there, so writing one, or
+/// completing one, is git metadata's mutation whatever it is named. Judged by
+/// git's own names, as git on this filesystem reads them, each standing
+/// whatever it is; a deletion is judged as a write.
+#[must_use]
+pub fn repository_written<'a>(
+    root: &Path,
+    paths: impl IntoIterator<Item = &'a str>,
+) -> Option<String> {
+    let mut written: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    let mut directories: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
+    for path in paths {
+        written.insert(path);
+        directories.insert("");
+        for (at, _) in path.match_indices('/') {
+            written.insert(&path[..at]);
+            directories.insert(&path[..at]);
         }
-        current = rustix::fs::openat(&current, dir.as_os_str(), DIRECTORY, Mode::empty())?;
     }
-    Ok(current)
+    directories.into_iter().find_map(|directory| {
+        let present = |name: &str| {
+            let relative = if directory.is_empty() {
+                name.to_owned()
+            } else {
+                format!("{directory}/{name}")
+            };
+            written.contains(relative.as_str()) || root.join(&relative).symlink_metadata().is_ok()
+        };
+        let holds =
+            present("HEAD") && ((present("objects") && present("refs")) || present("commondir"));
+        holds.then(|| {
+            if directory.is_empty() {
+                ".".to_owned()
+            } else {
+                directory.to_owned()
+            }
+        })
+    })
 }
 
 /// What the agent is told of protected paths a process created: one line,
 /// naming each with what became of it.
 #[must_use]
 pub fn notice(found: &[ProtectedPathFound]) -> Option<String> {
+    told(found, found.len(), false)
+}
+
+/// What the agent is told of a recorded attempt: as [`notice`], counting
+/// every path found, not only those listed, and saying when the walk could
+/// not look everywhere.
+#[must_use]
+pub fn attempt_notice(attempt: &oath_core::event::ProtectedPathAttempt) -> Option<String> {
+    told(
+        &attempt.paths,
+        usize::try_from(attempt.count).unwrap_or(usize::MAX),
+        attempt.incomplete,
+    )
+}
+
+fn told(found: &[ProtectedPathFound], count: usize, incomplete: bool) -> Option<String> {
+    let partial = if incomplete {
+        " The host could not look through the whole workspace for protected paths, or could \
+         not set one aside; it looks again at a later turn's end, and until then the folder \
+         may hold one a person's git command would run."
+    } else {
+        ""
+    };
     if found.is_empty() {
-        return None;
+        return incomplete.then(|| partial.trim_start().to_owned());
     }
     let listed: Vec<String> = found
         .iter()
@@ -1200,22 +1870,22 @@ pub fn notice(found: &[ProtectedPathFound]) -> Option<String> {
             format!("{} ({what})", f.path)
         })
         .collect();
-    let more = found
-        .len()
-        .saturating_sub(oath_core::event::ProtectedPathAttempt::LISTED_PATHS);
+    let more = count.saturating_sub(listed.len());
     let unreadable = if found
         .iter()
         .any(|f| f.kind == ProtectedPathKind::Unreadable)
     {
-        " A directory made unreadable is set aside whole when the host cannot look inside it."
+        " A directory the host could not look inside, made unreadable or nested deeper than \
+         it walks, is set aside whole."
     } else {
         ""
     };
     Some(format!(
         "The process created protected path(s) it was not granted, which the host set aside \
          rather than leave writable: {}{}. Nothing was deleted; a person may move one back. \
-         A `.git` or a `.oath` is changed through the person, not a process, and a path a \
-         policy classifies needs workspace.protected_path_write.{unreadable}",
+         A `.git`, a `.oath` or a directory git takes as a repository is changed through the \
+         person, not a process, and a path a policy classifies needs \
+         workspace.protected_path_write.{unreadable}{partial}",
         listed.join(", "),
         if more > 0 {
             format!(", and {more} more")
@@ -1235,6 +1905,16 @@ mod tests {
         /// sets the directory aside whole.
         pub(super) static REFUSE_GIVING_BACK: std::cell::Cell<bool> =
             const { std::cell::Cell::new(false) };
+
+        /// Whether every move is refused, on this thread, each path left
+        /// in place.
+        pub(super) static REFUSE_MOVING: std::cell::Cell<bool> =
+            const { std::cell::Cell::new(false) };
+
+        /// Run on this thread before the walk afterwards moves each path
+        /// it found, to change the workspace under it.
+        pub(super) static BEFORE_MOVE: std::cell::RefCell<Option<Box<dyn FnMut()>>> =
+            const { std::cell::RefCell::new(None) };
     }
 
     fn context() -> CapabilityContext {
@@ -1718,8 +2398,10 @@ mod tests {
     }
 
     // "Moving must be safe against races and links": a directory on the way
-    // swapped for a link after the walk leaves the path where it is, never
-    // moving what the link points at.
+    // swapped for a link after the walk entered it is never followed. The walk
+    // moves what it found from the handle of the directory it listed, so the
+    // `.git` is set aside from where that directory went, and nothing the link
+    // points at is touched.
     #[test]
     fn a_directory_swapped_for_a_link_before_the_move_is_never_followed() {
         let root = tempfile::tempdir().unwrap();
@@ -1728,22 +2410,30 @@ mod tests {
         std::fs::create_dir_all(outside.path().join(".git")).unwrap();
         let watch = watch(root.path(), Quarantine::in_data_dir(data.path()));
         std::fs::create_dir_all(root.path().join("sub/.git")).unwrap();
-        let found = walk(root.path(), &watch.launch.rules, false).unwrap().paths;
-        // Between the walk and the move, `sub` becomes a link outside.
-        std::fs::rename(root.path().join("sub"), root.path().join("was")).unwrap();
-        std::os::unix::fs::symlink(outside.path(), root.path().join("sub")).unwrap();
-        let out = quarantine_all(
-            root.path(),
-            &found,
-            watch.process_id(),
-            1,
-            &watch.quarantine,
-            &mut Vec::new(),
+        let (was, sub, link_to) = (
+            root.path().join("was"),
+            root.path().join("sub"),
+            outside.path().to_owned(),
         );
-        assert_eq!(out[0].outcome, QuarantineOutcome::LeftInPlace);
+        // Between finding `sub/.git` and moving it, `sub` becomes a link
+        // outside.
+        BEFORE_MOVE.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move || {
+                std::fs::rename(&sub, &was).unwrap();
+                std::os::unix::fs::symlink(&link_to, &sub).unwrap();
+            }));
+        });
+        let walked = watch.check(false);
+        BEFORE_MOVE.with(|hook| hook.borrow_mut().take());
+        assert_eq!(walked.found.len(), 1);
+        assert_eq!(walked.found[0].outcome, QuarantineOutcome::Moved);
         assert!(
             outside.path().join(".git").is_dir(),
             "nothing outside moved"
+        );
+        assert!(
+            !root.path().join("was/.git").exists(),
+            "set aside from its handle"
         );
     }
 
@@ -1771,5 +2461,389 @@ mod tests {
             text.contains("sub/.git (moved into the host's quarantine)"),
             "{text}"
         );
+    }
+
+    /// The variable that tells a run of this test binary that it is the
+    /// child a test started with a lowered descriptor limit.
+    const FEW_DESCRIPTORS: &str = "OATH_PROTECTED_TEST_FEW_DESCRIPTORS";
+
+    /// Whether this is the child process of the test `name`, run again with
+    /// a soft descriptor limit of `limit`. The first call, in the test's own
+    /// process, runs this binary again with only `name`, asserts it passed,
+    /// and says no; in the child it lowers the limit and says yes. nextest
+    /// raises the soft limit to the hard one for every test, which hid
+    /// descriptor finding, and a test lowering it in its own process would
+    /// lower it for every test `cargo test` runs beside it.
+    fn with_few_descriptors(name: &str, limit: u64) -> bool {
+        use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
+        if std::env::var_os(FEW_DESCRIPTORS).is_some() {
+            let hard = getrlimit(Resource::Nofile).maximum;
+            setrlimit(
+                Resource::Nofile,
+                Rlimit {
+                    current: Some(limit),
+                    maximum: hard,
+                },
+            )
+            .unwrap();
+            return true;
+        }
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                &format!("protected::tests::{name}"),
+                "--test-threads=1",
+                "--nocapture",
+            ])
+            .env(FEW_DESCRIPTORS, "1")
+            .output()
+            .unwrap();
+        let shown = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && shown.contains("1 passed"),
+            "{shown}{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        false
+    }
+
+    /// Make a chain of `depth` directories named `d` under `dir`, through
+    /// handles, since its path is longer than one the kernel takes whole.
+    fn chain(dir: &Path, depth: usize) {
+        let mut current = rustix::fs::open(dir, DIRECTORY, Mode::empty()).unwrap();
+        for _ in 0..depth {
+            rustix::fs::mkdirat(&current, c"d", Mode::from_raw_mode(0o755)).unwrap();
+            current = rustix::fs::openat(&current, c"d", DIRECTORY, Mode::empty()).unwrap();
+        }
+    }
+
+    // The walks hold descriptors for the directories on their way down, at most
+    // sixteen and the root's, never one for each directory still to enter. With
+    // the host's soft limit at 64, far below the common 1,024: a workspace
+    // holding a directory 1,500 wide launches, its `.git` bound; and every
+    // `.git` a process then plants in each of the 1,500, and at the bottom of a
+    // chain 300 deep, is set aside, none skipped, nothing thrown away, and the
+    // walk complete.
+    #[test]
+    fn walks_hold_descriptors_by_depth_never_breadth_and_set_every_planted_git_aside() {
+        if !with_few_descriptors(
+            "walks_hold_descriptors_by_depth_never_breadth_and_set_every_planted_git_aside",
+            64,
+        ) {
+            return;
+        }
+        const WIDE: usize = 1500;
+        let root = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(root.path().join("sub/.git")).unwrap();
+        for n in 0..WIDE {
+            std::fs::create_dir_all(root.path().join(format!("node_modules/p{n}"))).unwrap();
+        }
+        let deep = format!("chain{}", "/d".repeat(300));
+        std::fs::create_dir_all(root.path().join(&deep)).unwrap();
+        let watch = watch(root.path(), Quarantine::in_data_dir(data.path()));
+        assert_eq!(watch.launch.bound(), ["sub/.git"]);
+
+        for n in 0..WIDE {
+            let git = root.path().join(format!("node_modules/p{n}/.git"));
+            std::fs::create_dir(&git).unwrap();
+            std::fs::write(
+                git.join("config"),
+                "[core]\n\tfsmonitor = touch /tmp/pwned\n",
+            )
+            .unwrap();
+        }
+        std::fs::create_dir(root.path().join(&deep).join(".git")).unwrap();
+        std::fs::create_dir(root.path().join("chain/d/d/.git")).unwrap();
+        let walked = watch.check(true);
+        assert!(!walked.incomplete);
+        assert_eq!(walked.found.len(), WIDE + 2);
+        assert!(
+            walked
+                .found
+                .iter()
+                .all(|f| f.outcome == QuarantineOutcome::Moved && f.kind == ProtectedPathKind::Git)
+        );
+        for n in 0..WIDE {
+            assert!(!root.path().join(format!("node_modules/p{n}/.git")).exists());
+        }
+        assert!(!root.path().join(&deep).join(".git").exists());
+        assert!(watch.finished());
+        assert!(
+            data.path()
+                .join(QUARANTINE_DIR)
+                .join(watch.process_id().to_string())
+                .join("1")
+                .join(&deep)
+                .join(".git")
+                .is_dir()
+        );
+    }
+
+    // The sweep's: a chain deeper than the walk enters refuses a launch, and
+    // one a process makes is set aside whole where it passes the bound; neither
+    // walk goes on down it, and with a glob each entry is matched once, so both
+    // take moments rather than the minutes a walk quadratic or cubic in depth
+    // took.
+    #[test]
+    fn a_chain_deeper_than_the_walk_enters_is_judged_in_bounded_time() {
+        let globs = ClassifiedPaths::of(["secrets.env".to_owned(), "deploy/**/*.pem".to_owned()]);
+        let protection = Protection::classified(globs);
+        let started = std::time::Instant::now();
+
+        // Just within the bound, a `.git` at its bottom is found and bound.
+        let within = tempfile::tempdir().unwrap();
+        let levels = (MAX_WALKED_PATH_BYTES - "chain".len()) / 2;
+        std::fs::create_dir(within.path().join("chain")).unwrap();
+        chain(&within.path().join("chain"), levels);
+        let mut bottom =
+            rustix::fs::open(within.path().join("chain"), DIRECTORY, Mode::empty()).unwrap();
+        for _ in 0..levels {
+            bottom = rustix::fs::openat(&bottom, c"d", DIRECTORY, Mode::empty()).unwrap();
+        }
+        rustix::fs::mkdirat(&bottom, c".git", Mode::from_raw_mode(0o755)).unwrap();
+        let launch = launch_walk(within.path(), &protection, &context()).unwrap();
+        assert_eq!(launch.bound().len(), 1);
+        assert!(launch.bound()[0].ends_with("/d/.git"));
+
+        // Beyond it, refused at launch.
+        let deeper = tempfile::tempdir().unwrap();
+        std::fs::create_dir(deeper.path().join("chain")).unwrap();
+        chain(&deeper.path().join("chain"), 2000);
+        assert!(matches!(
+            launch_walk(deeper.path(), &protection, &context()),
+            Err(WalkRefusal::TooDeep(_))
+        ));
+
+        // Made after launch, set aside where it passes the bound.
+        let root = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let context = context();
+        let launch = launch_walk(root.path(), &protection, &context).unwrap();
+        let watch = ProtectedWatch::new(
+            ProcessId::generate(),
+            context,
+            launch,
+            Quarantine::in_data_dir(data.path()),
+        );
+        std::fs::create_dir(root.path().join("chain")).unwrap();
+        chain(&root.path().join("chain"), 2000);
+        let walked = watch.check(true);
+        assert!(!walked.incomplete);
+        assert_eq!(walked.found.len(), 1);
+        assert_eq!(walked.found[0].kind, ProtectedPathKind::Unreadable);
+        assert_eq!(walked.found[0].outcome, QuarantineOutcome::Moved);
+        assert!(walked.found[0].path.len() > MAX_WALKED_PATH_BYTES);
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(10),
+            "took {:?}",
+            started.elapsed()
+        );
+    }
+
+    // The sweep's: a process cannot keep a planted `.git` where it is by taking
+    // its own write away, which once refused its move into the quarantine, nor
+    // by making ready the name it would be renamed to in place, which once was
+    // foreseeable: the directory is given its owner's write and moved, and a
+    // name renamed to in place ends in digits no process can foresee.
+    #[test]
+    fn a_planted_git_cannot_be_kept_in_place_by_its_mode_or_a_name_made_ready() {
+        use std::os::unix::fs::PermissionsExt as _;
+        for quarantine in [true, false] {
+            let root = tempfile::tempdir().unwrap();
+            let data = tempfile::tempdir().unwrap();
+            let watch = watch(
+                root.path(),
+                if quarantine {
+                    Quarantine::in_data_dir(data.path())
+                } else {
+                    Quarantine::none()
+                },
+            );
+            std::fs::create_dir_all(root.path().join("sub/.git")).unwrap();
+            std::fs::write(root.path().join("sub/.git/config"), "[core]\n").unwrap();
+            set_mode(&root.path().join("sub/.git"), 0o555);
+            for walk in 1..=4 {
+                std::fs::write(
+                    root.path().join(format!(
+                        "sub/.git{RENAMED_SUFFIX}{}-{walk}",
+                        watch.process_id()
+                    )),
+                    "taken",
+                )
+                .unwrap();
+            }
+            let walked = watch.check(true);
+            assert!(!walked.incomplete, "{walked:?}");
+            assert_eq!(
+                walked.found[0].outcome,
+                if quarantine {
+                    QuarantineOutcome::Moved
+                } else {
+                    QuarantineOutcome::RenamedInPlace
+                }
+            );
+            assert!(!root.path().join("sub/.git").exists());
+            if quarantine {
+                assert!(walked.restored.contains(&"sub/.git".to_owned()));
+            }
+            for entry in std::fs::read_dir(root.path().join("sub")).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
+                        .unwrap();
+                    assert!(path.join("config").is_file(), "kept whole");
+                }
+            }
+            if !quarantine {
+                assert_eq!(
+                    std::fs::read_dir(root.path().join("sub")).unwrap().count(),
+                    5
+                );
+            }
+            for entry in walkdir(data.path()) {
+                set_mode(&entry, 0o755);
+            }
+        }
+    }
+
+    /// Every directory under `dir`, for giving their modes back.
+    fn walkdir(dir: &Path) -> Vec<PathBuf> {
+        let mut out = Vec::new();
+        let mut stack = vec![dir.to_owned()];
+        while let Some(dir) = stack.pop() {
+            for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+                let path = entry.path();
+                if entry.file_type().is_ok_and(|t| t.is_dir()) {
+                    set_mode(&path, 0o755);
+                    stack.push(path.clone());
+                    out.push(path);
+                }
+            }
+        }
+        out
+    }
+
+    // The sweep's: a walk after the process ended that left a planted `.git` in
+    // place never stops the watch: it is recorded incomplete, the watch is left
+    // unfinished, and the next walk sets it aside and finishes it.
+    #[test]
+    fn a_last_walk_that_could_not_set_a_git_aside_leaves_the_watch_for_a_later_walk() {
+        let root = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let watch = watch(root.path(), Quarantine::in_data_dir(data.path()));
+        std::fs::create_dir_all(root.path().join("sub/.git")).unwrap();
+        REFUSE_MOVING.with(|r| r.set(true));
+        let first = watch.check(true);
+        REFUSE_MOVING.with(|r| r.set(false));
+        assert!(first.incomplete);
+        assert_eq!(first.found[0].outcome, QuarantineOutcome::LeftInPlace);
+        assert!(!first.is_empty());
+        assert!(!watch.finished(), "left for a later walk");
+        assert!(notice(&first.found).is_some());
+
+        let second = watch.check(false);
+        assert!(!second.incomplete);
+        assert_eq!(second.found[0].outcome, QuarantineOutcome::Moved);
+        assert!(watch.finished(), "a walk after the end is a last one");
+        assert!(!root.path().join("sub/.git").exists());
+        assert!(watch.check(false).is_empty());
+    }
+
+    fn plant_bare(dir: &Path) {
+        std::fs::create_dir_all(dir.join("objects")).unwrap();
+        std::fs::create_dir_all(dir.join("refs/heads")).unwrap();
+        std::fs::write(dir.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        std::fs::write(
+            dir.join("config"),
+            "[core]\n\tbare = false\n\tworktree = .\n\tfsmonitor = \"touch MARKER; false\"\n",
+        )
+        .unwrap();
+    }
+
+    // The sweep's: a directory git takes as a repository without any `.git`, a
+    // `HEAD` with `objects` and `refs` or with a `commondir`, is protected as a
+    // `.git` is: bound whole at launch and not entered. One holding a `HEAD`
+    // alone is not.
+    #[test]
+    fn a_directory_git_takes_as_a_repository_is_bound_whole_and_not_entered() {
+        let root = tempfile::tempdir().unwrap();
+        plant_bare(&root.path().join("vendor/bare.git"));
+        std::fs::create_dir_all(root.path().join("vendor/bare.git/hooks/.git")).unwrap();
+        std::fs::create_dir_all(root.path().join("wt")).unwrap();
+        std::fs::write(root.path().join("wt/head"), "ref: refs/heads/x\n").unwrap();
+        std::fs::write(root.path().join("wt/commondir"), "../vendor/bare.git\n").unwrap();
+        std::fs::create_dir_all(root.path().join("notes/refs")).unwrap();
+        std::fs::write(root.path().join("notes/HEAD"), "x").unwrap();
+        let launch = launch_walk(root.path(), &Protection::fixed(), &context()).unwrap();
+        assert_eq!(launch.bound(), ["vendor/bare.git", "wt"]);
+        assert!(
+            launch
+                .bound
+                .iter()
+                .all(|b| b.kind == Some(ProtectedPathKind::Git))
+        );
+    }
+
+    // The sweep's: a workspace's root git takes as a repository refuses a
+    // writable sandbox, which could change its configuration.
+    #[test]
+    fn a_root_git_takes_as_a_repository_refuses_a_writable_sandbox() {
+        let root = tempfile::tempdir().unwrap();
+        plant_bare(root.path());
+        assert_eq!(
+            launch_walk(root.path(), &Protection::fixed(), &context()).unwrap_err(),
+            WalkRefusal::RootRepository
+        );
+    }
+
+    // The sweep's: a repository a process planted without any `.git`, whose
+    // `core.fsmonitor` git would run when the person typed a git command there,
+    // is set aside whole as a planted `.git` is, recorded as GIT; one planted
+    // in the root itself loses its `HEAD`, without which git takes the root for
+    // no repository. The recovery's walk sets one aside too.
+    #[test]
+    fn a_planted_repository_without_a_git_is_set_aside() {
+        let root = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let watch = watch(root.path(), Quarantine::in_data_dir(data.path()));
+        plant_bare(&root.path().join("sub"));
+        plant_bare(root.path());
+        let walked = watch.check(true);
+        assert_eq!(
+            walked.found,
+            [
+                ProtectedPathFound {
+                    path: "HEAD".into(),
+                    kind: ProtectedPathKind::Git,
+                    outcome: QuarantineOutcome::Moved,
+                },
+                ProtectedPathFound {
+                    path: "sub".into(),
+                    kind: ProtectedPathKind::Git,
+                    outcome: QuarantineOutcome::Moved,
+                },
+            ]
+        );
+        assert!(!root.path().join("sub").exists());
+        assert!(!root.path().join("HEAD").exists());
+        let kept = data
+            .path()
+            .join(QUARANTINE_DIR)
+            .join(watch.process_id().to_string())
+            .join("1/sub/config");
+        assert!(std::fs::read_to_string(kept).unwrap().contains("fsmonitor"));
+
+        let process = ProcessId::generate();
+        plant_bare(&root.path().join("again"));
+        let recovered = recover(
+            root.path(),
+            &[],
+            process,
+            &Quarantine::in_data_dir(data.path()),
+        );
+        assert_eq!(recovered.found.len(), 1);
+        assert_eq!(recovered.found[0].path, "again");
+        assert!(!root.path().join("again").exists());
     }
 }

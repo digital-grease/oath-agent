@@ -1137,6 +1137,7 @@ try:
 except oath.InvalidArguments:
     unwritable = "refused"
 print("c=" + json.dumps({"run": [type(run).__name__, run.ok, run.operation_id],
+    "limit": [run.limit_reached, "limit_reached" in run.as_dict()],
     "start": server.operation_id, "outcome": made.outcome, "refused": refused,
     "unwritable": unwritable, "pending": list(oath._channel._pending)}))
 "#;
@@ -1150,6 +1151,9 @@ print("c=" + json.dumps({"run": [type(run).__name__, run.ok, run.operation_id],
         "{observation}"
     );
     assert_eq!(c["start"], json!(start[0].0));
+    // A run's record names the bound its sandbox reached, as `exec`'s result
+    // does, None for one that reached none.
+    assert_eq!(c["limit"], json!([null, true]));
     assert_eq!(c["outcome"], "SHADOW");
     let proposed = calls_of(&lab, &seeded, "memory.propose", started.id);
     assert_eq!(proposed.len(), 1, "only the citing proposal was sent");

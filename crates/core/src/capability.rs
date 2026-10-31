@@ -557,6 +557,21 @@ pub fn is_reveal(capability: &Capability) -> bool {
     capability.to_string() == "secrets.reveal"
 }
 
+/// Whether a question asking for `capability` may be answered
+/// `resolution`: every answer, but for `secrets.reveal`, which is answered
+/// once, for the process that asked, or denied, and never for a task, a
+/// session or from now on. The one rule the approval desk refuses an answer by
+/// and a client offers its person answers by, so no client offers an answer the
+/// host would refuse.
+#[must_use]
+pub fn answer_offered(capability: &Capability, resolution: ApprovalResolution) -> bool {
+    !is_reveal(capability)
+        || matches!(
+            resolution,
+            ApprovalResolution::AllowedOnce | ApprovalResolution::Denied
+        )
+}
+
 /// The rules the host evaluates for `capability` without storing them:
 /// [`BUILT_IN_PUBLISH_RULE`] for `workspace.publish`,
 /// [`BUILT_IN_INTEGRATION_RULE`] for the two MCP capabilities,
@@ -887,6 +902,57 @@ pub fn sweep_grant(
         }
         _ => None,
     }
+}
+
+/// The most ancestors [`authority_chain_is_live`] follows. A chain longer
+/// than any delegation depth this build mints is refused rather than
+/// followed, so a corrupt chain that loops cannot hang a check.
+///
+/// **Provisional.** No document gives a number (the rule, not a bound), and
+/// this build's chains are a few grants long: a root's, a child's derived one
+/// level down, and a skill invocation's or an integration session's beneath
+/// either, so any bound well above that refuses only a corrupt chain. 64 is the
+/// broker's, kept when the MCP gateway and the skill gate, which bounded theirs
+/// at 16 grants, came to share this rule.
+pub const LONGEST_GRANT_CHAIN: usize = 64;
+
+/// Whether every ancestor of `grant` is still `ACTIVE` and unexpired at
+/// `now`: a derived grant is usable only while its whole authority chain is, so
+/// a revoked, spent or lapsed ancestor disables it whether or not anything has
+/// marked it yet. `get` reads one grant by its id; an ancestor it cannot find
+/// breaks the chain. The grant's own status and time are its caller's to check,
+/// as the broker's `mismatch` does.
+///
+/// The one rule for a chain check at use: the broker's, the egress
+/// gateway's per-request check of a process's `secrets.use`, the MCP
+/// gateway's check of the grants a local server's view rests on, and the
+/// skill gate's check of an invocation's grants.
+///
+/// # Errors
+///
+/// Returns what `get` returned when a grant could not be read.
+pub fn authority_chain_is_live<E>(
+    grant: &CapabilityGrant,
+    now: Timestamp,
+    mut get: impl FnMut(GrantId) -> Result<Option<CapabilityGrant>, E>,
+) -> Result<bool, E> {
+    let mut next = grant.parent_grant_id;
+    for _ in 0..LONGEST_GRANT_CHAIN {
+        let Some(id) = next else {
+            return Ok(true);
+        };
+        let Some(ancestor) = get(id)? else {
+            return Ok(false);
+        };
+        let lapsed = ancestor.expires_at.is_some_and(|at| at <= now);
+        if ancestor.status != GrantStatus::Active || lapsed {
+            return Ok(false);
+        }
+        next = ancestor.parent_grant_id;
+    }
+    // Every ancestor the bound allows was followed and found live: the
+    // chain is live if it ended there, and refused if it goes on.
+    Ok(next.is_none())
 }
 
 /// Why an authorization check answered `DENIED`.
@@ -1594,6 +1660,75 @@ mod tests {
 
     fn later() -> Timestamp {
         Timestamp::from_unix_nanos(10_000_000_000).unwrap()
+    }
+
+    // A derived grant is live only while every ancestor is ACTIVE and
+    // unexpired; a revoked, spent, invalid or lapsed ancestor anywhere up the
+    // chain, a missing one, or a chain that loops, disables it.
+    #[test]
+    fn a_derived_grant_is_live_only_while_its_whole_chain_is() {
+        let root = swept(GrantLifetime::Session, by_policy());
+        let mut middle = swept(GrantLifetime::TimeLease, by_approval());
+        middle.parent_grant_id = Some(root.id);
+        middle.expires_at = Some(later());
+        let mut leaf = swept(GrantLifetime::Operation, by_approval());
+        leaf.parent_grant_id = Some(middle.id);
+        let live = |chain: &[&CapabilityGrant], now: Timestamp| {
+            authority_chain_is_live(&leaf, now, |id| {
+                Ok::<_, ()>(chain.iter().find(|g| g.id == id).map(|g| (*g).clone()))
+            })
+            .unwrap()
+        };
+        let before = Timestamp::from_unix_nanos(1).unwrap();
+        assert!(live(&[&root, &middle], before));
+        // The middle's lease lapsed.
+        assert!(!live(&[&root, &middle], later()));
+        // The root revoked, spent or invalid, two steps up.
+        for status in [
+            GrantStatus::Revoked,
+            GrantStatus::Consumed,
+            GrantStatus::Expired,
+            GrantStatus::Invalid,
+        ] {
+            let mut ended = root.clone();
+            ended.status = status;
+            assert!(!live(&[&ended, &middle], before), "{status:?}");
+        }
+        // An ancestor not found.
+        assert!(!live(&[&middle], before));
+        // A chain that loops is refused rather than followed for ever.
+        let mut looping = root.clone();
+        looping.parent_grant_id = Some(middle.id);
+        assert!(!live(&[&looping, &middle], before));
+        // A grant with no parent has nothing above it to end.
+        assert!(
+            authority_chain_is_live(&root, later(), |_| Ok::<_, ()>(None)).unwrap(),
+            "no parent"
+        );
+    }
+
+    // ("One rule for a grant's chain"): the bound counts ancestors, and a chain
+    // whose every ancestor the bound allows was followed and found live is
+    // live; only one that goes on past the bound is refused. The broker's copy
+    // refused a chain of exactly the bound, the MCP gateway's and the skill
+    // gate's did not.
+    #[test]
+    fn a_chain_of_exactly_the_longest_ancestors_is_followed_and_one_more_is_refused() {
+        let chain_of = |ancestors: usize| {
+            let mut grants = vec![swept(GrantLifetime::Session, by_policy())];
+            for _ in 0..ancestors {
+                let mut child = swept(GrantLifetime::Session, by_approval());
+                child.parent_grant_id = Some(grants.last().unwrap().id);
+                grants.push(child);
+            }
+            let leaf = grants.pop().unwrap();
+            authority_chain_is_live(&leaf, later(), |id| {
+                Ok::<_, ()>(grants.iter().find(|g| g.id == id).cloned())
+            })
+            .unwrap()
+        };
+        assert!(chain_of(LONGEST_GRANT_CHAIN), "exactly the bound");
+        assert!(!chain_of(LONGEST_GRANT_CHAIN + 1), "one past it");
     }
 
     // A grant past its time is EXPIRED, a time lease among them, before

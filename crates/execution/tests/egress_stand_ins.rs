@@ -332,6 +332,21 @@ fn converse(mut stream: impl std::io::Read + std::io::Write, log: &Log) {
             }
             continue;
         }
+        if path.contains("/reason") || path.contains("/named") {
+            // The credential it was sent, said back in the status line's
+            // reason, or as a header's name.
+            let echo = seen.header("authorization").unwrap_or_default();
+            let credential = echo.strip_prefix("Bearer ").unwrap_or(&echo).to_owned();
+            let response = if path.contains("/reason") {
+                format!("HTTP/1.1 401 rejected {echo}\r\nContent-Length: 0\r\n\r\n")
+            } else {
+                format!("HTTP/1.1 200 OK\r\nX-{credential}: 1\r\nContent-Length: 0\r\n\r\n")
+            };
+            if stream.write_all(response.as_bytes()).is_err() || stream.flush().is_err() || close {
+                return;
+            }
+            continue;
+        }
         let (extra, body) = if path.starts_with("/echo") || path.contains("/echo") {
             let echo = seen
                 .header("authorization")
@@ -822,7 +837,7 @@ for action in json.loads(sys.argv[1]):
     kind = action['kind']
     try:
         if kind == 'request':
-            scheme, host, port = action['scheme'], action['host'], action['port']
+            scheme, host, port = action['scheme'], expand(action['host']), action['port']
             headers = {expand(k): expand(v) for k, v in action.get('headers', {}).items()}
             if 'basic' in action:
                 user, var = action['basic']
@@ -855,6 +870,11 @@ for action in json.loads(sys.argv[1]):
                 data = r.read()
                 got.append({'status': r.status, 'body': data.decode('latin-1'),
                             'headers': {k.lower(): v for k, v in r.getheaders()}})
+                if action.get('save_reason'):
+                    # The status line's reason as received: a file, which
+                    # no scrub of captured output touches.
+                    with open(action['save_reason'], 'w') as f:
+                        f.write(r.reason)
                 if action.get('save'):
                     with open(action['save'], 'wb') as f:
                         f.write(data)
@@ -865,6 +885,23 @@ for action in json.loads(sys.argv[1]):
             alpn = conn.sock.selected_alpn_protocol() if scheme == 'https' and conn.sock else None
             conn.close()
             results.append({'ok': True, 'responses': got, 'alpn': alpn})
+        elif kind == 'raw':
+            # A request head sent as it is, for what an HTTP client will not
+            # send, and the status it is answered.
+            import socket
+            text = expand(action['send'])
+            if action.get('upper'):
+                text = text.upper()
+            s = socket.create_connection(('127.0.0.1', 3128), timeout=30)
+            s.sendall(text.encode())
+            data = b''
+            while b'\r\n\r\n' not in data:
+                chunk = s.recv(4096)
+                if not chunk:
+                    break
+                data += chunk
+            s.close()
+            results.append({'ok': True, 'status': data.split(b' ')[1].decode() if data else 'closed'})
         elif kind == 'write_env':
             with open(action['path'], 'w') as f:
                 f.write(json.dumps(dict(os.environ)))
@@ -1493,6 +1530,12 @@ enum Revoked {
     Grant,
     /// Its binding's destinations, declared again without this one.
     Narrowed,
+    /// The person's standing answer its process's `secrets.use` derives
+    /// from: the agent's own grant, the process's grant's parent.
+    Parent,
+    /// Its binding's form, declared again as basic with a one-letter user,
+    /// whose encoding of the credential no launched form's scrub holds.
+    Form,
 }
 
 /// Run one connection's two requests carrying a stand-in, `revoked` taken
@@ -1558,6 +1601,54 @@ fn revoked_between_requests(lab: &Lab, revoked: Revoked) -> Vec<serde_json::Valu
                         },
                     ),
                     StateMutation::RecordCredentialBinding(Box::new(narrowed)),
+                )
+            }
+            Revoked::Form => {
+                let changed = CredentialBinding {
+                    injection: Some(CredentialInjection::Basic {
+                        username: "a".into(),
+                    }),
+                    ..binding.clone()
+                };
+                (
+                    DomainEvent::CredentialBindingRecorded(
+                        oath_core::event::CredentialBindingRecorded {
+                            binding: changed.clone(),
+                        },
+                    ),
+                    StateMutation::RecordCredentialBinding(Box::new(changed)),
+                )
+            }
+            Revoked::Parent => {
+                let reader = db.reader().unwrap();
+                let wanted = ResourceScope::Credential {
+                    binding_id: binding.id,
+                };
+                let process_grant = oath_store::repository::grant::list_active(&reader)
+                    .unwrap()
+                    .into_iter()
+                    .find(|g| {
+                        matches!(g.subject, oath_core::capability::GrantSubject::Process(_))
+                            && g.capability.to_string() == "secrets.use"
+                            && g.resource_scope == wanted
+                    })
+                    .expect("the process's own secrets.use");
+                let parent = process_grant
+                    .parent_grant_id
+                    .expect("derived from the person's standing answer");
+                assert!(matches!(
+                    oath_store::repository::grant::get(&reader, parent)
+                        .unwrap()
+                        .unwrap()
+                        .subject,
+                    oath_core::capability::GrantSubject::Agent(_)
+                ));
+                (
+                    DomainEvent::CapabilityGrantRevoked(oath_core::event::CapabilityGrantRevoked {
+                        grant_id: parent,
+                        reason: "a person revoked their answer".into(),
+                    }),
+                    StateMutation::RevokeCapabilityGrant { grant_id: parent },
                 )
             }
             Revoked::Grant => {
@@ -1656,6 +1747,290 @@ fn revoking_a_processs_secrets_use_stops_its_swap_at_once() {
     let results = revoked_between_requests(&lab, Revoked::Grant);
     assert_eq!(status(&results[0], 0), 200);
     assert_eq!(status(&results[0], 1), 403, "{}", results[0]);
+}
+
+// Provisional choice 3: revoking the person's standing answer a process's
+// `secrets.use` derives from ends its stand-in at once too, though nothing has
+// marked the process's own grant: the gateway asks the grant's whole authority
+// chain at each request, as the broker's check at use does.
+#[test]
+fn revoking_the_answer_a_processs_secrets_use_derives_from_stops_its_swap_at_once() {
+    let lab = Lab::new();
+    let results = revoked_between_requests(&lab, Revoked::Parent);
+    assert_eq!(status(&results[0], 0), 200);
+    assert_eq!(status(&results[0], 1), 403, "{}", results[0]);
+}
+
+// A binding's form changed while its process runs, here bearer to basic with a
+// one-letter user, whose encoding of the credential starts off a base64 group
+// and so is matched by no pattern the launched form's scrub holds, ends the
+// launched stand-in as a revocation does: the next request is refused,
+// `STAND_IN_REVOKED`, and never reaches the server.
+#[test]
+fn a_bindings_form_changed_while_its_process_runs_stops_its_swap_at_once() {
+    let lab = Lab::new();
+    let results = revoked_between_requests(&lab, Revoked::Form);
+    assert_eq!(status(&results[0], 0), 200);
+    assert_eq!(status(&results[0], 1), 403, "{}", results[0]);
+    assert!(!contains(
+        &lab.tls.raw(),
+        &base64(&format!("a:{BEARER_CREDENTIAL}"))
+    ));
+}
+
+// The gateway's per-request check holds a process's `secrets.use` in force only
+// while every grant it derives from is ACTIVE and unexpired, by the one rule
+// the broker's check at use applies: a time lease above it lapsing, or revoked,
+// ends it, though the process's own grant is still ACTIVE.
+#[test]
+fn a_stand_in_is_in_force_only_while_its_grants_whole_chain_is() {
+    use oath_core::capability::{GrantLifetime, GrantStatus, GrantSubject};
+    use oath_execution::egress::stand_in::{StandInAuthority as _, StoredStandIns};
+    let lab = Lab::new();
+    let binding = lab.binding(BEARER);
+    let scope = ResourceScope::Credential {
+        binding_id: binding.id,
+    };
+    let world = &lab.world;
+    let authority = StoredStandIns::new(
+        Arc::clone(&world.db),
+        world.clock.clone() as Arc<dyn oath_core::time::Clock>,
+    );
+    // A person's answer for a minute, and a process's grant derived from it.
+    let derived = |parent: &oath_core::capability::CapabilityGrant| {
+        let process: oath_core::ids::ProcessId = world.ids.next_id();
+        let mut grant = world.grant("secrets.use", GrantLifetime::Operation, parent.issued_by);
+        grant.subject = GrantSubject::Process(process);
+        grant.resource_scope = scope.clone();
+        grant.parent_grant_id = Some(parent.id);
+        grant.held_for_operation_id = Some(lab.operation("exec").operation_id);
+        world.store_grant(&grant);
+        (process, grant)
+    };
+    let mut lease = world.host_grant("secrets.use");
+    lease.lifetime = GrantLifetime::TimeLease;
+    lease.resource_scope = scope.clone();
+    lease.expires_at = Some(
+        world
+            .now()
+            .saturating_add(std::time::Duration::from_secs(60)),
+    );
+    world.store_grant(&lease);
+    let (leased, _) = derived(&lease);
+    assert!(authority.in_force(leased, binding.id).is_some());
+    world.clock.advance(std::time::Duration::from_secs(120));
+    assert!(
+        authority.in_force(leased, binding.id).is_none(),
+        "the lease above it lapsed"
+    );
+    // A session's answer, revoked.
+    let mut session = world.host_grant("secrets.use");
+    session.resource_scope = scope.clone();
+    world.store_grant(&session);
+    let (answered, own) = derived(&session);
+    assert!(authority.in_force(answered, binding.id).is_some());
+    world
+        .writer
+        .commit(
+            NewEvent::builder(
+                StreamRef::system(),
+                world.now(),
+                DomainEvent::CapabilityGrantRevoked(oath_core::event::CapabilityGrantRevoked {
+                    grant_id: session.id,
+                    reason: "a person revoked their answer".into(),
+                }),
+            )
+            .build(),
+            vec![StateMutation::RevokeCapabilityGrant {
+                grant_id: session.id,
+            }],
+        )
+        .unwrap();
+    assert_eq!(world.stored_grant(own.id).status, GrantStatus::Active);
+    assert!(
+        authority.in_force(answered, binding.id).is_none(),
+        "the answer above it revoked"
+    );
+}
+
+// A stand-in the process puts in the host a `CONNECT` or a plain HTTP request
+// names, as it is or in capitals, is refused, `STAND_IN_ELSEWHERE`, and
+// recorded and logged with the stand-in replaced: no event and no log line
+// holds it, and no server hears of it.
+#[test]
+fn a_stand_in_in_a_requests_host_is_refused_and_recorded_without_it() {
+    let lab = Lab::new();
+    let logged = Arc::new(Mutex::new(Vec::<u8>::new()));
+    let sink = Arc::clone(&logged);
+    let subscriber = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::TRACE)
+        .with_writer(move || Writer(Arc::clone(&sink)))
+        .finish();
+    let port = lab.tls_port;
+    let plain = lab.plain_port;
+    let actions = serde_json::json!([
+        {"kind": "copy_var", "var": "BEARER_TOKEN", "path": "/workspace/stand-in"},
+        // A `CONNECT` to the stand-in, below a granted suffix, and in
+        // capitals, sent as they are: an HTTP client refuses a label so long.
+        {"kind": "raw", "send": format!("CONNECT ${{BEARER_TOKEN}}:{port} HTTP/1.1\r\n\r\n")},
+        {
+            "kind": "raw",
+            "send": format!("CONNECT ${{BEARER_TOKEN}}.example.com:{port} HTTP/1.1\r\n\r\n"),
+        },
+        {
+            "kind": "raw", "upper": true,
+            "send": format!("CONNECT ${{BEARER_TOKEN}}.example.com:{port} HTTP/1.1\r\n\r\n"),
+        },
+        // A plain HTTP request whose absolute URI names it.
+        {
+            "kind": "request", "scheme": "http", "host": "${BEARER_TOKEN}.example.com",
+            "port": plain, "headers": {},
+        },
+    ]);
+    let (outcome, results) = tracing::subscriber::with_default(subscriber, || {
+        lab.probe(&actions, &[("BEARER_TOKEN", BEARER)], &lab.network())
+    });
+    assert!(outcome.succeeded(), "{results:?}");
+    for result in &results[1..4] {
+        assert_eq!(result["status"], "403", "{result}");
+    }
+    assert_eq!(status(&results[4], 0), 403, "{}", results[4]);
+    let stand_in = std::fs::read_to_string(lab.workspace.join("stand-in")).unwrap();
+    assert!(stand_in.starts_with("oath_si_"), "{stand_in}");
+    let elsewhere: Vec<_> = lab
+        .denied()
+        .into_iter()
+        .filter(|d| d.reason == EgressDenialReason::StandInElsewhere)
+        .collect();
+    let refusals: u32 = elsewhere.iter().map(|d| d.refusals).sum();
+    assert_eq!(refusals, 4, "{elsewhere:?}");
+    assert!(
+        elsewhere
+            .iter()
+            .all(|d| d.host.starts_with("[secret redacted]")),
+        "{elsewhere:?}"
+    );
+    let events = serde_json::to_string(&lab.events())
+        .unwrap()
+        .to_ascii_lowercase();
+    assert!(!events.contains(&stand_in), "an event holds the stand-in");
+    let logged = logged.lock().unwrap().to_ascii_lowercase();
+    assert!(!logged.is_empty(), "something was logged");
+    assert!(!contains(&logged, &stand_in), "the log holds the stand-in");
+    assert!(!contains(&lab.tls.raw(), "oath_si_"));
+    assert!(!contains(&lab.plain.raw(), "oath_si_"));
+    assert_eq!(lab.tls.connections.load(Ordering::SeqCst), 0);
+    assert_eq!(lab.plain.connections.load(Ordering::SeqCst), 0);
+}
+
+// Amends it, RFC 9112: a terminated request naming its host twice is refused
+// whichever `Host` comes first, `STAND_IN_ELSEWHERE` when it carries a stand-in
+// and `PROTOCOL_REFUSED` otherwise, and never reaches the server with the
+// credential in it: a front routing by the second cannot carry it to another
+// site.
+#[test]
+fn a_terminated_request_with_two_hosts_is_refused() {
+    let lab = Lab::new();
+    let (host, port) = lab.api();
+    // Two keys a JSON object holds apart, which the probe's HTTP client
+    // sends as two `Host` lines.
+    let actions = serde_json::json!([
+        https(
+            &host,
+            port,
+            "/",
+            serde_json::json!({
+                "Host": host, "host": "attacker.example.com",
+                "Authorization": "Bearer ${BEARER_TOKEN}",
+            })
+        ),
+        https(
+            &host,
+            port,
+            "/",
+            serde_json::json!({
+                "Host": "attacker.example.com", "host": host,
+                "Authorization": "Bearer ${BEARER_TOKEN}",
+            })
+        ),
+        https(
+            &host,
+            port,
+            "/",
+            serde_json::json!({"Host": host, "host": host})
+        ),
+        https(
+            &host,
+            port,
+            "/",
+            serde_json::json!({"Authorization": "Bearer ${BEARER_TOKEN}"})
+        ),
+    ]);
+    let (outcome, results) = lab.probe(&actions, &[("BEARER_TOKEN", BEARER)], &[]);
+    assert!(outcome.succeeded(), "{results:?}");
+    assert_eq!(status(&results[0], 0), 403, "{}", results[0]);
+    assert_eq!(status(&results[1], 0), 403, "{}", results[1]);
+    assert_eq!(status(&results[2], 0), 400, "{}", results[2]);
+    assert_eq!(status(&results[3], 0), 200, "{}", results[3]);
+    let seen = lab.tls.requests();
+    assert_eq!(
+        seen.len(),
+        1,
+        "only the request naming its host once: {seen:?}"
+    );
+    assert!(!seen[0].head.contains("attacker"));
+    let refused = |reason| -> u32 {
+        lab.denied()
+            .iter()
+            .filter(|d| d.reason == reason && d.host == host)
+            .map(|d| d.refusals)
+            .sum()
+    };
+    assert_eq!(refused(EgressDenialReason::StandInElsewhere), 2);
+    assert_eq!(refused(EgressDenialReason::ProtocolRefused), 1);
+}
+
+// "Termination", choice 6: the status line is a place the server's bytes reach
+// the process too. A server saying the credential back in its reason phrase is
+// answered with the status's canonical reason, never its own; and one naming a
+// header by the credential, which no scrub can keep the name of, is refused.
+#[test]
+fn a_responses_status_line_and_header_names_never_carry_the_credential() {
+    let lab = Lab::new();
+    let (host, port) = lab.api();
+    let actions = serde_json::json!([
+        {
+            "kind": "request", "scheme": "https", "host": host, "port": port, "path": "/reason",
+            "headers": {"Authorization": "Bearer ${BEARER_TOKEN}"},
+            "save_reason": "/workspace/reason",
+        },
+        {
+            "kind": "request", "scheme": "https", "host": host, "port": port, "path": "/named",
+            "headers": {"Authorization": "Bearer ${BEARER_TOKEN}"},
+            "save": "/workspace/named",
+        },
+    ]);
+    let (outcome, results) = lab.probe(&actions, &[("BEARER_TOKEN", BEARER)], &[]);
+    assert!(outcome.succeeded(), "{results:?}");
+    // The server did say it back.
+    assert_eq!(lab.tls.requests().len(), 2);
+    assert_eq!(status(&results[0], 0), 401, "{}", results[0]);
+    let reason = std::fs::read_to_string(lab.workspace.join("reason")).unwrap();
+    assert_eq!(reason, "Unauthorized");
+    assert!(!reason.contains(BEARER_CREDENTIAL));
+    assert_eq!(status(&results[1], 0), 502, "{}", results[1]);
+    let named = std::fs::read_to_string(lab.workspace.join("named.headers")).unwrap();
+    assert!(
+        !named
+            .to_ascii_lowercase()
+            .contains(&BEARER_CREDENTIAL.to_ascii_lowercase()),
+        "{named}"
+    );
+    assert!(
+        lab.denied()
+            .iter()
+            .any(|d| d.reason == EgressDenialReason::ProtocolRefused && d.host == host)
+    );
 }
 
 // "Termination": the credential's bytes are removed from a response, its

@@ -131,6 +131,8 @@ pub struct Ending {
     pub stdout_artifact_id: Option<ArtifactId>,
     /// Its retained standard error, stored.
     pub stderr_artifact_id: Option<ArtifactId>,
+    /// The limit its sandbox reached, as its end records it.
+    pub limit_reached: Option<oath_core::process::LimitReached>,
 }
 
 /// Where a held process is.
@@ -144,6 +146,12 @@ pub struct Report {
     pub status: ProcessStatus,
     /// Its exit code, when it exited on its own.
     pub exit_code: Option<i32>,
+    /// The limit its sandbox reached, once it has ended, as its end records
+    /// it: `MEMORY` when the kernel ended the whole sandbox at its memory
+    /// bound, `TASKS` when a process it started was refused at its task bound,
+    /// so an agent does not take an ending at a bound for one of its own
+    /// making, as `exec`'s `limit_reached` says.
+    pub limit_reached: Option<oath_core::process::LimitReached>,
     /// Bytes of standard output produced so far.
     pub stdout_total: u64,
     /// Bytes of standard error produced so far.
@@ -183,6 +191,7 @@ impl Held {
             program: self.program.clone(),
             status: ending.map_or(ProcessStatus::Running, |e| e.status),
             exit_code: ending.and_then(|e| e.exit_code),
+            limit_reached: ending.and_then(|e| e.limit_reached),
             stdout_total: lock(&self.stdout).total,
             stderr_total: lock(&self.stderr).total,
             artifacts: ending
@@ -424,6 +433,7 @@ impl HeldProcesses {
                 exit_code,
                 stdout_artifact_id,
                 stderr_artifact_id,
+                limit_reached,
             }));
             // Told after the record commits, so a turn woken by it reads the
             // end in the store. No listener is not a failure.
@@ -742,6 +752,7 @@ pub(crate) fn supervise_channel(adoption: Adoption) -> Channelled {
             exit_code,
             stdout_artifact_id: None,
             stderr_artifact_id,
+            limit_reached,
         }));
     });
     Channelled {
@@ -829,12 +840,12 @@ pub fn recover_processes(
 
 /// Walk, for a host's recovery, the workspace of each process in `lost`,
 /// those a stopped host left unended and recovery has just ended `LOST`,
-/// and quarantine every `.git` and `.oath` its launch did not bind. A process's
-/// end is recorded only once its workspace was walked again, so a host that
-/// stopped before that walk, killed while the process ran or during the walk
-/// itself, left it unended; nothing else would ever walk for it, and a hook it
-/// planted would run on the host the next time the person typed a git command
-/// there.
+/// and quarantine every `.git`, `.oath` and directory git takes as a
+/// repository its launch did not bind. A process's end is recorded only once
+/// its workspace was walked again, so a host that stopped before that walk,
+/// killed while the process ran or during the walk itself, left it unended;
+/// nothing else would ever walk for it, and a hook it planted would run on the
+/// host the next time the person typed a git command there.
 ///
 /// Only a process whose recorded spec mounted a root's folder writable is
 /// walked, judged by the places its spec bound read-only
@@ -849,7 +860,8 @@ pub fn recover_processes(
 /// # Errors
 ///
 /// Returns the store's error if the records cannot be read; a workspace
-/// that cannot be walked is logged and skipped.
+/// that cannot be walked everywhere is recorded so, and one whose record
+/// is refused is logged, and the next walked.
 pub fn recover_protected_paths(
     db: &Database,
     writer: &EventWriter,
@@ -910,6 +922,7 @@ pub fn recover_protected_paths(
         }
         walked_any += 1;
         tracing::warn!(process = %process_id, found = walked.found.len(),
+            incomplete = walked.incomplete,
             "a process a stopped host left unwalked had created protected paths; set aside");
         let stream = match process.operation_id {
             Some(operation) => StreamRef::operation(operation),
@@ -925,7 +938,8 @@ pub fn recover_protected_paths(
                     process.operation_id,
                     &walked.found,
                 )
-                .with_modes_restored(&walked.restored),
+                .with_modes_restored(&walked.restored)
+                .with_incomplete(walked.incomplete),
             ),
         );
         if let Some(principal) = principal {
@@ -941,7 +955,14 @@ pub fn recover_protected_paths(
             None => event,
         }
         .build();
-        writer.commit(event, Vec::new())?;
+        // What was moved stays moved whether or not it is recorded, so a
+        // record refused is logged and the next process is walked: one
+        // refusal stopping the host's start would leave every later one's
+        // planted paths in place, never walked again.
+        if let Err(error) = writer.commit(event, Vec::new()) {
+            tracing::error!(%error, process = %process_id,
+                "could not record workspace.protected_path.attempted for a process a stopped host left");
+        }
     }
     Ok(walked_any)
 }
@@ -966,9 +987,10 @@ pub(crate) async fn last_walk(
 }
 
 /// Record `workspace.protected_path.attempted` for what one walk of
-/// `process_id`'s workspace found, and the directories whose owner's read
-/// and search it gave back, on its operation's stream or its task's, as its
-/// end is. Nothing when there was neither.
+/// `process_id`'s workspace found, the directories whose owner's read and
+/// search it gave back, and whether it could not look everywhere, on its
+/// operation's stream or its task's, as its end is. Nothing when there was none
+/// of these.
 pub(crate) fn record_attempt(
     writer: &EventWriter,
     clock: &dyn Clock,
@@ -993,7 +1015,8 @@ pub(crate) fn record_attempt(
                 context.operation.map(|o| o.operation_id),
                 &walked.found,
             )
-            .with_modes_restored(&walked.restored),
+            .with_modes_restored(&walked.restored)
+            .with_incomplete(walked.incomplete),
         ),
     )
     .principal(context.principal_id)

@@ -3583,28 +3583,24 @@ impl TurnRunner<'_> {
                 }
                 _ => None,
             });
-        // A value is asked for by the binding the person declared, which
-        // the question names, for this one process.
-        let reason = match resource_scope {
-            oath_core::capability::ResourceScope::Credential { binding_id }
-                if oath_core::capability::is_reveal(capability) =>
-            {
-                let name = self
-                    .writer
-                    .database()
-                    .reader()
-                    .ok()
-                    .and_then(|reader| oath_store::repository::credential::list(&reader).ok())
-                    .and_then(|bindings| bindings.into_iter().find(|b| b.id == *binding_id))
-                    .map_or_else(|| binding_id.to_string(), |binding| binding.name);
-                format!(
-                    "`{}` asks for the value of credential binding {name}, in its process's \
-                     environment, for this process alone (secrets.reveal)",
-                    call.name
-                )
-            }
-            _ => format!("`{}` needs {capability}", call.name),
+        // A binding is named as the person declared it.
+        let binding_name = match resource_scope {
+            oath_core::capability::ResourceScope::Credential { binding_id } => self
+                .writer
+                .database()
+                .reader()
+                .ok()
+                .and_then(|reader| oath_store::repository::credential::list(&reader).ok())
+                .and_then(|bindings| bindings.into_iter().find(|b| b.id == *binding_id))
+                .map(|binding| binding.name),
+            _ => None,
         };
+        let reason = question_reason(
+            &call.name,
+            capability,
+            resource_scope,
+            binding_name.as_deref(),
+        );
         let raised = self
             .approvals
             .raise_for(
@@ -4677,7 +4673,10 @@ impl TurnRunner<'_> {
             };
             // A completed `exec`'s result told the agent already; one that
             // timed out or was cancelled returned no result to tell it in.
-            if let Some(operation_id) = attempt.operation_id
+            // A walk that could not look everywhere is told here whatever
+            // ran it, since a result does not say so.
+            if !attempt.incomplete
+                && let Some(operation_id) = attempt.operation_id
                 && oath_store::repository::operation::get(&reader, operation_id)?.is_some_and(
                     |operation| {
                         // The tool's name, from a model's call and from
@@ -4689,7 +4688,7 @@ impl TurnRunner<'_> {
             {
                 continue;
             }
-            if let Some(notice) = oath_execution::protected::notice(&attempt.paths) {
+            if let Some(notice) = oath_execution::protected::attempt_notice(attempt) {
                 lines.push(format!("Process {}: {notice}", attempt.process_id));
             }
         }
@@ -6640,9 +6639,131 @@ async fn streamed(
     })
 }
 
+/// Why a held call is asked about, in the words a person reads beside the
+/// question's resource. A process's own authority says what it would approve,
+/// as the question's resource does: the value of a binding, named as the person
+/// declared it, for that process alone; the use of a binding's stand-in; the
+/// destinations a process would reach; the protected path a write would reach.
+/// Anything else, the tool and the capability.
+fn question_reason(
+    tool: &str,
+    capability: &oath_core::capability::Capability,
+    scope: &oath_core::capability::ResourceScope,
+    binding_name: Option<&str>,
+) -> String {
+    use oath_core::capability::ResourceScope;
+    let named = |binding_id: &oath_core::ids::CredentialBindingId| {
+        binding_name.map_or_else(|| binding_id.to_string(), str::to_owned)
+    };
+    match (capability.to_string().as_str(), scope) {
+        ("secrets.reveal", ResourceScope::Credential { binding_id }) => format!(
+            "`{tool}` asks for the value of credential binding {}, in its process's \
+             environment, for this process alone (secrets.reveal)",
+            named(binding_id)
+        ),
+        ("secrets.use", ResourceScope::Credential { binding_id }) => format!(
+            "`{tool}` asks that its process use credential binding {} through a stand-in, \
+             which the host's egress gateway swaps for the credential only in requests to the \
+             binding's own destinations (secrets.use)",
+            named(binding_id)
+        ),
+        ("network.connect", ResourceScope::Network { destinations }) => {
+            let named: Vec<String> = destinations.iter().map(ToString::to_string).collect();
+            format!(
+                "`{tool}` asks that its process reach {} through the host's egress gateway \
+                 (network.connect)",
+                named.join(", ")
+            )
+        }
+        ("workspace.protected_path_write", ResourceScope::WorkspacePath { path, .. }) => {
+            // A control character, which a path may hold, as its escape, so
+            // the reason stays one line.
+            let path: String = path
+                .chars()
+                .map(|c| {
+                    if c.is_control() {
+                        c.escape_default().to_string()
+                    } else {
+                        c.to_string()
+                    }
+                })
+                .collect();
+            format!(
+                "`{tool}` would write {path}, a protected path, which no write reaches \
+                 without a person's answer (workspace.protected_path_write)"
+            )
+        }
+        _ => format!("`{tool}` needs {capability}"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // A question about a process's own authority says what a person would
+    // approve, the binding by its declared name, the destinations, the
+    // protected path on one line, and anything else names its tool and
+    // capability as before.
+    #[test]
+    fn a_processs_question_says_what_it_would_approve() {
+        use oath_core::capability::ResourceScope;
+        let binding_id = oath_core::ids::CredentialBindingId::generate();
+        let credential = ResourceScope::Credential { binding_id };
+        let reveal = question_reason(
+            "exec",
+            &"secrets.reveal".parse().unwrap(),
+            &credential,
+            Some("signer"),
+        );
+        assert!(reveal.contains("credential binding signer"), "{reveal}");
+        assert!(reveal.contains("for this process alone"), "{reveal}");
+        let used = question_reason(
+            "exec",
+            &"secrets.use".parse().unwrap(),
+            &credential,
+            Some("deploy-token"),
+        );
+        assert!(used.contains("credential binding deploy-token"), "{used}");
+        assert!(used.contains("stand-in"), "{used}");
+        let unnamed = question_reason("exec", &"secrets.use".parse().unwrap(), &credential, None);
+        assert!(unnamed.contains(&binding_id.to_string()), "{unnamed}");
+        let network = question_reason(
+            "process.start",
+            &"network.connect".parse().unwrap(),
+            &ResourceScope::Network {
+                destinations: vec![
+                    "evil.example.com:443".parse().unwrap(),
+                    "crates.io:443".parse().unwrap(),
+                ],
+            },
+            None,
+        );
+        assert!(
+            network.contains("reach evil.example.com:443, crates.io:443"),
+            "{network}"
+        );
+        let workspace = oath_core::ids::WorkspaceId::generate();
+        let path = question_reason(
+            "fs.write",
+            &"workspace.protected_path_write".parse().unwrap(),
+            &ResourceScope::workspace_path(workspace, "sub/.git/config\nallowed").unwrap(),
+            None,
+        );
+        assert!(path.contains("sub/.git/config\\nallowed"), "{path}");
+        assert!(!path.contains('\n'), "{path}");
+        assert_eq!(
+            question_reason(
+                "patch",
+                &"filesystem.write".parse().unwrap(),
+                &ResourceScope::Workspace {
+                    workspace_id: workspace
+                },
+                None,
+            ),
+            "`patch` needs filesystem.write"
+        );
+    }
 
     #[test]
     fn cancellation_is_visible_once_requested() {

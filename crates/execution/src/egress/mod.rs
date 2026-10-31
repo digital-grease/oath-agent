@@ -38,7 +38,9 @@
 //!
 //! `egress.denied` for a refusal, at once for the first of each destination
 //! and reason, the rest counted and recorded once more when the process
-//! ends; and, when it ends, one `egress.used` per destination it reached:
+//! ends, for at most [`MAX_REFUSED_DESTINATIONS`] destinations, those past
+//! it counted as one; a host is recorded with no stand-in in it; and, when
+//! it ends, one `egress.used` per destination it reached:
 //! connections, bytes each way, first and last, and the binding a stand-in
 //! was swapped for there. Never a body or a header. The records go through an
 //! [`EgressSink`], the ledger's in production.
@@ -170,6 +172,19 @@ pub const LIMITS: EgressLimits = EgressLimits {
     head_deadline: Duration::from_secs(30),
     connect_timeout: Duration::from_secs(30),
 };
+
+/// The most destinations, each with its reason, a process's refusals are
+/// recorded for one by one.
+///
+/// **Provisional**, the bound `workspace.protected_path.attempted` names its
+/// paths by: a refusal of a destination and reason not yet refused, once this
+/// many are, is counted with every other such refusal for that reason under one
+/// destination, host empty and port 0, as a request whose destination could not
+/// be read is (choice 6). So a process asking for a new destination each time
+/// records at most this many `egress.denied` at once, one more for each reason,
+/// and as many again when it ends, and the gateway holds no more than that in
+/// memory, however long it runs.
+pub const MAX_REFUSED_DESTINATIONS: usize = 64;
 
 /// One refusal the gateway made, or the rest of one destination's, counted.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -830,12 +845,21 @@ impl Shared {
     }
 
     /// Refuse `host:port` for `reason`: recorded at once the first time,
-    /// counted after.
+    /// counted after; past [`MAX_REFUSED_DESTINATIONS`], counted under one
+    /// destination for the reason, host empty and port 0. The host is
+    /// recorded, and logged, without a stand-in in it.
     fn refuse(&self, host: &str, port: u16, reason: Reason, address: Option<IpAddr>) {
-        let host = cut(host);
-        let first = {
+        let host = self.recorded_host(host);
+        let (host, port, address, first) = {
             let mut state = self.lock();
-            match state.refused.get_mut(&(host.clone(), port, reason)) {
+            let mut key = (host, port, reason);
+            let mut address = address;
+            if !state.refused.contains_key(&key) && state.refused.len() >= MAX_REFUSED_DESTINATIONS
+            {
+                key = (String::new(), 0, reason);
+                address = None;
+            }
+            let first = match state.refused.get_mut(&key) {
                 Some(refused) => {
                     refused.more = refused.more.saturating_add(1);
                     false
@@ -843,10 +867,11 @@ impl Shared {
                 None => {
                     state
                         .refused
-                        .insert((host.clone(), port, reason), Refused { address, more: 0 });
+                        .insert(key.clone(), Refused { address, more: 0 });
                     true
                 }
-            }
+            };
+            (key.0, key.1, address, first)
         };
         tracing::debug!(%host, port, ?reason, ?address, "the egress gateway refused a connection");
         if first {
@@ -858,6 +883,29 @@ impl Shared {
                 refusals: 1,
             });
         }
+    }
+
+    /// `host` as a record or a log line holds it: cut to the longest a host
+    /// name may be, and with no stand-in in it (a stand-in is never recorded).
+    /// Each stand-in as it is is replaced by the marker captured output's are;
+    /// a host still holding one in another form is replaced whole.
+    fn recorded_host(&self, host: &str) -> String {
+        let Some(termination) = &self.termination else {
+            return cut(host);
+        };
+        let stand_ins = &termination.stand_ins;
+        if stand_ins.found_in(host.as_bytes()).is_empty() {
+            return cut(host);
+        }
+        let marker = String::from_utf8_lossy(crate::scrub::REDACTED).into_owned();
+        let mut scrubbed = host.to_owned();
+        for stand_in in stand_ins.iter() {
+            scrubbed = scrubbed.replace(stand_in.token(), &marker);
+        }
+        if !stand_ins.found_in(scrubbed.as_bytes()).is_empty() {
+            scrubbed = marker;
+        }
+        cut(&scrubbed)
     }
 
     fn summary(&self) -> EgressSummary {
@@ -993,15 +1041,18 @@ impl Shared {
         let host = target.display();
         let requested = requested(&target, port);
         // A stand-in in a head the gateway reads, a `CONNECT`'s or a plain
-        // HTTP request's, is where no form puts it.
+        // HTTP request's, is where no form puts it; and in the host it names,
+        // as the gateway reads it, whatever case it was sent in. Recorded with
+        // the stand-in replaced.
         if let Some(termination) = &self.termination
-            && !termination.stand_ins.found_in(&head).is_empty()
+            && (!termination.stand_ins.found_in(&head).is_empty()
+                || !termination.stand_ins.found_in(host.as_bytes()).is_empty())
         {
             self.refuse(&host, port, Reason::StandInElsewhere, None);
             answer(
                 &mut stream,
                 Reason::StandInElsewhere,
-                &format!("{host}:{port}"),
+                &format!("{}:{port}", self.recorded_host(&host)),
             )
             .await;
             return;

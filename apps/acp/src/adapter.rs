@@ -1044,7 +1044,7 @@ impl Adapter {
                         status: ToolCallStatus::Pending,
                         content: vec![ToolCallContent::text(question.text())],
                     },
-                    options: translate::options(),
+                    options: translate::options(&question.capability),
                 }),
             )
             .await;
@@ -1090,22 +1090,22 @@ impl Adapter {
         answer: Option<Value>,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> {
         Box::pin(async move {
-            if let Some(asked) = self
+            let capability = self
                 .state()
                 .sessions
                 .get_mut(&session_id)
                 .and_then(|session| session.asked.get_mut(&approval_id))
-            {
-                asked.request = None;
-            }
+                .map(|asked| {
+                    asked.request = None;
+                    asked.question.capability.clone()
+                });
+            let Some(capability) = capability else {
+                return;
+            };
             let Some(crate::wire::PermissionOutcome::Selected { option_id }) = answer
                 .and_then(|value| serde_json::from_value::<PermissionResponse>(value).ok())
                 .map(|response| response.outcome)
             else {
-                return;
-            };
-            let Some(answer) = translate::answer(&option_id) else {
-                tracing::warn!(%option_id, "the editor chose an answer it was not offered");
                 return;
             };
             // Through the connection there is now, which may have been made
@@ -1117,6 +1117,11 @@ impl Adapter {
                     return;
                 }
             };
+            let Some(answer) = translate::answer(&option_id, &capability) else {
+                tracing::warn!(%option_id, "the editor chose an answer it was not offered");
+                self.ask_again(&client, session_id, approval_id).await;
+                return;
+            };
             if let Err(error) = client
                 .call(Request::ApprovalResolve(ApprovalResolveParams {
                     approval_id,
@@ -1125,8 +1130,36 @@ impl Adapter {
                 .await
             {
                 tracing::warn!(%approval_id, %error, "the host did not take the editor's answer");
+                self.ask_again(&client, session_id, approval_id).await;
             }
         })
+    }
+
+    /// Put a question the editor's answer did not settle to it again, so
+    /// a refused or unoffered answer never leaves the question waiting with
+    /// no prompt. One the host has since settled is gone from the session by
+    /// its event, and is not put again; one settled meanwhile is withdrawn when
+    /// its event arrives, as any is.
+    async fn ask_again(
+        self: &Arc<Self>,
+        client: &Arc<Client>,
+        session_id: SessionId,
+        approval_id: ApprovalRequestId,
+    ) {
+        let still_waiting = self
+            .state()
+            .sessions
+            .get_mut(&session_id)
+            .and_then(|session| session.asked.get_mut(&approval_id))
+            .map(|asked| {
+                if asked.request.is_none() {
+                    asked.presenting = false;
+                }
+            })
+            .is_some();
+        if still_waiting {
+            self.present_waiting(client, session_id).await;
+        }
     }
 
     async fn withdraw(&self, request: i64) {

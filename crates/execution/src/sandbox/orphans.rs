@@ -121,8 +121,9 @@ impl DeadScope {
 /// its sandbox cgroups. A slice that does not exist holds none.
 ///
 /// Skipped: an entry that is not a directory (a link included), one not
-/// named exactly as a host names its scope, a live host's, and one holding a
-/// process this host cannot see, which the kernel lists as pid 0.
+/// named exactly as a host names its scope, a live host's, one holding a
+/// process this host cannot see, which the kernel lists as pid 0, one gone
+/// by the time it is read, and one that cannot be read, which is logged.
 ///
 /// # Errors
 ///
@@ -154,8 +155,22 @@ pub fn dead_scopes(slice: &Path, processes: &dyn ProcessTable) -> std::io::Resul
                 "a host's scope holds a process this host cannot see, and is left alone");
             continue;
         }
+        // A dead host's scope is collected by its manager once it is empty,
+        // so one listed a moment ago may be gone by now: it is gone, which is
+        // what the sweep wants, and the rest are still read. One that cannot
+        // be read is skipped alone, and said, rather than leaving every
+        // other dead host's sandboxes running.
+        let sandboxes = match sandbox_cgroups(&dir) {
+            Ok(found) => found,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => {
+                tracing::warn!(scope = %unit, error = %e,
+                    "a dead host's scope could not be read, and is left for the next start");
+                continue;
+            }
+        };
         dead.push(DeadScope {
-            sandboxes: sandbox_cgroups(&dir)?,
+            sandboxes,
             unit,
             dir,
             pid,
@@ -520,6 +535,40 @@ mod tests {
                     .join(format!("oath-host-100-5000.scope/{SANDBOX}")),
             ]
         );
+    }
+
+    /// A process table that, asked about `pid`, removes `scope` first, as a
+    /// manager collecting an emptied scope does while the sweep reads.
+    struct Collecting {
+        pid: u32,
+        scope: PathBuf,
+    }
+
+    impl ProcessTable for Collecting {
+        fn start_time(&self, pid: u32) -> Option<u64> {
+            if pid == self.pid {
+                let _ = std::fs::remove_dir_all(&self.scope);
+            }
+            None
+        }
+    }
+
+    #[test]
+    fn a_dead_scope_collected_while_the_sweep_reads_it_is_gone_and_the_others_are_still_found() {
+        // A scope its manager removes between the slice's listing and its own
+        // reading is gone, not a failure of the whole sweep, so another dead
+        // host's sandboxes are still found and ended.
+        let slice = tempfile::tempdir().unwrap();
+        let collected = scope(slice.path(), "oath-host-100-5000.scope");
+        scope(slice.path(), "oath-host-300-7000.scope");
+        let table = Collecting {
+            pid: 100,
+            scope: collected.clone(),
+        };
+        let found = dead_scopes(slice.path(), &table).unwrap();
+        assert!(!collected.exists());
+        assert_eq!(units(&found), ["oath-host-300-7000.scope"]);
+        assert_eq!(found[0].sandboxes.len(), 2);
     }
 
     #[test]

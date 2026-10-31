@@ -558,6 +558,54 @@ async fn an_editor_answers_a_question_and_sees_the_patch_as_a_diff() {
     host.stop().await;
 }
 
+// An answer that does not settle the question, one the adapter did not offer or
+// one the host refuses, leaves it put to the editor again rather than waiting
+// with no prompt, and the person's next answer goes on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_answer_that_does_not_settle_a_question_puts_it_to_the_editor_again() {
+    let host = Host::start(&patches_notes()).await;
+    let folder = host.folder("asking", true).await;
+    let mut editor = Editor::start(&host.endpoint);
+    editor.initialize().await;
+    let session = editor.open(&folder).await;
+
+    let prompt = editor
+        .ask(
+            "session/prompt",
+            json!({ "sessionId": session, "prompt": [{ "type": "text", "text": "say goodbye" }] }),
+        )
+        .await;
+    let asked = editor
+        .until(|m| m["method"] == "session/request_permission")
+        .await;
+    let tool_call = asked["params"]["toolCall"]["toolCallId"].clone();
+    editor
+        .send(json!({ "jsonrpc": "2.0", "id": asked["id"],
+                      "result": { "outcome": { "outcome": "selected", "optionId": "allow-session" } } }))
+        .await;
+
+    let again = editor
+        .until(|m| m["method"] == "session/request_permission")
+        .await;
+    assert_ne!(again["id"], asked["id"], "a new request");
+    assert_eq!(again["params"]["toolCall"]["toolCallId"], tool_call);
+    editor
+        .send(json!({ "jsonrpc": "2.0", "id": again["id"],
+                      "result": { "outcome": { "outcome": "selected", "optionId": "allow-once" } } }))
+        .await;
+    let ended = editor
+        .answer(prompt, &mut Vec::new())
+        .await
+        .expect("the prompt ends");
+    assert_eq!(ended["stopReason"], "end_turn");
+    assert_eq!(
+        std::fs::read_to_string(folder.join("notes.txt")).unwrap(),
+        "goodbye\n"
+    );
+    editor.close().await;
+    host.stop().await;
+}
+
 // Third criterion: the editor closing while a question waits leaves the
 // question waiting and the session running; the person answers it elsewhere and
 // the turn goes on to its end.

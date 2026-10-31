@@ -647,7 +647,7 @@ impl McpGateway {
         let covers = |grant: &CapabilityGrant, wanted: &Capability| {
             grant.capability == *wanted
                 && grant.resource_scope.contains(&workspace)
-                && live(&self.db, grant.id, now)
+                && crate::grants::stored_grant_is_live(&self.db, grant.id, now)
         };
         let session_grants = grant_repo::list_active_for_subject(
             &reader,
@@ -762,7 +762,11 @@ impl McpGateway {
         local: &Local,
     ) -> Result<bool, CapabilityError> {
         let now = self.clock.now();
-        if !local.grants.iter().all(|id| live(&self.db, *id, now)) {
+        if !local
+            .grants
+            .iter()
+            .all(|id| crate::grants::stored_grant_is_live(&self.db, *id, now))
+        {
             return Ok(false);
         }
         Ok(self.plan(context, integration_id, config)?.access == local.access)
@@ -1254,33 +1258,6 @@ async fn stop(entry: Entry) {
         local.control.stop();
         local.control.ended().await;
     }
-}
-
-/// The most grants a chain is followed through. **Provisional**: a chain is
-/// the root's grant and the one derived from it; a longer one than this is
-/// not trusted.
-const MAX_CHAIN: usize = 16;
-
-/// Whether `grant_id` is usable now: it and every grant it derives from
-/// active and unexpired. A store that cannot be read holds nothing.
-fn live(db: &Database, grant_id: GrantId, now: oath_core::time::Timestamp) -> bool {
-    let Ok(reader) = db.reader() else {
-        return false;
-    };
-    let mut next = Some(grant_id);
-    for _ in 0..MAX_CHAIN {
-        let Some(id) = next else {
-            return true;
-        };
-        let Ok(Some(grant)) = grant_repo::get(&reader, id) else {
-            return false;
-        };
-        if grant.status != GrantStatus::Active || grant.expires_at.is_some_and(|at| at <= now) {
-            return false;
-        }
-        next = grant.parent_grant_id;
-    }
-    next.is_none()
 }
 
 fn secrets_use() -> oath_core::capability::Capability {

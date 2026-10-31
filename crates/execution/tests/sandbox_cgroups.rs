@@ -624,6 +624,64 @@ for _ in range(64):
 }
 
 #[test]
+fn a_background_processs_report_names_the_bound_its_sandbox_reached() {
+    // Carried: a held process's report, what `process.status`, `process.read`,
+    // `process.wait` and `process.stop` answer with, names the bound its
+    // sandbox reached once it has ended, as `exec`'s result does, while its
+    // supervisor holds it and from its record after.
+    let lab = Lab::new();
+    let context = lab.context();
+    let shrunk: Arc<dyn SandboxBackend> = Arc::new(Shrunk {
+        inner: bubblewrap(),
+        memory_max_bytes: None,
+        tasks_max: Some(16),
+    });
+    let supervisor = lab.supervisor(Arc::clone(&shrunk));
+    let runtime = runtime();
+    let script = "python3 -c '
+import os, time
+for _ in range(64):
+    try:
+        if os.fork() == 0:
+            time.sleep(2)
+            os._exit(0)
+    except OSError:
+        print(\"refused\")
+        break
+'";
+    let process_id = runtime
+        .block_on(supervisor.start(lab.launch(&context, script)))
+        .unwrap();
+    let report = runtime.block_on(async {
+        tokio::time::timeout(Duration::from_secs(30), async {
+            loop {
+                let report = supervisor
+                    .held()
+                    .report(process_id, lab.world.agent_id)
+                    .unwrap();
+                if report.status.is_terminal() {
+                    return report;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("the process ended")
+    });
+    assert_eq!(report.status, ProcessStatus::Exited);
+    assert_eq!(report.limit_reached, Some(LimitReached::Tasks));
+    assert_eq!(
+        lab.process(process_id).limit_reached,
+        Some(LimitReached::Tasks)
+    );
+    // A host that no longer holds it reads it from its record.
+    let later = lab.supervisor(shrunk);
+    let recorded = later.held().report(process_id, lab.world.agent_id).unwrap();
+    assert_eq!(recorded.limit_reached, Some(LimitReached::Tasks));
+    runtime.block_on(supervisor.shutdown());
+}
+
+#[test]
 fn a_stop_ends_every_process_of_a_sandbox_at_once_and_removes_its_cgroup() {
     // A stop is `cgroup.kill`, which ends every process however it detached,
     // and a command that ignores `SIGTERM` with them; the supervisor reports

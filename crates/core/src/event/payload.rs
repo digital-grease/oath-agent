@@ -2023,6 +2023,13 @@ pub struct ProtectedPathAttempt {
     /// changed. Empty, and absent from the record, when there were none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub modes_restored: Vec<String>,
+    /// Whether the walk could not look through the whole workspace, or left
+    /// a protected path in place: the folder is not known to hold no other,
+    /// and a later walk looks again (**Provisional**). False, and absent from
+    /// the record, for a walk that looked everywhere, as every one recorded
+    /// before it was.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub incomplete: bool,
 }
 
 /// One protected path a process created, relative to its workspace's root.
@@ -2046,7 +2053,30 @@ impl ProtectedPathAttempt {
     /// were.
     pub const LISTED_PATHS: usize = 64;
 
-    /// An attempt naming at most [`Self::LISTED_PATHS`] of `found`.
+    /// The most characters of one path a listing keeps: its first
+    /// [`Self::PATH_HEAD_CHARS`] and its last, joined by `…`.
+    ///
+    /// **Provisional**, as [`KernelSnapshotCreated::NAME_CHARS`] is: a process
+    /// chooses how deep it nests what it makes, and nothing else bounds a
+    /// path's length. The end is kept, since it names what was found (`.git`,
+    /// `.oath`).
+    pub const PATH_CHARS: usize = 256;
+
+    /// How many of a shortened path's first characters are kept.
+    pub const PATH_HEAD_CHARS: usize = 64;
+
+    /// The most bytes the listed paths take as recorded, and, apart, the
+    /// most the listed directories do; a path that would pass it is not
+    /// listed, though `count` counts it.
+    ///
+    /// **Provisional**: two such lists and the record's other fields stay well
+    /// within the store's bound on one event's payload (64 KiB), whatever a
+    /// process names its paths, so the record is never refused for its size.
+    pub const LISTED_BYTES: usize = 24 * 1024;
+
+    /// An attempt naming at most [`Self::LISTED_PATHS`] of `found`, each
+    /// path kept to [`Self::PATH_CHARS`] and all of them to
+    /// [`Self::LISTED_BYTES`].
     #[must_use]
     pub fn new(
         process_id: ProcessId,
@@ -2054,22 +2084,77 @@ impl ProtectedPathAttempt {
         operation_id: Option<OperationId>,
         found: &[ProtectedPathFound],
     ) -> Self {
+        let mut budget = Self::LISTED_BYTES;
+        let paths = found
+            .iter()
+            .take(Self::LISTED_PATHS)
+            .map(|found| ProtectedPathFound {
+                path: listed_path(&found.path),
+                kind: found.kind,
+                outcome: found.outcome,
+            })
+            .take_while(|found| within_budget(&found.path, &mut budget))
+            .collect();
         Self {
             process_id,
             workspace_id,
             operation_id,
-            paths: found.iter().take(Self::LISTED_PATHS).cloned().collect(),
+            paths,
             count: u32::try_from(found.len()).unwrap_or(u32::MAX),
             modes_restored: Vec::new(),
+            incomplete: false,
         }
     }
 
     /// The same, naming at most [`Self::LISTED_PATHS`] of the directories
-    /// whose owner's read and search the walk gave back, `restored`.
+    /// whose owner's read and search the walk gave back, `restored`, each
+    /// kept as a path is and all of them to [`Self::LISTED_BYTES`].
     #[must_use]
     pub fn with_modes_restored(mut self, restored: &[String]) -> Self {
-        self.modes_restored = restored.iter().take(Self::LISTED_PATHS).cloned().collect();
+        let mut budget = Self::LISTED_BYTES;
+        self.modes_restored = restored
+            .iter()
+            .take(Self::LISTED_PATHS)
+            .map(|path| listed_path(path))
+            .take_while(|path| within_budget(path, &mut budget))
+            .collect();
         self
+    }
+
+    /// The same, saying whether the walk could not look everywhere.
+    #[must_use]
+    pub const fn with_incomplete(mut self, incomplete: bool) -> Self {
+        self.incomplete = incomplete;
+        self
+    }
+}
+
+/// A path as an attempt lists it: at most
+/// [`ProtectedPathAttempt::PATH_CHARS`] characters, its start and its end
+/// kept around `…`.
+fn listed_path(path: &str) -> String {
+    let chars = path.chars().count();
+    if chars <= ProtectedPathAttempt::PATH_CHARS {
+        return path.to_owned();
+    }
+    let head = ProtectedPathAttempt::PATH_HEAD_CHARS;
+    let tail = ProtectedPathAttempt::PATH_CHARS - head - 1;
+    let start: String = path.chars().take(head).collect();
+    let end: String = path.chars().skip(chars - tail).collect();
+    format!("{start}…{end}")
+}
+
+/// Whether `text`, as the record encodes it, still fits `budget`, taking it
+/// from the budget when it does.
+fn within_budget(text: &str, budget: &mut usize) -> bool {
+    // Its quotes, its escapes and the separator after it, as encoded.
+    let encoded = serde_json::to_string(text).map_or(usize::MAX, |e| e.len() + 1);
+    match budget.checked_sub(encoded) {
+        Some(left) => {
+            *budget = left;
+            true
+        }
+        None => false,
     }
 }
 
@@ -2080,9 +2165,13 @@ impl ProtectedPathAttempt {
 /// `refusals` 1; the refusals of that destination after it are counted and,
 /// when there were any, recorded once more when the process ends, with
 /// their number, so a retrying tool cannot flood the ledger (**Provisional**,
-/// reading "the first per destination per process with a count of the rest").
-/// Never a request's body or headers. On the stream of the operation that ran
-/// the process, or its task's.
+/// reading "the first per destination per process with a count of the rest"). A
+/// destination is its host, port and reason: once a process has refused
+/// `MAX_REFUSED_DESTINATIONS` of them (64, **Provisional**), a refusal of a new
+/// one is counted with every other such one for its reason under host empty and
+/// port 0, the destination an unreadable request is recorded as, so the two are
+/// not told apart here. Never a request's body or headers. On the stream of the
+/// operation that ran the process, or its task's.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct EgressDenied {
@@ -2092,9 +2181,13 @@ pub struct EgressDenied {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub operation_id: Option<OperationId>,
     /// The host the process asked for, a name or a literal address, as it
-    /// asked, cut to [`crate::egress::MAX_HOST_NAME_BYTES`] bytes.
+    /// asked but with each stand-in in it replaced by the marker
+    /// `[secret redacted]` (a host still holding one in another form is
+    /// replaced whole by it), so it can hold text that is no host name; cut
+    /// to [`crate::egress::MAX_HOST_NAME_BYTES`] bytes. Empty when no
+    /// request could be read, or for the refusals counted past the bound.
     pub host: String,
-    /// The port it asked for.
+    /// The port it asked for, or 0 where `host` is empty.
     pub port: u16,
     /// The address refused, for `ADDRESS_REFUSED`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -4872,6 +4965,72 @@ mod tests {
             );
             assert_eq!(serde_json::from_str::<DomainEvent>(&json).unwrap(), event);
         }
+    }
+
+    // A process chooses how long the paths it plants are, so an attempt is
+    // bounded in bytes as well as in paths: sixty-four paths and as many
+    // directories, each thousands of characters, many of them escaped, stay
+    // well within the store's 64 KiB, each path keeping its end, and `count`
+    // still counting every one.
+    #[test]
+    fn a_protected_path_attempt_stays_within_an_events_bound_however_long_its_paths() {
+        let long = |n: usize| format!("{}{n}/.git", "\u{1}a/".repeat(2000));
+        let found: Vec<ProtectedPathFound> = (0..100)
+            .map(|n| ProtectedPathFound {
+                path: long(n),
+                kind: ProtectedPathKind::Git,
+                outcome: QuarantineOutcome::Moved,
+            })
+            .collect();
+        let restored: Vec<String> = (0..100).map(long).collect();
+        let attempt = ProtectedPathAttempt::new(
+            ProcessId::generate(),
+            WorkspaceId::generate(),
+            Some(OperationId::generate()),
+            &found,
+        )
+        .with_modes_restored(&restored)
+        .with_incomplete(true);
+        let encoded =
+            serde_json::to_string(&DomainEvent::ProtectedPathAttempt(attempt.clone())).unwrap();
+        assert!(encoded.len() < 56 * 1024, "{} bytes", encoded.len());
+        assert_eq!(attempt.count, 100);
+        assert!(!attempt.paths.is_empty());
+        assert!(attempt.paths.len() <= ProtectedPathAttempt::LISTED_PATHS);
+        assert!(!attempt.modes_restored.is_empty());
+        for path in &attempt.paths {
+            assert!(path.path.chars().count() <= ProtectedPathAttempt::PATH_CHARS);
+            assert!(path.path.ends_with("/.git") && path.path.contains('…'));
+        }
+        // A short path is kept whole.
+        let short = ProtectedPathAttempt::new(
+            ProcessId::generate(),
+            WorkspaceId::generate(),
+            None,
+            &[ProtectedPathFound {
+                path: "sub/.git".into(),
+                kind: ProtectedPathKind::Git,
+                outcome: QuarantineOutcome::Moved,
+            }],
+        );
+        assert_eq!(short.paths[0].path, "sub/.git");
+    }
+
+    // `incomplete` is additive: an attempt recorded before it reads back as a
+    // complete walk, and writes back byte for byte.
+    #[test]
+    fn a_protected_path_attempt_recorded_before_incomplete_reads_back_byte_for_byte() {
+        let old = serde_json::json!({
+            "process_id": ProcessId::generate(),
+            "workspace_id": WorkspaceId::generate(),
+            "paths": [{"path": "sub/.git", "kind": "GIT", "outcome": "MOVED"}],
+            "count": 1,
+            "modes_restored": ["sub"],
+        });
+        let text = serde_json::to_string(&old).unwrap();
+        let attempt: ProtectedPathAttempt = serde_json::from_str(&text).unwrap();
+        assert!(!attempt.incomplete);
+        assert_eq!(serde_json::to_string(&attempt).unwrap(), text);
     }
 
     #[test]

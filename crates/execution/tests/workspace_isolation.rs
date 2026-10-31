@@ -2180,3 +2180,52 @@ fn publishing_refuses_a_change_set_naming_a_path_the_policy_classifies() {
         "nothing of it written"
     );
 }
+
+// A change set that would make a directory git takes as a repository without
+// any `.git`, a `HEAD` with `objects` and `refs` whose `config` git runs when a
+// person types a git command there, is refused at the publish, and the root is
+// left as it was.
+#[test]
+fn publishing_refuses_a_change_set_that_makes_a_repository_without_a_git() {
+    let lab = Lab::new();
+    let service = lab.service();
+    let root = lab.root(&service);
+    let view = service
+        .create_view(root.id, WorkspaceMode::OverlayRw, None, &lab.by())
+        .unwrap();
+    let dir = service.directory(&view);
+    std::fs::create_dir_all(dir.join("sub/objects/info")).unwrap();
+    std::fs::create_dir_all(dir.join("sub/refs/heads")).unwrap();
+    std::fs::write(dir.join("sub/objects/info/keep"), "").unwrap();
+    std::fs::write(dir.join("sub/refs/heads/main"), "0".repeat(40)).unwrap();
+    std::fs::write(dir.join("sub/HEAD"), "ref: refs/heads/main\n").unwrap();
+    std::fs::write(
+        dir.join("sub/config"),
+        "[core]\n\tfsmonitor = \"touch MARKER; false\"\n",
+    )
+    .unwrap();
+    std::fs::write(dir.join("README.md"), "# changed\n").unwrap();
+    let changeset = service.finalize(view.id, Vec::new(), &lab.by()).unwrap();
+
+    let publisher = lab.service_for(Some(root.id)).without_git();
+    let auth = publisher
+        .authorize_publish(
+            &lab.broker(Some(root.id)),
+            &lab.context(root.id, Some(lab.operation())),
+        )
+        .unwrap();
+    let authorized = lab.journal_authorized(&auth);
+    let refused = publisher
+        .publish(auth, changeset.id, authorized)
+        .unwrap_err();
+    assert!(
+        matches!(&refused, WorkspaceError::Refused { reason } if reason.contains("sub") && reason.contains("repository")),
+        "{refused:?}"
+    );
+    assert!(!lab.host.join("sub").exists());
+    assert_eq!(
+        lab.read("README.md"),
+        "# project\n",
+        "nothing of it written"
+    );
+}

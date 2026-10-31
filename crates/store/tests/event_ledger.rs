@@ -698,6 +698,41 @@ fn a_payload_just_under_the_bound_is_accepted() {
         .expect("a payload under the bound commits");
 }
 
+// A process chooses how long the protected paths it plants are, and an attempt
+// naming sixty-four of them, each under a kilobyte and more of directories,
+// once passed this writer's bound and was refused, stopping a host's start in
+// its recovery. Bounded in bytes, it commits.
+#[test]
+fn a_protected_path_attempt_of_long_paths_is_never_refused_for_its_size() {
+    use oath_core::event::{ProtectedPathAttempt, ProtectedPathFound};
+    use oath_core::sandbox::{ProtectedPathKind, QuarantineOutcome};
+    let h = Harness::new();
+    let b = h.bootstrap();
+    let segment = "n".repeat(255);
+    let long = |n: usize| format!("{segment}/{segment}/{segment}/{segment}/{n}/.git");
+    let found: Vec<ProtectedPathFound> = (0..64)
+        .map(|n| ProtectedPathFound {
+            path: long(n),
+            kind: ProtectedPathKind::Git,
+            outcome: QuarantineOutcome::Moved,
+        })
+        .collect();
+    let restored: Vec<String> = (0..64).map(long).collect();
+    let mut event = h.user_message(b.session_id, "");
+    event.payload = DomainEvent::ProtectedPathAttempt(
+        ProtectedPathAttempt::new(
+            oath_core::ids::ProcessId::generate(),
+            oath_core::ids::WorkspaceId::generate(),
+            None,
+            &found,
+        )
+        .with_modes_restored(&restored),
+    );
+    h.writer
+        .commit(event, Vec::new())
+        .expect("an attempt of long paths commits");
+}
+
 #[test]
 fn a_large_payload_is_refused_so_bulk_data_goes_to_artifacts() {
     // Large content must not be stored inline in event payloads. The writer

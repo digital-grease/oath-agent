@@ -8,9 +8,20 @@ from .handles import ArtifactRef, ProcessHandle
 
 class RunResult(Record):
     """How one command run to completion went, and `operation_id`, the run,
-    which `oath.memory.propose` can cite."""
+    which `oath.memory.propose` can cite. `limit_reached` is "MEMORY" when
+    the host's kernel ended its whole sandbox at its memory bound, "TASKS"
+    when a process it started was refused at its bound on processes, and
+    None when it reached neither."""
 
-    _fields = ("program", "exit_code", "timed_out", "summary", "stdout", "stderr")
+    _fields = (
+        "program",
+        "exit_code",
+        "timed_out",
+        "summary",
+        "stdout",
+        "stderr",
+        "limit_reached",
+    )
     __slots__ = _fields
 
     def __init__(self, fields):

@@ -376,7 +376,9 @@ impl ProcessSupervisor {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             // A held or channelled process's last walk, at its end, is its
-            // own task's, which leaves its watch here finished.
+            // own task's, which leaves its watch here finished; one that
+            // could not look everywhere is walked again here, as a last
+            // walk.
             watches.retain(|_, w| !w.finished());
             watches
                 .values()
@@ -406,8 +408,17 @@ impl ProcessSupervisor {
         out
     }
 
-    /// Stop watching `process_id`'s workspace: its last walk is made, or it
-    /// never ran.
+    /// Stop watching `process_id`'s workspace once its last walk looked
+    /// everywhere; one that could not is kept, for the walk at its
+    /// session's next root turn's end to make again.
+    fn release(&self, process_id: ProcessId) {
+        self.watches
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .retain(|id, watch| *id != process_id || !watch.finished());
+    }
+
+    /// Stop watching `process_id`'s workspace: it never ran.
     fn unwatch(&self, process_id: ProcessId) {
         self.watches
             .lock()
@@ -489,7 +500,7 @@ impl ProcessSupervisor {
             )
             .await;
         drop(child);
-        self.unwatch(process_id);
+        self.release(process_id);
         supervised
     }
 
@@ -1000,9 +1011,10 @@ impl ProcessSupervisor {
             } else {
                 crate::egress::stand_in::StandIns::new(
                     elevated.stand_ins.clone(),
-                    Arc::new(crate::egress::stand_in::StoredStandIns::new(Arc::clone(
-                        self.writer.database(),
-                    ))),
+                    Arc::new(crate::egress::stand_in::StoredStandIns::new(
+                        Arc::clone(self.writer.database()),
+                        Arc::clone(&self.clock),
+                    )),
                 )
             };
             match host.open_holding(
@@ -1509,6 +1521,7 @@ impl HeldHandle<'_> {
             program: process.command.program,
             status: process.status,
             exit_code: process.exit_code,
+            limit_reached: process.limit_reached,
             stdout_total: 0,
             stderr_total: 0,
             artifacts: process

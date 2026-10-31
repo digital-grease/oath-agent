@@ -341,36 +341,65 @@ pub(crate) fn stop_reason(outcome: TurnOutcome) -> Result<Option<StopReason>, Rp
     }))
 }
 
-/// The answers an editor offers its person: once, for the task, or no. A
+/// Every answer an editor may offer its person: once, for the task, or no. A
 /// standing answer is a person's act elsewhere.
-pub(crate) fn options() -> Vec<PermissionOption> {
-    [
-        ("allow-once", "Allow once", PermissionOptionKind::AllowOnce),
-        (
-            "allow-task",
-            "Allow for this task",
-            PermissionOptionKind::AllowAlways,
-        ),
-        ("deny", "Deny", PermissionOptionKind::RejectOnce),
-    ]
-    .into_iter()
-    .map(|(id, name, kind)| PermissionOption {
-        option_id: id.to_owned(),
-        name: name.to_owned(),
-        kind,
-    })
-    .collect()
+const OPTIONS: [(&str, &str, PermissionOptionKind, ApprovalAnswer); 3] = [
+    (
+        "allow-once",
+        "Allow once",
+        PermissionOptionKind::AllowOnce,
+        ApprovalAnswer::AllowedOnce,
+    ),
+    (
+        "allow-task",
+        "Allow for this task",
+        PermissionOptionKind::AllowAlways,
+        ApprovalAnswer::AllowedTask,
+    ),
+    (
+        "deny",
+        "Deny",
+        PermissionOptionKind::RejectOnce,
+        ApprovalAnswer::Denied,
+    ),
+];
+
+/// Whether the host takes `answer` to a question asking for `capability`,
+/// by the rule its approval desk refuses an answer by
+/// ([`oath_core::capability::answer_offered`]): a `secrets.reveal` is
+/// answered once or denied, never for the task. A capability that does not read
+/// is offered every answer, and the host decides.
+fn taken(capability: &str, answer: ApprovalAnswer) -> bool {
+    capability
+        .parse::<oath_core::capability::Capability>()
+        .map_or(true, |capability| {
+            oath_core::capability::answer_offered(&capability, answer.into())
+        })
 }
 
-/// The answer an option the editor sends back stands for; `None` for an
-/// option this adapter never offered, which answers nothing.
-pub(crate) fn answer(option_id: &str) -> Option<ApprovalAnswer> {
-    match option_id {
-        "allow-once" => Some(ApprovalAnswer::AllowedOnce),
-        "allow-task" => Some(ApprovalAnswer::AllowedTask),
-        "deny" => Some(ApprovalAnswer::Denied),
-        _ => None,
-    }
+/// The answers an editor offers its person for a question asking for
+/// `capability`: those of [`OPTIONS`] the host takes for it.
+pub(crate) fn options(capability: &str) -> Vec<PermissionOption> {
+    OPTIONS
+        .into_iter()
+        .filter(|(_, _, _, answer)| taken(capability, *answer))
+        .map(|(id, name, kind, _)| PermissionOption {
+            option_id: id.to_owned(),
+            name: name.to_owned(),
+            kind,
+        })
+        .collect()
+}
+
+/// The answer an option the editor sends back stands for, to a question
+/// asking for `capability`; `None` for an option this adapter did not offer
+/// for it, which answers nothing.
+pub(crate) fn answer(option_id: &str, capability: &str) -> Option<ApprovalAnswer> {
+    OPTIONS
+        .into_iter()
+        .find(|(id, _, _, _)| *id == option_id)
+        .map(|(_, _, _, answer)| answer)
+        .filter(|answer| taken(capability, *answer))
 }
 
 #[cfg(test)]
@@ -381,13 +410,48 @@ mod tests {
     // answers nothing, whatever its kind.
     #[test]
     fn an_editor_is_offered_three_answers_and_none_that_outlives_the_task() {
-        let offered: Vec<String> = options().into_iter().map(|o| o.option_id).collect();
+        let write = "filesystem.write";
+        let offered: Vec<String> = options(write).into_iter().map(|o| o.option_id).collect();
         assert_eq!(offered, ["allow-once", "allow-task", "deny"]);
-        assert_eq!(answer("allow-once"), Some(ApprovalAnswer::AllowedOnce));
-        assert_eq!(answer("allow-task"), Some(ApprovalAnswer::AllowedTask));
-        assert_eq!(answer("deny"), Some(ApprovalAnswer::Denied));
+        assert_eq!(
+            answer("allow-once", write),
+            Some(ApprovalAnswer::AllowedOnce)
+        );
+        assert_eq!(
+            answer("allow-task", write),
+            Some(ApprovalAnswer::AllowedTask)
+        );
+        assert_eq!(answer("deny", write), Some(ApprovalAnswer::Denied));
         for invented in ["allow-session", "allow-always", "allow-policy", ""] {
-            assert_eq!(answer(invented), None, "{invented}");
+            assert_eq!(answer(invented, write), None, "{invented}");
+        }
+    }
+
+    // A question for a secret's value is offered once or no, the answers the
+    // host takes, by the host's own rule; an editor sending "for the task" back
+    // answers nothing, rather than an answer the host refuses.
+    #[test]
+    fn a_reveal_question_is_offered_only_the_answers_the_host_takes() {
+        let reveal = "secrets.reveal";
+        let offered: Vec<String> = options(reveal).into_iter().map(|o| o.option_id).collect();
+        assert_eq!(offered, ["allow-once", "deny"]);
+        assert_eq!(answer("allow-task", reveal), None);
+        assert_eq!(
+            answer("allow-once", reveal),
+            Some(ApprovalAnswer::AllowedOnce)
+        );
+        assert_eq!(answer("deny", reveal), Some(ApprovalAnswer::Denied));
+        // Every offer is one the desk's rule takes.
+        for capability in [reveal, "secrets.use", "network.connect", "filesystem.write"] {
+            let parsed: oath_core::capability::Capability = capability.parse().unwrap();
+            for option in options(capability) {
+                let given = answer(&option.option_id, capability).unwrap();
+                assert!(
+                    oath_core::capability::answer_offered(&parsed, given.into()),
+                    "{capability} {}",
+                    option.option_id
+                );
+            }
         }
     }
 

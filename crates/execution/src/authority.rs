@@ -57,7 +57,7 @@ use oath_core::authority::EvidenceAuthority;
 use oath_core::capability::{
     ApprovalResolution, ApprovalStatus, BUILT_IN_REVEAL_RULE, Capability, CapabilityGrant,
     DelegationPolicy, GrantConstraints, GrantIssuer, GrantLifetime, GrantStatus, GrantSubject,
-    PolicySubject, PolicyTarget, is_process_only, is_reveal,
+    PolicySubject, PolicyTarget, authority_chain_is_live, is_process_only, is_reveal,
 };
 use oath_core::event::{
     CapabilityApprovalRequired, CapabilityDenied, CapabilityGrantConsumed, CapabilityGrantHeld,
@@ -465,30 +465,14 @@ impl PolicyBroker {
         )
     }
 
-    /// Whether every ancestor of `grant` is still `ACTIVE` and unexpired.
-    ///
-    /// Bounded, so a corrupt chain that loops cannot hang an authorization;
-    /// a chain longer than any delegation depth this build mints is refused
-    /// rather than followed.
+    /// Whether every ancestor of `grant` is still `ACTIVE` and unexpired, by
+    /// the one rule every check at use shares
+    /// ([`oath_core::capability::authority_chain_is_live`]); a store that
+    /// cannot be read refuses.
     fn chain_is_live(&self, grant: &CapabilityGrant) -> Result<bool, Refusal> {
-        const LONGEST_CHAIN: usize = 64;
         let reader = self.db.reader().map_err(|_| Refusal::Store)?;
-        let now = self.clock.now();
-        let mut next = grant.parent_grant_id;
-        for _ in 0..LONGEST_CHAIN {
-            let Some(id) = next else {
-                return Ok(true);
-            };
-            let Some(ancestor) = grant_repo::get(&reader, id).map_err(|_| Refusal::Store)? else {
-                return Ok(false);
-            };
-            let lapsed = ancestor.expires_at.is_some_and(|at| at <= now);
-            if ancestor.status != GrantStatus::Active || lapsed {
-                return Ok(false);
-            }
-            next = ancestor.parent_grant_id;
-        }
-        Ok(false)
+        authority_chain_is_live(grant, self.clock.now(), |id| grant_repo::get(&reader, id))
+            .map_err(|_| Refusal::Store)
     }
 
     /// A task grant lives while the task it was issued for does.
@@ -748,15 +732,22 @@ fn reveal_verdict(verdict: PolicyVerdict) -> PolicyVerdict {
 }
 
 /// Whether `candidate` may answer `request` as far as `secrets.reveal` goes:
-/// for a reveal, only a stored answer a person gave once, which answers the
-/// one operation it is held for, so the value is asked for each process and
-/// no task's, session's or host's grant waives the question. Any grant for any
-/// other capability.
+/// for a reveal, only a stored answer a person gave once, held for this
+/// request's own operation, the call it was asked for, so the value is asked
+/// for each process and no task's, session's or host's grant waives the
+/// question. An answer held for no operation answers no reveal: recovery
+/// releases a one-use answer whose call was never sent for the continuing
+/// turn's equivalent call, and a reveal's scope names only its binding, not the
+/// command, so a released answer would hand the value to whichever process next
+/// names the binding. Any grant for any other capability.
 fn answers_reveal(candidate: &Candidate<'_>, request: &CapabilityRequest) -> bool {
     !is_reveal(&request.capability)
         || (candidate.stored
             && candidate.grant.lifetime == GrantLifetime::OneUse
-            && matches!(candidate.grant.issued_by, GrantIssuer::Approval { .. }))
+            && matches!(candidate.grant.issued_by, GrantIssuer::Approval { .. })
+            && candidate.grant.held_for_operation_id.is_some()
+            && candidate.grant.held_for_operation_id
+                == request.operation.map(|binding| binding.operation_id))
 }
 
 /// The issuer a process's grant derived from `candidate` names: the

@@ -31,14 +31,14 @@ use std::collections::BTreeSet;
 
 use oath_core::capability::{
     Capability, CapabilityGrant, DelegationPolicy, GrantConstraints, GrantIssuer, GrantLifetime,
-    GrantStatus, GrantSubject, HOST_CONFIGURATION_RULE, ResourceScope,
+    GrantStatus, GrantSubject, HOST_CONFIGURATION_RULE, ResourceScope, authority_chain_is_live,
 };
 use oath_core::event::{
     CapabilityGrantConsumed, CapabilityGrantInvalidated, CapabilityGrantIssued,
     CapabilityGrantReleased, CapabilityGrantRevoked, DomainEvent, NewEvent, NewEventBuilder,
     StreamRef,
 };
-use oath_core::ids::{AgentId, OperationId, PrincipalId, SessionId, WorkspaceId};
+use oath_core::ids::{AgentId, GrantId, OperationId, PrincipalId, SessionId, WorkspaceId};
 use oath_core::operation::{OperationStatus, RecoveryStrategy};
 use oath_core::time::Timestamp;
 use oath_store::repository::grant as grant_repo;
@@ -65,6 +65,25 @@ pub const DELEGABLE: &[&str] = &[
     "filesystem.rename",
     "process.exec",
 ];
+
+/// Whether the stored grant `grant_id` is usable at `now`: itself `ACTIVE`
+/// and unexpired, as the broker's `mismatch` asks of a grant it uses, and
+/// every grant it derives from too, by the one rule every check at use
+/// shares ([`oath_core::capability::authority_chain_is_live`]). The MCP gateway
+/// asks it of the grants a local server's view rests on, and the skill gate of
+/// an invocation's. A grant not found, or a store that cannot be read, holds
+/// nothing.
+pub(crate) fn stored_grant_is_live(db: &Database, grant_id: GrantId, now: Timestamp) -> bool {
+    let Ok(reader) = db.reader() else {
+        return false;
+    };
+    let Ok(Some(grant)) = grant_repo::get(&reader, grant_id) else {
+        return false;
+    };
+    grant.status == GrantStatus::Active
+        && grant.expires_at.is_none_or(|at| at > now)
+        && authority_chain_is_live(&grant, now, |id| grant_repo::get(&reader, id)).unwrap_or(false)
+}
 
 /// Whether a root grant of `capability` may be delegated.
 #[must_use]
@@ -347,4 +366,170 @@ pub fn commit_with_held(
         |builder| attribute(builder).caused_by(caused_by),
     )?);
     Ok(writer.commit_all(batch)?.remove(0))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use oath_core::capability::{
+        CapabilityGrant, DelegationPolicy, GrantConstraints, GrantIssuer, GrantLifetime,
+        GrantStatus, GrantSubject, ResourceScope,
+    };
+    use oath_core::event::{
+        CapabilityGrantIssued, CapabilityGrantRevoked, DomainEvent, NewEvent, StreamRef,
+    };
+    use oath_core::ids::{AgentId, GrantId, PolicyRuleId};
+    use oath_core::time::{Clock as _, FixedClock, Timestamp};
+    use oath_store::{Database, DatabaseConfig, EventWriter, StateMutation};
+
+    use super::stored_grant_is_live;
+
+    struct Store {
+        _dir: tempfile::TempDir,
+        db: Arc<Database>,
+        writer: Arc<EventWriter>,
+        clock: Arc<FixedClock>,
+    }
+
+    impl Store {
+        fn new() -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let db =
+                Arc::new(Database::open(DatabaseConfig::new(dir.path().join("state.db"))).unwrap());
+            let clock = Arc::new(FixedClock::new(Timestamp::UNIX_EPOCH, 1_000_000));
+            let writer = Arc::new(EventWriter::new(Arc::clone(&db), clock.clone(), 64));
+            Self {
+                _dir: dir,
+                db,
+                writer,
+                clock,
+            }
+        }
+
+        /// Store a `SESSION` grant derived from `parent`, lasting until
+        /// `expires_at`.
+        fn grant(&self, parent: Option<GrantId>, expires_at: Option<Timestamp>) -> GrantId {
+            let grant = CapabilityGrant {
+                id: self.writer.ids().next(),
+                principal_id: oath_core::principal::LOCAL_USER,
+                subject: GrantSubject::Agent(AgentId::generate()),
+                capability: "filesystem.read".parse().unwrap(),
+                resource_scope: ResourceScope::Nothing,
+                constraints: GrantConstraints::default(),
+                issued_by: parent.map_or(
+                    GrantIssuer::Policy {
+                        rule_id: PolicyRuleId::generate(),
+                    },
+                    |parent_grant_id| GrantIssuer::Delegation { parent_grant_id },
+                ),
+                reason: "a test".into(),
+                parent_grant_id: parent,
+                lifetime: GrantLifetime::Session,
+                delegation_policy: DelegationPolicy::default(),
+                created_at: Timestamp::UNIX_EPOCH,
+                expires_at,
+                consumed_at: None,
+                held_for_operation_id: None,
+                status: GrantStatus::Active,
+            };
+            self.writer
+                .commit(
+                    NewEvent::builder(
+                        StreamRef::capability(grant.id),
+                        self.clock.now(),
+                        DomainEvent::CapabilityGrantIssued(CapabilityGrantIssued::from(&grant)),
+                    )
+                    .build(),
+                    self.local_user_if_new()
+                        .into_iter()
+                        .chain([StateMutation::InsertCapabilityGrant(Box::new(
+                            grant.clone(),
+                        ))])
+                        .collect(),
+                )
+                .unwrap();
+            grant.id
+        }
+
+        /// The principal a grant names, recorded with the first.
+        fn local_user_if_new(&self) -> Option<StateMutation> {
+            let known = oath_store::repository::principal::get(
+                &self.db.reader().unwrap(),
+                oath_core::principal::LOCAL_USER,
+            )
+            .unwrap()
+            .is_some();
+            (!known).then(|| {
+                StateMutation::InsertPrincipal(Box::new(oath_core::principal::Principal {
+                    id: oath_core::principal::LOCAL_USER,
+                    kind: oath_core::principal::PrincipalKind::User,
+                    display_name: None,
+                    tenant_scope: None,
+                    status: oath_core::principal::PrincipalStatus::Active,
+                    created_at: Timestamp::UNIX_EPOCH,
+                }))
+            })
+        }
+
+        fn revoke(&self, grant_id: GrantId) {
+            self.writer
+                .commit(
+                    NewEvent::builder(
+                        StreamRef::capability(grant_id),
+                        self.clock.now(),
+                        DomainEvent::CapabilityGrantRevoked(CapabilityGrantRevoked {
+                            grant_id,
+                            reason: "a person withdrew it".into(),
+                        }),
+                    )
+                    .build(),
+                    vec![StateMutation::RevokeCapabilityGrant { grant_id }],
+                )
+                .unwrap();
+        }
+
+        fn live(&self, grant_id: GrantId) -> bool {
+            stored_grant_is_live(&self.db, grant_id, self.clock.now())
+        }
+    }
+
+    // ("One rule for a grant's chain"): what the MCP gateway asks of the grants
+    // a local server's view rests on, and the skill gate of an invocation's. A
+    // grant is usable only while it and every grant it derives from are ACTIVE
+    // and unexpired: an ancestor revoked or lapsed two steps up refuses it, its
+    // own record untouched, as does its own revocation or lapse, and a grant
+    // not stored holds nothing.
+    #[test]
+    fn a_stored_grant_is_live_only_while_it_and_its_whole_chain_are() {
+        let hour = Timestamp::UNIX_EPOCH.saturating_add(Duration::from_secs(3_600));
+
+        let store = Store::new();
+        let root = store.grant(None, None);
+        let middle = store.grant(Some(root), None);
+        let leaf = store.grant(Some(middle), None);
+        assert!(store.live(leaf), "every grant live");
+        store.revoke(root);
+        assert!(!store.live(leaf), "an ancestor revoked two steps up");
+
+        let store = Store::new();
+        let root = store.grant(None, Some(hour));
+        let middle = store.grant(Some(root), None);
+        let leaf = store.grant(Some(middle), None);
+        assert!(store.live(leaf), "before the root's lease lapses");
+        store.clock.advance(Duration::from_secs(7_200));
+        assert!(!store.live(leaf), "an ancestor lapsed two steps up");
+
+        let store = Store::new();
+        let root = store.grant(None, None);
+        let own = store.grant(Some(root), Some(hour));
+        let revoked = store.grant(Some(root), None);
+        store.revoke(revoked);
+        assert!(!store.live(revoked), "its own record revoked");
+        store.clock.advance(Duration::from_secs(7_200));
+        assert!(!store.live(own), "its own lease lapsed");
+        assert!(store.live(root), "the root itself is untouched");
+        assert!(!store.live(GrantId::generate()), "a grant not stored");
+    }
 }

@@ -1780,3 +1780,55 @@ fn a_destinations_refusals_after_its_first_are_counted_and_a_dropped_gateway_sti
     assert_eq!(summary.used[0].connections, 1);
     drop(stream);
 }
+
+// Audit: a process asking for a new destination each time cannot flood the
+// ledger. Past `MAX_REFUSED_DESTINATIONS` destinations, each further one's
+// refusal is counted under one destination, host empty and port 0, recorded at
+// once the first time and with the rest's number when the process ends; every
+// refusal is accounted for, and nothing past the bound is recorded by name.
+#[cfg(target_os = "linux")]
+#[test]
+fn refusals_of_ever_new_destinations_are_recorded_within_a_bound_and_the_rest_counted() {
+    use oath_execution::egress::MAX_REFUSED_DESTINATIONS;
+    let mut alone = Alone::new(LIMITS);
+    let p = alone.lab.port();
+    let asked = MAX_REFUSED_DESTINATIONS * 3;
+    for n in 0..asked {
+        assert_eq!(
+            alone.ask(format!("CONNECT h{n}.invalid:{p} HTTP/1.1\r\n\r\n").as_bytes()),
+            "403",
+            "{n}"
+        );
+    }
+    let summary = alone.finish();
+    let denied = alone.kept.denied.lock().unwrap().clone();
+    // Recorded at once: the bound's destinations by name, and one for the
+    // rest.
+    assert_eq!(denied.len(), MAX_REFUSED_DESTINATIONS + 1, "{denied:?}");
+    let named = denied.iter().filter(|d| !d.host.is_empty()).count();
+    assert_eq!(named, MAX_REFUSED_DESTINATIONS);
+    assert!(
+        denied
+            .iter()
+            .all(|d| d.reason == EgressDenialReason::NotGranted)
+    );
+    let rest: Vec<_> = denied.iter().filter(|d| d.host.is_empty()).collect();
+    assert_eq!((rest[0].port, rest[0].refusals), (0, 1));
+    // Recorded when it ends: the rest's number, under that one destination.
+    assert_eq!(summary.refusals.len(), 1, "{:?}", summary.refusals);
+    assert_eq!(
+        (summary.refusals[0].host.as_str(), summary.refusals[0].port),
+        ("", 0)
+    );
+    let recorded: usize = denied
+        .iter()
+        .chain(&summary.refusals)
+        .map(|d| d.refusals as usize)
+        .sum();
+    assert_eq!(recorded, asked, "every refusal accounted for");
+    let everything = format!("{denied:?}{summary:?}");
+    assert!(
+        !everything.contains(&format!("h{MAX_REFUSED_DESTINATIONS}.invalid")),
+        "nothing past the bound by name"
+    );
+}

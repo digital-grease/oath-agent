@@ -762,6 +762,93 @@ fn a_background_processs_protected_paths_are_set_aside_at_a_turns_end_and_at_its
     assert!(last_attempt < ended, "walked before its end was recorded");
 }
 
+// "Protected paths", and its provisional choice 3: a process's last walk, at
+// its end, that could not set aside what it planted leaves its watch with the
+// supervisor (`release`, not dropped), so the walk at its session's next root
+// turn's end makes it again, sets the path aside and records it; and once that
+// walk looked everywhere, no later turn's end walks it again. The first walk's
+// failure is made by the host, not by timing: the quarantine's place in the
+// data directory is taken by a file, so nothing can be moved there, and the
+// planted repository's name is long enough that renaming it in place passes the
+// filesystem's 255 bytes a name; the file is then removed, and the later walk
+// moves it.
+#[test]
+fn a_last_walk_left_incomplete_keeps_its_watch_until_a_turns_end_walk_sets_the_path_aside() {
+    let lab = Lab::new();
+    let blocker = lab.data.join(QUARANTINE_DIR);
+    std::fs::write(&blocker, "not a directory").unwrap();
+    let name = "r".repeat(240);
+    let supervisor = lab.supervisor();
+    let process = lab.process_over(Arc::clone(&supervisor));
+    let context = lab.context();
+    let rt = runtime();
+
+    let outcome = rt
+        .block_on(process.exec(
+            &context,
+            &ExecRequest {
+                elevation: Default::default(),
+                argv: vec![
+                    "/bin/sh".into(),
+                    "-c".into(),
+                    format!(
+                        "cd /workspace; mkdir -p {name}/objects {name}/refs; \
+                         echo 'ref: refs/heads/main' > {name}/HEAD; \
+                         printf '[core]\\n\\tfsmonitor = touch /tmp/pwned\\n' > {name}/config"
+                    ),
+                ],
+                cwd: None,
+                timeout_ms: Some(30_000),
+            },
+        ))
+        .unwrap();
+    assert!(outcome.succeeded(), "{}", outcome.summary);
+    let left = ProtectedPathFound {
+        path: name.clone(),
+        kind: ProtectedPathKind::Git,
+        outcome: QuarantineOutcome::LeftInPlace,
+    };
+    assert_eq!(outcome.protected_paths, std::slice::from_ref(&left));
+    assert!(lab.workspace.join(&name).join("HEAD").is_file(), "left");
+    let attempts = lab.attempts();
+    assert_eq!(attempts.len(), 1, "{attempts:?}");
+    assert!(attempts[0].incomplete, "recorded as not looked through");
+    assert_eq!(attempts[0].paths, [left]);
+    let process_id = attempts[0].process_id;
+
+    // The host can move it now; a root turn of its session ends.
+    std::fs::remove_file(&blocker).unwrap();
+    let moved = ProtectedPathFound {
+        path: name.clone(),
+        kind: ProtectedPathKind::Git,
+        outcome: QuarantineOutcome::Moved,
+    };
+    let found = rt.block_on(supervisor.check_protected_paths(context.session_id));
+    assert_eq!(
+        found,
+        [(process_id, vec![moved.clone()])],
+        "the watch was kept"
+    );
+    assert!(!lab.workspace.join(&name).exists(), "set aside");
+    assert!(
+        read(&lab.quarantined(process_id, 2, &format!("{name}/config"))).contains("fsmonitor"),
+        "kept whole"
+    );
+    let attempts = lab.attempts();
+    assert_eq!(attempts.len(), 2, "{attempts:?}");
+    assert_eq!(attempts[1].process_id, process_id);
+    assert!(!attempts[1].incomplete);
+    assert_eq!(attempts[1].paths, [moved]);
+
+    // That walk looked everywhere: the watch is finished and let go.
+    std::fs::create_dir_all(lab.workspace.join("later/.git")).unwrap();
+    assert!(
+        rt.block_on(supervisor.check_protected_paths(context.session_id))
+            .is_empty()
+    );
+    assert_eq!(lab.attempts().len(), 2);
+}
+
 // A host that stops without supervising a running process's end, its
 // supervisor's task dropped as a stopping host drops it, walks the process's
 // workspace before it records the end, so a `.git` the process planted is set
@@ -901,4 +988,87 @@ fn the_file_tools_write_a_classified_path_only_with_workspace_protected_path_wri
             "{fixed}: {refused:?}"
         );
     }
+}
+
+// A repository a process plants without any `.git`, a `HEAD` with `objects` and
+// `refs` beside a `config` whose `core.fsmonitor` git would run on the host
+// when the person typed a git command there, is set aside whole as a planted
+// `.git` is: recorded as GIT once, told in the result, and kept whole.
+#[test]
+fn a_repository_a_process_plants_without_a_git_is_quarantined_recorded_and_told() {
+    let lab = Lab::new();
+    let outcome = lab
+        .exec(
+            "cd /workspace; mkdir -p sub/objects sub/refs/heads; \
+             printf 'ref: refs/heads/main\\n' > sub/HEAD; \
+             printf '[core]\\n\\tbare = false\\n\\tworktree = .\\n\\tfsmonitor = \"touch MARKER; false\"\\n' > sub/config",
+        )
+        .unwrap();
+    assert!(outcome.succeeded(), "{}", outcome.summary);
+    let expected = vec![ProtectedPathFound {
+        path: "sub".into(),
+        kind: ProtectedPathKind::Git,
+        outcome: QuarantineOutcome::Moved,
+    }];
+    assert_eq!(outcome.protected_paths, expected);
+    assert!(
+        outcome
+            .summary
+            .contains("sub (moved into the host's quarantine)"),
+        "told: {}",
+        outcome.summary
+    );
+    assert!(!lab.workspace.join("sub").exists());
+    let attempts = lab.attempts();
+    assert_eq!(attempts.len(), 1, "one event per walk");
+    assert_eq!(attempts[0].paths, expected);
+    assert!(
+        read(&lab.quarantined(attempts[0].process_id, 1, "sub/config")).contains("fsmonitor"),
+        "kept whole"
+    );
+}
+
+// The file tools never complete a directory git takes as a repository without
+// any `.git`, nor write within one, as they never write under a `.git`; a
+// `HEAD` in a directory that is no repository is written as any file is.
+#[test]
+fn the_file_tools_never_make_or_change_a_repository_without_a_git() {
+    use oath_execution::capability::filesystem::{
+        FilesystemCapability, LocalFilesystem, PatchOperation, PatchRequest,
+    };
+    let lab = Lab::new();
+    std::fs::create_dir_all(lab.workspace.join("sub/objects")).unwrap();
+    std::fs::create_dir_all(lab.workspace.join("sub/refs")).unwrap();
+    std::fs::create_dir_all(lab.workspace.join("bare/objects")).unwrap();
+    std::fs::create_dir_all(lab.workspace.join("bare/refs")).unwrap();
+    std::fs::write(lab.workspace.join("bare/HEAD"), "ref: refs/heads/main\n").unwrap();
+    let filesystem = LocalFilesystem::new(
+        WorkspaceRoot::open(&lab.workspace).unwrap(),
+        Arc::new(
+            lab.world
+                .broker(FULL.iter().map(|g| lab.world.host_grant(g)).collect()),
+        ),
+        Arc::clone(&lab.artifacts),
+    );
+    let create = |path: &str| PatchRequest {
+        path: path.into(),
+        expected_hash: None,
+        operations: vec![PatchOperation::CreateFile {
+            content: "ref: refs/heads/main\n".into(),
+        }],
+    };
+    for refused in ["sub/HEAD", "bare/config", "bare/hooks/pre-commit"] {
+        let error = runtime()
+            .block_on(filesystem.patch(&lab.context(), &create(refused)))
+            .unwrap_err();
+        assert!(
+            matches!(error, CapabilityError::ProtectedPath { .. }),
+            "{refused}: {error:?}"
+        );
+        assert!(!lab.workspace.join(refused).exists());
+    }
+    runtime()
+        .block_on(filesystem.patch(&lab.context(), &create("docs/HEAD")))
+        .unwrap();
+    assert!(lab.workspace.join("docs/HEAD").is_file());
 }

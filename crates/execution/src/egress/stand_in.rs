@@ -12,8 +12,9 @@
 //! forged one matches nothing, so either passes through as the bytes it is.
 //!
 //! [`StandInAuthority`] is asked at each request whether a stand-in is still
-//! in force, so a binding revoked, or a process's `secrets.use` ended, stops
-//! the swap at once.
+//! in force, so a binding revoked or its form changed, or a process's
+//! `secrets.use` ended, or any grant that one derives from, stops the swap
+//! at once.
 
 use std::sync::Arc;
 
@@ -105,6 +106,12 @@ impl StandIn {
         &self.credential
     }
 
+    /// How its binding wrote the credential when its process was launched.
+    #[must_use]
+    pub const fn injection(&self) -> &CredentialInjection {
+        &self.injection
+    }
+
     /// Whether its binding, as it was at the launch, covers `destination`.
     #[must_use]
     pub fn covers(&self, destination: &NetworkDestination) -> bool {
@@ -166,9 +173,10 @@ pub trait StandInAuthority: Send + Sync + std::fmt::Debug {
 }
 
 /// The host's answer, from the store: the binding's record, and the
-/// process's own grants.
+/// process's own grants, each with its whole authority chain.
 pub struct StoredStandIns {
     db: Arc<oath_store::Database>,
+    clock: Arc<dyn oath_core::time::Clock>,
 }
 
 impl std::fmt::Debug for StoredStandIns {
@@ -178,10 +186,11 @@ impl std::fmt::Debug for StoredStandIns {
 }
 
 impl StoredStandIns {
-    /// Answers from `db`.
+    /// Answers from `db`, a grant's time and its ancestors' read by
+    /// `clock`.
     #[must_use]
-    pub fn new(db: Arc<oath_store::Database>) -> Self {
-        Self { db }
+    pub fn new(db: Arc<oath_store::Database>, clock: Arc<dyn oath_core::time::Clock>) -> Self {
+        Self { db, clock }
     }
 }
 
@@ -200,6 +209,12 @@ impl StandInAuthority for StoredStandIns {
         let wanted = ResourceScope::Credential {
             binding_id: binding,
         };
+        let now = self.clock.now();
+        // The process's own grant, ACTIVE and unexpired, and every grant it
+        // derives from too: a person's standing answer revoked, or a lease
+        // lapsed, above it stops the swap at the next request, by the one
+        // rule the broker's check at use applies. A grant that cannot be read
+        // holds nothing.
         let holds = oath_store::repository::grant::list_active_for_subject(
             &reader,
             GrantSubject::Process(process),
@@ -209,7 +224,12 @@ impl StandInAuthority for StoredStandIns {
         .any(|grant| {
             grant.capability.to_string() == "secrets.use"
                 && grant.status == GrantStatus::Active
+                && grant.expires_at.is_none_or(|at| at > now)
                 && grant.resource_scope.contains(&wanted)
+                && oath_core::capability::authority_chain_is_live(grant, now, |id| {
+                    oath_store::repository::grant::get(&reader, id)
+                })
+                .unwrap_or(false)
         });
         holds.then_some(InForce {
             injection,
@@ -303,6 +323,16 @@ impl StandIns {
             }
         }
         found
+    }
+
+    /// Whether `name`, a response header's name, holds any stand-in's
+    /// credential, its case ignored, as a header's name is.
+    pub(crate) fn names_a_credential(&self, name: &[u8]) -> bool {
+        let name = name.to_ascii_lowercase();
+        self.list.iter().any(|s| {
+            let credential = zeroize::Zeroizing::new(s.credential.as_bytes().to_ascii_lowercase());
+            contains(&name, &credential)
+        })
     }
 
     /// The scrub of a response: each credential, its base64 forms and each

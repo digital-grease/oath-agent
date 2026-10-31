@@ -373,16 +373,20 @@ pub enum SandboxDenialReason {
 /// What made a path protected, as `workspace.protected_path.attempted`
 /// records it. Closed.
 ///
-/// The fixed two and the classified: no path beyond a `.git` and a `.oath`,
-/// each at any depth, is protected unless a policy file says so (list is
-/// examples of what policy may guard). And one more, found only afterwards: a
-/// directory made unreadable whose mode the host could not give back, set aside
-/// whole since what it holds cannot be judged.
+/// The fixed kinds and the classified: no path beyond a `.git`, a `.oath`
+/// and a directory git would read as a repository without one, each at any
+/// depth, is protected unless a policy file says so (list is examples of what
+/// policy may guard). And one more, found only afterwards: a directory whose
+/// contents the walk cannot judge, set aside whole.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum ProtectedPathKind {
-    /// A `.git` at any depth: a directory, a git file or a link.
+    /// A `.git` at any depth: a directory, a git file or a link. Also a
+    /// directory git would read as a repository with no `.git` (a `HEAD` beside
+    /// `objects` and `refs`, or beside `commondir`), set aside whole, and the
+    /// root's `HEAD` when a process makes the root one ("the fixed two" is
+    /// recorded there as a conflict).
     Git,
     /// A `.oath` at any depth: the root's holds its project's policy files,
     /// and a nested one would be read as the policy of a session opened on
@@ -390,10 +394,11 @@ pub enum ProtectedPathKind {
     PolicyConfiguration,
     /// A path a policy file's `protected_paths` names.
     Classified,
-    /// A directory the host's user owns that a process made unreadable,
-    /// whose owner's read and search the walk afterwards could not give
-    /// back: what it holds cannot be judged, so it is set aside whole
-    /// (**Provisional**). Never found at launch, which refuses such a
+    /// A directory the host's user owns whose contents the walk afterwards
+    /// cannot judge, so it is set aside whole: one a process made
+    /// unreadable and whose owner's read and search could not be given
+    /// back, one the walk could not open, or one deeper than the walk
+    /// enters (**Provisional**). Never found at launch, which refuses such a
     /// directory.
     Unreadable,
 }
@@ -410,12 +415,14 @@ pub enum QuarantineOutcome {
     /// it.
     Moved,
     /// Renamed in its own directory to a name nothing treats as protected,
-    /// since it could not be moved into the data directory: another
-    /// filesystem, or a host that keeps none (**Provisional**).
+    /// ending in random digits and made without replacing anything, since
+    /// it could not be moved into the data directory: another filesystem,
+    /// or a host that keeps none (**Provisional**).
     RenamedInPlace,
     /// Left where it was: a directory on the way changed under the walk,
-    /// or the host was refused the rename. Recorded and told, so a person
-    /// can deal with it.
+    /// the host was refused the rename, or no fresh name could be made.
+    /// Recorded and told, so a person can deal with it, and the walk is
+    /// incomplete, so a later one tries again.
     LeftInPlace,
 }
 

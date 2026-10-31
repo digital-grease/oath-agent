@@ -69,7 +69,7 @@ class ProcessHandle:
 
     async def read(self, max_bytes=None):
         """What the process has written since the last read: a dict with
-        `stdout`, `stderr` and `status`."""
+        `stdout`, `stderr` and `status`, the last as `status()` returns it."""
         result = await _channel.call(
             "proc",
             "read",
@@ -97,11 +97,15 @@ class ProcessHandle:
         return await _channel.call("proc", "signal", {"process_id": self.id, "signal": signal})
 
     async def stop(self, grace_ms=None):
-        """Ask it to end, end it after `grace_ms` if it has not, and return its status."""
+        """Ask it to end, end it after `grace_ms` if it has not, and return its
+        status, as `status()` returns it."""
         return await _channel.call("proc", "stop", {"process_id": self.id, "grace_ms": grace_ms})
 
     async def status(self):
-        """Whether it is running, and how it ended if not."""
+        """Whether it is running, and how it ended if not: a dict with
+        `status`, `exit_code`, and, once it ended at a bound of its sandbox,
+        `limit_reached`, "MEMORY" or "TASKS", left out when it reached
+        none."""
         return await _channel.call("proc", "status", {"process_id": self.id})
 
     def __repr__(self):
