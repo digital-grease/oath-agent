@@ -20,7 +20,7 @@ Model        = replaceable reasoning engine
 
 ## Status
 
-**Complete**, the first of four from what milestones carried forward. An agent
+**Complete**, the second of four from what milestones carried forward. An agent
 works one task in one workspace, end to end and durably, under capabilities and
 a Linux sandbox; a client reaches it over a socket without owning any of it;
 and a person answers its questions, trusts its workspaces and writes its
@@ -58,6 +58,13 @@ person pauses a session, which stops its spending and nothing else, archives
 it, forks it from its latest checkpoint into a session of its own with fresh
 authority, or deletes it and everything it held; and a turn waits, across a
 restart, on a background process or on the person's answer to its question.
+Every process it runs, a command, a kernel, a skill, an MCP server or a plugin,
+runs under a syscall filter in a cgroup of its own with memory, task and CPU
+bounds, and a host's death leaves none running; a process cannot change a
+nested repository or a path a policy protects, and one it creates is set aside
+and recorded; and a process reaches the network only through a gateway on the
+host, to the destinations it was granted, holding a stand-in the gateway swaps
+for the real credential at that credential's own destinations alone.
 
 A milestone is complete only after two sweeps: an adversarial review whose
 findings survive independent refutation, and a documentation adherence check:
@@ -378,6 +385,10 @@ $ cargo nextest run -p oath-cli --features fault-injection --test fault_matrix -
 
 ## Milestone records
 
+- Sandbox completion: the trampoline, cgroups and the syscall filter for every
+  sandboxed process, a dead host's sandboxes, folders and protected paths,
+  per-process grants and secret references, the egress gateway and its
+  stand-ins, and what its sweep found.
 - The session lifecycle: pause and archive, the waits on a process and on the
   person, runtime checkpoints, forks and their lineage, deletion and its
   tombstone, the sandbox dropped while it is built, and what its sweep found.
