@@ -37,6 +37,10 @@
 //!   a child's [`oath_core::workspace::WorkspaceMode::SnapshotRo`] snapshot;
 //! * [`sandbox`] — the second enforcement plane: a spec derived from the grants
 //!   held, and [`BubblewrapBackend`], which enforces it or refuses to launch;
+//!   every sandbox is launched through a fixed trampoline into a cgroup of its
+//!   own, in a subtree delegated to the host, with the spec's memory, task and
+//!   CPU limits, and under the syscall filter its spec names, held in a sealed
+//!   memfd;
 //! * [`setting`] — policy settings, questions only policy answers, evaluated
 //!   under the same merge and trust rule as capability rules;
 //! * [`supervisor`] — the process supervisor, which registers every process
@@ -68,13 +72,11 @@
 //! Workspace views, change sets and publishing are built ([`isolation`]); a
 //! child's view is mounted into its sandbox, and a change set a verifier
 //! passed is published for a parent or a person. There is no presenter that puts
-//! an approval in front of a person, no secret broker, no egress gateway and no
-//! cgroups, and the seccomp filter's program is built and checked before every
-//! launch but applied to no process yet, since how it reaches bubblewrap waits
-//! on the maintainer (`sandbox::syscall_filter`). The presenter is later work;
-//! the rest are recorded as not yet built. None of them is stubbed permissively:
-//! warns against "an unsandboxed shortcut", and a host that cannot build a
-//! sandbox runs no process at all.
+//! an approval in front of a person, no secret broker and no egress gateway, and
+//! a sandbox a killed host left is not yet ended by the next host's recovery.
+//! The presenter is later work; the rest are recorded as not yet built. None of
+//! them is stubbed permissively: warns against "an unsandboxed shortcut", and a
+//! host that cannot build a sandbox runs no process at all.
 
 #![forbid(unsafe_code)]
 

@@ -996,6 +996,7 @@ fn a_stop_during_sandbox_setup_leaves_no_sandbox_running() {
     for step in 0..120_u64 {
         let (raise, cancel) = tokio::sync::watch::channel(false);
         let authorization = process.authorize_exec(&lab.context()).unwrap();
+        let began = std::time::Instant::now();
         let error = runtime()
             .block_on(async {
                 tokio::spawn(async move {
@@ -1024,6 +1025,13 @@ fn a_stop_during_sandbox_setup_leaves_no_sandbox_running() {
         assert!(
             !host_has_process_with(&marker),
             "a descendant outlived the cancellation"
+        );
+        // The stop ends the sandbox by its cgroup at once, never by waiting out
+        // the teardown bound for something else to end it.
+        assert!(
+            began.elapsed() < std::time::Duration::from_secs(5),
+            "step {step}: the stop took {:?}",
+            began.elapsed()
         );
     }
     std::thread::sleep(std::time::Duration::from_millis(1_500));

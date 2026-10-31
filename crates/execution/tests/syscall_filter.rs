@@ -1,15 +1,16 @@
 //! The sandbox's syscall filter's program.
 //!
-//! The program is built and checked before every launch, and not yet
-//! delivered: how it reaches bubblewrap is, awaiting the maintainer. So these
-//! tests apply it themselves, without bubblewrap and without `unsafe` code,
-//! through `seccompiler::apply_filter`, which installs a filter on the calling
-//! thread alone: it passes no `SECCOMP_FILTER_FLAG_TSYNC`, so no other thread
-//! of the test process is filtered. Each test applies it on a thread of its
-//! own, which then starts a probe, the system's Python calling the kernel
-//! directly through `ctypes`; the probe inherits the filter, as a sandbox's
-//! command and everything it starts will. A probe the filter kills is that
-//! child, never the test process.
+//! The program is built and checked before every launch, and delivered to
+//! every sandbox by the launch's trampoline (`sandbox_cgroups.rs` shows a
+//! command running under it). These tests look at the program itself, so they
+//! apply it themselves, without bubblewrap and without `unsafe` code, through
+//! `seccompiler::apply_filter`, which installs a filter on the calling thread
+//! alone: it passes no `SECCOMP_FILTER_FLAG_TSYNC`, so no other thread of the
+//! test process is filtered. Each test applies it on a thread of its own, which
+//! then starts a probe, the system's Python calling the kernel directly through
+//! `ctypes`; the probe inherits the filter, as a sandbox's command and
+//! everything it starts will. A probe the filter kills is that child, never the
+//! test process.
 //!
 //! Most of the calls the filter denies are also refused to an unprivileged
 //! process by the kernel itself, with the same `EPERM`. So each class is
@@ -20,8 +21,9 @@
 //!
 //! **These tests need `/usr/bin/python3`, and fail without it**, as the
 //! sandbox's own adversarial tests fail without bubblewrap: a skip would let a
-//! host report a filter it never checked. Running every existing suite under
-//! the filter, compatibility test, waits for its delivery.
+//! host report a filter it never checked. Every existing suite now runs its
+//! sandboxes under the filter; the rest compatibility tests, a Rust and a
+//! Python project built and tested under it, are 's.
 
 use std::collections::BTreeMap;
 use std::os::unix::process::ExitStatusExt as _;

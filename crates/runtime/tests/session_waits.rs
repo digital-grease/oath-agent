@@ -1100,10 +1100,11 @@ impl oath_execution::sandbox::SandboxBackend for HeldBackend {
     fn spawn(
         &self,
         _prepared: &oath_execution::sandbox::PreparedSandbox,
+        _sandbox: oath_core::ids::SandboxId,
         _cwd: &str,
         _command: &CommandLine,
         _stdin: bool,
-    ) -> std::io::Result<tokio::process::Child> {
+    ) -> std::io::Result<oath_execution::sandbox::Spawned> {
         Err(std::io::Error::other("this backend launches nothing"))
     }
 

@@ -74,10 +74,11 @@ impl SandboxBackend for HeldBackend {
     fn spawn(
         &self,
         _prepared: &PreparedSandbox,
+        _sandbox: oath_core::ids::SandboxId,
         _cwd: &str,
         _command: &oath_core::process::CommandLine,
         _stdin: bool,
-    ) -> std::io::Result<tokio::process::Child> {
+    ) -> std::io::Result<oath_execution::sandbox::Spawned> {
         Err(std::io::Error::other("this backend launches nothing"))
     }
 

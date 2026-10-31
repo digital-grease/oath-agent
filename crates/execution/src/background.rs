@@ -367,10 +367,13 @@ impl HeldProcesses {
             };
             let _ = out.await;
             let _ = err.await;
+            // What its cgroup counted.
+            let (status, exit_code, limit_reached) = child.events().settle(status, exit_code);
+            drop(child);
             let stdout_artifact_id = store(&held.stdout, ArtifactKind::ProcessStdout, &artifacts);
             let stderr_artifact_id = store(&held.stderr, ArtifactKind::ProcessStderr, &artifacts);
             let end = ProcessEnd {
-                limit_reached: None,
+                limit_reached,
                 status,
                 exit_code,
                 stdout_artifact_id,
@@ -671,9 +674,12 @@ pub(crate) fn supervise_channel(adoption: Adoption) -> Channelled {
             }
         };
         let _ = err.await;
+        // What its cgroup counted.
+        let (status, exit_code, limit_reached) = child.events().settle(status, exit_code);
+        drop(child);
         let stderr_artifact_id = store(&stderr, ArtifactKind::ProcessStderr, &artifacts);
         let end = ProcessEnd {
-            limit_reached: None,
+            limit_reached,
             status,
             exit_code,
             stdout_artifact_id: None,

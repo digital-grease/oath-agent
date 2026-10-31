@@ -18,12 +18,14 @@
 //! a spec or refuses to launch; there is no third answer, and in particular no
 //! fallback to an unconfined process (invariant 7).
 //!
-//! One part of a spec is not yet enforced, and says so: its syscall filter.
-//! The program is built before every launch, and a spec whose filter cannot
-//! be built is refused, but how the program reaches bubblewrap waits on, so no
-//! process runs under it yet ([`syscall_filter`]).
+//! Every sandbox also runs under the syscall filter its spec names
+//! ([`syscall_filter`]) and in a cgroup of its own, with the memory, task and
+//! CPU limits its spec names ([`cgroup`]), both delivered by the launch's
+//! trampoline. A host that cannot give a sandbox either runs nothing.
 
 pub mod bubblewrap;
+#[cfg(target_os = "linux")]
+pub mod cgroup;
 #[cfg(target_os = "linux")]
 pub mod syscall_filter;
 
@@ -31,7 +33,8 @@ use std::path::{Path, PathBuf};
 
 use async_trait::async_trait;
 use oath_core::capability::{Capability, ResourceScope};
-use oath_core::process::CommandLine;
+use oath_core::ids::SandboxId;
+use oath_core::process::{CommandLine, LimitReached, ProcessStatus};
 use oath_core::sandbox::{
     MountAccess, MountSource, NetworkPolicy, ResourceLimits, SandboxBackendKind,
     SandboxDenialReason, SandboxMount, SandboxSpec, SyscallFilter, SyscallFilterName,
@@ -65,36 +68,92 @@ pub const ENVIRONMENT: &[(&str, &str)] = &[
     ("HOME", HOME_TARGET),
 ];
 
-/// The resource limits every sandbox applies.
+/// The resource limits every sandbox applies, but for its memory bound, which
+/// depends on the host ([`memory_max_bytes`]) and is filled in by [`limits`].
 ///
-/// **Provisional.** What to bound and fixes no numbers. 256 processes is enough
-/// for a parallel build and stops a fork bomb long before it troubles the host;
-/// the count is per user namespace on the kernels this backend needs, so the
-/// host user's own processes do not count against it. 1024 descriptors is the
-/// common default. 1 GiB bounds a runaway writer without refusing an ordinary
-/// build artifact. Core dumps are off, because a dump is a copy of process
-/// memory written somewhere nobody asked for one.
+/// **Provisional**, every number. What to bound and fixes none.
+///
+/// The rlimits, applied inside the sandbox by `prlimit`: 256 processes is
+/// enough for a parallel build and stops a fork bomb long before it troubles
+/// the host; the count is per user namespace on the kernels this backend
+/// needs, so the host user's own processes do not count against it. 1024
+/// descriptors is the common default. 1 GiB bounds a runaway writer without
+/// refusing an ordinary build artifact. Core dumps are off, because a dump
+/// is a copy of process memory written somewhere nobody asked for one.
+///
+/// The cgroup's, written to the sandbox's cgroup before anything is placed
+/// in it: no swap, so a sandbox ends at its memory bound rather than pushing
+/// the host into swap; 512 tasks, above the rlimit's 256 so the familiar limit
+/// binds first, while the kernel counts what the rlimit does not, every thread
+/// whatever its user, and says when it is reached; and a CPU weight of 50, half
+/// the kernel's default, so the host and the person's desktop keep priority.
+/// `memory.oom.group` is always set, so a sandbox at its memory bound ends
+/// whole rather than losing one process at random.
 pub const LIMITS: ResourceLimits = ResourceLimits {
     max_processes: 256,
     max_open_files: 1024,
     max_file_size_bytes: 1 << 30,
     core_dump_bytes: 0,
-    // The cgroup's, recorded only once applied: a sandbox its cgroup and these
-    // their values.
     memory_max_bytes: None,
-    memory_swap_max_bytes: None,
-    tasks_max: None,
-    cpu_weight: None,
+    memory_swap_max_bytes: Some(0),
+    tasks_max: Some(512),
+    cpu_weight: Some(50),
 };
+
+/// The most memory a sandbox may hold: 8 GiB, or half the host's memory,
+/// whichever is less.
+///
+/// **Provisional**: room for a parallel build, while leaving the host and the
+/// person's desktop their own. A private tmpfs's pages are charged to the
+/// cgroup, so this bounds them too.
+pub const MEMORY_MAX_CEILING: u64 = 8 << 30;
+
+/// [`MEMORY_MAX_CEILING`], or half this host's memory if that is less,
+/// rounded down to a whole mebibyte: the kernel keeps `memory.max` in whole
+/// pages, and a mebibyte is a whole number of pages on every page size this
+/// backend runs on, so the spec names exactly the bound the cgroup holds.
+#[must_use]
+pub fn memory_max_bytes() -> u64 {
+    const MEBIBYTE: u64 = 1 << 20;
+    #[cfg(target_os = "linux")]
+    {
+        let info = rustix::system::sysinfo();
+        // `totalram` is a C `unsigned long`, 32 bits wide on 32-bit targets.
+        #[allow(clippy::useless_conversion)]
+        let total = u64::from(info.totalram).saturating_mul(u64::from(info.mem_unit.max(1)));
+        if total > 0 {
+            return MEMORY_MAX_CEILING.min(total / 2) / MEBIBYTE * MEBIBYTE;
+        }
+    }
+    MEMORY_MAX_CEILING
+}
+
+/// The limits every spec names: [`LIMITS`], with this host's
+/// [`memory_max_bytes`].
+#[must_use]
+pub fn limits() -> ResourceLimits {
+    ResourceLimits {
+        memory_max_bytes: Some(memory_max_bytes()),
+        ..LIMITS
+    }
+}
+
+/// How long ending a sandbox may take before the supervisor gives up
+/// waiting for it to empty and kills its launcher alone.
+///
+/// **Provisional**. A sandbox's processes die within milliseconds of
+/// `cgroup.kill`, even a fork bomb at its task limit on a loaded host. Ten
+/// seconds only bounds a stop that would otherwise wait forever on a host that
+/// does not behave as documented.
+pub(crate) const TEARDOWN_LIMIT: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// The syscall filter every spec names: `DEFAULT`, at version 1.
 ///
-/// Named, and not yet applied: the program is built and checked before every
-/// launch, by `syscall_filter::program_for_launch`, and how it reaches
-/// bubblewrap waits on, so no process runs under it yet. A new version is a
-/// change to what `syscall_filter::DenyClass::ALL` denies, made with the
-/// version raised, so two specs naming the same version ask for the same
-/// program.
+/// Built before every launch, by `syscall_filter::program_for_launch`, and
+/// applied to the sandbox's command by bubblewrap from the descriptor the
+/// launch's trampoline opens. A new version is a change to what
+/// `syscall_filter::DenyClass::ALL` denies, made with the version raised, so
+/// two specs naming the same version ask for the same program.
 pub const SYSCALL_FILTER: SyscallFilter = SyscallFilter {
     name: SyscallFilterName::Default,
     version: 1,
@@ -412,7 +471,7 @@ pub fn derive_spec(
         secrets: Vec::new(),
         mounts,
         network: NetworkPolicy::Off,
-        limits: LIMITS,
+        limits: limits(),
         environment: ENVIRONMENT
             .iter()
             .map(|(name, _)| (*name).to_owned())
@@ -483,6 +542,9 @@ pub struct PreparedSandbox {
     wrapper: Vec<std::ffi::OsString>,
     #[cfg(target_os = "linux")]
     syscall_filter: syscall_filter::SyscallFilterProgram,
+    /// The program, sealed, for the trampoline to open.
+    #[cfg(target_os = "linux")]
+    sealed_filter: std::sync::Arc<syscall_filter::SealedFilter>,
 }
 
 impl PreparedSandbox {
@@ -493,13 +555,104 @@ impl PreparedSandbox {
     }
 
     /// The syscall filter's program its spec names, built for this host
-    /// before the sandbox was prepared, and not yet given to the launcher:
-    /// how it reaches bubblewrap is, so a process launched in this sandbox runs
-    /// with no syscall filter yet ([`syscall_filter::program_for_launch`]).
+    /// before the sandbox was prepared, and applied to every process
+    /// launched in it ([`syscall_filter::program_for_launch`]).
     #[cfg(target_os = "linux")]
     #[must_use]
     pub const fn syscall_filter(&self) -> &syscall_filter::SyscallFilterProgram {
         &self.syscall_filter
+    }
+
+    /// The filter a process launched in this sandbox runs under, by name and
+    /// version, for its record: its spec's, since the preflight showed it
+    /// applied and a launch that cannot apply it ends before its command runs.
+    /// What the record says is what ran.
+    #[must_use]
+    pub fn applied_syscall_filter(&self) -> Option<oath_core::sandbox::SyscallFilter> {
+        #[cfg(target_os = "linux")]
+        {
+            self.spec.syscall_filter
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            None
+        }
+    }
+}
+
+/// What a sandbox's cgroup said of its processes' end, counted since it was
+/// made.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CgroupEvents {
+    /// Processes the kernel killed at the memory bound (`memory.events`'s
+    /// `oom_kill` and `oom_group_kill`).
+    pub oom_kills: u64,
+    /// Forks and threads refused at the task bound (`pids.events`'s `max`).
+    pub tasks_refused: u64,
+}
+
+impl CgroupEvents {
+    /// The ending to record for a process the supervisor saw end with
+    /// `status` and `exit_code`, given what its cgroup counted.
+    ///
+    /// A sandbox the kernel ended at its memory bound is `FAILED`, ended by a
+    /// signal the supervisor did not send, with `MEMORY`: `memory.oom.group`
+    /// ends every process in it, bubblewrap's own included, so no exit code
+    /// survives it. One the supervisor stopped stays `CANCELLED`, whatever
+    /// else happened. A refused task is recorded as `TASKS` whatever the
+    /// status. Memory first, when both: it is what ended the sandbox.
+    #[must_use]
+    pub fn settle(
+        self,
+        status: ProcessStatus,
+        exit_code: Option<i32>,
+    ) -> (ProcessStatus, Option<i32>, Option<LimitReached>) {
+        let stopped = matches!(status, ProcessStatus::Cancelled | ProcessStatus::Lost);
+        if self.oom_kills > 0 && !stopped {
+            return (ProcessStatus::Failed, None, Some(LimitReached::Memory));
+        }
+        if self.tasks_refused > 0 {
+            return (status, exit_code, Some(LimitReached::Tasks));
+        }
+        (status, exit_code, None)
+    }
+}
+
+/// A backend's launched process, and the cgroup it was placed in, if the
+/// backend places one.
+#[derive(Debug)]
+pub struct Spawned {
+    /// The backend's own process.
+    pub child: tokio::process::Child,
+    #[cfg(target_os = "linux")]
+    cgroup: Option<cgroup::SandboxCgroup>,
+}
+
+impl Spawned {
+    /// `child`, the whole of its sandbox, in no cgroup of the backend's.
+    #[must_use]
+    pub fn new(child: tokio::process::Child) -> Self {
+        Self {
+            child,
+            #[cfg(target_os = "linux")]
+            cgroup: None,
+        }
+    }
+
+    /// `child`, placed in `cgroup`.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn placed(child: tokio::process::Child, cgroup: cgroup::SandboxCgroup) -> Self {
+        Self {
+            child,
+            cgroup: Some(cgroup),
+        }
+    }
+
+    /// The cgroup its sandbox was placed in.
+    #[cfg(target_os = "linux")]
+    #[must_use]
+    pub fn cgroup(&self) -> Option<&cgroup::SandboxCgroup> {
+        self.cgroup.as_ref()
     }
 }
 
@@ -531,12 +684,14 @@ pub trait SandboxBackend: Send + Sync + std::fmt::Debug {
         bindings: &HostBindings,
     ) -> Result<PreparedSandbox, SandboxRefusal>;
 
-    /// Launch `command` inside `prepared`, in `cwd` inside the sandbox.
+    /// Launch `command` inside `prepared`, in `cwd` inside the sandbox
+    /// `sandbox`, the record it is registered under.
     ///
-    /// The returned child is the backend's own process. Ending it ends the
-    /// whole sandbox, every descendant included. Its standard output and error
-    /// are piped; its standard input is piped when `stdin` is set, for a
-    /// long-running process that is written to, and empty otherwise.
+    /// The returned child is the backend's own process, with the cgroup it
+    /// placed it in, if any. Ending them ends the whole sandbox, every
+    /// descendant included. Its standard output and error are piped; its
+    /// standard input is piped when `stdin` is set, for a long-running
+    /// process that is written to, and empty otherwise.
     ///
     /// # Errors
     ///
@@ -544,10 +699,11 @@ pub trait SandboxBackend: Send + Sync + std::fmt::Debug {
     fn spawn(
         &self,
         prepared: &PreparedSandbox,
+        sandbox: SandboxId,
         cwd: &str,
         command: &CommandLine,
         stdin: bool,
-    ) -> std::io::Result<tokio::process::Child>;
+    ) -> std::io::Result<Spawned>;
 
     /// Deliver `signal` to the command a sandbox runs, whose launcher is the
     /// supervisor's child `launcher_pid`.
@@ -569,7 +725,7 @@ pub trait SandboxBackend: Send + Sync + std::fmt::Debug {
     /// outlives its process for a moment, as a PID namespace being torn down
     /// does, waits for that too: a supervisor that reports a stop must not be
     /// reporting it early.
-    async fn stop(&self, child: &mut tokio::process::Child) {
+    async fn stop(&self, child: &mut SandboxedChild) {
         let _ = child.start_kill();
         let _ = child.wait().await;
     }
@@ -584,7 +740,7 @@ pub trait SandboxBackend: Send + Sync + std::fmt::Debug {
     /// will be. The default kills the backend's process, which is enough for
     /// a backend whose process is the whole sandbox; the child's own drop
     /// kills it again and reaps it.
-    fn abandon(&self, child: &mut tokio::process::Child) {
+    fn abandon(&self, child: &mut SandboxedChild) {
         let _ = child.start_kill();
     }
 }
@@ -598,20 +754,43 @@ pub trait SandboxBackend: Send + Sync + std::fmt::Debug {
 /// namespace whose init has not yet asked to die with it, and that init goes
 /// on to run the command with nobody supervising it. A stop handles that
 /// ([`SandboxBackend::stop`]); this does the same for a child that is dropped
-/// instead, through [`SandboxBackend::abandon`], before the child's own drop
-/// kills and reaps the launcher.
-pub(crate) struct SandboxedChild {
+/// instead, through [`SandboxBackend::abandon`]. Its fields are then dropped in
+/// order: the launcher, killed and reaped, and then its cgroup, whose drop ends
+/// whatever is still in it and removes it.
+pub struct SandboxedChild {
     child: tokio::process::Child,
+    #[cfg(target_os = "linux")]
+    cgroup: Option<cgroup::SandboxCgroup>,
     backend: std::sync::Arc<dyn SandboxBackend>,
 }
 
 impl SandboxedChild {
-    /// `child`, launched by `backend`.
-    pub(crate) fn new(
-        child: tokio::process::Child,
-        backend: std::sync::Arc<dyn SandboxBackend>,
-    ) -> Self {
-        Self { child, backend }
+    /// `spawned`, launched by `backend`.
+    pub(crate) fn new(spawned: Spawned, backend: std::sync::Arc<dyn SandboxBackend>) -> Self {
+        Self {
+            child: spawned.child,
+            #[cfg(target_os = "linux")]
+            cgroup: spawned.cgroup,
+            backend,
+        }
+    }
+
+    /// The cgroup its sandbox was placed in, if its backend places one.
+    #[cfg(target_os = "linux")]
+    #[must_use]
+    pub fn cgroup(&self) -> Option<&cgroup::SandboxCgroup> {
+        self.cgroup.as_ref()
+    }
+
+    /// What its cgroup counted, read once its processes have ended: nothing
+    /// for a sandbox in no cgroup.
+    #[must_use]
+    pub fn events(&self) -> CgroupEvents {
+        #[cfg(target_os = "linux")]
+        if let Some(cgroup) = &self.cgroup {
+            return cgroup.events();
+        }
+        CgroupEvents::default()
     }
 }
 
@@ -644,7 +823,8 @@ impl Drop for SandboxedChild {
         if matches!(self.child.try_wait(), Ok(Some(_))) {
             return;
         }
-        self.backend.abandon(&mut self.child);
+        let backend = std::sync::Arc::clone(&self.backend);
+        backend.abandon(self);
     }
 }
 
@@ -798,6 +978,67 @@ mod tests {
             Some(&PathBuf::from("/data/env/abc"))
         );
         assert_eq!(spec.network, NetworkPolicy::Off);
+    }
+
+    #[test]
+    fn a_sandbox_ended_at_its_memory_bound_is_failed_and_a_refused_task_is_recorded_on_any_end() {
+        // MEMORY only on FAILED, TASKS whatever the status, and a stop the
+        // supervisor made stays CANCELLED.
+        let memory = CgroupEvents {
+            oom_kills: 1,
+            tasks_refused: 0,
+        };
+        let tasks = CgroupEvents {
+            oom_kills: 0,
+            tasks_refused: 3,
+        };
+        let both = CgroupEvents {
+            oom_kills: 2,
+            tasks_refused: 3,
+        };
+        for (status, code) in [
+            (ProcessStatus::Exited, Some(137)),
+            (ProcessStatus::Failed, None),
+        ] {
+            assert_eq!(
+                memory.settle(status, code),
+                (ProcessStatus::Failed, None, Some(LimitReached::Memory))
+            );
+            assert_eq!(
+                both.settle(status, code),
+                (ProcessStatus::Failed, None, Some(LimitReached::Memory))
+            );
+        }
+        assert_eq!(
+            memory.settle(ProcessStatus::Cancelled, None),
+            (ProcessStatus::Cancelled, None, None)
+        );
+        assert_eq!(
+            both.settle(ProcessStatus::Cancelled, None),
+            (ProcessStatus::Cancelled, None, Some(LimitReached::Tasks))
+        );
+        assert_eq!(
+            tasks.settle(ProcessStatus::Exited, Some(0)),
+            (ProcessStatus::Exited, Some(0), Some(LimitReached::Tasks))
+        );
+        assert_eq!(
+            CgroupEvents::default().settle(ProcessStatus::Exited, Some(4)),
+            (ProcessStatus::Exited, Some(4), None)
+        );
+    }
+
+    #[test]
+    fn a_sandboxs_memory_bound_is_at_most_8_gib_and_half_the_host_in_whole_mebibytes() {
+        // Provisional: room for a build, the host keeping its own; whole
+        // mebibytes, so the spec names what the kernel holds.
+        let bound = memory_max_bytes();
+        assert!(bound > 0 && bound <= MEMORY_MAX_CEILING);
+        assert_eq!(bound % (1 << 20), 0);
+        assert_eq!(limits().memory_max_bytes, Some(bound));
+        assert_eq!(
+            derive_spec(WorkspaceAccess::Hidden, false, &layout()).limits,
+            limits()
+        );
     }
 
     #[test]

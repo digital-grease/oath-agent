@@ -55,9 +55,10 @@ clap = { version = "4", features = ["derive"] }
 futures-core = "0.3"
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 rusqlite = { version = "0.40", features = ["bundled"] }
-# Linux only, and only for the sandbox's stop: a pidfd lets the supervisor
-# signal a PID namespace's init without the race a reused process number
-# would open, with no `unsafe` code of the workspace's own.
+# Linux only, and only for the sandbox: a pidfd lets the supervisor signal a
+# sandbox's command without the race a reused process number would open, and
+# the syscall filter's program is held in a sealed memfd for the launch's
+# trampoline to open, with no `unsafe` code of the workspace's own.
 rustix = { version = "1", default-features = false, features = ["std", "process", "fs"] }
 schemars = "1"
 # Linux only, and only for the sandbox's syscall filter: seccompiler compiles
@@ -155,6 +156,12 @@ base64 = "0.22"
 keyring-core = "1"
 zbus-secret-service-keyring-store = { version = "1", features = ["crypto-rust"] }
 zeroize = "1"
+# Linux only, and only for the sandbox's cgroups: the host asks the systemd user
+# manager for a delegated transient scope over the user's session bus, once, at
+# its first launch. Already in the tree, with exactly these features, through
+# the keyring above; its blocking interface is enough for one call, and no other
+# runtime is pulled in.
+zbus = { version = "5", default-features = false, features = ["async-io", "blocking-api"] }
 
 [workspace.lints.rust]
 unsafe_code = "deny"

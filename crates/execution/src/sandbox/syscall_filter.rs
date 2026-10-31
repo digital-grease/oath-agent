@@ -1,23 +1,24 @@
-//! The sandbox's syscall filter: its program, and not yet its delivery.
+//! The sandbox's syscall filter: its program, and its delivery (D).
 //!
-//! # What is built, and what is not
+//! # What is built
 //!
 //! This module builds the one filter every sandbox asks for, `DEFAULT` at
 //! version 1, as a classic BPF program, and hands it out as the bytes the
 //! kernel's `struct sock_filter` array is made of: what bubblewrap's
-//! `--seccomp FD` reads from a descriptor, and what util-linux's
-//! `setpriv --seccomp-filter FILE` reads from a file. Every way offers of
-//! getting it to a process reads these same bytes, so the program can be built
-//! and tested before the maintainer chooses one.
+//! `--seccomp FD` reads from a descriptor.
 //!
-//! **No process runs under it yet.** Handing a descriptor to bubblewrap
-//! needs a step between fork and exec, which is `unsafe` code or a
-//! dependency that holds it, or another program, and which of those is, awaiting
-//! the maintainer. Until it is answered, [`program_for_launch`] is the seam: the
-//! backend builds the program a spec names before every launch, and refuses a
-//! spec naming no filter or one this host cannot build (invariant 7), and then
-//! launches without it. Nothing records a process as filtered, and nothing
-//! should be read as saying one is.
+//! **Its delivery** is D, with no `unsafe` code. The host writes the program
+//! once into a memfd made close-on-exec and sealed against every write, shrink
+//! and grow ([`SealedFilter`]), so the bytes bubblewrap reads are provably
+//! those the host built, and no process the host starts inherits it. The
+//! launch's trampoline, a fixed shell script the backend runs in place of
+//! bubblewrap, opens it again through `/proc/<host pid>/fd/<n>` on descriptor 3
+//! as it becomes bubblewrap, and bubblewrap, given `--seccomp 3`, applies it to
+//! the command once the sandbox is built; every descendant inherits it. A
+//! trampoline that cannot open it ends before bubblewrap runs, which the
+//! preflight reports as a refusal. [`program_for_launch`] builds the program a
+//! spec names before every launch, and refuses a spec naming no filter or one
+//! this host cannot build.
 //!
 //! # Its shape
 //!
@@ -479,12 +480,9 @@ pub fn program(filter: SyscallFilter) -> Result<SyscallFilterProgram, FilterUnav
 
 /// The program the sandbox `spec` describes is to run under.
 ///
-/// **The seam fills.** The backend calls it before every launch, and a spec it
-/// refuses is never launched. How the program's bytes,
-/// [`SyscallFilterProgram::to_bytes`], then reach bubblewrap is question: on a
-/// descriptor bubblewrap is given with `--seccomp`, by one `unsafe` step before
-/// exec or by a dependency that holds that step, or from a file through
-/// `setpriv` inside the sandbox. None is built, so no process is filtered yet.
+/// The backend calls it before every launch, and a spec it refuses is never
+/// launched. The program's bytes then reach bubblewrap through a
+/// [`SealedFilter`], opened by the launch's trampoline.
 ///
 /// # Errors
 ///
@@ -494,6 +492,84 @@ pub fn program(filter: SyscallFilter) -> Result<SyscallFilterProgram, FilterUnav
 pub fn program_for_launch(spec: &SandboxSpec) -> Result<SyscallFilterProgram, SandboxRefusal> {
     let filter = spec.syscall_filter.ok_or(FilterUnavailable::NotNamed)?;
     Ok(program(filter)?)
+}
+
+/// A filter's program, held by the host in a memfd sealed against every
+/// change, for a launch's trampoline to open.
+///
+/// Made close-on-exec, so no process the host starts inherits it: a launch
+/// opens it again by path, [`SealedFilter::path`], which names the host's own
+/// descriptor through `/proc`, and gets a description of its own, reading
+/// from the start. Sealed against writes, shrinking and growing, and against
+/// further sealing, once the program is written, so nothing, the host
+/// included, can change the bytes a launch reads.
+#[derive(Debug)]
+pub struct SealedFilter {
+    fd: std::os::fd::OwnedFd,
+    path: std::path::PathBuf,
+}
+
+impl SealedFilter {
+    fn seal(bytes: &[u8]) -> std::io::Result<Self> {
+        use rustix::fs::{MemfdFlags, SealFlags};
+        use std::io::Write as _;
+        use std::os::fd::AsRawFd as _;
+        let fd = rustix::fs::memfd_create(
+            "oath-syscall-filter",
+            MemfdFlags::CLOEXEC | MemfdFlags::ALLOW_SEALING,
+        )?;
+        let mut file = std::fs::File::from(fd);
+        file.write_all(bytes)?;
+        rustix::fs::fcntl_add_seals(
+            &file,
+            SealFlags::WRITE | SealFlags::SHRINK | SealFlags::GROW | SealFlags::SEAL,
+        )?;
+        let fd = std::os::fd::OwnedFd::from(file);
+        let path = std::path::PathBuf::from(format!(
+            "/proc/{}/fd/{}",
+            std::process::id(),
+            fd.as_raw_fd()
+        ));
+        Ok(Self { fd, path })
+    }
+
+    /// Where a child of the host opens it: the host's own descriptor, through
+    /// `/proc`.
+    #[must_use]
+    pub fn path(&self) -> &std::path::Path {
+        &self.path
+    }
+
+    /// The descriptor the host holds it on.
+    #[must_use]
+    pub fn as_fd(&self) -> std::os::fd::BorrowedFd<'_> {
+        std::os::fd::AsFd::as_fd(&self.fd)
+    }
+}
+
+/// The sealed memfds of the programs this host has launched with, one a
+/// program, kept for the life of the process: a launch's trampoline opens one
+/// by the host's descriptor number, which must stay open and stay the same.
+static SEALED: std::sync::Mutex<Vec<(Vec<u8>, std::sync::Arc<SealedFilter>)>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// `program`, sealed in a memfd: written once a program, and the same memfd
+/// for every later launch with the same program.
+///
+/// # Errors
+///
+/// Returns the failure to make, write or seal the memfd.
+pub fn sealed(program: &SyscallFilterProgram) -> std::io::Result<std::sync::Arc<SealedFilter>> {
+    let bytes = program.to_bytes();
+    let mut sealed = SEALED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some((_, filter)) = sealed.iter().find(|(held, _)| *held == bytes) {
+        return Ok(std::sync::Arc::clone(filter));
+    }
+    let filter = std::sync::Arc::new(SealedFilter::seal(&bytes)?);
+    sealed.push((bytes, std::sync::Arc::clone(&filter)));
+    Ok(filter)
 }
 
 /// The program with `classes` denied with `deny_errno`, for the adversarial

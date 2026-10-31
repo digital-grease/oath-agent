@@ -884,10 +884,19 @@ impl Lab {
                 .unwrap()
                 .map(|o| o.status),
             capabilities,
-            stream: stream
-                .iter()
-                .map(|e| e.event_type.as_str().to_owned())
-                .collect(),
+            stream: {
+                // A background process's `process.ended` lands on its
+                // operation's stream whenever the process ends, before or
+                // after the operation's completion: a race the call does not
+                // decide, which a sandbox's launch time (through the trampoline
+                // and a cgroup) tips either way. So each `process.ended` is
+                // compared last, in order.
+                let (ended, rest): (Vec<String>, Vec<String>) = stream
+                    .iter()
+                    .map(|e| e.event_type.as_str().to_owned())
+                    .partition(|t| t == "process.ended");
+                rest.into_iter().chain(ended).collect()
+            },
             said: normalized(&said),
             refusals: refusals(Some(operation_id)),
         }

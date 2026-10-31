@@ -264,7 +264,8 @@ impl ProcessSupervisor {
         self.dispatch(&mut launch, process_id)?;
 
         let began = Instant::now();
-        let mut child = match self.spawn(&prepared, &launch.cwd, &launch.command, false) {
+        let mut child = match self.spawn(&prepared, sandbox_id, &launch.cwd, &launch.command, false)
+        {
             Ok(child) => child,
             Err(error) => {
                 tracing::warn!(%error, "a registered process could not be launched");
@@ -295,7 +296,7 @@ impl ProcessSupervisor {
                 detail: HeldError::TooMany.to_string(),
             });
         }
-        let (prepared, process_id, _sandbox_id) = self
+        let (prepared, process_id, sandbox_id) = self
             .register(
                 context,
                 launch.access,
@@ -306,7 +307,7 @@ impl ProcessSupervisor {
             )
             .await?;
         self.dispatch(&mut launch, process_id)?;
-        let child = match self.spawn(&prepared, &launch.cwd, &launch.command, true) {
+        let child = match self.spawn(&prepared, sandbox_id, &launch.cwd, &launch.command, true) {
             Ok(child) => child,
             Err(error) => {
                 tracing::warn!(%error, "a registered process could not be launched");
@@ -342,7 +343,7 @@ impl ProcessSupervisor {
         mut launch: Launch<'_>,
     ) -> CapabilityResult<crate::background::Channelled> {
         let context = launch.context;
-        let (prepared, process_id, _sandbox_id) = self
+        let (prepared, process_id, sandbox_id) = self
             .register(
                 context,
                 launch.access,
@@ -353,7 +354,7 @@ impl ProcessSupervisor {
             )
             .await?;
         self.dispatch(&mut launch, process_id)?;
-        let child = match self.spawn(&prepared, &launch.cwd, &launch.command, true) {
+        let child = match self.spawn(&prepared, sandbox_id, &launch.cwd, &launch.command, true) {
             Ok(child) => child,
             Err(error) => {
                 tracing::warn!(%error, "a registered kernel could not be launched");
@@ -434,8 +435,9 @@ impl ProcessSupervisor {
             created_at: now,
             ended_at: None,
         };
+        let sandbox_id = sandbox.id;
         let process = Process {
-            applied_syscall_filter: None,
+            applied_syscall_filter: prepared.applied_syscall_filter(),
             limit_reached: None,
             id: self.writer.ids().next(),
             owner_agent_id: None,
@@ -500,7 +502,7 @@ impl ProcessSupervisor {
                 stream,
                 now,
                 DomainEvent::ProcessStarted(ProcessStarted {
-                    applied_syscall_filter: None,
+                    applied_syscall_filter: process.applied_syscall_filter,
                     process_id,
                     sandbox_id: sandbox.id,
                     backend: sandbox.backend,
@@ -522,7 +524,7 @@ impl ProcessSupervisor {
             instance_id,
             extension_id,
         };
-        let child = match self.spawn(&prepared, &launch.cwd, &launch.command, true) {
+        let child = match self.spawn(&prepared, sandbox_id, &launch.cwd, &launch.command, true) {
             Ok(child) => child,
             Err(error) => {
                 tracing::warn!(%error, "a registered plugin could not be launched");
@@ -556,13 +558,14 @@ impl ProcessSupervisor {
     fn spawn(
         &self,
         prepared: &crate::sandbox::PreparedSandbox,
+        sandbox: SandboxId,
         cwd: &str,
         command: &CommandLine,
         stdin: bool,
     ) -> std::io::Result<SandboxedChild> {
         self.backend
-            .spawn(prepared, cwd, command, stdin)
-            .map(|child| SandboxedChild::new(child, Arc::clone(&self.backend)))
+            .spawn(prepared, sandbox, cwd, command, stdin)
+            .map(|spawned| SandboxedChild::new(spawned, Arc::clone(&self.backend)))
     }
 
     /// Mark a registered process's operation dispatched, before it is
@@ -653,7 +656,10 @@ impl ProcessSupervisor {
             ended_at: None,
         };
         let process = Process {
-            applied_syscall_filter: None,
+            // The filter the launch applies, as the preflight showed it can:
+            // a launch that could not apply it ends before its command runs, so
+            // the record never says more than ran.
+            applied_syscall_filter: prepared.applied_syscall_filter(),
             limit_reached: None,
             id: self.writer.ids().next(),
             owner_agent_id: Some(context.agent_id),
@@ -681,7 +687,7 @@ impl ProcessSupervisor {
                 self.stream(context),
                 now,
                 DomainEvent::ProcessStarted(ProcessStarted {
-                    applied_syscall_filter: None,
+                    applied_syscall_filter: process.applied_syscall_filter,
                     process_id: process.id,
                     sandbox_id: sandbox.id,
                     backend: sandbox.backend,
@@ -714,7 +720,7 @@ impl ProcessSupervisor {
         process_id: ProcessId,
         sandbox_id: SandboxId,
         began: Instant,
-        child: &mut tokio::process::Child,
+        child: &mut SandboxedChild,
     ) -> CapabilityResult<Supervised> {
         let stdout_pipe = child.stdout.take();
         let stderr_pipe = child.stderr.take();
@@ -776,6 +782,9 @@ impl ProcessSupervisor {
             }
         };
         let duration_ms = began.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
+        // What its cgroup counted: a sandbox the kernel ended at its memory
+        // bound, or one refused a task, says so.
+        let (status, exit_code, limit_reached) = child.events().settle(status, exit_code);
 
         // The command has run. Failing to store its output must not abort
         // before its end is recorded, and must not turn an effect that happened
@@ -788,7 +797,7 @@ impl ProcessSupervisor {
             context,
             process_id,
             ProcessEnd {
-                limit_reached: None,
+                limit_reached,
                 status,
                 exit_code,
                 stdout_artifact_id: stdout.artifact_id(),

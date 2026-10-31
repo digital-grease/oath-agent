@@ -7,46 +7,67 @@
 //! # What a launch looks like
 //!
 //! ```text
-//! bwrap  <namespaces> <hardening> <environment> <mounts>  --chdir <cwd>  --
+//! /bin/sh -c <TRAMPOLINE> oath-sandbox <cgroup> <filter>
+//!        bwrap  <namespaces> <hardening> --seccomp 3 <environment> <mounts>
+//!               --chdir <cwd>  --
 //!        /usr/bin/prlimit <limits> --
 //!        <program> <args...>
 //! ```
 //!
+//! * **The trampoline**. The host launches `/bin/sh` with a fixed script,
+//!   [`TRAMPOLINE`], not bubblewrap. In its own process, before it becomes
+//!   bubblewrap, the shell moves itself into the sandbox's cgroup, so
+//!   bubblewrap and everything it starts are born there, and then replaces
+//!   itself with bubblewrap, the syscall filter's program open on descriptor 3,
+//!   opened through `/proc` from the host's sealed memfd
+//!   ([`super::syscall_filter::SealedFilter`]). The script is a literal; the
+//!   cgroup, the filter and bubblewrap's arguments reach it as positional
+//!   parameters, never as text in it. It runs `set -eu`, so a cgroup it cannot
+//!   join or a filter it cannot open ends it before bubblewrap runs, which the
+//!   preflight reports as a refusal. bubblewrap keeps the pid the host spawned.
+//!   None of it needs `unsafe` code, which this crate forbids.
 //! * **Namespaces:** user, mount, PID, network, IPC, UTS and cgroup. A
 //!   non-`try` flag for each, so a host that cannot provide one fails the
 //!   launch instead of quietly running without it. Nested user namespaces are
-//!   disabled, which closes the usual route back to capabilities.
+//!   disabled, which closes the usual route back to capabilities. The cgroup
+//!   namespace makes the sandbox's own cgroup its root, and no `/sys` is
+//!   mounted, so nothing inside can reach a cgroup's controls.
 //! * **Hardening:** every capability dropped, a new session so the process
-//!   cannot reach the host's terminal, and death with the parent. bubblewrap
-//!   sets `no_new_privs` itself.
-//! * **The whole tree ends together.** The command runs in its own PID
-//!   namespace, whose init is bubblewrap's, and that init dies with the
-//!   bubblewrap process the supervisor holds. When a PID namespace's init
-//!   dies the kernel kills every process in it, however it detached, so
-//!   ending one child ends the sandbox. That is what makes a timeout a
-//!   cleanup rather than a hope. The teardown is not instant, and the
-//!   supervisor's process can be reaped before it finishes, so
-//!   [`SandboxBackend::stop`] waits for the init itself to have exited, which
-//!   the kernel allows only once every other process in the namespace is
-//!   gone. A child dropped without a stop ends its sandbox the same way,
-//!   by killing the init ([`SandboxBackend::abandon`]), since the init asks
-//!   to die with its parent only once the sandbox is built.
+//!   cannot reach the host's terminal, death with the parent, and the
+//!   syscall filter (`--seccomp 3`), which bubblewrap applies to the command
+//!   once the sandbox is built. bubblewrap sets `no_new_privs` itself.
+//! * **The whole tree ends together.** Every process of a sandbox is in its
+//!   cgroup, bubblewrap's own included, and none can leave it. A stop kills
+//!   the launcher, which can then start nothing more, writes the cgroup's
+//!   `cgroup.kill`, which ends every process in it however it detached,
+//!   waits for the cgroup to be empty, and reaps the launcher
+//!   ([`SandboxBackend::stop`]): the supervisor never reports a stop that is
+//!   still happening. A child dropped without a stop is ended the same way,
+//!   without the wait ([`SandboxBackend::abandon`]). The launcher is killed
+//!   first because until the trampoline has moved itself it is outside the
+//!   cgroup; once it is killed, anything it started is inside.
 //! * **Descriptors:** a launch passes on only what the host process holds
-//!   without close-on-exec. Everything Rust opens is close-on-exec; what the
-//!   host *inherited* open is marked at its start, by the binary
+//!   without close-on-exec, and the filter's descriptor, which the
+//!   trampoline opens itself and bubblewrap closes once it has read it.
+//!   Everything Rust opens is close-on-exec, the filter's memfd included;
+//!   what the host *inherited* open is marked at its start, by the binary
 //!   (`apps/cli/src/descriptors.rs`), since this crate forbids the `unsafe`
 //!   code that touching an inherited descriptor takes. Another program that
 //!   drives this crate must do the same.
 //! * **Limits:** `prlimit` runs inside the sandbox and applies the spec's
 //!   rlimits before replacing itself with the command, so the limits bind the
-//!   command and everything it starts.
+//!   command and everything it starts. The cgroup's limits, memory, tasks
+//!   and CPU weight, are written to the sandbox's cgroup before the launch
+//!   ([`super::cgroup`]).
 //!
 //! # Refusing
 //!
 //! Every spec is launched once with `true` before the real command
-//! ([`SandboxBackend::prepare`]). A spec that cannot be set up is refused
-//! there, before a process is registered, and recorded as `sandbox.denied`. A
-//! refusal is final: nothing here retries with fewer restrictions.
+//! ([`SandboxBackend::prepare`]), through the same trampoline, in a cgroup of
+//! its own with the same limits and under the same filter. A spec that cannot
+//! be set up is refused there, before a process is registered, and recorded as
+//! `sandbox.denied`. A refusal is final: nothing here retries with fewer
+//! restrictions.
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -54,6 +75,7 @@ use std::process::Stdio;
 use std::time::Duration;
 
 use async_trait::async_trait;
+use oath_core::ids::SandboxId;
 use oath_core::process::CommandLine;
 use oath_core::sandbox::{
     MountAccess, MountSource, SandboxBackendKind, SandboxDenialReason, SandboxSpec,
@@ -61,7 +83,7 @@ use oath_core::sandbox::{
 
 use super::{
     ENVIRONMENT, HostBindings, PreparedSandbox, ProcessSignal, SandboxBackend, SandboxRefusal,
-    SandboxedChild,
+    SandboxedChild, Spawned,
 };
 
 /// Where bubblewrap is looked for.
@@ -81,6 +103,52 @@ const PREFLIGHT_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// The sandbox's host name, so a process cannot learn the host's.
 const HOSTNAME: &str = "oath-sandbox";
+
+/// The shell the trampoline runs in. A system path, never looked up.
+pub const TRAMPOLINE_SHELL: &str = "/bin/sh";
+
+/// The trampoline, run as `sh -c TRAMPOLINE oath-sandbox <cgroup> <filter>
+/// <bubblewrap>
+/// <arguments...>`.
+///
+/// A literal, so nothing a spec, a workspace or a model supplies is ever
+/// read as script: every path and argument is a positional parameter, and
+/// quoted where it is used. It writes `0` to the cgroup's `cgroup.procs`,
+/// which moves the writing process, the shell itself, into the sandbox's
+/// cgroup; checks the filter can be read; and replaces itself with
+/// bubblewrap, the filter open on descriptor 3 for `--seccomp 3`. Either
+/// step failing ends it with [`TRAMPOLINE_REFUSED`] and a line on standard
+/// error, before bubblewrap runs; `set -eu` ends it on anything else.
+pub const TRAMPOLINE: &str = r#"set -eu
+cgroup=$1
+filter=$2
+shift 2
+if ! printf 0 > "$cgroup/cgroup.procs"; then
+  echo "oath-sandbox: the sandbox's cgroup could not be joined" >&2
+  exit 125
+fi
+if ! [ -r "$filter" ]; then
+  echo "oath-sandbox: the syscall filter could not be opened" >&2
+  exit 125
+fi
+exec "$@" 3< "$filter"
+"#;
+
+/// The trampoline's own name, its `$0`.
+const TRAMPOLINE_NAME: &str = "oath-sandbox";
+
+/// The status the trampoline ends with when it cannot place or filter the
+/// sandbox. bubblewrap's own failures are 1, and a trial's command is `true`,
+/// so in a preflight this status is the trampoline's alone.
+pub const TRAMPOLINE_REFUSED: i32 = 125;
+
+/// The descriptor the trampoline opens the filter on, which bubblewrap's
+/// `--seccomp` reads.
+const FILTER_FD: &str = "3";
+
+/// Each preflight's cgroup is named for this host process and its count of
+/// them.
+static PREFLIGHTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// The bubblewrap backend.
 #[derive(Debug, Clone)]
@@ -126,6 +194,7 @@ impl BubblewrapBackend {
         bindings: &HostBindings,
     ) -> Result<Vec<OsString>, SandboxRefusal> {
         refuse_unenforced(spec)?;
+        require_cgroup_limits(spec)?;
         let mut out: Vec<OsString> = Vec::new();
         let mut push =
             |parts: &[&std::ffi::OsStr]| out.extend(parts.iter().map(|p| (*p).to_owned()));
@@ -144,6 +213,8 @@ impl BubblewrapBackend {
             "ALL",
             "--hostname",
             HOSTNAME,
+            "--seccomp",
+            FILTER_FD,
             "--clearenv",
         ] {
             push(&[flag.as_ref()]);
@@ -272,22 +343,13 @@ impl BubblewrapBackend {
 /// `RESTRICTION_UNAVAILABLE`, rather than launched without it (invariant 7).
 ///
 /// The records arrive and their enforcement in the units after it: the cgroup's
-/// limits in the second, protected paths in the fourth, secret references in
-/// the fifth, the gateway and its mounts in the sixth. No spec this build
-/// derives names any of them; the refusal is for one that does, so a spec never
-/// says a sandbox was asked for something it could not have had. Each unit
-/// removes its part of this check as it builds what it names.
+/// limits in the second, now built, protected paths in the fourth, secret
+/// references in the fifth, the gateway and its mounts in the sixth. No spec
+/// this build derives names any of those still refused; the refusal is for one
+/// that does, so a spec never says a sandbox was asked for something it could
+/// not have had. Each unit removes its part of this check as it builds what it
+/// names.
 fn refuse_unenforced(spec: &SandboxSpec) -> Result<(), SandboxRefusal> {
-    let limits = spec.limits;
-    if limits.memory_max_bytes.is_some()
-        || limits.memory_swap_max_bytes.is_some()
-        || limits.tasks_max.is_some()
-        || limits.cpu_weight.is_some()
-    {
-        return Err(unenforced(
-            "a cgroup limit, which this build does not apply",
-        ));
-    }
     if spec.network != oath_core::sandbox::NetworkPolicy::Off {
         return Err(unenforced(
             "network through the egress gateway, which this build has not",
@@ -308,6 +370,32 @@ fn refuse_unenforced(spec: &SandboxSpec) -> Result<(), SandboxRefusal> {
         )
     }) {
         return Err(unenforced("a mount source this build does not bind"));
+    }
+    Ok(())
+}
+
+/// A spec must name every cgroup limit, each within what the kernel takes:
+/// every sandbox runs with its memory, task and CPU bounds, and a spec naming
+/// none, as one recorded does, is refused as `RESTRICTION_UNAVAILABLE` rather
+/// than launched with limits nobody asked for.
+fn require_cgroup_limits(spec: &SandboxSpec) -> Result<(), SandboxRefusal> {
+    let limits = spec.limits;
+    let (Some(memory), Some(_swap), Some(tasks), Some(weight)) = (
+        limits.memory_max_bytes,
+        limits.memory_swap_max_bytes,
+        limits.tasks_max,
+        limits.cpu_weight,
+    ) else {
+        return Err(SandboxRefusal::new(
+            SandboxDenialReason::RestrictionUnavailable,
+            "the spec does not name every cgroup limit: memory, swap, tasks and CPU weight",
+        ));
+    };
+    if memory == 0 || tasks == 0 || !(1..=10_000).contains(&weight) {
+        return Err(SandboxRefusal::new(
+            SandboxDenialReason::BackendFailed,
+            format!("cgroup limits out of range: memory {memory}, tasks {tasks}, weight {weight}"),
+        ));
     }
     Ok(())
 }
@@ -335,44 +423,92 @@ impl BubblewrapBackend {
         ]
     }
 
-    fn command(
-        &self,
+    /// The trampoline's argument vector, after the shell: the script, its
+    /// name, the cgroup, the filter, bubblewrap and its arguments, and the
+    /// command. Pure, so the launch can be read and tested without running
+    /// anything.
+    #[must_use]
+    pub fn trampoline_arguments(
         prepared: &PreparedSandbox,
+        cgroup: &Path,
+        filter: &Path,
+        cwd: &str,
+        program: &str,
+        args: &[String],
+    ) -> Vec<OsString> {
+        let mut out: Vec<OsString> = vec![
+            "-c".into(),
+            TRAMPOLINE.into(),
+            TRAMPOLINE_NAME.into(),
+            cgroup.into(),
+            filter.into(),
+            prepared.launcher.clone().into(),
+        ];
+        out.extend(prepared.options.iter().cloned());
+        out.push("--chdir".into());
+        out.push(cwd.into());
+        out.push("--".into());
+        out.extend(prepared.wrapper.iter().cloned());
+        out.push(program.into());
+        out.extend(args.iter().map(OsString::from));
+        out
+    }
+
+    #[cfg(target_os = "linux")]
+    fn command(
+        prepared: &PreparedSandbox,
+        cgroup: &Path,
         cwd: &str,
         program: &str,
         args: &[String],
     ) -> tokio::process::Command {
-        let mut command = tokio::process::Command::new(&prepared.launcher);
+        let mut command = tokio::process::Command::new(TRAMPOLINE_SHELL);
         command
-            .args(&prepared.options)
-            .arg("--chdir")
-            .arg(cwd)
-            .arg("--")
-            .args(&prepared.wrapper)
-            .arg(program)
-            .args(args)
-            // bubblewrap's own environment is emptied too. It needs nothing
-            // from the host's, and `--clearenv` covers only the command.
+            .args(Self::trampoline_arguments(
+                prepared,
+                cgroup,
+                prepared.sealed_filter.path(),
+                cwd,
+                program,
+                args,
+            ))
+            // The trampoline's environment, and so bubblewrap's, is emptied
+            // too. Neither needs anything from the host's, and `--clearenv`
+            // covers only the command.
             .env_clear()
             .stdin(Stdio::null())
             .kill_on_drop(true);
         command
     }
 
-    /// Launch `true` inside `prepared` and report how it went.
-    async fn trial(
-        &self,
-        prepared: &PreparedSandbox,
-    ) -> Result<(), (Option<std::io::ErrorKind>, String)> {
+    /// Launch `true` inside `prepared`, through the trampoline, in a cgroup
+    /// of its own with the spec's limits, and report how it went.
+    #[cfg(target_os = "linux")]
+    async fn trial(&self, prepared: &PreparedSandbox) -> Result<(), Trial> {
         use tokio::io::AsyncReadExt as _;
-        let mut command = self.command(prepared, "/", "true", &[]);
+        let subtree = super::cgroup::HostSubtree::host().map_err(Trial::Refused)?;
+        // Named for this host process too, so a cgroup a dead predecessor
+        // left in a subtree it shared is never this trial's.
+        let name = format!(
+            "preflight-{}-{}",
+            std::process::id(),
+            PREFLIGHTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        );
+        let cgroup = subtree.sandbox(&name, &prepared.spec.limits).map_err(|e| {
+            Trial::Refused(SandboxRefusal::new(
+                SandboxDenialReason::RestrictionUnavailable,
+                format!("the sandbox's cgroup could not be made: {e}"),
+            ))
+        })?;
+        let mut command = Self::command(prepared, cgroup.path(), "/", "true", &[]);
         command.stdout(Stdio::null()).stderr(Stdio::piped());
+        let child = command
+            .spawn()
+            .map_err(|e| Trial::Failed(Some(e.kind()), e.to_string()))?;
         // Held as a launched sandbox is, so a trial dropped half way, its
         // caller's future dropped, ends what it launched.
         let mut child = SandboxedChild::new(
-            command
-                .spawn()
-                .map_err(|e| (Some(e.kind()), e.to_string()))?,
+            Spawned::placed(child, cgroup),
             std::sync::Arc::new(self.clone()),
         );
         let mut stderr_pipe = child.stderr.take();
@@ -388,15 +524,23 @@ impl BubblewrapBackend {
         .await;
         match finished {
             Err(_) => {
-                // Ended as a stop ends a sandbox, not dropped: a launcher
-                // wedged while building the sandbox is the one a kill of its
-                // own process could leave running.
+                // Ended as a stop ends a sandbox, not dropped, so the trial
+                // reports only once nothing it launched is running.
                 self.stop(&mut child).await;
-                Err((None, "the launcher did not finish in time".to_owned()))
+                Err(Trial::Failed(
+                    None,
+                    "the launcher did not finish in time".to_owned(),
+                ))
             }
-            Ok((Err(e), _)) => Err((Some(e.kind()), e.to_string())),
+            Ok((Err(e), _)) => Err(Trial::Failed(Some(e.kind()), e.to_string())),
             Ok((Ok(status), _)) if status.success() => Ok(()),
-            Ok((Ok(status), stderr)) => Err((
+            Ok((Ok(status), stderr)) if status.code() == Some(TRAMPOLINE_REFUSED) => {
+                Err(Trial::Refused(SandboxRefusal::new(
+                    SandboxDenialReason::RestrictionUnavailable,
+                    String::from_utf8_lossy(&stderr).trim().to_owned(),
+                )))
+            }
+            Ok((Ok(status), stderr)) => Err(Trial::Failed(
                 None,
                 format!("{status}: {}", String::from_utf8_lossy(&stderr).trim()),
             )),
@@ -410,10 +554,16 @@ impl BubblewrapBackend {
     ) -> Result<PreparedSandbox, SandboxRefusal> {
         // The filter the spec names, built before anything else, so a spec
         // naming none, or one this host has no program for, is refused
-        // before a trial runs. Built, and not yet passed to the launcher: that
-        // waits on.
+        // before a trial runs, and sealed for the trampoline.
         #[cfg(target_os = "linux")]
         let syscall_filter = super::syscall_filter::program_for_launch(spec)?;
+        #[cfg(target_os = "linux")]
+        let sealed_filter = super::syscall_filter::sealed(&syscall_filter).map_err(|e| {
+            SandboxRefusal::new(
+                SandboxDenialReason::RestrictionUnavailable,
+                format!("the syscall filter could not be sealed: {e}"),
+            )
+        })?;
         #[cfg(not(target_os = "linux"))]
         return Err(SandboxRefusal::new(
             SandboxDenialReason::RestrictionUnavailable,
@@ -426,6 +576,7 @@ impl BubblewrapBackend {
             options: Self::options(spec, bindings)?,
             wrapper: Self::wrapper(spec),
             syscall_filter,
+            sealed_filter,
         })
     }
 
@@ -436,14 +587,53 @@ impl BubblewrapBackend {
                 format!("bubblewrap is not installed at {}", self.launcher.display()),
             ));
         }
+        if !Path::new(TRAMPOLINE_SHELL).is_file() {
+            return Some(SandboxRefusal::new(
+                SandboxDenialReason::BackendUnavailable,
+                format!("{TRAMPOLINE_SHELL}, which launches every sandbox, is not installed"),
+            ));
+        }
         if !Path::new(PRLIMIT).is_file() {
             return Some(SandboxRefusal::new(
                 SandboxDenialReason::RestrictionUnavailable,
                 format!("{PRLIMIT} is not installed, so resource limits cannot be applied"),
             ));
         }
+        // The host's cgroup subtree, found or made at its first launch.
+        #[cfg(target_os = "linux")]
+        if let Err(refusal) = super::cgroup::HostSubtree::host() {
+            return Some(refusal);
+        }
         None
     }
+
+    /// The refusal a failed trial is, `failed_as` for one bubblewrap itself
+    /// reported.
+    #[cfg(target_os = "linux")]
+    fn refusal(trial: Trial, failed_as: SandboxDenialReason) -> SandboxRefusal {
+        match trial {
+            Trial::Refused(refusal) => refusal,
+            Trial::Failed(kind, detail) => {
+                let reason = if kind == Some(std::io::ErrorKind::NotFound) {
+                    SandboxDenialReason::BackendUnavailable
+                } else {
+                    failed_as
+                };
+                SandboxRefusal::new(reason, detail)
+            }
+        }
+    }
+}
+
+/// How a preflight trial failed.
+#[cfg(target_os = "linux")]
+#[derive(Debug)]
+enum Trial {
+    /// The host could not give the sandbox its cgroup, its limits or its
+    /// filter.
+    Refused(SandboxRefusal),
+    /// The launch failed, or bubblewrap could not build the sandbox.
+    Failed(Option<std::io::ErrorKind>, String),
 }
 
 #[async_trait]
@@ -467,14 +657,13 @@ impl SandboxBackend for BubblewrapBackend {
             extensions: Default::default(),
         };
         let prepared = self.prepared(&spec, &bindings)?;
-        self.trial(&prepared).await.map_err(|(kind, detail)| {
-            let reason = if kind == Some(std::io::ErrorKind::NotFound) {
-                SandboxDenialReason::BackendUnavailable
-            } else {
-                SandboxDenialReason::RestrictionUnavailable
-            };
-            SandboxRefusal::new(reason, detail)
-        })
+        #[cfg(target_os = "linux")]
+        self.trial(&prepared)
+            .await
+            .map_err(|trial| Self::refusal(trial, SandboxDenialReason::RestrictionUnavailable))?;
+        #[cfg(not(target_os = "linux"))]
+        let _ = prepared;
+        Ok(())
     }
 
     async fn prepare(
@@ -486,29 +675,54 @@ impl SandboxBackend for BubblewrapBackend {
             return Err(refusal);
         }
         let prepared = self.prepared(spec, bindings)?;
-        self.trial(&prepared).await.map_err(|(kind, detail)| {
-            let reason = if kind == Some(std::io::ErrorKind::NotFound) {
-                SandboxDenialReason::BackendUnavailable
-            } else {
-                SandboxDenialReason::BackendFailed
-            };
-            SandboxRefusal::new(reason, detail)
-        })?;
+        #[cfg(target_os = "linux")]
+        self.trial(&prepared)
+            .await
+            .map_err(|trial| Self::refusal(trial, SandboxDenialReason::BackendFailed))?;
         Ok(prepared)
     }
 
+    /// Launched through the trampoline into a cgroup of its own,
+    /// `sandbox-<sandbox id>`, made with the spec's limits first.
+    #[cfg(target_os = "linux")]
     fn spawn(
         &self,
         prepared: &PreparedSandbox,
+        sandbox: SandboxId,
         cwd: &str,
         command: &CommandLine,
         stdin: bool,
-    ) -> std::io::Result<tokio::process::Child> {
-        let mut launch = self.command(prepared, cwd, &command.program, &command.args);
+    ) -> std::io::Result<Spawned> {
+        let subtree = super::cgroup::HostSubtree::host()
+            .map_err(|refusal| std::io::Error::other(refusal.detail))?;
+        let cgroup = subtree.sandbox(&cgroup_name(sandbox), &prepared.spec.limits)?;
+        let mut launch = Self::command(
+            prepared,
+            cgroup.path(),
+            cwd,
+            &command.program,
+            &command.args,
+        );
         if stdin {
             launch.stdin(Stdio::piped());
         }
-        launch.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()
+        let child = launch
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        Ok(Spawned::placed(child, cgroup))
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn spawn(
+        &self,
+        _prepared: &PreparedSandbox,
+        _sandbox: SandboxId,
+        _cwd: &str,
+        _command: &CommandLine,
+        _stdin: bool,
+    ) -> std::io::Result<Spawned> {
+        Err(std::io::Error::from(std::io::ErrorKind::Unsupported))
     }
 
     /// The command is the namespace init's child: bubblewrap's init runs it
@@ -551,128 +765,67 @@ impl SandboxBackend for BubblewrapBackend {
     }
 
     #[cfg(target_os = "linux")]
-    async fn stop(&self, child: &mut tokio::process::Child) {
-        stop_namespace(child).await;
+    async fn stop(&self, child: &mut SandboxedChild) {
+        stop_cgroup(child).await;
     }
 
     #[cfg(target_os = "linux")]
-    fn abandon(&self, child: &mut tokio::process::Child) {
-        abandon_namespace(child);
+    fn abandon(&self, child: &mut SandboxedChild) {
+        // The launcher first: once it is killed it can start nothing more,
+        // and anything it started is in the cgroup, which the kill then
+        // ends. The cgroup's own drop removes it once it is empty.
+        let _ = child.start_kill();
+        if let Some(cgroup) = child.cgroup() {
+            let _ = cgroup.kill();
+        }
     }
 }
 
-/// How long [`SandboxBackend::stop`] waits for the namespace to go before it
-/// falls back to killing the supervisor's own child.
-///
-/// **Provisional.** The init appears within milliseconds of the launch and
-/// dies within milliseconds of the kill, even with a fork bomb at the process
-/// limit on a loaded host. Ten seconds only bounds a stop that would otherwise
-/// wait forever on a host that does not behave as documented.
-#[cfg(target_os = "linux")]
-const TEARDOWN_LIMIT: Duration = Duration::from_secs(10);
+/// A sandbox's cgroup's name: `sandbox-` and the sandbox's identity, without
+/// its kind's prefix.
+fn cgroup_name(sandbox: SandboxId) -> String {
+    let id = sandbox.to_string();
+    format!(
+        "sandbox-{}",
+        id.strip_prefix("sandbox_").unwrap_or(id.as_str())
+    )
+}
 
-/// End the sandbox by killing its PID namespace's init, then reap the
-/// supervisor's child.
+/// End a sandbox by its cgroup, and return once nothing in it is running and
+/// its launcher is reaped.
 ///
-/// Killing the supervisor's child first and relying on `--die-with-parent` is
-/// not enough, for two reasons found under load. A stop that arrives while
-/// bubblewrap is still setting up can kill it after it has made the
-/// namespace and before the init has asked to die with its parent, leaving a
-/// sandbox that runs on with nobody supervising it. And even when the init
-/// does follow, the kernel empties the namespace after the supervisor's child
-/// has been reaped, so the supervisor would report a stop that was still
-/// happening.
-///
-/// Killing the init instead closes both. A `SIGKILL` from an ancestor
-/// namespace always reaches a namespace's init, whatever it has set up, and
-/// its death makes the kernel kill everything else in the namespace and
-/// reap it before the init itself can be reaped. bubblewrap's outer process
-/// exits only after reaping the init, so once it has been waited for, nothing
-/// in the sandbox is running.
+/// The launcher is killed first: until the trampoline has moved itself, it
+/// is outside the cgroup, and once it is killed it can neither move nor
+/// start anything. Then `cgroup.kill` ends every process in the cgroup,
+/// bubblewrap's, its namespace's init and everything the command started,
+/// however it detached; a process killed this way cannot fork. Both are
+/// repeated until the cgroup is empty, so nothing that raced the first kill
+/// is missed. A child with no cgroup has only its launcher to end.
 #[cfg(target_os = "linux")]
-async fn stop_namespace(child: &mut tokio::process::Child) {
-    let waited = tokio::time::timeout(TEARDOWN_LIMIT, async {
+async fn stop_cgroup(child: &mut SandboxedChild) {
+    let waited = tokio::time::timeout(super::TEARDOWN_LIMIT, async {
         loop {
-            // Exited: either it never made a namespace, or it reaped the
-            // init, which happens only after the namespace is empty.
-            if !matches!(child.try_wait(), Ok(None)) {
-                return;
+            let _ = child.start_kill();
+            let Some(cgroup) = child.cgroup() else {
+                break;
+            };
+            let _ = cgroup.kill();
+            if !cgroup.populated() {
+                break;
             }
-            if let Some(parent) = child.id()
-                && let Some(init) = namespace_init(parent)
-            {
-                let _ = rustix::process::pidfd_send_signal(&init, rustix::process::Signal::KILL);
-                let _ = child.wait().await;
-                return;
-            }
-            // Between the launch and the namespace: nothing to kill yet, and
-            // killing bubblewrap now could orphan the namespace it is about
-            // to make.
             tokio::time::sleep(Duration::from_millis(1)).await;
         }
+        let _ = child.wait().await;
     })
     .await;
     if waited.is_err() {
-        tracing::warn!("a stopped sandbox did not end in {TEARDOWN_LIMIT:?}; killing its launcher");
+        tracing::warn!(
+            "a stopped sandbox did not empty in {:?}; reaping its launcher",
+            super::TEARDOWN_LIMIT
+        );
         let _ = child.start_kill();
         let _ = child.wait().await;
     }
-}
-
-/// End the sandbox of a child that is being dropped without a stop, by
-/// killing its PID namespace's init, as [`stop_namespace`] does, without
-/// waiting for the namespace to empty: the kernel finishes that on its own.
-///
-/// Leaving it to the child's own drop, which kills bubblewrap's outer process,
-/// is not enough. bubblewrap's init asks to die with its parent only in
-/// `do_init`, after it has built the whole sandbox, so a launcher killed in
-/// the milliseconds before that leaves an init nobody supervises, which goes
-/// on to run the command and outlives the host that started it. A host whose
-/// async runtime stops right after a launch drops its child in exactly that
-/// window.
-///
-/// Until the init exists nothing is killed, for the reason [`stop_namespace`]
-/// gives; this waits for it by polling, blocking the dropping thread for the
-/// millisecond or two bubblewrap takes to make the namespace.
-#[cfg(target_os = "linux")]
-fn abandon_namespace(child: &mut tokio::process::Child) {
-    let deadline = std::time::Instant::now() + TEARDOWN_LIMIT;
-    loop {
-        // Exited: it never made a namespace, or it has reaped the init.
-        if !matches!(child.try_wait(), Ok(None)) {
-            return;
-        }
-        if let Some(parent) = child.id()
-            && let Some(init) = namespace_init(parent)
-        {
-            let _ = rustix::process::pidfd_send_signal(&init, rustix::process::Signal::KILL);
-            return;
-        }
-        if std::time::Instant::now() >= deadline {
-            // The child's own drop kills its launcher.
-            tracing::warn!(
-                "a dropped sandbox made no namespace in {TEARDOWN_LIMIT:?}; killing its launcher"
-            );
-            return;
-        }
-        std::thread::sleep(Duration::from_millis(1));
-    }
-}
-
-/// A pidfd for the only child of `parent`, which for bubblewrap is the PID
-/// namespace's init.
-///
-/// The child's number is found in `/proc`, then opened, then checked again to
-/// still be `parent`'s child. `parent` is the supervisor's own unreaped child,
-/// so its number cannot have been reused, and a process whose parent it is can
-/// only be its child: the pidfd therefore refers to the init, and signalling it
-/// cannot reach a process that merely inherited the init's old number.
-#[cfg(target_os = "linux")]
-fn namespace_init(parent: u32) -> Option<std::os::fd::OwnedFd> {
-    let child = child_of(parent)?;
-    let pid = rustix::process::Pid::from_raw(i32::try_from(child).ok()?)?;
-    let pidfd = rustix::process::pidfd_open(pid, rustix::process::PidfdFlags::empty()).ok()?;
-    (parent_of(child) == Some(parent)).then_some(pidfd)
 }
 
 /// A child of `parent`, read from `/proc`. A sandbox's launcher has one, the
@@ -718,6 +871,16 @@ mod tests {
         assert_eq!(parse_parent("4242 no-parentheses S 77"), None);
     }
 
+    /// A pidfd for the child of `parent`, checked still to be its child once
+    /// held open, and its number.
+    #[cfg(target_os = "linux")]
+    fn child_pidfd(parent: u32) -> Option<(u32, std::os::fd::OwnedFd)> {
+        let child = child_of(parent)?;
+        let pid = rustix::process::Pid::from_raw(i32::try_from(child).ok()?)?;
+        let pidfd = rustix::process::pidfd_open(pid, rustix::process::PidfdFlags::empty()).ok()?;
+        (parent_of(child) == Some(parent)).then_some((child, pidfd))
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn the_child_of_a_process_is_found_and_opened() {
@@ -725,7 +888,7 @@ mod tests {
             .arg("30")
             .spawn()
             .unwrap();
-        assert!(namespace_init(std::process::id()).is_some());
+        assert!(child_pidfd(std::process::id()).is_some());
         child.kill().unwrap();
         child.wait().unwrap();
     }
@@ -771,7 +934,8 @@ mod tests {
         // the command with nobody supervising it. The init is held in that
         // window here, not raced for: `--file 0` has it copy standard input
         // into the sandbox while it builds it, and standard input stays open
-        // until after the drop.
+        // until after the drop. The drop ends it by its cgroup, and the cgroup
+        // is removed once it is empty.
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -798,16 +962,26 @@ mod tests {
             args: vec!["-c".into(), "while true; do sleep 0.05; done".into()],
         };
         let mut child = SandboxedChild::new(
-            backend.spawn(&prepared, "/", &command, true).unwrap(),
+            backend
+                .spawn(
+                    &prepared,
+                    oath_core::ids::SandboxId::generate(),
+                    "/",
+                    &command,
+                    true,
+                )
+                .unwrap(),
             std::sync::Arc::clone(&backend),
         );
         let gate = child.stdin.take().expect("standard input is piped");
         let launcher = child.id().expect("the launcher is running");
-        let (init_pid, init) = within_twenty_seconds(|| {
-            let pid = child_of(launcher)?;
-            Some((pid, namespace_init(launcher)?))
-        })
-        .expect("bubblewrap made its namespace");
+        let cgroup = child
+            .cgroup()
+            .expect("placed in a cgroup")
+            .path()
+            .to_owned();
+        let (init_pid, init) =
+            within_twenty_seconds(|| child_pidfd(launcher)).expect("bubblewrap made its namespace");
 
         drop(child);
         // An init that outlived the drop would now finish the sandbox and
@@ -819,6 +993,10 @@ mod tests {
             let _ = rustix::process::pidfd_send_signal(&init, rustix::process::Signal::KILL);
         }
         assert!(ended, "the sandbox outlived the child that owned it");
+        assert!(
+            within_twenty_seconds(|| (!cgroup.exists()).then_some(())).is_some(),
+            "its cgroup outlived it"
+        );
     }
 
     fn bindings() -> HostBindings {
@@ -864,6 +1042,8 @@ mod tests {
         ] {
             assert!(options.iter().any(|o| o == flag), "{flag} missing");
         }
+        // The filter, on the descriptor the trampoline opens it on.
+        assert!(contains_run(&options, &["--seccomp", "3"]));
         assert!(
             !options
                 .iter()
@@ -1010,19 +1190,13 @@ mod tests {
 
     #[test]
     fn a_spec_naming_a_record_this_build_does_not_enforce_is_refused() {
-        // Invariant 7: the cgroup's limits, the gateway, a secret reference and
-        // the new mount sources are records before they are enforced, and a
-        // spec naming one is refused as RESTRICTION_UNAVAILABLE rather than
-        // launched without it.
+        // Invariant 7: the gateway, a secret reference and the new mount
+        // sources are records before they are enforced, and a spec naming one
+        // is refused as RESTRICTION_UNAVAILABLE rather than launched without
+        // it. The cgroup's limits, enforced, are not.
         let base = derive_spec(WorkspaceAccess::Hidden, false, &bindings().layout);
         BubblewrapBackend::options(&base, &bindings()).unwrap();
         let mut refused = Vec::new();
-        let mut limit = base.clone();
-        limit.limits.memory_max_bytes = Some(1 << 30);
-        refused.push(limit);
-        let mut cpu = base.clone();
-        cpu.limits.cpu_weight = Some(50);
-        refused.push(cpu);
         let mut gateway = base.clone();
         gateway.network = oath_core::sandbox::NetworkPolicy::Gateway {
             destinations: vec!["crates.io:443".parse().unwrap()],
@@ -1054,6 +1228,146 @@ mod tests {
             let refusal = BubblewrapBackend::options(&spec, &bindings()).unwrap_err();
             assert_eq!(refusal.reason, SandboxDenialReason::RestrictionUnavailable);
         }
+    }
+
+    #[test]
+    fn every_spec_names_its_cgroup_limits_and_one_naming_none_is_refused() {
+        // Every sandbox gets its memory, task and CPU bounds; a spec naming
+        // none, as one recorded does, is refused, not launched unbounded.
+        let base = derive_spec(WorkspaceAccess::Hidden, false, &bindings().layout);
+        let limits = base.limits;
+        assert_eq!(
+            limits.memory_max_bytes,
+            Some(crate::sandbox::memory_max_bytes())
+        );
+        assert!(limits.memory_max_bytes.unwrap() <= crate::sandbox::MEMORY_MAX_CEILING);
+        assert_eq!(limits.memory_swap_max_bytes, Some(0));
+        assert_eq!(limits.tasks_max, Some(512));
+        assert_eq!(limits.cpu_weight, Some(50));
+        assert!(
+            limits.tasks_max.unwrap() > limits.max_processes,
+            "the familiar rlimit binds first"
+        );
+        BubblewrapBackend::options(&base, &bindings()).unwrap();
+        for unset in 0..4 {
+            let mut spec = base.clone();
+            match unset {
+                0 => spec.limits.memory_max_bytes = None,
+                1 => spec.limits.memory_swap_max_bytes = None,
+                2 => spec.limits.tasks_max = None,
+                _ => spec.limits.cpu_weight = None,
+            }
+            let refusal = BubblewrapBackend::options(&spec, &bindings()).unwrap_err();
+            assert_eq!(
+                refusal.reason,
+                SandboxDenialReason::RestrictionUnavailable,
+                "{unset}"
+            );
+        }
+        for weight in [0, 10_001] {
+            let mut spec = base.clone();
+            spec.limits.cpu_weight = Some(weight);
+            let refusal = BubblewrapBackend::options(&spec, &bindings()).unwrap_err();
+            assert_eq!(refusal.reason, SandboxDenialReason::BackendFailed);
+        }
+    }
+
+    /// Run the trampoline with `cgroup` and `filter`, its command
+    /// `/bin/echo ran`, and say how it ended and what it wrote.
+    #[cfg(target_os = "linux")]
+    fn run_trampoline(cgroup: &Path, filter: &Path) -> (Option<i32>, String, String) {
+        let output = std::process::Command::new(TRAMPOLINE_SHELL)
+            .arg("-c")
+            .arg(TRAMPOLINE)
+            .arg(TRAMPOLINE_NAME)
+            .arg(cgroup)
+            .arg(filter)
+            .args(["/bin/sh", "-c", "echo ran; /usr/bin/ls /proc/self/fd"])
+            .env_clear()
+            .output()
+            .unwrap();
+        (
+            output.status.code(),
+            String::from_utf8_lossy(&output.stdout).into_owned(),
+            String::from_utf8_lossy(&output.stderr).into_owned(),
+        )
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_trampoline_reads_every_path_as_a_parameter_never_as_script() {
+        // The script is a literal, and a path holding shell syntax is a path. A
+        // stand-in for a cgroup, whose `cgroup.procs` is a file the trampoline
+        // writes `0` to, named to run a command if it were ever read as script.
+        let root = tempfile::tempdir().unwrap();
+        let cgroup = root.path().join("a b;$(touch pwned)`touch pwned2`");
+        std::fs::create_dir(&cgroup).unwrap();
+        std::fs::write(cgroup.join("cgroup.procs"), "").unwrap();
+        let filter = root.path().join("filter $(touch pwned3)");
+        std::fs::write(&filter, b"bytes").unwrap();
+        let (code, out, err) = run_trampoline(&cgroup, &filter);
+        assert_eq!(code, Some(0), "{err}");
+        assert!(
+            out.starts_with(
+                "ran
+"
+            ),
+            "{out}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(cgroup.join("cgroup.procs")).unwrap(),
+            "0",
+            "the shell moves itself, by writing 0"
+        );
+        for planted in ["pwned", "pwned2", "pwned3"] {
+            assert!(!root.path().join(planted).exists(), "{planted}");
+            assert!(!Path::new(planted).exists(), "{planted}");
+        }
+        // The filter reaches the command's launcher on descriptor 3, and on
+        // no other.
+        let fds: Vec<&str> = out.lines().skip(1).collect();
+        assert!(fds.contains(&"3"), "{fds:?}");
+        assert!(
+            TRAMPOLINE.contains(r#"3< "$filter""#),
+            "opened on descriptor 3"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_trampoline_that_cannot_place_or_filter_runs_nothing() {
+        // `set -eu`, and each step checked, so a cgroup it cannot join or a
+        // filter it cannot open ends it, with its own status, before the
+        // command could run.
+        let root = tempfile::tempdir().unwrap();
+        let cgroup = root.path().join("cgroup");
+        std::fs::create_dir(&cgroup).unwrap();
+        std::fs::write(cgroup.join("cgroup.procs"), "").unwrap();
+        let filter = root.path().join("filter");
+        std::fs::write(&filter, b"bytes").unwrap();
+
+        let (code, out, err) = run_trampoline(&root.path().join("absent"), &filter);
+        assert_eq!(code, Some(TRAMPOLINE_REFUSED), "{err}");
+        assert!(err.contains("cgroup could not be joined"), "{err}");
+        assert_eq!(out, "", "the command never ran");
+
+        let (code, out, err) = run_trampoline(&cgroup, &root.path().join("absent"));
+        assert_eq!(code, Some(TRAMPOLINE_REFUSED), "{err}");
+        assert!(err.contains("filter could not be opened"), "{err}");
+        assert_eq!(out, "", "the command never ran");
+    }
+
+    #[test]
+    fn a_sandboxs_cgroup_is_named_for_its_sandbox() {
+        // `sandbox-<sandbox id>`, one per sandbox.
+        let id = oath_core::ids::SandboxId::generate();
+        let name = cgroup_name(id);
+        let text = id.to_string();
+        assert_eq!(
+            name,
+            format!("sandbox-{}", text.trim_start_matches("sandbox_"))
+        );
+        assert!(!name.contains('/'), "{name}");
     }
 
     #[test]

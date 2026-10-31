@@ -19,6 +19,8 @@ mod policy_settings;
 mod publish_rule;
 mod python_runtime;
 mod sandbox_adversarial;
+#[cfg(target_os = "linux")]
+mod sandbox_cgroups;
 mod stored_credentials;
 #[cfg(target_os = "linux")]
 mod syscall_filter;

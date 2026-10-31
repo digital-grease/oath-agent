@@ -38,9 +38,12 @@ zbus-secret-service-keyring-store = { workspace = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = { workspace = true }
-rustix = { workspace = true }
+# `system` for the host's memory, which bounds a sandbox's.
+rustix = { workspace = true, features = ["system"] }
 # The sandbox's syscall filter's program.
 seccompiler = { workspace = true }
+# The host's delegated cgroup scope, asked of the systemd user manager.
+zbus = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }
