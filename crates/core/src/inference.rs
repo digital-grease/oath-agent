@@ -586,6 +586,125 @@ pub struct CredentialBinding {
     /// other binding, and left out when false.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub reveal: bool,
+    /// For a `process:<name>` binding that declares `destinations`, how the
+    /// egress gateway puts the credential into a request in place of the
+    /// stand-in: a bearer token, basic authentication, or a named header.
+    /// `None` for every other binding, and left out of the serialization when
+    /// so, so a binding recorded before reads back as it was. A binding for
+    /// processes recorded with destinations before migration 0036 has none, and
+    /// its stand-in is refused until its declaration is read again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub injection: Option<CredentialInjection>,
+}
+
+/// How the egress gateway puts a binding's credential into a request, in
+/// place of the stand-in a process sent. Closed.
+///
+/// The form says which header carries the credential and how its value is
+/// written; the gateway replaces the value of that header, wherever it holds
+/// the process's stand-in, with the credential written this way, and refuses
+/// a stand-in in any other header.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE", tag = "kind", deny_unknown_fields)]
+pub enum CredentialInjection {
+    /// `Authorization: Bearer <credential>` (RFC 6750).
+    Bearer,
+    /// `Authorization: Basic <base64 of username:credential>` (RFC 7617):
+    /// the credential is the password, and the user, which is not secret, is
+    /// configuration's.
+    Basic {
+        /// The user, at most [`MAX_INJECTION_FIELD_BYTES`] bytes, with no
+        /// colon and no control character.
+        username: String,
+    },
+    /// `<name>: <credential>`, the credential as it is.
+    Header {
+        /// The header's name, an HTTP token at most
+        /// [`MAX_INJECTION_FIELD_BYTES`] bytes, written as configured and
+        /// compared without regard to case; none of [`RESERVED_HEADERS`].
+        name: String,
+    },
+}
+
+/// The longest user or header name a [`CredentialInjection`] names.
+/// **Provisional**: longer than any a service asks for.
+pub const MAX_INJECTION_FIELD_BYTES: usize = 128;
+
+/// Headers a [`CredentialInjection::Header`] may not name, lowercase: those
+/// that frame or route a request, or belong to one hop, which a credential
+/// written into would change what the request is rather than who sends it.
+pub const RESERVED_HEADERS: &[&str] = &[
+    "host",
+    "content-length",
+    "transfer-encoding",
+    "content-encoding",
+    "connection",
+    "keep-alive",
+    "proxy-connection",
+    "proxy-authorization",
+    "proxy-authenticate",
+    "te",
+    "trailer",
+    "upgrade",
+    "expect",
+];
+
+impl CredentialInjection {
+    /// The header the credential goes in, lowercase.
+    #[must_use]
+    pub fn header(&self) -> String {
+        match self {
+            Self::Bearer | Self::Basic { .. } => "authorization".to_owned(),
+            Self::Header { name } => name.to_ascii_lowercase(),
+        }
+    }
+
+    /// Refuse a form whose user or header could not be written into a
+    /// request as it says.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::error::DomainError::Malformed`] naming the rule.
+    pub fn validate(&self) -> Result<(), crate::error::DomainError> {
+        let malformed = |reason| {
+            Err(crate::error::DomainError::Malformed {
+                field: "credential_binding.injection",
+                reason,
+            })
+        };
+        match self {
+            Self::Bearer => Ok(()),
+            Self::Basic { username } => {
+                if username.is_empty()
+                    || username.len() > MAX_INJECTION_FIELD_BYTES
+                    || username.contains(':')
+                    || username.chars().any(char::is_control)
+                {
+                    return malformed(
+                        "a basic user is 1 to 128 bytes with no colon and no control character",
+                    );
+                }
+                Ok(())
+            }
+            Self::Header { name } => {
+                let token = |b: u8| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b);
+                if name.is_empty()
+                    || name.len() > MAX_INJECTION_FIELD_BYTES
+                    || !name.bytes().all(token)
+                {
+                    return malformed("a header's name is an HTTP token of 1 to 128 bytes");
+                }
+                let lower = name.to_ascii_lowercase();
+                if RESERVED_HEADERS.contains(&lower.as_str()) || lower.starts_with("proxy-") {
+                    return malformed(
+                        "a credential's header is none that frames, routes or belongs to one hop",
+                    );
+                }
+                Ok(())
+            }
+        }
+    }
 }
 
 /// The most destinations a `process:<name>` binding declares.
@@ -599,7 +718,9 @@ impl CredentialBinding {
     /// Refuse a binding whose process half does not hold together: a
     /// `process:<name>` binding declares either destinations or `reveal`,
     /// exactly one, at most [`MAX_BINDING_DESTINATIONS`] destinations, and is
-    /// an `API_KEY`; no other binding declares either.
+    /// an `API_KEY`; one with destinations declares its credential's form
+    /// ([`CredentialInjection`]), and no other binding declares any of the
+    /// three.
     ///
     /// **Provisional**: exactly one, where "`destinations` ... or `reveal =
     /// true`". A binding that may be revealed would make its stand-in
@@ -617,8 +738,10 @@ impl CredentialBinding {
             })
         };
         if !crate::process::is_process_binding_target(&self.provider_or_integration) {
-            if !self.destinations.is_empty() || self.reveal {
-                return malformed("only a binding for processes declares destinations or reveal");
+            if !self.destinations.is_empty() || self.reveal || self.injection.is_some() {
+                return malformed(
+                    "only a binding for processes declares destinations, reveal or a form",
+                );
             }
             return Ok(());
         }
@@ -633,7 +756,17 @@ impl CredentialBinding {
         if self.destinations.len() > MAX_BINDING_DESTINATIONS {
             return malformed("a binding for processes declares at most eight destinations");
         }
-        Ok(())
+        match &self.injection {
+            Some(_) if self.destinations.is_empty() => {
+                malformed("only a binding for processes with destinations declares a form")
+            }
+            Some(injection) => injection.validate(),
+            None if !self.destinations.is_empty() => malformed(
+                "a binding for processes with destinations declares the form its credential \
+                 takes in a request",
+            ),
+            None => Ok(()),
+        }
     }
 }
 
@@ -1327,5 +1460,106 @@ mod tests {
         };
         assert_ne!(estimated, reported);
         assert_eq!(estimated.reasoning_tokens, None, "absent is not zero");
+    }
+
+    fn process_binding(injection: Option<CredentialInjection>) -> CredentialBinding {
+        CredentialBinding {
+            id: crate::ids::CredentialBindingId::generate(),
+            name: "gh-token".into(),
+            credential_type: CredentialType::ApiKey,
+            provider_or_integration: "process:gh-token".into(),
+            principal_id: crate::principal::LOCAL_USER,
+            storage_ref: Vec::new(),
+            policy_tags: Vec::new(),
+            status: CredentialStatus::Active,
+            destinations: vec!["api.github.com:443".parse().unwrap()],
+            reveal: false,
+            injection,
+        }
+    }
+
+    // A binding with destinations declares the form its credential takes in a
+    // request, and only it does.
+    #[test]
+    fn a_stand_ins_binding_declares_its_credentials_form_and_no_other_binding_does() {
+        assert!(
+            process_binding(Some(CredentialInjection::Bearer))
+                .validate()
+                .is_ok()
+        );
+        assert!(
+            process_binding(None).validate().is_err(),
+            "a form is required"
+        );
+        let revealed = CredentialBinding {
+            destinations: Vec::new(),
+            reveal: true,
+            ..process_binding(Some(CredentialInjection::Bearer))
+        };
+        assert!(revealed.validate().is_err(), "a revealed value has no form");
+        let integration = CredentialBinding {
+            provider_or_integration: "github".into(),
+            destinations: Vec::new(),
+            ..process_binding(Some(CredentialInjection::Bearer))
+        };
+        assert!(integration.validate().is_err());
+        let json = serde_json::to_value(process_binding(Some(CredentialInjection::Basic {
+            username: "ci".into(),
+        })))
+        .unwrap();
+        assert_eq!(
+            json["injection"],
+            serde_json::json!({"kind": "BASIC", "username": "ci"})
+        );
+        let json = serde_json::to_value(process_binding(Some(CredentialInjection::Header {
+            name: "X-Api-Key".into(),
+        })))
+        .unwrap();
+        assert_eq!(
+            json["injection"],
+            serde_json::json!({"kind": "HEADER", "name": "X-Api-Key"})
+        );
+        assert_eq!(
+            serde_json::to_value(CredentialInjection::Bearer).unwrap(),
+            serde_json::json!({"kind": "BEARER"})
+        );
+        // Left out when absent, so a binding recorded before reads back.
+        let mut plain = process_binding(None);
+        plain.destinations.clear();
+        plain.reveal = true;
+        assert!(!serde_json::to_string(&plain).unwrap().contains("injection"));
+    }
+
+    // A user and a header the gateway could not write as they say are refused,
+    // as are headers that frame, route or belong to a hop.
+    #[test]
+    fn a_form_that_could_not_be_written_as_it_says_is_refused() {
+        let basic = |username: &str| CredentialInjection::Basic {
+            username: username.into(),
+        };
+        let header = |name: &str| CredentialInjection::Header { name: name.into() };
+        assert!(basic("ci-bot").validate().is_ok());
+        assert!(header("X-Api-Key").validate().is_ok());
+        assert!(header("Authorization").validate().is_ok());
+        for bad in [
+            basic(""),
+            basic("a:b"),
+            basic("a\nb"),
+            basic(&"u".repeat(129)),
+            header(""),
+            header("X Api"),
+            header("X:Api"),
+            header("Host"),
+            header("content-length"),
+            header("Transfer-Encoding"),
+            header("Proxy-Authorization"),
+            header("Proxy-Anything"),
+            header("Connection"),
+            header("Upgrade"),
+        ] {
+            assert!(bad.validate().is_err(), "{bad:?}");
+        }
+        assert_eq!(header("X-Api-Key").header(), "x-api-key");
+        assert_eq!(CredentialInjection::Bearer.header(), "authorization");
     }
 }

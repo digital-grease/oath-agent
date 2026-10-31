@@ -43,11 +43,28 @@ pub const REDACTED: &[u8] = b"[secret redacted]";
 /// the credential.
 pub const PARTIAL_MATCH_BYTES: usize = 4;
 
+/// What a scrubber does with a form it finds.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Replacement {
+    /// Replace it with [`REDACTED`]: what a process prints.
+    #[default]
+    Marker,
+    /// Replace each of its bytes with this one, keeping the stream's length,
+    /// so a response's framing, its length or its chunks, still holds
+    /// (the egress gateway's scrub of a credential from a response).
+    Fill(u8),
+    /// Change nothing, and say it was found ([`Scrubber::found`]): the
+    /// egress gateway's search for a stand-in sent where it may not go.
+    Detect,
+}
+
 /// The forms of one or more values to replace, and what is held back.
 #[derive(Default)]
 pub struct Scrubber {
     patterns: Vec<zeroize::Zeroizing<Vec<u8>>>,
     held: zeroize::Zeroizing<Vec<u8>>,
+    replacement: Replacement,
+    found: bool,
 }
 
 impl std::fmt::Debug for Scrubber {
@@ -68,12 +85,31 @@ impl Scrubber {
     /// A scrubber for `values`: each value's bytes and its base64 forms.
     #[must_use]
     pub fn for_values<'a>(values: impl IntoIterator<Item = &'a [u8]>) -> Self {
+        Self::with_forms(values, std::iter::empty(), Replacement::Marker)
+    }
+
+    /// A scrubber for `values`, each value's bytes and its base64 forms, and
+    /// for `exact`, each looked for only as it is, doing `replacement` with
+    /// what it finds.
+    #[must_use]
+    pub fn with_forms<'a>(
+        values: impl IntoIterator<Item = &'a [u8]>,
+        exact: impl IntoIterator<Item = &'a [u8]>,
+        replacement: Replacement,
+    ) -> Self {
         let mut patterns: Vec<zeroize::Zeroizing<Vec<u8>>> = Vec::new();
+        for value in exact {
+            if !value.is_empty() && !patterns.iter().any(|p| **p == *value) {
+                patterns.push(zeroize::Zeroizing::new(value.to_vec()));
+            }
+        }
         for value in values {
             if value.is_empty() {
                 continue;
             }
-            patterns.push(zeroize::Zeroizing::new(value.to_vec()));
+            if !patterns.iter().any(|p| **p == *value) {
+                patterns.push(zeroize::Zeroizing::new(value.to_vec()));
+            }
             // The characters every whole six bits of the value fix.
             let fixed = value.len() * 8 / 6;
             for engine in [
@@ -93,6 +129,31 @@ impl Scrubber {
         Self {
             patterns,
             held: zeroize::Zeroizing::new(Vec::new()),
+            replacement,
+            found: false,
+        }
+    }
+
+    /// Whether it is holding back the start of a form, to release or
+    /// replace at the next piece or the end.
+    #[must_use]
+    pub fn holding(&self) -> bool {
+        !self.held.is_empty()
+    }
+
+    /// Whether it has found any form in what it was given.
+    #[must_use]
+    pub fn found(&self) -> bool {
+        self.found
+    }
+
+    /// What `len` bytes of a form found become.
+    fn replace(&mut self, out: &mut Vec<u8>, found: &[u8]) {
+        self.found = true;
+        match self.replacement {
+            Replacement::Marker => out.extend_from_slice(REDACTED),
+            Replacement::Fill(byte) => out.extend(std::iter::repeat_n(byte, found.len())),
+            Replacement::Detect => out.extend_from_slice(found),
         }
     }
 
@@ -115,7 +176,7 @@ impl Scrubber {
         let mut at = 0;
         while at < pending.len() {
             if let Some(len) = self.match_at(&pending[at..]) {
-                out.extend_from_slice(REDACTED);
+                self.replace(&mut out, &pending[at..at + len]);
                 at += len;
                 continue;
             }
@@ -143,8 +204,14 @@ impl Scrubber {
         let mut at = 0;
         while at < held.len() {
             let rest = &held[at..];
-            if rest.len() >= PARTIAL_MATCH_BYTES && self.could_start(rest) {
-                out.extend_from_slice(REDACTED);
+            // A stand-in cut off is no stand-in: only a value's start is
+            // replaced.
+            if rest.len() >= PARTIAL_MATCH_BYTES
+                && self.could_start(rest)
+                && self.replacement != Replacement::Detect
+            {
+                let rest = rest.to_vec();
+                self.replace(&mut out, &rest);
                 return out;
             }
             out.push(held[at]);
@@ -156,10 +223,7 @@ impl Scrubber {
     /// `bytes`, a whole stream, scrubbed.
     #[must_use]
     pub fn whole(values: &Self, bytes: &[u8]) -> Vec<u8> {
-        let mut scrubber = Self {
-            patterns: values.patterns.clone(),
-            held: zeroize::Zeroizing::new(Vec::new()),
-        };
+        let mut scrubber = values.clone();
         let mut out = scrubber.feed(bytes);
         out.extend(scrubber.finish());
         out
@@ -182,10 +246,14 @@ impl Scrubber {
 }
 
 impl Clone for Scrubber {
+    /// The same forms and replacement, holding nothing and having found
+    /// nothing.
     fn clone(&self) -> Self {
         Self {
             patterns: self.patterns.clone(),
             held: zeroize::Zeroizing::new(Vec::new()),
+            replacement: self.replacement,
+            found: false,
         }
     }
 }
@@ -272,6 +340,50 @@ mod tests {
         assert!(!scrubber.is_active());
         assert_eq!(scrubber.feed(b"anything"), b"anything".to_vec());
         assert!(scrubber.finish().is_empty());
+    }
+
+    // A response's scrub keeps its length, so its framing holds, a value split
+    // across pieces included.
+    #[test]
+    fn a_same_length_scrub_keeps_the_streams_length() {
+        let scrubber = Scrubber::with_forms([VALUE], std::iter::empty(), Replacement::Fill(b'*'));
+        let text = [b"a ".as_slice(), VALUE, b" b"].concat();
+        let out = Scrubber::whole(&scrubber, &text);
+        assert_eq!(out.len(), text.len());
+        assert!(!contains(&out, VALUE));
+        for split in 1..VALUE.len() {
+            let mut scrubber = scrubber.clone();
+            let mut out = scrubber.feed(&text[..split + 2]);
+            out.extend(scrubber.feed(&text[split + 2..]));
+            out.extend(scrubber.finish());
+            assert_eq!(out.len(), text.len(), "split at {split}");
+            assert!(!contains(&out, VALUE));
+        }
+    }
+
+    // The search for a stand-in changes nothing and says what it found; a
+    // stand-in cut off at the end is none.
+    #[test]
+    fn a_detector_changes_nothing_and_says_what_it_found() {
+        let detector = Scrubber::with_forms(std::iter::empty(), [VALUE], Replacement::Detect);
+        let mut found = detector.clone();
+        let text = [b"x=".as_slice(), VALUE].concat();
+        let mut out = found.feed(&text[..5]);
+        out.extend(found.feed(&text[5..]));
+        out.extend(found.finish());
+        assert_eq!(out, text);
+        assert!(found.found());
+        let mut cut = detector.clone();
+        let mut out = cut.feed(&VALUE[..8]);
+        out.extend(cut.finish());
+        assert_eq!(out, VALUE[..8].to_vec());
+        assert!(!cut.found());
+        // An exact form is looked for as it is, never in base64.
+        let mut encoded = detector.clone();
+        let b64 = base64::engine::general_purpose::STANDARD.encode(VALUE);
+        let _ = encoded.feed(b64.as_bytes());
+        let _ = encoded.finish();
+        assert!(!encoded.found());
     }
 
     #[test]

@@ -8,7 +8,8 @@
 //!
 //! (migration 0035) a binding for processes, recorded `process:<name>`, also
 //! holds the destinations its stand-in may be swapped at, or that it was
-//! declared for revealing.
+//! declared for revealing; and, from migration 0036 (there), the form its
+//! stand-in's credential takes in a request.
 
 use rusqlite::{Connection, OptionalExtension as _, Transaction, params};
 
@@ -25,7 +26,7 @@ const TABLE: &str = "credential_bindings";
 const ENTITY: &str = "credential binding";
 
 const COLUMNS: &str = "id, name, credential_type, provider_or_integration, principal_id, \
-                       storage_ref, policy_tags, status, destinations, reveal";
+                       storage_ref, policy_tags, status, destinations, reveal, injection";
 
 /// Record a binding as declared, or what changed in it. Commits with
 /// `credential.binding.recorded`.
@@ -49,13 +50,14 @@ pub(crate) fn record(tx: &Transaction<'_>, binding: &CredentialBinding) -> Store
     tx.execute(
         &format!(
             "INSERT INTO credential_bindings ({COLUMNS})
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
              ON CONFLICT(id) DO UPDATE SET
                 name = excluded.name, credential_type = excluded.credential_type,
                 provider_or_integration = excluded.provider_or_integration,
                 principal_id = excluded.principal_id, storage_ref = excluded.storage_ref,
                 policy_tags = excluded.policy_tags, status = excluded.status,
-                destinations = excluded.destinations, reveal = excluded.reveal"
+                destinations = excluded.destinations, reveal = excluded.reveal,
+                injection = excluded.injection"
         ),
         params![
             binding.id.to_string(),
@@ -68,6 +70,11 @@ pub(crate) fn record(tx: &Transaction<'_>, binding: &CredentialBinding) -> Store
             enum_to_sql(&binding.status)?,
             json_to_sql(TABLE, "destinations", &binding.destinations)?,
             binding.reveal,
+            binding
+                .injection
+                .as_ref()
+                .map(|injection| json_to_sql(TABLE, "injection", injection))
+                .transpose()?,
         ],
     )
     .map(|_| ())
@@ -114,6 +121,25 @@ pub fn find(connection: &Connection, name: &str) -> StoreResult<Option<Credentia
         .transpose()
 }
 
+/// The binding with an identity.
+///
+/// # Errors
+///
+/// Returns [`StoreError::CorruptRow`] if a stored value cannot be decoded.
+pub fn get(
+    connection: &Connection,
+    id: CredentialBindingId,
+) -> StoreResult<Option<CredentialBinding>> {
+    connection
+        .query_row(
+            &format!("SELECT {COLUMNS} FROM credential_bindings WHERE id = ?1"),
+            [id.to_string()],
+            |row| Ok(from_row(row)),
+        )
+        .optional()?
+        .transpose()
+}
+
 /// Every binding, by name.
 ///
 /// # Errors
@@ -147,5 +173,8 @@ fn from_row(row: &rusqlite::Row<'_>) -> StoreResult<CredentialBinding> {
         status: enum_from_sql(TABLE, "status", &column::<String>(row, 7)?)?,
         destinations: json_from_sql(TABLE, "destinations", &column::<String>(row, 8)?)?,
         reveal: column(row, 9)?,
+        injection: column::<Option<String>>(row, 10)?
+            .map(|text| json_from_sql(TABLE, "injection", &text))
+            .transpose()?,
     })
 }

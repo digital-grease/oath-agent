@@ -186,6 +186,11 @@ pub struct RuntimeConfig {
     /// tests, which have no installed binary: the host then runs no gateway,
     /// and such a process is refused its sandbox.
     pub egress_forwarder: Option<oath_execution::egress::forwarder::Forwarder>,
+    /// The host's state directory, where the egress gateway's certificate
+    /// authority is kept, for a process holding a stand-in. `None`, as in a
+    /// library's tests: the host then keeps no authority, and a process holding
+    /// a stand-in is refused its sandbox.
+    pub egress_authority: Option<PathBuf>,
     /// Where memory's vectors come from, if anywhere. `None`: recall runs its
     /// exact and full-text channels only.
     pub embedding: Option<EmbeddingConfig>,
@@ -270,6 +275,7 @@ impl RuntimeConfig {
             accounts: None,
             plan_issuer: PlanIssuer::default(),
             egress_forwarder: None,
+            egress_authority: None,
             embedding: None,
             curator: None,
             retry_timing: oath_inference::chain::RetryTiming::default(),
@@ -409,6 +415,14 @@ impl RuntimeConfig {
         forwarder: oath_execution::egress::forwarder::Forwarder,
     ) -> Self {
         self.egress_forwarder = Some(forwarder);
+        self
+    }
+
+    /// Keep the egress gateway's certificate authority in the state
+    /// directory `state`, for the processes that hold a stand-in.
+    #[must_use]
+    pub fn with_egress_authority(mut self, state: impl Into<PathBuf>) -> Self {
+        self.egress_authority = Some(state.into());
         self
     }
 

@@ -76,11 +76,12 @@
 //! Workspace views, change sets and publishing are built ([`isolation`]); a
 //! child's view is mounted into its sandbox, and a change set a verifier
 //! passed is published for a parent or a person. There is no presenter that puts
-//! an approval in front of a person and no egress gateway, so no stand-in for a
-//! secret and no network for a process. The presenter is later work; the gateway
-//! is recorded as not yet built. None of them is stubbed permissively: warns
-//! against "an unsandboxed shortcut", and a host that cannot build a sandbox
-//! runs no process at all.
+//! an approval in front of a person; it is later work. The egress gateway is
+//! built ([`egress`]): a process's network goes through it alone, and a stand-in
+//! for a secret is swapped by it alone, over TLS it terminates for the
+//! stand-in's destinations. Nothing is stubbed permissively: warns against "an
+//! unsandboxed shortcut", and a host that cannot build a sandbox, or the gateway
+//! or the authority a process needs, runs no process at all.
 
 #![forbid(unsafe_code)]
 

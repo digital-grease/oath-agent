@@ -24,7 +24,9 @@ use oath_core::extension::{
     SkillActivation, ToolClassification, WorkspaceRequest,
 };
 use oath_core::ids::{CredentialBindingId, ExtensionId, WorkspaceId};
-use oath_core::inference::{CredentialBinding, CredentialSource, CredentialStatus, CredentialType};
+use oath_core::inference::{
+    CredentialBinding, CredentialInjection, CredentialSource, CredentialStatus, CredentialType,
+};
 use oath_core::workspace::{Workspace, WorkspaceBackendKind, WorkspaceMode, WorkspaceStatus};
 use oath_store::artifact::ArtifactStore as _;
 use oath_store::repository::{approval, credential, extension};
@@ -669,6 +671,7 @@ fn a_credential_binding_names_its_sources_and_is_kept_when_revoked() {
     let binding = CredentialBinding {
         destinations: Vec::new(),
         reveal: false,
+        injection: None,
         id: h.world.next_id(),
         name: "github".into(),
         credential_type: CredentialType::ApiKey,
@@ -1710,6 +1713,7 @@ fn a_binding_for_processes_round_trips_and_one_that_does_not_hold_together_is_re
             "*.githubusercontent.com:443".parse().unwrap(),
         ],
         reveal: false,
+        injection: Some(CredentialInjection::Bearer),
     };
     let record = |binding: &CredentialBinding| {
         commit(
@@ -1730,12 +1734,38 @@ fn a_binding_for_processes_round_trips_and_one_that_does_not_hold_together_is_re
         Some(&binding)
     );
 
+    // Each form its stand-in's credential takes in a request, read back as
+    // recorded.
+    for (n, injection) in [
+        CredentialInjection::Basic {
+            username: "ci-bot".into(),
+        },
+        CredentialInjection::Header {
+            name: "X-Api-Key".into(),
+        },
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut formed = binding.clone();
+        formed.id = h.world.next_id();
+        formed.name = format!("formed-{n}");
+        formed.provider_or_integration = oath_core::process::process_binding_target(&formed.name);
+        formed.injection = Some(injection);
+        record(&formed).unwrap();
+        assert_eq!(
+            credential::get(&connection, formed.id).unwrap().as_ref(),
+            Some(&formed)
+        );
+    }
+
     let mut revealed = binding.clone();
     revealed.id = h.world.next_id();
     revealed.name = "signing".into();
     revealed.provider_or_integration = oath_core::process::process_binding_target("signing");
     revealed.destinations.clear();
     revealed.reveal = true;
+    revealed.injection = None;
     record(&revealed).unwrap();
     assert!(
         credential::find(&connection, "signing")
@@ -1754,6 +1784,19 @@ fn a_binding_for_processes_round_trips_and_one_that_does_not_hold_together_is_re
     let mut integration = binding.clone();
     integration.provider_or_integration = "github".into();
     refused.push(integration);
+    // A stand-in's binding with no form, a revealed one with a form, and a
+    // form that cannot be written as it says.
+    let mut formless = binding.clone();
+    formless.injection = None;
+    refused.push(formless);
+    let mut revealed_formed = revealed.clone();
+    revealed_formed.injection = Some(CredentialInjection::Bearer);
+    refused.push(revealed_formed);
+    let mut framing = binding.clone();
+    framing.injection = Some(CredentialInjection::Header {
+        name: "Content-Length".into(),
+    });
+    refused.push(framing);
     for (n, mut bad) in refused.into_iter().enumerate() {
         bad.id = h.world.next_id();
         bad.name = format!("bad-{n}");

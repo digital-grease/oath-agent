@@ -247,6 +247,15 @@ pub const MIGRATIONS: &[Migration] = &[
         sql: include_str!("migrations/0035_sandbox_completion.sql"),
         rebuilds_tables: false,
     },
+    // The form a stand-in's credential takes in a request, the egress
+    // gateway's second half. Its own number rather than an amendment of 0035,
+    // whose checksum a development store that applied it has recorded.
+    Migration {
+        version: 36,
+        name: "stand_in_injection",
+        sql: include_str!("migrations/0036_stand_in_injection.sql"),
+        rebuilds_tables: false,
+    },
 ];
 
 /// Every migration of the evaluation store, `eval.db`, in ascending version
@@ -1235,5 +1244,102 @@ mod tests {
             [r#"{"kind":"HOST","host":"a.example.com","port":443}"#; 9].join(",")
         );
         assert!(binding("nine", "API_KEY", "process:nine", &nine, 0).is_err());
+    }
+
+    #[test]
+    fn migration_0036_adds_a_stand_ins_form_absent_on_every_binding_before() {
+        // 0036 adds the form a stand-in's credential takes in a request, absent
+        // on every binding recorded before, a process's with destinations
+        // included, and named by a binding for processes with destinations
+        // alone.
+        let connection = connection();
+        connection
+            .execute_batch(
+                "CREATE TABLE schema_migrations (
+                     version    INTEGER PRIMARY KEY,
+                     name       TEXT    NOT NULL,
+                     checksum   TEXT    NOT NULL,
+                     applied_at TEXT    NOT NULL
+                 ) STRICT;",
+            )
+            .unwrap();
+        for migration in MIGRATIONS.iter().take_while(|m| m.version < 36) {
+            if migration.rebuilds_tables {
+                connection
+                    .pragma_update(None, "foreign_keys", "OFF")
+                    .unwrap();
+            }
+            apply_one(&connection, migration, &checksum(migration.sql)).unwrap();
+            if migration.rebuilds_tables {
+                connection
+                    .pragma_update(None, "foreign_keys", "ON")
+                    .unwrap();
+            }
+        }
+        let one = r#"[{"kind":"HOST","host":"api.github.com","port":443}]"#;
+        connection
+            .execute_batch(&format!(
+                r#"INSERT INTO principals (id, kind, display_name, tenant_scope, status, created_at)
+                   VALUES ('principal_1', 'USER', 'local', NULL, 'ACTIVE', '2026-01-01T00:00:00Z');
+                   INSERT INTO credential_bindings (id, name, credential_type,
+                       provider_or_integration, principal_id, storage_ref, status, destinations)
+                   VALUES ('binding_old', 'old', 'API_KEY', 'process:old', 'principal_1',
+                           '[{{"kind":"ENVIRONMENT","variable":"X"}}]', 'ACTIVE', '{one}');"#
+            ))
+            .unwrap();
+
+        apply_all(&connection).unwrap();
+
+        let injection: Option<String> = connection
+            .query_row(
+                "SELECT injection FROM credential_bindings WHERE id = 'binding_old'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(injection, None, "no binding recorded before has a form");
+
+        let binding = |id: &str, target: &str, destinations: &str, reveal: i64, form: &str| {
+            connection.execute(
+                "INSERT INTO credential_bindings (id, name, credential_type,
+                     provider_or_integration, principal_id, storage_ref, status, destinations,
+                     reveal, injection)
+                 VALUES (?1, ?1, 'API_KEY', ?2, 'principal_1',
+                         '[{\"kind\":\"ENVIRONMENT\",\"variable\":\"X\"}]', 'ACTIVE', ?3, ?4,
+                         ?5)",
+                rusqlite::params![id, target, destinations, reveal, form],
+            )
+        };
+        binding("bearer", "process:bearer", one, 0, r#"{"kind":"BEARER"}"#).unwrap();
+        binding(
+            "basic",
+            "process:basic",
+            one,
+            0,
+            r#"{"kind":"BASIC","username":"ci"}"#,
+        )
+        .unwrap();
+        binding(
+            "header",
+            "process:header",
+            one,
+            0,
+            r#"{"kind":"HEADER","name":"X-Api-Key"}"#,
+        )
+        .unwrap();
+        assert!(
+            binding(
+                "revealed",
+                "process:revealed",
+                "[]",
+                1,
+                r#"{"kind":"BEARER"}"#
+            )
+            .is_err()
+        );
+        assert!(binding("integration", "github", "[]", 0, r#"{"kind":"BEARER"}"#).is_err());
+        assert!(binding("cookie", "process:cookie", one, 0, r#"{"kind":"COOKIE"}"#).is_err());
+        assert!(binding("text", "process:text", one, 0, "BEARER").is_err());
+        assert!(binding("list", "process:list", one, 0, r#"["BEARER"]"#).is_err());
     }
 }

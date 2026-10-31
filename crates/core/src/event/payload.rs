@@ -4084,6 +4084,7 @@ mod tests {
                 binding: crate::inference::CredentialBinding {
                     destinations: Vec::new(),
                     reveal: false,
+                    injection: None,
                     id: crate::ids::CredentialBindingId::generate(),
                     name: "github".into(),
                     credential_type: crate::inference::CredentialType::ApiKey,

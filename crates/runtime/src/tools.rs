@@ -973,8 +973,11 @@ impl ToolCatalog {
                 description: "Run one command to completion in the workspace. Argument vector \
                               form; there is no shell. A command that needs a credential names \
                               it in env_refs, an environment variable and the credential \
-                              binding a person declared for processes; its value is asked of \
-                              the person for this command alone."
+                              binding a person declared for processes. A binding declared for \
+                              revealing puts its value there, asked of the person for this \
+                              command alone; one declared with destinations puts a stand-in \
+                              there, which the host swaps for the credential in requests to \
+                              those destinations alone, and the command may reach them."
                     .into(),
                 input_schema: serde_json::json!({
                     "type": "object",
@@ -2458,8 +2461,8 @@ fn process_grants_schema() -> serde_json::Value {
 
 /// The schema of `exec`'s and `process.start`'s `env_refs`: a variable,
 /// `[A-Z_][A-Z0-9_]*`, to the name of the `process:<name>` credential
-/// binding whose value goes in it. The host checks the names and the bound of
-/// eight.
+/// binding whose value, or stand-in, goes in it. The host checks the names and
+/// the bound of eight.
 fn env_refs_schema() -> serde_json::Value {
     serde_json::json!({
         "type": "object",

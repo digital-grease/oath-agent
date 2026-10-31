@@ -25,7 +25,22 @@
 //! [credentials.gh-token]
 //! process = true                                       # or for processes, recorded
 //! destinations = ["api.github.com:443"]                # `process:gh-token`: a stand-in
-//! keyring = { service = "oath", account = "gh" }       # swapped at these alone
+//! inject = "bearer"                                    # swapped at these alone, as
+//! keyring = { service = "oath", account = "gh" }       # `Authorization: Bearer ...`
+//!
+//! [credentials.registry]
+//! process = true
+//! destinations = ["registry.example.com:443"]
+//! inject = "basic"                                     # `Authorization: Basic ...`,
+//! username = "ci-bot"                                  # the credential the password
+//! environment = "REGISTRY_PASSWORD"
+//!
+//! [credentials.api-key]
+//! process = true
+//! destinations = ["api.example.com:443"]
+//! inject = "header"                                    # `X-Api-Key: ...`
+//! header = "X-Api-Key"
+//! environment = "EXAMPLE_API_KEY"
 //!
 //! [credentials.signing-key]
 //! process = true                                       # or its value, revealed to a
@@ -36,10 +51,13 @@
 //! A binding for processes is named by a process's secret reference, recorded `process:<its
 //! own name>`, a form no integration's, deployment's or plugin's name takes, so it reaches
 //! nothing of theirs and theirs reach no process. It declares `destinations`, where its
-//! stand-in may be swapped, or `reveal = true`, exactly one, and is an `API_KEY`.
-//! **Provisional**: it is declared `process = true` rather than naming anything, since the
-//! name a process's reference uses is the binding's own; and it may not declare both, since a
-//! binding that may be revealed would make its stand-in pointless.
+//! stand-in may be swapped, or `reveal = true`, exactly one, and is an `API_KEY`. One with
+//! `destinations` says how the egress gateway puts the credential into a request in place of
+//! the stand-in: `inject = "bearer"`, `"basic"` with the `username` the credential is the
+//! password of, or `"header"` with the `header` it goes in. **Provisional**: it is declared
+//! `process = true` rather than naming anything, since the name a process's reference uses is
+//! the binding's own; and it may not declare both, since a binding that may be revealed would
+//! make its stand-in pointless.
 //!
 //! A `SUBSCRIPTION` is for a deployment alone and is read from its `account`
 //! alone; an `API_KEY` has no account.
@@ -58,7 +76,8 @@ use std::collections::BTreeMap;
 
 use oath_core::egress::NetworkDestination;
 use oath_core::inference::{
-    CredentialSource, CredentialType, MAX_BINDING_DESTINATIONS, deployment_binding_target,
+    CredentialInjection, CredentialSource, CredentialType, MAX_BINDING_DESTINATIONS,
+    deployment_binding_target,
 };
 
 use crate::refusal::Refusal;
@@ -113,6 +132,9 @@ pub struct Declared {
     pub destinations: Vec<NetworkDestination>,
     /// For processes, whether it was declared for revealing.
     pub reveal: bool,
+    /// For processes with destinations, the form its credential takes in a
+    /// request; `None` otherwise.
+    pub injection: Option<CredentialInjection>,
 }
 
 /// A file's bindings, and those it refused, by name.
@@ -186,6 +208,9 @@ fn binding(name: &str, entry: &toml::Value) -> Result<Declared, Refusal> {
                 | "process"
                 | "destinations"
                 | "reveal"
+                | "inject"
+                | "username"
+                | "header"
                 | "type"
                 | "keyring"
                 | "environment"
@@ -194,8 +219,8 @@ fn binding(name: &str, entry: &toml::Value) -> Result<Declared, Refusal> {
     }) {
         return Err(refuse(
             "a binding names `integration`, `deployment`, `plugin` or `process`, \
-             `destinations`, `reveal`, `type`, `keyring`, `environment` and `account` only, \
-             never the material",
+             `destinations`, `reveal`, `inject`, `username`, `header`, `type`, `keyring`, \
+             `environment` and `account` only, never the material",
         ));
     }
     let target = match (
@@ -238,7 +263,7 @@ fn binding(name: &str, entry: &toml::Value) -> Result<Declared, Refusal> {
             ));
         }
     };
-    let (destinations, reveal) = process_half(&target, entry)?;
+    let (destinations, reveal, injection) = process_half(&target, entry)?;
     let credential_type = match entry.get("type").map(|v| v.as_str()) {
         None | Some(Some("API_KEY")) => CredentialType::ApiKey,
         Some(Some("SUBSCRIPTION")) => CredentialType::Subscription,
@@ -280,6 +305,7 @@ fn binding(name: &str, entry: &toml::Value) -> Result<Declared, Refusal> {
             }],
             destinations,
             reveal,
+            injection,
         });
     }
     if entry.contains_key("account") {
@@ -330,23 +356,29 @@ fn binding(name: &str, entry: &toml::Value) -> Result<Declared, Refusal> {
         storage_ref,
         destinations,
         reveal,
+        injection,
     })
 }
 
+/// What a binding's process half declares: its destinations, whether it is
+/// revealed, and its credential's form.
+type ProcessHalf = (Vec<NetworkDestination>, bool, Option<CredentialInjection>);
+
 /// A binding's `destinations` and `reveal`: declared by a binding for
-/// processes, exactly one of them, and by no other.
-fn process_half(
-    target: &BindingTarget,
-    entry: &toml::Table,
-) -> Result<(Vec<NetworkDestination>, bool), Refusal> {
-    let declares = entry.contains_key("destinations") || entry.contains_key("reveal");
+/// processes, exactly one of them, and by no other; and, with `destinations`,
+/// its credential's form, `inject` with its `username` or `header`.
+fn process_half(target: &BindingTarget, entry: &toml::Table) -> Result<ProcessHalf, Refusal> {
+    let declares = ["destinations", "reveal", "inject", "username", "header"]
+        .iter()
+        .any(|key| entry.contains_key(*key));
     if !matches!(target, BindingTarget::Process(_)) {
         if declares {
             return Err(refuse(
-                "only a binding for processes declares `destinations` or `reveal`",
+                "only a binding for processes declares `destinations`, `reveal`, `inject`, \
+                 `username` or `header`",
             ));
         }
-        return Ok((Vec::new(), false));
+        return Ok((Vec::new(), false, None));
     }
     let reveal = match entry.get("reveal") {
         None => false,
@@ -390,7 +422,53 @@ fn process_half(
             "a binding for processes declares `destinations` or `reveal = true`, exactly one",
         ));
     }
-    Ok((destinations, reveal))
+    let injection = if destinations.is_empty() {
+        if ["inject", "username", "header"]
+            .iter()
+            .any(|key| entry.contains_key(*key))
+        {
+            return Err(refuse(
+                "only a binding with `destinations` declares `inject`, `username` or `header`",
+            ));
+        }
+        None
+    } else {
+        Some(injection(entry)?)
+    };
+    Ok((destinations, reveal, injection))
+}
+
+/// The form a stand-in's credential takes in a request: `inject = "bearer"`,
+/// `"basic"` with its `username`, or `"header"` with its `header`, and no field
+/// another form names.
+fn injection(entry: &toml::Table) -> Result<CredentialInjection, Refusal> {
+    let text = |key: &str| entry.get(key).and_then(toml::Value::as_str);
+    let injection = match text("inject") {
+        Some("bearer") if !entry.contains_key("username") && !entry.contains_key("header") => {
+            CredentialInjection::Bearer
+        }
+        Some("basic") if !entry.contains_key("header") => CredentialInjection::Basic {
+            username: text("username")
+                .ok_or_else(|| refuse("`inject = \"basic\"` names its `username`"))?
+                .to_owned(),
+        },
+        Some("header") if !entry.contains_key("username") => CredentialInjection::Header {
+            name: text("header")
+                .ok_or_else(|| refuse("`inject = \"header\"` names its `header`"))?
+                .to_owned(),
+        },
+        _ => {
+            return Err(refuse(
+                "a binding with `destinations` says how its credential goes into a request: \
+                 `inject = \"bearer\"`, `\"basic\"` with a `username`, or `\"header\"` with a \
+                 `header`",
+            ));
+        }
+    };
+    injection
+        .validate()
+        .map_err(|error| refuse(error.to_string()))?;
+    Ok(injection)
 }
 
 /// Bindings from the system's and the user's files together. A name both
@@ -548,7 +626,7 @@ mod tests {
     // revealed.
     #[test]
     fn a_binding_for_processes_is_recorded_apart_with_its_destinations() {
-        let text = "schema_version = 1\n[credentials.gh-token]\nprocess = true\ndestinations = [\"API.github.com:443\", \"*.githubusercontent.com:443\"]\nenvironment = \"GH_TOKEN\"\n";
+        let text = "schema_version = 1\n[credentials.gh-token]\nprocess = true\ndestinations = [\"API.github.com:443\", \"*.githubusercontent.com:443\"]\ninject = \"bearer\"\nenvironment = \"GH_TOKEN\"\n";
         let declared = read(text).unwrap();
         assert!(declared.refused.is_empty(), "{:?}", declared.refused);
         let binding = &declared.bindings[0];
@@ -562,11 +640,75 @@ mod tests {
             .map(ToString::to_string)
             .collect();
         assert_eq!(shown, ["api.github.com:443", "*.githubusercontent.com:443"]);
+        assert_eq!(binding.injection, Some(CredentialInjection::Bearer));
 
         let reveal = "schema_version = 1\n[credentials.signing]\nprocess = true\nreveal = true\nenvironment = \"SIGNING_KEY\"\n";
         let binding = &read(reveal).unwrap().bindings[0];
         assert!(binding.reveal);
         assert!(binding.destinations.is_empty());
+        assert_eq!(binding.injection, None);
+    }
+
+    // A binding with destinations says how its credential goes into a request,
+    // each form with its one field.
+    #[test]
+    fn a_stand_ins_binding_names_its_credentials_form() {
+        let with = |form: &str| {
+            format!(
+                "schema_version = 1\n[credentials.p]\nprocess = true\ndestinations = [\"api.example.com:443\"]\n{form}\nenvironment = \"X\"\n"
+            )
+        };
+        for (form, expected) in [
+            ("inject = \"bearer\"", CredentialInjection::Bearer),
+            (
+                "inject = \"basic\"\nusername = \"ci-bot\"",
+                CredentialInjection::Basic {
+                    username: "ci-bot".into(),
+                },
+            ),
+            (
+                "inject = \"header\"\nheader = \"X-Api-Key\"",
+                CredentialInjection::Header {
+                    name: "X-Api-Key".into(),
+                },
+            ),
+        ] {
+            let declared = read(&with(form)).unwrap();
+            assert!(
+                declared.refused.is_empty(),
+                "{form}: {:?}",
+                declared.refused
+            );
+            assert_eq!(declared.bindings[0].injection, Some(expected), "{form}");
+        }
+        for refused in [
+            "",
+            "inject = \"cookie\"",
+            "inject = true",
+            "inject = \"basic\"",
+            "inject = \"header\"",
+            "inject = \"bearer\"\nusername = \"u\"",
+            "inject = \"bearer\"\nheader = \"X-Key\"",
+            "inject = \"basic\"\nusername = \"u\"\nheader = \"X-Key\"",
+            "inject = \"header\"\nheader = \"X-Key\"\nusername = \"u\"",
+            "inject = \"basic\"\nusername = \"a:b\"",
+            "inject = \"header\"\nheader = \"Host\"",
+            "inject = \"header\"\nheader = \"Proxy-Authorization\"",
+            "inject = \"header\"\nheader = \"Not A Token\"",
+        ] {
+            let declared = read(&with(refused)).unwrap();
+            assert!(declared.bindings.is_empty(), "{refused}");
+            assert_eq!(declared.refused.len(), 1, "{refused}");
+        }
+        // A revealed binding, or any binding not for processes, names no form.
+        for refused in [
+            "schema_version = 1\n[credentials.p]\nprocess = true\nreveal = true\ninject = \"bearer\"\nenvironment = \"X\"\n",
+            "schema_version = 1\n[credentials.p]\nintegration = \"github\"\ninject = \"bearer\"\nenvironment = \"X\"\n",
+            "schema_version = 1\n[credentials.p]\ndeployment = \"sonnet\"\nheader = \"X-Key\"\nenvironment = \"X\"\n",
+        ] {
+            let declared = read(refused).unwrap();
+            assert!(declared.bindings.is_empty(), "{refused}");
+        }
     }
 
     // (provisional): exactly one of `destinations` and `reveal`, at most eight

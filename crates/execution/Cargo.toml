@@ -19,8 +19,10 @@ workspace = true
 # (item 19).
 fault-injection = ["oath-core/fault-injection", "oath-store/fault-injection"]
 # The egress gateway's test resolver and connector: a test reaches a loopback
-# server through the unchanged address policy. Turned on by this crate's own
-# tests alone, below, and never in a build that serves a person.
+# server through the unchanged address policy; and its test roots, the "system"
+# roots a terminated connection's server is verified against and a stand-in's
+# sandbox is given. Turned on by this crate's own tests alone, below, and never
+# in a build that serves a person.
 egress-test-seam = []
 
 [dependencies]
@@ -40,6 +42,20 @@ tokio = { workspace = true }
 tracing = { workspace = true }
 # A revealed secret's forms, wiped when a scrubber is dropped.
 zeroize = { workspace = true }
+# The egress gateway's termination of TLS for a stand-in's destinations:
+# HTTP/1.1 served to the process and spoken to the server over hyper's
+# connection-level interfaces, TLS on both sides over rustls, the host's
+# authority and its leaves made by rcgen, and a stand-in's 256 random bits from
+# the operating system through ring.
+http = { workspace = true }
+http-body-util = { workspace = true }
+hyper = { workspace = true, features = ["server"] }
+hyper-util = { workspace = true }
+rcgen = { workspace = true }
+ring = { workspace = true }
+rustls = { workspace = true }
+rustls-native-certs = { workspace = true }
+tokio-rustls = { workspace = true }
 zbus-secret-service-keyring-store = { workspace = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]

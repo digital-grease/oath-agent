@@ -114,11 +114,15 @@ pub struct Elevated {
     pub process_id: Option<ProcessId>,
     /// Where its `network.connect` reaches, through the egress gateway.
     pub destinations: Vec<oath_core::egress::NetworkDestination>,
-    /// Its references, each with its value.
+    /// Its references, each with what its variable holds: a value, or a
+    /// stand-in.
     pub secrets: Vec<(
         oath_core::sandbox::SecretReference,
         oath_core::secret::Secret,
     )>,
+    /// Its stand-ins, each with the credential it stands for, which its
+    /// egress gateway alone is given.
+    pub stand_ins: Vec<crate::egress::stand_in::StandIn>,
 }
 
 impl Elevated {
@@ -131,15 +135,22 @@ impl Elevated {
     /// Whether it holds nothing of its own.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.process_id.is_none() && self.destinations.is_empty() && self.secrets.is_empty()
+        self.process_id.is_none()
+            && self.destinations.is_empty()
+            && self.secrets.is_empty()
+            && self.stand_ins.is_empty()
     }
 
-    /// The scrubber for what a process holding these values prints.
+    /// The scrubber for what a process holding these prints: each value and
+    /// each stand-in, and each credential a stand-in stands for, which the
+    /// process never holds and its gateway scrubs from every response
+    /// besides.
     fn scrubber(&self) -> crate::scrub::Scrubber {
         crate::scrub::Scrubber::for_values(
             self.secrets
                 .iter()
-                .map(|(_, value)| value.expose_to_send().as_bytes()),
+                .map(|(_, value)| value.expose_to_send().as_bytes())
+                .chain(self.stand_ins.iter().map(|s| s.credential().as_bytes())),
         )
     }
 }
@@ -153,6 +164,7 @@ impl std::fmt::Debug for Elevated {
                 "secrets",
                 &self.secrets.iter().map(|(r, _)| r).collect::<Vec<_>>(),
             )
+            .field("stand_ins", &self.stand_ins)
             .finish()
     }
 }
@@ -967,11 +979,24 @@ impl ProcessSupervisor {
                 context: *context,
                 process_id,
             });
-            match host.open(
+            // Its stand-ins, held by its gateway alone, each asked at every
+            // request whether it is still in force.
+            let stand_ins = if elevated.stand_ins.is_empty() {
+                crate::egress::stand_in::StandIns::none()
+            } else {
+                crate::egress::stand_in::StandIns::new(
+                    elevated.stand_ins.clone(),
+                    Arc::new(crate::egress::stand_in::StoredStandIns::new(Arc::clone(
+                        self.writer.database(),
+                    ))),
+                )
+            };
+            match host.open_holding(
                 process_id,
                 elevated.destinations.clone(),
                 Arc::clone(&self.clock),
                 sink,
+                stand_ins,
             ) {
                 Ok(gateway) => Some(gateway),
                 Err(error) => {

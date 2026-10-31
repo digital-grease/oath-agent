@@ -489,6 +489,11 @@ pub fn with_protected(
 /// certificate roots, the gateway's socket and the forwarder's executable, each
 /// read-only and symbolic. A spec with no destination is returned as it was: a
 /// process holds what it names, and one that named nothing has no network.
+///
+/// A spec whose secret references, already set, name a stand-in also gets
+/// the bundle of the system's roots and the host's authority at
+/// [`crate::egress::AUTHORITY_BUNDLE_TARGET`], read-only, and the names of
+/// the variables that point at it; no other spec does.
 #[must_use]
 pub fn with_gateway(
     mut spec: SandboxSpec,
@@ -524,7 +529,26 @@ pub fn with_gateway(
         crate::egress::FORWARDER_TARGET,
         MountSource::HostBinary,
     ));
+    if holds_stand_in(&spec) {
+        spec.environment.extend(
+            crate::egress::AUTHORITY_ENVIRONMENT
+                .iter()
+                .map(|(name, _)| (*name).to_owned()),
+        );
+        spec.mounts.push(read_only(
+            crate::egress::AUTHORITY_BUNDLE_TARGET,
+            MountSource::CertificateBundle,
+        ));
+    }
     spec
+}
+
+/// Whether `spec`'s process holds a stand-in.
+#[must_use]
+pub fn holds_stand_in(spec: &SandboxSpec) -> bool {
+    spec.secrets
+        .iter()
+        .any(|r| r.form == oath_core::sandbox::SecretForm::StandIn)
 }
 
 /// The bindings `extensions` need, keyed by target.
@@ -654,6 +678,9 @@ pub struct EgressBinding {
     pub socket: PathBuf,
     /// The forwarder's executable and how it is run.
     pub forwarder: crate::egress::forwarder::Forwarder,
+    /// The bundle of the system's roots and the host's authority, for a
+    /// process holding a stand-in alone.
+    pub authority_bundle: Option<PathBuf>,
 }
 
 /// A signal a person or an agent may send a long-running process. Closed: these

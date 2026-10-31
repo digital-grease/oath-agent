@@ -2668,14 +2668,23 @@ fn supervisor_over(
     // An egress gateway for each process granted `network.connect`, its
     // socket in the host's runtime directory, when the host names a
     // forwarder and the platform a runtime directory; otherwise none, and
-    // such a process is refused its sandbox.
+    // such a process is refused its sandbox. Its certificate authority, for a
+    // process holding a stand-in, in the host's state directory when the host
+    // names one.
     match (
         config.egress_forwarder.clone(),
         oath_execution::egress::default_root(),
     ) {
-        (Some(forwarder), Some(root)) => supervisor.with_egress(Arc::new(
-            oath_execution::egress::EgressHost::new(root, forwarder),
-        )),
+        (Some(forwarder), Some(root)) => {
+            let host = oath_execution::egress::EgressHost::new(root, forwarder);
+            let host = match &config.egress_authority {
+                Some(state) => host.with_authority(
+                    oath_execution::egress::authority::HostAuthority::in_state_directory(state),
+                ),
+                None => host,
+            };
+            supervisor.with_egress(Arc::new(host))
+        }
         _ => supervisor,
     }
 }

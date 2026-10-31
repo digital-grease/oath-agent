@@ -3222,9 +3222,12 @@ fn runtime_config(
         .with_harness(harness_in_effect())
         .with_plan_issuer(accounts::plan_issuer());
     // The accounts a plan is used through are the host's, and no session
-    // works where they are kept.
+    // works where they are kept. The egress gateway's authority is kept there
+    // too, for a process holding a stand-in.
     if let Some(state) = accounts::state_root() {
-        config = config.reserving(state, "the host's state directory");
+        config = config
+            .reserving(&state, "the host's state directory")
+            .with_egress_authority(state);
     }
     // The forwarder a process granted network runs inside its sandbox is
     // this binary's hidden subcommand; a binary that cannot say where it is

@@ -72,6 +72,7 @@ fn binding(name: &str, integration: &str) -> CredentialBinding {
     CredentialBinding {
         destinations: Vec::new(),
         reveal: false,
+        injection: None,
         id: oath_core::ids::CredentialBindingId::generate(),
         name: name.into(),
         credential_type: CredentialType::ApiKey,

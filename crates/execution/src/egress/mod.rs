@@ -39,21 +39,33 @@
 //! `egress.denied` for a refusal, at once for the first of each destination
 //! and reason, the rest counted and recorded once more when the process
 //! ends; and, when it ends, one `egress.used` per destination it reached:
-//! connections, bytes each way, first and last. Never a body or a header. The
-//! records go through an [`EgressSink`], the ledger's in production.
+//! connections, bytes each way, first and last, and the binding a stand-in
+//! was swapped for there. Never a body or a header. The records go through an
+//! [`EgressSink`], the ledger's in production.
 //!
-//! # Terminating TLS
+//! # Stand-ins, and terminating TLS
 //!
-//! Not in this build: every `CONNECT` is tunnelled untouched. A stand-in
-//! reference is refused by the backend until then. The tunnel's one place, the
-//! gateway's private `tunnel`, is where a terminated connection would be relayed
-//! instead, by the same [`relay::relay`].
+//! A process holding a stand-in ([`stand_in`]) has its gateway terminate
+//! TLS for its stand-ins' destinations alone (the private `terminate`), with a leaf
+//! the host's own authority signs ([`authority`]), and swap the stand-in
+//! for the credential in the header its binding's form names. Every other `CONNECT`
+//! is tunnelled untouched. A stand-in the gateway sees anywhere else is refused,
+//! `STAND_IN_ELSEWHERE`: in any request head it reads, a `CONNECT`'s and a plain
+//! HTTP request's, and in every byte a plain HTTP request sends after its head, as
+//! well as in a terminated request's target, other headers and body. Inside a
+//! tunnel it sees nothing, and a stand-in sent there reaches its server as the
+//! random bytes it is.
 
 pub mod address;
+pub mod authority;
 pub mod forwarder;
 pub mod relay;
 pub mod request;
 pub mod resolve;
+pub mod stand_in;
+mod terminate;
+
+pub use terminate::{MAX_TERMINATED_HEAD_BYTES, MAX_TERMINATED_HEADERS};
 #[cfg(any(test, feature = "egress-test-seam"))]
 #[doc(hidden)]
 pub mod seam;
@@ -68,7 +80,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use oath_core::egress::{AddressRange, EgressDenialReason, HostName, NetworkDestination, Port};
-use oath_core::ids::ProcessId;
+use oath_core::ids::{CredentialBindingId, ProcessId};
 use oath_core::time::{Clock, Timestamp};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::{UnixListener, UnixStream};
@@ -103,6 +115,25 @@ pub const SOCKET_TARGET: &str = "/run/oath/egress.sock";
 /// Where a sandbox with network shows the forwarder's executable, the
 /// installed binary, read-only.
 pub const FORWARDER_TARGET: &str = "/opt/oath/bin/oath";
+
+/// Where the sandbox of a process holding a stand-in shows its bundle of
+/// the system's roots and the host's authority, read-only.
+pub const AUTHORITY_BUNDLE_TARGET: &str = "/run/oath/certificates.pem";
+
+/// The variables that name [`AUTHORITY_BUNDLE_TARGET`] in the sandbox of a
+/// process holding a stand-in, constants of the backend, and in no other
+/// sandbox (**Provisional**: the common tools' names, OpenSSL's and so Python's
+/// and curl's, requests', Node's, curl's own and git's).
+pub const AUTHORITY_ENVIRONMENT: &[(&str, &str)] = &[
+    ("SSL_CERT_FILE", AUTHORITY_BUNDLE_TARGET),
+    ("REQUESTS_CA_BUNDLE", AUTHORITY_BUNDLE_TARGET),
+    ("NODE_EXTRA_CA_CERTS", AUTHORITY_BUNDLE_TARGET),
+    ("CURL_CA_BUNDLE", AUTHORITY_BUNDLE_TARGET),
+    ("GIT_SSL_CAINFO", AUTHORITY_BUNDLE_TARGET),
+];
+
+/// The bundle's name in a host's own directory of sockets.
+pub const AUTHORITY_BUNDLE_FILE: &str = "authority-bundle.pem";
 
 /// A process's egress limits (rate limiting).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -159,6 +190,9 @@ pub struct EgressRefusal {
 /// What a process sent to and received from one destination.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EgressUsage {
+    /// The binding a stand-in was swapped for there, the first when there
+    /// were two.
+    pub binding_id: Option<CredentialBindingId>,
     /// The host, as it asked.
     pub host: String,
     /// The port.
@@ -201,6 +235,45 @@ pub struct EgressHost {
     resolver: Arc<dyn Resolver>,
     connector: Arc<dyn Connector>,
     limits: EgressLimits,
+    /// The host's certificate authority, for a process holding a stand-in;
+    /// `None` for a host that keeps none, whose every such process is
+    /// refused its sandbox.
+    authority: Option<Arc<authority::HostAuthority>>,
+    /// The roots a terminated connection's server is verified against: the
+    /// system's, read at their first use.
+    roots: OnceLock<Arc<Roots>>,
+    /// The bundle last written, by the authority's certificate it holds.
+    bundle: Mutex<Option<(Vec<u8>, PathBuf)>>,
+}
+
+/// The roots a server is verified against, and as a sandbox is given them.
+#[derive(Debug)]
+struct Roots {
+    store: Arc<rustls::RootCertStore>,
+    certificates: Vec<rustls::pki_types::CertificateDer<'static>>,
+}
+
+impl Roots {
+    fn of(certificates: Vec<rustls::pki_types::CertificateDer<'static>>) -> Self {
+        let mut store = rustls::RootCertStore::empty();
+        let (_, unreadable) = store.add_parsable_certificates(certificates.iter().cloned());
+        if unreadable > 0 {
+            tracing::debug!(unreadable, "some of the system's roots could not be read");
+        }
+        Self {
+            store: Arc::new(store),
+            certificates,
+        }
+    }
+
+    /// The system's, as every other program on the host finds them.
+    fn system() -> Self {
+        let found = rustls_native_certs::load_native_certs();
+        for error in &found.errors {
+            tracing::debug!(%error, "a system root could not be read");
+        }
+        Self::of(found.certs)
+    }
 }
 
 impl std::fmt::Debug for EgressHost {
@@ -237,7 +310,57 @@ impl EgressHost {
             resolver: Arc::new(SystemResolver),
             connector: Arc::new(DirectConnector),
             limits: LIMITS,
+            authority: None,
+            roots: OnceLock::new(),
+            bundle: Mutex::new(None),
         }
+    }
+
+    /// The same host, keeping its certificate authority in the state
+    /// directory `authority` names, for the processes that hold a stand-in.
+    #[must_use]
+    pub fn with_authority(mut self, authority: authority::HostAuthority) -> Self {
+        self.authority = Some(Arc::new(authority));
+        self
+    }
+
+    /// The same host, verifying a terminated connection's server against
+    /// `roots` rather than the system's, and giving a stand-in's sandbox
+    /// those: a test's own, whose loopback server's certificate they sign
+    /// ([`seam`]).
+    #[cfg(any(test, feature = "egress-test-seam"))]
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_test_roots(self, roots: Vec<rustls::pki_types::CertificateDer<'static>>) -> Self {
+        let _ = self.roots.set(Arc::new(Roots::of(roots)));
+        self
+    }
+
+    fn roots(&self) -> Arc<Roots> {
+        Arc::clone(self.roots.get_or_init(|| Arc::new(Roots::system())))
+    }
+
+    /// The bundle a stand-in's sandbox is given, written into this host's
+    /// own directory when the authority it holds is not the one last
+    /// written.
+    fn bundle(&self, roots: &Roots, authority: &authority::Authority) -> io::Result<PathBuf> {
+        let mut last = self
+            .bundle
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some((written, path)) = last.as_ref()
+            && written.as_slice() == authority.certificate().as_ref()
+        {
+            return Ok(path.clone());
+        }
+        let path = self
+            .directory()
+            .map_err(io::Error::other)?
+            .join(AUTHORITY_BUNDLE_FILE);
+        let text = authority::bundle(&roots.certificates, authority.certificate());
+        crate::account::write_private(&path, text.as_bytes()).map_err(io::Error::other)?;
+        *last = Some((authority.certificate().to_vec(), path.clone()));
+        Ok(path)
     }
 
     /// A test's gateways: its resolver, its connector and its limits, the
@@ -259,6 +382,9 @@ impl EgressHost {
             resolver,
             connector,
             limits,
+            authority: None,
+            roots: OnceLock::new(),
+            bundle: Mutex::new(None),
         }
     }
 
@@ -299,12 +425,65 @@ impl EgressHost {
         clock: Arc<dyn Clock>,
         sink: Arc<dyn EgressSink>,
     ) -> io::Result<EgressGateway> {
+        self.open_holding(
+            process,
+            destinations,
+            clock,
+            sink,
+            stand_in::StandIns::none(),
+        )
+    }
+
+    /// Start `process`'s gateway as [`EgressHost::open`] does, the process
+    /// holding `stand_ins`: its gateway terminates TLS for their
+    /// destinations and swaps them, and the bundle its sandbox trusts is
+    /// written.
+    ///
+    /// # Errors
+    ///
+    /// Returns why its socket could not be made, or, for a process holding
+    /// a stand-in, why the host's authority or the bundle could not be had:
+    /// a host that keeps no authority runs no such process.
+    pub fn open_holding(
+        &self,
+        process: ProcessId,
+        destinations: Vec<NetworkDestination>,
+        clock: Arc<dyn Clock>,
+        sink: Arc<dyn EgressSink>,
+        stand_ins: stand_in::StandIns,
+    ) -> io::Result<EgressGateway> {
         let directory = self.directory().map_err(io::Error::other)?;
+        let (termination, authority_bundle) = if stand_ins.is_empty() {
+            (None, None)
+        } else {
+            let authority = self
+                .authority
+                .as_ref()
+                .ok_or_else(|| {
+                    io::Error::other(
+                        "this host keeps no certificate authority, which a stand-in needs",
+                    )
+                })?
+                .current()
+                .map_err(io::Error::other)?;
+            let roots = self.roots();
+            let bundle = self.bundle(&roots, &authority)?;
+            (
+                Some(terminate::Termination {
+                    process,
+                    stand_ins,
+                    authority,
+                    roots: Arc::clone(&roots.store),
+                }),
+                Some(bundle),
+            )
+        };
         let socket = directory.join(format!("{process}.sock"));
         let listener = UnixListener::bind(&socket)?;
         // The directory is this user's alone; the socket is too.
         std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600))?;
         let shared = Arc::new(Shared {
+            termination,
             destinations,
             resolver: Arc::clone(&self.resolver),
             connector: Arc::clone(&self.connector),
@@ -320,6 +499,7 @@ impl EgressHost {
         let accept = tokio::spawn(accept(Arc::clone(&shared), listener, stopped));
         Ok(EgressGateway {
             socket,
+            authority_bundle,
             shared,
             accept: Some(accept),
             stop,
@@ -444,7 +624,10 @@ fn remove_sockets(directory: &Path) -> io::Result<()> {
     use std::os::unix::fs::FileTypeExt as _;
     for entry in std::fs::read_dir(directory)? {
         let entry = entry?;
-        if entry.file_type()?.is_socket() {
+        let kind = entry.file_type()?;
+        // Its sockets, and the bundle it gave its stand-ins' sandboxes,
+        // which holds certificates alone.
+        if kind.is_socket() || (kind.is_file() && entry.file_name() == AUTHORITY_BUNDLE_FILE) {
             std::fs::remove_file(entry.path())?;
         }
     }
@@ -456,6 +639,7 @@ fn remove_sockets(directory: &Path) -> io::Result<()> {
 /// process's end.
 pub struct EgressGateway {
     socket: PathBuf,
+    authority_bundle: Option<PathBuf>,
     shared: Arc<Shared>,
     accept: Option<tokio::task::JoinHandle<()>>,
     stop: tokio::sync::watch::Sender<bool>,
@@ -485,6 +669,7 @@ impl EgressGateway {
         crate::sandbox::EgressBinding {
             socket: self.socket.clone(),
             forwarder: host.forwarder.clone(),
+            authority_bundle: self.authority_bundle.clone(),
         }
     }
 
@@ -524,6 +709,8 @@ impl Drop for EgressGateway {
 
 /// What one gateway's connections share.
 struct Shared {
+    /// What its process's stand-ins need, when it holds any.
+    termination: Option<terminate::Termination>,
     destinations: Vec<NetworkDestination>,
     resolver: Arc<dyn Resolver>,
     connector: Arc<dyn Connector>,
@@ -554,6 +741,9 @@ enum Reason {
     NotResolved,
     ProtocolRefused,
     LimitReached,
+    StandInElsewhere,
+    StandInRevoked,
+    ServerNotVerified,
 }
 
 impl Reason {
@@ -564,6 +754,9 @@ impl Reason {
             Self::NotResolved => EgressDenialReason::NotResolved,
             Self::ProtocolRefused => EgressDenialReason::ProtocolRefused,
             Self::LimitReached => EgressDenialReason::LimitReached,
+            Self::StandInElsewhere => EgressDenialReason::StandInElsewhere,
+            Self::StandInRevoked => EgressDenialReason::StandInRevoked,
+            Self::ServerNotVerified => EgressDenialReason::ServerNotVerified,
         }
     }
 
@@ -579,11 +772,27 @@ impl Reason {
             Self::NotResolved => (502, "Bad Gateway", "no address was found for"),
             Self::ProtocolRefused => (400, "Bad Request", "the request was not one served, for"),
             Self::LimitReached => (429, "Too Many Requests", "an egress limit was reached, for"),
+            Self::StandInElsewhere => (
+                403,
+                "Forbidden",
+                "a stand-in goes only where its binding's form puts it, at its destinations; not",
+            ),
+            Self::StandInRevoked => (
+                403,
+                "Forbidden",
+                "the stand-in's binding, or this process's secrets.use, is no longer in force, for",
+            ),
+            Self::ServerNotVerified => (
+                502,
+                "Bad Gateway",
+                "the server's certificate could not be verified, for",
+            ),
         }
     }
 }
 
 struct Used {
+    binding: Option<CredentialBindingId>,
     connections: u32,
     open: u32,
     bytes_sent: u64,
@@ -659,6 +868,7 @@ impl Shared {
                 .used
                 .iter()
                 .map(|((host, port), used)| EgressUsage {
+                    binding_id: used.binding,
                     host: host.clone(),
                     port: *port,
                     connections: used.connections,
@@ -707,6 +917,7 @@ impl Shared {
         let now = self.clock.now();
         let mut state = self.lock();
         let used = state.used.entry((host.to_owned(), port)).or_insert(Used {
+            binding: None,
             connections: 0,
             open: 0,
             bytes_sent: 0,
@@ -728,6 +939,14 @@ impl Shared {
         }
     }
 
+    /// A stand-in for `binding` was swapped at `host:port`.
+    fn swapped(&self, host: &str, port: u16, binding: CredentialBindingId) {
+        let mut state = self.lock();
+        if let Some(used) = state.used.get_mut(&(host.to_owned(), port)) {
+            used.binding.get_or_insert(binding);
+        }
+    }
+
     fn closed(&self, host: &str, port: u16) {
         let now = self.clock.now();
         let mut state = self.lock();
@@ -737,25 +956,9 @@ impl Shared {
         }
     }
 
-    /// Whether a destination a process holds covers `target:port`.
-    fn granted(&self, target: &Target, port: u16) -> bool {
-        let Ok(port) = Port::new(port) else {
-            return false;
-        };
-        let requested = match target {
-            Target::Name(name) => match HostName::new(name) {
-                Ok(host) => NetworkDestination::Host { host, port },
-                Err(_) => return false,
-            },
-            Target::Address(address) => {
-                let prefix = if address.is_ipv4() { 32 } else { 128 };
-                match AddressRange::new(*address, prefix) {
-                    Ok(range) => NetworkDestination::AddressRange { range, port },
-                    Err(_) => return false,
-                }
-            }
-        };
-        self.destinations.iter().any(|d| d.covers(&requested))
+    /// Whether a destination a process holds covers `requested`.
+    fn granted(&self, requested: Option<&NetworkDestination>) -> bool {
+        requested.is_some_and(|requested| self.destinations.iter().any(|d| d.covers(requested)))
     }
 
     /// Serve one connection from the sandbox.
@@ -788,7 +991,22 @@ impl Shared {
         let (target, port) = request.destination();
         let (target, port) = (target.clone(), port);
         let host = target.display();
-        if !self.granted(&target, port) {
+        let requested = requested(&target, port);
+        // A stand-in in a head the gateway reads, a `CONNECT`'s or a plain
+        // HTTP request's, is where no form puts it.
+        if let Some(termination) = &self.termination
+            && !termination.stand_ins.found_in(&head).is_empty()
+        {
+            self.refuse(&host, port, Reason::StandInElsewhere, None);
+            answer(
+                &mut stream,
+                Reason::StandInElsewhere,
+                &format!("{host}:{port}"),
+            )
+            .await;
+            return;
+        }
+        if !self.granted(requested.as_ref()) {
             self.refuse(&host, port, Reason::NotGranted, None);
             answer(&mut stream, Reason::NotGranted, &format!("{host}:{port}")).await;
             return;
@@ -860,6 +1078,54 @@ impl Shared {
             return;
         };
         self.opened(&host, port);
+        let terminated = matches!(request, Request::Connect { .. })
+            && self
+                .termination
+                .as_ref()
+                .zip(requested.as_ref())
+                .is_some_and(|(termination, requested)| {
+                    termination.stand_ins.terminates(requested)
+                });
+        if let (true, Some(requested)) = (terminated, requested) {
+            let ended = terminate::run(
+                Arc::clone(&self),
+                stream,
+                server,
+                &target,
+                requested,
+                &host,
+                port,
+            )
+            .await;
+            match ended {
+                Ok(Ended::Exhausted(_)) => self.refuse(&host, port, Reason::LimitReached, None),
+                Ok(_) => {}
+                Err((terminate::Refused::NotVerified, mut stream)) => {
+                    self.refuse(&host, port, Reason::ServerNotVerified, None);
+                    answer(
+                        &mut stream,
+                        Reason::ServerNotVerified,
+                        &format!("{host}:{port}"),
+                    )
+                    .await;
+                }
+                Err((terminate::Refused::Unreachable, mut stream)) => {
+                    let _ = stream
+                        .write_all(&response(
+                            502,
+                            "Bad Gateway",
+                            "the server could not be reached over TLS",
+                        ))
+                        .await;
+                }
+            }
+            self.closed(&host, port);
+            return;
+        }
+        // A plain HTTP request's every byte after its head, those read with
+        // it included, is searched for a stand-in, which ends the
+        // connection before the bytes holding it are sent.
+        let mut searched: Option<(crate::scrub::Scrubber, Vec<u8>)> = None;
         let to_server = match request {
             Request::Connect { .. } => {
                 if stream
@@ -872,11 +1138,30 @@ impl Shared {
                 }
                 leftover
             }
-            Request::Forward { head, .. } => {
-                let mut out = head;
-                out.extend_from_slice(&leftover);
-                out
-            }
+            Request::Forward { head, .. } => match &self.termination {
+                Some(termination) => {
+                    let mut scrubber = termination.stand_ins.detector();
+                    let released = scrubber.feed(&leftover);
+                    if scrubber.found() {
+                        self.refuse(&host, port, Reason::StandInElsewhere, None);
+                        answer(
+                            &mut stream,
+                            Reason::StandInElsewhere,
+                            &format!("{host}:{port}"),
+                        )
+                        .await;
+                        self.closed(&host, port);
+                        return;
+                    }
+                    searched = Some((scrubber, released));
+                    head
+                }
+                None => {
+                    let mut out = head;
+                    out.extend_from_slice(&leftover);
+                    out
+                }
+            },
         };
         let ended = if to_server.is_empty() {
             Ended::Closed
@@ -889,10 +1174,24 @@ impl Shared {
             self.closed(&host, port);
             return;
         };
-        let ended = if ended == Ended::Closed {
-            self.tunnel(stream, server, &host, port).await
-        } else {
-            ended
+        let ended = match (ended, searched) {
+            (Ended::Closed, Some((scrubber, pending))) => {
+                let found = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let searched = Searched {
+                    inner: stream,
+                    scrubber,
+                    found: Arc::clone(&found),
+                    pending,
+                    eof: false,
+                };
+                let ended = self.tunnel(searched, server, &host, port).await;
+                if found.load(Ordering::SeqCst) {
+                    self.refuse(&host, port, Reason::StandInElsewhere, None);
+                }
+                ended
+            }
+            (Ended::Closed, None) => self.tunnel(stream, server, &host, port).await,
+            (ended, _) => ended,
         };
         if matches!(ended, Ended::Exhausted(_)) {
             self.refuse(&host, port, Reason::LimitReached, None);
@@ -900,18 +1199,111 @@ impl Shared {
         self.closed(&host, port);
     }
 
-    /// Relay a connection the gateway has opened, untouched. Unit 6b's
-    /// termination for a stand-in's destinations relays its decrypted
-    /// streams through [`relay::relay`] in this one place.
-    async fn tunnel(
+    /// Relay a connection the gateway has opened, untouched: a tunnel, or a
+    /// plain HTTP request after its head.
+    async fn tunnel<C>(
         &self,
-        client: UnixStream,
+        client: C,
         server: tokio::net::TcpStream,
         host: &str,
         port: u16,
-    ) -> Ended {
+    ) -> Ended
+    where
+        C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    {
         let counted = |direction: Direction, n: u64| self.counted(host, port, direction, n);
         relay::relay(client, server, &self.budget, self.limits.idle, &counted).await
+    }
+}
+
+/// What `target:port` asks for, as a destination a grant could cover;
+/// `None` for what no grant names.
+fn requested(target: &Target, port: u16) -> Option<NetworkDestination> {
+    let port = Port::new(port).ok()?;
+    Some(match target {
+        Target::Name(name) => NetworkDestination::Host {
+            host: HostName::new(name).ok()?,
+            port,
+        },
+        Target::Address(address) => {
+            let prefix = if address.is_ipv4() { 32 } else { 128 };
+            NetworkDestination::AddressRange {
+                range: AddressRange::new(*address, prefix).ok()?,
+                port,
+            }
+        }
+    })
+}
+
+/// A process's end of a plain HTTP connection, what it sends searched for a
+/// stand-in: what could still be the start of one is held back, and one
+/// found ends the reading in an error before its bytes are passed on.
+struct Searched {
+    inner: UnixStream,
+    scrubber: crate::scrub::Scrubber,
+    found: Arc<std::sync::atomic::AtomicBool>,
+    pending: Vec<u8>,
+    eof: bool,
+}
+
+impl tokio::io::AsyncRead for Searched {
+    fn poll_read(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        let this = self.get_mut();
+        loop {
+            if !this.pending.is_empty() {
+                let n = this.pending.len().min(buf.remaining());
+                buf.put_slice(&this.pending[..n]);
+                this.pending.drain(..n);
+                return std::task::Poll::Ready(Ok(()));
+            }
+            if this.eof {
+                return std::task::Poll::Ready(Ok(()));
+            }
+            let mut chunk = [0u8; 8192];
+            let mut read = tokio::io::ReadBuf::new(&mut chunk);
+            std::task::ready!(std::pin::Pin::new(&mut this.inner).poll_read(cx, &mut read))?;
+            let out = if read.filled().is_empty() {
+                this.eof = true;
+                this.scrubber.finish()
+            } else {
+                this.scrubber.feed(read.filled())
+            };
+            if this.scrubber.found() {
+                this.found.store(true, Ordering::SeqCst);
+                return std::task::Poll::Ready(Err(io::Error::other(
+                    "a stand-in was sent in plain HTTP",
+                )));
+            }
+            this.pending = out;
+        }
+    }
+}
+
+impl tokio::io::AsyncWrite for Searched {
+    fn poll_write(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<io::Result<usize>> {
+        std::pin::Pin::new(&mut self.get_mut().inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        std::pin::Pin::new(&mut self.get_mut().inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        std::pin::Pin::new(&mut self.get_mut().inner).poll_shutdown(cx)
     }
 }
 
@@ -1084,7 +1476,7 @@ impl EgressSink for LedgerSink {
                     bytes_received: used.bytes_received,
                     first_at: used.first_at,
                     last_at: used.last_at,
-                    binding_id: None,
+                    binding_id: used.binding_id,
                 })
             })
             .collect();

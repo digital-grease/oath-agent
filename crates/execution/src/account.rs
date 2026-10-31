@@ -586,7 +586,7 @@ fn accounts_dir(dir: &Path) -> Result<(), AccountError> {
 
 /// Make `dir` `0700` if it is absent, and refuse it when it is a link,
 /// another user's, or writable by anyone else.
-fn private_dir(dir: &Path) -> Result<(), AccountError> {
+pub(crate) fn private_dir(dir: &Path) -> Result<(), AccountError> {
     use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _};
     match std::fs::symlink_metadata(dir) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -618,7 +618,7 @@ fn private_dir(dir: &Path) -> Result<(), AccountError> {
 
 /// The file at `path`, `None` when absent, refused when it is a link,
 /// another user's, readable by anyone else, or too large.
-fn read_private(path: &Path) -> Result<Option<String>, AccountError> {
+pub(crate) fn read_private(path: &Path) -> Result<Option<String>, AccountError> {
     use std::io::Read as _;
     use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
     let file = match std::fs::OpenOptions::new()
@@ -658,7 +658,7 @@ fn read_private(path: &Path) -> Result<Option<String>, AccountError> {
     Ok(Some(text))
 }
 
-fn open_private(path: &Path, truncate: bool) -> Result<std::fs::File, AccountError> {
+pub(crate) fn open_private(path: &Path, truncate: bool) -> Result<std::fs::File, AccountError> {
     use std::os::unix::fs::OpenOptionsExt as _;
     std::fs::OpenOptions::new()
         .create(true)
@@ -673,7 +673,7 @@ fn open_private(path: &Path, truncate: bool) -> Result<std::fs::File, AccountErr
 /// Write `bytes` to `path` whole: a `0600` temporary file beside it,
 /// flushed, then renamed over it, so a reader finds the old file or the new
 /// one and never a part.
-fn write_private(path: &Path, bytes: &[u8]) -> Result<(), AccountError> {
+pub(crate) fn write_private(path: &Path, bytes: &[u8]) -> Result<(), AccountError> {
     let dir = path
         .parent()
         .ok_or_else(|| AccountError::Unsafe(path.to_owned(), "no directory"))?;

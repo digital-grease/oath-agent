@@ -234,6 +234,7 @@ fn sync_bindings(
             status: CredentialStatus::Active,
             destinations: declaration.destinations.clone(),
             reveal: declaration.reveal,
+            injection: declaration.injection.clone(),
         };
         if existing == Some(&binding) {
             continue;

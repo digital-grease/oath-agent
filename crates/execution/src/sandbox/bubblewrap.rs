@@ -308,6 +308,14 @@ impl BubblewrapBackend {
                 push(&["--setenv".as_ref(), name.as_ref(), value.as_ref()]);
             }
         }
+        // The bundle a stand-in's sandbox trusts, named for the common
+        // tools: constants as well, and only for a process holding a
+        // stand-in.
+        if super::holds_stand_in(spec) {
+            for (name, value) in crate::egress::AUTHORITY_ENVIRONMENT {
+                push(&["--setenv".as_ref(), name.as_ref(), value.as_ref()]);
+            }
+        }
 
         let workspace = bindings.workspace_root.as_path();
         for mount in &spec.mounts {
@@ -447,6 +455,21 @@ impl BubblewrapBackend {
                 MountSource::PrivateTmpfs => push(&["--tmpfs".as_ref(), target]),
                 MountSource::Proc => push(&["--proc".as_ref(), target]),
                 MountSource::Dev => push(&["--dev".as_ref(), target]),
+                // The bundle of the system's roots and the host's authority
+                // a stand-in's process trusts, from its gateway, read-only;
+                // checked above.
+                MountSource::CertificateBundle
+                    if mount.target == crate::egress::AUTHORITY_BUNDLE_TARGET =>
+                {
+                    let Some(bundle) = bindings
+                        .egress
+                        .as_ref()
+                        .and_then(|e| e.authority_bundle.as_ref())
+                    else {
+                        return Err(unenforced("a stand-in, whose authority this host has not"));
+                    };
+                    push(&["--ro-bind".as_ref(), bundle.as_os_str(), target]);
+                }
                 // The host's own roots, at the same place, read-only
                 // whatever the spec says; only those the host keeps, checked
                 // above.
@@ -486,18 +509,21 @@ impl BubblewrapBackend {
 /// The records arrive and their enforcement in the units after it: the cgroup's
 /// limits in the second, protected paths in the fourth, a secret reference's
 /// value in the fifth, and the egress gateway and its mounts in the sixth's
-/// first half, now built ([`check_gateway`]); a reference's stand-in, which
-/// only a gateway that terminates TLS can swap, in the sixth's second half.
-/// Until then a spec naming a stand-in is refused, so a spec never says a
-/// sandbox was asked for something it could not have had.
+/// first half ([`check_gateway`]); a reference's stand-in, which only a gateway
+/// that terminates TLS can swap, in the sixth's second half, now built: a
+/// stand-in is delivered as a value is, and only to a process whose network
+/// goes through its gateway, so a spec never says a sandbox was asked for
+/// something it could not have had.
 fn refuse_unenforced(spec: &SandboxSpec) -> Result<(), SandboxRefusal> {
-    // A value is delivered; a stand-in waits for the egress gateway's
-    // termination.
     for reference in &spec.secrets {
-        if reference.form != oath_core::sandbox::SecretForm::Value {
-            return Err(unenforced(
-                "a secret reference's stand-in, which only the egress gateway's termination, \
-                 which this build has not, can swap",
+        // A stand-in is useless but through its gateway, which only a
+        // sandbox with network has.
+        if reference.form == oath_core::sandbox::SecretForm::StandIn
+            && spec.network == oath_core::sandbox::NetworkPolicy::Off
+        {
+            return Err(SandboxRefusal::new(
+                SandboxDenialReason::BackendFailed,
+                "a secret reference's stand-in, in a sandbox with no gateway to swap it",
             ));
         }
         if let Err(why) = crate::capability::process::check_variable(&reference.variable) {
@@ -523,12 +549,25 @@ fn refuse_unenforced(spec: &SandboxSpec) -> Result<(), SandboxRefusal> {
 /// gateway's socket and the forwarder's executable once each at their fixed
 /// places, and certificate roots only where the host keeps them; and it
 /// needs a gateway, which only a host that runs one binds: without one it is
-/// refused `RESTRICTION_UNAVAILABLE`, that process alone (row).
+/// refused `RESTRICTION_UNAVAILABLE`, that process alone (row). A spec whose
+/// process holds a stand-in also names, once, the bundle of the system's roots
+/// and the host's authority at its fixed place, and the variables naming it,
+/// which no other spec names; and needs the gateway's bundle bound, which a
+/// host keeping no authority cannot.
 fn check_gateway(spec: &SandboxSpec, bindings: &HostBindings) -> Result<(), SandboxRefusal> {
     use oath_core::sandbox::NetworkPolicy;
     let failed = |why: &str| SandboxRefusal::new(SandboxDenialReason::BackendFailed, why);
     let count = |source: MountSource| spec.mounts.iter().filter(|m| m.source == source).count();
     let mut environment: Vec<&str> = ENVIRONMENT.iter().map(|(name, _)| *name).collect();
+    let stand_in = super::holds_stand_in(spec);
+    let bundles = spec
+        .mounts
+        .iter()
+        .filter(|m| {
+            m.source == MountSource::CertificateBundle
+                && m.target == crate::egress::AUTHORITY_BUNDLE_TARGET
+        })
+        .count();
     match &spec.network {
         NetworkPolicy::Off => {
             if count(MountSource::EgressSocket)
@@ -571,16 +610,42 @@ fn check_gateway(spec: &SandboxSpec, bindings: &HostBindings) -> Result<(), Sand
                 .filter(|m| m.source == MountSource::CertificateBundle)
                 .any(|m| {
                     m.access != MountAccess::ReadOnly
-                        || !bindings.layout.certificates().contains(&m.target)
+                        || !(bindings.layout.certificates().contains(&m.target)
+                            || (stand_in && m.target == crate::egress::AUTHORITY_BUNDLE_TARGET))
                 })
             {
                 return Err(failed(
                     "a certificate root is not one the host keeps, or is not read-only",
                 ));
             }
+            // The host's authority is trusted by a stand-in's sandbox, once,
+            // and by no other.
+            if bundles != usize::from(stand_in) {
+                return Err(failed(
+                    "the host's authority is bundled into a sandbox holding no stand-in, or \
+                     not exactly once into one that does",
+                ));
+            }
+            if stand_in {
+                environment.extend(
+                    crate::egress::AUTHORITY_ENVIRONMENT
+                        .iter()
+                        .map(|(name, _)| *name),
+                );
+            }
             if bindings.egress.is_none() {
                 return Err(unenforced(
                     "network through an egress gateway, which this host does not run for it",
+                ));
+            }
+            if stand_in
+                && bindings
+                    .egress
+                    .as_ref()
+                    .is_none_or(|e| e.authority_bundle.is_none())
+            {
+                return Err(unenforced(
+                    "a stand-in, whose gateway this host runs without its authority",
                 ));
             }
         }
@@ -1823,12 +1888,11 @@ mod tests {
     }
 
     #[test]
-    fn a_spec_naming_a_record_this_build_does_not_enforce_is_refused() {
-        // Invariant 7: a secret reference's stand-in is a record before it is
-        // enforced, the swap being the gateway's termination, and a spec naming
-        // one is refused as RESTRICTION_UNAVAILABLE rather than launched
-        // without it. The cgroup's limits, the protected paths, a reference's
-        // value and the gateway, enforced, are not.
+    fn a_stand_in_is_delivered_only_into_a_sandbox_whose_network_goes_through_its_gateway() {
+        // Invariant 7: a stand-in is useless but through its gateway, so a spec
+        // naming one with no network is malformed, BACKEND_FAILED, whatever
+        // made it. Every other record, the cgroup's limits, the protected
+        // paths, a value and the gateway, is enforced.
         let base = derive_spec(WorkspaceAccess::Hidden, false, &bindings().layout);
         BubblewrapBackend::options(&base, &bindings()).unwrap();
         let mut secret = base.clone();
@@ -1838,7 +1902,146 @@ mod tests {
             form: oath_core::sandbox::SecretForm::StandIn,
         });
         let refusal = BubblewrapBackend::options(&secret, &bindings()).unwrap_err();
-        assert_eq!(refusal.reason, SandboxDenialReason::RestrictionUnavailable);
+        assert_eq!(refusal.reason, SandboxDenialReason::BackendFailed);
+    }
+
+    /// A gateway spec whose process holds a stand-in, as the supervisor
+    /// builds one: its references first, then the gateway.
+    fn stand_in_spec() -> SandboxSpec {
+        let mut spec = derive_spec(WorkspaceAccess::ReadWrite, false, &gateway_layout());
+        spec.secrets.push(oath_core::sandbox::SecretReference {
+            variable: "API_TOKEN".into(),
+            binding_id: oath_core::ids::CredentialBindingId::generate(),
+            form: oath_core::sandbox::SecretForm::StandIn,
+        });
+        crate::sandbox::with_gateway(
+            spec,
+            &["api.example.com:443".parse().unwrap()],
+            &gateway_layout(),
+        )
+    }
+
+    fn stand_in_bindings(bundle: bool) -> HostBindings {
+        let mut bindings = gateway_bindings(true);
+        if let Some(egress) = bindings.egress.as_mut() {
+            egress.authority_bundle = bundle
+                .then(|| PathBuf::from("/run/user/1000/oath/egress/1-2/authority-bundle.pem"));
+        }
+        bindings
+    }
+
+    #[test]
+    fn a_stand_ins_sandbox_alone_trusts_the_hosts_authority_and_names_it() {
+        // "Termination": the bundle of the system's roots and the host's
+        // authority, read-only at its fixed place, named by the five variables,
+        // in a stand-in's sandbox and no other.
+        let spec = stand_in_spec();
+        let bundles: Vec<_> = spec
+            .mounts
+            .iter()
+            .filter(|m| m.target == crate::egress::AUTHORITY_BUNDLE_TARGET)
+            .collect();
+        assert_eq!(bundles.len(), 1);
+        assert_eq!(bundles[0].source, MountSource::CertificateBundle);
+        assert_eq!(bundles[0].access, MountAccess::ReadOnly);
+        assert!(bundles[0].host_path.is_none(), "symbolic, no host path");
+        let options: Vec<String> = BubblewrapBackend::options(&spec, &stand_in_bindings(true))
+            .unwrap()
+            .into_iter()
+            .map(|o| o.to_string_lossy().into_owned())
+            .collect();
+        assert!(contains_run(
+            &options,
+            &[
+                "--ro-bind",
+                "/run/user/1000/oath/egress/1-2/authority-bundle.pem",
+                crate::egress::AUTHORITY_BUNDLE_TARGET
+            ]
+        ));
+        for (name, value) in crate::egress::AUTHORITY_ENVIRONMENT {
+            assert!(contains_run(&options, &["--setenv", name, value]), "{name}");
+        }
+        // A sandbox with network and no stand-in has neither.
+        let plain: Vec<String> =
+            BubblewrapBackend::options(&gateway_spec(), &stand_in_bindings(true))
+                .unwrap()
+                .into_iter()
+                .map(|o| o.to_string_lossy().into_owned())
+                .collect();
+        assert!(
+            !plain
+                .iter()
+                .any(|o| o == crate::egress::AUTHORITY_BUNDLE_TARGET)
+        );
+        assert!(!plain.iter().any(|o| o.contains("authority-bundle")));
+        for (name, _) in crate::egress::AUTHORITY_ENVIRONMENT {
+            assert!(!plain.iter().any(|o| o == name), "{name}");
+        }
+        // Nothing of the authority's but its certificate is bound: no
+        // option names the state directory or a key.
+        assert!(
+            !options
+                .iter()
+                .any(|o| o.contains("egress-authority") || o.ends_with(".key"))
+        );
+    }
+
+    #[test]
+    fn a_stand_ins_authority_is_refused_where_it_does_not_belong_and_required_where_it_does() {
+        // A host running the gateway without its authority cannot give a
+        // stand-in, RESTRICTION_UNAVAILABLE; a spec naming the authority's
+        // bundle without a stand-in, or a stand-in without it, or its variables
+        // wrongly, is malformed.
+        assert_eq!(
+            BubblewrapBackend::options(&stand_in_spec(), &stand_in_bindings(false))
+                .unwrap_err()
+                .reason,
+            SandboxDenialReason::RestrictionUnavailable
+        );
+        let mut malformed = Vec::new();
+        let mut forged = gateway_spec();
+        forged.mounts.push(oath_core::sandbox::SandboxMount {
+            target: crate::egress::AUTHORITY_BUNDLE_TARGET.into(),
+            source: MountSource::CertificateBundle,
+            host_path: None,
+            access: MountAccess::ReadOnly,
+        });
+        malformed.push(forged);
+        let mut unbundled = stand_in_spec();
+        unbundled
+            .mounts
+            .retain(|m| m.target != crate::egress::AUTHORITY_BUNDLE_TARGET);
+        malformed.push(unbundled);
+        let mut twice = stand_in_spec();
+        twice.mounts.push(oath_core::sandbox::SandboxMount {
+            target: crate::egress::AUTHORITY_BUNDLE_TARGET.into(),
+            source: MountSource::CertificateBundle,
+            host_path: None,
+            access: MountAccess::ReadOnly,
+        });
+        malformed.push(twice);
+        let mut writable = stand_in_spec();
+        for mount in &mut writable.mounts {
+            if mount.target == crate::egress::AUTHORITY_BUNDLE_TARGET {
+                mount.access = MountAccess::ReadWrite;
+            }
+        }
+        malformed.push(writable);
+        let mut unnamed = stand_in_spec();
+        unnamed.environment.retain(|v| v != "SSL_CERT_FILE");
+        malformed.push(unnamed);
+        let mut named_without = gateway_spec();
+        named_without.environment.push("SSL_CERT_FILE".into());
+        malformed.push(named_without);
+        for spec in malformed {
+            assert_eq!(
+                BubblewrapBackend::options(&spec, &stand_in_bindings(true))
+                    .unwrap_err()
+                    .reason,
+                SandboxDenialReason::BackendFailed,
+                "{spec:?}"
+            );
+        }
     }
 
     /// A layout with the host's certificate roots where this test says.
@@ -1860,6 +2063,7 @@ mod tests {
             egress: egress.then(|| crate::sandbox::EgressBinding {
                 socket: PathBuf::from("/run/user/1000/oath/egress/1-2/p.sock"),
                 forwarder: crate::egress::forwarder::Forwarder::installed("/usr/local/bin/oath"),
+                authority_bundle: None,
             }),
             ..bindings()
         }
@@ -2357,9 +2561,9 @@ mod tests {
 
     #[test]
     fn a_secret_references_value_is_enforced_and_its_stand_in_and_a_bad_variable_are_refused() {
-        // Delivers a value; a stand-in waits for the gateway; a variable the
-        // backend sets, a loader's or one named twice is refused whatever made
-        // the spec.
+        // A value is delivered; a stand-in only into a sandbox whose network
+        // goes through its gateway; a variable the backend sets, a loader's or
+        // one named twice is refused whatever made the spec.
         let base = derive_spec(WorkspaceAccess::Hidden, false, &bindings().layout);
         let reference = |variable: &str, form| oath_core::sandbox::SecretReference {
             variable: variable.into(),
@@ -2381,7 +2585,8 @@ mod tests {
             BubblewrapBackend::options(&stand_in, &bindings())
                 .unwrap_err()
                 .reason,
-            SandboxDenialReason::RestrictionUnavailable
+            SandboxDenialReason::BackendFailed,
+            "a stand-in with no gateway"
         );
         for variable in ["PATH", "HOME", "LD_PRELOAD", "HTTPS_PROXY", "lower", "A-B"] {
             let mut bad = base.clone();

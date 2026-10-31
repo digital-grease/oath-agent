@@ -122,9 +122,10 @@ impl SupportedCapabilities {
             "agents.message",
             // Searching and selecting from the catalog, taking up a skill,
             // invoking an executable one, and calling an MCP tool.
-            // `secrets.use` is not here: it is held by the gateway alone and
-            // checked there, so an agent that asks for it is answered
-            // unsupported whatever a policy file says.
+            // `secrets.use` is held by the gateway and, by a process for its
+            // own operation, never by an agent: an agent that asks for it for
+            // itself is answered unsupported whatever a policy file says (and
+            // below).
             "integration.catalog.read",
             "integration.skill.read",
             "integration.skill.invoke",
@@ -137,11 +138,15 @@ impl SupportedCapabilities {
             // each process.
             "secrets.reveal",
             // A process's own `network.connect`, enforced by its egress
-            // gateway, which reaches its granted destinations alone. Not
-            // `secrets.use` yet: the stand-in it authorizes is swapped only by
-            // the gateway's termination, so a process asking for it is answered
-            // unsupported until then.
+            // gateway, which reaches its granted destinations alone.
             "network.connect",
+            // A process's own `secrets.use`, the stand-in its gateway swaps for
+            // a binding's credential at the binding's destinations alone, asked
+            // at each request whether it is still in force. Held by a process
+            // for its own operation and never by an agent: one asking for
+            // itself is answered unsupported (`PROCESS_ONLY_CAPABILITIES`), as
+            // the integration gateway's own grants are the host's to issue.
+            "secrets.use",
         ])
     }
 

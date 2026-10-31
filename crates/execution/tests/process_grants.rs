@@ -114,6 +114,8 @@ impl Lab {
         destinations: Vec<oath_core::egress::NetworkDestination>,
     ) -> CredentialBinding {
         let binding = CredentialBinding {
+            injection: (!destinations.is_empty())
+                .then_some(oath_core::inference::CredentialInjection::Bearer),
             destinations,
             reveal,
             id: self.world.ids.next_id(),
@@ -1060,6 +1062,7 @@ fn only_an_active_binding_for_processes_declared_for_revealing_gives_a_value() {
                         binding: CredentialBinding {
                             destinations: Vec::new(),
                             reveal: false,
+                            injection: None,
                             id: lab.world.ids.next_id(),
                             name: "github-token".into(),
                             credential_type: CredentialType::ApiKey,
@@ -1077,6 +1080,7 @@ fn only_an_active_binding_for_processes_declared_for_revealing_gives_a_value() {
                 CredentialBinding {
                     destinations: Vec::new(),
                     reveal: false,
+                    injection: None,
                     id: lab.world.ids.next_id(),
                     name: "github-token".into(),
                     credential_type: CredentialType::ApiKey,
@@ -1097,11 +1101,18 @@ fn only_an_active_binding_for_processes_declared_for_revealing_gives_a_value() {
         Err(CapabilityError::InvalidArguments { .. })
     ));
 
+    // A stand-in's binding gives no value: since the egress gateway's
+    // second half it is asked for under `secrets.use`, and records no reveal.
     lab.record_binding(
         "stand-in-token",
         false,
         vec!["api.example.com:443".parse().unwrap()],
     );
+    let asked_before = lab
+        .events()
+        .iter()
+        .filter(|e| matches!(e.payload, DomainEvent::SecretRevealRequested(_)))
+        .count();
     let stand_in = process
         .authorize_exec(
             &lab.context(lab.operation("exec")),
@@ -1109,9 +1120,16 @@ fn only_an_active_binding_for_processes_declared_for_revealing_gives_a_value() {
         )
         .unwrap_err();
     assert!(
-        matches!(&stand_in, CapabilityError::UnsupportedOperation { detail }
-            if detail.contains("egress gateway")),
+        matches!(&stand_in, CapabilityError::ApprovalRequired { .. }),
         "{stand_in:?}"
+    );
+    assert_eq!(
+        lab.events()
+            .iter()
+            .filter(|e| matches!(e.payload, DomainEvent::SecretRevealRequested(_)))
+            .count(),
+        asked_before,
+        "a stand-in reveals nothing"
     );
 
     let binding = lab.binding();
@@ -1554,6 +1572,7 @@ fn a_process_not_granted_a_reference_never_sees_it() {
                         },
                         Secret::new(VALUE.to_owned()),
                     )],
+                    stand_ins: Vec::new(),
                 },
             }),
         )

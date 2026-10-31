@@ -130,6 +130,16 @@ hyper-util = { version = "0.1", features = ["client-legacy", "tokio", "http1", "
 # in the tree through hyper-util.
 tower-service = "0.3"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+# The egress gateway's termination of TLS for a stand-in's destinations: tokio's
+# rustls streams over `ring`, as hyper-rustls already brings them; the system's
+# roots, read as hyper-rustls's `native-tokio` already reads them; and rcgen,
+# which makes the host's certificate authority and its short-lived leaves over
+# `ring`, under MIT OR Apache-2.0, with `yasna` (MIT OR Apache-2.0) its one
+# addition to the tree. Its `pem` feature stays off: the host keeps DER and
+# writes the one PEM bundle a sandbox reads itself.
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+rustls-native-certs = "0.8"
+rcgen = { version = "0.14", default-features = false, features = ["crypto", "ring"] }
 
 # The local embedding source: a pinned sentence-embedding model run on the CPU
 # in the host process, on candle and tokenizers. candle's default features add

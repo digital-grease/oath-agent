@@ -3,11 +3,12 @@
 //!
 //! An `exec` or a `process.start` names, in `env_refs`, environment
 //! variables and the `process:<name>` bindings to put in them. A binding that
-//! declares `destinations` gives a stand-in, which only the egress gateway can
-//! swap, and is refused until the gateway is built; one declared for revealing
-//! gives the value, under `secrets.reveal`, asked of the person for each
-//! process. Only system or user configuration declares a binding, so nothing a
-//! repository holds names one into being.
+//! declares `destinations` gives a stand-in, under `secrets.use`, which only
+//! the process's egress gateway swaps for the credential, in the form the
+//! binding declares; one declared for revealing gives the value, under
+//! `secrets.reveal`, asked of the person for each process. Only system or user
+//! configuration declares a binding, so nothing a repository holds names one
+//! into being.
 //!
 //! [`ProcessSecrets`] is what the process capability asks: the binding a
 //! name refers to, recording that a value is asked for, and the value once
@@ -16,9 +17,10 @@
 
 use std::sync::Arc;
 
+use oath_core::egress::NetworkDestination;
 use oath_core::event::{DomainEvent, NewEvent, SecretRevealRequested, StreamRef};
 use oath_core::ids::CredentialBindingId;
-use oath_core::inference::{CredentialBinding, CredentialStatus};
+use oath_core::inference::{CredentialBinding, CredentialInjection, CredentialStatus};
 use oath_core::secret::{CredentialResolver, Secret};
 use oath_core::time::Clock;
 use oath_store::repository::credential;
@@ -72,6 +74,22 @@ pub trait ProcessSecrets: Send + Sync + std::fmt::Debug {
     /// [`CapabilityError::ProcessFailed`] when its material cannot be read;
     /// neither carries any material.
     fn value(&self, binding: CredentialBindingId) -> CapabilityResult<Secret>;
+
+    /// What a stand-in for `binding` stands for, read at the moment of the
+    /// launch, while it is still `ACTIVE`: the form its credential takes in
+    /// a request, the destinations it may be swapped at, and the credential,
+    /// which only the process's egress gateway is given.
+    ///
+    /// # Errors
+    ///
+    /// As [`ProcessSecrets::value`], and [`CapabilityError::InvalidArguments`]
+    /// for a binding that declares no destinations or no form, and
+    /// [`CapabilityError::ProcessFailed`] for a credential its form cannot
+    /// write into a request; none carries any material.
+    fn stand_in(
+        &self,
+        binding: CredentialBindingId,
+    ) -> CapabilityResult<(CredentialInjection, Vec<NetworkDestination>, Secret)>;
 }
 
 /// The host's answers: bindings from the store, values from the host's
@@ -110,9 +128,7 @@ impl StoredProcessSecrets {
 
     fn by_id(&self, id: CredentialBindingId) -> CapabilityResult<Option<CredentialBinding>> {
         let reader = self.db.reader()?;
-        Ok(credential::list(&reader)?
-            .into_iter()
-            .find(|binding| binding.id == id))
+        Ok(credential::get(&reader, id)?)
     }
 }
 
@@ -170,20 +186,44 @@ impl ProcessSecrets for StoredProcessSecrets {
         Ok(())
     }
 
-    fn value(&self, binding: CredentialBindingId) -> CapabilityResult<Secret> {
-        let Some(found) = self.by_id(binding)?.filter(for_processes) else {
-            return Err(CapabilityError::InvalidArguments {
-                detail: format!("credential binding {binding} is not one for processes"),
-            });
-        };
-        if found.status != CredentialStatus::Active {
+    fn stand_in(
+        &self,
+        binding: CredentialBindingId,
+    ) -> CapabilityResult<(CredentialInjection, Vec<NetworkDestination>, Secret)> {
+        let found = self.active(binding, "its stand-in was allowed")?;
+        let Some(injection) = found
+            .injection
+            .clone()
+            .filter(|_| !found.destinations.is_empty())
+        else {
             return Err(CapabilityError::InvalidArguments {
                 detail: format!(
-                    "credential binding {} was revoked after its value was allowed",
+                    "credential binding {} declares no destinations and form for a stand-in",
+                    found.name
+                ),
+            });
+        };
+        let secret = self
+            .resolver
+            .resolve(&found.name, &found.storage_ref)
+            .map_err(|error| CapabilityError::ProcessFailed {
+                detail: error.to_string(),
+            })?;
+        check_value(&found.name, &secret)?;
+        if !crate::egress::stand_in::writable(secret.expose_to_send(), &injection) {
+            return Err(CapabilityError::ProcessFailed {
+                detail: format!(
+                    "credential binding {}'s value cannot be written into a request's header as \
+                     its form says",
                     found.name
                 ),
             });
         }
+        Ok((injection, found.destinations, secret))
+    }
+
+    fn value(&self, binding: CredentialBindingId) -> CapabilityResult<Secret> {
+        let found = self.active(binding, "its value was allowed")?;
         let secret = self
             .resolver
             .resolve(&found.name, &found.storage_ref)
@@ -192,6 +232,30 @@ impl ProcessSecrets for StoredProcessSecrets {
             })?;
         check_value(&found.name, &secret)?;
         Ok(secret)
+    }
+}
+
+impl StoredProcessSecrets {
+    /// `binding`, for processes and still `ACTIVE`.
+    fn active(
+        &self,
+        binding: CredentialBindingId,
+        since: &str,
+    ) -> CapabilityResult<CredentialBinding> {
+        let Some(found) = self.by_id(binding)?.filter(for_processes) else {
+            return Err(CapabilityError::InvalidArguments {
+                detail: format!("credential binding {binding} is not one for processes"),
+            });
+        };
+        if found.status != CredentialStatus::Active {
+            return Err(CapabilityError::InvalidArguments {
+                detail: format!(
+                    "credential binding {} was revoked after {since}",
+                    found.name
+                ),
+            });
+        }
+        Ok(found)
     }
 }
 

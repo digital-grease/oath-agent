@@ -485,7 +485,8 @@ impl FromStr for NetworkDestination {
 /// it. Closed.
 ///
 /// **Provisional**: the gateway that refuses is, which may amend this list
-/// before it emits the event.
+/// before it emits the event. Its second half added `STAND_IN_REVOKED` and
+/// `SERVER_NOT_VERIFIED`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
@@ -504,8 +505,17 @@ pub enum EgressDenialReason {
     /// A limit of the process's egress was reached: connections at once, new
     /// connections a minute, or bytes either way.
     LimitReached,
-    /// A stand-in was sent somewhere other than its binding's destinations.
+    /// A stand-in was sent somewhere other than where its binding's form
+    /// puts the credential at one of its binding's destinations: another
+    /// destination, plain HTTP, a URL, a body, or another header.
     StandInElsewhere,
+    /// A stand-in was sent after its binding was revoked, or no longer
+    /// covers the destination, or after the process's `secrets.use` for it
+    /// ended: the gateway stops swapping at once.
+    StandInRevoked,
+    /// A server the gateway terminates TLS for did not present a
+    /// certificate the system's roots verify for the name asked.
+    ServerNotVerified,
 }
 
 #[cfg(test)]
