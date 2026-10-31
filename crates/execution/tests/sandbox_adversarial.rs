@@ -881,7 +881,7 @@ fn a_host_that_cannot_build_the_sandbox_runs_nothing() {
         })
         .expect("the refusal is recorded");
     assert_eq!(denial.reason, SandboxDenialReason::BackendUnavailable);
-    assert_eq!(denial.task_id, lab.world.task_id);
+    assert_eq!(denial.task_id, Some(lab.world.task_id));
 }
 
 #[test]

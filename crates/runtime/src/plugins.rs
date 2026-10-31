@@ -476,8 +476,10 @@ impl PluginHost {
                 .await;
             let began = Instant::now();
             let outcome = match launched {
-                // A new run refused before its commit recorded nothing:
-                // there is no run to mark.
+                // A new run refused before its commit has no run to mark; a
+                // refused sandbox is recorded as `sandbox.denied` on the
+                // extension's stream by the supervisor, a store's refusal
+                // nowhere.
                 Err(
                     error @ (CapabilityError::SandboxDenied { .. } | CapabilityError::Storage(_)),
                 ) if new => {

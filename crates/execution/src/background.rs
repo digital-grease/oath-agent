@@ -367,7 +367,8 @@ impl HeldProcesses {
                 (Arc::clone(&held.stderr), ArtifactKind::ProcessStderr),
             ],
         )
-        .holding(egress);
+        .holding(egress)
+        .watching(protected.clone());
         tokio::spawn(async move {
             let abandoned = abandoned;
             // Scrubbed as it arrives, so no read, report or artifact ever
@@ -412,8 +413,11 @@ impl HeldProcesses {
             // before its end.
             let abandoned = abandoned.finish_egress().await;
             abandoned.disarm();
-            record_end(&writer, clock.as_ref(), &owner, process_id, end);
+            // Its workspace walked before its end is recorded, so a host
+            // stopped meanwhile leaves it unended for the next host's
+            // recovery to walk.
             let found = last_walk(protected, &writer, clock.as_ref()).await;
+            record_end(&writer, clock.as_ref(), &owner, process_id, end);
             lock(&held.protected_paths).extend(found);
             let _ = ended_tx.send(Some(Ending {
                 status,
@@ -692,7 +696,8 @@ pub(crate) fn supervise_channel(adoption: Adoption) -> Channelled {
         owner,
         process_id,
         vec![(Arc::clone(&stderr), ArtifactKind::ProcessStderr)],
-    );
+    )
+    .watching(protected.clone());
     tokio::spawn(async move {
         let abandoned = abandoned;
         let err = tokio::spawn(drain(err_pipe, Arc::clone(&stderr), scrubber));
@@ -728,9 +733,10 @@ pub(crate) fn supervise_channel(adoption: Adoption) -> Channelled {
             stderr_artifact_id,
         };
         abandoned.disarm();
-        record_end(&writer, clock.as_ref(), &owner, process_id, end);
-        // Told at its session's next root turn.
+        // Told at its session's next root turn, and walked before its end is
+        // recorded, as a held process is.
         let _ = last_walk(protected, &writer, clock.as_ref()).await;
+        record_end(&writer, clock.as_ref(), &owner, process_id, end);
         let _ = ended_tx.send(Some(Ending {
             status,
             exit_code,
@@ -819,6 +825,125 @@ pub fn recover_processes(
         }
     }
     Ok(lost)
+}
+
+/// Walk, for a host's recovery, the workspace of each process in `lost`,
+/// those a stopped host left unended and recovery has just ended `LOST`,
+/// and quarantine every `.git` and `.oath` its launch did not bind. A process's
+/// end is recorded only once its workspace was walked again, so a host that
+/// stopped before that walk, killed while the process ran or during the walk
+/// itself, left it unended; nothing else would ever walk for it, and a hook it
+/// planted would run on the host the next time the person typed a git command
+/// there.
+///
+/// Only a process whose recorded spec mounted a root's folder writable is
+/// walked, judged by the places its spec bound read-only
+/// ([`crate::protected::recover`]): a view's `.git` never leaves its view,
+/// since no change set carries one, and a read-only or hidden workspace had
+/// nothing created in it. Each walk that finds anything records
+/// `workspace.protected_path.attempted`, on the process's operation's stream
+/// or its task's, caused by `cause`, so the session's next root turn is told.
+/// Run after the sandboxes a dead host left were ended, so nothing is still
+/// writing. Returns how many walks found anything.
+///
+/// # Errors
+///
+/// Returns the store's error if the records cannot be read; a workspace
+/// that cannot be walked is logged and skipped.
+pub fn recover_protected_paths(
+    db: &Database,
+    writer: &EventWriter,
+    clock: &dyn Clock,
+    cause: &DeferredCause,
+    lost: &[ProcessId],
+    quarantine: &crate::protected::Quarantine,
+) -> StoreResult<usize> {
+    use oath_core::sandbox::{MountAccess, MountSource};
+    use oath_store::repository::{
+        sandbox as sandbox_repo, session as session_repo, task as task_repo, workspace,
+    };
+    let workspace_target = crate::sandbox::WORKSPACE_TARGET;
+    let mut walked_any = 0;
+    for &process_id in lost {
+        let reader = db.reader()?;
+        let Some(process) = process_repo::get(&reader, process_id)? else {
+            continue;
+        };
+        let (Some(task_id), Some(agent_id), Some(workspace_id)) = (
+            process.task_id,
+            process.owner_agent_id,
+            process.workspace_id,
+        ) else {
+            continue;
+        };
+        let Some(root) = workspace::get(&reader, workspace_id)?.and_then(|w| w.host_path) else {
+            continue;
+        };
+        let Some(sandbox) = sandbox_repo::get(&reader, process.sandbox_id)? else {
+            continue;
+        };
+        let writable = sandbox.spec.mounts.iter().any(|mount| {
+            mount.source == MountSource::Workspace
+                && mount.target == workspace_target
+                && mount.access == MountAccess::ReadWrite
+        });
+        if !writable {
+            continue;
+        }
+        let prefix = format!("{workspace_target}/");
+        let bound: Vec<String> = sandbox
+            .spec
+            .mounts
+            .iter()
+            .filter(|mount| mount.source == MountSource::ProtectedPath)
+            .filter_map(|mount| mount.target.strip_prefix(&prefix).map(str::to_owned))
+            .collect();
+        let Some(task) = task_repo::get(&reader, task_id)? else {
+            continue;
+        };
+        let principal = session_repo::get(&reader, task.session_id)?.map(|s| s.principal_id);
+        drop(reader);
+        let walked =
+            crate::protected::recover(std::path::Path::new(&root), &bound, process_id, quarantine);
+        if walked.is_empty() {
+            continue;
+        }
+        walked_any += 1;
+        tracing::warn!(process = %process_id, found = walked.found.len(),
+            "a process a stopped host left unwalked had created protected paths; set aside");
+        let stream = match process.operation_id {
+            Some(operation) => StreamRef::operation(operation),
+            None => StreamRef::task(task_id),
+        };
+        let mut event = NewEvent::builder(
+            stream,
+            clock.now(),
+            DomainEvent::ProtectedPathAttempt(
+                ProtectedPathAttempt::new(
+                    process_id,
+                    workspace_id,
+                    process.operation_id,
+                    &walked.found,
+                )
+                .with_modes_restored(&walked.restored),
+            ),
+        );
+        if let Some(principal) = principal {
+            event = event.principal(principal);
+        }
+        let event = event
+            .session(task.session_id)
+            .task(task_id)
+            .agent(agent_id)
+            .workspace(workspace_id);
+        let event = match cause.id()? {
+            Some(cause) => event.caused_by(cause),
+            None => event,
+        }
+        .build();
+        writer.commit(event, Vec::new())?;
+    }
+    Ok(walked_any)
 }
 
 /// Walk a process's workspace once more at its end, quarantining what it
@@ -1047,6 +1172,9 @@ struct Abandoned {
 struct AbandonedEnd {
     /// The process's egress gateway, ended and recorded before its end.
     egress: Option<crate::egress::EgressGateway>,
+    /// Its writable workspace's protected paths, walked once more before
+    /// its end is recorded.
+    protected: Option<Arc<ProtectedWatch>>,
     writer: Arc<EventWriter>,
     clock: Arc<dyn Clock>,
     artifacts: Arc<dyn ArtifactStore>,
@@ -1067,6 +1195,7 @@ impl Abandoned {
         Self {
             armed: Some(AbandonedEnd {
                 egress: None,
+                protected: None,
                 writer: Arc::clone(writer),
                 clock: Arc::clone(clock),
                 artifacts: Arc::clone(artifacts),
@@ -1082,6 +1211,15 @@ impl Abandoned {
     fn holding(mut self, egress: Option<crate::egress::EgressGateway>) -> Self {
         if let Some(end) = self.armed.as_mut() {
             end.egress = egress;
+        }
+        self
+    }
+
+    /// The same, walking the process's workspace once more before its end
+    /// is recorded however the task ends, as the task itself does.
+    fn watching(mut self, protected: Option<Arc<ProtectedWatch>>) -> Self {
+        if let Some(end) = self.armed.as_mut() {
+            end.protected = protected;
         }
         self
     }
@@ -1120,6 +1258,19 @@ impl Drop for Abandoned {
             process_id = %end.process_id,
             "a process's supervisor was dropped; recording it ended"
         );
+        // Its workspace walked before its end is recorded, as the task does:
+        // its sandbox is being ended by its own drop, so what the walk finds
+        // is what the process left.
+        if let Some(watch) = end.protected.take() {
+            let walked = watch.check(true);
+            record_attempt(
+                &end.writer,
+                end.clock.as_ref(),
+                watch.context(),
+                watch.process_id(),
+                &walked,
+            );
+        }
         record_end(
             &end.writer,
             end.clock.as_ref(),

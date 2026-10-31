@@ -53,6 +53,7 @@ mod process_secrets;
 mod python_execution;
 mod remote_delegation;
 mod root_grants;
+mod sandbox_completion_acceptance;
 mod sandbox_reach;
 mod sdk_acceptance;
 mod sdk_host;

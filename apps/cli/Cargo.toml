@@ -54,6 +54,9 @@ toml = { workspace = true }
 tracing = { workspace = true }
 
 [dev-dependencies]
+# A secret's base64 form, looked for in every record (the sandbox completion
+# acceptance).
+base64 = { workspace = true }
 # A store left as an older build would have left it, written beneath the
 # repositories, which write only as this build does.
 rusqlite = { workspace = true }

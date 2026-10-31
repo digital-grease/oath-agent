@@ -3957,3 +3957,351 @@ fn a_host_killed_while_its_sandbox_is_built_leaves_nothing_running_once_another_
     );
     ALONE.set(false);
 }
+
+// ── A process's grants, its gateway and its walk afterwards ────────────────
+
+/// Declare, in `lab`'s user configuration, a credential for processes that
+/// a stand-in carries to `example.com:443` as a bearer token, read from
+/// the environment the lab's host is given.
+fn with_a_process_credential(lab: &Lab) {
+    let config = lab.dir.path().join("config/oath");
+    std::fs::write(
+        config.join("credentials.toml"),
+        "schema_version = 1\n[credentials.api]\nprocess = true\n\
+         destinations = [\"example.com:443\"]\ninject = \"bearer\"\n\
+         environment = \"TRACKER_TOKEN\"\n",
+    )
+    .unwrap();
+}
+
+/// Every grant minted for a process, by its issuing event, with its status
+/// now.
+fn process_grants(lab: &Lab) -> Vec<oath_core::capability::CapabilityGrant> {
+    let reader = lab.db().reader().unwrap();
+    lab.events()
+        .iter()
+        .filter_map(|event| match &event.payload {
+            DomainEvent::CapabilityGrantIssued(issued)
+                if matches!(
+                    issued.subject,
+                    oath_core::capability::GrantSubject::Process(_)
+                ) =>
+            {
+                Some(issued.grant_id)
+            }
+            _ => None,
+        })
+        .map(|id| {
+            oath_store::repository::grant::get(&reader, id)
+                .unwrap()
+                .unwrap()
+        })
+        .collect()
+}
+
+/// Run the turns of `session` over `turns` with `failpoint` set, answering
+/// each question the call raises once, as the person would, until the
+/// point is reached; the process then ended as a killed one does. The first
+/// call is the one asked about, which a resume continues before the model
+/// is called again, so each resume's model answers from the second turn on.
+fn answering_until(lab: &Lab, session: SessionId, turns: &[Value], failpoint: &str) {
+    let name = failpoint.split(['#', '=']).next().unwrap();
+    let mut verb = "prompt";
+    let mut turns = turns;
+    for _ in 0..6 {
+        let arguments = lab.turn_arguments(verb, session, turns);
+        let arguments: Vec<&str> = arguments.iter().map(String::as_str).collect();
+        let output = lab.oath(&arguments, Some(failpoint));
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        if stderr.contains(&format!("failpoint {name} reached; aborting")) {
+            assert_eq!(output.status.signal(), Some(6), "{:?}", output.status);
+            return;
+        }
+        let pending =
+            oath_store::repository::approval::list_pending(&lab.db().reader().unwrap()).unwrap();
+        assert!(
+            !pending.is_empty(),
+            "neither the point nor a question:\nstdout: {}\nstderr: {stderr}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+        lab.allow_once();
+        if verb == "prompt" {
+            turns = &turns[1..];
+        }
+        verb = "resume";
+    }
+    panic!("{failpoint} was never reached");
+}
+
+// A process's grant, minted when its call is authorized and held for its
+// operation, is ended by the sweep once its operation is settled and its
+// process has ended or was never registered. A host killed after the grant was
+// minted and before the process was launched, before the call started (nothing
+// registered) or once it was dispatched (its process registered and never
+// launched), leaves a grant no process will ever use: the next host's start
+// ends it, a registered process is lost, and the command never ran.
+#[test]
+fn a_host_killed_between_minting_a_process_grant_and_its_launch_leaves_no_grant_standing() {
+    use oath_core::capability::GrantStatus;
+    for failpoint in ["turn.operation_authorized", "turn.operation_dispatched"] {
+        let lab = Lab::new();
+        let session = lab.session();
+        let exec = call(
+            "exec",
+            json!({ "argv": ["/bin/sh", "-c", "echo ran > sent"], "timeout_ms": 10_000,
+                    "grants": [{ "capability": "network.connect",
+                                 "destinations": ["example.com:443"] }] }),
+        );
+        answering_until(&lab, session, &[exec, answer("done")], failpoint);
+        let minted = process_grants(&lab);
+        assert!(
+            !minted.is_empty(),
+            "{failpoint}: the process's grant was minted"
+        );
+        assert!(
+            minted.iter().all(|g| g.status == GrantStatus::Active),
+            "{failpoint}: standing until the next start: {minted:?}"
+        );
+        let operation = lab.operation("exec");
+        let registered = oath_store::repository::process::list_for_operation(
+            &lab.db().reader().unwrap(),
+            operation.id,
+        )
+        .unwrap();
+        // Authorized and not started, nothing is registered; dispatched, the
+        // supervisor has registered the process, which marks the dispatch,
+        // and launched nothing.
+        assert_eq!(
+            registered.len(),
+            usize::from(failpoint == "turn.operation_dispatched"),
+            "{failpoint}: {registered:?}"
+        );
+
+        lab.start_a_host();
+        for process in oath_store::repository::process::list_for_operation(
+            &lab.db().reader().unwrap(),
+            operation.id,
+        )
+        .unwrap()
+        {
+            assert_eq!(
+                process.status,
+                oath_core::process::ProcessStatus::Lost,
+                "{failpoint}"
+            );
+        }
+        let settled = lab.operation("exec").status;
+        assert!(
+            matches!(
+                settled,
+                OperationStatus::Cancelled | OperationStatus::Unknown
+            ),
+            "{failpoint}: {settled:?}"
+        );
+        for grant in process_grants(&lab) {
+            assert_ne!(
+                grant.status,
+                GrantStatus::Active,
+                "{failpoint}: the sweep ended it: {grant:?}"
+            );
+        }
+        assert!(!sent(&lab), "{failpoint}: the command never ran");
+    }
+}
+
+/// The directories of egress gateway sockets in `lab`'s runtime directory,
+/// one per host that ran a gateway, each with what it holds.
+fn gateway_directories(lab: &Lab) -> Vec<(String, Vec<String>)> {
+    std::fs::read_dir(lab.dir.path().join("run/oath/egress"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|entry| {
+            let held = std::fs::read_dir(entry.path())
+                .into_iter()
+                .flatten()
+                .flatten()
+                .map(|f| f.file_name().to_string_lossy().into_owned())
+                .collect();
+            (entry.file_name().to_string_lossy().into_owned(), held)
+        })
+        .collect()
+}
+
+/// The `workspace.protected_path.attempted` events recorded, each with the
+/// event that caused it.
+fn attempts(lab: &Lab) -> Vec<(oath_core::event::ProtectedPathAttempt, EventEnvelope)> {
+    let events = lab.events();
+    events
+        .iter()
+        .filter_map(|event| match &event.payload {
+            DomainEvent::ProtectedPathAttempt(attempt) => {
+                let cause = events
+                    .iter()
+                    .find(|e| Some(e.id) == event.causation_id)
+                    .cloned()?;
+                Some((attempt.clone(), cause))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// A command that plants `sub/.git` with a hook that would run on the host
+/// the next time the person typed `git status` in `sub`.
+const PLANT: &str =
+    "mkdir -p sub/.git && printf '[core]\\n\\tfsmonitor = touch /tmp/pwned\\n' > sub/.git/config";
+
+/// What recovery did for a process its killed host never walked: `sub/.git`
+/// moved whole into the data directory's quarantine under the process,
+/// recorded once, caused by the recovery, and the process ended lost.
+fn quarantined_by_recovery(lab: &Lab, operation: &Operation) {
+    assert!(!lab.repo().join("sub/.git").exists(), "set aside");
+    let processes = oath_store::repository::process::list_for_operation(
+        &lab.db().reader().unwrap(),
+        operation.id,
+    )
+    .unwrap();
+    assert_eq!(processes.len(), 1, "{processes:?}");
+    let process = &processes[0];
+    assert_eq!(process.status, oath_core::process::ProcessStatus::Lost);
+    let kept = lab
+        .data()
+        .join("quarantine")
+        .join(process.id.to_string())
+        .join("1/sub/.git/config");
+    assert!(
+        std::fs::read_to_string(&kept)
+            .unwrap_or_else(|e| panic!("{}: {e}", kept.display()))
+            .contains("fsmonitor"),
+        "kept whole"
+    );
+    let attempts = attempts(lab);
+    assert_eq!(attempts.len(), 1, "recorded once");
+    let (attempt, cause) = &attempts[0];
+    assert_eq!(attempt.process_id, process.id);
+    assert_eq!(attempt.operation_id, Some(operation.id));
+    assert_eq!(attempt.paths.len(), 1, "{attempt:?}");
+    assert_eq!(attempt.paths[0].path, "sub/.git");
+    assert_eq!(
+        attempt.paths[0].outcome,
+        oath_core::sandbox::QuarantineOutcome::Moved
+    );
+    assert_eq!(
+        cause.event_type.as_str(),
+        "recovery.started",
+        "the next host's recovery set it aside"
+    );
+}
+
+// A host killed while its egress gateway serves a process holding a stand-in,
+// the process having planted a `.git`, leaves its gateway's socket directory,
+// with its socket and the authority's bundle, until the next host's start,
+// which removes it; nothing of the sandbox runs after that start, the process
+// is lost and its call unknown, and the `.git` it planted, which no walk at its
+// end ever saw, is set aside by the recovery and recorded.
+#[test]
+fn a_host_killed_while_its_gateway_serves_leaves_no_socket_and_no_planted_git_once_another_starts()
+{
+    let lab = Lab::new();
+    with_a_process_credential(&lab);
+    let session = lab.session();
+    let mark = lab.dir.path().display().to_string();
+    let connect = "import socket; s = socket.create_connection(('127.0.0.1', 3128)); \
+                   s.sendall(b'CONNECT example.com:443 HTTP/1.1\\r\\nHost: example.com:443\\r\\n\\r\\n'); \
+                   s.recv(64)";
+    let command = format!("{PLANT} && /usr/bin/python3 -c \"{connect}\" # {mark}");
+    let exec = call(
+        "exec",
+        json!({ "argv": ["/bin/sh", "-c", command], "timeout_ms": 60_000,
+                "env_refs": { "API_TOKEN": "api" } }),
+    );
+    answering_until(
+        &lab,
+        session,
+        &[exec, answer("done")],
+        "egress.connection_admitted",
+    );
+    let operation = lab.operation("exec");
+    let left = gateway_directories(&lab);
+    assert_eq!(
+        left.len(),
+        1,
+        "the killed host's gateway directory: {left:?}"
+    );
+    let (host, held) = &left[0];
+    assert!(
+        held.iter().any(|f| f.ends_with(".sock")),
+        "its socket: {held:?}"
+    );
+    assert!(
+        held.iter().any(|f| f == "authority-bundle.pem"),
+        "the stand-in's bundle: {held:?}"
+    );
+    assert!(lab.repo().join("sub/.git/config").exists(), "planted");
+
+    lab.start_a_host();
+    assert!(
+        gateway_directories(&lab).is_empty(),
+        "the dead host's directory is removed, socket and bundle with it"
+    );
+    assert!(
+        within_twenty_seconds(|| !anything_carries(&mark)),
+        "nothing of the sandbox runs once another host has started"
+    );
+    assert!(
+        !hosts_slice()
+            .join(format!("oath-host-{host}.scope"))
+            .exists(),
+        "the dead host's scope is gone"
+    );
+    assert_eq!(lab.operation("exec").status, OperationStatus::Unknown);
+    quarantined_by_recovery(&lab, &operation);
+}
+
+// Item 5: a process's end is recorded only once its workspace has been walked
+// again, so a host killed during that walk, with a `.git` the process planted
+// found and not yet moved, leaves the process unended. The next host's recovery
+// ends it lost and walks its workspace, judging by what its recorded spec
+// bound, and sets the planted `.git` aside, recorded and caused by the
+// recovery, where before nothing ever would have and the hook would have run
+// the next time the person typed a git command there.
+#[test]
+fn a_host_killed_during_the_walk_after_a_process_leaves_its_planted_git_to_the_next_start() {
+    let lab = Lab::new();
+    let session = lab.session();
+    lab.prompt(
+        session,
+        &[
+            call(
+                "exec",
+                json!({ "argv": ["/bin/sh", "-c", PLANT], "timeout_ms": 10_000 }),
+            ),
+            answer("done"),
+        ],
+        Some("protected.quarantining"),
+    );
+    let operation = lab.operation("exec");
+    assert!(
+        lab.repo().join("sub/.git/config").exists(),
+        "found, not yet moved"
+    );
+    let processes = oath_store::repository::process::list_for_operation(
+        &lab.db().reader().unwrap(),
+        operation.id,
+    )
+    .unwrap();
+    assert_eq!(
+        processes[0].status,
+        oath_core::process::ProcessStatus::Running,
+        "its end is not recorded before its walk"
+    );
+    assert!(attempts(&lab).is_empty());
+
+    lab.start_a_host();
+    assert_eq!(lab.operation("exec").status, OperationStatus::Unknown);
+    quarantined_by_recovery(&lab, &operation);
+    // A second start finds nothing more to do.
+    lab.start_a_host();
+    assert_eq!(attempts(&lab).len(), 1);
+}

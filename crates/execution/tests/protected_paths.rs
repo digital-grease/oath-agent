@@ -748,6 +748,81 @@ fn a_background_processs_protected_paths_are_set_aside_at_a_turns_end_and_at_its
         );
     });
     assert_eq!(lab.attempts().len(), 2, "one event per walk that found any");
+    // Its end is recorded only once its workspace was walked at its end, so a
+    // host stopped during that walk leaves it for recovery.
+    let events = lab.events();
+    let last_attempt = events
+        .iter()
+        .rposition(|e| matches!(e.payload, DomainEvent::ProtectedPathAttempt(_)))
+        .unwrap();
+    let ended = events
+        .iter()
+        .position(|e| matches!(e.payload, DomainEvent::ProcessEnded(_)))
+        .unwrap();
+    assert!(last_attempt < ended, "walked before its end was recorded");
+}
+
+// A host that stops without supervising a running process's end, its
+// supervisor's task dropped as a stopping host drops it, walks the process's
+// workspace before it records the end, so a `.git` the process planted is set
+// aside and recorded as its own end would have set it aside, rather than left
+// for nobody.
+#[test]
+fn a_dropped_supervisor_walks_its_process_workspace_before_recording_its_end() {
+    let lab = Lab::new();
+    let supervisor = lab.supervisor();
+    let process = lab.process_over(Arc::clone(&supervisor));
+    let context = lab.context();
+    let rt = runtime();
+    let process_id = rt.block_on(async {
+        let authorization = process
+            .authorize_start(&context, &Default::default())
+            .unwrap();
+        let started = process
+            .start_authorized(
+                authorization,
+                &StartRequest {
+                    elevation: Default::default(),
+                    argv: vec![
+                        "/bin/sh".into(),
+                        "-c".into(),
+                        "mkdir -p /workspace/planted/.git; touch /workspace/ready; \
+                         exec sleep 1717.41"
+                            .into(),
+                    ],
+                    cwd: None,
+                },
+                &mut Unjournaled,
+            )
+            .await
+            .unwrap();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+        while !lab.workspace.join("ready").exists() {
+            assert!(tokio::time::Instant::now() < deadline, "never started");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        started.process_id
+    });
+    // The host stops: its runtime, and every supervisor's task on it, is
+    // dropped with the process still running.
+    drop(rt);
+
+    assert!(!lab.workspace.join("planted/.git").exists(), "set aside");
+    assert!(lab.quarantined(process_id, 1, "planted/.git").is_dir());
+    let attempts = lab.attempts();
+    assert_eq!(attempts.len(), 1, "{attempts:?}");
+    assert_eq!(attempts[0].process_id, process_id);
+    let ended = oath_store::repository::process::get(&lab.world.db.reader().unwrap(), process_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(ended.status, oath_core::process::ProcessStatus::Cancelled);
+    let events = lab.events();
+    let at = |found: &dyn Fn(&DomainEvent) -> bool| events.iter().position(|e| found(&e.payload));
+    assert!(
+        at(&|p| matches!(p, DomainEvent::ProtectedPathAttempt(_)))
+            < at(&|p| matches!(p, DomainEvent::ProcessEnded(e) if e.process_id == process_id)),
+        "walked before its end was recorded"
+    );
 }
 
 // The file tools write a classified path only under

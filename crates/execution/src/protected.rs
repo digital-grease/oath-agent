@@ -59,6 +59,14 @@
 //! through a handle that follows no link, and records each directory so
 //! changed; one whose mode cannot be given back is set aside whole
 //! (**Provisional**).
+//!
+//! # A host that stopped first
+//!
+//! A process's end is recorded only once its workspace has been walked
+//! again, so a host that stops before that walk, killed while the process
+//! ran or during the walk itself, leaves the process unended. The next
+//! host's recovery ends it `LOST` and walks its workspace with
+//! [`recover`], judging by what its recorded spec bound.
 
 use std::ffi::{OsStr, OsString};
 use std::os::fd::{AsFd, OwnedFd};
@@ -293,7 +301,7 @@ impl Protection {
         Rules {
             globs: self.classified.globs(),
             broker: self.broker.clone(),
-            context: *context,
+            context: Some(*context),
         }
     }
 }
@@ -307,28 +315,28 @@ pub fn protected_path_write() -> Capability {
 }
 
 /// What one walk judges by: the globs, and whose grants say what is
-/// writable.
+/// writable. A recovery's walk has neither, and no agent to ask for.
 #[derive(Debug, Clone)]
 struct Rules {
     globs: Arc<Vec<String>>,
     broker: Option<Arc<dyn CapabilityBroker>>,
-    context: CapabilityContext,
+    context: Option<CapabilityContext>,
 }
 
 impl Rules {
     fn granted(&self, relative: &str) -> bool {
-        let Some(broker) = &self.broker else {
+        let (Some(broker), Some(context)) = (&self.broker, &self.context) else {
             return false;
         };
-        let Some(scope) = ResourceScope::workspace_path(self.context.workspace_id, relative) else {
+        let Some(scope) = ResourceScope::workspace_path(context.workspace_id, relative) else {
             return false;
         };
         broker.holds(&CapabilityRequest {
-            principal_id: self.context.principal_id,
-            agent_id: self.context.agent_id,
-            task_id: self.context.task_id,
-            session_id: Some(self.context.session_id),
-            workspace_id: Some(self.context.workspace_id),
+            principal_id: context.principal_id,
+            agent_id: context.agent_id,
+            task_id: context.task_id,
+            session_id: Some(context.session_id),
+            workspace_id: Some(context.workspace_id),
             capability: protected_path_write(),
             resource_scope: scope,
             operation: None,
@@ -669,14 +677,35 @@ fn shown(components: &[OsString]) -> String {
 pub struct ProtectedLaunch {
     root: PathBuf,
     rules: Rules,
-    bound: Vec<FoundPath>,
+    bound: Vec<Bound>,
+}
+
+/// One path a launch bound read-only: its place, what made it protected,
+/// and which file it was, when that is known. A launch rebuilt from its
+/// recorded spec knows the place alone.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Bound {
+    relative: String,
+    kind: Option<ProtectedPathKind>,
+    identity: Option<(u64, u64)>,
+}
+
+impl Bound {
+    /// Whether `found` is this bound path still: at its place, and, when
+    /// its file is known, the same file.
+    fn is(&self, found: &FoundPath) -> bool {
+        self.relative == found.relative
+            && self
+                .identity
+                .is_none_or(|identity| identity == found.identity)
+    }
 }
 
 impl ProtectedLaunch {
     /// The paths to bind read-only, relative to the workspace's root.
     #[must_use]
     pub fn bound(&self) -> Vec<&str> {
-        self.bound.iter().map(|f| f.relative.as_str()).collect()
+        self.bound.iter().map(|b| b.relative.as_str()).collect()
     }
 }
 
@@ -709,7 +738,14 @@ pub fn launch_walk(
     Ok(ProtectedLaunch {
         root: root.to_path_buf(),
         rules,
-        bound,
+        bound: bound
+            .into_iter()
+            .map(|found| Bound {
+                relative: found.relative,
+                kind: Some(found.kind),
+                identity: Some(found.identity),
+            })
+            .collect(),
     })
 }
 
@@ -813,44 +849,110 @@ impl ProtectedWatch {
             self.finished
                 .store(true, std::sync::atomic::Ordering::Release);
         }
-        let Found { paths, restored } = match walk(&self.launch.root, &self.launch.rules, false) {
-            Ok(found) => found,
-            Err(refusal) => {
-                tracing::warn!(process = %self.process_id, %refusal,
-                    "a process's workspace could not be walked for protected paths");
-                return Walked::default();
-            }
-        };
-        let created: Vec<FoundPath> = paths
-            .into_iter()
-            .filter(|f| {
-                !self
-                    .launch
-                    .bound
-                    .iter()
-                    .any(|b| b.relative == f.relative && b.identity == f.identity)
-            })
-            .collect();
-        if created.is_empty() {
-            return Walked {
-                found: Vec::new(),
-                restored,
-            };
-        }
-        *walks += 1;
-        let mut restored = restored;
-        let found = quarantine_all(
-            &self.launch.root,
-            &created,
-            self.process_id,
-            *walks,
-            &self.quarantine,
-            &mut restored,
-        );
-        restored.sort();
-        restored.dedup();
-        Walked { found, restored }
+        walk_again(&self.launch, self.process_id, &self.quarantine, || {
+            *walks += 1;
+            *walks
+        })
     }
+}
+
+/// Walk `launch`'s workspace again and quarantine every protected path that
+/// is not one it bound, numbering the walk by `number` only when there is
+/// something to move.
+fn walk_again(
+    launch: &ProtectedLaunch,
+    process_id: ProcessId,
+    quarantine: &Quarantine,
+    number: impl FnOnce() -> u32,
+) -> Walked {
+    let Found { paths, restored } = match walk(&launch.root, &launch.rules, false) {
+        Ok(found) => found,
+        Err(refusal) => {
+            tracing::warn!(process = %process_id, %refusal,
+                "a process's workspace could not be walked for protected paths");
+            return Walked::default();
+        }
+    };
+    let created: Vec<FoundPath> = paths
+        .into_iter()
+        .filter(|f| !launch.bound.iter().any(|b| b.is(f)))
+        .collect();
+    if created.is_empty() {
+        return Walked {
+            found: Vec::new(),
+            restored,
+        };
+    }
+    // The fault matrix's host killed during a walk afterwards: something
+    // found, nothing yet moved.
+    oath_core::failpoint!("protected.quarantining");
+    let mut restored = restored;
+    let found = quarantine_all(
+        &launch.root,
+        &created,
+        process_id,
+        number(),
+        quarantine,
+        &mut restored,
+    );
+    restored.sort();
+    restored.dedup();
+    Walked { found, restored }
+}
+
+/// Walk, for a host's recovery, the workspace at `root` of a process whose
+/// host stopped before walking it at the process's end, and quarantine
+/// every `.git` and `.oath` at any depth that is not at a place `bound`
+/// names, the paths its recorded spec bound read-only, relative to the
+/// workspace's root.
+///
+/// Judged by place alone, since a spec records no file's identity, and by
+/// the fixed two alone, since a classified path is a policy's and recovery
+/// reads none (**Provisional**). The process has ended: its sandbox was
+/// ended first by the recovery's sweep. The walk's number in the quarantine
+/// follows any its process's earlier walks made. Returns what was found and
+/// what became of each, as [`ProtectedWatch::check`] does; empty when the
+/// workspace cannot be read, which is logged.
+#[must_use]
+pub fn recover(
+    root: &Path,
+    bound: &[String],
+    process_id: ProcessId,
+    quarantine: &Quarantine,
+) -> Walked {
+    let launch = ProtectedLaunch {
+        root: root.to_path_buf(),
+        rules: Rules {
+            globs: Arc::new(Vec::new()),
+            broker: None,
+            context: None,
+        },
+        bound: bound
+            .iter()
+            .map(|relative| Bound {
+                relative: relative.clone(),
+                kind: None,
+                identity: None,
+            })
+            .collect(),
+    };
+    walk_again(&launch, process_id, quarantine, || {
+        quarantine
+            .process_dir(process_id)
+            .map_or(1, |dir| next_walk(&dir))
+    })
+}
+
+/// The number after the highest walk already in a process's quarantine
+/// directory, 1 when there is none.
+fn next_walk(process_dir: &Path) -> u32 {
+    std::fs::read_dir(process_dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|entry| entry.file_name().to_str()?.parse::<u32>().ok())
+        .max()
+        .map_or(1, |highest| highest.saturating_add(1))
 }
 
 /// What one walk afterwards did.
@@ -1192,7 +1294,7 @@ mod tests {
             launch
                 .bound
                 .iter()
-                .all(|f| f.kind == ProtectedPathKind::PolicyConfiguration)
+                .all(|f| f.kind == Some(ProtectedPathKind::PolicyConfiguration))
         );
     }
 
@@ -1359,6 +1461,79 @@ mod tests {
         assert!(watch.check(true).is_empty());
         std::fs::create_dir_all(root.path().join("late/.git")).unwrap();
         assert!(watch.check(false).is_empty(), "no walk after the last");
+    }
+
+    // A host that stopped before walking a process's workspace leaves the walk
+    // to the next host's recovery, which judges by the places the recorded spec
+    // bound: a `.git` and a `.oath` created anywhere else are quarantined, one
+    // at a bound place is left, a classified path is not judged (recovery reads
+    // no policy), and the walk takes the number after the process's earlier
+    // walks.
+    #[test]
+    fn a_recovery_walk_quarantines_what_was_not_bound_and_numbers_after_earlier_walks() {
+        let root = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let quarantine = Quarantine::in_data_dir(data.path());
+        let process = ProcessId::generate();
+        std::fs::create_dir_all(root.path().join("kept/.git")).unwrap();
+        std::fs::create_dir_all(root.path().join("planted/.git")).unwrap();
+        std::fs::write(
+            root.path().join("planted/.git/config"),
+            "[core]\n\tfsmonitor = touch /tmp/pwned\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(root.path().join("deep/er/.oath/policies")).unwrap();
+        std::fs::write(root.path().join("secrets.env"), "x").unwrap();
+        std::fs::create_dir_all(quarantine.process_dir(process).unwrap().join("2")).unwrap();
+
+        let walked = recover(root.path(), &["kept/.git".to_owned()], process, &quarantine);
+        let mut found = walked.found.clone();
+        found.sort_by(|a, b| a.path.cmp(&b.path));
+        assert_eq!(
+            found,
+            [
+                ProtectedPathFound {
+                    path: "deep/er/.oath".into(),
+                    kind: ProtectedPathKind::PolicyConfiguration,
+                    outcome: QuarantineOutcome::Moved,
+                },
+                ProtectedPathFound {
+                    path: "planted/.git".into(),
+                    kind: ProtectedPathKind::Git,
+                    outcome: QuarantineOutcome::Moved,
+                },
+            ]
+        );
+        assert!(root.path().join("kept/.git").is_dir(), "a bound place left");
+        assert!(
+            root.path().join("secrets.env").is_file(),
+            "nothing classified"
+        );
+        assert!(!root.path().join("planted/.git").exists());
+        let moved = quarantine
+            .process_dir(process)
+            .unwrap()
+            .join("3/planted/.git/config");
+        assert!(
+            std::fs::read_to_string(moved)
+                .unwrap()
+                .contains("fsmonitor"),
+            "kept whole, after the process's earlier walk"
+        );
+        assert!(
+            recover(root.path(), &["kept/.git".to_owned()], process, &quarantine).is_empty(),
+            "a second recovery finds nothing"
+        );
+        assert!(
+            recover(
+                &root.path().join("gone"),
+                &[],
+                process,
+                &Quarantine::in_data_dir(data.path())
+            )
+            .is_empty(),
+            "a workspace that cannot be read is logged, not an error"
+        );
     }
 
     // A nested `.oath` a process created, which a session later opened on its

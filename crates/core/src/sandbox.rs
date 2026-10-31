@@ -257,13 +257,15 @@ pub struct SandboxSpec {
     pub environment: Vec<String>,
     /// The syscall filter the sandbox is asked to apply.
     ///
-    /// A spec built in this build names `DEFAULT` at version 1, but no
-    /// process is filtered yet. The filter's program is built and checked
-    /// before every launch, and a spec naming no filter, or one this host
-    /// cannot build, is refused; the program reaches bubblewrap through the
-    /// trampoline, which builds, and until then a process runs with no syscall
-    /// filter whatever its spec names. What was applied to a process is its own
-    /// record's, [`crate::process::Process::applied_syscall_filter`].
+    /// A spec built in this build names `DEFAULT` at version 1. The
+    /// filter's program is built and checked before every launch, and a
+    /// spec naming no filter, or one this host cannot build, is refused; the
+    /// program reaches bubblewrap through the trampoline (built), which applies
+    /// it to the command and everything it starts. What was applied to a
+    /// process is its own record's,
+    /// [`crate::process::Process::applied_syscall_filter`]: a spec recorded
+    /// between the filter's record and its delivery names a filter its process
+    /// did not run.
     ///
     /// Absent from a spec recorded, whose process ran with no filter. Left out
     /// of the serialization when absent, so such a spec reads back with none
@@ -274,9 +276,9 @@ pub struct SandboxSpec {
     /// Their variables are not repeated in [`Self::environment`], which names
     /// what the backend sets.
     ///
-    /// Empty for every spec recorded, and for every spec built lets a process
-    /// name references. Left out of the serialization when empty, so such a
-    /// spec reads back with its own digest.
+    /// Empty for every spec recorded, and for a process that names no
+    /// reference. Left out of the serialization when empty, so such a spec
+    /// reads back with its own digest.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub secrets: Vec<SecretReference>,
 }

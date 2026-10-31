@@ -1895,9 +1895,9 @@ pub struct ProcessStarted {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub operation_id: Option<OperationId>,
     /// The syscall filter its launch applies, the `Process`'s
-    /// `applied_syscall_filter?`. Absent means none, which is every launch
-    /// delivers the filter; additive, so an event written before decodes
-    /// unchanged.
+    /// `applied_syscall_filter?`. Absent means none, which was every launch
+    /// before delivered the filter; additive, so an event written before
+    /// decodes unchanged.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub applied_syscall_filter: Option<SyscallFilter>,
 }
@@ -1923,25 +1923,34 @@ pub struct ProcessEnded {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stderr_artifact_id: Option<ArtifactId>,
     /// Which cgroup limit it reached, if any: `MEMORY` on a `FAILED` ending,
-    /// `TASKS` on any. Absent a sandbox its cgroup; additive, so an event
-    /// written before decodes unchanged.
+    /// `TASKS` on any. Absent when none was, and on every ending recorded
+    /// before gave a sandbox its cgroup; additive, so an event written before
+    /// decodes unchanged.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub limit_reached: Option<LimitReached>,
 }
 
 /// The host refused to launch a process it could not confine.
 ///
-/// Fails closed and registers no process. On the task's stream, like
-/// `capability.denied`, and caused by the event that requested the operation
-/// it refused. The backend's own diagnostic is not recorded, because it can
-/// name host paths; it goes to the host's log.
+/// Fails closed and registers no process. An agent's refusal is on the
+/// task's stream, like `capability.denied`, and caused by the event that
+/// requested the operation it refused. A runtime plugin's run, which has no
+/// agent or task, is refused on its extension's stream, as the run's own events
+/// are, naming the extension and, for a run already recorded, the run. Exactly
+/// one of the two subjects is named: an agent and its task, or an extension.
+/// The backend's own diagnostic is not recorded, because it can name host
+/// paths; it goes to the host's log.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct SandboxDenied {
-    /// The agent whose process was refused.
-    pub agent_id: AgentId,
-    /// The task it was working on.
-    pub task_id: TaskId,
+    /// The agent whose process was refused. Absent for a runtime plugin's
+    /// run; present on every refusal recorded, so the change is additive and an
+    /// older event decodes unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_id: Option<AgentId>,
+    /// The task it was working on. Absent for a runtime plugin's run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_id: Option<TaskId>,
     /// The mechanism that could not enforce it.
     pub backend: SandboxBackendKind,
     /// Why.
@@ -1952,13 +1961,35 @@ pub struct SandboxDenied {
     /// The operation it refused, when the launch belonged to one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub operation_id: Option<OperationId>,
+    /// The extension whose runtime plugin's run was refused. Absent for an
+    /// agent's process.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extension_id: Option<crate::ids::ExtensionId>,
+    /// The plugin's run, when it was already recorded: a relaunch of a run
+    /// whose earlier process ended. A new run refused before its record
+    /// commits has none to name, so it is absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plugin_instance_id: Option<crate::ids::PluginInstanceId>,
+}
+
+impl SandboxDenied {
+    /// Whether it names exactly one subject: an agent with its task and no
+    /// extension, or an extension with neither.
+    #[must_use]
+    pub const fn names_one_subject(&self) -> bool {
+        match (self.agent_id, self.task_id, self.extension_id) {
+            (Some(_), Some(_), None) => self.plugin_instance_id.is_none(),
+            (None, None, Some(_)) => self.operation_id.is_none(),
+            _ => false,
+        }
+    }
 }
 
 // ── Sandbox completion ──────────────────────────────────────
 //
-// Rows. Their records land, each payload only until the unit that emits it: a
-// protected path a process created, the fourth; secret references, the fifth;
-// the egress gateway, the sixth. Each is withheld from clients, as
+// Rows. Their records landed and each is emitted by the unit that built what it
+// records: a protected path a process created, the fourth; secret references,
+// the fifth; the egress gateway, the sixth. Each is withheld from clients, as
 // `sandbox.denied` is.
 
 /// A protected path one process created without authority, found when the
@@ -3640,12 +3671,14 @@ mod tests {
                 stderr_artifact_id: None,
             }),
             DomainEvent::SandboxDenied(SandboxDenied {
-                agent_id: AgentId::generate(),
-                task_id: TaskId::generate(),
+                agent_id: Some(AgentId::generate()),
+                task_id: Some(TaskId::generate()),
                 backend: SandboxBackendKind::Bubblewrap,
                 reason: SandboxDenialReason::BackendUnavailable,
                 spec_digest: None,
                 operation_id: Some(OperationId::generate()),
+                extension_id: None,
+                plugin_instance_id: None,
             }),
             DomainEvent::TaskDeliverableProduced(TaskDeliverableProduced {
                 task_id: TaskId::generate(),
@@ -4839,6 +4872,96 @@ mod tests {
             );
             assert_eq!(serde_json::from_str::<DomainEvent>(&json).unwrap(), event);
         }
+    }
+
+    #[test]
+    fn a_sandbox_denial_recorded_before_plugins_could_be_refused_reads_back_byte_for_byte() {
+        // The agent and task became optional and the extension and run were
+        // added, additively, so a refusal recorded before decodes unchanged and
+        // serializes to the bytes it was recorded as.
+        let (agent, task, operation) = (
+            AgentId::generate(),
+            TaskId::generate(),
+            OperationId::generate(),
+        );
+        let old = format!(
+            r#"{{"type":"sandbox.denied","data":{{"agent_id":"{agent}","task_id":"{task}","backend":"BUBBLEWRAP","reason":"RESTRICTION_UNAVAILABLE","operation_id":"{operation}"}}}}"#
+        );
+        let event: DomainEvent = serde_json::from_str(&old).unwrap();
+        let DomainEvent::SandboxDenied(denied) = &event else {
+            panic!("{event:?}")
+        };
+        assert_eq!(denied.agent_id, Some(agent));
+        assert_eq!(denied.task_id, Some(task));
+        assert_eq!(denied.extension_id, None);
+        assert_eq!(denied.plugin_instance_id, None);
+        assert!(denied.names_one_subject());
+        assert_eq!(serde_json::to_string(&event).unwrap(), old);
+    }
+
+    #[test]
+    fn a_sandbox_denial_names_an_agent_and_its_task_or_an_extension_and_never_both() {
+        // A runtime plugin's refused run names its extension, and its run once
+        // recorded; an agent's names the agent and task.
+        let agent = SandboxDenied {
+            agent_id: Some(AgentId::generate()),
+            task_id: Some(TaskId::generate()),
+            backend: SandboxBackendKind::Bubblewrap,
+            reason: SandboxDenialReason::RestrictionUnavailable,
+            spec_digest: None,
+            operation_id: Some(OperationId::generate()),
+            extension_id: None,
+            plugin_instance_id: None,
+        };
+        let plugin = SandboxDenied {
+            agent_id: None,
+            task_id: None,
+            operation_id: None,
+            extension_id: Some(crate::ids::ExtensionId::generate()),
+            plugin_instance_id: Some(crate::ids::PluginInstanceId::generate()),
+            ..agent.clone()
+        };
+        assert!(agent.names_one_subject());
+        assert!(plugin.names_one_subject());
+        assert!(
+            SandboxDenied {
+                plugin_instance_id: None,
+                ..plugin.clone()
+            }
+            .names_one_subject(),
+            "a new run, not yet recorded, names its extension alone"
+        );
+        for broken in [
+            SandboxDenied {
+                extension_id: plugin.extension_id,
+                ..agent.clone()
+            },
+            SandboxDenied {
+                task_id: None,
+                ..agent.clone()
+            },
+            SandboxDenied {
+                agent_id: None,
+                ..agent.clone()
+            },
+            SandboxDenied {
+                extension_id: None,
+                ..plugin.clone()
+            },
+            SandboxDenied {
+                operation_id: Some(OperationId::generate()),
+                ..plugin.clone()
+            },
+            SandboxDenied {
+                plugin_instance_id: plugin.plugin_instance_id,
+                ..agent.clone()
+            },
+        ] {
+            assert!(!broken.names_one_subject(), "{broken:?}");
+        }
+        let json = serde_json::to_value(DomainEvent::SandboxDenied(plugin)).unwrap();
+        assert!(json["data"].get("agent_id").is_none(), "{json}");
+        assert!(json["data"].get("task_id").is_none(), "{json}");
     }
 
     #[test]

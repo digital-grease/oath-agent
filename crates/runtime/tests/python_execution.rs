@@ -227,6 +227,7 @@ fn a_restarted_host_restores_the_namespace_into_a_new_kernel() {
         &lab.writer,
         lab.clock.as_ref(),
         &oath_store::DeferredCause::none(),
+        &lab.dir.path().join("data"),
     )
     .unwrap();
     let ended: Vec<_> = lab

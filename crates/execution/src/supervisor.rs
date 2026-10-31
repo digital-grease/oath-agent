@@ -276,6 +276,9 @@ pub struct Supervised {
     /// The protected paths it created that the host set aside when it
     /// ended, which its result tells the agent.
     pub protected_paths: Vec<oath_core::event::ProtectedPathFound>,
+    /// The cgroup limit its sandbox reached, as its end records it, which its
+    /// result tells the agent.
+    pub limit_reached: Option<oath_core::process::LimitReached>,
 }
 
 impl Supervised {
@@ -476,23 +479,35 @@ impl ProcessSupervisor {
         };
         let supervised = self
             .supervise(
-                launch, context, process_id, sandbox_id, began, &mut child, egress,
+                launch,
+                context,
+                (process_id, sandbox_id),
+                began,
+                &mut child,
+                egress,
+                protected,
             )
             .await;
-        // Nothing of its sandbox runs before its workspace is walked again; a
-        // stop of a sandbox whose launcher has exited only waits for the rest
-        // of it to be gone.
-        if protected.is_some() {
-            self.backend.stop(&mut child).await;
-        }
         drop(child);
         self.unwatch(process_id);
-        let found =
-            crate::background::last_walk(protected, &self.writer, self.clock.as_ref()).await;
-        supervised.map(|mut supervised| {
-            supervised.protected_paths = found;
-            supervised
-        })
+        supervised
+    }
+
+    /// End what is left of a process's sandbox and walk its workspace once
+    /// more, before its end is recorded: a host that stops before the walk
+    /// leaves the process unended, so the next host's recovery ends it lost and
+    /// walks for it. A stop of a sandbox whose launcher has exited only waits
+    /// for the rest of it to be gone.
+    async fn walk_before_end(
+        &self,
+        child: &mut SandboxedChild,
+        protected: Option<Arc<crate::protected::ProtectedWatch>>,
+    ) -> Vec<oath_core::event::ProtectedPathFound> {
+        if protected.is_none() {
+            return Vec::new();
+        }
+        self.backend.stop(child).await;
+        crate::background::last_walk(protected, &self.writer, self.clock.as_ref()).await
     }
 
     /// Launch a process the supervisor keeps rather than waits for: registered
@@ -641,8 +656,9 @@ impl ProcessSupervisor {
     /// # Errors
     ///
     /// Returns [`CapabilityError::SandboxDenied`] when its sandbox cannot be
-    /// built, which records nothing, [`CapabilityError::Storage`] when the
-    /// registration cannot be committed, which records nothing either, and
+    /// built, recorded as `sandbox.denied` on the extension's stream and
+    /// nothing else, [`CapabilityError::Storage`] when the registration cannot
+    /// be committed, which records nothing either, and
     /// [`CapabilityError::ProcessFailed`] when it cannot be spawned, its
     /// process then ended `FAILED`.
     pub async fn start_plugin(
@@ -668,17 +684,15 @@ impl ProcessSupervisor {
             reserved: self.reserved.clone(),
             egress: None,
         };
-        let prepared = self
-            .backend
-            .prepare(&spec, &bindings)
-            .await
-            .map_err(|refusal| {
-                tracing::warn!(reason = ?refusal.reason, detail = %refusal.detail,
-                "refusing to launch a plugin the host cannot confine");
-                CapabilityError::SandboxDenied {
+        let prepared = match self.backend.prepare(&spec, &bindings).await {
+            Ok(prepared) => prepared,
+            Err(refusal) => {
+                self.plugin_denied(&launch.run, extension_id, &refusal, spec_digest);
+                return Err(CapabilityError::SandboxDenied {
                     reason: refusal.reason,
-                }
-            })?;
+                });
+            }
+        };
         let now = self.clock.now();
         let sandbox = Sandbox {
             id: self.writer.ids().next(),
@@ -1121,11 +1135,11 @@ impl ProcessSupervisor {
         &self,
         launch: Launch<'_>,
         context: &CapabilityContext,
-        process_id: ProcessId,
-        sandbox_id: SandboxId,
+        (process_id, sandbox_id): (ProcessId, SandboxId),
         began: Instant,
         child: &mut SandboxedChild,
         egress: Option<crate::egress::EgressGateway>,
+        protected: Option<Arc<crate::protected::ProtectedWatch>>,
     ) -> CapabilityResult<Supervised> {
         let stdout_pipe = child.stdout.take();
         let stderr_pipe = child.stderr.take();
@@ -1168,6 +1182,7 @@ impl ProcessSupervisor {
             },
             Ok((_, _, Err(error))) => {
                 tracing::warn!(%error, "a registered process could not be waited for");
+                self.walk_before_end(child, protected).await;
                 self.ended(context, process_id, empty_end(ProcessStatus::Failed));
                 return Err(CapabilityError::ProcessFailed {
                     detail: format!("{} could not be waited for", launch.command.program),
@@ -1206,6 +1221,7 @@ impl ProcessSupervisor {
         if let Some(egress) = egress {
             egress.finish().await;
         }
+        let protected_paths = self.walk_before_end(child, protected).await;
         self.ended(
             context,
             process_id,
@@ -1228,7 +1244,8 @@ impl ProcessSupervisor {
             kept: (out, err),
             duration_ms,
             stopped,
-            protected_paths: Vec::new(),
+            protected_paths,
+            limit_reached,
         })
     }
 
@@ -1276,16 +1293,56 @@ impl ProcessSupervisor {
                 StreamRef::task(context.task_id),
                 self.clock.now(),
                 DomainEvent::SandboxDenied(SandboxDenied {
-                    agent_id: context.agent_id,
-                    task_id: context.task_id,
+                    agent_id: Some(context.agent_id),
+                    task_id: Some(context.task_id),
                     backend: self.backend.kind(),
                     reason: refusal.reason,
                     spec_digest: Some(spec_digest),
                     operation_id: context.operation.map(|o| o.operation_id),
+                    extension_id: None,
+                    plugin_instance_id: None,
                 }),
             ),
             context,
         );
+        if let Err(error) = self.writer.commit(event, Vec::new()) {
+            tracing::warn!(%error, "could not record sandbox.denied");
+        }
+    }
+
+    /// Record a runtime plugin's run refused its sandbox: on its extension's
+    /// stream, as the run's own events are, naming the extension and, for a run
+    /// already recorded, the run; a new run refused before its record commits
+    /// has none to name. A record that fails to commit does not change the
+    /// answer: nothing ran either way.
+    fn plugin_denied(
+        &self,
+        run: &PluginRun,
+        extension_id: oath_core::ids::ExtensionId,
+        refusal: &SandboxRefusal,
+        spec_digest: oath_core::artifact::ContentDigest,
+    ) {
+        tracing::warn!(reason = ?refusal.reason, detail = %refusal.detail,
+            "refusing to launch a plugin the host cannot confine");
+        let plugin_instance_id = match run {
+            PluginRun::New { .. } => None,
+            PluginRun::Relaunch(instance) => Some(instance.id),
+        };
+        let event = NewEvent::builder(
+            StreamRef::extension(extension_id),
+            self.clock.now(),
+            DomainEvent::SandboxDenied(SandboxDenied {
+                agent_id: None,
+                task_id: None,
+                backend: self.backend.kind(),
+                reason: refusal.reason,
+                spec_digest: Some(spec_digest),
+                operation_id: None,
+                extension_id: Some(extension_id),
+                plugin_instance_id,
+            }),
+        )
+        .build();
         if let Err(error) = self.writer.commit(event, Vec::new()) {
             tracing::warn!(%error, "could not record sandbox.denied");
         }

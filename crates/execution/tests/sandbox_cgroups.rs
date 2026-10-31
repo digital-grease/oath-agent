@@ -822,7 +822,7 @@ impl Lab {
             denied[0].reason,
             SandboxDenialReason::RestrictionUnavailable
         );
-        assert_eq!(denied[0].task_id, self.world.task_id);
+        assert_eq!(denied[0].task_id, Some(self.world.task_id));
         assert!(sleeping(mark).is_empty(), "the command never ran");
     }
 }

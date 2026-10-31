@@ -1711,3 +1711,186 @@ async fn a_host_that_stopped_starts_no_run() {
     assert!(host.running().await.is_empty());
     assert!(lab.runs(id).is_empty());
 }
+
+/// The bubblewrap backend until `refuse` is set, then a backend that cannot
+/// confine anything: what a host that loses its sandbox, its cgroup or its
+/// filter between two launches meets.
+#[derive(Debug)]
+struct Refusing {
+    inner: BubblewrapBackend,
+    refuse: Arc<std::sync::atomic::AtomicBool>,
+}
+
+#[async_trait::async_trait]
+impl oath_execution::sandbox::SandboxBackend for Refusing {
+    fn kind(&self) -> oath_core::sandbox::SandboxBackendKind {
+        self.inner.kind()
+    }
+
+    async fn probe(&self) -> Result<(), oath_execution::sandbox::SandboxRefusal> {
+        self.inner.probe().await
+    }
+
+    async fn prepare(
+        &self,
+        spec: &oath_core::sandbox::SandboxSpec,
+        bindings: &oath_execution::sandbox::HostBindings,
+    ) -> Result<oath_execution::sandbox::PreparedSandbox, oath_execution::sandbox::SandboxRefusal>
+    {
+        if self.refuse.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(oath_execution::sandbox::SandboxRefusal {
+                reason: oath_core::sandbox::SandboxDenialReason::RestrictionUnavailable,
+                detail: "refused for the test".to_owned(),
+            });
+        }
+        self.inner.prepare(spec, bindings).await
+    }
+
+    fn spawn(
+        &self,
+        prepared: &oath_execution::sandbox::PreparedSandbox,
+        sandbox: oath_core::ids::SandboxId,
+        cwd: &str,
+        command: &oath_core::process::CommandLine,
+        stdin: bool,
+    ) -> std::io::Result<oath_execution::sandbox::Spawned> {
+        self.inner.spawn(prepared, sandbox, cwd, command, stdin)
+    }
+
+    fn signal(
+        &self,
+        launcher_pid: u32,
+        signal: oath_execution::sandbox::ProcessSignal,
+    ) -> std::io::Result<()> {
+        self.inner.signal(launcher_pid, signal)
+    }
+
+    async fn stop(&self, child: &mut oath_execution::sandbox::SandboxedChild) {
+        self.inner.stop(child).await;
+    }
+
+    fn abandon(&self, child: &mut oath_execution::sandbox::SandboxedChild) {
+        self.inner.abandon(child);
+    }
+}
+
+impl Lab {
+    /// The same lab, its plugins launched through a backend that refuses
+    /// every sandbox once the returned flag is set.
+    fn refusing(mut self) -> (Self, Arc<std::sync::atomic::AtomicBool>) {
+        let refuse = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        self.supervisor = Arc::new(ProcessSupervisor::new(
+            Arc::new(Refusing {
+                inner: BubblewrapBackend::locate(),
+                refuse: Arc::clone(&refuse),
+            }),
+            Arc::clone(&self.writer),
+            self.clock.clone(),
+            Arc::clone(&self.artifacts),
+        ));
+        (self, refuse)
+    }
+
+    /// Every `sandbox.denied` recorded, with the stream it is on.
+    fn denials(&self) -> Vec<(StreamRef, oath_core::event::SandboxDenied)> {
+        self.events()
+            .into_iter()
+            .filter_map(|e| match e.payload {
+                DomainEvent::SandboxDenied(d) => Some((e.stream, d)),
+                _ => None,
+            })
+            .collect()
+    }
+}
+
+// A runtime plugin the host cannot confine runs nothing, and a person reading
+// the ledger sees why. A new run refused before its record commits records
+// `sandbox.denied` on its extension's stream, naming the extension and no
+// agent, task, operation or run, since none was recorded; no run, grant or
+// process is.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_plugin_whose_sandbox_cannot_be_built_runs_nothing_and_records_sandbox_denied() {
+    let (lab, refuse) = Lab::new().refusing();
+    refuse.store(true, std::sync::atomic::Ordering::SeqCst);
+    let id = lab.plugin("unconfinable", "well", &[], ExportVisibility::Metadata);
+    let host = lab.host(quick());
+    let _ = host.start_enabled().await;
+    until("its refusal is recorded", || !lab.denials().is_empty()).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    host.stop_all().await;
+
+    let denials = lab.denials();
+    assert_eq!(denials.len(), 1, "{denials:?}");
+    let (stream, denied) = &denials[0];
+    assert_eq!(*stream, StreamRef::extension(id));
+    assert_eq!(denied.extension_id, Some(id));
+    assert_eq!(denied.plugin_instance_id, None, "no run was recorded");
+    assert_eq!((denied.agent_id, denied.task_id), (None, None));
+    assert_eq!(denied.operation_id, None);
+    assert_eq!(
+        denied.reason,
+        oath_core::sandbox::SandboxDenialReason::RestrictionUnavailable
+    );
+    assert!(
+        denied.spec_digest.is_some(),
+        "the spec it could not enforce"
+    );
+    assert!(denied.names_one_subject());
+    assert!(lab.runs(id).is_empty(), "no run");
+    assert!(
+        !lab.events()
+            .iter()
+            .any(|e| matches!(e.payload, DomainEvent::ProcessStarted(_))),
+        "no process"
+    );
+    assert!(
+        grant::list_active(&lab.db.reader().unwrap())
+            .unwrap()
+            .iter()
+            .all(|g| !matches!(g.subject, GrantSubject::PluginInstance(_))),
+        "no grant"
+    );
+    assert!(host.running().await.is_empty());
+}
+
+// A run whose process ended and whose relaunch the host can no longer confine
+// is stopped with the failure, built, and the refusal is recorded on the
+// extension's stream naming the run.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_plugins_relaunch_the_host_cannot_confine_is_stopped_and_records_sandbox_denied() {
+    let (lab, refuse) = Lab::new().refusing();
+    let id = lab.plugin("crashing", "crash", &[], ExportVisibility::Metadata);
+    let host = lab.host(quick());
+    host.start_enabled().await.unwrap();
+    until("it has run once", || {
+        lab.runs(id)
+            .first()
+            .is_some_and(|r| !lab.processes(r.id).is_empty())
+    })
+    .await;
+    refuse.store(true, std::sync::atomic::Ordering::SeqCst);
+    until("it stopped", || {
+        lab.runs(id)
+            .first()
+            .is_some_and(|r| r.status == PluginInstanceStatus::Stopped)
+    })
+    .await;
+    host.stop_all().await;
+
+    let run = lab.run(id);
+    assert_eq!(
+        run.failure.as_deref(),
+        Some("the host cannot build its sandbox")
+    );
+    let denials = lab.denials();
+    assert_eq!(denials.len(), 1, "{denials:?}");
+    let (stream, denied) = &denials[0];
+    assert_eq!(*stream, StreamRef::extension(id));
+    assert_eq!(denied.extension_id, Some(id));
+    assert_eq!(denied.plugin_instance_id, Some(run.id));
+    assert_eq!((denied.agent_id, denied.task_id), (None, None));
+    assert!(denied.names_one_subject());
+    let processes = lab.processes(run.id).len();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(lab.processes(run.id).len(), processes, "nothing relaunched");
+}

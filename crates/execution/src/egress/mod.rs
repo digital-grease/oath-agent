@@ -1020,6 +1020,9 @@ impl Shared {
             answer(&mut stream, Reason::LimitReached, &format!("{host}:{port}")).await;
             return;
         };
+        // The fault matrix's host killed while its gateway serves a
+        // connection: admitted, nothing resolved or dialled.
+        oath_core::failpoint!("egress.connection_admitted");
         let addresses = match &target {
             Target::Address(address) => vec![*address],
             Target::Name(name) => {

@@ -7,8 +7,9 @@
 //!    gone or corrupt ended, leftover directories and the artifact store's
 //!    temporaries removed;
 //! 4. every sandbox a dead host left running on this machine ended by its
-//!    cgroup, then kernels, then the supervisor's processes, ended lost, then the runtime
-//!    plugins' runs they served stopped, with their grants;
+//!    cgroup, then kernels, then the supervisor's processes, ended lost, each lost process's
+//!    writable folder walked for the protected paths it created, then the runtime plugins'
+//!    runs they served stopped, with their grants;
 //! 5. route leases ended;
 //! 6. memory's unwritten records written and its purges finished, and a
 //!    session's deletion finished: its artifacts' content and its
@@ -203,6 +204,7 @@ impl HostRecovery {
             &self.writer,
             self.clock.as_ref(),
             &self.cause,
+            state_dir,
         )?);
         // A plugin's run, after its process: the run is stopped once its
         // process is known ended.

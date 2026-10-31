@@ -156,6 +156,14 @@ pub const POINTS: &[(&str, &str)] = &[
         "sandbox.building",
         "a sandbox launched and its namespace's init held in its setup, before it asks to die with its parent",
     ),
+    (
+        "egress.connection_admitted",
+        "a process's connection through its egress gateway admitted, nothing resolved or dialled",
+    ),
+    (
+        "protected.quarantining",
+        "a process's workspace walked again, a protected path it created found and not yet moved",
+    ),
 ];
 
 /// What a point does when it acts.

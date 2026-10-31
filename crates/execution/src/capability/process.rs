@@ -309,6 +309,13 @@ pub struct ExecOutcome {
     /// which `summary` tells too. Left out when there were none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub protected_paths: Vec<oath_core::event::ProtectedPathFound>,
+    /// The limit its sandbox reached, as its end records it: `MEMORY` when the
+    /// kernel ended the whole sandbox at its memory bound, `TASKS` when a
+    /// process it started was refused at its task bound. `summary` tells it
+    /// too, so an agent does not take an ending at a bound for a signal of its
+    /// own making. Left out when none was.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit_reached: Option<oath_core::process::LimitReached>,
 }
 
 impl ExecOutcome {
@@ -1284,6 +1291,11 @@ impl ProcessCapability for LocalProcess {
         let (out_total, err_total) = supervised.produced;
         let truncated = out_total > out.len() as u64 || err_total > err.len() as u64;
         let mut summary = summarize(program, supervised.exit_code, out, err);
+        // A bound its sandbox reached, as recorded.
+        if let Some(limit) = supervised.limit_reached {
+            summary.push('\n');
+            summary.push_str(limit_notice(limit));
+        }
         // What it created that the host set aside, told in its result.
         if let Some(notice) = crate::protected::notice(&supervised.protected_paths) {
             summary.push('\n');
@@ -1305,7 +1317,22 @@ impl ProcessCapability for LocalProcess {
             stdout: supervised.stdout,
             stderr: supervised.stderr,
             protected_paths: supervised.protected_paths,
+            limit_reached: supervised.limit_reached,
         })
+    }
+}
+
+/// What an agent is told of a bound its process's sandbox reached.
+const fn limit_notice(limit: oath_core::process::LimitReached) -> &'static str {
+    match limit {
+        oath_core::process::LimitReached::Memory => {
+            "Its sandbox reached its memory limit, and the host's kernel ended every process \
+             in it."
+        }
+        oath_core::process::LimitReached::Tasks => {
+            "Its sandbox reached its limit on processes, and a process it tried to start was \
+             refused."
+        }
     }
 }
 

@@ -35,6 +35,7 @@ pub fn recover_processes(
     writer: &EventWriter,
     clock: &dyn Clock,
     cause: &DeferredCause,
+    data_dir: &std::path::Path,
 ) -> RuntimeResult<usize> {
     let kernels = crate::kernels::recover_kernels(db, writer, clock, cause)?;
     if kernels > 0 {
@@ -50,6 +51,17 @@ pub fn recover_processes(
             "recorded processes a previous host left as lost"
         );
     }
+    // Each one's workspace walked, as its own end would have walked it,
+    // what it created that its launch did not bind quarantined in the data
+    // directory.
+    oath_execution::background::recover_protected_paths(
+        db,
+        writer,
+        clock,
+        cause,
+        &lost,
+        &oath_execution::protected::Quarantine::in_data_dir(data_dir),
+    )?;
     Ok(lost.len())
 }
 

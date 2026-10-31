@@ -76,11 +76,19 @@ What works today:
 - direct tools — `inspect.file`, `inspect.search`, `patch`, `exec` — behind a
   capability broker that decides from grants, policy rules and approvals, and
   refuses everything else;
-- a Linux sandbox for every process `exec` runs: bubblewrap namespaces, no
-  network, a rebuilt environment, resource limits, and a workspace mounted
-  read-write, read-only or not at all according to the grants held, with
-  `.git` and the project's `.oath` always read-only. A host that cannot build
-  the sandbox runs nothing;
+- a Linux sandbox for every process the host runs, an `exec`, a background
+  process, a kernel, a skill, a local MCP server or a plugin: bubblewrap
+  namespaces, a syscall filter, a cgroup of its own with memory, task and CPU
+  limits that a stop or a dead host's successor ends whole, a rebuilt
+  environment, and a workspace mounted read-write, read-only or not at all
+  according to the grants held, with every `.git` and `.oath` at any depth,
+  and the paths a policy classifies, read-only, and one a process creates
+  moved into a quarantine. No network unless a process is granted a
+  destination, which it then reaches through the host's egress gateway alone;
+  a secret reference gives a process a stand-in the gateway swaps for the
+  credential at its destinations, or a value a person reveals to that
+  process. No session works in a folder that is or holds the home or the
+  host's directories. A host that cannot build the sandbox runs nothing;
 - workspace isolation: one root per directory, snapshot and overlay views
   made as Git worktrees or copies, change sets with their content stored, and
   an all-or-nothing publish journal that a restarted host completes or undoes;
@@ -330,7 +338,8 @@ rather than a terminal..
 ## Building
 
 Requires the toolchain pinned in `rust-toolchain.toml`, and on Linux,
-bubblewrap (`bwrap`) and `prlimit` for the sandbox that `exec` runs in, and
+bubblewrap (`bwrap`) and `prlimit` for the sandbox that `exec` runs in, cgroup
+v2 with a delegated subtree, which a systemd user manager gives a host, and
 `uv` in a system directory (`/usr/bin`, `/usr/local/bin` or `/bin`) to
 provision the managed Python runtime. Nothing else: no Node, no system Python,
 no system SQLite. Without bubblewrap everything builds, every process is
