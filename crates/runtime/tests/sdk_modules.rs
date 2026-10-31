@@ -103,6 +103,10 @@ fn each_methods_parameters_are_its_tools_argument_names() {
     };
     let mut expected = serde_json::Map::new();
     for row in oath_runtime::sdk::SDK_METHODS {
+        // `proc.run` and `proc.start` too, which take `exec`'s and
+        // `process.start`'s `grants` and `env_refs`; the rest of `oath.proc`
+        // are a `ProcessHandle`'s methods.
+        let process_function = row.service == "proc" && matches!(row.method, "run" | "start");
         if ![
             "memory",
             "history",
@@ -112,6 +116,7 @@ fn each_methods_parameters_are_its_tools_argument_names() {
             "task",
         ]
         .contains(&row.service)
+            && !process_function
         {
             continue;
         }
@@ -145,7 +150,11 @@ fn each_methods_parameters_are_its_tools_argument_names() {
             json!({"props": props, "rename": rename, "rest": rest}),
         );
     }
-    assert_eq!(expected.len(), 25, "the six modules' rows");
+    assert_eq!(
+        expected.len(),
+        27,
+        "the six modules' rows, and oath.proc's run and start"
+    );
     let expected = serde_json::to_string(&serde_json::to_string(&expected).unwrap()).unwrap();
     let lab = Lab::new();
     let seeded = lab.seed();

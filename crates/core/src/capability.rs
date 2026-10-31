@@ -516,19 +516,68 @@ pub const BUILT_IN_PROTECTED_PATH_RULE: PolicyRuleId = PolicyRuleId::from_uuid(
     uuid::Uuid::from_u128(0x6f61_7468_0000_4000_8000_7072_6f74_0001),
 );
 
+/// The host's built-in rule that a process's own `network.connect` and
+/// `secrets.use` are asked about: `REQUIRE_APPROVAL` at the profile layer, as
+/// [`BUILT_IN_PUBLISH_RULE`] is for publishing, so a person's standing answer
+/// for a destination or a binding waives it and a policy file's `DENY` still
+/// denies.
+pub const BUILT_IN_PROCESS_ELEVATION_RULE: PolicyRuleId = PolicyRuleId::from_uuid(
+    uuid::Uuid::from_u128(0x6f61_7468_0000_4000_8000_7072_6f63_0001),
+);
+
+/// The host's built-in rule that every `secrets.reveal` is asked about, of
+/// the person, for each process, and never waived by a standing rule:
+/// `REQUIRE_APPROVAL` at the compiled-safety layer, the strongest, so no
+/// approved `ALLOW`, which a person's standing answer records at the user
+/// layer, answers it, and a policy file's `DENY` still denies. The broker also
+/// lets only an answer given once for the operation answer it, so a task's or a
+/// session's answer does not either.
+pub const BUILT_IN_REVEAL_RULE: PolicyRuleId = PolicyRuleId::from_uuid(uuid::Uuid::from_u128(
+    0x6f61_7468_0000_4000_8000_7265_7600_0001,
+));
+
+/// The capabilities a process holds of its own and no agent does: what an
+/// `exec`'s or a `process.start`'s `grants` and `env_refs` ask for, held by
+/// the [`GrantSubject::Process`] subject for one operation
+/// (item 3).
+pub const PROCESS_ONLY_CAPABILITIES: &[&str] =
+    &["network.connect", "secrets.use", "secrets.reveal"];
+
+/// Whether `capability` is one only a process holds
+/// ([`PROCESS_ONLY_CAPABILITIES`]).
+#[must_use]
+pub fn is_process_only(capability: &Capability) -> bool {
+    PROCESS_ONLY_CAPABILITIES.contains(&capability.to_string().as_str())
+}
+
+/// Whether `capability` is `secrets.reveal`, which only an answer given once
+/// for the operation that asks answers.
+#[must_use]
+pub fn is_reveal(capability: &Capability) -> bool {
+    capability.to_string() == "secrets.reveal"
+}
+
 /// The rules the host evaluates for `capability` without storing them:
 /// [`BUILT_IN_PUBLISH_RULE`] for `workspace.publish`,
 /// [`BUILT_IN_INTEGRATION_RULE`] for the two MCP capabilities,
 /// [`BUILT_IN_REMOTE_DELEGATION_RULE`] for `integration.a2a.delegate`,
 /// [`BUILT_IN_PROTECTED_PATH_RULE`] for `workspace.protected_path_write`,
-/// and nothing else.
+/// [`BUILT_IN_PROCESS_ELEVATION_RULE`] for `network.connect` and
+/// `secrets.use`, [`BUILT_IN_REVEAL_RULE`] for `secrets.reveal`, and nothing
+/// else.
 #[must_use]
 pub fn built_in_rules(capability: &Capability) -> Vec<PolicyRule> {
-    let id = match capability.to_string().as_str() {
-        "workspace.publish" => BUILT_IN_PUBLISH_RULE,
-        "workspace.protected_path_write" => BUILT_IN_PROTECTED_PATH_RULE,
-        "integration.mcp.read" | "integration.mcp.write" => BUILT_IN_INTEGRATION_RULE,
-        "integration.a2a.delegate" => BUILT_IN_REMOTE_DELEGATION_RULE,
+    let (id, source) = match capability.to_string().as_str() {
+        "workspace.publish" => (BUILT_IN_PUBLISH_RULE, PolicyLayer::Profile),
+        "workspace.protected_path_write" => (BUILT_IN_PROTECTED_PATH_RULE, PolicyLayer::Profile),
+        "integration.mcp.read" | "integration.mcp.write" => {
+            (BUILT_IN_INTEGRATION_RULE, PolicyLayer::Profile)
+        }
+        "integration.a2a.delegate" => (BUILT_IN_REMOTE_DELEGATION_RULE, PolicyLayer::Profile),
+        "network.connect" | "secrets.use" => {
+            (BUILT_IN_PROCESS_ELEVATION_RULE, PolicyLayer::Profile)
+        }
+        "secrets.reveal" => (BUILT_IN_REVEAL_RULE, PolicyLayer::CompiledSafety),
         _ => return Vec::new(),
     };
     vec![PolicyRule {
@@ -540,7 +589,7 @@ pub fn built_in_rules(capability: &Capability) -> Vec<PolicyRule> {
             resource: ResourceMatch::Any,
         },
         constraints: GrantConstraints::default(),
-        source: PolicyLayer::Profile,
+        source,
         priority: 0,
         trusted: true,
         approved_by: None,
@@ -724,8 +773,10 @@ pub struct CapabilityGrant {
     /// The operation a one-use grant may be spent by, if one holds it: an
     /// answer given once is held for the call its question was raised for,
     /// spent when that call is dispatched and `INVALID` once it is settled
-    /// unsent. One held for none is held by the first request that uses it.
-    /// Absent on every other lifetime, and on a grant stored before it existed.
+    /// unsent. One held for none is held by the first request that uses it. On
+    /// a process's own `OPERATION` grant, the operation it was minted for,
+    /// which the grant sweep finds it by and which never spends it. Absent on
+    /// every other lifetime, and on a grant stored before it existed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub held_for_operation_id: Option<OperationId>,
     /// Lifecycle state.
@@ -815,6 +866,13 @@ pub fn sweep_grant(
             ))
         }
         GrantLifetime::Session if ended => Some(GrantSweep::Invalidate("its session has ended")),
+        // A process's own grant lasts from its operation's authorization to
+        // its process's end: ended once both are over.
+        GrantLifetime::Operation if ended && matches!(grant.subject, GrantSubject::Process(_)) => {
+            Some(GrantSweep::Invalidate(
+                "its operation has an outcome and its process has ended",
+            ))
+        }
         GrantLifetime::Operation if ended => {
             Some(GrantSweep::Invalidate("its operation has an outcome"))
         }

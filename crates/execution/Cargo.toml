@@ -34,6 +34,8 @@ serde_json = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }
+# A revealed secret's forms, wiped when a scrubber is dropped.
+zeroize = { workspace = true }
 zbus-secret-service-keyring-store = { workspace = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
@@ -47,6 +49,8 @@ zbus = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }
+# What a launch logs, read back to show it never carries a secret's value.
+tracing-subscriber = { workspace = true }
 
 [[test]]
 name = "integration"

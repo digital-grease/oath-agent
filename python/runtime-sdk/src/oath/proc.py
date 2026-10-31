@@ -38,16 +38,39 @@ def _payload(payload):
     return ArtifactRef(payload.get("artifact_id"), payload.get("preview"))
 
 
-async def run(argv, cwd=None, timeout_ms=None):
-    """Run a command to completion, as `exec` does. Returns `RunResult`."""
-    fields = await _channel.call(
-        "proc", "run", {"argv": list(argv), "cwd": cwd, "timeout_ms": timeout_ms}
-    )
+def _elevation(grants, env_refs):
+    """`grants` and `env_refs` as the tool takes them, each left out when
+    absent."""
+    return {
+        "grants": None if grants is None else [dict(grant) for grant in grants],
+        "env_refs": None if env_refs is None else dict(env_refs),
+    }
+
+
+async def run(argv, cwd=None, timeout_ms=None, grants=None, env_refs=None):
+    """Run a command to completion, as `exec` does. Returns `RunResult`.
+
+    Needs `process.exec`. `grants` and `env_refs` ask for what this command
+    alone holds, as `exec`'s do: `grants`, a list of
+    `{"capability": "network.connect", "destinations": [...]}`, and
+    `env_refs`, a dict of environment variable to the name of a credential
+    binding a person declared for processes, whose value is asked of the
+    person for this command alone. The kernel itself never holds either.
+    May ask the person; raises `oath.CapabilityDenied` when refused and
+    `oath.InvalidArguments` for a grant or reference out of bounds."""
+    arguments = {"argv": list(argv), "cwd": cwd, "timeout_ms": timeout_ms}
+    arguments.update(_elevation(grants, env_refs))
+    fields = await _channel.call("proc", "run", arguments)
     return RunResult(fields)
 
 
-async def start(argv, cwd=None):
+async def start(argv, cwd=None, grants=None, env_refs=None):
     """Start a long-running command, as `process.start` does. Returns a
-    `ProcessHandle`, whose `operation_id` is the start."""
-    fields = await _channel.call("proc", "start", {"argv": list(argv), "cwd": cwd})
+    `ProcessHandle`, whose `operation_id` is the start.
+
+    Needs `process.spawn_background`; `grants` and `env_refs` as for
+    `run`."""
+    arguments = {"argv": list(argv), "cwd": cwd}
+    arguments.update(_elevation(grants, env_refs))
+    fields = await _channel.call("proc", "start", arguments)
     return ProcessHandle(fields["process_id"], fields.get("program"), fields.get("operation_id"))

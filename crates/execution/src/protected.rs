@@ -332,6 +332,7 @@ impl Rules {
             capability: protected_path_write(),
             resource_scope: scope,
             operation: None,
+            process: None,
         })
     }
 }

@@ -101,6 +101,7 @@ impl Lab {
             .unwrap();
         let supervised = rt
             .block_on(self.supervisor.run(Launch {
+                elevated: oath_execution::supervisor::Elevated::none(),
                 context: &self.context,
                 access: WorkspaceAccess::ReadOnly,
                 workspace_root: &self.workspace,
@@ -293,6 +294,7 @@ mod kernel_client {
             let channelled = self
                 .supervisor
                 .start_channelled(Launch {
+                    elevated: oath_execution::supervisor::Elevated::none(),
                     context: &self.context,
                     access: WorkspaceAccess::ReadOnly,
                     workspace_root: &self.workspace,
@@ -1186,6 +1188,7 @@ def isolated():
                 let channelled = self
                     .supervisor
                     .start_channelled(Launch {
+                        elevated: oath_execution::supervisor::Elevated::none(),
                         context: &self.context,
                         access: WorkspaceAccess::Hidden,
                         workspace_root: &self.workspace,

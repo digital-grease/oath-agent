@@ -247,6 +247,7 @@ fn running_a_process_without_a_grant_is_refused() {
         .block_on(f.process().exec(
             &f.context,
             &ExecRequest {
+                elevation: Default::default(),
                 argv: vec!["true".into()],
                 cwd: None,
                 timeout_ms: Some(5_000),
@@ -617,6 +618,7 @@ fn a_process_runs_and_reports_its_output() {
         .block_on(f.process().exec(
             &f.context,
             &ExecRequest {
+                elevation: Default::default(),
                 argv: vec!["/bin/sh".into(), "-c".into(), "echo hello; exit 0".into()],
                 cwd: None,
                 timeout_ms: Some(10_000),
@@ -642,6 +644,7 @@ fn a_failing_process_is_a_result_rather_than_an_error() {
         .block_on(f.process().exec(
             &f.context,
             &ExecRequest {
+                elevation: Default::default(),
                 argv: vec![
                     "/bin/sh".into(),
                     "-c".into(),
@@ -666,6 +669,7 @@ fn large_output_becomes_an_artifact_rather_than_travelling_inline() {
         .block_on(f.process().exec(
             &f.context,
             &ExecRequest {
+                elevation: Default::default(),
                 argv: vec![
                     "/bin/sh".into(),
                     "-c".into(),
@@ -699,6 +703,7 @@ fn a_process_that_outruns_its_timeout_is_stopped() {
         .block_on(f.process().exec(
             &f.context,
             &ExecRequest {
+                elevation: Default::default(),
                 argv: vec!["/bin/sh".into(), "-c".into(), "sleep 30".into()],
                 cwd: None,
                 timeout_ms: Some(250),
@@ -722,6 +727,7 @@ fn an_unrunnable_program_is_a_result_as_it_would_be_in_a_shell() {
         .block_on(f.process().exec(
             &f.context,
             &ExecRequest {
+                elevation: Default::default(),
                 argv: vec!["/nonexistent/program".into()],
                 cwd: None,
                 timeout_ms: Some(5_000),
@@ -739,6 +745,7 @@ fn a_working_directory_outside_the_workspace_is_refused() {
         .block_on(f.process().exec(
             &f.context,
             &ExecRequest {
+                elevation: Default::default(),
                 argv: vec!["/bin/sh".into(), "-c".into(), "pwd".into()],
                 cwd: Some("../".into()),
                 timeout_ms: Some(5_000),
@@ -761,6 +768,7 @@ fn a_working_directory_is_refused_when_the_workspace_is_not_visible() {
         .block_on(f.process().exec(
             &f.context,
             &ExecRequest {
+                elevation: Default::default(),
                 argv: vec!["/bin/sh".into(), "-c".into(), "pwd".into()],
                 cwd: Some("src".into()),
                 timeout_ms: Some(5_000),
@@ -781,6 +789,7 @@ fn an_absurd_timeout_is_refused_rather_than_honoured() {
             .block_on(f.process().exec(
                 &f.context,
                 &ExecRequest {
+                    elevation: Default::default(),
                     argv: vec!["/bin/sh".into(), "-c".into(), "true".into()],
                     cwd: None,
                     timeout_ms: Some(timeout),
@@ -1061,6 +1070,7 @@ fn a_sandboxed_process_cannot_write_or_replace_policy_files() {
         .block_on(f.process().exec(
             &f.context,
             &ExecRequest {
+                elevation: Default::default(),
                 argv: vec![
                     "/bin/sh".into(),
                     "-c".into(),
@@ -1231,6 +1241,7 @@ fn a_grant_lifetime_this_build_cannot_enforce_is_refused() {
                 workspace_id: f.context.workspace_id,
             },
             operation: None,
+            process: None,
         });
         assert!(!decision.is_allowed(), "{lifetime:?} must not authorize");
     }

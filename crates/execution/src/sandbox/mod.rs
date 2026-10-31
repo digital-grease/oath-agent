@@ -33,6 +33,8 @@ pub mod filter_probe;
 #[cfg(target_os = "linux")]
 pub mod orphans;
 #[cfg(target_os = "linux")]
+pub mod secret_environment;
+#[cfg(target_os = "linux")]
 pub mod syscall_filter;
 
 use std::path::{Path, PathBuf};
@@ -217,6 +219,7 @@ impl WorkspaceAccess {
                     workspace_id: context.workspace_id,
                 },
                 operation: None,
+                process: None,
             })
         };
         if !holds("filesystem.read") {
@@ -668,6 +671,11 @@ pub struct Spawned {
     pub child: tokio::process::Child,
     #[cfg(target_os = "linux")]
     cgroup: Option<cgroup::SandboxCgroup>,
+    /// The sealed arguments that carry its secrets' values to bubblewrap,
+    /// held while the process runs, since its trampoline opens them through
+    /// the host's own descriptor.
+    #[cfg(target_os = "linux")]
+    secrets: Option<secret_environment::SealedSecrets>,
 }
 
 impl Spawned {
@@ -678,6 +686,8 @@ impl Spawned {
             child,
             #[cfg(target_os = "linux")]
             cgroup: None,
+            #[cfg(target_os = "linux")]
+            secrets: None,
         }
     }
 
@@ -687,7 +697,15 @@ impl Spawned {
         Self {
             child,
             cgroup: Some(cgroup),
+            secrets: None,
         }
+    }
+
+    /// The same, holding `secrets` for as long as its process runs.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn holding(mut self, secrets: Option<secret_environment::SealedSecrets>) -> Self {
+        self.secrets = secrets;
+        self
     }
 
     /// The cgroup its sandbox was placed in.
@@ -747,6 +765,36 @@ pub trait SandboxBackend: Send + Sync + std::fmt::Debug {
         stdin: bool,
     ) -> std::io::Result<Spawned>;
 
+    /// As [`SandboxBackend::spawn`], the command's environment also holding
+    /// `secrets`, each a variable and its value: the values of the secret
+    /// references its spec names, `VALUE` form, in that order. A value never
+    /// reaches a command line, which every user of the machine can read.
+    ///
+    /// The default launches with none and refuses any: a backend that has
+    /// not said how it delivers a value delivers none.
+    ///
+    /// # Errors
+    ///
+    /// Returns the launch failure, and [`std::io::ErrorKind::Unsupported`]
+    /// from the default when `secrets` is not empty.
+    fn spawn_with_secrets(
+        &self,
+        prepared: &PreparedSandbox,
+        sandbox: SandboxId,
+        cwd: &str,
+        command: &CommandLine,
+        stdin: bool,
+        secrets: &[(&str, &oath_core::secret::Secret)],
+    ) -> std::io::Result<Spawned> {
+        if !secrets.is_empty() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "this sandbox backend delivers no secret reference",
+            ));
+        }
+        self.spawn(prepared, sandbox, cwd, command, stdin)
+    }
+
     /// Deliver `signal` to the command a sandbox runs, whose launcher is the
     /// supervisor's child `launcher_pid`.
     ///
@@ -803,6 +851,9 @@ pub struct SandboxedChild {
     child: tokio::process::Child,
     #[cfg(target_os = "linux")]
     cgroup: Option<cgroup::SandboxCgroup>,
+    /// Held until the process is gone.
+    #[cfg(target_os = "linux")]
+    _secrets: Option<secret_environment::SealedSecrets>,
     backend: std::sync::Arc<dyn SandboxBackend>,
 }
 
@@ -813,6 +864,8 @@ impl SandboxedChild {
             child: spawned.child,
             #[cfg(target_os = "linux")]
             cgroup: spawned.cgroup,
+            #[cfg(target_os = "linux")]
+            _secrets: spawned.secrets,
             backend,
         }
     }

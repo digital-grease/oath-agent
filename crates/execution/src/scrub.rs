@@ -1,0 +1,282 @@
+//! Scrubbing a revealed secret out of what a process prints.
+//!
+//! A process given a secret's value may print it, and what it prints
+//! becomes an `exec`'s preview, an artifact, an observation the model reads
+//! and the events that carry it. Each of those is a record, and a record
+//! never holds a credential (invariant 5), so every byte a process holding a
+//! value prints passes through a [`Scrubber`] before anything keeps it: the
+//! exact bytes of each value, and their base64 forms, are replaced by
+//! [`REDACTED`].
+//!
+//! # Base64
+//!
+//! **Provisional**: the standard and the URL-safe alphabets, the value encoded
+//! on its own. Only the characters its bytes fix alone are matched, every whole
+//! six bits, which an unpadded encoding and a padded one share, and which stay
+//! the same when the value is followed by more bytes in a longer encoding. A
+//! value encoded starting partway through a group of three bytes, inside some
+//! longer encoded text, is not found; nor is any other encoding, hexadecimal,
+//! URL escaping or a value split by the process. Scrubbing is defence in depth:
+//! a process given a value may write it into the workspace or send it wherever
+//! it can reach, and the reveal is the person's decision for exactly that
+//! reason.
+//!
+//! # A value split across reads
+//!
+//! Output arrives in pieces, and a value can straddle two. A scrubber holds
+//! back the longest tail of what it has been given that could be the start
+//! of a value, and releases it once the next piece says it is not, or at
+//! the end. A tail still held at the end is the start of a value cut off by
+//! the end of the stream, or by a capture's bound: it is replaced too, when
+//! it is at least [`PARTIAL_MATCH_BYTES`] long.
+
+use base64::Engine as _;
+
+/// What a value, or one of its forms, is replaced with.
+pub const REDACTED: &[u8] = b"[secret redacted]";
+
+/// The shortest start of a value replaced at the end of a stream.
+///
+/// **Provisional.** A shorter start is as likely an ordinary byte that
+/// happens to begin a value as a cut-off value, and replacing it would
+/// corrupt ordinary output for nothing: three bytes of a credential are not
+/// the credential.
+pub const PARTIAL_MATCH_BYTES: usize = 4;
+
+/// The forms of one or more values to replace, and what is held back.
+#[derive(Default)]
+pub struct Scrubber {
+    patterns: Vec<zeroize::Zeroizing<Vec<u8>>>,
+    held: zeroize::Zeroizing<Vec<u8>>,
+}
+
+impl std::fmt::Debug for Scrubber {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Scrubber")
+            .field("patterns", &self.patterns.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl Scrubber {
+    /// A scrubber that replaces nothing: a process given no value.
+    #[must_use]
+    pub fn none() -> Self {
+        Self::default()
+    }
+
+    /// A scrubber for `values`: each value's bytes and its base64 forms.
+    #[must_use]
+    pub fn for_values<'a>(values: impl IntoIterator<Item = &'a [u8]>) -> Self {
+        let mut patterns: Vec<zeroize::Zeroizing<Vec<u8>>> = Vec::new();
+        for value in values {
+            if value.is_empty() {
+                continue;
+            }
+            patterns.push(zeroize::Zeroizing::new(value.to_vec()));
+            // The characters every whole six bits of the value fix.
+            let fixed = value.len() * 8 / 6;
+            for engine in [
+                &base64::engine::general_purpose::STANDARD_NO_PAD,
+                &base64::engine::general_purpose::URL_SAFE_NO_PAD,
+            ] {
+                let mut encoded = zeroize::Zeroizing::new(engine.encode(value).into_bytes());
+                encoded.truncate(fixed);
+                if !encoded.is_empty() && !patterns.iter().any(|p| **p == *encoded) {
+                    patterns.push(zeroize::Zeroizing::new(encoded.to_vec()));
+                }
+            }
+        }
+        // Longest first, so a value is replaced whole before a shorter form
+        // that is part of it is looked for.
+        patterns.sort_by_key(|p| std::cmp::Reverse(p.len()));
+        Self {
+            patterns,
+            held: zeroize::Zeroizing::new(Vec::new()),
+        }
+    }
+
+    /// Whether it replaces anything at all.
+    #[must_use]
+    pub fn is_active(&self) -> bool {
+        !self.patterns.is_empty()
+    }
+
+    /// `bytes`, the next piece of the stream, scrubbed: what can be released
+    /// now. Whatever could still be the start of a value is held back for
+    /// the next piece or [`Scrubber::finish`].
+    pub fn feed(&mut self, bytes: &[u8]) -> Vec<u8> {
+        if !self.is_active() {
+            return bytes.to_vec();
+        }
+        let mut pending = zeroize::Zeroizing::new(std::mem::take(&mut *self.held));
+        pending.extend_from_slice(bytes);
+        let mut out = Vec::with_capacity(pending.len());
+        let mut at = 0;
+        while at < pending.len() {
+            if let Some(len) = self.match_at(&pending[at..]) {
+                out.extend_from_slice(REDACTED);
+                at += len;
+                continue;
+            }
+            // From here to the end could be a value still arriving: hold it.
+            if self.could_start(&pending[at..]) {
+                self.held.extend_from_slice(&pending[at..]);
+                return out;
+            }
+            out.push(pending[at]);
+            at += 1;
+        }
+        out
+    }
+
+    /// The end of the stream: what was held back, replaced when it is the
+    /// start of a value at least [`PARTIAL_MATCH_BYTES`] long.
+    pub fn finish(&mut self) -> Vec<u8> {
+        let held = zeroize::Zeroizing::new(std::mem::take(&mut *self.held));
+        if held.is_empty() {
+            return Vec::new();
+        }
+        // The held tail begins as the start of a value; the scan below
+        // replaces it, or releases its first byte and looks again.
+        let mut out = Vec::new();
+        let mut at = 0;
+        while at < held.len() {
+            let rest = &held[at..];
+            if rest.len() >= PARTIAL_MATCH_BYTES && self.could_start(rest) {
+                out.extend_from_slice(REDACTED);
+                return out;
+            }
+            out.push(held[at]);
+            at += 1;
+        }
+        out
+    }
+
+    /// `bytes`, a whole stream, scrubbed.
+    #[must_use]
+    pub fn whole(values: &Self, bytes: &[u8]) -> Vec<u8> {
+        let mut scrubber = Self {
+            patterns: values.patterns.clone(),
+            held: zeroize::Zeroizing::new(Vec::new()),
+        };
+        let mut out = scrubber.feed(bytes);
+        out.extend(scrubber.finish());
+        out
+    }
+
+    /// The length of the longest form that `bytes` begins with.
+    fn match_at(&self, bytes: &[u8]) -> Option<usize> {
+        self.patterns
+            .iter()
+            .find(|p| bytes.starts_with(p))
+            .map(|p| p.len())
+    }
+
+    /// Whether `bytes`, all of what is left, is a proper start of a form.
+    fn could_start(&self, bytes: &[u8]) -> bool {
+        self.patterns
+            .iter()
+            .any(|p| bytes.len() < p.len() && p.starts_with(bytes))
+    }
+}
+
+impl Clone for Scrubber {
+    fn clone(&self) -> Self {
+        Self {
+            patterns: self.patterns.clone(),
+            held: zeroize::Zeroizing::new(Vec::new()),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const VALUE: &[u8] = b"s3cr3t-t0ken-value";
+
+    fn contains(haystack: &[u8], needle: &[u8]) -> bool {
+        haystack.windows(needle.len()).any(|w| w == needle)
+    }
+
+    #[test]
+    fn a_value_and_its_base64_forms_are_replaced() {
+        let scrubber = Scrubber::for_values([VALUE]);
+        let standard = base64::engine::general_purpose::STANDARD.encode(VALUE);
+        let url = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(b"\xfb\xff??>>value");
+        let url_scrubber = Scrubber::for_values([&b"\xfb\xff??>>value"[..]]);
+        let text = format!("token={} b64={standard}\n", String::from_utf8_lossy(VALUE));
+        let out = Scrubber::whole(&scrubber, text.as_bytes());
+        assert!(!contains(&out, VALUE));
+        assert!(!contains(&out, standard.trim_end_matches('=').as_bytes()));
+        assert_eq!(
+            out,
+            format!(
+                "token={} b64={}\n",
+                String::from_utf8_lossy(REDACTED),
+                String::from_utf8_lossy(REDACTED)
+            )
+            .into_bytes()
+        );
+        let url_out = Scrubber::whole(&url_scrubber, format!("u={url}").as_bytes());
+        assert!(!contains(&url_out, url.as_bytes()), "the URL-safe form too");
+    }
+
+    #[test]
+    fn a_value_inside_a_longer_encoding_is_found_by_the_bits_it_fixes() {
+        // Followed by more bytes, the last character of the value's own
+        // encoding changes; the characters its bytes fix alone do not.
+        let scrubber = Scrubber::for_values([&b"abcdefgh"[..]]);
+        let longer = base64::engine::general_purpose::STANDARD.encode(b"abcdefghXYZ");
+        let fixed = &base64::engine::general_purpose::STANDARD.encode(b"abcdefgh")[..10];
+        assert!(longer.starts_with(fixed));
+        let out = Scrubber::whole(&scrubber, longer.as_bytes());
+        assert!(
+            !contains(&out, fixed.as_bytes()),
+            "{}",
+            String::from_utf8_lossy(&out)
+        );
+    }
+
+    #[test]
+    fn a_value_split_across_pieces_is_replaced_and_ordinary_text_is_kept() {
+        for split in 1..VALUE.len() {
+            let mut scrubber = Scrubber::for_values([VALUE]);
+            let mut out = scrubber.feed(b"before ");
+            out.extend(scrubber.feed(&VALUE[..split]));
+            out.extend(scrubber.feed(&VALUE[split..]));
+            out.extend(scrubber.feed(b" after"));
+            out.extend(scrubber.finish());
+            assert_eq!(
+                out,
+                [&b"before "[..], REDACTED, b" after"].concat(),
+                "split at {split}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_value_cut_off_at_the_end_is_replaced_from_its_fourth_byte() {
+        let scrubber = Scrubber::for_values([VALUE]);
+        let cut = Scrubber::whole(&scrubber, &[b"x".as_slice(), &VALUE[..6]].concat());
+        assert_eq!(cut, [b"x".as_slice(), REDACTED].concat());
+        // Three bytes are released: too short to tell from ordinary text.
+        let short = Scrubber::whole(&scrubber, &VALUE[..3]);
+        assert_eq!(short, VALUE[..3].to_vec());
+    }
+
+    #[test]
+    fn a_scrubber_for_no_value_changes_nothing() {
+        let mut scrubber = Scrubber::none();
+        assert!(!scrubber.is_active());
+        assert_eq!(scrubber.feed(b"anything"), b"anything".to_vec());
+        assert!(scrubber.finish().is_empty());
+    }
+
+    #[test]
+    fn its_debug_names_no_value() {
+        let scrubber = Scrubber::for_values([VALUE]);
+        assert!(!format!("{scrubber:?}").contains("s3cr3t"));
+    }
+}

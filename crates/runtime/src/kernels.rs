@@ -460,6 +460,7 @@ impl PythonHost {
         let channelled = self
             .supervisor
             .start_channelled(Launch {
+                elevated: oath_execution::supervisor::Elevated::none(),
                 context: &context,
                 access,
                 workspace_root: &workspace_root,

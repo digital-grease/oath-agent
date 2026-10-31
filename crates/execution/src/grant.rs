@@ -54,7 +54,8 @@ pub(crate) fn mismatch(
     match grant.subject {
         GrantSubject::Agent(agent_id) if agent_id == request.agent_id => {}
         // A grant issued to a process authorizes that process, not the agent
-        // that supervises it.
+        // that supervises it, and only for a request made for it.
+        GrantSubject::Process(process_id) if request.process == Some(process_id) => {}
         _ => return Some(DenialReason::NoMatchingGrant),
     }
     if grant.capability != request.capability {
@@ -157,6 +158,7 @@ mod tests {
                     workspace_id: self.workspace_id,
                 },
                 operation: None,
+                process: None,
             }
         }
     }
@@ -231,8 +233,16 @@ mod tests {
         // it can reach.
         let w = World::new();
         let mut process_grant = w.grant("process.exec");
-        process_grant.subject = GrantSubject::Process(oath_core::ids::ProcessId::generate());
+        let process = oath_core::ids::ProcessId::generate();
+        process_grant.subject = GrantSubject::Process(process);
         assert!(!covers(&process_grant, &w.request("process.exec")));
+        // It covers a request made for its own process, and for no other.
+        let mut for_it = w.request("process.exec");
+        for_it.process = Some(process);
+        assert!(covers(&process_grant, &for_it));
+        let mut for_another = w.request("process.exec");
+        for_another.process = Some(oath_core::ids::ProcessId::generate());
+        assert!(!covers(&process_grant, &for_another));
     }
 
     #[test]

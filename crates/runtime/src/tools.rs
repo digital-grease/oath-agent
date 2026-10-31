@@ -52,7 +52,7 @@ use oath_execution::capability::filesystem::{
     FilesystemCapability, PatchRequest, ReadRequest, SearchRequest,
 };
 use oath_execution::capability::process::{
-    ControlOutcome, ExecRequest, ProcessCapability, ProcessControl, StartRequest,
+    ControlOutcome, ExecRequest, ProcessCapability, ProcessControl, ProcessElevation, StartRequest,
 };
 use oath_execution::{
     Authorization, CapabilityContext, CapabilityError, DispatchMark, ResultPayload,
@@ -971,7 +971,10 @@ impl ToolCatalog {
             ToolDescriptor {
                 name: "exec".into(),
                 description: "Run one command to completion in the workspace. Argument vector \
-                              form; there is no shell."
+                              form; there is no shell. A command that needs a credential names \
+                              it in env_refs, an environment variable and the credential \
+                              binding a person declared for processes; its value is asked of \
+                              the person for this command alone."
                     .into(),
                 input_schema: serde_json::json!({
                     "type": "object",
@@ -984,7 +987,9 @@ impl ToolCatalog {
                             "items": { "type": "string" }
                         },
                         "cwd": { "type": "string" },
-                        "timeout_ms": { "type": "integer", "minimum": 1 }
+                        "timeout_ms": { "type": "integer", "minimum": 1 },
+                        "grants": process_grants_schema(),
+                        "env_refs": env_refs_schema()
                     }
                 }),
             },
@@ -992,7 +997,8 @@ impl ToolCatalog {
                 name: "process.start".into(),
                 description: "Start a long-running command, such as a server or a watcher, and \
                               keep it running. Returns its process id, for the other process \
-                              tools. Argument vector form; there is no shell."
+                              tools. Argument vector form; there is no shell. Takes \
+                              exec's arguments but timeout_ms."
                     .into(),
                 input_schema: serde_json::json!({
                     "type": "object",
@@ -1000,7 +1006,9 @@ impl ToolCatalog {
                     "additionalProperties": false,
                     "properties": {
                         "argv": { "type": "array", "minItems": 1, "items": { "type": "string" } },
-                        "cwd": { "type": "string" }
+                        "cwd": { "type": "string" },
+                        "grants": process_grants_schema(),
+                        "env_refs": env_refs_schema()
                     }
                 }),
             },
@@ -1245,15 +1253,16 @@ impl ToolCatalog {
                     PreparedRequest::Patch(request),
                 ))
             }),
-            "exec" => parse(&call.arguments).and_then(|request| {
+            // With what the process asks for itself, each decided now.
+            "exec" => parse::<ExecRequest>(&call.arguments).and_then(|request| {
                 Ok((
-                    self.process.authorize_exec(context)?,
+                    self.process.authorize_exec(context, &request.elevation)?,
                     PreparedRequest::Exec(request),
                 ))
             }),
-            "process.start" => parse(&call.arguments).and_then(|request| {
+            "process.start" => parse::<StartRequest>(&call.arguments).and_then(|request| {
                 Ok((
-                    self.process.authorize_start(context)?,
+                    self.process.authorize_start(context, &request.elevation)?,
                     PreparedRequest::Start(request),
                 ))
             }),
@@ -1291,8 +1300,10 @@ impl ToolCatalog {
             "python.execute" => parse::<PythonRequest>(&call.arguments)
                 .and_then(PythonRequest::checked)
                 .and_then(|request| {
+                    // A kernel never asks for anything of its own.
                     Ok((
-                        self.process.authorize_exec(context)?,
+                        self.process
+                            .authorize_exec(context, &ProcessElevation::default())?,
                         PreparedRequest::Python(request),
                     ))
                 }),
@@ -2422,6 +2433,40 @@ impl PythonRequest {
     }
 }
 
+/// The schema of `exec`'s and `process.start`'s `grants`: capability
+/// requests for that process alone, `network.connect` over destinations. The
+/// bounds are the host's to check: eight destinations a process, all its grants
+/// together.
+fn process_grants_schema() -> serde_json::Value {
+    serde_json::json!({
+        "type": "array",
+        "items": {
+            "type": "object",
+            "required": ["capability", "destinations"],
+            "additionalProperties": false,
+            "properties": {
+                "capability": { "type": "string", "enum": ["network.connect"] },
+                "destinations": {
+                    "type": "array",
+                    "minItems": 1,
+                    "items": { "type": "string" }
+                }
+            }
+        }
+    })
+}
+
+/// The schema of `exec`'s and `process.start`'s `env_refs`: a variable,
+/// `[A-Z_][A-Z0-9_]*`, to the name of the `process:<name>` credential
+/// binding whose value goes in it. The host checks the names and the bound of
+/// eight.
+fn env_refs_schema() -> serde_json::Value {
+    serde_json::json!({
+        "type": "object",
+        "additionalProperties": { "type": "string" }
+    })
+}
+
 /// A parsed call, by tool.
 #[derive(Debug)]
 enum PreparedRequest {
@@ -2825,7 +2870,12 @@ mod tests {
         // them would put security metadata into a prompt where a model could
         // reason about it.
         for tool in ToolCatalog::descriptors() {
-            let rendered = serde_json::to_string(&tool).unwrap();
+            // `exec`'s and `process.start`'s `grants` is an argument the model
+            // fills, not metadata about the tool: its own name is left out of
+            // the search.
+            let rendered = serde_json::to_string(&tool)
+                .unwrap()
+                .replace("\"grants\":", "");
             for leaked in ["required_capabilities", "risk", "grant", "filesystem.write"] {
                 assert!(!rendered.contains(leaked), "{} leaked {leaked}", tool.name);
             }

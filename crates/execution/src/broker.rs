@@ -40,6 +40,18 @@ pub struct CapabilityRequest {
     /// A refusal names it, and its causation is the event that requested the
     /// operation, so a denial is attributable to the tool call it refused.
     pub operation: Option<OperationBinding>,
+    /// The process the request is made for, when it asks for that process's
+    /// own grant rather than the agent's: an `exec`'s or a `process.start`'s
+    /// `grants` and `env_refs`.
+    ///
+    /// The agent asks, and its own grants, a policy rule or a person's
+    /// answer authorize, as for any request; what is minted is the
+    /// process's, the `PROCESS` subject with the `OPERATION` lifetime, never
+    /// the agent's, so no agent gathers standing network or secret authority
+    /// from what one of its processes asked for. A request for one of
+    /// [`oath_core::capability::PROCESS_ONLY_CAPABILITIES`] made for no
+    /// process is answered `UNSUPPORTED`: no agent holds them.
+    pub process: Option<oath_core::ids::ProcessId>,
 }
 
 /// The operation an authority check is made for.
@@ -174,6 +186,7 @@ mod tests {
             capability: capability.parse().unwrap(),
             resource_scope: ResourceScope::Nothing,
             operation: None,
+            process: None,
         }
     }
 

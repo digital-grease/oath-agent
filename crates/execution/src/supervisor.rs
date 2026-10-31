@@ -93,6 +93,68 @@ pub struct Launch<'a> {
     /// fixed two, the paths the root's policy files classify, and whose
     /// grants leave a classified path writable.
     pub protection: crate::protected::Protection,
+    /// What the process holds of its own: the identity its grants were
+    /// minted for, its destinations and its secrets' values. [`Elevated::none`]
+    /// for every process that asked for nothing, and always for a kernel's, a
+    /// local server's or a skill's, which never ask.
+    pub elevated: Elevated,
+}
+
+/// What a process holds of its own at its launch.
+///
+/// Its values are put in its launcher's environment and nowhere else: the
+/// spec names each reference's variable, binding and form, never a value,
+/// and what the process prints is scrubbed of each before it is kept
+/// ([`crate::scrub`]). `Debug` names no value.
+#[derive(Default)]
+pub struct Elevated {
+    /// The identity its grants were minted for, which it is registered as;
+    /// `None` for a process that asked for nothing, given one at
+    /// registration.
+    pub process_id: Option<ProcessId>,
+    /// Where its `network.connect` reaches, through the egress gateway.
+    pub destinations: Vec<oath_core::egress::NetworkDestination>,
+    /// Its references, each with its value.
+    pub secrets: Vec<(
+        oath_core::sandbox::SecretReference,
+        oath_core::secret::Secret,
+    )>,
+}
+
+impl Elevated {
+    /// Nothing: a process that asked for nothing of its own.
+    #[must_use]
+    pub fn none() -> Self {
+        Self::default()
+    }
+
+    /// Whether it holds nothing of its own.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.process_id.is_none() && self.destinations.is_empty() && self.secrets.is_empty()
+    }
+
+    /// The scrubber for what a process holding these values prints.
+    fn scrubber(&self) -> crate::scrub::Scrubber {
+        crate::scrub::Scrubber::for_values(
+            self.secrets
+                .iter()
+                .map(|(_, value)| value.expose_to_send().as_bytes()),
+        )
+    }
+}
+
+impl std::fmt::Debug for Elevated {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Elevated")
+            .field("process_id", &self.process_id)
+            .field("destinations", &self.destinations)
+            .field(
+                "secrets",
+                &self.secrets.iter().map(|(r, _)| r).collect::<Vec<_>>(),
+            )
+            .finish()
+    }
 }
 
 impl std::fmt::Debug for Launch<'_> {
@@ -109,6 +171,7 @@ impl std::fmt::Debug for Launch<'_> {
             .field("extensions", &self.extensions)
             .field("dispatch", &self.dispatch.is_some())
             .field("protection", &self.protection)
+            .field("elevated", &self.elevated)
             .finish()
     }
 }
@@ -330,6 +393,14 @@ impl ProcessSupervisor {
         &self.backend
     }
 
+    /// A new process's identity, from the host's identities: one a process
+    /// is authorized under before it is registered, its own grants naming
+    /// it.
+    #[must_use]
+    pub fn next_process_id(&self) -> ProcessId {
+        self.writer.ids().next()
+    }
+
     /// Run one process to completion inside a sandbox.
     ///
     /// # Errors
@@ -351,6 +422,7 @@ impl ProcessSupervisor {
                 launch.python_runtime.as_deref(),
                 &launch.extensions,
                 &launch.protection,
+                &launch.elevated,
             )
             .await?;
         if let Err(error) = self.dispatch(&mut launch, process_id) {
@@ -359,8 +431,14 @@ impl ProcessSupervisor {
         }
 
         let began = Instant::now();
-        let mut child = match self.spawn(&prepared, sandbox_id, &launch.cwd, &launch.command, false)
-        {
+        let mut child = match self.spawn(
+            &prepared,
+            sandbox_id,
+            &launch.cwd,
+            &launch.command,
+            false,
+            &launch.elevated,
+        ) {
             Ok(child) => child,
             Err(error) => {
                 tracing::warn!(%error, "a registered process could not be launched");
@@ -416,13 +494,21 @@ impl ProcessSupervisor {
                 launch.python_runtime.as_deref(),
                 &launch.extensions,
                 &launch.protection,
+                &launch.elevated,
             )
             .await?;
         if let Err(error) = self.dispatch(&mut launch, process_id) {
             self.unwatch(process_id);
             return Err(error);
         }
-        let child = match self.spawn(&prepared, sandbox_id, &launch.cwd, &launch.command, true) {
+        let child = match self.spawn(
+            &prepared,
+            sandbox_id,
+            &launch.cwd,
+            &launch.command,
+            true,
+            &launch.elevated,
+        ) {
             Ok(child) => child,
             Err(error) => {
                 tracing::warn!(%error, "a registered process could not be launched");
@@ -443,6 +529,7 @@ impl ProcessSupervisor {
             clock: Arc::clone(&self.clock),
             artifacts: Arc::clone(&self.artifacts),
             protected,
+            scrubber: launch.elevated.scrubber(),
         });
         Ok(process_id)
     }
@@ -460,6 +547,13 @@ impl ProcessSupervisor {
         mut launch: Launch<'_>,
     ) -> CapabilityResult<crate::background::Channelled> {
         let context = launch.context;
+        // A kernel, a local server and a skill's runner never ask for
+        // anything of their own.
+        if !launch.elevated.is_empty() {
+            return Err(CapabilityError::InvalidArguments {
+                detail: "a channelled process holds no grant or secret of its own".to_owned(),
+            });
+        }
         let (prepared, process_id, sandbox_id, protected) = self
             .register(
                 context,
@@ -469,13 +563,21 @@ impl ProcessSupervisor {
                 launch.python_runtime.as_deref(),
                 &launch.extensions,
                 &launch.protection,
+                &launch.elevated,
             )
             .await?;
         if let Err(error) = self.dispatch(&mut launch, process_id) {
             self.unwatch(process_id);
             return Err(error);
         }
-        let child = match self.spawn(&prepared, sandbox_id, &launch.cwd, &launch.command, true) {
+        let child = match self.spawn(
+            &prepared,
+            sandbox_id,
+            &launch.cwd,
+            &launch.command,
+            true,
+            &Elevated::none(),
+        ) {
             Ok(child) => child,
             Err(error) => {
                 tracing::warn!(%error, "a registered kernel could not be launched");
@@ -496,6 +598,7 @@ impl ProcessSupervisor {
             clock: Arc::clone(&self.clock),
             artifacts: Arc::clone(&self.artifacts),
             protected,
+            scrubber: crate::scrub::Scrubber::none(),
         }))
     }
 
@@ -648,7 +751,14 @@ impl ProcessSupervisor {
             instance_id,
             extension_id,
         };
-        let child = match self.spawn(&prepared, sandbox_id, &launch.cwd, &launch.command, true) {
+        let child = match self.spawn(
+            &prepared,
+            sandbox_id,
+            &launch.cwd,
+            &launch.command,
+            true,
+            &Elevated::none(),
+        ) {
             Ok(child) => child,
             Err(error) => {
                 tracing::warn!(%error, "a registered plugin could not be launched");
@@ -674,6 +784,7 @@ impl ProcessSupervisor {
             clock: Arc::clone(&self.clock),
             artifacts: Arc::clone(&self.artifacts),
             protected: None,
+            scrubber: crate::scrub::Scrubber::none(),
         }))
     }
 
@@ -687,9 +798,17 @@ impl ProcessSupervisor {
         cwd: &str,
         command: &CommandLine,
         stdin: bool,
+        elevated: &Elevated,
     ) -> std::io::Result<SandboxedChild> {
+        // The values go in the launcher's environment, by the backend, and
+        // never on a command line.
+        let secrets: Vec<(&str, &oath_core::secret::Secret)> = elevated
+            .secrets
+            .iter()
+            .map(|(reference, value)| (reference.variable.as_str(), value))
+            .collect();
         self.backend
-            .spawn(prepared, sandbox, cwd, command, stdin)
+            .spawn_with_secrets(prepared, sandbox, cwd, command, stdin, &secrets)
             .map(|spawned| SandboxedChild::new(spawned, Arc::clone(&self.backend)))
     }
 
@@ -747,6 +866,7 @@ impl ProcessSupervisor {
         python_runtime: Option<&Path>,
         extensions: &[ExtensionMount],
         protection: &crate::protected::Protection,
+        elevated: &Elevated,
     ) -> CapabilityResult<(
         crate::sandbox::PreparedSandbox,
         ProcessId,
@@ -755,6 +875,19 @@ impl ProcessSupervisor {
     )> {
         let git_metadata = std::fs::symlink_metadata(workspace_root.join(".git")).is_ok();
         let mut spec = derive_spec(access, git_metadata, &self.layout);
+        // What the process holds of its own: each reference by variable,
+        // binding and form, and its destinations, which the digest covers;
+        // never a value.
+        spec.secrets = elevated
+            .secrets
+            .iter()
+            .map(|(reference, _)| reference.clone())
+            .collect();
+        if !elevated.destinations.is_empty() {
+            spec.network = oath_core::sandbox::NetworkPolicy::Gateway {
+                destinations: elevated.destinations.clone(),
+            };
+        }
         let base_digest = oath_store::artifact::content_digest(&spec.canonical_bytes());
         // Before a writable workspace is mounted, its protected paths are
         // found through directory handles; one the sandbox cannot bind
@@ -836,7 +969,11 @@ impl ProcessSupervisor {
             // the record never says more than ran.
             applied_syscall_filter: prepared.applied_syscall_filter(),
             limit_reached: None,
-            id: self.writer.ids().next(),
+            // The identity its own grants were minted for, when it asked for
+            // any.
+            id: elevated
+                .process_id
+                .unwrap_or_else(|| self.writer.ids().next()),
             owner_agent_id: Some(context.agent_id),
             task_id: Some(context.task_id),
             workspace_id: Some(context.workspace_id),
@@ -927,11 +1064,14 @@ impl ProcessSupervisor {
                 None => std::future::pending::<()>().await,
             }
         };
+        // What it prints is scrubbed of its secrets' values as it is read,
+        // before anything keeps it.
+        let scrubber = launch.elevated.scrubber();
         let waited = tokio::select! {
             finished = tokio::time::timeout(launch.timeout, async {
                 tokio::join!(
-                    capture(stdout_pipe, MAX_CAPTURED_OUTPUT_BYTES),
-                    capture(stderr_pipe, MAX_CAPTURED_OUTPUT_BYTES),
+                    capture(stdout_pipe, MAX_CAPTURED_OUTPUT_BYTES, scrubber.clone()),
+                    capture(stderr_pipe, MAX_CAPTURED_OUTPUT_BYTES, scrubber.clone()),
                     child.wait(),
                 )
             }) => finished.map_err(|_| Stopped::Timeout),
@@ -1273,7 +1413,14 @@ const fn empty_end(status: ProcessStatus) -> ProcessEnd {
 /// of finishing, which turns a chatty command into a cancelled one. The count
 /// is returned so the summary can say what was dropped rather than quietly
 /// presenting a prefix as the whole.
-async fn capture(pipe: Option<impl tokio::io::AsyncRead + Unpin>, limit: usize) -> (Vec<u8>, u64) {
+///
+/// Every byte passes through `scrubber` first, so what is kept and counted
+/// is the stream with its process's secrets replaced.
+async fn capture(
+    pipe: Option<impl tokio::io::AsyncRead + Unpin>,
+    limit: usize,
+    mut scrubber: crate::scrub::Scrubber,
+) -> (Vec<u8>, u64) {
     use tokio::io::AsyncReadExt as _;
 
     let Some(mut pipe) = pipe else {
@@ -1282,17 +1429,25 @@ async fn capture(pipe: Option<impl tokio::io::AsyncRead + Unpin>, limit: usize) 
     let mut kept = Vec::new();
     let mut total = 0u64;
     let mut buffer = [0u8; 8192];
+    let keep = |piece: &[u8], kept: &mut Vec<u8>, total: &mut u64| {
+        *total += piece.len() as u64;
+        if kept.len() < limit {
+            let room = limit - kept.len();
+            kept.extend_from_slice(&piece[..piece.len().min(room)]);
+        }
+    };
     loop {
         match pipe.read(&mut buffer).await {
             Ok(0) | Err(_) => break,
             Ok(read) => {
-                total += read as u64;
-                if kept.len() < limit {
-                    let room = limit - kept.len();
-                    kept.extend_from_slice(&buffer[..read.min(room)]);
-                }
+                let scrubbed = scrubber.feed(&buffer[..read]);
+                keep(&scrubbed, &mut kept, &mut total);
             }
         }
     }
+    // A value is replaced whole before the bound is applied, so the bound
+    // cuts only what the scrubber already let through.
+    let rest = scrubber.finish();
+    keep(&rest, &mut kept, &mut total);
     (kept, total)
 }

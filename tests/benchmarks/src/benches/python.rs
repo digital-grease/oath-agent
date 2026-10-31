@@ -55,6 +55,7 @@ pub(super) fn run(size: BenchmarkSize, dir: &Path, python: &Path) -> BenchResult
         let channelled = world
             .supervisor
             .start_channelled(Launch {
+                elevated: oath_execution::supervisor::Elevated::none(),
                 context: &world.context,
                 access: WorkspaceAccess::ReadOnly,
                 workspace_root: &world.workspace,

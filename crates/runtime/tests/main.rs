@@ -49,6 +49,7 @@ mod write_isolation_acceptance;
 mod plan_deployments;
 mod plugin_host;
 mod policy_files;
+mod process_secrets;
 mod python_execution;
 mod remote_delegation;
 mod root_grants;

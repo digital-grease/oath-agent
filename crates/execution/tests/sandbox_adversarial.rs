@@ -159,6 +159,7 @@ impl Lab {
         runtime().block_on(self.process(grants).exec(
             &self.context(),
             &ExecRequest {
+                elevation: Default::default(),
                 argv: argv.iter().map(|s| (*s).to_owned()).collect(),
                 cwd: None,
                 timeout_ms: Some(timeout_ms),
@@ -838,6 +839,7 @@ fn a_host_that_cannot_build_the_sandbox_runs_nothing() {
         .block_on(process.exec(
             &lab.context(),
             &ExecRequest {
+                elevation: Default::default(),
                 argv: vec!["sh".into(), "-c".into(), "touch ran".into()],
                 cwd: None,
                 timeout_ms: Some(5_000),
@@ -947,7 +949,9 @@ fn a_cancellation_ends_a_running_process_tree() {
         let _ = raise.send(true);
     });
     let process = lab.process(READ);
-    let authorization = process.authorize_exec(&lab.context()).unwrap();
+    let authorization = process
+        .authorize_exec(&lab.context(), &Default::default())
+        .unwrap();
     let started = std::time::Instant::now();
     let error = runtime()
         .block_on(async {
@@ -955,6 +959,7 @@ fn a_cancellation_ends_a_running_process_tree() {
                 .exec_authorized(
                     authorization,
                     &ExecRequest {
+                        elevation: Default::default(),
                         argv: vec![
                             "sh".into(),
                             "-c".into(),
@@ -997,7 +1002,9 @@ fn a_stop_during_sandbox_setup_leaves_no_sandbox_running() {
     let process = lab.process(READ);
     for step in 0..120_u64 {
         let (raise, cancel) = tokio::sync::watch::channel(false);
-        let authorization = process.authorize_exec(&lab.context()).unwrap();
+        let authorization = process
+            .authorize_exec(&lab.context(), &Default::default())
+            .unwrap();
         let began = std::time::Instant::now();
         let error = runtime()
             .block_on(async {
@@ -1009,6 +1016,7 @@ fn a_stop_during_sandbox_setup_leaves_no_sandbox_running() {
                     .exec_authorized(
                         authorization,
                         &ExecRequest {
+                            elevation: Default::default(),
                             argv: vec![
                                 "sh".into(),
                                 "-c".into(),
@@ -1126,6 +1134,7 @@ fn output_that_cannot_be_stored_does_not_unmake_an_effect_that_happened() {
         .block_on(process.exec(
             &lab.context(),
             &ExecRequest {
+                elevation: Default::default(),
                 argv: vec![
                     "sh".into(),
                     "-c".into(),

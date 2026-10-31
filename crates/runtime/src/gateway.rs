@@ -508,6 +508,7 @@ impl McpGateway {
         let channelled = launcher
             .supervisor
             .start_channelled(Launch {
+                elevated: oath_execution::supervisor::Elevated::none(),
                 context: &owner,
                 access: plan.access,
                 workspace_root: &workspace_root,

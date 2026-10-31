@@ -129,6 +129,7 @@ impl Lab {
         );
         let ran = runtime()
             .block_on(supervisor.run(Launch {
+                elevated: oath_execution::supervisor::Elevated::none(),
                 context: &context,
                 access: WorkspaceAccess::ReadWrite,
                 workspace_root: &self.workspace,

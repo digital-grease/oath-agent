@@ -62,6 +62,10 @@
 //! * [`credential`] — the host's credential resolver, over the Secret Service
 //!   keyring and the environment, which the provider adapter and the MCP
 //!   gateway share;
+//! * [`process_secrets`] and [`scrub`]: a process's secret references, the
+//!   `process:<name>` bindings they name, the record that a value was asked for
+//!   and the value read at its launch; and the scrubbing of every value a
+//!   process holds out of what it prints;
 //! * [`account`]: the account store, the host's per-machine state directory and
 //!   identity, a ChatGPT account's record, its tokens in the keyring or a
 //!   protected file and in no record, and the lock renewal, signing in and
@@ -72,11 +76,11 @@
 //! Workspace views, change sets and publishing are built ([`isolation`]); a
 //! child's view is mounted into its sandbox, and a change set a verifier
 //! passed is published for a parent or a person. There is no presenter that puts
-//! an approval in front of a person, no secret broker and no egress gateway, and
-//! a sandbox a killed host left is not yet ended by the next host's recovery.
-//! The presenter is later work; the rest are recorded as not yet built. None of
-//! them is stubbed permissively: warns against "an unsandboxed shortcut", and a
-//! host that cannot build a sandbox runs no process at all.
+//! an approval in front of a person and no egress gateway, so no stand-in for a
+//! secret and no network for a process. The presenter is later work; the gateway
+//! is recorded as not yet built. None of them is stubbed permissively: warns
+//! against "an unsandboxed shortcut", and a host that cannot build a sandbox
+//! runs no process at all.
 
 #![forbid(unsafe_code)]
 
@@ -94,10 +98,12 @@ mod grant;
 pub mod isolation;
 pub mod package;
 pub mod policy;
+pub mod process_secrets;
 pub mod protected;
 pub mod python;
 pub mod reserved;
 pub mod sandbox;
+pub mod scrub;
 pub mod setting;
 pub mod supervisor;
 pub mod workspace;

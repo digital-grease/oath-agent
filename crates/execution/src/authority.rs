@@ -55,9 +55,9 @@ use std::sync::Arc;
 
 use oath_core::authority::EvidenceAuthority;
 use oath_core::capability::{
-    ApprovalResolution, ApprovalStatus, Capability, CapabilityGrant, DelegationPolicy,
-    GrantConstraints, GrantIssuer, GrantLifetime, GrantStatus, GrantSubject, PolicySubject,
-    PolicyTarget,
+    ApprovalResolution, ApprovalStatus, BUILT_IN_REVEAL_RULE, Capability, CapabilityGrant,
+    DelegationPolicy, GrantConstraints, GrantIssuer, GrantLifetime, GrantStatus, GrantSubject,
+    PolicySubject, PolicyTarget, is_process_only, is_reveal,
 };
 use oath_core::event::{
     CapabilityApprovalRequired, CapabilityDenied, CapabilityGrantConsumed, CapabilityGrantHeld,
@@ -132,6 +132,13 @@ impl SupportedCapabilities {
             "integration.mcp.write",
             // Delegating a task to a remote agent, asked about first.
             "integration.a2a.delegate",
+            // A process's own `secrets.reveal`, the value of a binding declared
+            // for revealing put in its environment, asked of the person for
+            // each process. Not `network.connect` or `secrets.use` yet: the
+            // egress gateway that enforces the one and swaps the other's
+            // stand-in is, so until it lands a process asking for either is
+            // answered unsupported.
+            "secrets.reveal",
         ])
     }
 
@@ -282,6 +289,18 @@ impl PolicyBroker {
             });
         }
 
+        // `secrets.reveal` is asked of the person for each process and never
+        // waived by a standing rule: whatever the rules say, it is a question,
+        // and only an answer given once answers it.
+        let verdict = if is_reveal(&request.capability) {
+            reveal_verdict(evaluation.verdict)
+        } else {
+            evaluation.verdict
+        };
+        let evaluation = crate::policy::PolicyEvaluation {
+            verdict,
+            ..evaluation
+        };
         let stored =
             grant_repo::list_active_for_subject(&reader, GrantSubject::Agent(request.agent_id))?;
         let mut candidates: Vec<Candidate<'_>> = self
@@ -295,7 +314,7 @@ impl PolicyBroker {
                 grant,
                 stored: true,
             }))
-            .filter(|c| eligible(c.grant, &evaluation.verdict))
+            .filter(|c| eligible(c.grant, &evaluation.verdict) && answers_reveal(c, request))
             .collect();
         // Spend nothing that need not be spent: a standing grant answers
         // before a one-use grant is consumed for the same request. Stable, so
@@ -305,6 +324,18 @@ impl PolicyBroker {
         let mut refusal = DenialReason::NoMatchingGrant;
         for candidate in &candidates {
             match self.try_use(candidate, request, &evaluation.verdict) {
+                // A request made for a process is answered by the agent's
+                // grant and held by the process: its own grant, derived from
+                // the one that answered.
+                Ok(grant_id) if request.process.is_some() => {
+                    let derived = under(candidate.grant, &evaluation.verdict);
+                    return self.mint_for_process(
+                        request,
+                        derived_issuer(candidate),
+                        candidate.stored.then_some(grant_id),
+                        derived.constraints,
+                    );
+                }
                 Ok(grant_id) => return Ok(AuthorizationDecision::Authorized { grant_id }),
                 Err(Refusal::NotApplicable) => {}
                 Err(Refusal::Specific(reason)) => refusal = reason,
@@ -332,6 +363,15 @@ impl PolicyBroker {
                         AuthorizationDecision::ApprovalRequired
                     }
                 }
+            }
+            // A rule's grant for a process's request is the process's, for
+            // that operation alone, and never the agent's standing one
+            // ('s second disagreement).
+            PolicyVerdict::Allow {
+                rule_id,
+                constraints,
+            } if request.process.is_some() => {
+                self.mint_for_process(request, GrantIssuer::Policy { rule_id }, None, constraints)?
             }
             PolicyVerdict::Allow {
                 rule_id,
@@ -599,6 +639,130 @@ impl PolicyBroker {
             grant_id: minted.id,
         })
     }
+
+    /// Mint the grant a process holds for the request made for it: the
+    /// `PROCESS` subject, the capability and resource asked for and nothing
+    /// wider, the `OPERATION` lifetime, from the operation's authorization
+    /// to its process's end, naming that operation in
+    /// `held_for_operation_id`, which the grant sweep finds it by and which
+    /// no dispatch spends. `issued_by` is the authority it was issued under:
+    /// the rule that minted it, or the issuer of the agent's grant that
+    /// answered, which `parent` then names when it is stored.
+    ///
+    /// A request made for a process but for no operation names nothing to
+    /// bound the grant by, and is refused as unenforceable.
+    fn mint_for_process(
+        &self,
+        request: &CapabilityRequest,
+        issued_by: GrantIssuer,
+        parent: Option<GrantId>,
+        constraints: GrantConstraints,
+    ) -> Result<AuthorizationDecision, StoreError> {
+        let (Some(process_id), Some(operation)) = (request.process, request.operation) else {
+            return Ok(AuthorizationDecision::Denied {
+                reason: DenialReason::unenforceable("lifetime"),
+            });
+        };
+        let reason = match parent {
+            Some(parent) => format!(
+                "held by process {process_id} for operation {}, under grant {parent}",
+                operation.operation_id
+            ),
+            None => format!(
+                "held by process {process_id} for operation {}, minted under {}",
+                operation.operation_id,
+                match issued_by {
+                    GrantIssuer::Policy { rule_id } => format!("policy rule {rule_id}"),
+                    GrantIssuer::Approval { approval_id } => format!("approval {approval_id}"),
+                    GrantIssuer::Delegation { parent_grant_id } => {
+                        format!("grant {parent_grant_id}")
+                    }
+                    _ => "an issuer this build does not name".to_owned(),
+                }
+            ),
+        };
+        let minted = CapabilityGrant {
+            id: self.writer.ids().next(),
+            principal_id: request.principal_id,
+            subject: GrantSubject::Process(process_id),
+            capability: request.capability.clone(),
+            resource_scope: request.resource_scope.clone(),
+            constraints,
+            issued_by,
+            reason,
+            parent_grant_id: parent,
+            lifetime: GrantLifetime::Operation,
+            delegation_policy: DelegationPolicy::default(),
+            created_at: self.clock.now(),
+            expires_at: None,
+            consumed_at: None,
+            held_for_operation_id: Some(operation.operation_id),
+            status: GrantStatus::Active,
+        };
+        if let Some(reason) = mismatch(&minted, request, self.clock.now()) {
+            return Ok(AuthorizationDecision::Denied { reason });
+        }
+        let event = attribute(
+            NewEvent::builder(
+                StreamRef::capability(minted.id),
+                minted.created_at,
+                DomainEvent::CapabilityGrantIssued(CapabilityGrantIssued::from(&minted)),
+            ),
+            request,
+        );
+        self.writer.commit(
+            event,
+            vec![StateMutation::InsertCapabilityGrant(Box::new(
+                minted.clone(),
+            ))],
+        )?;
+        Ok(AuthorizationDecision::Authorized {
+            grant_id: minted.id,
+        })
+    }
+}
+
+/// `verdict` for a `secrets.reveal`: a question where an `ALLOW` would
+/// have minted, unless a rule denies it. The compiled-safety rule already asks
+/// every time and no approved `ALLOW` answers it; this keeps that true should one
+/// ever be written at that layer.
+fn reveal_verdict(verdict: PolicyVerdict) -> PolicyVerdict {
+    match verdict {
+        PolicyVerdict::Deny { rule_id } => PolicyVerdict::Deny { rule_id },
+        PolicyVerdict::RequireApproval { rule_id } => PolicyVerdict::RequireApproval { rule_id },
+        PolicyVerdict::Allow { .. } => PolicyVerdict::RequireApproval {
+            rule_id: BUILT_IN_REVEAL_RULE,
+        },
+        // Nothing applies only to a request over nothing, which nothing
+        // covers either.
+        PolicyVerdict::NoApplicableRule => PolicyVerdict::NoApplicableRule,
+    }
+}
+
+/// Whether `candidate` may answer `request` as far as `secrets.reveal` goes:
+/// for a reveal, only a stored answer a person gave once, which answers the
+/// one operation it is held for, so the value is asked for each process and
+/// no task's, session's or host's grant waives the question. Any grant for any
+/// other capability.
+fn answers_reveal(candidate: &Candidate<'_>, request: &CapabilityRequest) -> bool {
+    !is_reveal(&request.capability)
+        || (candidate.stored
+            && candidate.grant.lifetime == GrantLifetime::OneUse
+            && matches!(candidate.grant.issued_by, GrantIssuer::Approval { .. }))
+}
+
+/// The issuer a process's grant derived from `candidate` names: the
+/// candidate's own, so the record says under whose authority the process
+/// holds it, with the candidate as its parent. A candidate that was itself
+/// delegated is named as the issuer, since storage holds a delegated
+/// grant's issuer and parent to be one grant.
+fn derived_issuer(candidate: &Candidate<'_>) -> GrantIssuer {
+    match candidate.grant.issued_by {
+        GrantIssuer::Delegation { .. } => GrantIssuer::Delegation {
+            parent_grant_id: candidate.grant.id,
+        },
+        other => other,
+    }
 }
 
 /// How a one-use grant answers a request, by the operation it is held for.
@@ -845,7 +1009,10 @@ impl PolicyBroker {
     /// would be spent, and an allow as it would mint, but nothing is spent,
     /// minted, asked or recorded.
     fn would_authorize(&self, request: &CapabilityRequest) -> Result<bool, StoreError> {
-        let evaluation = self.policy_for(request)?;
+        let mut evaluation = self.policy_for(request)?;
+        if is_reveal(&request.capability) {
+            evaluation.verdict = reveal_verdict(evaluation.verdict);
+        }
         let reader = self.db.reader()?;
         if let PolicyVerdict::Deny { .. } = evaluation.verdict {
             return Ok(false);
@@ -855,7 +1022,12 @@ impl PolicyBroker {
         let now = self.clock.now();
         let host = self.host_grants.iter().map(|grant| (grant, false));
         for (grant, is_stored) in host.chain(stored.iter().map(|grant| (grant, true))) {
+            let candidate = Candidate {
+                grant,
+                stored: is_stored,
+            };
             if !eligible(grant, &evaluation.verdict)
+                || !answers_reveal(&candidate, request)
                 || mismatch(&under(grant, &evaluation.verdict), request, now).is_some()
             {
                 continue;
@@ -885,7 +1057,9 @@ impl PolicyBroker {
 
 impl CapabilityBroker for PolicyBroker {
     fn preview(&self, request: &CapabilityRequest) -> Option<bool> {
-        if !self.supported.contains(&request.capability) {
+        if !self.supported.contains(&request.capability)
+            || (is_process_only(&request.capability) && request.process.is_none())
+        {
             return Some(false);
         }
         // A store that cannot be read would refuse; say so.
@@ -893,7 +1067,9 @@ impl CapabilityBroker for PolicyBroker {
     }
 
     fn holds(&self, request: &CapabilityRequest) -> bool {
-        if !self.supported.contains(&request.capability) {
+        // A process holds what it names, for its own operation, and nothing
+        // standing: no view is derived from these.
+        if !self.supported.contains(&request.capability) || is_process_only(&request.capability) {
             return false;
         }
         self.standing(request).unwrap_or_else(|error| {
@@ -905,6 +1081,11 @@ impl CapabilityBroker for PolicyBroker {
 
     fn authorize(&self, request: &CapabilityRequest) -> AuthorizationDecision {
         if !self.supported.contains(&request.capability) {
+            return AuthorizationDecision::Unsupported;
+        }
+        // No agent holds a process's own capabilities (item 3): asked for no
+        // process, there is nothing that could hold what would be minted.
+        if is_process_only(&request.capability) && request.process.is_none() {
             return AuthorizationDecision::Unsupported;
         }
         let decision = match self.decide(request) {
@@ -921,5 +1102,34 @@ impl CapabilityBroker for PolicyBroker {
             self.refused(request, reason);
         }
         decision
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Whatever a rule says, a reveal that would have been allowed is a
+    // question; a denial stands.
+    #[test]
+    fn a_reveal_that_would_be_allowed_is_asked_and_a_denial_stands() {
+        let rule_id = PolicyRuleId::generate();
+        assert_eq!(
+            reveal_verdict(PolicyVerdict::Allow {
+                rule_id,
+                constraints: GrantConstraints::default(),
+            }),
+            PolicyVerdict::RequireApproval {
+                rule_id: BUILT_IN_REVEAL_RULE
+            }
+        );
+        assert_eq!(
+            reveal_verdict(PolicyVerdict::Deny { rule_id }),
+            PolicyVerdict::Deny { rule_id }
+        );
+        assert_eq!(
+            reveal_verdict(PolicyVerdict::RequireApproval { rule_id }),
+            PolicyVerdict::RequireApproval { rule_id }
+        );
     }
 }

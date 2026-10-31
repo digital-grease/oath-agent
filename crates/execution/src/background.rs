@@ -293,6 +293,9 @@ pub(crate) struct Adoption {
     pub artifacts: Arc<dyn ArtifactStore>,
     /// Its writable workspace's protected paths, walked again at its end.
     pub protected: Option<Arc<ProtectedWatch>>,
+    /// What its output is scrubbed of before it is kept: its secrets'
+    /// values; [`crate::scrub::Scrubber::none`] for a process holding none.
+    pub scrubber: crate::scrub::Scrubber,
 }
 
 impl HeldProcesses {
@@ -321,6 +324,7 @@ impl HeldProcesses {
             clock,
             artifacts,
             protected,
+            scrubber,
         } = adoption;
         // A held process is an agent's: a plugin's is channelled, never held.
         let ProcessOwner::Agent(context) = owner else {
@@ -361,8 +365,10 @@ impl HeldProcesses {
         );
         tokio::spawn(async move {
             let abandoned = abandoned;
-            let out = tokio::spawn(drain(out_pipe, stdout));
-            let err = tokio::spawn(drain(err_pipe, stderr));
+            // Scrubbed as it arrives, so no read, report or artifact ever
+            // holds one of its secrets.
+            let out = tokio::spawn(drain(out_pipe, stdout, scrubber.clone()));
+            let err = tokio::spawn(drain(err_pipe, stderr, scrubber));
             let (status, exit_code) = tokio::select! {
                 waited = child.wait() => match waited {
                     Ok(exit) => match exit.code() {
@@ -649,6 +655,7 @@ pub(crate) fn supervise_channel(adoption: Adoption) -> Channelled {
         clock,
         artifacts,
         protected,
+        scrubber,
     } = adoption;
     let stdin = child
         .stdin
@@ -677,7 +684,7 @@ pub(crate) fn supervise_channel(adoption: Adoption) -> Channelled {
     );
     tokio::spawn(async move {
         let abandoned = abandoned;
-        let err = tokio::spawn(drain(err_pipe, Arc::clone(&stderr)));
+        let err = tokio::spawn(drain(err_pipe, Arc::clone(&stderr), scrubber));
         // Biased: a process that has exited when a stop arrives is recorded
         // as it ended, never as stopped.
         let (status, exit_code) = tokio::select! {
@@ -940,18 +947,62 @@ pub(crate) fn record_end(
     .task(context.task_id)
     .agent(context.agent_id)
     .workspace(context.workspace_id);
-    let event = match context.operation {
+    let mut event = match context.operation {
         Some(operation) => builder.caused_by(operation.requested_by),
         None => builder,
     }
     .build();
-    if let Err(error) = writer.commit(event, vec![StateMutation::EndProcess { process_id, end }]) {
+    // The grants the process held of its own end with it, in the same
+    // commit: their lifetime runs to the process's end. The grant sweep ends
+    // any a host's death left.
+    event.id = writer.ids().next();
+    let ended_id = event.id;
+    let mut batch = vec![(event, vec![StateMutation::EndProcess { process_id, end }])];
+    match writer.database().reader().and_then(|reader| {
+        oath_store::repository::grant::list_active_for_subject(
+            &reader,
+            oath_core::capability::GrantSubject::Process(process_id),
+        )
+    }) {
+        Ok(grants) => {
+            for grant in grants {
+                batch.push((
+                    NewEvent::builder(
+                        StreamRef::capability(grant.id),
+                        clock.now(),
+                        DomainEvent::CapabilityGrantInvalidated(
+                            oath_core::event::CapabilityGrantInvalidated {
+                                grant_id: grant.id,
+                                reason: "its process has ended".to_owned(),
+                            },
+                        ),
+                    )
+                    .principal(context.principal_id)
+                    .session(context.session_id)
+                    .task(context.task_id)
+                    .agent(context.agent_id)
+                    .caused_by(ended_id)
+                    .build(),
+                    vec![StateMutation::InvalidateCapabilityGrant { grant_id: grant.id }],
+                ));
+            }
+        }
+        Err(error) => {
+            tracing::warn!(%error, %process_id, "could not read the grants a process held");
+        }
+    }
+    if let Err(error) = writer.commit_all(batch) {
         tracing::warn!(%error, %process_id, "could not record process.ended");
     }
 }
 
-/// Read a pipe to its end into `stream`.
-async fn drain(pipe: Option<impl tokio::io::AsyncRead + Unpin>, stream: Arc<Mutex<Stream>>) {
+/// Read a pipe to its end into `stream`, each piece through `scrubber`
+/// first.
+async fn drain(
+    pipe: Option<impl tokio::io::AsyncRead + Unpin>,
+    stream: Arc<Mutex<Stream>>,
+    mut scrubber: crate::scrub::Scrubber,
+) {
     use tokio::io::AsyncReadExt as _;
     let Some(mut pipe) = pipe else {
         return;
@@ -960,9 +1011,14 @@ async fn drain(pipe: Option<impl tokio::io::AsyncRead + Unpin>, stream: Arc<Mute
     loop {
         match pipe.read(&mut buffer).await {
             Ok(0) | Err(_) => break,
-            Ok(read) => lock(&stream).push(&buffer[..read]),
+            Ok(read) => {
+                let scrubbed = scrubber.feed(&buffer[..read]);
+                lock(&stream).push(&scrubbed);
+            }
         }
     }
+    let rest = scrubber.finish();
+    lock(&stream).push(&rest);
 }
 
 /// Store a stream's retained bytes, if there are any. A failure to store is

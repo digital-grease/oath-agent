@@ -1205,10 +1205,24 @@ impl InProcessSessionRuntime {
         if let Some(view) = view {
             filesystem = filesystem.in_view(view.id);
             process = process.in_view(view.id, ephemeral);
-        } else if let Some(extensions) = extensions {
-            // The root alone activates skills, and its processes see the ones
-            // it activated.
-            process = process.with_mounts(Arc::new(extensions.clone()));
+        } else {
+            // A root's processes alone name secret references, resolved from
+            // the bindings a person declared for processes through the
+            // resolver every live deployment uses; a child's call naming one is
+            // refused.
+            process = process.with_secrets(Arc::new(
+                oath_execution::process_secrets::StoredProcessSecrets::new(
+                    Arc::clone(&self.db),
+                    Arc::clone(&self.writer),
+                    Arc::clone(&self.clock),
+                    Arc::clone(&self.resolver),
+                ),
+            ));
+            if let Some(extensions) = extensions {
+                // The root alone activates skills, and its processes see the
+                // ones it activated.
+                process = process.with_mounts(Arc::new(extensions.clone()));
+            }
         }
         let mut catalog = ToolCatalog::new(
             Arc::new(filesystem),
@@ -3449,6 +3463,7 @@ impl InProcessSessionRuntime {
                 workspace_id: target,
             },
             operation: None,
+            process: None,
         };
         if let oath_execution::PolicyVerdict::Deny { rule_id } = broker.policy_verdict(&request)? {
             return Err(RuntimeError::Refused(format!(

@@ -90,6 +90,10 @@ pub struct CapabilityContext {
 pub struct Authorization {
     context: CapabilityContext,
     granted: Vec<(Capability, oath_core::ids::GrantId)>,
+    /// What the process an `exec` or a `process.start` launches was
+    /// authorized to hold of its own, when it named any: its identity, the
+    /// destinations and the secret references its grants cover.
+    process: Option<process::ProcessAuthority>,
 }
 
 impl Authorization {
@@ -126,8 +130,21 @@ impl Authorization {
                 detail: "two authorizations for different callers are not one call's".to_owned(),
             });
         }
+        // One call launches at most one process of its own.
+        if self.process.is_some() && other.process.is_some() {
+            return Err(CapabilityError::InvalidArguments {
+                detail: "two processes' own authority is not one call's".to_owned(),
+            });
+        }
         self.granted.extend(other.granted);
+        self.process = self.process.or(other.process);
         Ok(self)
+    }
+
+    /// What the process this authorizes holds of its own, if it named any:
+    /// taken by the effect that launches it.
+    pub(crate) const fn process(&self) -> Option<&process::ProcessAuthority> {
+        self.process.as_ref()
     }
 
     /// Refuse unless every one of `needed` was authorized.
@@ -195,6 +212,7 @@ impl CapabilityContext {
             AuthorizationDecision::Authorized { grant_id } => Ok(Authorization {
                 context: *self,
                 granted: vec![(capability.clone(), grant_id)],
+                process: None,
             }),
             AuthorizationDecision::Denied { reason } => Err(CapabilityError::Denied {
                 capability: capability.clone(),
@@ -214,7 +232,7 @@ impl CapabilityContext {
 
 impl CapabilityContext {
     /// The broker request for `capability` over this context's workspace.
-    fn request_for(&self, capability: &Capability) -> CapabilityRequest {
+    pub(crate) fn request_for(&self, capability: &Capability) -> CapabilityRequest {
         CapabilityRequest {
             principal_id: self.principal_id,
             agent_id: self.agent_id,
@@ -226,6 +244,7 @@ impl CapabilityContext {
                 workspace_id: self.workspace_id,
             },
             operation: self.operation,
+            process: None,
         }
     }
 
@@ -252,25 +271,74 @@ impl CapabilityContext {
         broker: &dyn CapabilityBroker,
         capabilities: &[Capability],
     ) -> CapabilityResult<Authorization> {
-        let mut order: Vec<usize> = (0..capabilities.len()).collect();
-        if capabilities.len() > 1 {
+        let requests: Vec<CapabilityRequest> =
+            capabilities.iter().map(|c| self.request_for(c)).collect();
+        self.authorize_requests(broker, &requests)
+    }
+
+    /// Ask `broker` for every one of `requests`, each this context's, in the
+    /// order [`Self::authorize_all`] asks: doubtful first, stopping at the
+    /// first not authorized. For a call whose requests are over more than
+    /// its workspace: a process's own `network.connect` and secrets beside
+    /// its `process.exec`.
+    ///
+    /// # Errors
+    ///
+    /// As [`CapabilityContext::authorize`], for the first request refused.
+    pub(crate) fn authorize_requests(
+        &self,
+        broker: &dyn CapabilityBroker,
+        requests: &[CapabilityRequest],
+    ) -> CapabilityResult<Authorization> {
+        let mut order: Vec<usize> = (0..requests.len()).collect();
+        if requests.len() > 1 {
             // Stable: doubtful first, otherwise as given.
-            order.sort_by_key(|&i| {
-                broker.preview(&self.request_for(&capabilities[i])) != Some(false)
-            });
+            order.sort_by_key(|&i| broker.preview(&requests[i]) != Some(false));
         }
-        let mut granted = Vec::with_capacity(capabilities.len());
+        let mut granted = Vec::with_capacity(requests.len());
         for i in order {
-            granted.push((i, self.authorize(broker, &capabilities[i])?));
+            granted.push((i, self.decide(broker, &requests[i])?));
         }
         granted.sort_by_key(|(i, _)| *i);
         Ok(Authorization {
             context: *self,
             granted: granted
                 .into_iter()
-                .map(|(i, grant_id)| (capabilities[i].clone(), grant_id))
+                .map(|(i, grant_id)| (requests[i].capability.clone(), grant_id))
                 .collect(),
+            process: None,
         })
+    }
+
+    /// The broker's answer to `request`, as [`Self::authorize`] gives it.
+    fn decide(
+        &self,
+        broker: &dyn CapabilityBroker,
+        request: &CapabilityRequest,
+    ) -> CapabilityResult<oath_core::ids::GrantId> {
+        match broker.authorize(request) {
+            AuthorizationDecision::Authorized { grant_id } => Ok(grant_id),
+            AuthorizationDecision::Denied { reason } => Err(CapabilityError::Denied {
+                capability: request.capability.clone(),
+                reason,
+            }),
+            AuthorizationDecision::ApprovalRequired => Err(CapabilityError::ApprovalRequired {
+                capability: request.capability.clone(),
+                workspace_id: self.workspace_id,
+                resource_scope: request.resource_scope.clone(),
+            }),
+            AuthorizationDecision::Unsupported => Err(CapabilityError::Unsupported {
+                capability: request.capability.clone(),
+            }),
+        }
+    }
+}
+
+impl Authorization {
+    /// This authorization, the process it launches holding `process`.
+    pub(crate) fn for_process(mut self, process: process::ProcessAuthority) -> Self {
+        self.process = Some(process);
+        self
     }
 }
 

@@ -224,6 +224,30 @@ fn bound(db: &Database, grant: &CapabilityGrant) -> RuntimeResult<GrantBound> {
             None => GrantBound::Ended,
         });
     }
+    // A process's own grant is bound to the operation it was minted for,
+    // which `held_for_operation_id` names, and to its process: from that
+    // operation's authorization to its process's end. Ended once the operation
+    // has any outcome, or was never recorded, and the process has ended, or was
+    // never registered: a policy rule's grant for a process the sandbox then
+    // refused, or a host's death cut short, is found and ended here.
+    if grant.lifetime == GrantLifetime::Operation
+        && let GrantSubject::Process(process) = grant.subject
+    {
+        let Some(operation) = grant.held_for_operation_id else {
+            return Ok(GrantBound::Unbound);
+        };
+        let reader = db.reader()?;
+        let operation_over = operation_repo::get(&reader, operation)?.is_none_or(|operation| {
+            operation.status.is_settled() || operation.status == OperationStatus::Unknown
+        });
+        let process_over =
+            process_repo::get(&reader, process)?.is_none_or(|process| process.status.is_terminal());
+        return Ok(if operation_over && process_over {
+            GrantBound::Ended
+        } else {
+            GrantBound::Live
+        });
+    }
     Ok(match grant.lifetime {
         GrantLifetime::Task | GrantLifetime::OneUse => match task_of(db, grant)? {
             Some(task) => task_bound(db, task)?,
@@ -316,9 +340,19 @@ fn session_of(db: &Database, grant: &CapabilityGrant) -> RuntimeResult<Option<Se
             agent_repo::get_agent(&reader, holder)?.map(|agent| agent.session_id)
         }
         GrantSubject::IntegrationSession { session_id, .. } => Some(session_id),
-        // A plugin's process serves no session.
+        // A plugin's process serves no session. A process's own grant names
+        // its operation, which a process never registered is found.
         GrantSubject::Process(process) => {
-            match process_repo::get(&reader, process)?.and_then(|process| process.task_id) {
+            let task = match process_repo::get(&reader, process)? {
+                Some(process) => process.task_id,
+                None => match grant.held_for_operation_id {
+                    Some(operation) => {
+                        operation_repo::get(&reader, operation)?.and_then(|op| op.task_id)
+                    }
+                    None => None,
+                },
+            };
+            match task {
                 Some(task) => task_session(task)?,
                 None => None,
             }

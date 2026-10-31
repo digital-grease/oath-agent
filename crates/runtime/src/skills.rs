@@ -425,6 +425,7 @@ impl ExtensionHost {
         let channelled = launcher
             .supervisor
             .start_channelled(Launch {
+                elevated: oath_execution::supervisor::Elevated::none(),
                 context,
                 access,
                 workspace_root: &workspace_root,
@@ -661,6 +662,7 @@ impl ExtensionHost {
                 capability: capability.clone(),
                 resource_scope: workspace.clone(),
                 operation: None,
+                process: None,
             });
             let parent = caller.iter().find(|g| {
                 g.capability == *capability

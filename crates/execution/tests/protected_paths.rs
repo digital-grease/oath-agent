@@ -129,6 +129,7 @@ impl Lab {
         runtime().block_on(process.exec(
             &self.context(),
             &ExecRequest {
+                elevation: Default::default(),
                 argv: vec!["/bin/sh".into(), "-c".into(), script.into()],
                 cwd: None,
                 timeout_ms: Some(30_000),
@@ -674,11 +675,14 @@ fn a_background_processs_protected_paths_are_set_aside_at_a_turns_end_and_at_its
     let process = lab.process_over(Arc::clone(&supervisor));
     let context = lab.context();
     runtime().block_on(async {
-        let authorization = process.authorize_start(&context).unwrap();
+        let authorization = process
+            .authorize_start(&context, &Default::default())
+            .unwrap();
         let started = process
             .start_authorized(
                 authorization,
                 &StartRequest {
+                    elevation: Default::default(),
                     argv: vec![
                         "/bin/sh".into(),
                         "-c".into(),

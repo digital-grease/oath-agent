@@ -143,3 +143,24 @@ fn every_write_to_a_classified_path_is_asked_about_and_a_plain_allow_does_not_wa
         AuthorizationDecision::ApprovalRequired
     );
 }
+
+// C: a process's network and stand-in are asked about at the profile layer,
+// which a person's standing answer waives; a value at the compiled-safety
+// layer, the strongest, which no approved allow answers, so nothing waives it.
+#[test]
+fn a_processs_network_is_asked_at_the_profile_layer_and_a_value_at_the_compiled_safety_layer() {
+    use oath_core::capability::{BUILT_IN_PROCESS_ELEVATION_RULE, BUILT_IN_REVEAL_RULE};
+    for capability in ["network.connect", "secrets.use"] {
+        let rules = built_in_rules(&capability.parse().unwrap());
+        assert_eq!(rules.len(), 1, "{capability}");
+        assert_eq!(rules[0].id, BUILT_IN_PROCESS_ELEVATION_RULE);
+        assert_eq!(rules[0].source, PolicyLayer::Profile);
+        assert_eq!(rules[0].effect, PolicyEffect::RequireApproval);
+    }
+    let reveal = built_in_rules(&"secrets.reveal".parse().unwrap());
+    assert_eq!(reveal.len(), 1);
+    assert_eq!(reveal[0].id, BUILT_IN_REVEAL_RULE);
+    assert_eq!(reveal[0].source, PolicyLayer::CompiledSafety);
+    assert_eq!(reveal[0].effect, PolicyEffect::RequireApproval);
+    assert!(reveal[0].trusted);
+}

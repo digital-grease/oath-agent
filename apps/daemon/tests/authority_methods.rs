@@ -64,6 +64,7 @@ impl Store {
             capability: "network.connect".parse().unwrap(),
             resource_scope: ResourceScope::Nothing,
             operation: None,
+            process: None,
         };
         ApprovalDesk::new(
             Arc::clone(&self.db),
@@ -303,9 +304,17 @@ async fn policy_explain_says_which_rule_decided() {
     };
     assert_eq!(explained.verdict, PolicyVerdictSummary::Deny);
     assert_eq!(explained.decisive_rule_id, Some(rule.id));
-    assert_eq!(explained.considered.len(), 1);
+    // Beside it, the host's built-in rule that asks about a process's
+    // network, weaker and overridden.
+    assert_eq!(explained.considered.len(), 2);
     assert_eq!(explained.considered[0].standing, RuleStanding::Decisive);
     assert_eq!(explained.considered[0].file, rule.provenance);
+    assert_eq!(
+        explained.considered[1].rule_id,
+        oath_core::capability::BUILT_IN_PROCESS_ELEVATION_RULE
+    );
+    assert_eq!(explained.considered[1].standing, RuleStanding::Overridden);
+    assert_eq!(explained.considered[1].by_rule_id, Some(rule.id));
 
     let unknown = client
         .call(Request::PolicyExplain(PolicyExplainParams {

@@ -280,6 +280,7 @@ impl World {
                 workspace_id: self.workspace_id,
             },
             operation: None,
+            process: None,
         }
     }
 

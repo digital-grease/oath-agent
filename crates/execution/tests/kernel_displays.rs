@@ -89,6 +89,7 @@ impl Lab {
         let channelled = self
             .supervisor
             .start_channelled(Launch {
+                elevated: oath_execution::supervisor::Elevated::none(),
                 context: &self.context,
                 access: WorkspaceAccess::ReadOnly,
                 workspace_root: &self.workspace,

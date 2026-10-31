@@ -16,6 +16,7 @@ mod long_running_processes;
 mod operation_authorization;
 mod policy_broker;
 mod policy_settings;
+mod process_grants;
 #[cfg(target_os = "linux")]
 mod protected_paths;
 mod publish_rule;

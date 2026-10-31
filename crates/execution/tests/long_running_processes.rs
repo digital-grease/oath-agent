@@ -92,12 +92,15 @@ impl Lab {
     }
 
     async fn start(&self, script: &str) -> Result<ProcessId, CapabilityError> {
-        let authorization = self.process.authorize_start(&self.context)?;
+        let authorization = self
+            .process
+            .authorize_start(&self.context, &Default::default())?;
         Ok(self
             .process
             .start_authorized(
                 authorization,
                 &StartRequest {
+                    elevation: Default::default(),
                     argv: vec!["/bin/sh".into(), "-c".into(), script.into()],
                     cwd: None,
                 },
@@ -603,10 +606,11 @@ fn a_host_whose_runtime_stops_as_it_starts_a_process_leaves_no_sandbox_running()
         let host = lab.another_host();
         let rt = runtime();
         rt.block_on(async {
-            let authorization = host.authorize_start(&lab.context)?;
+            let authorization = host.authorize_start(&lab.context, &Default::default())?;
             host.start_authorized(
                 authorization,
                 &StartRequest {
+                    elevation: Default::default(),
                     argv: vec![
                         "/bin/sh".into(),
                         "-c".into(),
@@ -690,12 +694,15 @@ impl Lab {
         script: &str,
         mark: &mut dyn oath_execution::DispatchMark,
     ) -> Result<ProcessId, CapabilityError> {
-        let authorization = self.process.authorize_start(&self.context)?;
+        let authorization = self
+            .process
+            .authorize_start(&self.context, &Default::default())?;
         Ok(self
             .process
             .start_authorized(
                 authorization,
                 &StartRequest {
+                    elevation: Default::default(),
                     argv: vec!["/bin/sh".into(), "-c".into(), script.into()],
                     cwd: None,
                 },

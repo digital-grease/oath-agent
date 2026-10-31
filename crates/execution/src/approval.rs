@@ -96,6 +96,19 @@ pub enum ApprovalError {
         /// Which request.
         approval_id: ApprovalRequestId,
     },
+    /// The answer is not one this request may be given: a `secrets.reveal`
+    /// is answered once, for the process that asked, or denied, never for a
+    /// task, a session or as a standing rule. The request stays pending, for an
+    /// answer it may be given.
+    #[error(
+        "approval request {approval_id} asks for a secret's value, which is allowed once or denied, not {resolution:?}"
+    )]
+    AnswerNotOffered {
+        /// Which request.
+        approval_id: ApprovalRequestId,
+        /// The answer refused.
+        resolution: ApprovalResolution,
+    },
     /// The store failed.
     #[error(transparent)]
     Store(#[from] StoreError),
@@ -252,6 +265,20 @@ impl ApprovalDesk {
         if lapsed(&request, self.clock.now()) {
             self.expire(approval_id)?;
             return Err(ApprovalError::NotPending { approval_id });
+        }
+        // A secret's value is the person's to give for each process: once, or
+        // not at all. Any wider answer is refused before it is recorded, and
+        // the question stays open.
+        if oath_core::capability::is_reveal(&request.capability)
+            && !matches!(
+                resolution,
+                ApprovalResolution::AllowedOnce | ApprovalResolution::Denied
+            )
+        {
+            return Err(ApprovalError::AnswerNotOffered {
+                approval_id,
+                resolution,
+            });
         }
 
         // Who answered is recorded with what they answered. The caller names

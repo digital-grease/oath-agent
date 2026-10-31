@@ -204,6 +204,11 @@ pub(crate) fn release(
 /// Every `ACTIVE` one-use grant held for `operation_id`, oldest first: what
 /// the operation's dispatch spends and its ending settles.
 ///
+/// One-use grants alone: a process's own `OPERATION` grant names the
+/// operation it was minted for in the same column, and lives until its
+/// process ends, so no dispatch spends it and no ending of the operation
+/// settles it.
+///
 /// # Errors
 ///
 /// Returns [`StoreError::CorruptRow`] if a stored value cannot be decoded.
@@ -213,7 +218,7 @@ pub fn list_held_for(
 ) -> StoreResult<Vec<CapabilityGrant>> {
     let mut statement = connection.prepare(&format!(
         "SELECT {COLUMNS} FROM capability_grants
-         WHERE held_for_operation_id = ?1 AND status = 'ACTIVE'
+         WHERE held_for_operation_id = ?1 AND status = 'ACTIVE' AND lifetime = 'ONE_USE'
          ORDER BY created_at, id"
     ))?;
     collect(statement.query([operation_id.to_string()])?)

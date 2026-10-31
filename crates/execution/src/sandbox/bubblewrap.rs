@@ -7,9 +7,9 @@
 //! # What a launch looks like
 //!
 //! ```text
-//! /bin/sh -c <TRAMPOLINE> oath-sandbox <cgroup> <filter>
+//! /bin/sh -c <TRAMPOLINE> oath-sandbox <cgroup> <filter> <secrets>
 //!        bwrap  <namespaces> <hardening> --seccomp 3 <environment> <mounts>
-//!               --chdir <cwd>  --
+//!               [--args 4]  --chdir <cwd>  --
 //!        /usr/bin/prlimit <limits> --
 //!        <program> <args...>
 //! ```
@@ -26,6 +26,15 @@
 //!   join or a filter it cannot open ends it before bubblewrap runs, which the
 //!   preflight reports as a refusal. bubblewrap keeps the pid the host spawned.
 //!   None of it needs `unsafe` code, which this crate forbids.
+//! * **The environment** is exactly the spec's: `--clearenv`, then
+//!   `--setenv` for the backend's three constants, then, for a process
+//!   holding secret references, `--args 4`, which reads the `--setenv` of
+//!   each value from a sealed memfd the trampoline opens on descriptor 4
+//!   ([`super::secret_environment`]). A value is never on a command line, the
+//!   trampoline's or bubblewrap's, which every user of the machine can read;
+//!   and since `--clearenv` empties what the trampoline's shell exported (its
+//!   `PWD` and `SHLVL`, and whatever another shell adds), the command sees
+//!   exactly what the spec names, whichever shell `/bin/sh` is.
 //! * **Namespaces:** user, mount, PID, network, IPC, UTS and cgroup. A
 //!   non-`try` flag for each, so a host that cannot provide one fails the
 //!   launch instead of quietly running without it. Nested user namespaces are
@@ -108,21 +117,25 @@ const HOSTNAME: &str = "oath-sandbox";
 pub const TRAMPOLINE_SHELL: &str = "/bin/sh";
 
 /// The trampoline, run as `sh -c TRAMPOLINE oath-sandbox <cgroup> <filter>
-/// <bubblewrap>
-/// <arguments...>`.
+/// <secrets>
+/// <bubblewrap> <arguments...>`, `<secrets>` empty for a process holding
+/// no secret reference.
 ///
 /// A literal, so nothing a spec, a workspace or a model supplies is ever
 /// read as script: every path and argument is a positional parameter, and
 /// quoted where it is used. It writes `0` to the cgroup's `cgroup.procs`,
 /// which moves the writing process, the shell itself, into the sandbox's
 /// cgroup; checks the filter can be read; and replaces itself with
-/// bubblewrap, the filter open on descriptor 3 for `--seccomp 3`. Either
-/// step failing ends it with [`TRAMPOLINE_REFUSED`] and a line on standard
-/// error, before bubblewrap runs; `set -eu` ends it on anything else.
+/// bubblewrap, the filter open on descriptor 3 for `--seccomp 3`, and a
+/// process's secrets' arguments, when it holds any, on descriptor 4 for
+/// `--args 4`. Any step failing ends it with [`TRAMPOLINE_REFUSED`] and a line
+/// on standard error, before bubblewrap runs; `set -eu` ends it on anything
+/// else.
 pub const TRAMPOLINE: &str = r#"set -eu
 cgroup=$1
 filter=$2
-shift 2
+secrets=$3
+shift 3
 if ! printf 0 > "$cgroup/cgroup.procs"; then
   echo "oath-sandbox: the sandbox's cgroup could not be joined" >&2
   exit 125
@@ -130,6 +143,13 @@ fi
 if ! [ -r "$filter" ]; then
   echo "oath-sandbox: the syscall filter could not be opened" >&2
   exit 125
+fi
+if [ -n "$secrets" ]; then
+  if ! [ -r "$secrets" ]; then
+    echo "oath-sandbox: the process's secret references could not be opened" >&2
+    exit 125
+  fi
+  exec "$@" 3< "$filter" 4< "$secrets"
 fi
 exec "$@" 3< "$filter"
 "#;
@@ -400,21 +420,39 @@ impl BubblewrapBackend {
 /// `RESTRICTION_UNAVAILABLE`, rather than launched without it (invariant 7).
 ///
 /// The records arrive and their enforcement in the units after it: the cgroup's
-/// limits in the second, now built, protected paths in the fourth, secret
-/// references in the fifth, the gateway and its mounts in the sixth. No spec
-/// this build derives names any of those still refused; the refusal is for one
-/// that does, so a spec never says a sandbox was asked for something it could
-/// not have had. Each unit removes its part of this check as it builds what it
-/// names.
+/// limits in the second, protected paths in the fourth and a secret reference's
+/// value in the fifth, now built; a reference's stand-in, the gateway and its
+/// mounts in the sixth. Until then a spec naming any of those is refused, so a
+/// spec never says a sandbox was asked for something it could not have had, and
+/// a process granted `network.connect` has no network: refused here, that
+/// process alone (row for the gateway). Each unit removes its part of this
+/// check as it builds what it names.
 fn refuse_unenforced(spec: &SandboxSpec) -> Result<(), SandboxRefusal> {
     if spec.network != oath_core::sandbox::NetworkPolicy::Off {
         return Err(unenforced(
             "network through the egress gateway, which this build has not",
         ));
     }
-    if !spec.secrets.is_empty() {
-        return Err(unenforced(
-            "a secret reference, which this build does not deliver",
+    // A value is delivered; a stand-in waits for the egress gateway that swaps
+    // it.
+    for reference in &spec.secrets {
+        if reference.form != oath_core::sandbox::SecretForm::Value {
+            return Err(unenforced(
+                "a secret reference's stand-in, which only the egress gateway this build has \
+                 not can swap",
+            ));
+        }
+        if let Err(why) = crate::capability::process::check_variable(&reference.variable) {
+            return Err(SandboxRefusal::new(SandboxDenialReason::BackendFailed, why));
+        }
+    }
+    let mut variables: Vec<&str> = spec.secrets.iter().map(|r| r.variable.as_str()).collect();
+    variables.sort_unstable();
+    variables.dedup();
+    if variables.len() != spec.secrets.len() {
+        return Err(SandboxRefusal::new(
+            SandboxDenialReason::BackendFailed,
+            "the spec names one variable for two secret references",
         ));
     }
     if spec.mounts.iter().any(|m| {
@@ -525,6 +563,7 @@ impl BubblewrapBackend {
         prepared: &PreparedSandbox,
         cgroup: &Path,
         filter: &Path,
+        secrets: Option<&Path>,
         cwd: &str,
         program: &str,
         args: &[String],
@@ -535,9 +574,16 @@ impl BubblewrapBackend {
             TRAMPOLINE_NAME.into(),
             cgroup.into(),
             filter.into(),
+            secrets.map_or_else(OsString::new, OsString::from),
             prepared.launcher.clone().into(),
         ];
         out.extend(prepared.options.iter().cloned());
+        // After the environment's constants, so the values join them; never
+        // a value itself.
+        if secrets.is_some() {
+            out.push("--args".into());
+            out.push(super::secret_environment::SECRETS_FD.into());
+        }
         out.push("--chdir".into());
         out.push(cwd.into());
         out.push("--".into());
@@ -551,6 +597,7 @@ impl BubblewrapBackend {
     fn command(
         prepared: &PreparedSandbox,
         cgroup: &Path,
+        secrets: Option<&Path>,
         cwd: &str,
         program: &str,
         args: &[String],
@@ -561,13 +608,14 @@ impl BubblewrapBackend {
                 prepared,
                 cgroup,
                 prepared.sealed_filter.path(),
+                secrets,
                 cwd,
                 program,
                 args,
             ))
             // The trampoline's environment, and so bubblewrap's, is emptied
             // too. Neither needs anything from the host's, and `--clearenv`
-            // covers only the command.
+            // covers only the command, the trampoline's own exports included.
             .env_clear()
             .stdin(Stdio::null())
             .kill_on_drop(true);
@@ -592,7 +640,7 @@ impl BubblewrapBackend {
                 format!("the sandbox's cgroup could not be made: {e}"),
             ))
         })?;
-        let mut command = Self::command(prepared, cgroup.path(), "/", "true", &[]);
+        let mut command = Self::command(prepared, cgroup.path(), None, "/", "true", &[]);
         command.stdout(Stdio::null()).stderr(Stdio::piped());
         let child = command
             .spawn()
@@ -728,6 +776,7 @@ impl BubblewrapBackend {
         cwd: &str,
         command: &CommandLine,
         stdin: bool,
+        secrets: Option<super::secret_environment::SealedSecrets>,
     ) -> std::io::Result<Spawned> {
         let subtree = super::cgroup::HostSubtree::host()
             .map_err(|refusal| std::io::Error::other(refusal.detail))?;
@@ -735,6 +784,9 @@ impl BubblewrapBackend {
         let mut launch = Self::command(
             prepared,
             cgroup.path(),
+            secrets
+                .as_ref()
+                .map(super::secret_environment::SealedSecrets::path),
             cwd,
             &command.program,
             &command.args,
@@ -746,7 +798,33 @@ impl BubblewrapBackend {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()?;
-        Ok(Spawned::placed(child, cgroup))
+        Ok(Spawned::placed(child, cgroup).holding(secrets))
+    }
+
+    /// The sealed `--setenv` arguments of `secrets`, which must be exactly
+    /// the values of the references `prepared`'s spec names, in its order: no
+    /// value reaches a process its spec does not name.
+    fn sealed_secrets(
+        prepared: &PreparedSandbox,
+        secrets: &[(&str, &oath_core::secret::Secret)],
+    ) -> std::io::Result<Option<super::secret_environment::SealedSecrets>> {
+        let named: Vec<&str> = prepared
+            .spec
+            .secrets
+            .iter()
+            .map(|r| r.variable.as_str())
+            .collect();
+        let given: Vec<&str> = secrets.iter().map(|(variable, _)| *variable).collect();
+        if named != given {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "the values given are not the secret references the sandbox's spec names",
+            ));
+        }
+        if secrets.is_empty() {
+            return Ok(None);
+        }
+        super::secret_environment::SealedSecrets::seal(secrets).map(Some)
     }
 
     /// The fault matrix's `sandbox.building` ("The fault row"): launch with the
@@ -768,7 +846,7 @@ impl BubblewrapBackend {
         held.options.extend(
             ["--tmpfs", "/oath-held", "--file", "0", "/oath-held/gate"].map(OsString::from),
         );
-        let mut spawned = self.launch(&held, sandbox, cwd, command, true)?;
+        let mut spawned = self.launch(&held, sandbox, cwd, command, true, None)?;
         let gate = spawned.child.stdin.take();
         if let Some(launcher) = spawned.child.id() {
             let deadline = std::time::Instant::now() + Duration::from_secs(20);
@@ -852,11 +930,28 @@ impl SandboxBackend for BubblewrapBackend {
         command: &CommandLine,
         stdin: bool,
     ) -> std::io::Result<Spawned> {
+        self.spawn_with_secrets(prepared, sandbox, cwd, command, stdin, &[])
+    }
+
+    /// Launched as [`SandboxBackend::spawn`] launches, its secrets' values
+    /// carried on descriptor 4 in a sealed memfd for bubblewrap's `--args`,
+    /// never on a command line.
+    #[cfg(target_os = "linux")]
+    fn spawn_with_secrets(
+        &self,
+        prepared: &PreparedSandbox,
+        sandbox: SandboxId,
+        cwd: &str,
+        command: &CommandLine,
+        stdin: bool,
+        secrets: &[(&str, &oath_core::secret::Secret)],
+    ) -> std::io::Result<Spawned> {
+        let sealed = Self::sealed_secrets(prepared, secrets)?;
         #[cfg(feature = "fault-injection")]
-        if oath_core::failpoint::is_set("sandbox.building") {
+        if oath_core::failpoint::is_set("sandbox.building") && sealed.is_none() {
             return self.spawn_held(prepared, sandbox, cwd, command);
         }
-        self.launch(prepared, sandbox, cwd, command, stdin)
+        self.launch(prepared, sandbox, cwd, command, stdin, sealed)
     }
 
     #[cfg(not(target_os = "linux"))]
@@ -1529,11 +1624,13 @@ mod tests {
 
     #[test]
     fn a_spec_naming_a_record_this_build_does_not_enforce_is_refused() {
-        // Invariant 7: the gateway, a secret reference and the new mount
-        // sources are records before they are enforced, and a spec naming one
-        // is refused as RESTRICTION_UNAVAILABLE rather than launched without
-        // it. The cgroup's limits, enforced, and the protected paths, bound
-        // since its fourth, are not.
+        // Invariant 7: the gateway, a secret reference's stand-in and the new
+        // mount sources are records before they are enforced, and a spec naming
+        // one is refused as RESTRICTION_UNAVAILABLE rather than launched
+        // without it. The cgroup's limits, enforced, the protected paths, bound
+        // since its fourth, and a reference's value, delivered since its fifth,
+        // are not. The gateway's refusal is what leaves a process granted
+        // `network.connect` with no network until the sixth.
         let base = derive_spec(WorkspaceAccess::Hidden, false, &bindings().layout);
         BubblewrapBackend::options(&base, &bindings()).unwrap();
         let mut refused = Vec::new();
@@ -1615,12 +1712,22 @@ mod tests {
     /// `/bin/echo ran`, and say how it ended and what it wrote.
     #[cfg(target_os = "linux")]
     fn run_trampoline(cgroup: &Path, filter: &Path) -> (Option<i32>, String, String) {
+        run_trampoline_with(cgroup, filter, None)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn run_trampoline_with(
+        cgroup: &Path,
+        filter: &Path,
+        secrets: Option<&Path>,
+    ) -> (Option<i32>, String, String) {
         let output = std::process::Command::new(TRAMPOLINE_SHELL)
             .arg("-c")
             .arg(TRAMPOLINE)
             .arg(TRAMPOLINE_NAME)
             .arg(cgroup)
             .arg(filter)
+            .arg(secrets.map_or_else(OsString::new, OsString::from))
             .args(["/bin/sh", "-c", "echo ran; /usr/bin/ls /proc/self/fd"])
             .env_clear()
             .output()
@@ -1694,6 +1801,147 @@ mod tests {
         assert_eq!(code, Some(TRAMPOLINE_REFUSED), "{err}");
         assert!(err.contains("filter could not be opened"), "{err}");
         assert_eq!(out, "", "the command never ran");
+
+        // A process's secrets it cannot open end it the same way, before
+        // anything runs.
+        let (code, out, err) =
+            run_trampoline_with(&cgroup, &filter, Some(&root.path().join("absent")));
+        assert_eq!(code, Some(TRAMPOLINE_REFUSED), "{err}");
+        assert!(
+            err.contains("secret references could not be opened"),
+            "{err}"
+        );
+        assert_eq!(out, "", "the command never ran");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_trampoline_opens_a_processs_secrets_on_descriptor_4_and_never_names_a_value() {
+        // The values reach bubblewrap's `--args 4` from the sealed memfd,
+        // opened by path, a parameter, never script; and a process holding none
+        // gets no descriptor 4.
+        let root = tempfile::tempdir().unwrap();
+        let cgroup = root.path().join("cgroup");
+        std::fs::create_dir(&cgroup).unwrap();
+        std::fs::write(cgroup.join("cgroup.procs"), "").unwrap();
+        let filter = root.path().join("filter");
+        std::fs::write(&filter, b"bytes").unwrap();
+        let value = oath_core::secret::Secret::new("value-on-no-command-line".to_owned());
+        let sealed =
+            super::super::secret_environment::SealedSecrets::seal(&[("API_TOKEN", &value)])
+                .unwrap();
+        let (code, out, err) = run_trampoline_with(&cgroup, &filter, Some(sealed.path()));
+        assert_eq!(code, Some(0), "{err}");
+        // `ls` reads its listing through a descriptor of its own, the
+        // lowest free: 5 beside the filter's 3 and the secrets' 4, and 4
+        // beside the filter's alone.
+        let fds: Vec<&str> = out.lines().skip(1).collect();
+        assert_eq!(fds, ["0", "1", "2", "3", "4", "5"], "{fds:?}");
+        assert!(TRAMPOLINE.contains(r#"4< "$secrets""#));
+        let (_, none, _) = run_trampoline(&cgroup, &filter);
+        let fds: Vec<&str> = none.lines().skip(1).collect();
+        assert_eq!(fds, ["0", "1", "2", "3", "4"], "{fds:?}");
+        assert!(!TRAMPOLINE.contains("value-on-no-command-line"));
+    }
+
+    #[test]
+    fn a_secret_reference_adds_args_4_after_the_constants_and_no_value() {
+        // `--clearenv` stays, so the command's environment is the constants and
+        // the references alone whatever `/bin/sh` exports, and a process
+        // holding references reads them from descriptor 4.
+        let spec = derive_spec(WorkspaceAccess::Hidden, false, &bindings().layout);
+        let prepared = PreparedSandbox {
+            spec: spec.clone(),
+            launcher: PathBuf::from("/usr/bin/bwrap"),
+            options: BubblewrapBackend::options(&spec, &bindings()).unwrap(),
+            wrapper: BubblewrapBackend::wrapper(&spec),
+            #[cfg(target_os = "linux")]
+            syscall_filter: super::super::syscall_filter::program(super::super::SYSCALL_FILTER)
+                .unwrap(),
+            #[cfg(target_os = "linux")]
+            sealed_filter: super::super::syscall_filter::sealed(
+                &super::super::syscall_filter::program(super::super::SYSCALL_FILTER).unwrap(),
+            )
+            .unwrap(),
+        };
+        let render = |secrets: Option<&Path>| -> Vec<String> {
+            BubblewrapBackend::trampoline_arguments(
+                &prepared,
+                Path::new("/cg"),
+                Path::new("/filter"),
+                secrets,
+                "/",
+                "env",
+                &[],
+            )
+            .into_iter()
+            .map(|o| o.to_string_lossy().into_owned())
+            .collect()
+        };
+        let plain = render(None);
+        assert_eq!(plain[5], "", "no secrets path for a process holding none");
+        assert!(!plain.iter().any(|a| a == "--args"));
+        let with = render(Some(Path::new("/proc/1/fd/9")));
+        assert_eq!(with[5], "/proc/1/fd/9");
+        let clearenv = with.iter().position(|a| a == "--clearenv").unwrap();
+        let args = with.iter().position(|a| a == "--args").unwrap();
+        let chdir = with.iter().position(|a| a == "--chdir").unwrap();
+        assert!(clearenv < args && args < chdir, "{with:?}");
+        assert_eq!(with[args + 1], "4");
+        let setenvs: Vec<&String> = with
+            .windows(2)
+            .filter(|w| w[0] == "--setenv")
+            .map(|w| &w[1])
+            .collect();
+        assert_eq!(setenvs, ["PATH", "LANG", "HOME"], "only the constants");
+    }
+
+    #[test]
+    fn a_secret_references_value_is_enforced_and_its_stand_in_and_a_bad_variable_are_refused() {
+        // Delivers a value; a stand-in waits for the gateway; a variable the
+        // backend sets, a loader's or one named twice is refused whatever made
+        // the spec.
+        let base = derive_spec(WorkspaceAccess::Hidden, false, &bindings().layout);
+        let reference = |variable: &str, form| oath_core::sandbox::SecretReference {
+            variable: variable.into(),
+            binding_id: oath_core::ids::CredentialBindingId::generate(),
+            form,
+        };
+        let mut value = base.clone();
+        value.secrets.push(reference(
+            "API_TOKEN",
+            oath_core::sandbox::SecretForm::Value,
+        ));
+        BubblewrapBackend::options(&value, &bindings()).unwrap();
+        let mut stand_in = base.clone();
+        stand_in.secrets.push(reference(
+            "API_TOKEN",
+            oath_core::sandbox::SecretForm::StandIn,
+        ));
+        assert_eq!(
+            BubblewrapBackend::options(&stand_in, &bindings())
+                .unwrap_err()
+                .reason,
+            SandboxDenialReason::RestrictionUnavailable
+        );
+        for variable in ["PATH", "HOME", "LD_PRELOAD", "HTTPS_PROXY", "lower", "A-B"] {
+            let mut bad = base.clone();
+            bad.secrets
+                .push(reference(variable, oath_core::sandbox::SecretForm::Value));
+            assert_eq!(
+                BubblewrapBackend::options(&bad, &bindings())
+                    .unwrap_err()
+                    .reason,
+                SandboxDenialReason::BackendFailed,
+                "{variable}"
+            );
+        }
+        let mut twice = value.clone();
+        twice.secrets.push(reference(
+            "API_TOKEN",
+            oath_core::sandbox::SecretForm::Value,
+        ));
+        assert!(BubblewrapBackend::options(&twice, &bindings()).is_err());
     }
 
     #[test]

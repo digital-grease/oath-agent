@@ -1745,3 +1745,239 @@ fn a_person_sees_an_unknown_operation_and_settles_it_and_no_one_else_does() {
         Err(oath_runtime::RuntimeError::NotFound(_))
     ));
 }
+
+impl Lab {
+    /// A process's own grant, minted by a policy rule for `operation` and
+    /// `process`, as the broker mints one for a process's request.
+    fn process_grant(
+        &self,
+        session: &Session,
+        operation: OperationId,
+        process: oath_core::ids::ProcessId,
+    ) -> oath_core::ids::GrantId {
+        let grant = oath_core::capability::CapabilityGrant {
+            id: self.writer.ids().next(),
+            principal_id: session.principal,
+            subject: oath_core::capability::GrantSubject::Process(process),
+            capability: "network.connect".parse().unwrap(),
+            resource_scope: oath_core::capability::ResourceScope::Network {
+                destinations: vec!["crates.io:443".parse().unwrap()],
+            },
+            constraints: oath_core::capability::GrantConstraints::default(),
+            issued_by: oath_core::capability::GrantIssuer::Policy {
+                rule_id: self.writer.ids().next(),
+            },
+            reason: "held by a process, minted under a person's standing answer".to_owned(),
+            parent_grant_id: None,
+            lifetime: oath_core::capability::GrantLifetime::Operation,
+            delegation_policy: oath_core::capability::DelegationPolicy::default(),
+            created_at: self.clock.now(),
+            expires_at: None,
+            consumed_at: None,
+            held_for_operation_id: Some(operation),
+            status: oath_core::capability::GrantStatus::Active,
+        };
+        let id = grant.id;
+        self.writer
+            .commit(
+                NewEvent::builder(
+                    StreamRef::capability(id),
+                    self.clock.now(),
+                    DomainEvent::CapabilityGrantIssued(
+                        oath_core::event::CapabilityGrantIssued::from(&grant),
+                    ),
+                )
+                .principal(session.principal)
+                .build(),
+                vec![StateMutation::InsertCapabilityGrant(Box::new(grant))],
+            )
+            .unwrap();
+        id
+    }
+
+    /// `process`, registered running for `operation`, as the supervisor
+    /// registers one.
+    fn running_process(
+        &self,
+        session: &Session,
+        operation: OperationId,
+        process: oath_core::ids::ProcessId,
+    ) {
+        let spec = oath_execution::sandbox::derive_spec(
+            oath_execution::WorkspaceAccess::Hidden,
+            false,
+            &oath_execution::sandbox::SystemLayout::discover(),
+        );
+        let sandbox = oath_core::sandbox::Sandbox {
+            id: self.writer.ids().next(),
+            backend: oath_core::sandbox::SandboxBackendKind::Bubblewrap,
+            workspace_id: Some(session.workspace),
+            task_id: Some(session.task),
+            plugin_instance_id: None,
+            spec_digest: oath_store::artifact::content_digest(&spec.canonical_bytes()),
+            spec,
+            status: oath_core::sandbox::SandboxStatus::Active,
+            created_at: self.clock.now(),
+            ended_at: None,
+        };
+        let process = oath_core::process::Process {
+            id: process,
+            owner_agent_id: Some(session.agent),
+            task_id: Some(session.task),
+            workspace_id: Some(session.workspace),
+            plugin_instance_id: None,
+            sandbox_id: sandbox.id,
+            operation_id: Some(operation),
+            command: oath_core::process::CommandLine {
+                program: "cargo".into(),
+                args: vec!["fetch".into()],
+            },
+            lifecycle_class: oath_core::process::ProcessLifecycleClass::Attached,
+            supervisor_backend: None,
+            supervisor_identity: None,
+            status: oath_core::process::ProcessStatus::Running,
+            started_at: self.clock.now(),
+            ended_at: None,
+            stdout_artifact_id: None,
+            stderr_artifact_id: None,
+            exit_code: None,
+            limit_reached: None,
+            applied_syscall_filter: None,
+        };
+        self.writer
+            .commit(
+                NewEvent::builder(
+                    StreamRef::operation(operation),
+                    self.clock.now(),
+                    DomainEvent::ProcessStarted(oath_core::event::ProcessStarted {
+                        applied_syscall_filter: None,
+                        process_id: process.id,
+                        sandbox_id: sandbox.id,
+                        backend: sandbox.backend,
+                        spec_digest: sandbox.spec_digest.clone(),
+                        command: process.command.clone(),
+                        lifecycle_class: process.lifecycle_class,
+                        operation_id: Some(operation),
+                    }),
+                )
+                .principal(session.principal)
+                .session(session.id)
+                .build(),
+                vec![
+                    StateMutation::InsertSandbox(Box::new(sandbox)),
+                    StateMutation::InsertProcess(Box::new(process)),
+                ],
+            )
+            .unwrap();
+    }
+
+    /// Settle `operation` `COMPLETED`, as its call's outcome does.
+    fn complete(&self, session: &Session, operation: OperationId) {
+        self.writer
+            .commit(
+                NewEvent::builder(
+                    StreamRef::operation(operation),
+                    self.clock.now(),
+                    DomainEvent::OperationCompleted(oath_core::event::OperationCompleted {
+                        operation_id: operation,
+                        observation: ContentRef::inline("done").unwrap(),
+                        sources: Vec::new(),
+                        evidence_authority: None,
+                    }),
+                )
+                .principal(session.principal)
+                .session(session.id)
+                .build(),
+                vec![StateMutation::SetOperationStatus {
+                    operation_id: operation,
+                    status: OperationStatus::Completed,
+                    error: None,
+                }],
+            )
+            .unwrap();
+    }
+}
+
+// 's second disagreement: a process's own grant, minted by a policy rule, names
+// no approval and no skill invocation; the sweep finds it by the operation it
+// was minted for, which it names in `held_for_operation_id`, and by its
+// process. It lasts while either runs, a `process.start`'s process outliving
+// its completed operation, and is ended once both are over: one whose process
+// the sandbox refused, so it never ran, once its operation settles; one whose
+// process ran, once that ends. A host's start ends them as its sweep does.
+#[test]
+fn a_process_grant_a_policy_rule_minted_is_found_and_ended_by_the_sweep_once_its_operation_and_process_are_over()
+ {
+    use oath_core::capability::GrantStatus;
+    use oath_runtime::grant_sweep;
+    let lab = Lab::new();
+    let session = lab.session();
+    let turn = lab.running_turn(&session);
+    let judged = |grant| {
+        grant_sweep::judge(&lab.db, lab.clock.now())
+            .unwrap()
+            .into_iter()
+            .any(|j| j.grant.id == grant)
+    };
+
+    // A process never registered: live while its operation is, ended once
+    // the operation settles.
+    let (refused, _) = lab.call(
+        &session,
+        turn,
+        "exec",
+        serde_json::json!({"argv": ["cargo", "fetch"]}),
+        RecoveryStrategy::ReconcileSupervisor,
+        Reached::Authorized,
+    );
+    let never_ran = lab.process_grant(&session, refused, lab.writer.ids().next());
+    assert!(!judged(never_ran), "its operation still runs");
+    lab.complete(&session, refused);
+    assert!(
+        judged(never_ran),
+        "its operation settled and no process ran"
+    );
+
+    // A process that outlives its operation: live while it runs.
+    let (started, _) = lab.call(
+        &session,
+        turn,
+        "process.start",
+        serde_json::json!({"argv": ["cargo", "fetch"]}),
+        RecoveryStrategy::ReconcileSupervisor,
+        Reached::Started,
+    );
+    let process: oath_core::ids::ProcessId = lab.writer.ids().next();
+    lab.running_process(&session, started, process);
+    let running = lab.process_grant(&session, started, process);
+    lab.complete(&session, started);
+    assert!(
+        !judged(running),
+        "its process still runs though its operation completed"
+    );
+
+    // The session's own sweep, at a turn's end, finds both through the
+    // operation's task, the one whose process never registered included.
+    let swept =
+        grant_sweep::sweep_session(&lab.db, &lab.writer, lab.clock.as_ref(), session.id, None)
+            .unwrap();
+    assert_eq!(swept.invalidated, 1);
+    assert_eq!(lab.grant_status(never_ran), GrantStatus::Invalid);
+    assert_eq!(lab.grant_status(running), GrantStatus::Active);
+    let marked = lab
+        .events(&EventQuery::for_stream(StreamRef::capability(never_ran)))
+        .pop()
+        .unwrap();
+    match marked.payload {
+        DomainEvent::CapabilityGrantInvalidated(invalid) => {
+            assert!(invalid.reason.contains("process"), "{}", invalid.reason);
+        }
+        other => panic!("{other:?}"),
+    }
+
+    // A host's start: its recovery records the process `LOST`, and its
+    // sweep ends the grant.
+    let (_, recovered) = lab.start(HostKind::Embedded);
+    assert_eq!(lab.grant_status(running), GrantStatus::Invalid);
+    assert!(recovered.counts.grants_invalidated >= 1);
+}

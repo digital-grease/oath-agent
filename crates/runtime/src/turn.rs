@@ -3568,6 +3568,7 @@ impl TurnRunner<'_> {
             capability: capability.clone(),
             resource_scope: resource_scope.clone(),
             operation: None,
+            process: None,
         };
         // The question names the extension whose tool it is, for an MCP
         // tool's or a skill's, and the remote agent a delegation or an answer
@@ -3582,12 +3583,34 @@ impl TurnRunner<'_> {
                 }
                 _ => None,
             });
+        // A value is asked for by the binding the person declared, which
+        // the question names, for this one process.
+        let reason = match resource_scope {
+            oath_core::capability::ResourceScope::Credential { binding_id }
+                if oath_core::capability::is_reveal(capability) =>
+            {
+                let name = self
+                    .writer
+                    .database()
+                    .reader()
+                    .ok()
+                    .and_then(|reader| oath_store::repository::credential::list(&reader).ok())
+                    .and_then(|bindings| bindings.into_iter().find(|b| b.id == *binding_id))
+                    .map_or_else(|| binding_id.to_string(), |binding| binding.name);
+                format!(
+                    "`{}` asks for the value of credential binding {name}, in its process's \
+                     environment, for this process alone (secrets.reveal)",
+                    call.name
+                )
+            }
+            _ => format!("`{}` needs {capability}", call.name),
+        };
         let raised = self
             .approvals
             .raise_for(
                 &request,
                 Some(operation_id),
-                format!("`{}` needs {capability}", call.name),
+                reason,
                 // No classifier rates a call's risk yet; saying so is better
                 // than a guess a person might trust.
                 oath_core::capability::ApprovalRisk::Unknown,

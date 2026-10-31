@@ -166,6 +166,7 @@ impl Lab {
 
     fn launch<'a>(&'a self, context: &'a CapabilityContext, script: &str) -> Launch<'a> {
         Launch {
+            elevated: oath_execution::supervisor::Elevated::none(),
             context,
             access: WorkspaceAccess::ReadOnly,
             workspace_root: &self.workspace,
