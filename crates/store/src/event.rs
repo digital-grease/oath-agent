@@ -591,6 +591,12 @@ pub enum StateMutation {
         /// Who asked.
         discarded_by: oath_core::ids::PrincipalId,
     },
+    /// Record a folder's kernel environment as a person's add or remove
+    /// leaves it, marking the folder's last one replaced. Commits with
+    /// `kernel.environment.recorded`.
+    ///
+    /// Refused unless the folder's current record is the one it replaces.
+    RecordKernelEnvironment(Box<oath_core::kernel_environment::KernelEnvironment>),
     /// Stop a running turn to wait. Commits with `turn.waiting`.
     ///
     /// Refused unless the turn is `RUNNING`. Not an ending: the turn keeps no
@@ -1355,9 +1361,10 @@ fn apply_mutation(
 ) -> StoreResult<()> {
     use repository::{
         agent, agent_message, approval, budget, catalog, changeset, constraint, context,
-        credential, extension, grant, inference, kernel, memory, operation, person_question,
-        plugin, policy, principal, process, projection, remote_task, runtime_checkpoint, sandbox,
-        session, session_deletion, task, trust, working_memory, workspace,
+        credential, extension, grant, inference, kernel, kernel_environment, memory, operation,
+        person_question, plugin, policy, principal, process, projection, remote_task,
+        runtime_checkpoint, sandbox, session, session_deletion, task, trust, working_memory,
+        workspace,
     };
 
     match mutation {
@@ -1674,6 +1681,7 @@ fn apply_mutation(
             snapshot_id,
             discarded_by,
         } => kernel::discard(tx, *session_id, *snapshot_id, *discarded_by, now)?,
+        StateMutation::RecordKernelEnvironment(e) => kernel_environment::insert(tx, e)?,
         StateMutation::InsertContextDemand(d) => inference::insert_demand(tx, d)?,
         StateMutation::InsertRouteDecision(r) => inference::insert_route(tx, r)?,
         StateMutation::InsertContextManifest(m) => inference::insert_manifest(tx, m)?,

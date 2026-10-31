@@ -318,6 +318,11 @@ define_id!(
     KernelSnapshotId => "ksnapshot"
 );
 define_id!(
+    /// The packages a person added for one folder's kernels, as of one act
+    /// of theirs.
+    KernelEnvironmentId => "kenv"
+);
+define_id!(
     /// One effectful host action with explicit lifecycle.
     OperationId => "operation"
 );

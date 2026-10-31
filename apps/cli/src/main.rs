@@ -63,6 +63,7 @@ mod descriptors;
 mod doctor;
 mod eval;
 mod profile;
+mod python_packages;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -697,6 +698,60 @@ enum PythonCommand {
 
         #[command(flatten)]
         run: RunArgs,
+    },
+    /// Add packages for the kernels of every session working in a folder.
+    ///
+    /// uv resolves the requirements, with any the folder already has, into
+    /// a hash-locked list against the runtime's interpreter and installs it,
+    /// wheels only, into an environment of the folder's under the data
+    /// directory. Every kernel working in the folder sees it read-only,
+    /// after the runtime's own packages, at its next execution. A
+    /// requirement is a package's name, its extras, versions and a marker:
+    /// never a URL, a path or a repository. With none named, the folder's
+    /// packages are made again for this runtime, as after an upgrade. Only
+    /// you add packages: no agent and no repository's file can.
+    Add {
+        /// Requirements, such as `numpy` or `pandas[excel]>=2.2`.
+        requirements: Vec<String>,
+
+        /// Read requirements from a file you name, one a line.
+        #[arg(short = 'r', long = "requirement", value_name = "FILE")]
+        files: Vec<PathBuf>,
+
+        /// The folder; the current one by default.
+        #[arg(long, value_name = "DIR", default_value = ".")]
+        workspace: PathBuf,
+
+        /// Resolve and install from this directory of wheels alone, asking
+        /// no index.
+        #[arg(long, value_name = "DIR")]
+        wheels: Option<PathBuf>,
+    },
+    /// Remove packages from a folder's kernels.
+    ///
+    /// Named as they were added; what remains is resolved and installed
+    /// again, and removing the last leaves the folder's kernels the
+    /// runtime's packages alone.
+    Remove {
+        /// Packages, by name.
+        #[arg(required = true)]
+        packages: Vec<String>,
+
+        /// The folder; the current one by default.
+        #[arg(long, value_name = "DIR", default_value = ".")]
+        workspace: PathBuf,
+
+        /// Resolve and install from this directory of wheels alone, asking
+        /// no index.
+        #[arg(long, value_name = "DIR")]
+        wheels: Option<PathBuf>,
+    },
+    /// Show the packages a folder's kernels see, and whether they are made
+    /// for this runtime.
+    Packages {
+        /// The folder; the current one by default.
+        #[arg(long, value_name = "DIR", default_value = ".")]
+        workspace: PathBuf,
     },
 }
 
@@ -2359,6 +2414,23 @@ fn run(cli: &Cli) -> Result<(), CliError> {
             )?;
             print_kernel_restart(&oath_daemon::restart_result(&restarted), *clean);
             Ok(())
+        }
+
+        // A person's act at their terminal, in this process, whatever
+        // --daemon says: no client method carries it.
+        Command::Python(PythonCommand::Add {
+            requirements,
+            files,
+            workspace,
+            wheels,
+        }) => python_packages::add(cli, requirements, files, workspace, wheels.as_deref()),
+        Command::Python(PythonCommand::Remove {
+            packages,
+            workspace,
+            wheels,
+        }) => python_packages::remove(cli, packages, workspace, wheels.as_deref()),
+        Command::Python(PythonCommand::Packages { workspace }) => {
+            python_packages::packages(cli, workspace)
         }
 
         Command::Python(PythonCommand::Status) => {

@@ -17,6 +17,7 @@ mod egress_gateway;
 mod egress_stand_ins;
 mod integration_authority;
 mod kernel_displays;
+mod kernel_environments;
 mod long_running_processes;
 mod operation_authorization;
 mod policy_broker;

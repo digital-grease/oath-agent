@@ -478,9 +478,12 @@ impl BubblewrapBackend {
                     };
                     push(&["--ro-bind".as_ref(), runtime.as_os_str(), target]);
                 }
-                MountSource::ExtensionPackage | MountSource::ExtensionEnvironment => {
+                MountSource::ExtensionPackage
+                | MountSource::ExtensionEnvironment
+                | MountSource::KernelEnvironment => {
                     // Read-only whatever the spec's access says: an extension
-                    // never alters its own package or environment.
+                    // never alters its own package or environment, nor a kernel
+                    // the packages a person added for its folder.
                     let Some(host) = bindings.extensions.get(&mount.target) else {
                         return Err(SandboxRefusal::new(
                             SandboxDenialReason::BackendFailed,

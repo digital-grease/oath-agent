@@ -65,6 +65,10 @@ pub enum MountSource {
     ExtensionPackage,
     /// An executable skill's environment, always read-only.
     ExtensionEnvironment,
+    /// The packages a person added for the folder a kernel works in,
+    /// always read-only at `/opt/oath/kernel-env`. Symbolic, like the runtime:
+    /// where the environment is on the host is not recorded.
+    KernelEnvironment,
     /// A path that must not be changed, bound read-only over a writable
     /// workspace: a nested repository's `.git`, a nested `.oath`, or a path
     /// a policy file classifies as protected. Its target names the path inside

@@ -26,9 +26,10 @@ use crate::capability::{
 };
 use crate::ids::{
     AgentId, ApprovalRequestId, ArtifactId, ChangeSetId, ContextCheckpointId, ContextDemandId,
-    ContextManifestId, DeploymentId, EventId, GrantId, InferenceIntentId, InvocationId, KernelId,
-    KernelSnapshotId, ModelId, OperationId, PolicyRuleId, PrincipalId, ProcessId, PublishJournalId,
-    RouteDecisionId, SandboxId, SessionId, TaskId, TurnId, WorkspaceId, WorkspaceTrustId,
+    ContextManifestId, DeploymentId, EventId, GrantId, InferenceIntentId, InvocationId,
+    KernelEnvironmentId, KernelId, KernelSnapshotId, ModelId, OperationId, PolicyRuleId,
+    PrincipalId, ProcessId, PublishJournalId, RouteDecisionId, SandboxId, SessionId, TaskId,
+    TurnId, WorkspaceId, WorkspaceTrustId,
 };
 use crate::inference::{
     FinishReason, OutputRejectionReason, ReasoningIntensity, StructuredOutputMechanism, Usage,
@@ -2822,6 +2823,57 @@ impl KernelDisplayProduced {
     }
 }
 
+/// A person added or removed packages for a folder's kernels, recording the
+/// folder's environment as it now is.
+///
+/// On the stream of the folder's root workspace, attributed to the person,
+/// who is always the one who acted: no agent, tool or client method records
+/// one. Inserts the `KernelEnvironment` and marks the folder's last one
+/// replaced, in the same commit; the event declares the lock's artifact, which
+/// retains it. No requirements means the folder's kernels have none, and then
+/// no lock and no digest. Withheld from clients, as the kernel's events are.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct KernelEnvironmentRecorded {
+    /// The record.
+    pub environment_id: KernelEnvironmentId,
+    /// The folder, by its root workspace.
+    pub workspace_id: WorkspaceId,
+    /// The requirements as the person gave them, at most
+    /// [`crate::kernel_environment::MAX_REQUIREMENTS`] of
+    /// [`crate::kernel_environment::MAX_REQUIREMENT_BYTES`] each.
+    pub requirements: Vec<String>,
+    /// The hash-locked list, present exactly when there are requirements.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lock_artifact_id: Option<ArtifactId>,
+    /// The environment's digest, present exactly when there are
+    /// requirements.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub digest: Option<ContentDigest>,
+    /// The CPython version it was compiled against.
+    pub runtime_version: String,
+    /// The folder's record it replaced, if it had one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replaces: Option<KernelEnvironmentId>,
+    /// Who added or removed them.
+    pub recorded_by: PrincipalId,
+}
+
+impl From<&crate::kernel_environment::KernelEnvironment> for KernelEnvironmentRecorded {
+    fn from(record: &crate::kernel_environment::KernelEnvironment) -> Self {
+        Self {
+            environment_id: record.id,
+            workspace_id: record.workspace_id,
+            requirements: record.requirements.clone(),
+            lock_artifact_id: record.lock_artifact_id,
+            digest: record.digest.clone(),
+            runtime_version: record.runtime_version.clone(),
+            replaces: record.replaces,
+            recorded_by: record.recorded_by,
+        }
+    }
+}
+
 /// A name as a kernel listing keeps it: at most
 /// [`KernelSnapshotCreated::NAME_CHARS`] characters.
 fn listed_name(name: &str) -> String {
@@ -3054,6 +3106,9 @@ pub enum DomainEvent {
     /// See [`KernelDisplayProduced`].
     #[serde(rename = "kernel.display.produced")]
     KernelDisplayProduced(KernelDisplayProduced),
+    /// See [`KernelEnvironmentRecorded`].
+    #[serde(rename = "kernel.environment.recorded")]
+    KernelEnvironmentRecorded(KernelEnvironmentRecorded),
     /// See [`MemoryProposalCreated`].
     #[serde(rename = "memory.proposal.created")]
     MemoryProposalCreated(MemoryProposalCreated),
@@ -3376,6 +3431,7 @@ impl DomainEvent {
             Self::KernelRestored(_) => "kernel.restored",
             Self::KernelNamespaceDiscarded(_) => "kernel.namespace.discarded",
             Self::KernelDisplayProduced(_) => "kernel.display.produced",
+            Self::KernelEnvironmentRecorded(_) => "kernel.environment.recorded",
             Self::MemoryProposalCreated(_) => "memory.proposal.created",
             Self::MemoryProposalRefused(_) => "memory.proposal.refused",
             Self::MemoryCurated(_) => "memory.curated",
@@ -3493,6 +3549,7 @@ impl DomainEvent {
             Self::KernelDisplayProduced(e) => {
                 return e.representations.iter().map(|r| r.artifact_id).collect();
             }
+            Self::KernelEnvironmentRecorded(e) => return e.lock_artifact_id.into_iter().collect(),
             Self::IntegrationCardRecorded(e) => return vec![e.card.artifact_id],
             Self::RemoteTaskEnded(e) => return e.artifacts.clone(),
             Self::MemoryProposalCreated(e) => return vec![e.body_artifact_id],
@@ -4399,6 +4456,16 @@ mod tests {
                 }],
                 Some("<Figure size 640x480 with 1 Axes>"),
             )),
+            DomainEvent::KernelEnvironmentRecorded(KernelEnvironmentRecorded {
+                environment_id: crate::ids::KernelEnvironmentId::generate(),
+                workspace_id: WorkspaceId::generate(),
+                requirements: vec!["numpy==2.1.3".into(), "pandas[excel]".into()],
+                lock_artifact_id: Some(ArtifactId::generate()),
+                digest: Some(digest()),
+                runtime_version: "3.13.15".into(),
+                replaces: Some(crate::ids::KernelEnvironmentId::generate()),
+                recorded_by: crate::principal::LOCAL_USER,
+            }),
             DomainEvent::ProtectedPathAttempt(
                 ProtectedPathAttempt::new(
                     ProcessId::generate(),
@@ -4657,11 +4724,12 @@ mod tests {
                 DomainEvent::EgressDenied(_) => 133,
                 DomainEvent::EgressUsed(_) => 134,
                 DomainEvent::SecretRevealRequested(_) => 135,
+                DomainEvent::KernelEnvironmentRecorded(_) => 136,
             }
         }
         let listed: std::collections::BTreeSet<usize> =
             all_variants().iter().map(ordinal).collect();
-        assert_eq!(listed.len(), 136);
+        assert_eq!(listed.len(), 137);
     }
 
     #[test]
@@ -4718,8 +4786,8 @@ mod tests {
         // agent's card and five remote task rows; five session lifecycle rows,
         // a runtime checkpoint and three person-question rows; namespace
         // discard and display rows; protected path, two egress rows and a
-        // secret's reveal.
-        assert_eq!(all_variants().len(), 136);
+        // secret's reveal; kernel environment.
+        assert_eq!(all_variants().len(), 137);
     }
 
     #[test]
@@ -4810,6 +4878,7 @@ mod tests {
                 "integration.catalog.updated",
                 "kernel.display.produced",
                 "kernel.ended",
+                "kernel.environment.recorded",
                 "kernel.namespace.discarded",
                 "kernel.restored",
                 "kernel.snapshot.created",

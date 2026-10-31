@@ -21,7 +21,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use oath_core::artifact::ArtifactKind;
+use oath_core::artifact::{ArtifactKind, ContentDigest};
 use oath_core::capability::PolicySetting;
 use oath_core::event::{
     DomainEvent, KernelEnded, KernelNamespaceDiscarded, KernelRestored, KernelSnapshotCreated,
@@ -34,11 +34,16 @@ use oath_core::ids::{
 use oath_core::kernel::{
     KernelEndReason, KernelSnapshot, KernelStatus, PythonKernel, SkipReason, SkippedVariable,
 };
+use oath_core::kernel_environment::KernelEnvironment;
 use oath_core::process::CommandLine;
 use oath_core::sensitivity::RetentionClass;
 use oath_core::time::Clock;
 use oath_execution::python::kernel::{
     INTERRUPT_GRACE, Kernel, KernelError, Restored, SAVE_TIMEOUT,
+};
+use oath_execution::python::kernel_env::{
+    KernelEnvironmentDir, KernelEnvironments, OnHost, SANDBOX_KERNEL_ENVIRONMENT,
+    package_fingerprint,
 };
 use oath_execution::python::provision::{ManagedPython, Runtime};
 use oath_execution::supervisor::Launch;
@@ -108,6 +113,10 @@ pub(crate) struct SessionKernel {
     pub owner: KernelOwner,
     /// The workspace view it was started with, fixed for its life.
     pub access: WorkspaceAccess,
+    /// The digest of its folder's environment, mounted at its start and
+    /// fixed for its life, or `None` for a kernel that sees the runtime's
+    /// packages alone.
+    pub environment: Option<ContentDigest>,
     /// A note for the next result: what the restore brought back, or why it
     /// could not.
     pub restore_note: std::sync::Mutex<Option<String>>,
@@ -401,14 +410,35 @@ impl PythonHost {
     ) -> RuntimeResult<(Arc<SessionKernel>, InUse)> {
         let slot = self.slot(owner.session_id);
         let mut held = slot.lock().await;
+        // The folder's packages as a person last recorded them, read at
+        // every execution: a daemon is not told of `oath python add`, and
+        // the next execution of every session in the folder sees it.
+        let recorded = self.recorded_environment(&owner);
+        let mut wanted: Option<WantedEnvironment> = None;
+        let mut packages_changed = false;
         if let Some(existing) = held.as_ref() {
             if existing.kernel.has_ended() {
                 // Its process ended without being asked.
                 self.record_end(existing, KernelEndReason::Crashed);
                 *held = None;
-            } else if existing.access == access {
+            } else if existing.access == access
+                && existing.environment.as_ref()
+                    == recorded.as_ref().and_then(|r| r.digest.as_ref())
+            {
+                return Ok(Self::give(existing, execution));
+            } else if existing.access == access
+                && existing.environment
+                    == wanted
+                        .get_or_insert_with(|| self.wanted_environment(recorded.as_ref()))
+                        .digest()
+            {
+                // The folder's record names an environment this host cannot
+                // give, and the kernel runs without it, as it did.
                 return Ok(Self::give(existing, execution));
             } else {
+                // A changed view, or changed packages, replaces the kernel,
+                // saved and restored into the next, ended `RESTARTED`.
+                packages_changed = existing.access == access;
                 let replaced = held.take().expect("present just above");
                 let report = self.save_held(&replaced).await;
                 match report.ended {
@@ -425,9 +455,75 @@ impl PythonHost {
                 }
             }
         }
-        let started = Arc::new(self.start(owner, access, caused_by).await?);
+        let wanted = wanted.unwrap_or_else(|| self.wanted_environment(recorded.as_ref()));
+        let started = Arc::new(self.start(owner, access, caused_by, &wanted).await?);
+        if packages_changed {
+            note(
+                &started,
+                "the folder's packages changed, so its kernel was replaced".to_owned(),
+            );
+        }
         *held = Some(Arc::clone(&started));
         Ok(Self::give(&started, execution))
+    }
+
+    /// The folder's current environment, if a person recorded one; one the
+    /// store cannot give is none, said in the log.
+    fn recorded_environment(&self, owner: &KernelOwner) -> Option<KernelEnvironment> {
+        let read = self
+            .db
+            .reader()
+            .map_err(RuntimeError::from)
+            .and_then(|reader| {
+                Ok(oath_store::repository::kernel_environment::current(
+                    &reader,
+                    owner.workspace_id,
+                )?)
+            });
+        match read {
+            Ok(record) => record,
+            Err(error) => {
+                tracing::warn!(%error, "the folder's packages could not be read");
+                None
+            }
+        }
+    }
+
+    /// What a kernel starting now is given of `recorded`: its environment,
+    /// when it is made for this runtime as recorded, or nothing and a note
+    /// saying why. A kernel never waits for packages to be made: only a
+    /// person's `oath python add` makes them.
+    fn wanted_environment(&self, recorded: Option<&KernelEnvironment>) -> WantedEnvironment {
+        let (Some(record), Some(data_dir)) = (recorded, self.data_dir.as_ref()) else {
+            return WantedEnvironment::default();
+        };
+        let (Some(digest), Some(lock)) = (&record.digest, record.lock_artifact_id) else {
+            return WantedEnvironment::default();
+        };
+        let why = match self.artifacts.get(lock) {
+            Err(error) => format!("its lock could not be read ({error})"),
+            Ok(bytes) => match KernelEnvironments::new(data_dir).on_host(digest, &bytes) {
+                OnHost::Made(made) => {
+                    return WantedEnvironment {
+                        mount: Some(made),
+                        note: None,
+                    };
+                }
+                OnHost::OtherRuntime => "they were made for another Python runtime".to_owned(),
+                OnHost::Missing => "their environment is missing on this host".to_owned(),
+                OnHost::Altered => {
+                    "their environment holds another list than was recorded".to_owned()
+                }
+            },
+        };
+        WantedEnvironment {
+            mount: None,
+            note: Some(format!(
+                "the folder's packages ({}) were not given to this kernel: {why}; the person \
+                 makes them again with `oath python add` in the folder",
+                record.requirements.join(", ")
+            )),
+        }
     }
 
     /// Mark `session` as running `execution`, under its slot's lock.
@@ -451,6 +547,7 @@ impl PythonHost {
         owner: KernelOwner,
         access: WorkspaceAccess,
         caused_by: EventId,
+        wanted: &WantedEnvironment,
     ) -> RuntimeResult<SessionKernel> {
         let runtime = self.runtime(&owner).await?;
         let context = owner.context();
@@ -470,12 +567,28 @@ impl PythonHost {
                 },
                 command: CommandLine {
                     program: runtime.sandbox_interpreter(),
-                    args: Runtime::kernel_arguments(),
+                    // The folder's packages after the runtime's on the
+                    // path, so none can stand in for `oath` or IPython.
+                    args: if wanted.mount.is_some() {
+                        Runtime::kernel_arguments_with_environment()
+                    } else {
+                        Runtime::kernel_arguments()
+                    },
                 },
                 timeout: Duration::MAX,
                 cancel: None,
                 python_runtime: Some(runtime.dir.clone()),
-                extensions: Vec::new(),
+                // Read-only, at a fixed path; no host path in its spec.
+                extensions: wanted
+                    .mount
+                    .iter()
+                    .map(|made| {
+                        oath_execution::sandbox::ExtensionMount::kernel_environment(
+                            SANDBOX_KERNEL_ENVIRONMENT,
+                            &made.dir,
+                        )
+                    })
+                    .collect(),
                 // A kernel's launch is no operation's effect: the execution
                 // that uses it is marked when its request is written.
                 dispatch: None,
@@ -500,7 +613,12 @@ impl PythonHost {
             process_id,
             runtime_id: runtime.id.clone(),
             runtime_version: kernel.hello().runtime_version.clone(),
-            package_fingerprint: kernel.hello().package_fingerprint.clone(),
+            // The runtime's packages and the folder's, which a changed
+            // environment changes.
+            package_fingerprint: package_fingerprint(
+                &kernel.hello().package_fingerprint,
+                wanted.digest().as_ref(),
+            ),
             protocol_version: kernel.hello().protocol.clone(),
             restored_from_snapshot_id: None,
             status: KernelStatus::Running,
@@ -525,7 +643,8 @@ impl PythonHost {
             kernel,
             owner,
             access,
-            restore_note: std::sync::Mutex::new(None),
+            environment: wanted.digest(),
+            restore_note: std::sync::Mutex::new(wanted.note.clone()),
             in_use: tokio::sync::watch::channel(KernelUse::default()).0,
         };
         // A kernel whose restore broke its channel is ended, and nothing runs
@@ -1320,11 +1439,32 @@ fn handles_in(document: &str) -> Vec<(String, String)> {
     found
 }
 
+/// Add `text` to what the next result says of the kernel, after anything
+/// said already.
 fn note(session: &SessionKernel, text: String) {
-    *session
+    let mut said = session
         .restore_note
         .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(text);
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    *said = Some(match said.take() {
+        Some(before) => format!("{before}; {text}"),
+        None => text,
+    });
+}
+
+/// What a kernel starting now is given of its folder's packages.
+#[derive(Debug, Default)]
+struct WantedEnvironment {
+    /// The environment to mount, made for this runtime.
+    mount: Option<KernelEnvironmentDir>,
+    /// Why the folder's recorded packages are not given, when they are not.
+    note: Option<String>,
+}
+
+impl WantedEnvironment {
+    fn digest(&self) -> Option<ContentDigest> {
+        self.mount.as_ref().map(|made| made.digest.clone())
+    }
 }
 
 fn python_error(detail: &str) -> oath_execution::python::provision::ProvisionError {

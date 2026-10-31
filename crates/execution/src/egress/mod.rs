@@ -570,7 +570,7 @@ fn private_directory(path: &Path) -> Result<(), String> {
 }
 
 /// This process's start time, in clock ticks since boot.
-fn own_start_time() -> Option<u64> {
+pub(crate) fn own_start_time() -> Option<u64> {
     let line = std::fs::read_to_string("/proc/self/stat").ok()?;
     line[line.rfind(')')? + 1..]
         .split_whitespace()

@@ -1868,6 +1868,91 @@ fn a_python_execution_killed_after_its_dispatch_is_unknown_and_never_run_again()
     assert!(!sent(&lab), "killed before it ran, and never run again");
 }
 
+#[path = "../../../crates/execution/tests/fixtures/wheels.rs"]
+mod wheels;
+
+// A person's `oath python add` killed with the folder's packages installed in
+// their staging directory, not yet in place nor recorded, leaves the folder as
+// it was: no record and no environment, the staging directory reported by
+// doctor as information and removed by the next host's start; the person's add,
+// run again, makes and records the environment, and a session's kernel imports
+// from it.
+#[test]
+fn an_add_killed_before_its_environment_is_in_place_records_nothing_and_a_start_removes_it() {
+    let lab = Lab::new();
+    with_python(&lab);
+    let wheels_dir = lab.dir.path().join("wheels");
+    wheels::Wheel::module(
+        "alpha",
+        "1.0",
+        &[("alpha/__init__.py", "WHERE = 'the folder'\n")],
+    )
+    .write(&wheels_dir);
+    let repo = lab.repo().display().to_string();
+    let wheels_arg = wheels_dir.display().to_string();
+    let add = [
+        "python",
+        "add",
+        "alpha",
+        "--workspace",
+        repo.as_str(),
+        "--wheels",
+        wheels_arg.as_str(),
+    ];
+    lab.crash("kernel_environment.installing", &add);
+    let root = lab.data().join("kernel-environments");
+    let entries = |prefix: bool| -> Vec<String> {
+        std::fs::read_dir(&root)
+            .map(|found| {
+                found
+                    .flatten()
+                    .map(|e| e.file_name().to_string_lossy().into_owned())
+                    .filter(|name| name.starts_with(".staging-") == prefix && name != ".home")
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    assert_eq!(entries(true).len(), 1, "the half-made environment is left");
+    assert!(entries(false).is_empty(), "nothing is in place");
+    let listed = lab.succeed(&["python", "packages", "--workspace", &repo]);
+    assert!(
+        listed.contains("packages  none"),
+        "nothing recorded: {listed}"
+    );
+    let report = lab.doctor();
+    let temporary = findings(&report, "kernel_environment_temporary");
+    assert_eq!(temporary.len(), 1, "{report}");
+    assert_eq!(temporary[0]["weight"], "information");
+    assert_eq!(temporary[0]["repair"], "recover");
+
+    lab.start_a_host();
+    assert!(entries(true).is_empty(), "the start removed it");
+    assert!(findings(&lab.doctor(), "kernel_environment_temporary").is_empty());
+
+    let added = lab.succeed(&add);
+    assert!(added.contains("packages  alpha"), "{added}");
+    assert_eq!(entries(false).len(), 1);
+    let session = lab.session();
+    let output = lab.prompt(
+        session,
+        &[python("import alpha\nalpha.WHERE"), answer("done")],
+        None,
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        lab.events().iter().any(|event| matches!(
+            &event.payload,
+            DomainEvent::OperationCompleted(completed)
+                if format!("{:?}", completed.observation).contains("result: 'the folder'")
+        )),
+        "the next add's environment is imported from"
+    );
+}
+
 // Item 7: a kernel's death is the kernel's, not the host's: the host goes on,
 // and the execution the kernel died in is `UNKNOWN`.
 #[test]

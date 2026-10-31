@@ -22,6 +22,7 @@ mod mining_commands;
 mod plugin_daemon;
 mod profile_commands;
 mod proposal_commands;
+mod python_packages;
 mod remote_agents;
 mod sandbox_completion_acceptance;
 mod session_delete_commands;

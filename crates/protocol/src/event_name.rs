@@ -482,6 +482,11 @@ pub const WITHHELD: &[&str] = &[
     // kernel's life: a client sees a restart in the method's answer, and a save
     // names variables no client is shown.
     "kernel.namespace.discarded",
+    // The design packages a person adds for a folder's kernels, withheld with
+    // the rest of the kernel's life: the person who added them sees them at
+    // their terminal, and an execution's result says what a kernel could not be
+    // given.
+    "kernel.environment.recorded",
     // ── Memory, ───────────────────────────────────────────────── How the host
     // formed, curated, recalled and indexed what it learned. Withheld: they
     // describe how the host reached an answer, and a memory's words travel only

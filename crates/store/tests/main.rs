@@ -16,6 +16,7 @@ mod repository_context;
 mod repository_extensions;
 mod repository_inference;
 mod repository_kernel;
+mod repository_kernel_environment;
 mod repository_memory;
 mod repository_orchestration;
 mod repository_process_sandbox;

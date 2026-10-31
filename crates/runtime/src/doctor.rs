@@ -11,7 +11,11 @@
 //!   are information;
 //! - every sandbox's cgroup no live host owns on this machine, which is
 //!   information, and which the next host's start ends: doctor reads it and
-//!   never ends or changes it.
+//!   never ends or changes it;
+//! - every folder's kernel environment not on this host as recorded, made
+//!   for another runtime (information), missing or altered (defects), and
+//!   every one a killed `oath python add` left half made, which is
+//!   information and the next start's work.
 //!
 //! Nothing here writes, and no event is recorded.
 
@@ -44,6 +48,81 @@ pub fn examine(
     operations(db, artifacts, state_dir, findings)?;
     grants(db, now, findings)?;
     orphaned_sandboxes(findings);
+    kernel_environments(db, artifacts, state_dir, findings)?;
+    Ok(())
+}
+
+/// Every folder's current kernel environment that is not on this host as
+/// recorded, and every staging directory a killed `oath python add` left.
+/// Nothing is changed: a missing or altered environment is made again only by a
+/// person, who alone reaches the network for it, and a staging directory is
+/// removed by the next start.
+fn kernel_environments(
+    db: &Database,
+    artifacts: &dyn ArtifactStore,
+    data_dir: &Path,
+    findings: &mut Findings,
+) -> RuntimeResult<()> {
+    use oath_execution::python::kernel_env::{KernelEnvironments, OnHost};
+    let environments = KernelEnvironments::new(data_dir);
+    let reader = db.reader()?;
+    for record in oath_store::repository::kernel_environment::list_current(&reader)? {
+        let (Some(digest), Some(lock)) = (&record.digest, record.lock_artifact_id) else {
+            continue;
+        };
+        let folder = workspace_repo::get(&reader, record.workspace_id)?
+            .and_then(|root| root.host_path)
+            .unwrap_or_else(|| record.workspace_id.to_string());
+        // A lock that cannot be read is the artifact checks' finding.
+        let Ok(bytes) = artifacts.get(lock) else {
+            continue;
+        };
+        let subject = format!("kernel environment {} of {folder}", record.id);
+        let again = format!("`oath python add` in {folder} makes it again");
+        let finding = match environments.on_host(digest, &bytes) {
+            OnHost::Made(_) => continue,
+            OnHost::OtherRuntime => Finding::new(
+                FindingKind::KernelEnvironmentOtherRuntime,
+                subject,
+                format!(
+                    "made for another Python runtime, so the folder's kernels run without it; \
+                     {again}"
+                ),
+                None,
+            ),
+            OnHost::Missing => Finding::new(
+                FindingKind::KernelEnvironmentMissing,
+                subject,
+                format!(
+                    "its directory {} is not there, so the folder's kernels run without it; \
+                     {again}",
+                    environments.dir_of(digest).display()
+                ),
+                None,
+            ),
+            OnHost::Altered => Finding::new(
+                FindingKind::KernelEnvironmentAltered,
+                subject,
+                format!(
+                    "its directory {} holds another list than was recorded, so the folder's \
+                     kernels run without it; {again}",
+                    environments.dir_of(digest).display()
+                ),
+                None,
+            ),
+        };
+        findings.push(finding);
+    }
+    for dir in environments.dead_builders(&oath_execution::sandbox::orphans::Proc) {
+        findings.push(Finding::new(
+            FindingKind::KernelEnvironmentTemporary,
+            dir.display().to_string(),
+            "a folder's environment a killed `oath python add` left half made, nothing \
+             recorded; the next host's start removes it"
+                .to_owned(),
+            Some(Repair::Recover),
+        ));
+    }
     Ok(())
 }
 

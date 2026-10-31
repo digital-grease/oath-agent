@@ -124,6 +124,20 @@ pub enum FindingKind {
     /// machine, whichever data directory it served, which the next host's
     /// start ends and removes. Doctor never ends one.
     SandboxOrphaned,
+    /// A folder's current kernel environment whose directory is not on
+    /// this host, though its record says it was made: its kernels run without
+    /// it until a person makes it again.
+    KernelEnvironmentMissing,
+    /// A folder's current kernel environment whose directory holds another
+    /// list than its record's: its kernels run without it.
+    KernelEnvironmentAltered,
+    /// A folder's current kernel environment compiled against another
+    /// runtime, as after an upgrade: its kernels run without it until a
+    /// person makes it again with `oath python add`.
+    KernelEnvironmentOtherRuntime,
+    /// A kernel environment's staging directory a killed `oath python add`
+    /// left, whose builder is gone, which the next host's start removes.
+    KernelEnvironmentTemporary,
 }
 
 impl FindingKind {
@@ -160,6 +174,10 @@ impl FindingKind {
             Self::SessionDeleted => "session_deleted",
             Self::DeletionUnfinished => "deletion_unfinished",
             Self::SandboxOrphaned => "sandbox_orphaned",
+            Self::KernelEnvironmentMissing => "kernel_environment_missing",
+            Self::KernelEnvironmentAltered => "kernel_environment_altered",
+            Self::KernelEnvironmentOtherRuntime => "kernel_environment_other_runtime",
+            Self::KernelEnvironmentTemporary => "kernel_environment_temporary",
         }
     }
 
@@ -173,7 +191,10 @@ impl FindingKind {
     /// session's deletion, and what one left to finish, are information: a
     /// person's act, and the next start's work. A sandbox no live host owns is
     /// information: it is the machine's, not the store's, and the next start's
-    /// work.
+    /// work. A kernel environment made for another runtime is information, the
+    /// ordinary state after an upgrade, and so is a half-made one a killed
+    /// `oath python add` left, the next start's work; one missing or altered is
+    /// a defect.
     #[must_use]
     pub const fn weight(self, strict: bool) -> Weight {
         match self {
@@ -186,7 +207,9 @@ impl FindingKind {
             | Self::PublishTemporary
             | Self::SessionDeleted
             | Self::DeletionUnfinished
-            | Self::SandboxOrphaned => Weight::Information,
+            | Self::SandboxOrphaned
+            | Self::KernelEnvironmentOtherRuntime
+            | Self::KernelEnvironmentTemporary => Weight::Information,
             _ => Weight::Defect,
         }
     }

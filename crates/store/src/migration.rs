@@ -256,6 +256,13 @@ pub const MIGRATIONS: &[Migration] = &[
         sql: include_str!("migrations/0036_stand_in_injection.sql"),
         rebuilds_tables: false,
     },
+    // Packages a person adds for a folder's kernels 0036.
+    Migration {
+        version: 37,
+        name: "kernel_environments",
+        sql: include_str!("migrations/0037_kernel_environments.sql"),
+        rebuilds_tables: false,
+    },
 ];
 
 /// Every migration of the evaluation store, `eval.db`, in ascending version
@@ -1341,5 +1348,93 @@ mod tests {
         assert!(binding("cookie", "process:cookie", one, 0, r#"{"kind":"COOKIE"}"#).is_err());
         assert!(binding("text", "process:text", one, 0, "BEARER").is_err());
         assert!(binding("list", "process:list", one, 0, r#"["BEARER"]"#).is_err());
+    }
+
+    #[test]
+    fn migration_0037_holds_one_current_environment_per_folder_with_its_lock() {
+        // 0037 records a folder's kernel environment, one current per folder, a
+        // lock and a digest present together and exactly when there are
+        // requirements.
+        let connection = connection();
+        apply_all(&connection).unwrap();
+        connection
+            .execute_batch(
+                "INSERT INTO principals (id, kind, display_name, tenant_scope, status, created_at)
+                 VALUES ('principal_1', 'USER', 'local', NULL, 'ACTIVE', '2026-01-01T00:00:00Z');
+                 INSERT INTO workspaces (id, backend, host_path, mode, status, created_at)
+                 VALUES ('workspace_1', 'HOST_DIRECTORY', '/home/user/p', 'LIVE_RW', 'READY',
+                         '2026-01-01T00:00:00Z');
+                 INSERT INTO artifacts (id, kind, mime_type, size, digest, compression,
+                                        sensitivity, storage_backend, storage_key,
+                                        retention_class, created_at)
+                 VALUES ('artifact_1', 'BLOB', 'text/plain', 2, 'blake3:22', 'none',
+                         'NORMAL', 'local', 'k', 'DURABLE', '2026-01-01T00:00:00Z');",
+            )
+            .unwrap();
+        let environment = |id: &str,
+                           requirements: &str,
+                           lock: Option<&str>,
+                           digest: Option<&str>,
+                           replaced: Option<&str>| {
+            connection.execute(
+                "INSERT INTO kernel_environments (id, workspace_id, requirements,
+                     lock_artifact_id, digest, runtime_version, replaces, recorded_by,
+                     recorded_at, replaced_at)
+                 VALUES (?1, 'workspace_1', ?2, ?3, ?4, '3.13.15', NULL, 'principal_1',
+                         '2026-01-01T00:00:01Z', ?5)",
+                rusqlite::params![id, requirements, lock, digest, replaced],
+            )
+        };
+        environment(
+            "kenv_1",
+            r#"["numpy"]"#,
+            Some("artifact_1"),
+            Some("blake3:33"),
+            Some("2026-01-01T00:00:02Z"),
+        )
+        .unwrap();
+        environment(
+            "kenv_2",
+            r#"["numpy","six"]"#,
+            Some("artifact_1"),
+            Some("blake3:44"),
+            None,
+        )
+        .unwrap();
+        assert!(
+            environment(
+                "kenv_3",
+                r#"["six"]"#,
+                Some("artifact_1"),
+                Some("blake3:55"),
+                None
+            )
+            .is_err(),
+            "one current environment per folder"
+        );
+        assert!(environment("kenv_4", r#"["six"]"#, None, Some("blake3:55"), Some("x")).is_err());
+        assert!(environment("kenv_5", r#"["six"]"#, None, None, Some("x")).is_err());
+        assert!(
+            environment(
+                "kenv_6",
+                "[]",
+                Some("artifact_1"),
+                Some("blake3:55"),
+                Some("x")
+            )
+            .is_err()
+        );
+        assert!(environment("kenv_7", "{}", None, None, Some("x")).is_err());
+        environment("kenv_8", "[]", None, None, Some("2026-01-01T00:00:03Z")).unwrap();
+        assert!(
+            environment(
+                "kenv_9",
+                r#"["six"]"#,
+                Some("artifact_9"),
+                Some("blake3:55"),
+                Some("x")
+            )
+            .is_err()
+        );
     }
 }

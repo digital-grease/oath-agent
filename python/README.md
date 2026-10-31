@@ -47,7 +47,26 @@ media types, sixteen displays an execution, 4 MiB a representation and 16 MiB
 in all, what does not fit left out and named. The host bounds them again and
 keeps each representation as an artifact. Nothing plots by itself: the
 runtime's packages hold no plotting library, so an image is one the code made
-or read.
+or read, or one a library a person added draws.
+
+A person adds packages for a folder's kernels at their terminal:
+
+```console
+$ oath python add matplotlib pandas      # or -r a file they name
+$ oath python packages                   # what the folder's kernels see
+$ oath python remove pandas
+```
+
+`uv` resolves them against the runtime's interpreter, beside the runtime's own
+locked packages and leaving those out, into a hash-locked list, and installs
+it, wheels only, into an environment of the folder's under the data
+directory, named by the digest of the runtime and the list. Every kernel
+working in the folder mounts it read-only at `/opt/oath/kernel-env` and has
+its `site` at the end of `sys.path`, after the runtime's, so a package named
+`oath` or `IPython` replaces nothing, and no `.pth` file in it runs. A change
+replaces each kernel at its next execution, its namespace restored. No agent,
+tool, SDK call or repository file can add a package, and the kernel still has
+no network.
 
 `kernel/requirements.in` is what the lock is made from. To change it:
 

@@ -5,7 +5,8 @@
 //!
 //! 3. workspaces: publish journals completed or rolled back, views found
 //!    gone or corrupt ended, leftover directories and the artifact store's
-//!    temporaries removed;
+//!    temporaries removed, and a kernel environment a killed
+//!    `oath python add` left half made;
 //! 4. every sandbox a dead host left running on this machine ended by its
 //!    cgroup, then kernels, then the supervisor's processes, ended lost, each lost process's
 //!    writable folder walked for the protected paths it created, then the runtime plugins'
@@ -187,6 +188,11 @@ impl HostRecovery {
                 "removed artifact temporaries a previous host left"
             );
         }
+        // And what a person's `oath python add`, killed before its
+        // environment was in place, left: its staging directory, whose
+        // builder is gone. Nothing was recorded, so nothing canonical
+        // changes.
+        remove_dead_environment_builders(state_dir);
         // 4. First every sandbox a dead host left running on this machine,
         // whichever data directory it served, ended by its cgroup, so that
         //    what is recorded lost below is no longer running. Nothing
@@ -1021,6 +1027,23 @@ fn end_orphaned_sandboxes() {
             tracing::warn!(%failure,
                 "a sandbox no live host owns could not be found or ended; the host starts anyway");
         }
+    }
+}
+
+/// Step 3's last part: remove the staging directories of kernel
+/// environments whose builder, by pid and start time, is gone, and log what
+/// was done and what could not be. A live builder's, another process's
+/// `oath python add` still running, is left alone.
+fn remove_dead_environment_builders(data_dir: &Path) {
+    let (removed, failures) = oath_execution::python::kernel_env::KernelEnvironments::new(data_dir)
+        .remove_dead_builders(&oath_execution::sandbox::orphans::Proc);
+    for dir in &removed {
+        tracing::info!(directory = %dir.display(),
+            "removed a folder's environment a killed `oath python add` left half made");
+    }
+    for failure in &failures {
+        tracing::warn!(%failure,
+            "a half-made environment could not be removed; the host starts anyway");
     }
 }
 

@@ -2,6 +2,7 @@
 
 pub mod display;
 pub mod kernel;
+pub mod kernel_env;
 pub mod protocol;
 pub mod provision;
 pub mod skill;

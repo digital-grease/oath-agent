@@ -56,7 +56,7 @@ impl Environment {
 
 /// An environment's directory name: its digest's hex. Only the hex, so the
 /// name is a path segment whatever algorithm tags the digest.
-fn name_of(digest: &ContentDigest) -> String {
+pub(crate) fn name_of(digest: &ContentDigest) -> String {
     digest
         .to_string()
         .rsplit(':')
@@ -134,18 +134,8 @@ impl SkillEnvironments {
             return Err(error);
         }
         let dir = self.root.join(&name);
-        match std::fs::rename(&staging, &dir) {
-            Ok(()) => Ok(Environment { dir }),
-            // Another host made the same environment meanwhile.
-            Err(_) if dir.join("COMPLETE").is_file() => {
-                let _ = std::fs::remove_dir_all(&staging);
-                Ok(Environment { dir })
-            }
-            Err(source) => {
-                let _ = std::fs::remove_dir_all(&staging);
-                Err(ProvisionError::Io { path: dir, source })
-            }
-        }
+        place(&staging, &dir, "COMPLETE")?;
+        Ok(Environment { dir })
     }
 
     fn build(
@@ -206,6 +196,33 @@ impl SkillEnvironments {
         point_at_sandbox_runtime(staging, &runtime_dir)?;
         let complete = staging.join("COMPLETE");
         std::fs::write(&complete, "").map_err(io(&complete))
+    }
+}
+
+/// Rename a made environment's `staging` directory into place at `dir`,
+/// last, so an environment is there whole or not at all; another builder
+/// that made the same one meanwhile, its `marker` written, is as good, and
+/// `staging` is removed. Shared by a skill's environments and a kernel's.
+///
+/// # Errors
+///
+/// Returns [`ProvisionError::Io`] when the rename fails and nothing whole is
+/// at `dir`; `staging` is removed either way.
+pub(crate) fn place(staging: &Path, dir: &Path, marker: &str) -> Result<(), ProvisionError> {
+    match std::fs::rename(staging, dir) {
+        Ok(()) => Ok(()),
+        // Another host made the same environment meanwhile.
+        Err(_) if dir.join(marker).is_file() => {
+            let _ = std::fs::remove_dir_all(staging);
+            Ok(())
+        }
+        Err(source) => {
+            let _ = std::fs::remove_dir_all(staging);
+            Err(ProvisionError::Io {
+                path: dir.to_path_buf(),
+                source,
+            })
+        }
     }
 }
 

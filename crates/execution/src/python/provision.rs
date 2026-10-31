@@ -107,6 +107,28 @@ impl Runtime {
 }
 
 impl Runtime {
+    /// The arguments that start a kernel whose folder has an environment: as
+    /// [`Runtime::kernel_arguments`], with the environment's packages at the
+    /// end of the path, after the runtime's and the standard library, so none
+    /// of them can stand in for `oath`, IPython or anything the runtime holds.
+    /// Put on the path as it is, so no `.pth` file in it runs.
+    #[must_use]
+    pub fn kernel_arguments_with_environment() -> Vec<String> {
+        vec![
+            "-I".to_owned(),
+            "-B".to_owned(),
+            "-c".to_owned(),
+            format!(
+                "import sys, runpy; sys.path.insert(0, '{SANDBOX_RUNTIME}/site'); \
+                 sys.path.append('{}/site'); \
+                 runpy.run_module('oath_kernel', run_name='__main__')",
+                super::kernel_env::SANDBOX_KERNEL_ENVIRONMENT
+            ),
+        ]
+    }
+}
+
+impl Runtime {
     /// The arguments that start a skill's runner, given to its environment's
     /// interpreter: isolated, writing no bytecode, with the SDK alone and the
     /// skill's package on the path before its environment's packages.
@@ -530,6 +552,28 @@ mod tests {
     fn nothing_is_installed_in_an_empty_data_directory() {
         let dir = tempfile::tempdir().unwrap();
         assert!(ManagedPython::new(dir.path()).installed().is_none());
+    }
+
+    // A kernel whose folder has packages puts them at the end of its path,
+    // after the runtime's own and the standard library, by appending the
+    // directory itself, never through `site`, so no `.pth` file in it runs.
+    #[test]
+    fn a_folders_packages_come_after_the_runtimes_on_the_kernels_path() {
+        let arguments = Runtime::kernel_arguments_with_environment();
+        assert_eq!(&arguments[..2], ["-I", "-B"]);
+        let code = &arguments[3];
+        let runtime = code
+            .find(&format!("sys.path.insert(0, '{SANDBOX_RUNTIME}/site')"))
+            .expect("the runtime's site first");
+        let environment = code
+            .find(&format!(
+                "sys.path.append('{}/site')",
+                super::super::kernel_env::SANDBOX_KERNEL_ENVIRONMENT
+            ))
+            .expect("the folder's packages last");
+        let kernel = code.find("oath_kernel").unwrap();
+        assert!(runtime < environment && environment < kernel, "{code}");
+        assert!(!code.contains("addsitedir"), "{code}");
     }
 
     #[test]

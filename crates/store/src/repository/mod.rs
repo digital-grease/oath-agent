@@ -29,6 +29,7 @@ pub mod extension;
 pub mod grant;
 pub mod inference;
 pub mod kernel;
+pub mod kernel_environment;
 pub mod memory;
 pub mod operation;
 pub mod person_question;

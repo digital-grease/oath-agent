@@ -133,7 +133,12 @@ What works today:
   displayed among them, once, beside the call's result, where its model takes
   images: a PNG, JPEG, GIF or WebP whose bytes are what they claim, sent by
   each live adapter as its provider documents an image, and refused, saying
-  why, for anything else;
+  why, for anything else; and `oath python add`, at a person's terminal alone,
+  gives every kernel working in a folder the packages they choose, a plotting
+  library among them: `uv` locks them by hash against the runtime and installs
+  them as wheels into an environment of their own, which each kernel sees
+  read-only after the runtime's packages, so none can stand in for `oath` or
+  IPython, and no agent, tool or repository file can add one;
 - native memory: a person remembers, corrects, pins and forgets by command or
   by saying "remember" in chat, and is asked where a memory applies when they
   do not say; what an agent proposes is its inference, kept as a shadow item
@@ -362,11 +367,13 @@ no system SQLite. Without bubblewrap everything builds, every process is
 refused rather than run unconfined, and the sandbox's adversarial tests fail
 rather than skip; without `uv` the binary runs, and Python and its tests fail
 rather than skip. `oath python install` provisions the runtime once, with
-network access, and `oath extension install` makes an executable skill's
-environment the same way; nothing installs anything at build time. Memory needs
-nothing more. Recall by meaning is optional: an OpenAI-compatible embedding
-endpoint, or a local model that `oath memory install-embedder` fetches once and
-checks against pinned digests.
+network access, `oath extension install` makes an executable skill's
+environment the same way, and `oath python add` a folder's packages for its
+kernels, from an index or a directory of wheels a person names with `--wheels`;
+nothing installs anything at build time. Memory needs nothing more. Recall by
+meaning is optional: an OpenAI-compatible embedding endpoint, or a local model
+that `oath memory install-embedder` fetches once and checks against pinned
+digests.
 
 The tests run under [cargo-nextest](https://nexte.st), as CI runs them: every
 test binary at once, each test in a process of its own. It runs no doctests,

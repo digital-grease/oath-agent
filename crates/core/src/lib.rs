@@ -66,6 +66,7 @@ pub mod ids;
 pub mod image;
 pub mod inference;
 pub mod kernel;
+pub mod kernel_environment;
 pub mod memory;
 pub mod mining;
 pub mod operation;

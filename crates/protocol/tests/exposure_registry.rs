@@ -553,6 +553,53 @@ fn a_display_s_frame_names_its_artifacts_and_not_its_kernel() {
 }
 
 #[test]
+fn a_folders_kernel_environment_is_withheld_as_the_kernel_s_life_is() {
+    // B: a person's packages for a folder are recorded on the folder's stream
+    // and withheld, as every kernel event but a display is; no client method
+    // adds or reads them either.
+    let event =
+        DomainEvent::KernelEnvironmentRecorded(oath_core::event::KernelEnvironmentRecorded {
+            environment_id: oath_core::ids::KernelEnvironmentId::generate(),
+            workspace_id: oath_core::ids::WorkspaceId::generate(),
+            requirements: vec!["numpy".into()],
+            lock_artifact_id: Some(oath_core::ids::ArtifactId::generate()),
+            digest: Some(
+                oath_core::artifact::ContentDigest::new(
+                    oath_core::artifact::DigestAlgorithm::Blake3,
+                    vec![1; 32],
+                )
+                .unwrap(),
+            ),
+            runtime_version: "3.13.15".into(),
+            replaces: None,
+            recorded_by: PrincipalId::generate(),
+        });
+    assert_eq!(public_name(&event), None);
+    assert!(WITHHELD.contains(&event.type_name()));
+    // No method of the client protocol names a folder's packages: every
+    // published schema is searched for one.
+    for schema in oath_protocol::schema::all().values() {
+        for forbidden in [
+            "kernel.environment",
+            "python.add",
+            "python.remove",
+            "python.packages",
+        ] {
+            assert!(
+                !schema.contents.contains(forbidden),
+                "{}: a client method or event names {forbidden}",
+                schema.file_name
+            );
+        }
+        assert!(
+            !schema.contents.contains("KernelEnvironment"),
+            "{}: no client type carries a folder's packages",
+            schema.file_name
+        );
+    }
+}
+
+#[test]
 fn a_namespace_discard_is_withheld_as_the_kernel_s_life_is() {
     // Of the kernel's events only a display is exposed; a discard is the host's
     // account of a restart, which a client sees in the method's answer.

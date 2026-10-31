@@ -31,6 +31,7 @@ mod harness_experiments;
 mod harness_policy;
 mod history_tools;
 mod kernel_displays;
+mod kernel_environments;
 mod kernel_restart;
 mod live_provider;
 mod local_mcp_servers;

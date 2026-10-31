@@ -145,6 +145,10 @@ pub const POINTS: &[(&str, &str)] = &[
         "an execution a person's kernel restart interrupted has ended, its outcome not recorded, the kernel neither saved nor ended",
     ),
     (
+        "kernel_environment.installing",
+        "a folder's packages installed in their staging directory, not yet in place nor recorded",
+    ),
+    (
         "sdk.waiting_for_answer",
         "a call from an execution's code asked its person and waits inside the execution, nothing of it run",
     ),

@@ -428,6 +428,17 @@ impl ExtensionMount {
         }
     }
 
+    /// The packages a person added for a kernel's folder, `host`, at
+    /// `target`.
+    #[must_use]
+    pub fn kernel_environment(target: impl Into<String>, host: impl Into<PathBuf>) -> Self {
+        Self {
+            target: target.into(),
+            source: MountSource::KernelEnvironment,
+            host: host.into(),
+        }
+    }
+
     /// Where it appears inside the sandbox.
     #[must_use]
     pub fn target(&self) -> &str {
@@ -656,7 +667,8 @@ pub struct HostBindings {
     /// `None` for a process that runs no kernel.
     pub python_runtime: Option<PathBuf>,
     /// The host directories behind [`MountSource::ExtensionPackage`] and
-    /// [`MountSource::ExtensionEnvironment`] mounts, keyed by the mount's
+    /// [`MountSource::ExtensionEnvironment`] mounts, and a kernel's
+    /// [`MountSource::KernelEnvironment`], keyed by the mount's
     /// target, so a spec names no host path. Empty for a process that mounts no
     /// extension.
     pub extensions: std::collections::BTreeMap<String, PathBuf>,

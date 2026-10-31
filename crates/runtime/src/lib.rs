@@ -226,6 +226,7 @@ pub mod history_tools;
 pub mod host_commands;
 pub mod inspect;
 pub mod interruption;
+pub mod kernel_environments;
 pub mod kernels;
 pub mod leases;
 pub mod memory;
