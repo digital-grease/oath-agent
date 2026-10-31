@@ -29,7 +29,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use oath_core::artifact::ArtifactKind;
-use oath_core::capability::Capability;
+use oath_core::capability::{Capability, ResourceScope};
 use oath_core::event::DispatchedFile;
 use oath_core::ids::ArtifactId;
 use oath_store::artifact::ArtifactStore;
@@ -404,6 +404,9 @@ pub struct LocalFilesystem {
     /// so they are answered only by grants over it or over the workspace it
     /// was made.
     view: Option<oath_core::ids::WorkspaceId>,
+    /// The paths its root's policy files classify as protected, a write to
+    /// which needs `workspace.protected_path_write` naming it.
+    classified: crate::protected::ClassifiedPaths,
 }
 
 impl LocalFilesystem {
@@ -419,7 +422,45 @@ impl LocalFilesystem {
             broker,
             artifacts,
             view: None,
+            classified: crate::protected::ClassifiedPaths::none(),
         }
+    }
+
+    /// The same capability, a write to a path `classified` names needing
+    /// `workspace.protected_path_write` naming it, besides the write's own
+    /// capability.
+    #[must_use]
+    pub fn with_classified(mut self, classified: crate::protected::ClassifiedPaths) -> Self {
+        self.classified = classified;
+        self
+    }
+
+    /// The classified paths `request` writes, each as named and as it
+    /// resolves through a link inside the root: its own path and every
+    /// rename's destination. Each needs `workspace.protected_path_write`
+    /// naming it.
+    fn classified_targets(&self, request: &PatchRequest) -> Vec<String> {
+        let mut named = vec![request.path.clone()];
+        for operation in &request.operations {
+            if let PatchOperation::Rename { to } = operation {
+                named.push(to.clone());
+            }
+        }
+        let mut targets: Vec<String> = Vec::new();
+        for path in named {
+            let resolved = self
+                .root
+                .resolve(&path)
+                .ok()
+                .and_then(|resolved| self.root.relativize(&resolved));
+            for candidate in std::iter::once(path).chain(resolved) {
+                let candidate = candidate.trim_start_matches("./").to_owned();
+                if self.classified.classifies(&candidate) && !targets.contains(&candidate) {
+                    targets.push(candidate);
+                }
+            }
+        }
+        targets
     }
 
     /// The same capability over a child's view: `root` is the view's
@@ -633,13 +674,37 @@ impl FilesystemCapability for LocalFilesystem {
                 detail: "a patch with no operations changes nothing".to_owned(),
             });
         }
+        // A path a policy classifies needs `workspace.protected_path_write`
+        // naming it, which the host's built-in rule asks the person about.
+        // Asked first, as the doubtful one, so a one-use grant for the write is
+        // not spent on a call the question stops.
+        let context = self.scoped(context);
+        let mut protected: Option<Authorization> = None;
+        for target in self.classified_targets(request) {
+            let Some(scope) = ResourceScope::workspace_path(context.workspace_id, &target) else {
+                return Err(CapabilityError::PathOutsideWorkspace { path: target });
+            };
+            let authorized = context.authorize_scoped(
+                self.broker.as_ref(),
+                &crate::protected::protected_path_write(),
+                scope,
+            )?;
+            protected = Some(match protected {
+                Some(earlier) => earlier.joined(authorized)?,
+                None => authorized,
+            });
+        }
         // Every capability the operation list needs, checked before anything is
         // read and long before anything is written. A patch that would be
         // refused half way through is refused before it starts.
-        self.scoped(context).authorize_all(
+        let authorized = context.authorize_all(
             self.broker.as_ref(),
             &required_capabilities(&request.operations),
-        )
+        )?;
+        match protected {
+            Some(protected) => authorized.joined(protected),
+            None => Ok(authorized),
+        }
     }
 
     fn read_to_send(
@@ -847,6 +912,11 @@ impl FilesystemCapability for LocalFilesystem {
             });
         }
         authorization.require(&required_capabilities(&request.operations))?;
+        // A path classified now, whatever it was when the call was
+        // authorized, is written only under `workspace.protected_path_write`.
+        if !self.classified_targets(request).is_empty() {
+            authorization.require(&[crate::protected::protected_path_write()])?;
+        }
 
         // Write access to source files does not imply `.git` mutation, and
         // nothing writes a project's `.oath`. Checked after authorization and

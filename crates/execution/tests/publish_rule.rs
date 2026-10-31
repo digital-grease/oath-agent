@@ -111,3 +111,35 @@ fn a_policy_files_deny_denies_every_publish() {
         }
     );
 }
+
+// The host's built-in rule for a classified path's write, `REQUIRE_APPROVAL`
+// for `workspace.protected_path_write` at the profile layer, as publishing's
+// is: asked about with no rule stored, and a policy file's plain `ALLOW` does
+// not waive it.
+#[test]
+fn every_write_to_a_classified_path_is_asked_about_and_a_plain_allow_does_not_waive_it() {
+    use oath_core::capability::BUILT_IN_PROTECTED_PATH_RULE;
+    let w = World::new();
+    let rules = built_in_rules(&"workspace.protected_path_write".parse().unwrap());
+    assert_eq!(rules.len(), 1);
+    assert_eq!(rules[0].id, BUILT_IN_PROTECTED_PATH_RULE);
+    assert_eq!(rules[0].source, PolicyLayer::Profile);
+    let mut request = w.request("workspace.protected_path_write");
+    request.resource_scope =
+        oath_core::capability::ResourceScope::workspace_path(w.workspace_id, "deploy/keys.toml")
+            .unwrap();
+    assert_eq!(
+        w.broker(Vec::new()).authorize(&request),
+        AuthorizationDecision::ApprovalRequired
+    );
+    w.rule(
+        "workspace.protected_path_write",
+        PolicyLayer::User,
+        PolicyEffect::Allow,
+        true,
+    );
+    assert_eq!(
+        w.broker(Vec::new()).authorize(&request),
+        AuthorizationDecision::ApprovalRequired
+    );
+}

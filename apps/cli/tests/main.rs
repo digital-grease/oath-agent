@@ -11,6 +11,7 @@ mod detach_attach;
 mod doctor;
 mod eval_commands;
 mod harness_commands;
+mod home_folder;
 mod inherited_descriptors;
 mod kernel_restart_commands;
 mod memory_commands;

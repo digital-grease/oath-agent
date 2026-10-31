@@ -45,6 +45,7 @@ pub(super) fn run(size: BenchmarkSize, dir: &Path) -> BenchResult<Measured> {
                     python_runtime: None,
                     extensions: Vec::new(),
                     dispatch: None,
+                    protection: Default::default(),
                 })
                 .await
                 .map_err(|e| BenchError::from_cause("a sandboxed exec", e))?;

@@ -478,6 +478,12 @@ impl PythonHost {
                 // A kernel's launch is no operation's effect: the execution
                 // that uses it is marked when its request is written.
                 dispatch: None,
+                // Its root's classified paths bound read-only for its whole
+                // life, no grant asked: code writes one through `oath.fs`,
+                // under the file tools' own check.
+                protection: oath_execution::protected::Protection::classified(
+                    self.roots.classified(owner.workspace_id),
+                ),
             })
             .await
             .map_err(|e| RuntimeError::Python(python_error(&e.to_string())))?;

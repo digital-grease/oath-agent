@@ -58,6 +58,7 @@ mod sdk_host;
 mod sdk_modules;
 mod session_checkpoints;
 mod session_delete;
+mod session_folders;
 mod session_fork;
 mod session_lifecycle_acceptance;
 mod session_pause_archive;

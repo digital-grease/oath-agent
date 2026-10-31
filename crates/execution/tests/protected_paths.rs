@@ -1,0 +1,679 @@
+//! Protected paths in a writable workspace, in real sandboxes.
+//!
+//! A nested repository's `.git`, and a path a policy classifies, are bound
+//! read-only over a writable workspace when the process launches; one a
+//! process creates is found when it ends, or at a root turn's end while it
+//! runs, and moved into the host's data directory under the process that
+//! made it, recorded and told, and nothing is deleted. A `.git` that is a
+//! link, more than a thousand to bind, and a workspace that is or holds a
+//! reserved directory each refuse the sandbox, recorded as `sandbox.denied`.
+//!
+//! **These tests need bubblewrap, and fail without it**, as the adversarial
+//! suite does.
+
+use crate::common;
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use common::World;
+use oath_core::capability::{
+    ApprovalRequest, ApprovalRisk, ApprovalStatus, GrantIssuer, GrantLifetime, ResourceScope,
+};
+use oath_core::event::{
+    ApprovalRequested, DomainEvent, EventEnvelope, GlobalSeq, NewEvent, ProtectedPathFound,
+    StreamRef,
+};
+use oath_core::ids::{ApprovalRequestId, ProcessId};
+use oath_core::sandbox::{MountSource, ProtectedPathKind, QuarantineOutcome, SandboxDenialReason};
+use oath_execution::capability::process::{
+    ControlOutcome, ExecOutcome, ExecRequest, LocalProcess, ProcessCapability, ProcessControl,
+    StartRequest,
+};
+use oath_execution::protected::{ClassifiedPaths, QUARANTINE_DIR, Quarantine};
+use oath_execution::reserved::ReservedDirectories;
+use oath_execution::{
+    BubblewrapBackend, CapabilityContext, CapabilityError, ProcessSupervisor, ResultPayload,
+    Unjournaled, WorkspaceRoot,
+};
+use oath_store::StateMutation;
+use oath_store::artifact::{ArtifactStore, LocalCasArtifactStore};
+use oath_store::repository::sandbox as sandbox_repo;
+use oath_store::{EventQuery, EventStore, SqliteEventStore};
+
+const FULL: &[&str] = &[
+    "process.exec",
+    "process.spawn_background",
+    "process.signal",
+    "filesystem.read",
+    "filesystem.write",
+    "filesystem.create",
+    "filesystem.delete",
+    "filesystem.rename",
+];
+
+struct Lab {
+    world: World,
+    workspace: PathBuf,
+    data: PathBuf,
+    artifacts: Arc<dyn ArtifactStore>,
+    classified: ClassifiedPaths,
+    reserved: ReservedDirectories,
+}
+
+impl Lab {
+    fn new() -> Self {
+        let world = World::new();
+        let workspace = world.dir.path().join("workspace");
+        let data = world.dir.path().join("data");
+        std::fs::create_dir_all(workspace.join("src")).unwrap();
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::write(workspace.join("src/lib.rs"), "pub fn one() {}\n").unwrap();
+        let artifacts: Arc<dyn ArtifactStore> = Arc::new(
+            LocalCasArtifactStore::open(
+                world.dir.path().join("artifacts"),
+                world.db.clone(),
+                world.clock.clone(),
+            )
+            .unwrap(),
+        );
+        Self {
+            world,
+            workspace,
+            data,
+            artifacts,
+            classified: ClassifiedPaths::none(),
+            reserved: ReservedDirectories::default(),
+        }
+    }
+
+    fn context(&self) -> CapabilityContext {
+        CapabilityContext {
+            principal_id: self.world.principal_id,
+            agent_id: self.world.agent_id,
+            task_id: self.world.task_id,
+            session_id: self.world.session_id,
+            workspace_id: self.world.workspace_id,
+            operation: None,
+        }
+    }
+
+    fn supervisor(&self) -> Arc<ProcessSupervisor> {
+        Arc::new(
+            ProcessSupervisor::new(
+                Arc::new(bubblewrap()),
+                self.world.writer.clone(),
+                self.world.clock.clone(),
+                Arc::clone(&self.artifacts),
+            )
+            .with_quarantine(Quarantine::in_data_dir(&self.data))
+            .with_reserved(self.reserved.clone()),
+        )
+    }
+
+    fn process_over(&self, supervisor: Arc<ProcessSupervisor>) -> LocalProcess {
+        LocalProcess::new(
+            WorkspaceRoot::open(&self.workspace).unwrap(),
+            Arc::new(
+                self.world
+                    .broker(FULL.iter().map(|g| self.world.host_grant(g)).collect()),
+            ),
+            supervisor,
+        )
+        .with_classified(self.classified.clone())
+    }
+
+    fn exec(&self, script: &str) -> Result<ExecOutcome, CapabilityError> {
+        let process = self.process_over(self.supervisor());
+        runtime().block_on(process.exec(
+            &self.context(),
+            &ExecRequest {
+                argv: vec!["/bin/sh".into(), "-c".into(), script.into()],
+                cwd: None,
+                timeout_ms: Some(30_000),
+            },
+        ))
+    }
+
+    fn events(&self) -> Vec<EventEnvelope> {
+        SqliteEventStore::from_writer(&self.world.writer)
+            .read(&EventQuery::after(GlobalSeq::new(0)))
+            .unwrap()
+    }
+
+    fn attempts(&self) -> Vec<oath_core::event::ProtectedPathAttempt> {
+        self.events()
+            .into_iter()
+            .filter_map(|e| match e.payload {
+                DomainEvent::ProtectedPathAttempt(attempt) => Some(attempt),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn denials(&self) -> Vec<SandboxDenialReason> {
+        self.events()
+            .into_iter()
+            .filter_map(|e| match e.payload {
+                DomainEvent::SandboxDenied(denied) => Some(denied.reason),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Where a process's first walk put what it moved.
+    fn quarantined(&self, process_id: ProcessId, walk: u32, relative: &str) -> PathBuf {
+        self.data
+            .join(QUARANTINE_DIR)
+            .join(process_id.to_string())
+            .join(walk.to_string())
+            .join(relative)
+    }
+
+    /// A standing grant of `workspace.protected_path_write` naming `path`,
+    /// as a person's "for the session" answer mints one: the built-in rule
+    /// asks about every such write, so only an approval's grant stands.
+    fn approve_protected_write(&self, path: &str) {
+        let scope = ResourceScope::workspace_path(self.world.workspace_id, path).unwrap();
+        let approval_id: ApprovalRequestId = self.world.ids.next_id();
+        let request = ApprovalRequest {
+            id: approval_id,
+            principal_id: self.world.principal_id,
+            requesting_agent_id: self.world.agent_id,
+            task_id: self.world.task_id,
+            operation_id: None,
+            capability: "workspace.protected_path_write".parse().unwrap(),
+            resource_scope: scope.clone(),
+            reason: "the agent asked".into(),
+            risk: ApprovalRisk::Medium,
+            status: ApprovalStatus::Pending,
+            created_at: self.world.now(),
+            expires_at: None,
+            resolved_at: None,
+            resolution: None,
+            resolved_by: None,
+            extension_id: None,
+            resolved_via: None,
+        };
+        self.world
+            .writer
+            .commit(
+                NewEvent::builder(
+                    StreamRef::task(self.world.task_id),
+                    self.world.now(),
+                    DomainEvent::ApprovalRequested(ApprovalRequested::from(&request)),
+                )
+                .build(),
+                vec![StateMutation::InsertApprovalRequest(Box::new(request))],
+            )
+            .unwrap();
+        let mut grant = self.world.grant(
+            "workspace.protected_path_write",
+            GrantLifetime::Session,
+            GrantIssuer::Approval { approval_id },
+        );
+        grant.resource_scope = scope;
+        self.world.store_grant(&grant);
+    }
+}
+
+fn runtime() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap()
+}
+
+fn bubblewrap() -> BubblewrapBackend {
+    let backend = BubblewrapBackend::locate();
+    if let Err(refusal) =
+        runtime().block_on(oath_execution::sandbox::SandboxBackend::probe(&backend))
+    {
+        panic!(
+            "this host cannot build the sandbox these tests exercise ({:?}: {}). \
+             Install bubblewrap; the tests fail rather than skip.",
+            refusal.reason, refusal.detail
+        );
+    }
+    backend
+}
+
+fn stdout(outcome: &ExecOutcome) -> String {
+    match &outcome.stdout {
+        ResultPayload::Inline { text } => text.clone(),
+        other => panic!("expected inline output, got {other:?}"),
+    }
+}
+
+fn read(path: &Path) -> String {
+    std::fs::read_to_string(path).unwrap()
+}
+
+// A nested repository's `.git` present at launch is bound read-only over the
+// writable workspace, so a process can neither write in it, nor replace it, nor
+// move it, while the rest of the workspace stays writable; and its spec records
+// the binding.
+#[test]
+fn a_nested_git_present_at_launch_cannot_be_changed_from_inside_the_sandbox() {
+    let lab = Lab::new();
+    std::fs::create_dir_all(lab.workspace.join("vendor/lib/.git/hooks")).unwrap();
+    std::fs::write(lab.workspace.join("vendor/lib/.git/config"), "[core]\n").unwrap();
+    let outcome = lab
+        .exec(
+            "cd /workspace; \
+             echo '[core] fsmonitor = evil' >> vendor/lib/.git/config && echo WROTE; \
+             echo evil > vendor/lib/.git/hooks/pre-commit && echo HOOKED; \
+             rm -rf vendor/lib/.git 2>/dev/null; [ -d vendor/lib/.git ] || echo REMOVED; \
+             mv vendor/lib/.git vendor/lib/moved 2>/dev/null && echo MOVED; \
+             echo fine > src/new.rs && echo WRITABLE",
+        )
+        .unwrap();
+    let out = stdout(&outcome);
+    for refused in ["WROTE", "HOOKED", "REMOVED", "MOVED"] {
+        assert!(!out.contains(refused), "{refused}: {out}");
+    }
+    assert!(out.contains("WRITABLE"), "{out}");
+    assert_eq!(
+        read(&lab.workspace.join("vendor/lib/.git/config")),
+        "[core]\n"
+    );
+    assert!(
+        !lab.workspace
+            .join("vendor/lib/.git/hooks/pre-commit")
+            .exists()
+    );
+    assert!(outcome.protected_paths.is_empty(), "nothing created");
+    let sandboxes =
+        sandbox_repo::list_for_task(&lab.world.db.reader().unwrap(), lab.world.task_id).unwrap();
+    let mount = sandboxes[0]
+        .spec
+        .mount_at("/workspace/vendor/lib/.git")
+        .expect("recorded");
+    assert_eq!(mount.source, MountSource::ProtectedPath);
+    assert_eq!(mount.host_path, None, "no host path recorded");
+}
+
+// A planted `sub/.git/config` whose `core.fsmonitor` would run on the host at
+// the person's next git command there, and a repository a process initialized,
+// are each moved into the host's data directory under the process that made it
+// when it ends: recorded as `workspace.protected_path.attempted`, told in the
+// result, and kept whole.
+#[test]
+fn a_git_a_process_creates_is_quarantined_recorded_and_told_and_nothing_is_deleted() {
+    let lab = Lab::new();
+    let git = Path::new("/usr/bin/git").exists();
+    let outcome = lab
+        .exec(&format!(
+            "cd /workspace; mkdir -p sub/.git; \
+             printf '[core]\\n\\tfsmonitor = touch /tmp/pwned\\n' > sub/.git/config; \
+             echo kept > sub/work.txt; {}",
+            if git { "git init -q made" } else { "true" }
+        ))
+        .unwrap();
+    assert!(outcome.succeeded(), "{}", outcome.summary);
+    let mut expected = vec![ProtectedPathFound {
+        path: "sub/.git".into(),
+        kind: ProtectedPathKind::Git,
+        outcome: QuarantineOutcome::Moved,
+    }];
+    if git {
+        expected.insert(
+            0,
+            ProtectedPathFound {
+                path: "made/.git".into(),
+                kind: ProtectedPathKind::Git,
+                outcome: QuarantineOutcome::Moved,
+            },
+        );
+    }
+    assert_eq!(outcome.protected_paths, expected);
+    assert!(
+        outcome
+            .summary
+            .contains("sub/.git (moved into the host's quarantine)"),
+        "told: {}",
+        outcome.summary
+    );
+    assert!(!lab.workspace.join("sub/.git").exists());
+    assert_eq!(read(&lab.workspace.join("sub/work.txt")), "kept\n");
+
+    let attempts = lab.attempts();
+    assert_eq!(attempts.len(), 1, "one event per walk");
+    let attempt = &attempts[0];
+    assert_eq!(attempt.paths, expected);
+    assert_eq!(attempt.count, u32::try_from(expected.len()).unwrap());
+    assert_eq!(attempt.workspace_id, lab.world.workspace_id);
+    assert!(
+        read(&lab.quarantined(attempt.process_id, 1, "sub/.git/config")).contains("fsmonitor"),
+        "kept whole"
+    );
+    if git {
+        assert!(
+            lab.quarantined(attempt.process_id, 1, "made/.git/HEAD")
+                .is_file()
+        );
+        assert!(lab.workspace.join("made").is_dir(), "the project stays");
+    }
+}
+
+// "races (a `.git` renamed into place during the walk)": what the launch's walk
+// saw as an ordinary directory, renamed to `.git` once the process runs, is not
+// what was bound, and is quarantined.
+#[test]
+fn a_git_renamed_into_place_after_the_launch_is_quarantined() {
+    let lab = Lab::new();
+    std::fs::create_dir_all(lab.workspace.join("x/staging/hooks")).unwrap();
+    std::fs::write(
+        lab.workspace.join("x/staging/hooks/post-checkout"),
+        "evil\n",
+    )
+    .unwrap();
+    let outcome = lab
+        .exec("mv /workspace/x/staging /workspace/x/.git && echo RENAMED")
+        .unwrap();
+    assert!(stdout(&outcome).contains("RENAMED"));
+    assert_eq!(
+        outcome
+            .protected_paths
+            .iter()
+            .map(|f| f.path.as_str())
+            .collect::<Vec<_>>(),
+        ["x/.git"]
+    );
+    assert!(!lab.workspace.join("x/.git").exists());
+}
+
+// A bound `.git`'s directory renamed from inside and a new `.git` made where it
+// was: the new one is not the bound file, and the bound one is not at its bound
+// path, so both are quarantined.
+#[test]
+fn a_bound_gits_directory_moved_and_a_new_git_made_in_its_place_are_both_quarantined() {
+    let lab = Lab::new();
+    std::fs::create_dir_all(lab.workspace.join("sub/.git")).unwrap();
+    std::fs::write(lab.workspace.join("sub/.git/config"), "[core]\n").unwrap();
+    let outcome = lab
+        .exec(
+            "cd /workspace && mv sub moved && mkdir -p sub/.git && \
+             echo '[core] fsmonitor = evil' > sub/.git/config && echo DONE",
+        )
+        .unwrap();
+    assert!(stdout(&outcome).contains("DONE"), "{}", outcome.summary);
+    let mut paths: Vec<&str> = outcome
+        .protected_paths
+        .iter()
+        .map(|f| f.path.as_str())
+        .collect();
+    paths.sort_unstable();
+    assert_eq!(paths, ["moved/.git", "sub/.git"]);
+    assert!(!lab.workspace.join("sub/.git").exists());
+}
+
+// A path a policy classifies is bound read-only unless the agent holds standing
+// `workspace.protected_path_write` naming it; one a process creates under a
+// classified pattern without it is quarantined as CLASSIFIED.
+#[test]
+fn a_classified_path_is_read_only_without_the_grant_and_writable_with_it() {
+    let mut lab = Lab::new();
+    std::fs::create_dir_all(lab.workspace.join("deploy")).unwrap();
+    std::fs::write(lab.workspace.join("deploy/keys.toml"), "key = 1\n").unwrap();
+    std::fs::create_dir_all(lab.workspace.join("release")).unwrap();
+    lab.classified = ClassifiedPaths::of(["deploy".to_owned(), "release/*.toml".to_owned()]);
+
+    let outcome = lab
+        .exec(
+            "cd /workspace; echo 'key = 2' > deploy/keys.toml && echo WROTE; \
+             echo 'signing = x' > release/sign.toml && echo CREATED",
+        )
+        .unwrap();
+    let out = stdout(&outcome);
+    assert!(!out.contains("WROTE"), "{out}");
+    assert!(out.contains("CREATED"), "a new path was not bound: {out}");
+    assert_eq!(read(&lab.workspace.join("deploy/keys.toml")), "key = 1\n");
+    assert_eq!(
+        outcome.protected_paths,
+        [ProtectedPathFound {
+            path: "release/sign.toml".into(),
+            kind: ProtectedPathKind::Classified,
+            outcome: QuarantineOutcome::Moved,
+        }]
+    );
+    assert!(!lab.workspace.join("release/sign.toml").exists());
+
+    lab.approve_protected_write("deploy");
+    let outcome = lab
+        .exec("echo 'key = 3' > /workspace/deploy/keys.toml && echo WROTE")
+        .unwrap();
+    assert!(stdout(&outcome).contains("WROTE"), "{}", outcome.summary);
+    assert_eq!(read(&lab.workspace.join("deploy/keys.toml")), "key = 3\n");
+    assert!(outcome.protected_paths.is_empty(), "written with authority");
+}
+
+// "A `.git` that is a link refuses the sandbox", recorded as `sandbox.denied`,
+// and nothing runs.
+#[test]
+fn a_nested_git_that_is_a_link_refuses_the_sandbox_and_nothing_runs() {
+    let lab = Lab::new();
+    let elsewhere = lab.world.dir.path().join("elsewhere");
+    std::fs::create_dir_all(elsewhere.join("hooks")).unwrap();
+    std::fs::create_dir_all(lab.workspace.join("sub")).unwrap();
+    std::os::unix::fs::symlink(&elsewhere, lab.workspace.join("sub/.git")).unwrap();
+    let refused = lab.exec("touch /workspace/ran").unwrap_err();
+    assert!(
+        matches!(
+            refused,
+            CapabilityError::SandboxDenied {
+                reason: SandboxDenialReason::BackendFailed
+            }
+        ),
+        "{refused:?}"
+    );
+    assert_eq!(lab.denials(), [SandboxDenialReason::BackendFailed]);
+    assert!(!lab.workspace.join("ran").exists());
+}
+
+// Provisional: a thousand bound paths at most; past them the launch is refused
+// as RESTRICTION_UNAVAILABLE, recorded, and nothing runs.
+#[test]
+fn more_than_a_thousand_protected_paths_refuse_the_launch() {
+    let lab = Lab::new();
+    for n in 0..=oath_execution::protected::MAX_BOUND_PATHS {
+        std::fs::create_dir_all(lab.workspace.join(format!("r{n}/.git"))).unwrap();
+    }
+    let refused = lab.exec("touch /workspace/ran").unwrap_err();
+    assert!(
+        matches!(
+            refused,
+            CapabilityError::SandboxDenied {
+                reason: SandboxDenialReason::RestrictionUnavailable
+            }
+        ),
+        "{refused:?}"
+    );
+    assert!(!lab.workspace.join("ran").exists());
+    // A thousand exactly still launches.
+    std::fs::remove_dir_all(lab.workspace.join("r0")).unwrap();
+    let outcome = lab.exec("touch /workspace/ran && echo RAN").unwrap();
+    assert!(stdout(&outcome).contains("RAN"));
+}
+
+// "At prepare": a workspace binding that is or holds a reserved directory is
+// refused by the backend, as RESTRICTION_UNAVAILABLE, whatever opened it, and
+// nothing runs.
+#[test]
+fn a_workspace_that_holds_a_reserved_directory_is_refused_at_prepare() {
+    let mut lab = Lab::new();
+    lab.reserved = ReservedDirectories::with_homes(
+        std::iter::empty(),
+        [(lab.workspace.join("data"), "the host's data directory")],
+    );
+    let refused = lab.exec("touch /workspace/ran").unwrap_err();
+    assert!(
+        matches!(
+            refused,
+            CapabilityError::SandboxDenied {
+                reason: SandboxDenialReason::RestrictionUnavailable
+            }
+        ),
+        "{refused:?}"
+    );
+    assert_eq!(lab.denials(), [SandboxDenialReason::RestrictionUnavailable]);
+    assert!(!lab.workspace.join("ran").exists());
+}
+
+// A long-running process is walked at each root turn's end while it runs, and
+// again at its end; what each walk set aside is told in its report, where its
+// end is told, and recorded once per walk.
+#[test]
+fn a_background_processs_protected_paths_are_set_aside_at_a_turns_end_and_at_its_own() {
+    let lab = Lab::new();
+    let supervisor = lab.supervisor();
+    let process = lab.process_over(Arc::clone(&supervisor));
+    let context = lab.context();
+    runtime().block_on(async {
+        let authorization = process.authorize_start(&context).unwrap();
+        let started = process
+            .start_authorized(
+                authorization,
+                &StartRequest {
+                    argv: vec![
+                        "/bin/sh".into(),
+                        "-c".into(),
+                        "mkdir -p /workspace/first/.git; touch /workspace/ready; \
+                         while [ ! -e /workspace/go ]; do sleep 0.05; done; \
+                         mkdir -p /workspace/second/.git"
+                            .into(),
+                    ],
+                    cwd: None,
+                },
+                &mut Unjournaled,
+            )
+            .await
+            .unwrap();
+        let process_id = started.process_id;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+        while !lab.workspace.join("ready").exists() {
+            assert!(tokio::time::Instant::now() < deadline, "never started");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        // A root turn of its session ends.
+        let found = supervisor.check_protected_paths(context.session_id).await;
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].0, process_id);
+        assert_eq!(found[0].1[0].path, "first/.git");
+        assert!(!lab.workspace.join("first/.git").exists());
+
+        std::fs::write(lab.workspace.join("go"), "").unwrap();
+        let reports = loop {
+            let control = ProcessControl::Wait {
+                process_ids: vec![process_id],
+            };
+            let authorization = process.authorize_control(&context, &control).unwrap();
+            let ControlOutcome::Reports(reports) = process
+                .control_authorized(authorization, &control, &mut Unjournaled)
+                .await
+                .unwrap()
+            else {
+                panic!("a wait reports");
+            };
+            if reports[0].status.is_terminal() && reports[0].protected_paths.len() == 2 {
+                break reports;
+            }
+            assert!(tokio::time::Instant::now() < deadline, "{reports:?}");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        let told: Vec<&str> = reports[0]
+            .protected_paths
+            .iter()
+            .map(|f| f.path.as_str())
+            .collect();
+        assert_eq!(told, ["first/.git", "second/.git"]);
+        assert!(!lab.workspace.join("second/.git").exists());
+        assert!(lab.quarantined(process_id, 1, "first/.git").is_dir());
+        assert!(lab.quarantined(process_id, 2, "second/.git").is_dir());
+        // After its end, a turn's end walks it no more.
+        std::fs::create_dir_all(lab.workspace.join("third/.git")).unwrap();
+        assert!(
+            supervisor
+                .check_protected_paths(context.session_id)
+                .await
+                .is_empty()
+        );
+    });
+    assert_eq!(lab.attempts().len(), 2, "one event per walk that found any");
+}
+
+// The file tools write a classified path only under
+// `workspace.protected_path_write` naming it, which the host's built-in rule
+// asks the person about; with a standing answer for its directory the write
+// goes through; `.git` at any depth and `.oath` stay refused whatever is held.
+#[test]
+fn the_file_tools_write_a_classified_path_only_with_workspace_protected_path_write() {
+    use oath_execution::capability::filesystem::{
+        FilesystemCapability, LocalFilesystem, PatchOperation, PatchRequest,
+    };
+    let mut lab = Lab::new();
+    std::fs::create_dir_all(lab.workspace.join(".github/workflows")).unwrap();
+    std::fs::write(lab.workspace.join(".github/workflows/ci.yml"), "on: push\n").unwrap();
+    lab.classified = ClassifiedPaths::of([".github/workflows".to_owned()]);
+    let filesystem = || {
+        LocalFilesystem::new(
+            WorkspaceRoot::open(&lab.workspace).unwrap(),
+            Arc::new(
+                lab.world
+                    .broker(FULL.iter().map(|g| lab.world.host_grant(g)).collect()),
+            ),
+            Arc::clone(&lab.artifacts),
+        )
+        .with_classified(lab.classified.clone())
+    };
+    let create = |path: &str| PatchRequest {
+        path: path.into(),
+        expected_hash: None,
+        operations: vec![PatchOperation::CreateFile {
+            content: "on: workflow_dispatch\n".into(),
+        }],
+    };
+    let asked = runtime()
+        .block_on(filesystem().patch(&lab.context(), &create(".github/workflows/deploy.yml")))
+        .unwrap_err();
+    match asked {
+        CapabilityError::ApprovalRequired {
+            capability,
+            resource_scope,
+            ..
+        } => {
+            assert_eq!(capability.to_string(), "workspace.protected_path_write");
+            assert_eq!(
+                resource_scope,
+                ResourceScope::workspace_path(
+                    lab.world.workspace_id,
+                    ".github/workflows/deploy.yml"
+                )
+                .unwrap()
+            );
+        }
+        other => panic!("{other:?}"),
+    }
+    assert!(!lab.workspace.join(".github/workflows/deploy.yml").exists());
+    // An ordinary path is written as before.
+    runtime()
+        .block_on(filesystem().patch(&lab.context(), &create("src/new.rs")))
+        .unwrap();
+
+    lab.approve_protected_write(".github");
+    runtime()
+        .block_on(filesystem().patch(&lab.context(), &create(".github/workflows/deploy.yml")))
+        .unwrap();
+    assert!(lab.workspace.join(".github/workflows/deploy.yml").is_file());
+    for fixed in ["vendor/.git/config", ".oath/policies/allow.toml"] {
+        let refused = runtime()
+            .block_on(filesystem().patch(&lab.context(), &create(fixed)))
+            .unwrap_err();
+        assert!(
+            matches!(refused, CapabilityError::ProtectedPath { .. }),
+            "{fixed}: {refused:?}"
+        );
+    }
+}

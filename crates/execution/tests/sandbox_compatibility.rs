@@ -142,6 +142,7 @@ impl Lab {
                 python_runtime: None,
                 extensions,
                 dispatch: None,
+                protection: Default::default(),
             }))
             .expect("the process ran");
         let said = format!(

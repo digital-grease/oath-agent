@@ -89,6 +89,10 @@ pub struct Launch<'a> {
     /// kernel, or a local MCP server, whose launch serves the calls that later
     /// reach it.
     pub dispatch: Option<&'a mut dyn DispatchMark>,
+    /// What is protected in its workspace when it is mounted writable: the
+    /// fixed two, the paths the root's policy files classify, and whose
+    /// grants leave a classified path writable.
+    pub protection: crate::protected::Protection,
 }
 
 impl std::fmt::Debug for Launch<'_> {
@@ -104,6 +108,7 @@ impl std::fmt::Debug for Launch<'_> {
             .field("python_runtime", &self.python_runtime)
             .field("extensions", &self.extensions)
             .field("dispatch", &self.dispatch.is_some())
+            .field("protection", &self.protection)
             .finish()
     }
 }
@@ -193,6 +198,9 @@ pub struct Supervised {
     pub duration_ms: u64,
     /// Why the supervisor ended it, if it did.
     pub stopped: Option<Stopped>,
+    /// The protected paths it created that the host set aside when it
+    /// ended, which its result tells the agent.
+    pub protected_paths: Vec<oath_core::event::ProtectedPathFound>,
 }
 
 impl Supervised {
@@ -212,6 +220,15 @@ pub struct ProcessSupervisor {
     artifacts: Arc<dyn ArtifactStore>,
     layout: SystemLayout,
     held: Arc<HeldProcesses>,
+    /// The directories no workspace binding may be or hold.
+    reserved: crate::reserved::ReservedDirectories,
+    /// Where protected paths a process created are moved.
+    quarantine: crate::protected::Quarantine,
+    /// The writable workspaces' protected paths of the processes still
+    /// running, walked again at each of their session's root turns' ends.
+    watches: std::sync::Mutex<
+        std::collections::HashMap<ProcessId, Arc<crate::protected::ProtectedWatch>>,
+    >,
 }
 
 impl ProcessSupervisor {
@@ -230,7 +247,81 @@ impl ProcessSupervisor {
             artifacts,
             layout: SystemLayout::discover(),
             held: Arc::new(HeldProcesses::default()),
+            reserved: crate::reserved::ReservedDirectories::default(),
+            quarantine: crate::protected::Quarantine::none(),
+            watches: std::sync::Mutex::default(),
         }
+    }
+
+    /// The same supervisor, refusing a workspace binding that is or holds one
+    /// of `reserved`. The home is refused whatever is given.
+    #[must_use]
+    pub fn with_reserved(mut self, reserved: crate::reserved::ReservedDirectories) -> Self {
+        self.reserved = reserved;
+        self
+    }
+
+    /// The same supervisor, moving the protected paths a process creates
+    /// into `quarantine`.
+    #[must_use]
+    pub fn with_quarantine(mut self, quarantine: crate::protected::Quarantine) -> Self {
+        self.quarantine = quarantine;
+        self
+    }
+
+    /// Walk again the writable workspace of each of `session`'s processes
+    /// still running, quarantining what each created, and record what was
+    /// found: a root turn of the session has ended, the first point at which
+    /// its person may act on the folder (**Provisional**). What a held
+    /// process's walk set aside is told in its report; the rest, at the
+    /// session's next root turn.
+    pub async fn check_protected_paths(
+        &self,
+        session: oath_core::ids::SessionId,
+    ) -> Vec<(ProcessId, Vec<oath_core::event::ProtectedPathFound>)> {
+        let watches: Vec<Arc<crate::protected::ProtectedWatch>> = {
+            let mut watches = self
+                .watches
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            // A held or channelled process's last walk, at its end, is its
+            // own task's, which leaves its watch here finished.
+            watches.retain(|_, w| !w.finished());
+            watches
+                .values()
+                .filter(|w| w.context().session_id == session)
+                .cloned()
+                .collect()
+        };
+        let mut out = Vec::new();
+        for watch in watches {
+            let walked = Arc::clone(&watch);
+            let found = tokio::task::spawn_blocking(move || walked.check(false))
+                .await
+                .unwrap_or_default();
+            if found.is_empty() {
+                continue;
+            }
+            crate::background::record_attempt(
+                &self.writer,
+                self.clock.as_ref(),
+                watch.context(),
+                watch.process_id(),
+                &found,
+            );
+            self.held.note_protected(watch.process_id(), &found);
+            out.push((watch.process_id(), found));
+        }
+        out
+    }
+
+    /// Stop watching `process_id`'s workspace: its last walk is made, or it
+    /// never ran.
+    fn unwatch(&self, process_id: ProcessId) {
+        self.watches
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&process_id);
     }
 
     /// The backend it launches through.
@@ -251,7 +342,7 @@ impl ProcessSupervisor {
     /// reports.
     pub async fn run(&self, mut launch: Launch<'_>) -> CapabilityResult<Supervised> {
         let context = launch.context;
-        let (prepared, process_id, sandbox_id) = self
+        let (prepared, process_id, sandbox_id, protected) = self
             .register(
                 context,
                 launch.access,
@@ -259,9 +350,13 @@ impl ProcessSupervisor {
                 &launch.command,
                 launch.python_runtime.as_deref(),
                 &launch.extensions,
+                &launch.protection,
             )
             .await?;
-        self.dispatch(&mut launch, process_id)?;
+        if let Err(error) = self.dispatch(&mut launch, process_id) {
+            self.unwatch(process_id);
+            return Err(error);
+        }
 
         let began = Instant::now();
         let mut child = match self.spawn(&prepared, sandbox_id, &launch.cwd, &launch.command, false)
@@ -269,14 +364,30 @@ impl ProcessSupervisor {
             Ok(child) => child,
             Err(error) => {
                 tracing::warn!(%error, "a registered process could not be launched");
+                self.unwatch(process_id);
                 self.ended(context, process_id, empty_end(ProcessStatus::Failed));
                 return Err(CapabilityError::ProcessFailed {
                     detail: format!("{} could not be launched", launch.command.program),
                 });
             }
         };
-        self.supervise(launch, context, process_id, sandbox_id, began, &mut child)
-            .await
+        let supervised = self
+            .supervise(launch, context, process_id, sandbox_id, began, &mut child)
+            .await;
+        // Nothing of its sandbox runs before its workspace is walked again; a
+        // stop of a sandbox whose launcher has exited only waits for the rest
+        // of it to be gone.
+        if protected.is_some() {
+            self.backend.stop(&mut child).await;
+        }
+        drop(child);
+        self.unwatch(process_id);
+        let found =
+            crate::background::last_walk(protected, &self.writer, self.clock.as_ref()).await;
+        supervised.map(|mut supervised| {
+            supervised.protected_paths = found;
+            supervised
+        })
     }
 
     /// Launch a process the supervisor keeps rather than waits for: registered
@@ -296,7 +407,7 @@ impl ProcessSupervisor {
                 detail: HeldError::TooMany.to_string(),
             });
         }
-        let (prepared, process_id, sandbox_id) = self
+        let (prepared, process_id, sandbox_id, protected) = self
             .register(
                 context,
                 launch.access,
@@ -304,13 +415,18 @@ impl ProcessSupervisor {
                 &launch.command,
                 launch.python_runtime.as_deref(),
                 &launch.extensions,
+                &launch.protection,
             )
             .await?;
-        self.dispatch(&mut launch, process_id)?;
+        if let Err(error) = self.dispatch(&mut launch, process_id) {
+            self.unwatch(process_id);
+            return Err(error);
+        }
         let child = match self.spawn(&prepared, sandbox_id, &launch.cwd, &launch.command, true) {
             Ok(child) => child,
             Err(error) => {
                 tracing::warn!(%error, "a registered process could not be launched");
+                self.unwatch(process_id);
                 self.ended(context, process_id, empty_end(ProcessStatus::Failed));
                 return Err(CapabilityError::ProcessFailed {
                     detail: format!("{} could not be launched", launch.command.program),
@@ -326,6 +442,7 @@ impl ProcessSupervisor {
             writer: Arc::clone(&self.writer),
             clock: Arc::clone(&self.clock),
             artifacts: Arc::clone(&self.artifacts),
+            protected,
         });
         Ok(process_id)
     }
@@ -343,7 +460,7 @@ impl ProcessSupervisor {
         mut launch: Launch<'_>,
     ) -> CapabilityResult<crate::background::Channelled> {
         let context = launch.context;
-        let (prepared, process_id, sandbox_id) = self
+        let (prepared, process_id, sandbox_id, protected) = self
             .register(
                 context,
                 launch.access,
@@ -351,13 +468,18 @@ impl ProcessSupervisor {
                 &launch.command,
                 launch.python_runtime.as_deref(),
                 &launch.extensions,
+                &launch.protection,
             )
             .await?;
-        self.dispatch(&mut launch, process_id)?;
+        if let Err(error) = self.dispatch(&mut launch, process_id) {
+            self.unwatch(process_id);
+            return Err(error);
+        }
         let child = match self.spawn(&prepared, sandbox_id, &launch.cwd, &launch.command, true) {
             Ok(child) => child,
             Err(error) => {
                 tracing::warn!(%error, "a registered kernel could not be launched");
+                self.unwatch(process_id);
                 self.ended(context, process_id, empty_end(ProcessStatus::Failed));
                 return Err(CapabilityError::ProcessFailed {
                     detail: format!("{} could not be launched", launch.command.program),
@@ -373,6 +495,7 @@ impl ProcessSupervisor {
             writer: Arc::clone(&self.writer),
             clock: Arc::clone(&self.clock),
             artifacts: Arc::clone(&self.artifacts),
+            protected,
         }))
     }
 
@@ -410,6 +533,7 @@ impl ProcessSupervisor {
             layout: self.layout.clone(),
             python_runtime: launch.python_runtime.clone(),
             extensions: crate::sandbox::extension_bindings(&extensions),
+            reserved: self.reserved.clone(),
         };
         let prepared = self
             .backend
@@ -549,6 +673,7 @@ impl ProcessSupervisor {
             writer: Arc::clone(&self.writer),
             clock: Arc::clone(&self.clock),
             artifacts: Arc::clone(&self.artifacts),
+            protected: None,
         }))
     }
 
@@ -608,7 +733,11 @@ impl ProcessSupervisor {
     }
 
     /// Derive, prepare and register a process and its sandbox, before
-    /// anything runs (the module documentation's steps 1 to 3).
+    /// anything runs (the module documentation's steps 1 to 3). A writable
+    /// workspace is walked first, and each protected path found is bound
+    /// read-only over it; what the walk found is watched from then until the
+    /// process ends.
+    #[allow(clippy::too_many_arguments)]
     async fn register(
         &self,
         context: &CapabilityContext,
@@ -617,9 +746,54 @@ impl ProcessSupervisor {
         command: &CommandLine,
         python_runtime: Option<&Path>,
         extensions: &[ExtensionMount],
-    ) -> CapabilityResult<(crate::sandbox::PreparedSandbox, ProcessId, SandboxId)> {
+        protection: &crate::protected::Protection,
+    ) -> CapabilityResult<(
+        crate::sandbox::PreparedSandbox,
+        ProcessId,
+        SandboxId,
+        Option<Arc<crate::protected::ProtectedWatch>>,
+    )> {
         let git_metadata = std::fs::symlink_metadata(workspace_root.join(".git")).is_ok();
         let mut spec = derive_spec(access, git_metadata, &self.layout);
+        let base_digest = oath_store::artifact::content_digest(&spec.canonical_bytes());
+        // Before a writable workspace is mounted, its protected paths are
+        // found through directory handles; one the sandbox cannot bind
+        // without following a link refuses it.
+        let launch = if access == WorkspaceAccess::ReadWrite {
+            let root = PathBuf::from(workspace_root);
+            let walked_protection = protection.clone();
+            let walked_context = *context;
+            let walked = tokio::task::spawn_blocking(move || {
+                crate::protected::launch_walk(&root, &walked_protection, &walked_context)
+            })
+            .await
+            .map_err(|e| CapabilityError::ProcessFailed {
+                detail: format!("the workspace could not be walked: {e}"),
+            })?;
+            match walked {
+                Ok(launch) => Some(launch),
+                Err(refused) => {
+                    let reason = match refused {
+                        crate::protected::WalkRefusal::Link(_)
+                        | crate::protected::WalkRefusal::Io(_) => {
+                            oath_core::sandbox::SandboxDenialReason::BackendFailed
+                        }
+                        _ => oath_core::sandbox::SandboxDenialReason::RestrictionUnavailable,
+                    };
+                    let refusal = SandboxRefusal {
+                        reason,
+                        detail: refused.to_string(),
+                    };
+                    self.denied(context, &refusal, base_digest);
+                    return Err(CapabilityError::SandboxDenied { reason });
+                }
+            }
+        } else {
+            None
+        };
+        if let Some(launch) = &launch {
+            spec = crate::sandbox::with_protected(spec, launch);
+        }
         if python_runtime.is_some() {
             spec = crate::sandbox::with_python_runtime(spec);
         }
@@ -630,6 +804,7 @@ impl ProcessSupervisor {
             layout: self.layout.clone(),
             python_runtime: python_runtime.map(Path::to_path_buf),
             extensions: crate::sandbox::extension_bindings(extensions),
+            reserved: self.reserved.clone(),
         };
 
         let prepared = match self.backend.prepare(&spec, &bindings).await {
@@ -708,7 +883,20 @@ impl ProcessSupervisor {
                 StateMutation::InsertProcess(Box::new(process)),
             ],
         )?;
-        Ok((prepared, process_id, sandbox_id))
+        let protected = launch.map(|launch| {
+            let watch = Arc::new(crate::protected::ProtectedWatch::new(
+                process_id,
+                *context,
+                launch,
+                self.quarantine.clone(),
+            ));
+            self.watches
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(process_id, Arc::clone(&watch));
+            watch
+        });
+        Ok((prepared, process_id, sandbox_id, protected))
     }
 
     /// Wait for a launched one-shot process, under its timeout and
@@ -815,6 +1003,7 @@ impl ProcessSupervisor {
             kept: (out, err),
             duration_ms,
             stopped,
+            protected_paths: Vec::new(),
         })
     }
 
@@ -1045,6 +1234,7 @@ impl HeldHandle<'_> {
                 .into_iter()
                 .chain(process.stderr_artifact_id)
                 .collect(),
+            protected_paths: Vec::new(),
         })
     }
 }

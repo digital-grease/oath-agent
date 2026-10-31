@@ -446,6 +446,12 @@ impl ExtensionHost {
                 // The invocation's operation is dispatched when its runner
                 // is spawned.
                 dispatch: Some(&mut *calls),
+                // Its root's classified paths bound read-only, no grant
+                // asked: a skill runs with no more than its caller's
+                // authority, and less.
+                protection: oath_execution::protected::Protection::classified(
+                    launcher.roots.classified(context.workspace_id),
+                ),
             })
             .await?;
         let mut gate = Gate {

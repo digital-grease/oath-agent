@@ -276,8 +276,11 @@ impl Daemon {
         // Its own socket is no session's folder, nor within one: a sandbox
         // given the folder that holds it could connect to it as the person.
         let mut runtime_config = config.runtime.clone();
+        // Its runtime directory, where a daemon's socket is by default, is
+        // reserved wherever this host runs; a socket placed elsewhere is
+        // reserved itself, and the folder it is in is not taken for the host's.
         if let oath_protocol::transport::Endpoint::UnixSocket(socket) = &config.endpoint {
-            runtime_config = runtime_config.reserving(resolved(socket));
+            runtime_config = runtime_config.reserving(resolved(socket), "the host's client socket");
         }
         let runtime = InProcessSessionRuntime::new(
             Arc::clone(&db),

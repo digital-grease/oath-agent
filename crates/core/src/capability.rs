@@ -274,9 +274,37 @@ pub enum ResourceScope {
         /// The binding.
         binding_id: crate::ids::CredentialBindingId,
     },
+    /// One path in a workspace, and everything below it: what
+    /// `workspace.protected_path_write` is asked for, naming the protected
+    /// path a write reaches (specific path). A scope rather than a grant
+    /// constraint, since a path narrows what a grant applies to, which is a
+    /// scope's work (typed matchers), while a constraint narrows how much or
+    /// how often.
+    WorkspacePath {
+        /// The workspace.
+        workspace_id: WorkspaceId,
+        /// The path, relative to the workspace's root, `/`-separated, with
+        /// no empty, `.` or `..` component.
+        path: String,
+    },
 }
 
 impl ResourceScope {
+    /// A scope over `path` in `workspace_id`, if `path` is a relative,
+    /// `/`-separated path with no empty, `.` or `..` component and no NUL:
+    /// the form a protected path is named in.
+    #[must_use]
+    pub fn workspace_path(workspace_id: WorkspaceId, path: &str) -> Option<Self> {
+        let well_formed = !path.is_empty()
+            && !path.starts_with('/')
+            && !path.contains('\0')
+            && path.split('/').all(|c| !matches!(c, "" | "." | ".."));
+        well_formed.then(|| Self::WorkspacePath {
+            workspace_id,
+            path: path.to_owned(),
+        })
+    }
+
     /// Whether a grant or rule scoped to `self` covers a request for
     /// `requested` (typed matchers).
     ///
@@ -348,6 +376,35 @@ impl ResourceScope {
                 },
                 Self::Credential { binding_id: asked },
             ) => granted == asked,
+            // A workspace covers every path in it, so a rule scoped to a
+            // root speaks for its paths; a path covers itself and every path
+            // below it, component by component, so `a` covers `a/b` and
+            // never `ab`. A path never covers its workspace.
+            (
+                Self::Workspace {
+                    workspace_id: granted,
+                },
+                Self::WorkspacePath {
+                    workspace_id: asked,
+                    ..
+                },
+            ) => granted == asked,
+            (
+                Self::WorkspacePath {
+                    workspace_id: granted,
+                    path: granted_path,
+                },
+                Self::WorkspacePath {
+                    workspace_id: asked,
+                    path: asked_path,
+                },
+            ) => {
+                granted == asked
+                    && (asked_path == granted_path
+                        || asked_path
+                            .strip_prefix(granted_path.as_str())
+                            .is_some_and(|rest| rest.starts_with('/')))
+            }
             _ => false,
         }
     }
@@ -450,15 +507,26 @@ pub const BUILT_IN_CREDENTIAL_RULE: PolicyRuleId = PolicyRuleId::from_uuid(uuid:
     0x6f61_7468_0000_4000_8000_7365_6300_0001,
 ));
 
+/// The host's built-in rule that every write to a path a policy file
+/// classifies as protected is asked about: `REQUIRE_APPROVAL` for
+/// `workspace.protected_path_write` at the profile layer, as
+/// [`BUILT_IN_PUBLISH_RULE`] is for publishing, so a person's standing answer
+/// for the path waives it and a policy file's `DENY` still denies.
+pub const BUILT_IN_PROTECTED_PATH_RULE: PolicyRuleId = PolicyRuleId::from_uuid(
+    uuid::Uuid::from_u128(0x6f61_7468_0000_4000_8000_7072_6f74_0001),
+);
+
 /// The rules the host evaluates for `capability` without storing them:
 /// [`BUILT_IN_PUBLISH_RULE`] for `workspace.publish`,
 /// [`BUILT_IN_INTEGRATION_RULE`] for the two MCP capabilities,
-/// [`BUILT_IN_REMOTE_DELEGATION_RULE`] for `integration.a2a.delegate`, and
-/// nothing else.
+/// [`BUILT_IN_REMOTE_DELEGATION_RULE`] for `integration.a2a.delegate`,
+/// [`BUILT_IN_PROTECTED_PATH_RULE`] for `workspace.protected_path_write`,
+/// and nothing else.
 #[must_use]
 pub fn built_in_rules(capability: &Capability) -> Vec<PolicyRule> {
     let id = match capability.to_string().as_str() {
         "workspace.publish" => BUILT_IN_PUBLISH_RULE,
+        "workspace.protected_path_write" => BUILT_IN_PROTECTED_PATH_RULE,
         "integration.mcp.read" | "integration.mcp.write" => BUILT_IN_INTEGRATION_RULE,
         "integration.a2a.delegate" => BUILT_IN_REMOTE_DELEGATION_RULE,
         _ => return Vec::new(),
@@ -2120,5 +2188,35 @@ mod tests {
         assert_eq!(json["kind"], "CREDENTIAL");
         let json = serde_json::to_value(network).unwrap();
         assert_eq!(json["kind"], "NETWORK");
+    }
+
+    // `workspace.protected_path_write` names the path it writes. A path covers
+    // itself and what lies below it, component by component; its workspace
+    // covers it; it covers neither its workspace, nor a sibling whose name it
+    // prefixes, nor another workspace's path.
+    #[test]
+    fn a_workspace_path_scope_covers_its_path_and_below_and_its_workspace_covers_it() {
+        let one = WorkspaceId::generate();
+        let other = WorkspaceId::generate();
+        let at =
+            |workspace_id, path: &str| ResourceScope::workspace_path(workspace_id, path).unwrap();
+        let workspace = ResourceScope::Workspace { workspace_id: one };
+        assert!(at(one, ".github").contains(&at(one, ".github")));
+        assert!(at(one, ".github").contains(&at(one, ".github/workflows/ci.yml")));
+        assert!(!at(one, ".github").contains(&at(one, ".githubx")));
+        assert!(!at(one, ".github/workflows").contains(&at(one, ".github")));
+        assert!(!at(one, "a").contains(&at(other, "a")));
+        assert!(workspace.contains(&at(one, "a/b")));
+        assert!(!workspace.contains(&at(other, "a/b")));
+        assert!(!at(one, "a").contains(&workspace));
+        for malformed in ["", "/etc", "a//b", "a/./b", "a/../b", "a/\0"] {
+            assert!(
+                ResourceScope::workspace_path(one, malformed).is_none(),
+                "{malformed:?}"
+            );
+        }
+        let json = serde_json::to_value(at(one, "a/b")).unwrap();
+        assert_eq!(json["kind"], "WORKSPACE_PATH");
+        assert_eq!(json["path"], "a/b");
     }
 }

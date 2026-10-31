@@ -195,6 +195,21 @@ impl BubblewrapBackend {
     ) -> Result<Vec<OsString>, SandboxRefusal> {
         refuse_unenforced(spec)?;
         require_cgroup_limits(spec)?;
+        refuse_reserved_workspace(spec, bindings)?;
+        let protected = spec
+            .mounts
+            .iter()
+            .filter(|m| m.source == MountSource::ProtectedPath)
+            .count();
+        if protected > crate::protected::MAX_BOUND_PATHS {
+            return Err(SandboxRefusal::new(
+                SandboxDenialReason::RestrictionUnavailable,
+                format!(
+                    "the spec binds {protected} protected paths, more than {}",
+                    crate::protected::MAX_BOUND_PATHS
+                ),
+            ));
+        }
         let mut out: Vec<OsString> = Vec::new();
         let mut push =
             |parts: &[&std::ffi::OsStr]| out.extend(parts.iter().map(|p| (*p).to_owned()));
@@ -257,12 +272,55 @@ impl BubblewrapBackend {
                     // repository and reuses when one is initialized there.
                     // Removing it afterwards would be worse: removing a
                     // mountpoint another sandbox is using detaches its mount.
+                    //
+                    // A `.git` that is a link refuses the sandbox, as a
+                    // linked `.oath` does: binding it would bind wherever it
+                    // points.
                     let host = workspace.join(".git");
-                    if std::fs::symlink_metadata(&host).is_ok() {
-                        push(&["--ro-bind".as_ref(), host.as_os_str(), target]);
-                    } else {
-                        push(&["--tmpfs".as_ref(), target]);
-                        push(&["--remount-ro".as_ref(), target]);
+                    match std::fs::symlink_metadata(&host) {
+                        Ok(metadata) if metadata.file_type().is_symlink() => {
+                            return Err(SandboxRefusal::new(
+                                SandboxDenialReason::BackendFailed,
+                                "the workspace's .git is a link".to_owned(),
+                            ));
+                        }
+                        Ok(_) => push(&["--ro-bind".as_ref(), host.as_os_str(), target]),
+                        Err(_) => {
+                            push(&["--tmpfs".as_ref(), target]);
+                            push(&["--remount-ro".as_ref(), target]);
+                        }
+                    }
+                }
+                MountSource::ProtectedPath => {
+                    // Read-only whatever the spec's access says: a nested
+                    // repository's `.git`, or a path a policy classifies,
+                    // found by the launch's walk. Bound from the workspace's
+                    // own directory, and only as what the walk found: a link
+                    // there now, or nothing, refuses the sandbox rather than
+                    // binding what is not what was judged.
+                    let Some(relative) = protected_relative(&mount.target) else {
+                        return Err(SandboxRefusal::new(
+                            SandboxDenialReason::BackendFailed,
+                            format!(
+                                "a protected path at {} is not in the workspace",
+                                mount.target
+                            ),
+                        ));
+                    };
+                    let host = workspace.join(relative);
+                    match std::fs::symlink_metadata(&host) {
+                        Ok(metadata) if !metadata.file_type().is_symlink() => {
+                            push(&["--ro-bind".as_ref(), host.as_os_str(), target]);
+                        }
+                        _ => {
+                            return Err(SandboxRefusal::new(
+                                SandboxDenialReason::BackendFailed,
+                                format!(
+                                    "the protected path at {} changed before its sandbox was built",
+                                    mount.target
+                                ),
+                            ));
+                        }
                     }
                 }
                 MountSource::PolicyConfiguration => {
@@ -320,8 +378,7 @@ impl BubblewrapBackend {
                 MountSource::Dev => push(&["--dev".as_ref(), target]),
                 // Refused above, by `refuse_unenforced`, until the unit that
                 // binds each.
-                MountSource::ProtectedPath
-                | MountSource::CertificateBundle
+                MountSource::CertificateBundle
                 | MountSource::EgressSocket
                 | MountSource::HostBinary => {
                     return Err(unenforced("a mount source this build does not bind"));
@@ -363,15 +420,51 @@ fn refuse_unenforced(spec: &SandboxSpec) -> Result<(), SandboxRefusal> {
     if spec.mounts.iter().any(|m| {
         matches!(
             m.source,
-            MountSource::ProtectedPath
-                | MountSource::CertificateBundle
-                | MountSource::EgressSocket
-                | MountSource::HostBinary
+            MountSource::CertificateBundle | MountSource::EgressSocket | MountSource::HostBinary
         )
     }) {
         return Err(unenforced("a mount source this build does not bind"));
     }
     Ok(())
+}
+
+/// A workspace binding that is or holds a reserved directory is refused, as
+/// `RESTRICTION_UNAVAILABLE`, defence in depth for a root recorded before
+/// the rule that refuses it at its opening. One lying within the host's data
+/// directory is not, since a child's view is made there.
+fn refuse_reserved_workspace(
+    spec: &SandboxSpec,
+    bindings: &HostBindings,
+) -> Result<(), SandboxRefusal> {
+    if !spec
+        .mounts
+        .iter()
+        .any(|m| m.source == MountSource::Workspace)
+    {
+        return Ok(());
+    }
+    bindings
+        .reserved
+        .check_binding(&bindings.workspace_root)
+        .map_err(|refused| {
+            SandboxRefusal::new(
+                SandboxDenialReason::RestrictionUnavailable,
+                format!("the workspace cannot be bound: {refused}"),
+            )
+        })
+}
+
+/// The workspace-relative path a protected path's target names, if it names
+/// one: below the workspace's target, every component a plain name.
+fn protected_relative(target: &str) -> Option<&str> {
+    let relative = target
+        .strip_prefix(super::WORKSPACE_TARGET)?
+        .strip_prefix('/')?;
+    (!relative.is_empty()
+        && relative
+            .split('/')
+            .all(|c| !matches!(c, "" | "." | "..") && !c.contains('\0')))
+    .then_some(relative)
 }
 
 /// A spec must name every cgroup limit, each within what the kernel takes:
@@ -720,6 +813,7 @@ impl SandboxBackend for BubblewrapBackend {
             layout,
             python_runtime: None,
             extensions: Default::default(),
+            reserved: Default::default(),
         };
         let prepared = self.prepared(&spec, &bindings)?;
         #[cfg(target_os = "linux")]
@@ -996,6 +1090,7 @@ mod tests {
             layout,
             python_runtime: None,
             extensions: Default::default(),
+            reserved: Default::default(),
         };
         let backend = BubblewrapBackend::locate();
         let mut prepared = runtime
@@ -1053,6 +1148,7 @@ mod tests {
             layout: SystemLayout::discover_under(Path::new("/nonexistent-root")),
             python_runtime: None,
             extensions: Default::default(),
+            reserved: Default::default(),
         }
     }
 
@@ -1129,6 +1225,7 @@ mod tests {
             layout: SystemLayout::discover_under(Path::new("/nonexistent-root")),
             python_runtime: None,
             extensions: Default::default(),
+            reserved: Default::default(),
         };
         let spec = derive_spec(WorkspaceAccess::ReadWrite, true, &bindings.layout);
         let rw: Vec<String> = BubblewrapBackend::options(&spec, &bindings)
@@ -1153,6 +1250,7 @@ mod tests {
             layout: SystemLayout::discover_under(Path::new("/nonexistent-root")),
             python_runtime: None,
             extensions: Default::default(),
+            reserved: Default::default(),
         };
         let spec = derive_spec(WorkspaceAccess::ReadWrite, false, &bindings.layout);
         Ok(BubblewrapBackend::options(&spec, &bindings)?
@@ -1221,6 +1319,181 @@ mod tests {
         assert_eq!(names, ["PATH", "LANG", "HOME"]);
     }
 
+    /// The options for a writable workspace at `root` with `protected`
+    /// found by its walk, and nothing reserved but `reserved`.
+    fn protected_options(
+        root: &Path,
+        reserved: crate::reserved::ReservedDirectories,
+    ) -> Result<Vec<String>, SandboxRefusal> {
+        let bindings = HostBindings {
+            workspace_root: root.to_path_buf(),
+            layout: SystemLayout::discover_under(Path::new("/nonexistent-root")),
+            python_runtime: None,
+            extensions: Default::default(),
+            reserved,
+        };
+        let context = crate::capability::CapabilityContext {
+            principal_id: oath_core::ids::PrincipalId::generate(),
+            agent_id: oath_core::ids::AgentId::generate(),
+            task_id: oath_core::ids::TaskId::generate(),
+            session_id: oath_core::ids::SessionId::generate(),
+            workspace_id: oath_core::ids::WorkspaceId::generate(),
+            operation: None,
+        };
+        let launch = crate::protected::launch_walk(
+            root,
+            &crate::protected::Protection::fixed(),
+            &context,
+        )
+        .map_err(|e| SandboxRefusal::new(SandboxDenialReason::BackendFailed, e.to_string()))?;
+        let spec = crate::sandbox::with_protected(
+            derive_spec(WorkspaceAccess::ReadWrite, true, &bindings.layout),
+            &launch,
+        );
+        Ok(BubblewrapBackend::options(&spec, &bindings)?
+            .into_iter()
+            .map(|o| o.to_string_lossy().into_owned())
+            .collect())
+    }
+
+    // Each nested `.git` the walk found is bound read-only over the workspace,
+    // after it and after the root's own two.
+    #[test]
+    fn a_nested_git_is_bound_read_only_after_the_workspace_and_the_roots_own() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(root.path().join(".git")).unwrap();
+        std::fs::create_dir_all(root.path().join("vendor/lib/.git")).unwrap();
+        let options = protected_options(root.path(), Default::default()).unwrap();
+        let host = root.path().join("vendor/lib/.git").display().to_string();
+        assert!(contains_run(
+            &options,
+            &["--ro-bind", &host, "/workspace/vendor/lib/.git"]
+        ));
+        let at = |target: &str| options.iter().position(|o| o == target).unwrap();
+        assert!(at("/workspace/vendor/lib/.git") > at("/workspace"));
+        assert!(at("/workspace/vendor/lib/.git") > at("/workspace/.git"));
+        assert!(at("/workspace/vendor/lib/.git") > at("/workspace/.oath"));
+    }
+
+    // A protected path the walk found that became a link, or went, before the
+    // sandbox was built refuses it rather than binding what was not judged.
+    #[test]
+    fn a_protected_path_that_changed_after_the_walk_refuses_the_sandbox() {
+        let root = tempfile::tempdir().unwrap();
+        let elsewhere = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(root.path().join("sub/.git")).unwrap();
+        let bindings = HostBindings {
+            workspace_root: root.path().to_path_buf(),
+            layout: SystemLayout::discover_under(Path::new("/nonexistent-root")),
+            python_runtime: None,
+            extensions: Default::default(),
+            reserved: Default::default(),
+        };
+        let mut spec = derive_spec(WorkspaceAccess::ReadWrite, false, &bindings.layout);
+        spec.mounts.push(oath_core::sandbox::SandboxMount {
+            target: "/workspace/sub/.git".into(),
+            source: MountSource::ProtectedPath,
+            host_path: None,
+            access: MountAccess::ReadOnly,
+        });
+        BubblewrapBackend::options(&spec, &bindings).unwrap();
+        std::fs::remove_dir(root.path().join("sub/.git")).unwrap();
+        std::os::unix::fs::symlink(elsewhere.path(), root.path().join("sub/.git")).unwrap();
+        assert_eq!(
+            BubblewrapBackend::options(&spec, &bindings)
+                .unwrap_err()
+                .reason,
+            SandboxDenialReason::BackendFailed
+        );
+        for outside in [
+            "/workspace",
+            "/etc/passwd",
+            "/workspace/../etc",
+            "/workspace/a//b",
+        ] {
+            let mut spec = derive_spec(WorkspaceAccess::ReadWrite, false, &bindings.layout);
+            spec.mounts.push(oath_core::sandbox::SandboxMount {
+                target: outside.into(),
+                source: MountSource::ProtectedPath,
+                host_path: None,
+                access: MountAccess::ReadOnly,
+            });
+            assert!(
+                BubblewrapBackend::options(&spec, &bindings).is_err(),
+                "{outside}"
+            );
+        }
+    }
+
+    // "A `.git` that is a link refuses the sandbox, as a linked `.oath` does",
+    // the root's own as well as a nested one.
+    #[test]
+    fn the_roots_git_as_a_link_refuses_the_sandbox() {
+        let root = tempfile::tempdir().unwrap();
+        let elsewhere = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(elsewhere.path(), root.path().join(".git")).unwrap();
+        let refusal = writable_options(root.path()).unwrap_err();
+        assert_eq!(refusal.reason, SandboxDenialReason::BackendFailed);
+    }
+
+    // "At prepare": a workspace binding that is or holds a reserved directory
+    // is refused; one within the data directory, where a child's view is, is
+    // not.
+    #[test]
+    fn a_workspace_binding_that_is_or_holds_a_reserved_directory_is_refused() {
+        let top = tempfile::tempdir().unwrap();
+        let home = top.path().join("home");
+        let data = top.path().join("data");
+        let view = data.join("views/v1");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&view).unwrap();
+        let reserved = crate::reserved::ReservedDirectories::with_homes(
+            [home.clone()],
+            [(data.clone(), "the host's data directory")],
+        );
+        for refused in [&home, &top.path().to_path_buf(), &data] {
+            let refusal = protected_options(refused, reserved.clone()).unwrap_err();
+            assert_eq!(
+                refusal.reason,
+                SandboxDenialReason::RestrictionUnavailable,
+                "{}",
+                refused.display()
+            );
+        }
+        protected_options(&view, reserved.clone()).unwrap();
+        std::fs::create_dir_all(home.join("project")).unwrap();
+        protected_options(&home.join("project"), reserved).unwrap();
+    }
+
+    // A provisional thousand bound paths at most, refused by the backend too,
+    // whatever the spec it is handed.
+    #[test]
+    fn a_spec_binding_more_than_a_thousand_protected_paths_is_refused() {
+        let root = tempfile::tempdir().unwrap();
+        let bindings = HostBindings {
+            workspace_root: root.path().to_path_buf(),
+            layout: SystemLayout::discover_under(Path::new("/nonexistent-root")),
+            python_runtime: None,
+            extensions: Default::default(),
+            reserved: Default::default(),
+        };
+        let mut spec = derive_spec(WorkspaceAccess::ReadWrite, false, &bindings.layout);
+        for n in 0..=crate::protected::MAX_BOUND_PATHS {
+            spec.mounts.push(oath_core::sandbox::SandboxMount {
+                target: format!("/workspace/r{n}/.git"),
+                source: MountSource::ProtectedPath,
+                host_path: None,
+                access: MountAccess::ReadOnly,
+            });
+        }
+        assert_eq!(
+            BubblewrapBackend::options(&spec, &bindings)
+                .unwrap_err()
+                .reason,
+            SandboxDenialReason::RestrictionUnavailable
+        );
+    }
+
     #[test]
     fn a_writable_host_system_mount_is_refused() {
         // A spec is only ever derived with system paths read-only, but the
@@ -1241,7 +1514,8 @@ mod tests {
         // Invariant 7: the gateway, a secret reference and the new mount
         // sources are records before they are enforced, and a spec naming one
         // is refused as RESTRICTION_UNAVAILABLE rather than launched without
-        // it. The cgroup's limits, enforced, are not.
+        // it. The cgroup's limits, enforced, and the protected paths, bound
+        // since its fourth, are not.
         let base = derive_spec(WorkspaceAccess::Hidden, false, &bindings().layout);
         BubblewrapBackend::options(&base, &bindings()).unwrap();
         let mut refused = Vec::new();
@@ -1258,7 +1532,6 @@ mod tests {
         });
         refused.push(secret);
         for source in [
-            MountSource::ProtectedPath,
             MountSource::CertificateBundle,
             MountSource::EgressSocket,
             MountSource::HostBinary,

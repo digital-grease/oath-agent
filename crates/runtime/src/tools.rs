@@ -2179,10 +2179,16 @@ fn render_control(outcome: ControlOutcome) -> Success {
             Some(code) => format!("{:?} with exit code {code}", report.status),
             None => format!("{:?}", report.status),
         };
-        format!(
+        let mut described = format!(
             "{} ({}) is {status}; {} bytes stdout and {} bytes stderr so far",
             report.process_id, report.program, report.stdout_total, report.stderr_total
-        )
+        );
+        // What it created that the host set aside, told where its end is.
+        if let Some(notice) = oath_execution::protected::notice(&report.protected_paths) {
+            described.push('\n');
+            described.push_str(&notice);
+        }
+        described
     };
     match outcome {
         ControlOutcome::Read {

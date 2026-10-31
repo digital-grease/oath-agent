@@ -100,6 +100,10 @@ impl SupportedCapabilities {
             "process.spawn_background",
             "process.signal",
             "workspace.publish",
+            // Writing a path a policy classifies as protected, the file tools
+            // asking for it and a writable sandbox leaving such a path writable
+            // only where it is held.
+            "workspace.protected_path_write",
             "artifact.read",
             // The memory tools and proposing.
             "memory.read",

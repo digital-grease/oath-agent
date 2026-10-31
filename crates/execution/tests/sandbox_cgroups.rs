@@ -179,6 +179,7 @@ impl Lab {
             python_runtime: None,
             extensions: Vec::new(),
             dispatch: None,
+            protection: Default::default(),
         }
     }
 
@@ -285,6 +286,7 @@ fn launched(
         layout,
         python_runtime: None,
         extensions: Default::default(),
+        reserved: Default::default(),
     };
     let prepared = runtime
         .block_on(backend.prepare(&spec, &bindings))

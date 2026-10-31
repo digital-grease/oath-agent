@@ -393,6 +393,38 @@ pub fn with_extensions(mut spec: SandboxSpec, extensions: &[ExtensionMount]) -> 
     spec
 }
 
+/// `spec` with the protected paths `launch` found laid read-only over its
+/// writable workspace, each after the workspace and the root's own `.git`
+/// and `.oath`, so each lies over what it covers. The spec names each by its
+/// target inside the sandbox alone; the backend binds it from the workspace's
+/// directory.
+#[must_use]
+pub fn with_protected(
+    mut spec: SandboxSpec,
+    launch: &crate::protected::ProtectedLaunch,
+) -> SandboxSpec {
+    let after = spec
+        .mounts
+        .iter()
+        .rposition(|m| {
+            matches!(
+                m.source,
+                MountSource::Workspace
+                    | MountSource::GitMetadata
+                    | MountSource::PolicyConfiguration
+            )
+        })
+        .map_or(spec.mounts.len(), |at| at + 1);
+    let protected = launch.bound().into_iter().map(|relative| SandboxMount {
+        target: workspace_path(relative),
+        source: MountSource::ProtectedPath,
+        host_path: None,
+        access: MountAccess::ReadOnly,
+    });
+    spec.mounts.splice(after..after, protected);
+    spec
+}
+
 /// The bindings `extensions` need, keyed by target.
 #[must_use]
 pub fn extension_bindings(
@@ -502,6 +534,10 @@ pub struct HostBindings {
     /// target, so a spec names no host path. Empty for a process that mounts no
     /// extension.
     pub extensions: std::collections::BTreeMap<String, PathBuf>,
+    /// The directories no workspace binding may be or hold
+    /// ("At prepare"): the home whoever built it, and the host's directories
+    /// its host named.
+    pub reserved: crate::reserved::ReservedDirectories,
 }
 
 /// A signal a person or an agent may send a long-running process. Closed: these

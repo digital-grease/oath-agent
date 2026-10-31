@@ -166,10 +166,12 @@ pub struct RuntimeConfig {
     /// runtime that makes none: an agent then cannot delegate, since a child
     /// works in a snapshot view.
     pub state_dir: Option<PathBuf>,
-    /// Paths of the host's own no session may work in or above, beside its
-    /// data and configuration: a daemon's client socket, which a sandbox
-    /// given the folder that holds it could connect to as the person.
-    pub reserved_paths: Vec<PathBuf>,
+    /// Paths of the host's own no session may work in, above or within,
+    /// beside its data and configuration, each with what it is: a daemon's
+    /// runtime directory and client socket, which a sandbox given the
+    /// folder that holds them could connect to as the person, and the state
+    /// directory its accounts are.
+    pub reserved_paths: Vec<(PathBuf, String)>,
     /// The person's signed-in ChatGPT accounts, which a deployment on a
     /// plan is served. `None` for a runtime given none: such a deployment then
     /// refuses the runtime, naming its account.
@@ -376,15 +378,19 @@ impl RuntimeConfig {
     /// every session out of the state directory that holds them.
     #[must_use]
     pub fn with_accounts(mut self, store: oath_execution::account::AccountStore) -> Self {
-        self.reserved_paths.push(store.state().root().to_owned());
+        self.reserved_paths.push((
+            store.state().root().to_owned(),
+            "the host's state directory".to_owned(),
+        ));
         self.accounts = Some(store);
         self
     }
 
-    /// Keep every session out of `path` and any folder that holds it.
+    /// Keep every session out of `path`, any folder that holds it and any
+    /// within it; `what` says what it is, for a refusal a person reads.
     #[must_use]
-    pub fn reserving(mut self, path: impl Into<PathBuf>) -> Self {
-        self.reserved_paths.push(path.into());
+    pub fn reserving(mut self, path: impl Into<PathBuf>, what: impl Into<String>) -> Self {
+        self.reserved_paths.push((path.into(), what.into()));
         self
     }
 

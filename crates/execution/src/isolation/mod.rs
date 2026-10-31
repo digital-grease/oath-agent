@@ -227,6 +227,8 @@ pub struct WorkspaceService {
     /// Where each target's publish lock lives.
     locks: PathBuf,
     git: Option<Git>,
+    /// Each root's classified paths, which no change set publishes.
+    classifications: Option<Arc<dyn crate::protected::Classifications>>,
 }
 
 impl WorkspaceService {
@@ -255,7 +257,38 @@ impl WorkspaceService {
             views,
             locks,
             git: Git::find(),
+            classifications: None,
         })
+    }
+
+    /// The same service, refusing to publish a change set that names a path
+    /// `classifications` says its target's root classifies as protected.
+    #[must_use]
+    pub fn with_classifications(
+        mut self,
+        classifications: Arc<dyn crate::protected::Classifications>,
+    ) -> Self {
+        self.classifications = Some(classifications);
+        self
+    }
+
+    /// The paths `changeset` names that its target's root classifies as
+    /// protected. A view's root is the root it was made from.
+    fn classified_paths(&self, changeset: &WorkspaceChangeSet) -> WorkspaceResult<Vec<String>> {
+        let Some(classifications) = &self.classifications else {
+            return Ok(Vec::new());
+        };
+        let mut root = self.get(changeset.target_workspace_id)?;
+        while let Some(parent) = root.parent_workspace_id {
+            root = self.get(parent)?;
+        }
+        let classified = classifications.classified(root.id);
+        Ok(changeset
+            .file_changes
+            .iter()
+            .filter(|change| classified.classifies(&change.path))
+            .map(|change| change.path.clone())
+            .collect())
     }
 
     /// The same service without host Git, so every view is a copy.
@@ -1118,6 +1151,25 @@ impl WorkspaceService {
             return Err(refused(
                 "the authorization is for a different workspace than the change set's target",
             ));
+        }
+        // A change set never carries a protected path into its target: a
+        // `.git` or a `.oath` is no change set's path at all
+        // (`check_workspace_path`), and a path the target's policy classifies
+        // is refused here, as classified when the publish runs. It reaches a
+        // root only through the file tools, under
+        // `workspace.protected_path_write`.
+        let classified = self.classified_paths(&changeset)?;
+        if let Some(first) = classified.first() {
+            return Err(refused(&format!(
+                "the change set changes {first}{}, which the workspace's policy classifies as \
+                 protected; a change set never publishes a protected path, which is written \
+                 through the file tools under workspace.protected_path_write",
+                if classified.len() > 1 {
+                    format!(" and {} more", classified.len() - 1)
+                } else {
+                    String::new()
+                }
+            )));
         }
         let dir = self.directory(&target);
         // The journal's identity is chosen first: the publish's correlation is

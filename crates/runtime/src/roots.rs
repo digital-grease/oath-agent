@@ -14,11 +14,18 @@
 //! change reloads a root this host has opened; one it has not is read when it
 //! is opened.
 //!
-//! A folder that holds the host's data or its configuration, the system's or
-//! the person's, or lies within one, is refused: an agent working there
-//! could write the store its own authority is recorded in, or a policy file
-//! that speaks with a person's authority. The host's own root is the
-//! operator's choice when they start it, and is not refused for its place.
+//! A folder that is or holds the person's home, or is, holds or lies within
+//! one of the host's own directories, its data, state and runtime
+//! directories and the system's and the person's configuration, is refused: an
+//! agent working there could read the keys and keyrings the home keeps, write
+//! the store its own authority is recorded in, or a policy file that speaks
+//! with a person's authority. The host's own root is no longer exempt. A host
+//! started in such a folder still runs its commands and starts no session
+//! there, and its refusal says where to start one.
+//!
+//! Each opened root also holds the paths its policy files classify as
+//! protected, read with its rules and read again with them, which its file
+//! tools and its sandboxes protect.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -29,18 +36,20 @@ use oath_core::time::Clock;
 use oath_core::workspace::Workspace;
 use oath_execution::WorkspaceRoot;
 use oath_execution::isolation::Attribution;
+use oath_execution::protected::ClassifiedPaths;
+use oath_execution::reserved::ReservedDirectories;
 use oath_store::{Database, EventWriter};
 
 use crate::error::{RuntimeError, RuntimeResult};
 use crate::extensions::ExtensionHost;
 use crate::policy_files::PolicyDirectories;
 
-/// Where each opened root is on the host, by its identity: what a kernel,
-/// a local server or an executable skill is launched over. Shared by every
-/// launcher of one host.
+/// Where each opened root is on the host, by its identity, and what its
+/// policy files classify as protected: what a kernel, a local server or an
+/// executable skill is launched over. Shared by every launcher of one host.
 #[derive(Debug, Clone, Default)]
 pub struct RootDirectories {
-    paths: Arc<RwLock<HashMap<WorkspaceId, PathBuf>>>,
+    paths: Arc<RwLock<HashMap<WorkspaceId, (PathBuf, ClassifiedPaths)>>>,
 }
 
 impl RootDirectories {
@@ -48,15 +57,15 @@ impl RootDirectories {
     #[must_use]
     pub fn single(workspace_id: WorkspaceId, path: PathBuf) -> Self {
         let directories = Self::default();
-        directories.insert(workspace_id, path);
+        directories.insert(workspace_id, path, ClassifiedPaths::none());
         directories
     }
 
-    fn insert(&self, workspace_id: WorkspaceId, path: PathBuf) {
+    fn insert(&self, workspace_id: WorkspaceId, path: PathBuf, classified: ClassifiedPaths) {
         self.paths
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(workspace_id, path);
+            .insert(workspace_id, (path, classified));
     }
 
     /// Where `workspace_id`'s root is, if this host has opened it.
@@ -66,8 +75,89 @@ impl RootDirectories {
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(&workspace_id)
-            .cloned()
+            .map(|(path, _)| path.clone())
     }
+
+    /// What `workspace_id`'s root's policy files classify as protected:
+    /// none for a root this host has not opened.
+    #[must_use]
+    pub fn classified(&self, workspace_id: WorkspaceId) -> ClassifiedPaths {
+        self.paths
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&workspace_id)
+            .map(|(_, classified)| classified.clone())
+            .unwrap_or_default()
+    }
+}
+
+impl oath_execution::protected::Classifications for RootDirectories {
+    fn classified(&self, root: WorkspaceId) -> ClassifiedPaths {
+        Self::classified(self, root)
+    }
+}
+
+/// The home and the host's own directories, as `config` names them: its data
+/// and state directories, the policy and extension directories it reads, the
+/// system's and the person's configuration directories and the runtime
+/// directory a daemon's socket is in, wherever this host was told they are, and
+/// the paths its host reserved besides. The home is the reserved set's own.
+#[must_use]
+pub fn reserved_for(config: &crate::config::RuntimeConfig) -> ReservedDirectories {
+    let mut host: Vec<(PathBuf, String)> = Vec::new();
+    let mut add = |path: Option<PathBuf>, what: &str| {
+        if let Some(path) = path {
+            host.push((path, what.to_owned()));
+        }
+    };
+    add(config.python_data_dir.clone(), "the host's data directory");
+    add(
+        config.state_dir.clone(),
+        "the directory the host keeps its workspace views in",
+    );
+    add(
+        config.policy_directories.system.clone(),
+        "the system's policy directory",
+    );
+    add(
+        config.policy_directories.user.clone(),
+        "the person's policy directory",
+    );
+    add(
+        config.extension_directories.system.clone(),
+        "the system's extension directory",
+    );
+    add(
+        config.extension_directories.user.clone(),
+        "the person's extension directory",
+    );
+    // The configuration directories themselves, where the host reads them
+    // whether or not this runtime was told to: a policy file, a profile or
+    // a credential binding there speaks with a person's authority.
+    add(
+        Some(PathBuf::from("/etc/oath")),
+        "the system's configuration directory",
+    );
+    let config_home = std::env::var_os("XDG_CONFIG_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .filter(|v| !v.is_empty())
+                .map(|home| PathBuf::from(home).join(".config"))
+        });
+    add(
+        config_home.map(|dir| dir.join("oath")),
+        "the person's configuration directory",
+    );
+    add(
+        std::env::var_os("XDG_RUNTIME_DIR")
+            .filter(|v| !v.is_empty())
+            .map(|dir| PathBuf::from(dir).join("oath")),
+        "the host's runtime directory",
+    );
+    host.extend(config.reserved_paths.iter().cloned());
+    ReservedDirectories::new(host)
 }
 
 /// A root this host has opened.
@@ -80,6 +170,9 @@ pub struct OpenedRoot {
     /// The host's extensions as a session in it meets them: the system's and
     /// the person's, and its project's.
     pub extensions: Option<ExtensionHost>,
+    /// The paths its policy files classify as protected, at every layer,
+    /// replaced when they are read again.
+    pub classified: ClassifiedPaths,
 }
 
 /// What opening a root read, for the person running the host.
@@ -100,10 +193,10 @@ pub struct WorkspaceRoots {
     policy: PolicyDirectories,
     /// The host's extensions, unscoped; each root's are scoped from them.
     extensions: Option<ExtensionHost>,
-    /// The host's data and configuration, which no root but the host's own
-    /// may hold or lie within.
-    reserved: Vec<PathBuf>,
-    /// The host's own root, which is never refused for its place.
+    /// The home and the host's own directories, which no root may be or
+    /// hold, and no root may lie within but the home.
+    reserved: ReservedDirectories,
+    /// The host's own root.
     default: PathBuf,
     opened: Mutex<HashMap<WorkspaceId, Arc<OpenedRoot>>>,
     directories: RootDirectories,
@@ -119,7 +212,7 @@ pub struct WorkspaceRoots {
 impl WorkspaceRoots {
     /// Roots opened over `db`, reading `policy`'s files and finding
     /// `extensions`' for each; `default` is the host's own, and `reserved`
-    /// the directories that hold the host's data and configuration.
+    /// the home and the host's own directories.
     pub(crate) fn new(
         db: Arc<Database>,
         writer: Arc<EventWriter>,
@@ -127,7 +220,7 @@ impl WorkspaceRoots {
         policy: PolicyDirectories,
         extensions: Option<ExtensionHost>,
         default: PathBuf,
-        reserved: Vec<PathBuf>,
+        reserved: ReservedDirectories,
     ) -> Self {
         Self {
             db,
@@ -135,10 +228,7 @@ impl WorkspaceRoots {
             clock,
             policy,
             extensions,
-            reserved: reserved
-                .into_iter()
-                .map(|dir| std::fs::canonicalize(&dir).unwrap_or(dir))
-                .collect(),
+            reserved,
             default: std::fs::canonicalize(&default).unwrap_or(default),
             opened: Mutex::new(HashMap::new()),
             directories: RootDirectories::default(),
@@ -232,6 +322,30 @@ impl WorkspaceRoots {
         &self.default
     }
 
+    /// The home and the host's own directories, which no root may be or
+    /// hold.
+    #[must_use]
+    pub fn reserved(&self) -> &ReservedDirectories {
+        &self.reserved
+    }
+
+    /// Why no session may work in `dir`, for its place, if none may: what a
+    /// host started there says, and what opening it refuses with. It names
+    /// the folder, what it is or holds or lies within, and where a session
+    /// may be started instead.
+    #[must_use]
+    pub fn refusal(&self, dir: &Path) -> Option<String> {
+        let canonical = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+        self.reserved.check_root(&canonical).err().map(|refused| {
+            format!(
+                "a session cannot work in this folder: {refused}. No session works in the home \
+                 folder or a folder that holds it, nor in, above or within a directory the host \
+                 keeps. Start one in a project's folder instead: run oath there, name the folder \
+                 with --workspace, or open it in an editor"
+            )
+        })
+    }
+
     /// Open the root at `dir`, recording it if no session has, finding its
     /// project's extensions and reading its policy files the first time
     /// this host opens it. `by` names who opens it, when anyone can be
@@ -249,17 +363,9 @@ impl WorkspaceRoots {
     ) -> RuntimeResult<(Arc<OpenedRoot>, Notices)> {
         let canonical = std::fs::canonicalize(dir)
             .map_err(|_| RuntimeError::Refused(format!("{} is not a directory", dir.display())))?;
-        if canonical != self.default
-            && self
-                .reserved
-                .iter()
-                .any(|dir| canonical.starts_with(dir) || dir.starts_with(&canonical))
-        {
-            return Err(RuntimeError::Refused(
-                "a session cannot work in a folder that holds the host's data or configuration, \
-                 or within one"
-                    .to_owned(),
-            ));
+        // Every folder, the host's own included.
+        if let Some(refusal) = self.refusal(&canonical) {
+            return Err(RuntimeError::Refused(refusal));
         }
         // One at a time, so two sessions opening one folder read its files
         // once.
@@ -279,8 +385,11 @@ impl WorkspaceRoots {
         }
         let (root, notices) = self.load(workspace)?;
         let root = Arc::new(root);
-        self.directories
-            .insert(root.workspace.id, root.root.path().to_path_buf());
+        self.directories.insert(
+            root.workspace.id,
+            root.root.path().to_path_buf(),
+            root.classified.clone(),
+        );
         opened.insert(root.workspace.id, Arc::clone(&root));
         Ok((root, notices))
     }
@@ -343,7 +452,7 @@ impl WorkspaceRoots {
             return Ok(false);
         };
         drop(opened);
-        let notices = self.read(&root.workspace, root.extensions.as_ref())?;
+        let notices = self.read(&root.workspace, root.extensions.as_ref(), &root.classified)?;
         for notice in notices.policy.iter().chain(&notices.extensions) {
             tracing::warn!(%notice, "a workspace's configuration was not wholly read");
         }
@@ -359,22 +468,26 @@ impl WorkspaceRoots {
             .extensions
             .as_ref()
             .map(|host| host.for_root(workspace.id));
-        let notices = self.read(&workspace, extensions.as_ref())?;
+        let classified = ClassifiedPaths::none();
+        let notices = self.read(&workspace, extensions.as_ref(), &classified)?;
         Ok((
             OpenedRoot {
                 workspace,
                 root,
                 extensions,
+                classified,
             },
             notices,
         ))
     }
 
-    /// Find `workspace`'s extensions, then read its policy files.
+    /// Find `workspace`'s extensions, then read its policy files, and with
+    /// them the paths they classify as protected, into `classified`.
     fn read(
         &self,
         workspace: &Workspace,
         extensions: Option<&ExtensionHost>,
+        classified: &ClassifiedPaths,
     ) -> RuntimeResult<Notices> {
         self.read_profiles(workspace)?;
         let mut notices = Notices::default();
@@ -384,15 +497,16 @@ impl WorkspaceRoots {
             notices.extensions = extensions.reload(project.as_ref())?;
         }
         if self.policy != PolicyDirectories::none() {
-            notices.policy = crate::policy_files::load(
+            let report = crate::policy_files::load(
                 &self.db,
                 &self.writer,
                 self.clock.as_ref(),
                 workspace,
                 &self.policy,
                 extensions,
-            )?
-            .warnings;
+            )?;
+            notices.policy = report.warnings;
+            classified.replace(report.protected_paths);
         }
         Ok(notices)
     }

@@ -51,6 +51,12 @@ pub(crate) fn root_scope(db: &Database, resource: &ResourceScope) -> StoreResult
         ResourceScope::Workspace { workspace_id } => ResourceScope::Workspace {
             workspace_id: root_workspace(db, *workspace_id)?,
         },
+        // A path in a view is the same path in the root it was made from,
+        // so a rule scoped to the root speaks for it.
+        ResourceScope::WorkspacePath { workspace_id, path } => ResourceScope::WorkspacePath {
+            workspace_id: root_workspace(db, *workspace_id)?,
+            path: path.clone(),
+        },
         other => other.clone(),
     })
 }
@@ -152,6 +158,9 @@ pub(crate) fn describe_resource(resource: &ResourceScope) -> String {
     match resource {
         ResourceScope::Workspace { workspace_id } => format!("workspace {workspace_id}"),
         ResourceScope::Task { task_id } => format!("task {task_id}"),
+        ResourceScope::WorkspacePath { workspace_id, path } => {
+            format!("{path} in workspace {workspace_id}")
+        }
         ResourceScope::Nothing => "nothing".to_owned(),
         other => format!("{other:?}"),
     }

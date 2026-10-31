@@ -36,7 +36,9 @@ use crate::inference::{
 use crate::kernel::{KernelEndReason, KernelSnapshot, PythonKernel, SkippedVariable};
 use crate::operation::{OperationResolution, OperationStatus, RecoveryStrategy};
 use crate::process::{CommandLine, LimitReached, ProcessLifecycleClass, ProcessStatus};
-use crate::sandbox::{ProtectedPathKind, SandboxBackendKind, SandboxDenialReason, SyscallFilter};
+use crate::sandbox::{
+    ProtectedPathKind, QuarantineOutcome, SandboxBackendKind, SandboxDenialReason, SyscallFilter,
+};
 use crate::session::{LoopOutcome, TurnStatus};
 use crate::task::{TaskStateField, TaskStatus};
 use crate::time::Timestamp;
@@ -1992,6 +1994,8 @@ pub struct ProtectedPathFound {
     pub path: String,
     /// What made it protected.
     pub kind: ProtectedPathKind,
+    /// What the host did with it.
+    pub outcome: QuarantineOutcome,
 }
 
 impl ProtectedPathAttempt {
@@ -4258,6 +4262,7 @@ mod tests {
                 &[ProtectedPathFound {
                     path: "vendor/lib/.git".into(),
                     kind: ProtectedPathKind::Git,
+                    outcome: QuarantineOutcome::Moved,
                 }],
             )),
             DomainEvent::EgressDenied(EgressDenied {

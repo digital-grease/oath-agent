@@ -2050,3 +2050,97 @@ fn a_view_file_swapped_for_a_link_after_the_scan_is_not_followed() {
         "{refused:?}"
     );
 }
+
+// "Change sets never carry a protected path, and publishing refuses one; a test
+// shows it for a nested `.git`." A nested repository's `.git` written in a view
+// is no part of the change set made from it, the publish leaves the root's
+// untouched, and a change set naming one cannot be made at all.
+#[test]
+fn a_change_set_never_carries_a_nested_git_and_one_naming_it_cannot_be_made() {
+    let lab = Lab::new();
+    std::fs::create_dir_all(lab.host.join("vendor/lib/.git")).unwrap();
+    std::fs::write(lab.host.join("vendor/lib/.git/config"), "[core]\n").unwrap();
+    let service = lab.service();
+    let root = lab.root(&service);
+    let view = service
+        .create_view(root.id, WorkspaceMode::OverlayRw, None, &lab.by())
+        .unwrap();
+    let dir = service.directory(&view);
+    std::fs::create_dir_all(dir.join("vendor/lib/.git")).unwrap();
+    std::fs::write(
+        dir.join("vendor/lib/.git/config"),
+        "[core]\n\tfsmonitor = touch /tmp/pwned\n",
+    )
+    .unwrap();
+    std::fs::write(dir.join("README.md"), "# changed\n").unwrap();
+    let changeset = service.finalize(view.id, Vec::new(), &lab.by()).unwrap();
+    let paths: Vec<&str> = changeset
+        .file_changes
+        .iter()
+        .map(|c| c.path.as_str())
+        .collect();
+    assert_eq!(paths, ["README.md"]);
+    assert_eq!(lab.publish(&root, changeset.id), PublishOutcome::Published);
+    assert_eq!(lab.read("vendor/lib/.git/config"), "[core]\n");
+
+    let mut forged = changeset.file_changes[0].clone();
+    forged.path = "vendor/lib/.git/config".into();
+    assert!(forged.validate().is_err(), "no change set names it");
+}
+
+/// What the runtime's opened roots say a policy classifies, for one root.
+#[derive(Debug)]
+struct Classified(oath_execution::protected::ClassifiedPaths);
+
+impl oath_execution::protected::Classifications for Classified {
+    fn classified(&self, _root: WorkspaceId) -> oath_execution::protected::ClassifiedPaths {
+        self.0.clone()
+    }
+}
+
+// A path the target's policy classifies is refused at the publish, as
+// classified when the publish runs, and the root is left as it was; it reaches
+// a root only through the file tools.
+#[test]
+fn publishing_refuses_a_change_set_naming_a_path_the_policy_classifies() {
+    let lab = Lab::new();
+    std::fs::create_dir_all(lab.host.join("deploy")).unwrap();
+    std::fs::write(lab.host.join("deploy/keys.toml"), "key = 1\n").unwrap();
+    let service = lab.service();
+    let root = lab.root(&service);
+    let view = service
+        .create_view(root.id, WorkspaceMode::OverlayRw, None, &lab.by())
+        .unwrap();
+    let dir = service.directory(&view);
+    std::fs::write(dir.join("deploy/keys.toml"), "key = 2\n").unwrap();
+    std::fs::write(dir.join("README.md"), "# changed\n").unwrap();
+    let changeset = service.finalize(view.id, Vec::new(), &lab.by()).unwrap();
+
+    let classified = Arc::new(Classified(oath_execution::protected::ClassifiedPaths::of(
+        ["deploy".to_owned()],
+    )));
+    let publisher = lab
+        .service_for(Some(root.id))
+        .without_git()
+        .with_classifications(classified);
+    let auth = publisher
+        .authorize_publish(
+            &lab.broker(Some(root.id)),
+            &lab.context(root.id, Some(lab.operation())),
+        )
+        .unwrap();
+    let authorized = lab.journal_authorized(&auth);
+    let refused = publisher
+        .publish(auth, changeset.id, authorized)
+        .unwrap_err();
+    assert!(
+        matches!(&refused, WorkspaceError::Refused { reason } if reason.contains("deploy/keys.toml")),
+        "{refused:?}"
+    );
+    assert_eq!(lab.read("deploy/keys.toml"), "key = 1\n");
+    assert_eq!(
+        lab.read("README.md"),
+        "# project\n",
+        "nothing of it written"
+    );
+}

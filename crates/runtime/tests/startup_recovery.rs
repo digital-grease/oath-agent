@@ -85,7 +85,9 @@ impl Lab {
         )
         .granting(tool_capabilities())
         .unwrap()
-        .with_state_dir(self.dir.path());
+        // Beside the workspace, never above it: no session works within
+        // the directory the host keeps its views.
+        .with_state_dir(self.dir.path().join("state"));
         InProcessSessionRuntime::new(
             Arc::clone(&self.db),
             Arc::clone(&self.writer),

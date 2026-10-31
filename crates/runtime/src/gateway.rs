@@ -523,6 +523,11 @@ impl McpGateway {
                 // A local server's launch is no operation's effect: each
                 // call is marked when its request is written.
                 dispatch: None,
+                // Its root's classified paths bound read-only, no grant of
+                // the agent's asked: a server writes none.
+                protection: oath_execution::protected::Protection::classified(
+                    launcher.roots.classified(context.workspace_id),
+                ),
             })
             .await?;
         let control = Arc::clone(&channelled.control);

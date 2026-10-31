@@ -4612,7 +4612,78 @@ impl TurnRunner<'_> {
             .interruption_notice(task)?
             .into_iter()
             .chain(self.fork_notice(handle, turn_id)?)
+            .chain(self.protected_notice(handle, turn_id)?)
             .collect())
+    }
+
+    /// The notice a root turn begins with when its session's processes
+    /// created protected paths the host set aside since its previous root
+    /// turn began, other than a completed `exec`'s, whose result told it: what
+    /// a background process, a kernel, a local server or a skill made, found at
+    /// its end or at a root turn's end. Read from the ledger, so it is the same
+    /// in every compilation of the turn. `None` for a child's turn and when
+    /// there were none.
+    fn protected_notice(
+        &self,
+        handle: &SessionHandle,
+        turn_id: TurnId,
+    ) -> RuntimeResult<Option<FragmentSource>> {
+        if handle.agent_id != handle.root_agent_id {
+            return Ok(None);
+        }
+        let events = self
+            .events
+            .read(&EventQuery::for_session(handle.session_id))?;
+        let started = |event: &EventEnvelope| {
+            event.agent_id == Some(handle.root_agent_id)
+                && matches!(event.payload, DomainEvent::TurnStarted(_))
+        };
+        let Some(this) = events.iter().position(
+            |event| matches!(&event.payload, DomainEvent::TurnStarted(t) if t.turn_id == turn_id),
+        ) else {
+            return Ok(None);
+        };
+        let Some(previous) = events[..this].iter().rposition(started) else {
+            return Ok(None);
+        };
+        let reader = self.writer.database().reader()?;
+        let mut lines = Vec::new();
+        for event in &events[previous..this] {
+            let DomainEvent::ProtectedPathAttempt(attempt) = &event.payload else {
+                continue;
+            };
+            // A completed `exec`'s result told the agent already; one that
+            // timed out or was cancelled returned no result to tell it in.
+            if let Some(operation_id) = attempt.operation_id
+                && oath_store::repository::operation::get(&reader, operation_id)?.is_some_and(
+                    |operation| {
+                        // The tool's name, from a model's call and from
+                        // the SDK's `proc.run` alike.
+                        operation.kind == "exec"
+                            && operation.status == oath_core::operation::OperationStatus::Completed
+                    },
+                )
+            {
+                continue;
+            }
+            if let Some(notice) = oath_execution::protected::notice(&attempt.paths) {
+                lines.push(format!("Process {}: {notice}", attempt.process_id));
+            }
+        }
+        if lines.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(
+            FragmentSource::full(
+                oath_core::context::FragmentKind::TaskState,
+                oath_core::context::SemanticRole::TaskState,
+                oath_core::context::ContextAuthority::ActiveTaskState,
+                oath_core::context::ContextPriority::Anchors,
+                format!("session:{}/protected-paths/{turn_id}", handle.session_id),
+                lines.join("\n"),
+            )
+            .stable(),
+        ))
     }
 
     fn interruption_notice(&self, task: &Task) -> RuntimeResult<Option<FragmentSource>> {

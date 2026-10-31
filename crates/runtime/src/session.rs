@@ -735,6 +735,9 @@ pub struct InProcessSessionRuntime {
     workspaces: Option<Arc<oath_execution::isolation::WorkspaceService>>,
     config: RuntimeConfig,
     policy_warnings: Vec<String>,
+    /// Why no session may work in the host's own folder, when none may: what a
+    /// host started there says.
+    default_refusal: Option<String>,
     /// The host's skills and integrations, when it reads any, as a session in
     /// the host's own root meets them.
     extensions: Option<crate::extensions::ExtensionHost>,
@@ -1038,6 +1041,9 @@ impl InProcessSessionRuntime {
         // still followed with it.
         self.end_remote_of_ended_turns(session_id).await?;
         self.curate_after_turn(session_id, &after).await;
+        // What its processes still running created in their writable
+        // workspaces, now the person may act on the folder.
+        self.check_protected_paths(session_id).await;
         // A root turn's end, waiting or ended, is a quiescent point once
         // nothing of the session runs.
         self.checkpoint_quiescent(session_id);
@@ -1164,8 +1170,9 @@ impl InProcessSessionRuntime {
         root: WorkspaceRoot,
         delegates: bool,
         extensions: Option<&crate::extensions::ExtensionHost>,
+        classified: oath_execution::protected::ClassifiedPaths,
     ) -> ToolCatalog {
-        self.catalog_with(root, delegates, None, extensions)
+        self.catalog_with(root, delegates, None, extensions, classified)
     }
 
     /// A catalogue rooted at `root`, over `view` when it is a child's, its
@@ -1176,6 +1183,7 @@ impl InProcessSessionRuntime {
         delegates: bool,
         view: Option<&oath_core::workspace::Workspace>,
         extensions: Option<&crate::extensions::ExtensionHost>,
+        classified: oath_execution::protected::ClassifiedPaths,
     ) -> ToolCatalog {
         let ephemeral =
             view.is_some_and(|v| v.mode == oath_core::workspace::WorkspaceMode::Ephemeral);
@@ -1186,9 +1194,14 @@ impl InProcessSessionRuntime {
             Vec::new(),
             SupportedCapabilities::this_build(),
         ));
+        // The paths its root's policy files classify as protected, which its
+        // file tools write only under `workspace.protected_path_write` and
+        // its processes' sandboxes bind read-only.
         let mut filesystem =
-            LocalFilesystem::new(root.clone(), broker.clone(), Arc::clone(&self.artifacts));
-        let mut process = LocalProcess::new(root, broker.clone(), Arc::clone(&self.supervisor));
+            LocalFilesystem::new(root.clone(), broker.clone(), Arc::clone(&self.artifacts))
+                .with_classified(classified.clone());
+        let mut process = LocalProcess::new(root, broker.clone(), Arc::clone(&self.supervisor))
+            .with_classified(classified);
         if let Some(view) = view {
             filesystem = filesystem.in_view(view.id);
             process = process.in_view(view.id, ephemeral);
@@ -1279,8 +1292,9 @@ impl InProcessSessionRuntime {
         &self,
         root: WorkspaceRoot,
         view: &oath_core::workspace::Workspace,
+        classified: oath_execution::protected::ClassifiedPaths,
     ) -> ToolCatalog {
-        self.catalog_with(root, false, Some(view), None)
+        self.catalog_with(root, false, Some(view), None, classified)
     }
 
     /// Native memory, unless a lab switched it off. Working memory is not
@@ -1380,7 +1394,13 @@ impl InProcessSessionRuntime {
                 trigger_event,
             },
             catalog: {
-                let catalog = self.catalog_in_view(root, &view).for_child(view.mode);
+                let catalog = self
+                    .catalog_in_view(
+                        root,
+                        &view,
+                        self.roots.directories().classified(identity.workspace_id),
+                    )
+                    .for_child(view.mode);
                 if view.mode == oath_core::workspace::WorkspaceMode::OverlayRw {
                     catalog.with_overlay(Arc::clone(workspaces), view.id)
                 } else {
@@ -2603,6 +2623,35 @@ pub(crate) fn build_embedder(
     })
 }
 
+/// The host's process supervisor over `backend`: refusing a workspace
+/// binding that is or holds a reserved directory, and quarantining the
+/// protected paths a process creates in the host's data directory, or, for
+/// a runtime that keeps none, renaming each in place.
+fn supervisor_over(
+    backend: Arc<dyn SandboxBackend>,
+    writer: &Arc<EventWriter>,
+    clock: &Arc<dyn Clock>,
+    artifacts: &Arc<dyn ArtifactStore>,
+    config: &RuntimeConfig,
+    reserved: &oath_execution::reserved::ReservedDirectories,
+) -> ProcessSupervisor {
+    let quarantine = config
+        .python_data_dir
+        .as_ref()
+        .or(config.state_dir.as_ref())
+        .map_or_else(oath_execution::protected::Quarantine::none, |dir| {
+            oath_execution::protected::Quarantine::in_data_dir(dir)
+        });
+    ProcessSupervisor::new(
+        backend,
+        Arc::clone(writer),
+        Arc::clone(clock),
+        Arc::clone(artifacts),
+    )
+    .with_reserved(reserved.clone())
+    .with_quarantine(quarantine)
+}
+
 impl InProcessSessionRuntime {
     /// Build a runtime over an open database and artifact store.
     ///
@@ -2691,20 +2740,9 @@ impl InProcessSessionRuntime {
             }
             extensions = Some(host);
         }
-        // No folder but the host's own may hold its data or configuration,
-        // or its client socket.
-        let reserved = [
-            config.python_data_dir.clone(),
-            config.state_dir.clone(),
-            config.policy_directories.system.clone(),
-            config.policy_directories.user.clone(),
-            config.extension_directories.system.clone(),
-            config.extension_directories.user.clone(),
-        ]
-        .into_iter()
-        .flatten()
-        .chain(config.reserved_paths.iter().cloned())
-        .collect();
+        // No folder, the host's own included, may be or hold the home or the
+        // host's own directories, or lie within one of the host's.
+        let reserved = crate::roots::reserved_for(&config);
         // A lab's variant's profiles are checked before anything is built,
         // so a variant that cannot be honoured refuses the runtime.
         crate::profiles::Profiles::builtins()
@@ -2730,7 +2768,14 @@ impl InProcessSessionRuntime {
         // root does both.
         let mut policy_warnings = Vec::new();
         let mut extension_notices = Vec::new();
-        if reads_policy || reads_extensions {
+        // A host started in a folder no session may work in still runs its
+        // commands: it opens no root there, and a session asked for there is
+        // refused, saying where to start one.
+        let default_refusal = roots.refusal(&config.workspace_root);
+        if let Some(refusal) = &default_refusal {
+            tracing::warn!("{refusal}");
+        }
+        if (reads_policy || reads_extensions) && default_refusal.is_none() {
             let (root, notices) = roots.open(&config.workspace_root, None)?;
             policy_warnings = notices.policy;
             extension_notices = notices.extensions;
@@ -2786,11 +2831,13 @@ impl InProcessSessionRuntime {
         // Bubblewrap, found in a system directory. A host without it still
         // builds a runtime; every process it is asked to run is then refused
         // as `sandbox.denied` rather than run unconfined.
-        let supervisor = Arc::new(ProcessSupervisor::new(
+        let supervisor = Arc::new(supervisor_over(
             Arc::new(BubblewrapBackend::locate()),
-            Arc::clone(&writer),
-            Arc::clone(&clock),
-            Arc::clone(&artifacts),
+            &writer,
+            &clock,
+            &artifacts,
+            &config,
+            roots.reserved(),
         ));
         let mut memory = crate::memory::MemoryHost::new(
             Arc::clone(&db),
@@ -2816,6 +2863,9 @@ impl InProcessSessionRuntime {
                     Arc::clone(&clock),
                     dir,
                 )
+                // No change set publishes a path its root classifies as
+                // protected.
+                .map(|service| service.with_classifications(Arc::new(roots.directories())))
                 .map(Arc::new)
                 .map_err(oath_execution::isolation::WorkspaceError::from)
             })
@@ -2834,6 +2884,7 @@ impl InProcessSessionRuntime {
             workspaces,
             config,
             policy_warnings,
+            default_refusal,
             extensions,
             extension_notices,
             running_children: RunningChildren::default(),
@@ -2869,6 +2920,19 @@ impl InProcessSessionRuntime {
             name,
         )
         .await
+    }
+
+    /// Walk again the writable workspace of each of the session's processes
+    /// still running, quarantining what each created without authority and
+    /// recording it: a root turn of the session has ended, the first point
+    /// at which its person may act on the folder (**Provisional**). A held
+    /// process's report tells its agent, and the session's next root turn
+    /// begins with a notice of all of them.
+    async fn check_protected_paths(&self, session_id: SessionId) {
+        for (process_id, found) in self.supervisor.check_protected_paths(session_id).await {
+            tracing::info!(%session_id, %process_id, count = found.len(),
+                "a running process's protected paths were set aside");
+        }
     }
 
     /// After a turn, let the model curator decide what the turn proposed,
@@ -3018,6 +3082,16 @@ impl InProcessSessionRuntime {
         &self.policy_warnings
     }
 
+    /// Why no session may work in the folder this host was started in, if
+    /// none may: it is or holds the home or one of the host's own
+    /// directories, or lies within one of the host's. Such a host still runs
+    /// its commands; a host serving a person says this, and where to start a
+    /// session, when it starts.
+    #[must_use]
+    pub fn default_folder_refusal(&self) -> Option<&str> {
+        self.default_refusal.as_deref()
+    }
+
     /// A host for runtime plugins, launching through this runtime's
     /// supervisor from what is installed in its data directory, when it has
     /// one. Only the daemon builds one and runs it: an embedded command does
@@ -3108,11 +3182,13 @@ impl InProcessSessionRuntime {
     /// need to see what happens when the sandbox cannot be built.
     #[must_use]
     pub fn with_sandbox_backend(mut self, backend: Arc<dyn SandboxBackend>) -> Self {
-        self.supervisor = Arc::new(ProcessSupervisor::new(
+        self.supervisor = Arc::new(supervisor_over(
             backend,
-            Arc::clone(&self.writer),
-            Arc::clone(&self.clock),
-            Arc::clone(&self.artifacts),
+            &self.writer,
+            &self.clock,
+            &self.artifacts,
+            &self.config,
+            self.roots.reserved(),
         ));
         // Built before any session ran, so no kernel or server is lost by
         // this.
@@ -3672,7 +3748,12 @@ impl InProcessSessionRuntime {
             .extensions
             .as_ref()
             .map(|extensions| extensions.for_session(identity.session_id));
-        let catalog = self.catalog_rooted(root.root.clone(), true, extensions.as_ref());
+        let catalog = self.catalog_rooted(
+            root.root.clone(),
+            true,
+            extensions.as_ref(),
+            root.classified.clone(),
+        );
         // The root agent alone meets the host's extensions in this milestone.
         Ok(match &extensions {
             Some(extensions) => catalog.with_extensions(
@@ -3807,6 +3888,8 @@ impl SessionRuntime for InProcessSessionRuntime {
         self.curate_after_turn(session_id, &after).await;
         match outcome {
             Some(outcome) => {
+                // Its processes' protected paths, at the root turn's end.
+                self.check_protected_paths(session_id).await;
                 // The root's turn moved and stopped again: a quiescent point
                 // once nothing of the session runs.
                 self.checkpoint_quiescent(session_id);
@@ -3914,6 +3997,7 @@ impl SessionRuntime for InProcessSessionRuntime {
             return Ok(None);
         };
         let ended = self.end_waiting_turn(&identity, &turn)?;
+        self.check_protected_paths(session_id).await;
         // The root's turn has ended.
         self.checkpoint_quiescent(session_id);
         Ok(Some(ended))

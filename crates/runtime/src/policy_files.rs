@@ -129,6 +129,10 @@ pub struct PolicyLoadReport {
     /// Unknown keys, each naming its file and line. A host shows them to the
     /// person running it, not only to its log.
     pub warnings: Vec<String>,
+    /// The globs every file read names as `protected_paths`, at every layer,
+    /// a project's whether or not its root is trusted, since a protected
+    /// path only restricts.
+    pub protected_paths: Vec<String>,
 }
 
 /// One directory to read, and how its rules speak.
@@ -240,6 +244,7 @@ pub fn load(
                 clock,
                 &integration,
                 &mut report.warnings,
+                &mut report.protected_paths,
             )?);
         }
     }
@@ -395,7 +400,9 @@ fn policy_files(source: &Source) -> RuntimeResult<Vec<PathBuf>> {
     Ok(files)
 }
 
-/// The rules in one file.
+/// The rules in one file, and the paths it classifies as protected, added to
+/// `protected`.
+#[allow(clippy::too_many_arguments)]
 fn parse_file(
     path: &Path,
     source: &Source,
@@ -403,6 +410,7 @@ fn parse_file(
     clock: &dyn Clock,
     integration: &dyn Fn(&str, bool) -> RuntimeResult<Option<oath_core::ids::ExtensionId>>,
     warnings: &mut Vec<String>,
+    protected: &mut Vec<String>,
 ) -> RuntimeResult<Vec<PolicyRule>> {
     let shown = shown(&path.display().to_string());
     let fail = |line: Option<usize>, reason: &str| {
@@ -433,7 +441,7 @@ fn parse_file(
         .to_owned();
 
     for key in table.keys() {
-        if key != "schema_version" && key != "rule" {
+        if !matches!(key.as_str(), "schema_version" | "rule" | "protected_paths") {
             warnings.push(format!(
                 "policy file {shown}: unknown key `{}` ignored",
                 self::shown(key)
@@ -444,6 +452,34 @@ fn parse_file(
         Some(toml::Value::Integer(SCHEMA_VERSION)) => {}
         Some(_) => return Err(fail(None, "an unknown schema_version")),
         None => return Err(fail(None, "no schema_version")),
+    }
+    // The paths it classifies as protected: each a glob relative to the root,
+    // as `inspect.search`'s are. A malformed one refuses the file, since one
+    // dropped would leave a path writable that the file meant to protect.
+    if let Some(globs) = table.get("protected_paths") {
+        let globs = globs
+            .as_array()
+            .ok_or_else(|| fail(None, "`protected_paths` must be an array of strings"))?;
+        if globs.len() > oath_execution::protected::MAX_CLASSIFIED_GLOBS {
+            return Err(fail(
+                None,
+                &format!(
+                    "`protected_paths` names more than {} paths",
+                    oath_execution::protected::MAX_CLASSIFIED_GLOBS
+                ),
+            ));
+        }
+        for (index, glob) in globs.iter().enumerate() {
+            let glob = glob.as_str().ok_or_else(|| {
+                fail(
+                    None,
+                    &format!("protected path {} must be a string", index + 1),
+                )
+            })?;
+            oath_execution::protected::check_glob(glob)
+                .map_err(|why| fail(None, &format!("protected path {}: {why}", index + 1)))?;
+            protected.push(glob.to_owned());
+        }
     }
     let Some(rules) = table.get("rule") else {
         return Ok(Vec::new());

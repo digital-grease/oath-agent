@@ -102,6 +102,7 @@ impl Lab {
                 python_runtime: Some(runtime.dir.clone()),
                 extensions: Vec::new(),
                 dispatch: None,
+                protection: Default::default(),
             })
             .await
             .unwrap();

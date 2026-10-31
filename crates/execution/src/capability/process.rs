@@ -104,6 +104,10 @@ pub struct ExecOutcome {
     pub stdout: ResultPayload,
     /// Standard error, likewise.
     pub stderr: ResultPayload,
+    /// The protected paths it created that the host set aside when it ended,
+    /// which `summary` tells too. Left out when there were none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub protected_paths: Vec<oath_core::event::ProtectedPathFound>,
 }
 
 impl ExecOutcome {
@@ -430,6 +434,10 @@ pub struct LocalProcess {
     ephemeral: bool,
     /// The extensions' directories its processes see, when any may.
     mounts: Option<Arc<dyn ProcessMounts>>,
+    /// The paths its root's policy files classify as protected, bound
+    /// read-only over a writable workspace unless its agent holds standing
+    /// authority to write them.
+    classified: crate::protected::ClassifiedPaths,
 }
 
 impl LocalProcess {
@@ -447,7 +455,24 @@ impl LocalProcess {
             view: None,
             ephemeral: false,
             mounts: None,
+            classified: crate::protected::ClassifiedPaths::none(),
         }
+    }
+
+    /// The same capability, its processes' writable workspaces protecting
+    /// the paths `classified` names as well as the fixed two.
+    #[must_use]
+    pub fn with_classified(mut self, classified: crate::protected::ClassifiedPaths) -> Self {
+        self.classified = classified;
+        self
+    }
+
+    /// What its processes' writable workspaces protect: the fixed two, the
+    /// classified paths, and those its agent's standing grants leave
+    /// writable.
+    fn protection(&self) -> crate::protected::Protection {
+        crate::protected::Protection::classified(self.classified.clone())
+            .granting(Arc::clone(&self.broker))
     }
 
     /// The same capability, its processes seeing what `mounts` says as well
@@ -574,6 +599,7 @@ impl ProcessCapability for LocalProcess {
                 python_runtime: None,
                 extensions,
                 dispatch: Some(mark),
+                protection: self.protection(),
             })
             .await?;
         Ok(StartOutcome {
@@ -759,6 +785,7 @@ impl ProcessCapability for LocalProcess {
                 python_runtime: None,
                 extensions,
                 dispatch: Some(mark),
+                protection: self.protection(),
             })
             .await?;
         if supervised.stopped == Some(crate::supervisor::Stopped::Cancelled) {
@@ -780,6 +807,11 @@ impl ProcessCapability for LocalProcess {
         let (out_total, err_total) = supervised.produced;
         let truncated = out_total > out.len() as u64 || err_total > err.len() as u64;
         let mut summary = summarize(program, supervised.exit_code, out, err);
+        // What it created that the host set aside, told in its result.
+        if let Some(notice) = crate::protected::notice(&supervised.protected_paths) {
+            summary.push('\n');
+            summary.push_str(&notice);
+        }
         if truncated {
             summary.push_str(&format!(
                 "\n(output truncated: {out_total} bytes stdout and {err_total} bytes stderr \
@@ -795,6 +827,7 @@ impl ProcessCapability for LocalProcess {
             summary,
             stdout: supervised.stdout,
             stderr: supervised.stderr,
+            protected_paths: supervised.protected_paths,
         })
     }
 }

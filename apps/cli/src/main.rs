@@ -3207,7 +3207,7 @@ fn runtime_config(
     // The accounts a plan is used through are the host's, and no session
     // works where they are kept.
     if let Some(state) = accounts::state_root() {
-        config = config.reserving(state);
+        config = config.reserving(state, "the host's state directory");
     }
     config.granting(allow).map_err(CliError::Runtime)
 }
@@ -3464,6 +3464,11 @@ fn build_host(
     // alone would hide it from them.
     for warning in runtime.policy_warnings() {
         eprintln!("oath: warning: {warning}");
+    }
+    // A host started where no session may work runs its commands, and says
+    // where to start a session.
+    if let Some(refusal) = runtime.default_folder_refusal() {
+        eprintln!("oath: note: {refusal}");
     }
     Ok((runtime, recovered))
 }

@@ -589,6 +589,7 @@ fn sandbox_completions_events_are_withheld_as_a_sandbox_refusal_is() {
             &[oath_core::event::ProtectedPathFound {
                 path: "sub/.git".into(),
                 kind: oath_core::sandbox::ProtectedPathKind::Git,
+                outcome: oath_core::sandbox::QuarantineOutcome::Moved,
             }],
         )),
         DomainEvent::EgressDenied(oath_core::event::EgressDenied {

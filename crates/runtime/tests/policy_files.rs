@@ -968,3 +968,55 @@ fn a_rule_naming_a_remote_agent_is_scoped_to_it() {
     let refused = lab.load(&root).unwrap_err().to_string();
     assert!(refused.contains("no tools"), "{refused}");
 }
+
+// `protected_paths` classifies paths at every layer, a project's honoured
+// before its root is trusted, since a protected path only restricts; and it is
+// no unknown key.
+#[test]
+fn protected_paths_are_read_at_every_layer_and_a_projects_before_trust() {
+    let lab = Lab::new();
+    lab.write(
+        "system/a.toml",
+        "schema_version = 1\nprotected_paths = [\"release/*.toml\"]\n",
+    );
+    lab.write(
+        "user/b.toml",
+        "schema_version = 1\nprotected_paths = [\"**/*.pem\"]\n",
+    );
+    lab.write(
+        "project/.oath/policies/c.toml",
+        "schema_version = 1\nprotected_paths = [\".github/workflows\"]\n",
+    );
+    let root = lab.root("project");
+    let report = lab.load(&root).unwrap();
+    let mut protected = report.protected_paths.clone();
+    protected.sort();
+    assert_eq!(
+        protected,
+        ["**/*.pem", ".github/workflows", "release/*.toml"]
+    );
+    assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+}
+
+// A malformed protected path refuses the file, as any error does, since one
+// dropped would leave writable a path the file meant to protect; the error
+// quotes nothing of the file.
+#[test]
+fn a_malformed_protected_path_refuses_the_file_without_quoting_it() {
+    for (text, why) in [
+        ("protected_paths = \"deploy\"", "array of strings"),
+        ("protected_paths = [1]", "must be a string"),
+        ("protected_paths = [\"/etc/secret-name\"]", "relative"),
+        ("protected_paths = [\"a/../secret-name\"]", "`..`"),
+    ] {
+        let lab = Lab::new();
+        lab.write(
+            "project/.oath/policies/bad.toml",
+            &format!("schema_version = 1\n{text}\n"),
+        );
+        let root = lab.root("project");
+        let refused = lab.load(&root).unwrap_err().to_string();
+        assert!(refused.contains(why), "{text}: {refused}");
+        assert!(!refused.contains("secret-name"), "{refused}");
+    }
+}

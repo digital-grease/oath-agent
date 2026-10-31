@@ -562,7 +562,9 @@ async fn no_session_works_in_the_folder_that_holds_the_accounts() {
             .await
             .unwrap_err();
         assert!(
-            refused.to_string().contains("holds the host's"),
+            refused
+                .to_string()
+                .contains("a session cannot work in this folder"),
             "{}: {refused}",
             folder.display()
         );

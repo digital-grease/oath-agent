@@ -386,6 +386,27 @@ pub enum ProtectedPathKind {
     Classified,
 }
 
+/// What the host did with a protected path a process created, as
+/// `workspace.protected_path.attempted` records it. Closed.
+///
+/// Never a deletion: moves it aside and keeps it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum QuarantineOutcome {
+    /// Moved into the host's data directory, under the process that made
+    /// it.
+    Moved,
+    /// Renamed in its own directory to a name nothing treats as protected,
+    /// since it could not be moved into the data directory: another
+    /// filesystem, or a host that keeps none (**Provisional**).
+    RenamedInPlace,
+    /// Left where it was: a directory on the way changed under the walk,
+    /// or the host was refused the rename. Recorded and told, so a person
+    /// can deal with it.
+    LeftInPlace,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

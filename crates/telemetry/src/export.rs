@@ -855,10 +855,12 @@ mod tests {
                     oath_core::event::ProtectedPathFound {
                         path: "secret-project/.git".into(),
                         kind: oath_core::sandbox::ProtectedPathKind::Git,
+                        outcome: oath_core::sandbox::QuarantineOutcome::Moved,
                     },
                     oath_core::event::ProtectedPathFound {
                         path: "deploy/keys.pem".into(),
                         kind: oath_core::sandbox::ProtectedPathKind::Classified,
+                        outcome: oath_core::sandbox::QuarantineOutcome::Moved,
                     },
                 ],
             )),

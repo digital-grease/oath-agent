@@ -24,7 +24,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use oath_core::artifact::ArtifactKind;
-use oath_core::event::{DomainEvent, NewEvent, ProcessEnded, StreamRef};
+use oath_core::event::{
+    DomainEvent, NewEvent, ProcessEnded, ProtectedPathAttempt, ProtectedPathFound, StreamRef,
+};
 use oath_core::ids::{AgentId, ArtifactId, ProcessId, SessionId};
 use oath_core::process::ProcessStatus;
 use oath_core::time::Clock;
@@ -34,6 +36,7 @@ use oath_store::{Database, DeferredCause, EventWriter, StateMutation, StoreResul
 use tokio::io::AsyncWriteExt as _;
 
 use crate::capability::CapabilityContext;
+use crate::protected::ProtectedWatch;
 use crate::sandbox::{ProcessSignal, SandboxBackend, SandboxedChild};
 
 /// How many processes one session may have running at once.
@@ -147,6 +150,10 @@ pub struct Report {
     pub stderr_total: u64,
     /// Its output's artifacts, once it has ended.
     pub artifacts: Vec<ArtifactId>,
+    /// The protected paths it created that the host set aside, found at a
+    /// root turn's end while it ran or at its own end: where the agent is told
+    /// of them.
+    pub protected_paths: Vec<ProtectedPathFound>,
 }
 
 /// One held process.
@@ -161,6 +168,7 @@ struct Held {
     stdin: tokio::sync::Mutex<Option<tokio::process::ChildStdin>>,
     stop: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
     ended: tokio::sync::watch::Receiver<Option<Ending>>,
+    protected_paths: Mutex<Vec<ProtectedPathFound>>,
 }
 
 impl Held {
@@ -185,6 +193,7 @@ impl Held {
                         .collect()
                 })
                 .unwrap_or_default(),
+            protected_paths: lock(&self.protected_paths).clone(),
         }
     }
 }
@@ -282,6 +291,8 @@ pub(crate) struct Adoption {
     pub writer: Arc<EventWriter>,
     pub clock: Arc<dyn Clock>,
     pub artifacts: Arc<dyn ArtifactStore>,
+    /// Its writable workspace's protected paths, walked again at its end.
+    pub protected: Option<Arc<ProtectedWatch>>,
 }
 
 impl HeldProcesses {
@@ -309,6 +320,7 @@ impl HeldProcesses {
             writer,
             clock,
             artifacts,
+            protected,
         } = adoption;
         // A held process is an agent's: a plugin's is channelled, never held.
         let ProcessOwner::Agent(context) = owner else {
@@ -328,6 +340,7 @@ impl HeldProcesses {
             stdin: tokio::sync::Mutex::new(child.stdin.take()),
             stop: Mutex::new(Some(stop_tx)),
             ended: ended_rx,
+            protected_paths: Mutex::new(Vec::new()),
         });
         lock(&self.held).insert(process_id, Arc::clone(&held));
 
@@ -369,6 +382,11 @@ impl HeldProcesses {
             let _ = err.await;
             // What its cgroup counted.
             let (status, exit_code, limit_reached) = child.events().settle(status, exit_code);
+            // Nothing of its sandbox runs before its workspace is walked
+            // again.
+            if protected.is_some() {
+                backend.stop(&mut child).await;
+            }
             drop(child);
             let stdout_artifact_id = store(&held.stdout, ArtifactKind::ProcessStdout, &artifacts);
             let stderr_artifact_id = store(&held.stderr, ArtifactKind::ProcessStderr, &artifacts);
@@ -381,6 +399,8 @@ impl HeldProcesses {
             };
             abandoned.disarm();
             record_end(&writer, clock.as_ref(), &owner, process_id, end);
+            let found = last_walk(protected, &writer, clock.as_ref()).await;
+            lock(&held.protected_paths).extend(found);
             let _ = ended_tx.send(Some(Ending {
                 status,
                 exit_code,
@@ -628,6 +648,7 @@ pub(crate) fn supervise_channel(adoption: Adoption) -> Channelled {
         writer,
         clock,
         artifacts,
+        protected,
     } = adoption;
     let stdin = child
         .stdin
@@ -676,6 +697,9 @@ pub(crate) fn supervise_channel(adoption: Adoption) -> Channelled {
         let _ = err.await;
         // What its cgroup counted.
         let (status, exit_code, limit_reached) = child.events().settle(status, exit_code);
+        if protected.is_some() {
+            backend.stop(&mut child).await;
+        }
         drop(child);
         let stderr_artifact_id = store(&stderr, ArtifactKind::ProcessStderr, &artifacts);
         let end = ProcessEnd {
@@ -687,6 +711,8 @@ pub(crate) fn supervise_channel(adoption: Adoption) -> Channelled {
         };
         abandoned.disarm();
         record_end(&writer, clock.as_ref(), &owner, process_id, end);
+        // Told at its session's next root turn.
+        let _ = last_walk(protected, &writer, clock.as_ref()).await;
         let _ = ended_tx.send(Some(Ending {
             status,
             exit_code,
@@ -775,6 +801,80 @@ pub fn recover_processes(
         }
     }
     Ok(lost)
+}
+
+/// Walk a process's workspace once more at its end, quarantining what it
+/// created, and record what was found. Nothing for a process with no writable
+/// workspace.
+pub(crate) async fn last_walk(
+    protected: Option<Arc<ProtectedWatch>>,
+    writer: &EventWriter,
+    clock: &dyn Clock,
+) -> Vec<ProtectedPathFound> {
+    let Some(watch) = protected else {
+        return Vec::new();
+    };
+    let walked = Arc::clone(&watch);
+    let found = tokio::task::spawn_blocking(move || walked.check(true))
+        .await
+        .unwrap_or_default();
+    record_attempt(writer, clock, watch.context(), watch.process_id(), &found);
+    found
+}
+
+/// Record `workspace.protected_path.attempted` for what one walk of
+/// `process_id`'s workspace found, on its operation's stream or its task's,
+/// as its end is. Nothing when nothing was found.
+pub(crate) fn record_attempt(
+    writer: &EventWriter,
+    clock: &dyn Clock,
+    context: &CapabilityContext,
+    process_id: ProcessId,
+    found: &[ProtectedPathFound],
+) {
+    if found.is_empty() {
+        return;
+    }
+    let stream = match context.operation {
+        Some(operation) => StreamRef::operation(operation.operation_id),
+        None => StreamRef::task(context.task_id),
+    };
+    let builder = NewEvent::builder(
+        stream,
+        clock.now(),
+        DomainEvent::ProtectedPathAttempt(ProtectedPathAttempt::new(
+            process_id,
+            context.workspace_id,
+            context.operation.map(|o| o.operation_id),
+            found,
+        )),
+    )
+    .principal(context.principal_id)
+    .session(context.session_id)
+    .task(context.task_id)
+    .agent(context.agent_id)
+    .workspace(context.workspace_id);
+    let event = match context.operation {
+        Some(operation) => builder.caused_by(operation.requested_by),
+        None => builder,
+    }
+    .build();
+    if let Err(error) = writer.commit(event, Vec::new()) {
+        tracing::warn!(%error, %process_id, "could not record workspace.protected_path.attempted");
+    }
+}
+
+impl HeldProcesses {
+    /// Note that a walk at a root turn's end set aside `found` of a held
+    /// process's, so its report tells the agent.
+    pub(crate) fn note_protected(&self, process_id: ProcessId, found: &[ProtectedPathFound]) {
+        if found.is_empty() {
+            return;
+        }
+        if let Some(held) = lock(&self.held).get(&process_id) {
+            lock(&held.protected_paths).extend(found.iter().cloned());
+        }
+    }
 }
 
 /// Record a process's end, and its sandbox's.
