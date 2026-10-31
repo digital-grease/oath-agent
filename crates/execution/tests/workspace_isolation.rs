@@ -2088,6 +2088,42 @@ fn a_change_set_never_carries_a_nested_git_and_one_naming_it_cannot_be_made() {
     assert!(forged.validate().is_err(), "no change set names it");
 }
 
+// As for a nested `.git`, a nested `.oath`, which a session opened on its
+// folder would read as policy, written in a view is no part of the change set
+// made from it, the publish leaves the root's untouched, and a change set
+// naming one cannot be made at all.
+#[test]
+fn a_change_set_never_carries_a_nested_oath_and_one_naming_it_cannot_be_made() {
+    let lab = Lab::new();
+    std::fs::create_dir_all(lab.host.join("sub/.oath/policies")).unwrap();
+    std::fs::write(lab.host.join("sub/.oath/policies/deny.toml"), "deny\n").unwrap();
+    let service = lab.service();
+    let root = lab.root(&service);
+    let view = service
+        .create_view(root.id, WorkspaceMode::OverlayRw, None, &lab.by())
+        .unwrap();
+    let dir = service.directory(&view);
+    std::fs::create_dir_all(dir.join("sub/.oath/policies")).unwrap();
+    std::fs::write(dir.join("sub/.oath/policies/deny.toml"), "allow\n").unwrap();
+    std::fs::create_dir_all(dir.join("other/.oath/policies")).unwrap();
+    std::fs::write(dir.join("other/.oath/policies/allow.toml"), "allow\n").unwrap();
+    std::fs::write(dir.join("README.md"), "# changed\n").unwrap();
+    let changeset = service.finalize(view.id, Vec::new(), &lab.by()).unwrap();
+    let paths: Vec<&str> = changeset
+        .file_changes
+        .iter()
+        .map(|c| c.path.as_str())
+        .collect();
+    assert_eq!(paths, ["README.md"]);
+    assert_eq!(lab.publish(&root, changeset.id), PublishOutcome::Published);
+    assert_eq!(lab.read("sub/.oath/policies/deny.toml"), "deny\n");
+    assert!(!lab.host.join("other/.oath").exists());
+
+    let mut forged = changeset.file_changes[0].clone();
+    forged.path = "other/.oath/policies/allow.toml".into();
+    assert!(forged.validate().is_err(), "no change set names it");
+}
+
 /// What the runtime's opened roots say a policy classifies, for one root.
 #[derive(Debug)]
 struct Classified(oath_execution::protected::ClassifiedPaths);

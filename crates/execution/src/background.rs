@@ -36,7 +36,7 @@ use oath_store::{Database, DeferredCause, EventWriter, StateMutation, StoreResul
 use tokio::io::AsyncWriteExt as _;
 
 use crate::capability::CapabilityContext;
-use crate::protected::ProtectedWatch;
+use crate::protected::{ProtectedWatch, Walked};
 use crate::sandbox::{ProcessSignal, SandboxBackend, SandboxedChild};
 
 /// How many processes one session may have running at once.
@@ -814,25 +814,26 @@ pub(crate) async fn last_walk(
     let Some(watch) = protected else {
         return Vec::new();
     };
-    let walked = Arc::clone(&watch);
-    let found = tokio::task::spawn_blocking(move || walked.check(true))
+    let walking = Arc::clone(&watch);
+    let walked = tokio::task::spawn_blocking(move || walking.check(true))
         .await
         .unwrap_or_default();
-    record_attempt(writer, clock, watch.context(), watch.process_id(), &found);
-    found
+    record_attempt(writer, clock, watch.context(), watch.process_id(), &walked);
+    walked.found
 }
 
 /// Record `workspace.protected_path.attempted` for what one walk of
-/// `process_id`'s workspace found, on its operation's stream or its task's,
-/// as its end is. Nothing when nothing was found.
+/// `process_id`'s workspace found, and the directories whose owner's read
+/// and search it gave back, on its operation's stream or its task's, as its
+/// end is. Nothing when there was neither.
 pub(crate) fn record_attempt(
     writer: &EventWriter,
     clock: &dyn Clock,
     context: &CapabilityContext,
     process_id: ProcessId,
-    found: &[ProtectedPathFound],
+    walked: &Walked,
 ) {
-    if found.is_empty() {
+    if walked.is_empty() {
         return;
     }
     let stream = match context.operation {
@@ -842,12 +843,15 @@ pub(crate) fn record_attempt(
     let builder = NewEvent::builder(
         stream,
         clock.now(),
-        DomainEvent::ProtectedPathAttempt(ProtectedPathAttempt::new(
-            process_id,
-            context.workspace_id,
-            context.operation.map(|o| o.operation_id),
-            found,
-        )),
+        DomainEvent::ProtectedPathAttempt(
+            ProtectedPathAttempt::new(
+                process_id,
+                context.workspace_id,
+                context.operation.map(|o| o.operation_id),
+                &walked.found,
+            )
+            .with_modes_restored(&walked.restored),
+        ),
     )
     .principal(context.principal_id)
     .session(context.session_id)

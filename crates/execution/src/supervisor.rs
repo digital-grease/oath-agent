@@ -295,22 +295,22 @@ impl ProcessSupervisor {
         };
         let mut out = Vec::new();
         for watch in watches {
-            let walked = Arc::clone(&watch);
-            let found = tokio::task::spawn_blocking(move || walked.check(false))
+            let walking = Arc::clone(&watch);
+            let walked = tokio::task::spawn_blocking(move || walking.check(false))
                 .await
                 .unwrap_or_default();
-            if found.is_empty() {
-                continue;
-            }
             crate::background::record_attempt(
                 &self.writer,
                 self.clock.as_ref(),
                 watch.context(),
                 watch.process_id(),
-                &found,
+                &walked,
             );
-            self.held.note_protected(watch.process_id(), &found);
-            out.push((watch.process_id(), found));
+            if walked.found.is_empty() {
+                continue;
+            }
+            self.held.note_protected(watch.process_id(), &walked.found);
+            out.push((watch.process_id(), walked.found));
         }
         out
     }

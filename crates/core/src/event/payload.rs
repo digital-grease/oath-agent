@@ -1984,6 +1984,14 @@ pub struct ProtectedPathAttempt {
     pub paths: Vec<ProtectedPathFound>,
     /// How many were found in all.
     pub count: u32,
+    /// The first [`ProtectedPathAttempt::LISTED_PATHS`] directories the walk
+    /// found its owner could not read or search, which a process had made
+    /// so to hide what they hold from the walk, and to which the host gave
+    /// back its owner's read and search (`u+rx`) to look inside, `.` for the
+    /// workspace's root (**Provisional**). Nothing else of their modes is
+    /// changed. Empty, and absent from the record, when there were none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub modes_restored: Vec<String>,
 }
 
 /// One protected path a process created, relative to its workspace's root.
@@ -2021,7 +2029,16 @@ impl ProtectedPathAttempt {
             operation_id,
             paths: found.iter().take(Self::LISTED_PATHS).cloned().collect(),
             count: u32::try_from(found.len()).unwrap_or(u32::MAX),
+            modes_restored: Vec::new(),
         }
+    }
+
+    /// The same, naming at most [`Self::LISTED_PATHS`] of the directories
+    /// whose owner's read and search the walk gave back, `restored`.
+    #[must_use]
+    pub fn with_modes_restored(mut self, restored: &[String]) -> Self {
+        self.modes_restored = restored.iter().take(Self::LISTED_PATHS).cloned().collect();
+        self
     }
 }
 
@@ -4255,16 +4272,19 @@ mod tests {
                 }],
                 Some("<Figure size 640x480 with 1 Axes>"),
             )),
-            DomainEvent::ProtectedPathAttempt(ProtectedPathAttempt::new(
-                ProcessId::generate(),
-                WorkspaceId::generate(),
-                Some(OperationId::generate()),
-                &[ProtectedPathFound {
-                    path: "vendor/lib/.git".into(),
-                    kind: ProtectedPathKind::Git,
-                    outcome: QuarantineOutcome::Moved,
-                }],
-            )),
+            DomainEvent::ProtectedPathAttempt(
+                ProtectedPathAttempt::new(
+                    ProcessId::generate(),
+                    WorkspaceId::generate(),
+                    Some(OperationId::generate()),
+                    &[ProtectedPathFound {
+                        path: "vendor/lib/.git".into(),
+                        kind: ProtectedPathKind::Git,
+                        outcome: QuarantineOutcome::Moved,
+                    }],
+                )
+                .with_modes_restored(&["vendor".to_owned()]),
+            ),
             DomainEvent::EgressDenied(EgressDenied {
                 process_id: ProcessId::generate(),
                 operation_id: Some(OperationId::generate()),

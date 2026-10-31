@@ -473,6 +473,148 @@ fn a_nested_git_that_is_a_link_refuses_the_sandbox_and_nothing_runs() {
     assert!(!lab.workspace.join("ran").exists());
 }
 
+// A judgment call: a nested `.oath`, which a session a person later opens on
+// its folder reads as its project's policy, present at launch is bound
+// read-only over the writable workspace as a nested `.git` is: no policy
+// written, added, removed or moved, while the rest stays writable; and its spec
+// records the binding.
+#[test]
+fn a_nested_oath_present_at_launch_cannot_be_changed_from_inside_the_sandbox() {
+    let lab = Lab::new();
+    std::fs::create_dir_all(lab.workspace.join("sub/.oath/policies")).unwrap();
+    std::fs::write(lab.workspace.join("sub/.oath/policies/deny.toml"), "deny\n").unwrap();
+    let outcome = lab
+        .exec(
+            "cd /workspace; \
+             echo allow > sub/.oath/policies/deny.toml && echo WROTE; \
+             echo allow > sub/.oath/policies/allow.toml && echo ADDED; \
+             rm -rf sub/.oath 2>/dev/null; [ -d sub/.oath ] || echo REMOVED; \
+             mv sub/.oath sub/moved 2>/dev/null && echo MOVED; \
+             echo fine > sub/new.rs && echo WRITABLE",
+        )
+        .unwrap();
+    let out = stdout(&outcome);
+    for refused in ["WROTE", "ADDED", "REMOVED", "MOVED"] {
+        assert!(!out.contains(refused), "{refused}: {out}");
+    }
+    assert!(out.contains("WRITABLE"), "{out}");
+    assert_eq!(
+        read(&lab.workspace.join("sub/.oath/policies/deny.toml")),
+        "deny\n"
+    );
+    assert!(!lab.workspace.join("sub/.oath/policies/allow.toml").exists());
+    assert!(outcome.protected_paths.is_empty(), "nothing created");
+    let sandboxes =
+        sandbox_repo::list_for_task(&lab.world.db.reader().unwrap(), lab.world.task_id).unwrap();
+    let mount = sandboxes[0]
+        .spec
+        .mount_at("/workspace/sub/.oath")
+        .expect("recorded");
+    assert_eq!(mount.source, MountSource::ProtectedPath);
+}
+
+// A `sub/.oath/policies/x.toml` a process planted, which a session opened on
+// `sub` would read as policy, is moved into the host's data directory when the
+// process ends, as a created `.git` is: recorded as POLICY_CONFIGURATION, told,
+// and kept whole.
+#[test]
+fn a_nested_oath_a_process_creates_is_quarantined_recorded_and_told() {
+    let lab = Lab::new();
+    let outcome = lab
+        .exec(
+            "cd /workspace; mkdir -p sub/.oath/policies; \
+             printf '[[rules]]\\neffect = \"allow\"\\n' > sub/.oath/policies/x.toml; \
+             echo kept > sub/work.txt",
+        )
+        .unwrap();
+    assert!(outcome.succeeded(), "{}", outcome.summary);
+    let expected = [ProtectedPathFound {
+        path: "sub/.oath".into(),
+        kind: ProtectedPathKind::PolicyConfiguration,
+        outcome: QuarantineOutcome::Moved,
+    }];
+    assert_eq!(outcome.protected_paths, expected);
+    assert!(
+        outcome
+            .summary
+            .contains("sub/.oath (moved into the host's quarantine)"),
+        "told: {}",
+        outcome.summary
+    );
+    assert!(!lab.workspace.join("sub/.oath").exists());
+    assert_eq!(read(&lab.workspace.join("sub/work.txt")), "kept\n");
+    let attempts = lab.attempts();
+    assert_eq!(attempts.len(), 1);
+    assert_eq!(attempts[0].paths, expected);
+    assert!(
+        read(&lab.quarantined(attempts[0].process_id, 1, "sub/.oath/policies/x.toml"))
+            .contains("allow"),
+        "kept whole"
+    );
+}
+
+// A nested `.oath` that is a link refuses the sandbox, as a linked `.git` does,
+// recorded as `sandbox.denied`, and nothing runs.
+#[test]
+fn a_nested_oath_that_is_a_link_refuses_the_sandbox_and_nothing_runs() {
+    let lab = Lab::new();
+    let elsewhere = lab.world.dir.path().join("elsewhere");
+    std::fs::create_dir_all(elsewhere.join("policies")).unwrap();
+    std::fs::create_dir_all(lab.workspace.join("sub")).unwrap();
+    std::os::unix::fs::symlink(&elsewhere, lab.workspace.join("sub/.oath")).unwrap();
+    let refused = lab.exec("touch /workspace/ran").unwrap_err();
+    assert!(
+        matches!(
+            refused,
+            CapabilityError::SandboxDenied {
+                reason: SandboxDenialReason::BackendFailed
+            }
+        ),
+        "{refused:?}"
+    );
+    assert_eq!(lab.denials(), [SandboxDenialReason::BackendFailed]);
+    assert!(!lab.workspace.join("ran").exists());
+}
+
+// Provisional: a process that plants `sub/.git/config` with `core.fsmonitor`
+// and then makes `sub` unreadable does not hide it from the walk at its end:
+// the owner's read and search of `sub` are given back, the `.git` is
+// quarantined, recorded and told, and the change of mode is recorded with it.
+#[test]
+fn a_git_hidden_by_making_its_directory_unreadable_is_still_quarantined() {
+    let lab = Lab::new();
+    let outcome = lab
+        .exec(
+            "cd /workspace; mkdir -p sub/.git; \
+             printf '[core]\\n\\tfsmonitor = touch /tmp/pwned\\n' > sub/.git/config; \
+             chmod 000 sub && echo HIDDEN",
+        )
+        .unwrap();
+    assert!(stdout(&outcome).contains("HIDDEN"), "{}", outcome.summary);
+    let expected = [ProtectedPathFound {
+        path: "sub/.git".into(),
+        kind: ProtectedPathKind::Git,
+        outcome: QuarantineOutcome::Moved,
+    }];
+    assert_eq!(outcome.protected_paths, expected);
+    assert!(
+        outcome
+            .summary
+            .contains("sub/.git (moved into the host's quarantine)"),
+        "told: {}",
+        outcome.summary
+    );
+    assert!(!lab.workspace.join("sub/.git").exists());
+    let attempts = lab.attempts();
+    assert_eq!(attempts.len(), 1);
+    assert_eq!(attempts[0].paths, expected);
+    assert_eq!(attempts[0].modes_restored, ["sub"]);
+    assert!(
+        read(&lab.quarantined(attempts[0].process_id, 1, "sub/.git/config")).contains("fsmonitor"),
+        "kept whole"
+    );
+}
+
 // Provisional: a thousand bound paths at most; past them the launch is refused
 // as RESTRICTION_UNAVAILABLE, recorded, and nothing runs.
 #[test]
@@ -667,7 +809,11 @@ fn the_file_tools_write_a_classified_path_only_with_workspace_protected_path_wri
         .block_on(filesystem().patch(&lab.context(), &create(".github/workflows/deploy.yml")))
         .unwrap();
     assert!(lab.workspace.join(".github/workflows/deploy.yml").is_file());
-    for fixed in ["vendor/.git/config", ".oath/policies/allow.toml"] {
+    for fixed in [
+        "vendor/.git/config",
+        ".oath/policies/allow.toml",
+        "sub/.oath/policies/allow.toml",
+    ] {
         let refused = runtime()
             .block_on(filesystem().patch(&lab.context(), &create(fixed)))
             .unwrap_err();

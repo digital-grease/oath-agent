@@ -293,11 +293,11 @@ impl BubblewrapBackend {
                 }
                 MountSource::ProtectedPath => {
                     // Read-only whatever the spec's access says: a nested
-                    // repository's `.git`, or a path a policy classifies,
-                    // found by the launch's walk. Bound from the workspace's
-                    // own directory, and only as what the walk found: a link
-                    // there now, or nothing, refuses the sandbox rather than
-                    // binding what is not what was judged.
+                    // repository's `.git`, a nested `.oath`, or a path a
+                    // policy classifies, found by the launch's walk. Bound from
+                    // the workspace's own directory, and only as what the walk
+                    // found: a link there now, or nothing, refuses the sandbox
+                    // rather than binding what is not what was judged.
                     let Some(relative) = protected_relative(&mount.target) else {
                         return Err(SandboxRefusal::new(
                             SandboxDenialReason::BackendFailed,
@@ -1373,6 +1373,24 @@ mod tests {
         assert!(at("/workspace/vendor/lib/.git") > at("/workspace"));
         assert!(at("/workspace/vendor/lib/.git") > at("/workspace/.git"));
         assert!(at("/workspace/vendor/lib/.git") > at("/workspace/.oath"));
+    }
+
+    // A nested `.oath` the walk found is bound read-only over the workspace,
+    // after it and after the root's own `.oath`, as a nested `.git` is.
+    #[test]
+    fn a_nested_oath_is_bound_read_only_after_the_workspace_and_the_roots_own() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(root.path().join(".oath")).unwrap();
+        std::fs::create_dir_all(root.path().join("sub/.oath/policies")).unwrap();
+        let options = protected_options(root.path(), Default::default()).unwrap();
+        let host = root.path().join("sub/.oath").display().to_string();
+        assert!(contains_run(
+            &options,
+            &["--ro-bind", &host, "/workspace/sub/.oath"]
+        ));
+        let at = |target: &str| options.iter().position(|o| o == target).unwrap();
+        assert!(at("/workspace/sub/.oath") > at("/workspace"));
+        assert!(at("/workspace/sub/.oath") > at("/workspace/.oath"));
     }
 
     // A protected path the walk found that became a link, or went, before the

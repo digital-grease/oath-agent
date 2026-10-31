@@ -66,9 +66,9 @@ pub enum MountSource {
     /// An executable skill's environment, always read-only.
     ExtensionEnvironment,
     /// A path that must not be changed, bound read-only over a writable
-    /// workspace: a nested repository's `.git`, or a path a policy file
-    /// classifies as protected. Its target names the path inside the sandbox;
-    /// no host path is recorded.
+    /// workspace: a nested repository's `.git`, a nested `.oath`, or a path
+    /// a policy file classifies as protected. Its target names the path inside
+    /// the sandbox; no host path is recorded.
     ProtectedPath,
     /// The certificate roots a process with network trusts, always
     /// read-only: the host's system bundle, and with it the host's own
@@ -371,19 +371,29 @@ pub enum SandboxDenialReason {
 /// What made a path protected, as `workspace.protected_path.attempted`
 /// records it. Closed.
 ///
-/// The fixed two and the classified: no path beyond a `.git` and the root's
-/// `.oath` is protected unless a policy file says so (list is examples of what
-/// policy may guard).
+/// The fixed two and the classified: no path beyond a `.git` and a `.oath`,
+/// each at any depth, is protected unless a policy file says so (list is
+/// examples of what policy may guard). And one more, found only afterwards: a
+/// directory made unreadable whose mode the host could not give back, set aside
+/// whole since what it holds cannot be judged.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum ProtectedPathKind {
     /// A `.git` at any depth: a directory, a git file or a link.
     Git,
-    /// The workspace root's `.oath`, its project's policy files.
+    /// A `.oath` at any depth: the root's holds its project's policy files,
+    /// and a nested one would be read as the policy of a session opened on
+    /// its folder.
     PolicyConfiguration,
     /// A path a policy file's `protected_paths` names.
     Classified,
+    /// A directory the host's user owns that a process made unreadable,
+    /// whose owner's read and search the walk afterwards could not give
+    /// back: what it holds cannot be judged, so it is set aside whole
+    /// (**Provisional**). Never found at launch, which refuses such a
+    /// directory.
+    Unreadable,
 }
 
 /// What the host did with a protected path a process created, as
