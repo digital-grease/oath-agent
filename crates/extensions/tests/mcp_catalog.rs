@@ -54,6 +54,7 @@ fn config(read: &[&str], exclude: &[&str]) -> IntegrationConfig {
         exclude: exclude.iter().map(|s| (*s).to_owned()).collect(),
         resources: true,
         prompts: true,
+        data: None,
     }
 }
 

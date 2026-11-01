@@ -891,7 +891,7 @@ mod tests {
                 task_id: oath_core::ids::TaskId::generate(),
                 kind: oath_core::task::TaintKind::PrivateData,
                 integration_id: integration,
-                operation_id: OperationId::generate(),
+                operation_id: Some(OperationId::generate()),
                 from_task_id: None,
             }),
             Sensitivity::Normal,

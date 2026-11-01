@@ -196,6 +196,7 @@ impl Lab {
             resolved_by: None,
             extension_id: None,
             resolved_via: None,
+            taint: None,
         };
         self.world
             .writer

@@ -745,6 +745,7 @@ fn recorded_integration(lab: &Lab, name: &str) -> oath_core::ids::ExtensionId {
                         exclude: Vec::new(),
                         resources: true,
                         prompts: true,
+                        data: None,
                     },
                     catalog_version: 0,
                     protocol_version: None,

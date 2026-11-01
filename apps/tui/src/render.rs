@@ -30,8 +30,36 @@ pub trait Renderer: Send {
             Some(task) => {
                 self.line(&format!("task      {} {:?}", task.task_id, task.status));
                 self.line(&format!("objective {}", task.objective));
+                // Its taint, never cleared within it: why each send outward is
+                // asked about.
+                for taint in &task.taints {
+                    self.line(&format!(
+                        "tainted   {}; each send outward is asked about",
+                        describe_taint(taint)
+                    ));
+                }
             }
             None => self.line("task      none"),
+        }
+        // Its questions waiting for an answer, which `oath approval resolve`
+        // gives; one asked for a taint names it and its source, and is answered
+        // once, for its task, or no.
+        for pending in &snapshot.pending_approvals {
+            self.line(&format!(
+                "approval  {} asks to allow {} on {}: {}{}",
+                pending.approval_id,
+                pending.capability,
+                pending.resource,
+                pending.reason,
+                pending
+                    .taint
+                    .as_ref()
+                    .map(|taint| format!(
+                        " [tainted: {}; answer once, task or deny]",
+                        describe_taint(taint)
+                    ))
+                    .unwrap_or_default(),
+            ));
         }
         if snapshot.usage.invocations > 0 {
             self.line(&format!(
@@ -206,15 +234,37 @@ pub fn describe(frame: &EventFrame) -> String {
                 _ => "  settled by a person: it did not happen".to_owned(),
             }),
         // A question, and how it ended. The shell shows it and does not answer
-        // it: `oath approval resolve` does.
+        // it: `oath approval resolve` does. One asked for a task's taint so,
+        // its reason naming the source, and is answered once, for the task, or
+        // no.
         "approval.requested" => {
             let field = |name: &str| frame.data.get(name).and_then(|value| value.as_str());
             field("capability").map(|capability| {
                 format!(
-                    "  asks to allow {capability} on {}: {}; answer with oath approval resolve {}",
+                    "  asks to allow {capability} on {}: {}; answer with oath approval resolve {}{}",
                     field("resource").unwrap_or("its resource"),
                     field("reason").unwrap_or("no reason given"),
                     field("approval_id").unwrap_or("?"),
+                    if field("taint").is_some() {
+                        " once, task or deny: its task read private data"
+                    } else {
+                        ""
+                    },
+                )
+            })
+        }
+        // A task read private data: from then on each of its sends outward is
+        // asked about.
+        "task.tainted" => {
+            let field = |name: &str| frame.data.get(name).and_then(|value| value.as_str());
+            field("task_id").map(|task| {
+                format!(
+                    "  task {task} read private data from integration {}{}; each of its sends \
+                     outward is asked about",
+                    field("integration_id").unwrap_or("?"),
+                    field("from_task_id")
+                        .map(|from| format!(", passed from task {from}"))
+                        .unwrap_or_default(),
                 )
             })
         }
@@ -370,6 +420,21 @@ impl<W: std::io::Write + Send> Renderer for LineRenderer<W> {
         let _ = writeln!(self.out, "{text}");
         let _ = self.out.flush();
     }
+}
+
+/// A task's taint in one line, as the shell shows it: the private integration
+/// it read from, by name where known, and how it reached the task.
+fn describe_taint(taint: &oath_protocol::dto::TaskTaintSummary) -> String {
+    let integration = taint
+        .integration
+        .clone()
+        .unwrap_or_else(|| taint.integration_id.to_string());
+    let how = match (taint.from_task_id, taint.operation_id) {
+        (Some(from), _) => format!("passed from task {from}"),
+        (None, Some(operation)) => format!("read by operation {operation}"),
+        (None, None) => "in a prompt you invoked".to_owned(),
+    };
+    format!("private data from integration {integration} ({how})")
 }
 
 #[cfg(test)]
@@ -556,6 +621,131 @@ mod tests {
         ));
         assert!(waiting.contains(":signin"), "{waiting}");
         assert!(waiting.contains(&integration.to_string()), "{waiting}");
+    }
+
+    // The shell shows a task's taint, a question asked for one with its source
+    // and the answers it takes, and a `task.tainted` as it arrives; a question
+    // asked for no taint says nothing of one.
+    #[test]
+    fn a_taint_and_the_question_it_asks_are_shown_with_their_source() {
+        let now = oath_core::time::Timestamp::UNIX_EPOCH;
+        let task_id = oath_core::ids::TaskId::generate();
+        let notes = oath_core::ids::ExtensionId::generate();
+        let operation = oath_core::ids::OperationId::generate();
+        let taint = oath_protocol::dto::TaskTaintSummary {
+            kind: oath_protocol::dto::TaintKind::PrivateData,
+            integration_id: notes,
+            integration: Some("notes".to_owned()),
+            operation_id: Some(operation),
+            from_task_id: None,
+            tainted_at: now,
+        };
+        let snapshot = SessionSnapshot {
+            session: oath_protocol::dto::SessionSummary {
+                session_id: oath_core::ids::SessionId::generate(),
+                principal_id: oath_core::principal::LOCAL_USER,
+                status: oath_protocol::dto::SessionState::Active,
+                forked_from: None,
+                forked_at: None,
+                created_at: now,
+                updated_at: now,
+                workspace: None,
+            },
+            root_task: Some(oath_protocol::dto::TaskSummary {
+                task_id,
+                parent_task_id: None,
+                objective: "triage".to_owned(),
+                status: oath_protocol::dto::TaskState::Running,
+                assigned_agent_id: None,
+                updated_at: now,
+                taints: vec![taint.clone()],
+            }),
+            active_tasks: Vec::new(),
+            agents: Vec::new(),
+            current_turn_id: None,
+            usage: oath_protocol::dto::UsageSummary::default(),
+            pending_approvals: vec![oath_protocol::dto::PendingApproval {
+                approval_id: oath_core::ids::ApprovalRequestId::generate(),
+                operation_id: None,
+                agent_id: oath_core::ids::AgentId::generate(),
+                capability: "integration.mcp.write".to_owned(),
+                resource: "tool close_issue of integration tracker".to_owned(),
+                reason: "close an issue".to_owned(),
+                risk: oath_protocol::dto::ApprovalRiskLevel::Unknown,
+                created_at: now,
+                expires_at: None,
+                extension: None,
+                taint: Some(taint),
+            }],
+            pending_memory_questions: Vec::new(),
+            unread_results: Vec::new(),
+            changesets: Vec::new(),
+            route: None,
+            route_pin: None,
+            unknown_operations: Vec::new(),
+            processes: Vec::new(),
+            pending_questions: Vec::new(),
+            pending_sign_ins: Vec::new(),
+            cursor: oath_protocol::cursor::EventCursor::BEGINNING,
+        };
+        let mut lines = Lines(Vec::new());
+        lines.snapshot(&snapshot, false);
+        let tainted = lines
+            .0
+            .iter()
+            .find(|line| line.starts_with("tainted"))
+            .expect("the task's taint is shown");
+        assert!(
+            tainted.contains(&format!(
+                "private data from integration notes (read by operation {operation})"
+            )),
+            "{tainted}"
+        );
+        let question = lines
+            .0
+            .iter()
+            .find(|line| line.starts_with("approval"))
+            .expect("the question is shown");
+        assert!(
+            question.contains("tainted: private data from integration notes"),
+            "{question}"
+        );
+        assert!(question.contains("once, task or deny"), "{question}");
+
+        let asked = describe(&frame(
+            PublicEvent::ApprovalRequested,
+            serde_json::json!({
+                "approval_id": "apr_1", "capability": "integration.mcp.write",
+                "resource": "tool close_issue of integration tracker",
+                "reason": "close an issue; this task read private data from integration notes",
+                "taint": "PRIVATE_DATA"
+            }),
+        ));
+        assert!(
+            asked.contains("read private data from integration notes"),
+            "{asked}"
+        );
+        assert!(asked.contains("once, task or deny"), "{asked}");
+        let plain = describe(&frame(
+            PublicEvent::ApprovalRequested,
+            serde_json::json!({
+                "approval_id": "apr_2", "capability": "integration.mcp.write",
+                "resource": "tool close_issue of integration tracker", "reason": "close"
+            }),
+        ));
+        assert!(!plain.contains("private data"), "{plain}");
+        let frame_shown = describe(&frame(
+            PublicEvent::TaskTainted,
+            serde_json::json!({
+                "task_id": task_id.to_string(), "kind": "PRIVATE_DATA",
+                "integration_id": notes.to_string(), "from_task_id": "task_parent"
+            }),
+        ));
+        assert!(frame_shown.contains("read private data"), "{frame_shown}");
+        assert!(
+            frame_shown.contains("passed from task task_parent"),
+            "{frame_shown}"
+        );
     }
 
     #[test]

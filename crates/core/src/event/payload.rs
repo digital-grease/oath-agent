@@ -1766,6 +1766,12 @@ pub struct ApprovalRequested {
     /// other request, and on one raised before the field existed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub extension_id: Option<crate::ids::ExtensionId>,
+    /// The taint it is asked for: the task read private data, and this is
+    /// an open-world send its person is asked about whatever a standing
+    /// answer or a policy file's `ALLOW` says. Absent for every other request,
+    /// and on one raised before the field existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub taint: Option<crate::task::TaintKind>,
 }
 
 impl From<&ApprovalRequest> for ApprovalRequested {
@@ -1782,6 +1788,7 @@ impl From<&ApprovalRequest> for ApprovalRequested {
             risk: request.risk,
             expires_at: request.expires_at,
             extension_id: request.extension_id,
+            taint: request.taint,
         }
     }
 }
@@ -2973,8 +2980,11 @@ pub struct TaskTainted {
     pub kind: crate::task::TaintKind,
     /// The private integration whose data it read.
     pub integration_id: crate::ids::ExtensionId,
-    /// The read it descends from.
-    pub operation_id: OperationId,
+    /// The read it descends from; absent for a prompt its person invoked,
+    /// which no operation stands for, this event then caused by their
+    /// message.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operation_id: Option<OperationId>,
     /// The task it passed from, absent when the task's own read caused it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub from_task_id: Option<crate::ids::TaskId>,
@@ -3918,6 +3928,7 @@ mod tests {
                 risk: ApprovalRisk::Medium,
                 expires_at: Some(Timestamp::UNIX_EPOCH),
                 extension_id: None,
+                taint: Some(crate::task::TaintKind::PrivateData),
             }),
             DomainEvent::ApprovalGranted(ApprovalGranted {
                 approval_id: ApprovalRequestId::generate(),
@@ -4661,7 +4672,7 @@ mod tests {
                 task_id: crate::ids::TaskId::generate(),
                 kind: crate::task::TaintKind::PrivateData,
                 integration_id: crate::ids::ExtensionId::generate(),
-                operation_id: OperationId::generate(),
+                operation_id: Some(OperationId::generate()),
                 from_task_id: Some(crate::ids::TaskId::generate()),
             }),
             DomainEvent::WorkspaceInstructionAccepted(WorkspaceInstructionAccepted {
@@ -5640,7 +5651,7 @@ mod tests {
             task_id: crate::ids::TaskId::generate(),
             kind: crate::task::TaintKind::PrivateData,
             integration_id: extension,
-            operation_id: OperationId::generate(),
+            operation_id: Some(OperationId::generate()),
             from_task_id: None,
             tainted_at: Timestamp::UNIX_EPOCH,
         };
@@ -5656,5 +5667,17 @@ mod tests {
         let wire = serde_json::to_value(&tainted).unwrap();
         assert_eq!(wire["kind"], "PRIVATE_DATA");
         assert!(wire.get("from_task_id").is_none(), "{wire}");
+        // A prompt its person invoked names no operation: absent from the wire,
+        // and read back absent.
+        let prompted = TaskTainted {
+            operation_id: None,
+            ..tainted
+        };
+        let wire = serde_json::to_value(&prompted).unwrap();
+        assert!(wire.get("operation_id").is_none(), "{wire}");
+        assert_eq!(
+            serde_json::from_value::<TaskTainted>(wire).unwrap(),
+            prompted
+        );
     }
 }

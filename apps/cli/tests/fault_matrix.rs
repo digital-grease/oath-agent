@@ -375,13 +375,18 @@ impl Tracker {
     /// Declare it to `lab`'s host as the integration `tracker`, whose
     /// `close_issue` writes.
     fn declare(&self, lab: &Lab) {
+        self.declare_with(lab, "");
+    }
+
+    /// As [`Self::declare`], its configuration ending with `extra`.
+    fn declare_with(&self, lab: &Lab, extra: &str) {
         let config = lab.dir.path().join("config/oath");
         std::fs::create_dir_all(config.join("integrations")).unwrap();
         std::fs::write(
             config.join("integrations/tracker.toml"),
             format!(
                 "schema_version = 1\ntransport = \"http\"\nurl = \"http://127.0.0.1:{}/mcp\"\n\
-                 credential = \"tracker\"\nread = [\"get_issue\"]\n",
+                 credential = \"tracker\"\nread = [\"get_issue\"]\n{extra}",
                 self.port
             ),
         )
@@ -777,6 +782,70 @@ fn an_external_write_killed_after_its_send_is_unknown_and_was_sent_once() {
     assert_eq!(
         lab.operation("mcp.tracker.close_issue").status,
         OperationStatus::Completed
+    );
+}
+
+// ── Private-data taint ─────────────────────
+
+// A host killed after a private integration's result was recorded, before its
+// turn went on, finds the task's taint at its next start, in the very commit
+// that recorded the result, so the task's next write is asked on the taint's
+// account and nothing a restart does clears it.
+#[test]
+fn a_host_killed_after_a_tainting_read_committed_finds_its_taint_at_the_next_start() {
+    let tracker = Tracker::start();
+    let lab = Lab::new();
+    tracker.declare_with(&lab, "data = \"private\"\n");
+    let session = lab.session();
+    let output = lab.prompt(
+        session,
+        &[
+            call("integrations.search_tools", json!({ "query": "issue" })),
+            call(
+                "integrations.use",
+                json!({ "tool": "mcp.tracker.get_issue" }),
+            ),
+            call("mcp.tracker.get_issue", json!({ "id": 7 })),
+        ],
+        None,
+    );
+    assert!(
+        String::from_utf8_lossy(&output.stdout).contains("waiting   approval"),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    lab.allow_once();
+    // The read runs and is recorded; the host dies as its turn asks its
+    // model what next.
+    lab.resume_crashing(session, &[answer("read")], "inference.calling");
+    assert_eq!(tracker.calls(), 1);
+    lab.start_a_host();
+    let read = lab.operation("mcp.tracker.get_issue");
+    assert_eq!(read.status, OperationStatus::Completed);
+    let task = session_repo::get(&lab.db().reader().unwrap(), session)
+        .unwrap()
+        .unwrap()
+        .current_task_id
+        .unwrap();
+    let taints =
+        oath_store::repository::taint::for_task(&lab.db().reader().unwrap(), task).unwrap();
+    assert_eq!(taints.len(), 1, "the taint survived the host");
+    assert_eq!(taints[0].operation_id, Some(read.id));
+    let events = lab.events();
+    let completed = events
+        .iter()
+        .find(|e| {
+            matches!(&e.payload, DomainEvent::OperationCompleted(c) if c.operation_id == read.id)
+        })
+        .unwrap();
+    let tainted = events
+        .iter()
+        .find(|e| matches!(&e.payload, DomainEvent::TaskTainted(t) if t.task_id == task))
+        .unwrap();
+    assert_eq!(
+        tainted.global_seq.get(),
+        completed.global_seq.get() + 1,
+        "one commit with the result"
     );
 }
 

@@ -26,6 +26,11 @@
 //!
 //! Silence is never permission. No rule and no grant is a denial.
 //!
+//! Two questions no standing answer waives (step 3): a `secrets.reveal`, and,
+//! a tainted task's open-world send ([`crate::taint`]), whose every verdict but
+//! a `DENY` becomes the built-in taint rule's question, answered only by a
+//! grant an answer to that question minted for that task, once or for the task.
+//!
 //! # Effects are committed by the broker
 //!
 //! Minting a grant is committed here, with its event, before the broker answers
@@ -55,9 +60,9 @@ use std::sync::Arc;
 
 use oath_core::authority::EvidenceAuthority;
 use oath_core::capability::{
-    ApprovalResolution, ApprovalStatus, BUILT_IN_REVEAL_RULE, Capability, CapabilityGrant,
-    DelegationPolicy, GrantConstraints, GrantIssuer, GrantLifetime, GrantStatus, GrantSubject,
-    PolicySubject, PolicyTarget, authority_chain_is_live, is_process_only, is_reveal,
+    ApprovalResolution, ApprovalStatus, BUILT_IN_REVEAL_RULE, BUILT_IN_TAINT_RULE, Capability,
+    CapabilityGrant, DelegationPolicy, GrantConstraints, GrantIssuer, GrantLifetime, GrantStatus,
+    GrantSubject, PolicySubject, PolicyTarget, authority_chain_is_live, is_process_only, is_reveal,
 };
 use oath_core::event::{
     CapabilityApprovalRequired, CapabilityDenied, CapabilityGrantConsumed, CapabilityGrantHeld,
@@ -299,9 +304,14 @@ impl PolicyBroker {
 
         // `secrets.reveal` is asked of the person for each process and never
         // waived by a standing rule: whatever the rules say, it is a question,
-        // and only an answer given once answers it.
+        // and only an answer given once answers it. A tainted task's open-world
+        // send is asked likewise: only an answer to the taint's own question,
+        // once or for the task, answers it.
+        let tainted = crate::taint::constraining(&self.db, request)?.is_some();
         let verdict = if is_reveal(&request.capability) {
             reveal_verdict(evaluation.verdict)
+        } else if tainted {
+            taint_verdict(evaluation.verdict)
         } else {
             evaluation.verdict
         };
@@ -322,7 +332,11 @@ impl PolicyBroker {
                 grant,
                 stored: true,
             }))
-            .filter(|c| eligible(c.grant, &evaluation.verdict) && answers_reveal(c, request))
+            .filter(|c| {
+                eligible(c.grant, &evaluation.verdict)
+                    && answers_reveal(c, request)
+                    && (!tainted || self.answers_taint(c, request))
+            })
             .collect();
         // Spend nothing that need not be spent: a standing grant answers
         // before a one-use grant is consumed for the same request. Stable, so
@@ -731,6 +745,51 @@ fn reveal_verdict(verdict: PolicyVerdict) -> PolicyVerdict {
     }
 }
 
+/// `verdict` for a tainted task's open-world send: the built-in taint rule's
+/// question wherever a rule would have allowed or asked, so neither a person's
+/// standing answer, which a user-layer `ALLOW` records, nor a policy file's
+/// `ALLOW` waives it; a `DENY` stands. No applicable rule stays a refusal, as
+/// for a reveal: nothing covers it.
+fn taint_verdict(verdict: PolicyVerdict) -> PolicyVerdict {
+    match verdict {
+        PolicyVerdict::Deny { rule_id } => PolicyVerdict::Deny { rule_id },
+        PolicyVerdict::Allow { .. } | PolicyVerdict::RequireApproval { .. } => {
+            PolicyVerdict::RequireApproval {
+                rule_id: BUILT_IN_TAINT_RULE,
+            }
+        }
+        PolicyVerdict::NoApplicableRule => PolicyVerdict::NoApplicableRule,
+    }
+}
+
+impl PolicyBroker {
+    /// Whether `candidate` may answer a tainted task's open-world send: only a
+    /// stored grant a person's answer to a question the taint rule asked
+    /// minted, for this very task, once or for the task. A standing answer, a
+    /// session's, a host's grant, one a delegation derived, and an answer given
+    /// before the task was tainted or to another task do not, so no answer
+    /// outlives the task it was given in. A store that cannot be read answers
+    /// nothing.
+    fn answers_taint(&self, candidate: &Candidate<'_>, request: &CapabilityRequest) -> bool {
+        let GrantIssuer::Approval { approval_id } = candidate.grant.issued_by else {
+            return false;
+        };
+        if !candidate.stored
+            || !matches!(
+                candidate.grant.lifetime,
+                GrantLifetime::OneUse | GrantLifetime::Task
+            )
+        {
+            return false;
+        }
+        self.db
+            .reader()
+            .ok()
+            .and_then(|reader| approval::get(&reader, approval_id).ok().flatten())
+            .is_some_and(|asked| asked.taint.is_some() && asked.task_id == request.task_id)
+    }
+}
+
 /// Whether `candidate` may answer `request` as far as `secrets.reveal` goes:
 /// for a reveal, only a stored answer a person gave once, held for this
 /// request's own operation, the call it was asked for, so the value is asked
@@ -969,7 +1028,11 @@ impl PolicyBroker {
     /// with every effect removed: no spending, no minting, no event. A store
     /// that cannot be read holds nothing.
     fn standing(&self, request: &CapabilityRequest) -> Result<bool, StoreError> {
-        let evaluation = self.policy_for(request)?;
+        let mut evaluation = self.policy_for(request)?;
+        let tainted = crate::taint::constraining(&self.db, request)?.is_some();
+        if tainted {
+            evaluation.verdict = taint_verdict(evaluation.verdict);
+        }
         let reader = self.db.reader()?;
         if let PolicyVerdict::Deny { .. } = evaluation.verdict {
             return Ok(false);
@@ -977,8 +1040,14 @@ impl PolicyBroker {
         let stored =
             grant_repo::list_active_for_subject(&reader, GrantSubject::Agent(request.agent_id))?;
         let now = self.clock.now();
-        for grant in self.host_grants.iter().chain(stored.iter()) {
+        let host = self.host_grants.iter().map(|grant| (grant, false));
+        for (grant, is_stored) in host.chain(stored.iter().map(|grant| (grant, true))) {
+            let candidate = Candidate {
+                grant,
+                stored: is_stored,
+            };
             if !eligible(grant, &evaluation.verdict)
+                || (tainted && !self.answers_taint(&candidate, request))
                 || mismatch(&under(grant, &evaluation.verdict), request, now).is_some()
             {
                 continue;
@@ -1009,8 +1078,11 @@ impl PolicyBroker {
     /// minted, asked or recorded.
     fn would_authorize(&self, request: &CapabilityRequest) -> Result<bool, StoreError> {
         let mut evaluation = self.policy_for(request)?;
+        let tainted = crate::taint::constraining(&self.db, request)?.is_some();
         if is_reveal(&request.capability) {
             evaluation.verdict = reveal_verdict(evaluation.verdict);
+        } else if tainted {
+            evaluation.verdict = taint_verdict(evaluation.verdict);
         }
         let reader = self.db.reader()?;
         if let PolicyVerdict::Deny { .. } = evaluation.verdict {
@@ -1027,6 +1099,7 @@ impl PolicyBroker {
             };
             if !eligible(grant, &evaluation.verdict)
                 || !answers_reveal(&candidate, request)
+                || (tainted && !self.answers_taint(&candidate, request))
                 || mismatch(&under(grant, &evaluation.verdict), request, now).is_some()
             {
                 continue;

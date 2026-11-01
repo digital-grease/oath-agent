@@ -181,6 +181,9 @@ pub struct ToolResult {
     pub state: Vec<StateMutation>,
     /// The artifacts it stored.
     pub artifacts: Vec<oath_core::ids::ArtifactId>,
+    /// The taints its result carries into the calling task, recorded with
+    /// its operation's outcome: a read from a private integration's.
+    pub taints: Vec<crate::taint::Tainting>,
 }
 
 /// A parsed call of one of the extension tools.
@@ -938,6 +941,7 @@ impl ExtensionHost {
             value,
             state: Vec::new(),
             artifacts: Vec::new(),
+            taints: Vec::new(),
         };
         match request {
             ExtensionToolRequest::Search { query, limit } => {
@@ -1137,6 +1141,7 @@ impl ExtensionHost {
             value: serde_json::json!({"tool": local_name, "dropped": dropped}),
             state,
             artifacts: Vec::new(),
+            taints: Vec::new(),
         })
     }
 
@@ -1344,6 +1349,16 @@ impl ExtensionHost {
                 .into_iter()
                 .find(|s| s.local_name == call.tool.local_name)
                 .map_or(now, |s| s.selected_at);
+        // A private integration's result taints the calling task, recorded
+        // with the call's outcome: a write's as a read's, since either answer
+        // may carry what it holds.
+        let taints = crate::taint::Tainting::on_read(
+            call.extension.id,
+            call.config.data,
+            context.operation.map(|operation| operation.operation_id),
+        )
+        .into_iter()
+        .collect();
         // The operation records which integration answered, at which
         // configuration, as a skill's records its version and digest.
         let identity = &call.extension.identity;
@@ -1377,6 +1392,7 @@ impl ExtensionHost {
                 },
             ))],
             artifacts: outcome.artifacts,
+            taints,
         })
     }
 

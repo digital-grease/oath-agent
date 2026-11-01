@@ -71,7 +71,10 @@
 //!   protected file and in no record, and the lock renewal, signing in and
 //!   signing out take, shared by every kind of sign-in;
 //! * [`oauth_session`]: a remote MCP server's session, one kind of that store,
-//!   its record under `oauth/` and its tokens under `mcp:<extension id>`.
+//!   its record under `oauth/` and its tokens under `mcp:<extension id>`;
+//! * [`taint`]: which requests are a tainted task's open-world sends, which the
+//!   broker asks about under the built-in taint rule, whatever a standing answer
+//!   or a policy file's `ALLOW` says, and how a question names the taint.
 //!
 //! # What is still deliberately absent
 //!
@@ -111,6 +114,7 @@ pub mod sandbox;
 pub mod scrub;
 pub mod setting;
 pub mod supervisor;
+pub mod taint;
 pub mod workspace;
 
 pub use approval::{APPROVAL_LIFETIME, ApprovalDesk, ApprovalError, ApprovalOutcome};

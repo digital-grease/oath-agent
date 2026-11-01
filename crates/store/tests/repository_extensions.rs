@@ -139,6 +139,7 @@ fn config() -> IntegrationConfig {
         exclude: Vec::new(),
         resources: true,
         prompts: true,
+        data: None,
     }
 }
 
@@ -769,6 +770,7 @@ fn an_approval_names_the_extension_that_raised_it() {
         resolved_by: None,
         extension_id: Some(skill.id),
         resolved_via: None,
+        taint: None,
     };
     commit(
         &h,
@@ -1065,6 +1067,7 @@ fn remote_config() -> oath_core::remote_agent::RemoteAgentConfig {
         credential: Some("reviewer".into()),
         header: None,
         description: None,
+        data: None,
     }
 }
 

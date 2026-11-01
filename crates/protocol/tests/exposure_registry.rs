@@ -249,6 +249,7 @@ fn samples() -> Vec<DomainEvent> {
             risk: oath_core::capability::ApprovalRisk::Low,
             expires_at: None,
             extension_id: None,
+            taint: None,
         }),
         DomainEvent::ApprovalGranted(oath_core::event::ApprovalGranted {
             approval_id: oath_core::ids::ApprovalRequestId::generate(),
@@ -316,7 +317,7 @@ fn tainted() -> oath_core::event::TaskTainted {
         task_id: TaskId::generate(),
         kind: oath_core::task::TaintKind::PrivateData,
         integration_id: oath_core::ids::ExtensionId::generate(),
-        operation_id: OperationId::generate(),
+        operation_id: Some(OperationId::generate()),
         from_task_id: Some(TaskId::generate()),
     }
 }
@@ -715,8 +716,43 @@ fn a_taints_frame_names_its_source_and_never_what_was_read() {
         from_task_id: None,
         ..tainted
     };
-    let body = oath_protocol::event_body(&DomainEvent::TaskTainted(own)).expect("exposed");
+    let body = oath_protocol::event_body(&DomainEvent::TaskTainted(own.clone())).expect("exposed");
     assert!(body.get("from_task_id").is_none(), "{body}");
+    // A prompt its person invoked names no operation, and its frame none.
+    let prompted = oath_core::event::TaskTainted {
+        operation_id: None,
+        ..own
+    };
+    let body = oath_protocol::event_body(&DomainEvent::TaskTainted(prompted)).expect("exposed");
+    assert!(body.get("operation_id").is_none(), "{body}");
+}
+
+#[test]
+fn a_question_asked_for_a_taint_says_so_and_no_other_does() {
+    // `approval.requested`'s body carries the taint the built-in taint rule
+    // asked it for, as the wire's `TaintKind`, so a client offers the answers
+    // the host takes for it; a question asked for none says nothing.
+    let mut requested = oath_core::event::ApprovalRequested {
+        approval_id: oath_core::ids::ApprovalRequestId::generate(),
+        principal_id: oath_core::ids::PrincipalId::generate(),
+        requesting_agent_id: oath_core::ids::AgentId::generate(),
+        task_id: TaskId::generate(),
+        operation_id: None,
+        capability: "integration.mcp.write".parse().unwrap(),
+        resource_scope: oath_core::capability::ResourceScope::Nothing,
+        reason: "close an issue; this task read private data from integration notes".into(),
+        risk: oath_core::capability::ApprovalRisk::Unknown,
+        expires_at: None,
+        extension_id: None,
+        taint: Some(oath_core::task::TaintKind::PrivateData),
+    };
+    let body = oath_protocol::event_body(&DomainEvent::ApprovalRequested(requested.clone()))
+        .expect("exposed");
+    assert_eq!(body["taint"], "PRIVATE_DATA");
+    requested.taint = None;
+    let body =
+        oath_protocol::event_body(&DomainEvent::ApprovalRequested(requested)).expect("exposed");
+    assert!(body.get("taint").is_none(), "{body}");
 }
 
 #[test]

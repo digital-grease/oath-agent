@@ -408,6 +408,7 @@ impl World {
             resolved_by: None,
             extension_id: None,
             resolved_via: None,
+            taint: None,
         };
         self.writer
             .commit(

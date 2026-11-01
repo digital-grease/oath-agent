@@ -1035,7 +1035,28 @@ impl InProcessSessionRuntime {
         // A continuation is triggered by a durable event. The user's message is
         // committed before the turn starts, so a crash between the two leaves a
         // session with an unanswered message rather than a turn with no cause.
-        let trigger = self.writer.commit(
+        let message_id = self.writer.ids().next();
+        // A private integration's prompt taints the task its answer enters,
+        // in the commit of the message that carries it, caused by that message:
+        // no operation stands for an invocation.
+        let taints = match &invoked {
+            Some((_, invoked)) => crate::taint::record(
+                &self.db,
+                task.id,
+                &invoked.taints,
+                self.clock.now(),
+                |builder| {
+                    builder
+                        .principal(identity.principal_id)
+                        .session(session_id)
+                        .task(task.id)
+                        .agent(identity.agent_id)
+                        .caused_by(message_id)
+                },
+            )?,
+            None => Vec::new(),
+        };
+        let mut message = vec![(
             NewEvent::builder(
                 StreamRef::session(session_id),
                 self.clock.now(),
@@ -1056,13 +1077,16 @@ impl InProcessSessionRuntime {
                     attachments,
                 }),
             )
+            .id(message_id)
             .principal(identity.principal_id)
             .session(session_id)
             .task(task.id)
             .agent(identity.agent_id)
             .build(),
             Vec::new(),
-        )?;
+        )];
+        message.extend(taints);
+        let trigger = self.writer.commit_all(message)?.remove(0);
         // The links its answer gave reach the task from its server, once the
         // message that brought them is recorded.
         if let Some((host, invoked)) = &invoked {

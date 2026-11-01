@@ -69,6 +69,11 @@ pub struct Invoked {
     /// The resource links the answer gave, which reach the task from the
     /// same server.
     pub links: Vec<String>,
+    /// The taints the answer carries into the task, recorded with the
+    /// person's message that carries it: a private integration's prompt taints,
+    /// though its person invoked it, since the server's text still enters the
+    /// task's context.
+    pub taints: Vec<crate::taint::Tainting>,
 }
 
 fn refused(why: impl Into<String>) -> RuntimeError {
@@ -227,12 +232,13 @@ impl ExtensionHost {
                 ))
             })?;
         let stored = store(&name, &invocation, &answer, artifacts)?;
-        crate::resources::taints_on_read(context, &extension, &config);
+        let taints = crate::resources::taints_on_read(context, &extension, &config);
         Ok(Invoked {
             integration: name,
             invocation,
             answer: stored.0,
             links: stored.1,
+            taints,
         })
     }
 }

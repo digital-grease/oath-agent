@@ -19,7 +19,7 @@ use oath_protocol::command::{
 };
 use oath_protocol::dto::{
     AgentResultSummary, AgentSummary, BudgetSummary, ContextFidelity, ContextFragmentKind,
-    ContextRole, MemoryKind, SpendSummary, TaskSummary, UnmappedValue,
+    ContextRole, MemoryKind, SpendSummary, UnmappedValue,
 };
 use oath_runtime::inspect::{self, ManifestChoice, MemoryFilter};
 use oath_store::artifact::ArtifactStore;
@@ -113,7 +113,9 @@ fn agent(
     Ok(AgentInspectResult {
         agent: AgentSummary::from_domain(&found.instance),
         profile: found.profile,
-        task: TaskSummary::from_domain(&found.task, &found.state),
+        // With its taints: a person inspecting an agent sees that its task read
+        // private data, and from where.
+        task: crate::snapshot::task_summary(db, &found.task, &found.state)?,
         deliverable: found.task.deliverable.clone(),
         success_criteria: found.task.success_criteria.clone(),
         constraints: found.task.initial_constraints.clone(),

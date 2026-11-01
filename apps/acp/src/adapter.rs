@@ -1239,7 +1239,7 @@ impl Adapter {
                         status: ToolCallStatus::Pending,
                         content: vec![ToolCallContent::text(question.text())],
                     },
-                    options: translate::options(&question.capability),
+                    options: translate::options(&question.capability, question.tainted),
                 }),
             )
             .await;
@@ -1292,9 +1292,9 @@ impl Adapter {
                 .and_then(|session| session.asked.get_mut(&approval_id))
                 .map(|asked| {
                     asked.request = None;
-                    asked.question.capability.clone()
+                    (asked.question.capability.clone(), asked.question.tainted)
                 });
-            let Some(capability) = capability else {
+            let Some((capability, tainted)) = capability else {
                 return;
             };
             let Some(crate::wire::PermissionOutcome::Selected { option_id }) = answer
@@ -1312,7 +1312,7 @@ impl Adapter {
                     return;
                 }
             };
-            let Some(answer) = translate::answer(&option_id, &capability) else {
+            let Some(answer) = translate::answer(&option_id, &capability, tainted) else {
                 tracing::warn!(%option_id, "the editor chose an answer it was not offered");
                 self.ask_again(&client, session_id, approval_id).await;
                 return;

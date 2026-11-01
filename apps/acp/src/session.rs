@@ -227,6 +227,9 @@ pub(crate) struct Question {
     pub(crate) reason: String,
     /// How much is at stake.
     pub(crate) risk: ApprovalRiskLevel,
+    /// Whether the built-in taint rule asked it: its task read private
+    /// data, and it is answered once, for its task, or no.
+    pub(crate) tainted: bool,
 }
 
 impl Question {
@@ -248,8 +251,14 @@ impl Question {
             ApprovalRiskLevel::Critical => "critical",
             ApprovalRiskLevel::Unknown => "not rated",
         };
+        let tainted = if self.tainted {
+            "\n\nIts task read private data, so this is asked whatever a standing answer says, \
+             and is allowed once or for this task at most."
+        } else {
+            ""
+        };
         format!(
-            "Allow `{}` on {}?\n\n{}\n\nRisk: {risk}.",
+            "Allow `{}` on {}?\n\n{}{tainted}\n\nRisk: {risk}.",
             self.capability, self.resource, self.reason
         )
     }
@@ -263,6 +272,7 @@ impl Question {
             resource: pending.resource.clone(),
             reason: pending.reason.clone(),
             risk: pending.risk,
+            tainted: pending.taint.is_some(),
         }
     }
 }
@@ -949,6 +959,7 @@ impl Session {
                         resource: body.resource,
                         reason: body.reason,
                         risk: body.risk,
+                        tainted: body.taint.is_some(),
                     };
                     let asked = self.asked.entry(question.approval_id).or_insert(Asked {
                         question: question.clone(),
@@ -1202,6 +1213,9 @@ mod bodies {
         pub(super) resource: String,
         pub(super) reason: String,
         pub(super) risk: ApprovalRiskLevel,
+        /// The taint it is asked for.
+        #[serde(default)]
+        pub(super) taint: Option<String>,
     }
 
     #[derive(Debug, Deserialize)]

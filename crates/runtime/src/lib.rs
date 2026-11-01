@@ -183,6 +183,15 @@
 //! it before their message is recorded and compiling its answer as the
 //! server's words at P1 for the turn it starts.
 //!
+//! A task that reads from an integration its person marked `data =
+//! "private"` is tainted, [`taint`] recording `task.tainted` in the commit of
+//! the result that carried the data in: a call's result, a resource, a
+//! prompt's answer, a private remote agent's task; and the taint passes to a
+//! parent receiving a tainted child's result, message or change set, to a
+//! child at its admission, and to a fork at its cut. The broker then asks about each
+//! of the task's sends outward, under the built-in taint rule, whatever a standing
+//! answer or a policy file allows.
+//!
 //! # The session lifecycle
 //!
 //! A person pauses a session, and it starts no model call: a turn finishes what it
@@ -280,6 +289,7 @@ pub mod session;
 pub mod sign_in;
 pub mod situation;
 pub mod skills;
+pub mod taint;
 pub mod tools;
 pub mod turn;
 pub mod waits;

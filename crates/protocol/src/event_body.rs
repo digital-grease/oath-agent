@@ -194,18 +194,28 @@ pub fn body(event: &DomainEvent) -> Option<Value> {
         // A question as a person is shown it, what the snapshot's pending
         // approval says, but for the extension's record, which a client reads
         // there; never a principal, a grant or a host path.
-        DomainEvent::ApprovalRequested(requested) => Some(json!({
-            "approval_id": requested.approval_id,
-            "operation_id": requested.operation_id,
-            "agent_id": requested.requesting_agent_id,
-            "task_id": requested.task_id,
-            "capability": requested.capability.to_string(),
-            "resource": crate::dto::describe_resource(&requested.resource_scope, None),
-            "reason": requested.reason,
-            "risk": crate::dto::ApprovalRiskLevel::from(requested.risk),
-            "expires_at": requested.expires_at,
-            "extension_id": requested.extension_id,
-        })),
+        DomainEvent::ApprovalRequested(requested) => {
+            let mut body = json!({
+                "approval_id": requested.approval_id,
+                "operation_id": requested.operation_id,
+                "agent_id": requested.requesting_agent_id,
+                "task_id": requested.task_id,
+                "capability": requested.capability.to_string(),
+                "resource": crate::dto::describe_resource(&requested.resource_scope, None),
+                "reason": requested.reason,
+                "risk": crate::dto::ApprovalRiskLevel::from(requested.risk),
+                "expires_at": requested.expires_at,
+                "extension_id": requested.extension_id,
+            });
+            // The taint it is asked for, so a client offers its person the
+            // answers the host takes for it: once, for the task, or no. Its
+            // source is named in the reason, and in the snapshot's pending
+            // question.
+            if let Some(kind) = requested.taint {
+                body["taint"] = json!(crate::dto::TaintKind::from(kind));
+            }
+            Some(body)
+        }
         // How it ended, and through which client a person answered it.
         DomainEvent::ApprovalGranted(granted) => Some(json!({
             "approval_id": granted.approval_id,
@@ -313,7 +323,8 @@ pub fn body(event: &DomainEvent) -> Option<Value> {
         // list, the same strings on the wire as in the ledger. A task's taint:
         // the task, the kind, converted and spelled spells it, the private
         // integration and the read it descends from, and the task it passed
-        // from when another's. Never what was read.
+        // from when another's. Never what was read. A prompt its person invoked
+        // names no operation, and its body none.
         DomainEvent::TaskTainted(tainted) => {
             let mut body = json!({
                 "task_id": tainted.task_id,
@@ -321,8 +332,10 @@ pub fn body(event: &DomainEvent) -> Option<Value> {
                     oath_core::task::TaintKind::PrivateData => "PRIVATE_DATA",
                 },
                 "integration_id": tainted.integration_id,
-                "operation_id": tainted.operation_id,
             });
+            if let Some(operation) = tainted.operation_id {
+                body["operation_id"] = json!(operation);
+            }
             if let Some(from) = tainted.from_task_id {
                 body["from_task_id"] = json!(from);
             }

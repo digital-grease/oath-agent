@@ -369,11 +369,18 @@ const OPTIONS: [(&str, &str, PermissionOptionKind, ApprovalAnswer); 3] = [
 /// ([`oath_core::capability::answer_offered`]): a `secrets.reveal` is
 /// answered once or denied, never for the task. A capability that does not read
 /// is offered every answer, and the host decides.
-fn taken(capability: &str, answer: ApprovalAnswer) -> bool {
+///
+/// A question the built-in taint rule asked, `tainted`, is answered once,
+/// for its task, or denied, by the same rule.
+fn taken(capability: &str, tainted: bool, answer: ApprovalAnswer) -> bool {
     capability
         .parse::<oath_core::capability::Capability>()
         .map_or(true, |capability| {
-            oath_core::capability::answer_offered(&capability, answer.into())
+            oath_core::capability::answer_offered_for(
+                &capability,
+                tainted.then_some(oath_core::task::TaintKind::PrivateData),
+                answer.into(),
+            )
         })
 }
 
@@ -413,10 +420,10 @@ pub(crate) fn sign_in_answer(option_id: &str) -> Option<SignInAnswer> {
     }
 }
 
-pub(crate) fn options(capability: &str) -> Vec<PermissionOption> {
+pub(crate) fn options(capability: &str, tainted: bool) -> Vec<PermissionOption> {
     OPTIONS
         .into_iter()
-        .filter(|(_, _, _, answer)| taken(capability, *answer))
+        .filter(|(_, _, _, answer)| taken(capability, tainted, *answer))
         .map(|(id, name, kind, _)| PermissionOption {
             option_id: id.to_owned(),
             name: name.to_owned(),
@@ -428,12 +435,12 @@ pub(crate) fn options(capability: &str) -> Vec<PermissionOption> {
 /// The answer an option the editor sends back stands for, to a question
 /// asking for `capability`; `None` for an option this adapter did not offer
 /// for it, which answers nothing.
-pub(crate) fn answer(option_id: &str, capability: &str) -> Option<ApprovalAnswer> {
+pub(crate) fn answer(option_id: &str, capability: &str, tainted: bool) -> Option<ApprovalAnswer> {
     OPTIONS
         .into_iter()
         .find(|(id, _, _, _)| *id == option_id)
         .map(|(_, _, _, answer)| answer)
-        .filter(|answer| taken(capability, *answer))
+        .filter(|answer| taken(capability, tainted, *answer))
 }
 
 #[cfg(test)]
@@ -460,19 +467,22 @@ mod tests {
     #[test]
     fn an_editor_is_offered_three_answers_and_none_that_outlives_the_task() {
         let write = "filesystem.write";
-        let offered: Vec<String> = options(write).into_iter().map(|o| o.option_id).collect();
+        let offered: Vec<String> = options(write, false)
+            .into_iter()
+            .map(|o| o.option_id)
+            .collect();
         assert_eq!(offered, ["allow-once", "allow-task", "deny"]);
         assert_eq!(
-            answer("allow-once", write),
+            answer("allow-once", write, false),
             Some(ApprovalAnswer::AllowedOnce)
         );
         assert_eq!(
-            answer("allow-task", write),
+            answer("allow-task", write, false),
             Some(ApprovalAnswer::AllowedTask)
         );
-        assert_eq!(answer("deny", write), Some(ApprovalAnswer::Denied));
+        assert_eq!(answer("deny", write, false), Some(ApprovalAnswer::Denied));
         for invented in ["allow-session", "allow-always", "allow-policy", ""] {
-            assert_eq!(answer(invented, write), None, "{invented}");
+            assert_eq!(answer(invented, write, false), None, "{invented}");
         }
     }
 
@@ -482,19 +492,22 @@ mod tests {
     #[test]
     fn a_reveal_question_is_offered_only_the_answers_the_host_takes() {
         let reveal = "secrets.reveal";
-        let offered: Vec<String> = options(reveal).into_iter().map(|o| o.option_id).collect();
+        let offered: Vec<String> = options(reveal, false)
+            .into_iter()
+            .map(|o| o.option_id)
+            .collect();
         assert_eq!(offered, ["allow-once", "deny"]);
-        assert_eq!(answer("allow-task", reveal), None);
+        assert_eq!(answer("allow-task", reveal, false), None);
         assert_eq!(
-            answer("allow-once", reveal),
+            answer("allow-once", reveal, false),
             Some(ApprovalAnswer::AllowedOnce)
         );
-        assert_eq!(answer("deny", reveal), Some(ApprovalAnswer::Denied));
+        assert_eq!(answer("deny", reveal, false), Some(ApprovalAnswer::Denied));
         // Every offer is one the desk's rule takes.
         for capability in [reveal, "secrets.use", "network.connect", "filesystem.write"] {
             let parsed: oath_core::capability::Capability = capability.parse().unwrap();
-            for option in options(capability) {
-                let given = answer(&option.option_id, capability).unwrap();
+            for option in options(capability, false) {
+                let given = answer(&option.option_id, capability, false).unwrap();
                 assert!(
                     oath_core::capability::answer_offered(&parsed, given.into()),
                     "{capability} {}",
@@ -502,6 +515,35 @@ mod tests {
                 );
             }
         }
+    }
+
+    // A question asked for a task's taint is offered once, for the task, or no,
+    // by the host's own rule, and nothing that outlives its task is taken for
+    // it.
+    #[test]
+    fn a_taints_question_is_offered_the_answers_the_host_takes_for_it() {
+        let write = "integration.mcp.write";
+        let offered: Vec<String> = options(write, true)
+            .into_iter()
+            .map(|o| o.option_id)
+            .collect();
+        assert_eq!(offered, ["allow-once", "allow-task", "deny"]);
+        for option in options(write, true) {
+            let given = answer(&option.option_id, write, true).unwrap();
+            assert!(oath_core::capability::answer_offered_for(
+                &write.parse().unwrap(),
+                Some(oath_core::task::TaintKind::PrivateData),
+                given.into(),
+            ));
+        }
+        for invented in ["allow-session", "allow-always", "allow-policy"] {
+            assert_eq!(answer(invented, write, true), None, "{invented}");
+        }
+        let reveal: Vec<String> = options("secrets.reveal", true)
+            .into_iter()
+            .map(|o| o.option_id)
+            .collect();
+        assert_eq!(reveal, ["allow-once", "deny"]);
     }
 
     #[test]

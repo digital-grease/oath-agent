@@ -40,7 +40,7 @@ pub(crate) fn insert(tx: &Transaction<'_>, taint: &TaskTaint) -> StoreResult<()>
             taint.task_id.to_string(),
             enum_to_sql(&taint.kind)?,
             taint.integration_id.to_string(),
-            taint.operation_id.to_string(),
+            taint.operation_id.map(|id| id.to_string()),
             taint.from_task_id.map(|id| id.to_string()),
             taint.tainted_at.to_rfc3339(),
         ],
@@ -107,11 +107,7 @@ fn from_row(row: &rusqlite::Row<'_>) -> StoreResult<TaskTaint> {
             "integration_id",
             &column::<String>(row, 2)?,
         )?,
-        operation_id: id_from_sql::<OperationId>(
-            TABLE,
-            "operation_id",
-            &column::<String>(row, 3)?,
-        )?,
+        operation_id: opt_id_from_sql::<OperationId>(TABLE, "operation_id", opt_text(row, 3)?)?,
         from_task_id: opt_id_from_sql::<TaskId>(TABLE, "from_task_id", opt_text(row, 4)?)?,
         tainted_at: timestamp_from_sql(TABLE, "tainted_at", &column::<String>(row, 5)?)?,
     };

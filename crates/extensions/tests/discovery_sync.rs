@@ -373,6 +373,58 @@ fn a_name_shared_across_sources_refuses_both() {
     );
 }
 
+// "saying so only restricts": a person's `data = "private"` is recorded with
+// the integration; a trusted project's file naming the same integration
+// unmarked cannot unmark it, since a name shared across sources refuses both
+// and leaves nothing of either taking part; a project's own marking is read,
+// and only taints (`keeps_private`); and an untrusted project's file is not
+// read at all.
+#[test]
+fn a_project_cannot_unmark_what_its_person_marked_private() {
+    let lab = Lab::new();
+    let private = format!("{STDIO}data = \"private\"\n");
+    write(&lab.user.join("integrations/notes.toml"), &private);
+    lab.sync(&lab.discover(false));
+    let recorded = extension::find_integration(&lab.db.reader().unwrap(), "notes")
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        recorded.config.data,
+        Some(oath_core::extension::DataClass::Private)
+    );
+
+    write(&lab.project.join(".oath/integrations/notes.toml"), STDIO);
+    let untrusted = lab.discover(false);
+    assert_eq!(untrusted.found.len(), 1, "an untrusted project is not read");
+    let trusted = lab.discover(true);
+    assert!(trusted.found.is_empty(), "{:?}", trusted.found);
+    assert_eq!(trusted.refused.len(), 2);
+    assert!(
+        trusted
+            .refused
+            .iter()
+            .all(|r| r.refusal == Refusal::NameTaken("integration"))
+    );
+
+    // A project's own marking is read with it.
+    write(&lab.project.join(".oath/integrations/drop.toml"), &private);
+    let found = lab.discover(true);
+    let drop = found
+        .found
+        .iter()
+        .find(|f| f.identity.name == "drop")
+        .expect("found");
+    assert_eq!(drop.source, ExtensionSource::Project);
+    let FoundKind::Integration { config, .. } = &drop.kind else {
+        panic!("an integration")
+    };
+    assert_eq!(config.data, Some(oath_core::extension::DataClass::Private));
+    assert!(!oath_core::extension::keeps_private(
+        drop.source,
+        config.data
+    ));
+}
+
 // A first find records `extension.installed`; finding the same again records
 // nothing; a new identity records it again on the same record; one removed
 // keeps its record and is not found.

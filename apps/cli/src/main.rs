@@ -2865,10 +2865,26 @@ fn run(cli: &Cli) -> Result<(), CliError> {
                     .transpose()
                     .map_err(CliError::Store)?
                     .flatten();
-                print_pending(&oath_protocol::dto::PendingApproval::from_domain_with(
-                    request,
-                    extension.as_ref(),
-                ));
+                // The taint it is asked for, with its source.
+                let taint = request
+                    .taint
+                    .map(|kind| oath_store::repository::taint::get(&reader, request.task_id, kind))
+                    .transpose()
+                    .map_err(CliError::Store)?
+                    .flatten();
+                let source = taint
+                    .as_ref()
+                    .map(|t| oath_store::repository::extension::get(&reader, t.integration_id))
+                    .transpose()
+                    .map_err(CliError::Store)?
+                    .flatten();
+                print_pending(
+                    &oath_protocol::dto::PendingApproval::from_domain_with(
+                        request,
+                        extension.as_ref(),
+                    )
+                    .with_taint(request, taint.as_ref(), source.as_ref()),
+                );
             }
             // The questions its agent asked you, and its processes still
             // running.
@@ -3183,6 +3199,29 @@ fn print_pending(pending: &oath_protocol::dto::PendingApproval) {
             extension.publisher, extension.name, extension.version, extension.digest
         );
     }
+    // Asked because its task read private data: named with its source, and
+    // answered once, for the task, or no.
+    if let Some(taint) = &pending.taint {
+        println!(
+            "          tainted: {}; answer once, task or deny",
+            describe_taint(taint)
+        );
+    }
+}
+
+/// A task's taint in one line, as the command line shows it: the private
+/// integration it read from, by name where known, and how it reached the task.
+fn describe_taint(taint: &oath_protocol::dto::TaskTaintSummary) -> String {
+    let integration = taint
+        .integration
+        .clone()
+        .unwrap_or_else(|| taint.integration_id.to_string());
+    let how = match (taint.from_task_id, taint.operation_id) {
+        (Some(from), _) => format!("passed from task {from}"),
+        (None, Some(operation)) => format!("read by operation {operation}"),
+        (None, None) => "in a prompt the person invoked".to_owned(),
+    };
+    format!("private data from integration {integration} ({how})")
 }
 
 /// A pin, as the CLI shows it: what it holds the session to, and who set
@@ -3842,9 +3881,9 @@ fn print_waiting(question: &oath_runtime::waits::WaitingQuestion) {
     ]
     .into_iter()
     .filter(|(_, resolution)| {
-        asked
-            .as_ref()
-            .is_none_or(|capability| oath_core::capability::answer_offered(capability, *resolution))
+        asked.as_ref().is_none_or(|capability| {
+            oath_core::capability::answer_offered_for(capability, question.taint, *resolution)
+        })
     })
     .map(|(word, _)| word)
     .collect();
@@ -5169,6 +5208,21 @@ fn print_task(db: &Database, task_id: oath_core::ids::TaskId) -> Result<(), CliE
         task.amended_at
             .map_or_else(|| "never".to_owned(), |at| at.to_rfc3339())
     );
+    // Its taint, never cleared within it: each send outward is asked about, and
+    // the person sees why.
+    for taint in
+        oath_store::repository::taint::for_task(&reader, task_id).map_err(CliError::Store)?
+    {
+        let source = oath_store::repository::extension::get(&reader, taint.integration_id)
+            .map_err(CliError::Store)?;
+        println!(
+            "  tainted         {}",
+            describe_taint(&oath_protocol::dto::TaskTaintSummary::from_domain(
+                &taint,
+                source.as_ref(),
+            ))
+        );
+    }
 
     match oath_store::repository::task::get_state(&reader, task_id).map_err(CliError::Store)? {
         Some(state) => {

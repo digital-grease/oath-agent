@@ -125,6 +125,11 @@ pub struct ToolOutcome {
     /// model's next context and no later one. Held in memory alone: its bytes
     /// are the artifact's, never the record's.
     pub viewed: Option<Arc<ViewedImage>>,
+    /// The taints its result carries into the calling task, committed with
+    /// its `operation.completed` and only if it completed: a read from a
+    /// private source, or a joined child's or remote task's result, or a
+    /// published change set, of a tainted task.
+    pub taints: Vec<crate::taint::Tainting>,
     /// Whether the call failed because its remote MCP server needs its
     /// person to sign in, or to consent to more: refused before it acted
     /// or never sent, so definite, and a model's call is then asked again
@@ -1734,6 +1739,7 @@ impl ToolCatalog {
                 evidence_authority: None,
                 viewed: success.viewed,
                 needs_sign_in: false,
+                taints: success.taints,
             },
             Err(error) => failure(operation_id, &call, &error),
         }
@@ -1785,6 +1791,7 @@ impl ToolCatalog {
                     evidence_authority: None,
                     viewed: None,
                     needs_sign_in: false,
+                    taints: success.taints,
                 }
             }
             Err(error) => failure(operation_id, &call, &error),
@@ -2026,6 +2033,7 @@ impl ToolCatalog {
                     read_messages: Vec::new(),
                     state: Vec::new(),
                     viewed: None,
+                    taints: Vec::new(),
                 }
                 .with_value(&outcome))
             }
@@ -2047,6 +2055,7 @@ impl ToolCatalog {
                     read_messages: Vec::new(),
                     state: Vec::new(),
                     viewed: None,
+                    taints: Vec::new(),
                 }
                 .with_value(&outcome))
             }
@@ -2101,7 +2110,22 @@ impl ToolCatalog {
                 Some((_, host)) => {
                     oath_execution::capability::agents::require_spawn(&authorization)?;
                     let (text, value, shown) = host.render_join(&targets, &wake)?;
-                    Ok(Success::text(text).with_value(&value).reading(shown))
+                    // A tainted child's or remote task's result taints the
+                    // joining task, with the join's outcome; and so does a
+                    // message the join shows, whose read a join from code
+                    // records only with its execution's outcome, after the code
+                    // has seen it.
+                    let mut taints = host.received_taints(&targets)?;
+                    for message in wake.iter().filter(|m| shown.contains(&m.id)) {
+                        taints.extend(
+                            crate::taint::passed_from(host.database(), message.task_id)
+                                .map_err(crate::agents::as_capability_error)?,
+                        );
+                    }
+                    Ok(Success::text(text)
+                        .with_value(&value)
+                        .reading(shown)
+                        .tainted(taints))
                 }
                 None => Err(CapabilityError::UnsupportedOperation {
                     detail: "this agent has no children to join".to_owned(),
@@ -2131,7 +2155,17 @@ impl ToolCatalog {
                 Some((_, host)) => {
                     mark.dispatched(Vec::new())?;
                     let (text, value) = host.publish(authorization, changeset_id)?;
-                    Ok(Success::text(text).with_value(&value))
+                    // A tainted child's change set, once published into the
+                    // publishing task's workspace, taints that task with
+                    // the publish's outcome; one that conflicted brought
+                    // nothing in.
+                    let taints = if value["status"] == "PUBLISHED" {
+                        host.changeset_taints(changeset_id)
+                            .map_err(crate::agents::as_capability_error)?
+                    } else {
+                        Vec::new()
+                    };
+                    Ok(Success::text(text).with_value(&value).tainted(taints))
                 }
                 None => Err(CapabilityError::UnsupportedOperation {
                     detail: "only an agent that delegates publishes its children's change sets"
@@ -2380,6 +2414,7 @@ fn render_control(outcome: ControlOutcome) -> Success {
                 read_messages: Vec::new(),
                 state: Vec::new(),
                 viewed: None,
+                taints: Vec::new(),
             }
         }
         ControlOutcome::Written => Success::text("written"),
@@ -2392,6 +2427,7 @@ fn render_control(outcome: ControlOutcome) -> Success {
             read_messages: Vec::new(),
             state: Vec::new(),
             viewed: None,
+            taints: Vec::new(),
         },
         // A wait's answer names each process and how it ended, or that it
         // still runs.
@@ -2418,6 +2454,7 @@ fn render_control(outcome: ControlOutcome) -> Success {
                 read_messages: Vec::new(),
                 state: Vec::new(),
                 viewed: None,
+                taints: Vec::new(),
             }
         }
     }
@@ -2770,6 +2807,7 @@ fn failure(operation_id: OperationId, call: &ToolCall, error: &CapabilityError) 
         evidence_authority: None,
         viewed: None,
         needs_sign_in: matches!(error, CapabilityError::SignInNeeded { .. }),
+        taints: Vec::new(),
     }
 }
 
@@ -2781,6 +2819,7 @@ struct Success {
     read_messages: Vec<oath_core::ids::AgentMessageId>,
     state: Vec<oath_store::StateMutation>,
     viewed: Option<Arc<ViewedImage>>,
+    taints: Vec<crate::taint::Tainting>,
 }
 
 impl Success {
@@ -2793,6 +2832,7 @@ impl Success {
             read_messages: Vec::new(),
             state: result.state,
             viewed: None,
+            taints: result.taints,
         }
     }
 
@@ -2805,6 +2845,7 @@ impl Success {
             read_messages: Vec::new(),
             state: Vec::new(),
             viewed: None,
+            taints: Vec::new(),
         }
     }
 
@@ -2820,6 +2861,11 @@ impl Success {
 
     fn reading(mut self, messages: Vec<oath_core::ids::AgentMessageId>) -> Self {
         self.read_messages = messages;
+        self
+    }
+
+    fn tainted(mut self, taints: Vec<crate::taint::Tainting>) -> Self {
+        self.taints = taints;
         self
     }
 }

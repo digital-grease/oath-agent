@@ -1536,9 +1536,8 @@ impl Daemon {
                     task_repo::get(&reader, forked.task_id)?,
                     task_repo::get_state(&reader, forked.task_id)?,
                 ) {
-                    (Some(task), Some(state)) => {
-                        oath_protocol::dto::TaskSummary::from_domain(&task, &state)
-                    }
+                    // With the taint it carried from its parent at the cut.
+                    (Some(task), Some(state)) => snapshot::task_summary(&self.db, &task, &state)?,
                     _ => {
                         return Err(DaemonError::Configuration(format!(
                             "session {} was forked without a readable root task",
@@ -1690,7 +1689,7 @@ impl Daemon {
                 let mut children = Vec::new();
                 for child in task_repo::list_children(&reader, task_id)? {
                     if let Some(state) = task_repo::get_state(&reader, child.id)? {
-                        children.push(oath_protocol::dto::TaskSummary::from_domain(&child, &state));
+                        children.push(snapshot::task_summary(&self.db, &child, &state)?);
                     }
                 }
                 Ok((

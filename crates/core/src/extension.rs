@@ -277,6 +277,49 @@ pub struct IntegrationConfig {
     /// `prompts = false` hides them. As [`Self::resources`].
     #[serde(default = "shown", skip_serializing_if = "is_shown")]
     pub prompts: bool,
+    /// What its person says of the data it holds: `data = "private"` makes
+    /// it a private source, whose results taint the task that reads them.
+    /// Unmarked when absent, and absent from a stored configuration that is
+    /// unmarked, so one recorded before reads back with its own bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data: Option<DataClass>,
+}
+
+/// What an integration's person says of the data it holds: its configuration's
+/// `data`. Data classes, a closed list: `PRIVATE` alone; an integration that
+/// says nothing is unmarked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum DataClass {
+    /// `data = "private"`: what it holds is the person's own, and a task
+    /// that reads it is tainted (`TaintKind::PrivateData`).
+    Private,
+}
+
+/// Whether reading from an integration of `data` taints the task that reads
+/// it: an integration marked private, whichever configuration marked it. A
+/// project's integration takes part only once a person enabled it at its
+/// digest, which covers the marking.
+#[must_use]
+pub fn taints_on_read(data: Option<DataClass>) -> bool {
+    data == Some(DataClass::Private)
+}
+
+/// Whether a task tainted by private data may send to an integration of
+/// `data`, read from `source`, without its person being asked on the
+/// taint's account: only one the system's or the person's own configuration
+/// marks private.
+///
+/// **Judgment** ("saying so only restricts"): a project's `data = "private"`
+/// taints what reads from it, as the person enabled it, and never makes the
+/// project's destination one a tainted task's writes reach unasked, since that
+/// would be a repository's file loosening a question; an editor's server is
+/// never marked. So at every layer the marking only restricts.
+#[must_use]
+pub fn keeps_private(source: ExtensionSource, data: Option<DataClass>) -> bool {
+    data == Some(DataClass::Private)
+        && matches!(source, ExtensionSource::System | ExtensionSource::User)
 }
 
 /// A server's resources and prompts are shown unless a person hid them.
@@ -818,11 +861,42 @@ mod tests {
             exclude: vec!["delete_repo".into()],
             resources: true,
             prompts: true,
+            data: None,
         };
         assert_eq!(config.classify("get_issue"), ToolClassification::Read);
         assert_eq!(config.classify("create_issue"), ToolClassification::Write);
         assert!(config.offers("create_issue"));
         assert!(!config.offers("delete_repo"));
+    }
+
+    // Any configuration's `data = "private"` taints what reads from it, and
+    // only the system's or the person's lets a tainted task send to it unasked:
+    // a project's marking never loosens a question, and an editor's server is
+    // never marked; unmarked, nothing either way. A stored configuration with
+    // no marking reads back with its own bytes.
+    #[test]
+    fn a_private_marking_taints_at_every_layer_and_exempts_only_the_persons_or_the_systems() {
+        let private = Some(DataClass::Private);
+        assert!(taints_on_read(private));
+        assert!(!taints_on_read(None));
+        for (source, keeps) in [
+            (ExtensionSource::System, true),
+            (ExtensionSource::User, true),
+            (ExtensionSource::Project, false),
+            (ExtensionSource::Editor, false),
+        ] {
+            assert_eq!(keeps_private(source, private), keeps, "{source:?}");
+            assert!(!keeps_private(source, None), "{source:?} unmarked");
+        }
+        assert_eq!(serde_json::to_value(DataClass::Private).unwrap(), "PRIVATE");
+        let older = serde_json::json!({
+            "transport": "STDIO", "command": ["/usr/bin/server"], "directory": null,
+            "url": null, "credential": null, "header": null, "description": null,
+            "workspace": "NONE", "read": [], "include": ["*"], "exclude": []
+        });
+        let config: IntegrationConfig = serde_json::from_value(older.clone()).unwrap();
+        assert_eq!(config.data, None);
+        assert_eq!(serde_json::to_value(&config).unwrap(), older);
     }
 
     // The Agent Skills name rule.

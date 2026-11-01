@@ -272,6 +272,16 @@ pub const MIGRATIONS: &[Migration] = &[
         sql: include_str!("migrations/0038_extensions_and_mcp.sql"),
         rebuilds_tables: true,
     },
+    // Private-data taint: the taint a question was asked for, and a task's
+    // taint naming no operation for a prompt a person invoked (item 22). Its
+    // own number rather than an amendment of 0038, whose checksum a development
+    // store that applied it has recorded.
+    Migration {
+        version: 39,
+        name: "private_data_taint",
+        sql: include_str!("migrations/0039_private_data_taint.sql"),
+        rebuilds_tables: true,
+    },
 ];
 
 /// Every migration of the evaluation store, `eval.db`, in ascending version
@@ -1707,6 +1717,173 @@ mod tests {
         assert!(file("root_1", "a/AGENTS.md", 1, None, None).is_err());
         assert!(file("root_1", "b/AGENTS.md", 0, None, at).is_err());
         assert!(file("root_1", "c/AGENTS.md", 0, Some("principal_1"), None).is_err());
+        let broken: i64 = connection
+            .query_row("SELECT COUNT(*) FROM pragma_foreign_key_check", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(broken, 0);
+    }
+
+    #[test]
+    fn migration_0039_keeps_every_taint_lets_a_prompt_name_no_read_and_holds_a_questions_taint() {
+        // Item 22: 0039 rebuilds `task_taints`, keeping every row column for
+        // column, so a taint may name no operation, as a prompt its person
+        // invoked names none; and a question records the taint it was asked
+        // for, which is answered once, for its task, or no.
+        let connection = connection();
+        connection
+            .execute_batch(
+                "CREATE TABLE schema_migrations (
+                     version    INTEGER PRIMARY KEY,
+                     name       TEXT    NOT NULL,
+                     checksum   TEXT    NOT NULL,
+                     applied_at TEXT    NOT NULL
+                 ) STRICT;",
+            )
+            .unwrap();
+        let apply = |below: i64, from: i64| {
+            for migration in MIGRATIONS
+                .iter()
+                .filter(|m| m.version >= from && m.version < below)
+            {
+                if migration.rebuilds_tables {
+                    connection
+                        .pragma_update(None, "foreign_keys", "OFF")
+                        .unwrap();
+                }
+                apply_one(&connection, migration, &checksum(migration.sql)).unwrap();
+                if migration.rebuilds_tables {
+                    connection
+                        .pragma_update(None, "foreign_keys", "ON")
+                        .unwrap();
+                }
+            }
+        };
+        apply(39, 0);
+        connection
+            .execute_batch(
+                r#"INSERT INTO principals (id, kind, display_name, tenant_scope, status, created_at)
+                   VALUES ('principal_1', 'USER', 'local', NULL, 'ACTIVE', '2026-01-01T00:00:00Z');
+                   INSERT INTO sessions (id, principal_id, status, created_at, updated_at)
+                   VALUES ('session_1', 'principal_1', 'ACTIVE', '2026-01-01T00:00:00Z',
+                           '2026-01-01T00:00:00Z');
+                   INSERT INTO tasks (id, session_id, objective, success_criteria,
+                                      initial_constraints, contract_version, created_at)
+                   VALUES ('task_1', 'session_1', 'o', '[]', '[]', 1, '2026-01-01T00:00:00Z'),
+                          ('task_2', 'session_1', 'o', '[]', '[]', 1, '2026-01-01T00:00:00Z');
+                   INSERT INTO operations (id, kind, principal_id, status, recovery_strategy,
+                                           requested_at)
+                   VALUES ('operation_1', 'mcp', 'principal_1', 'REQUESTED',
+                           'NON_IDEMPOTENT_AMBIGUOUS', '2026-01-01T00:00:00Z');
+                   INSERT INTO extensions (id, class, publisher, name, version, digest, source,
+                       location, status, created_at, updated_at)
+                   VALUES ('ext_mcp', 'EXTERNAL_INTEGRATION', 'acme', 'notes', '1', 'blake3:11',
+                           'USER', '/u/notes', 'AVAILABLE', '2026-01-01T00:00:00Z',
+                           '2026-01-01T00:00:00Z');
+                   INSERT INTO integrations (extension_id, name, protocol, config)
+                   VALUES ('ext_mcp', 'notes', 'MCP', '{}');
+                   INSERT INTO task_taints (task_id, kind, integration_id, operation_id,
+                                            from_task_id, tainted_at)
+                   VALUES ('task_1', 'PRIVATE_DATA', 'ext_mcp', 'operation_1', NULL,
+                           '2026-01-01T00:00:01Z'),
+                          ('task_2', 'PRIVATE_DATA', 'ext_mcp', 'operation_1', 'task_1',
+                           '2026-01-01T00:00:02Z');
+                   INSERT INTO agent_profiles (id, name, version, role, epistemic_role,
+                       inference_requirements, capability_ceiling, status, created_at)
+                   VALUES ('profile_1', 'root', 1, 'r', 'IMPLEMENTER', '{}', '{}', 'ACTIVE',
+                           '2026-01-01T00:00:00Z');
+                   INSERT INTO agents (id, profile_id, principal_id, session_id, task_id,
+                       root_agent_id, depth, status, created_at)
+                   VALUES ('agent_1', 'profile_1', 'principal_1', 'session_1', 'task_1',
+                           'agent_1', 0, 'RUNNING', '2026-01-01T00:00:00Z');"#,
+            )
+            .unwrap();
+        let rows = |connection: &Connection| -> Vec<Vec<Option<String>>> {
+            let mut statement = connection
+                .prepare(
+                    "SELECT task_id, kind, integration_id, operation_id, from_task_id, tainted_at
+                     FROM task_taints ORDER BY task_id",
+                )
+                .unwrap();
+            statement
+                .query_map([], |row| {
+                    (0..6)
+                        .map(|i| row.get::<_, Option<String>>(i))
+                        .collect::<Result<Vec<_>, _>>()
+                })
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap()
+        };
+        let before = rows(&connection);
+        apply(40, 39);
+        assert_eq!(
+            rows(&connection),
+            before,
+            "every taint kept column for column"
+        );
+
+        // A prompt's taint names no read; the kind stays closed, and once
+        // per task and kind.
+        connection
+            .execute_batch(
+                "INSERT INTO tasks (id, session_id, objective, success_criteria,
+                                    initial_constraints, contract_version, created_at)
+                 VALUES ('task_3', 'session_1', 'o', '[]', '[]', 1, '2026-01-01T00:00:00Z');
+                 INSERT INTO task_taints (task_id, kind, integration_id, operation_id,
+                                          from_task_id, tainted_at)
+                 VALUES ('task_3', 'PRIVATE_DATA', 'ext_mcp', NULL, NULL,
+                         '2026-01-01T00:00:03Z');",
+            )
+            .unwrap();
+        assert!(
+            connection
+                .execute(
+                    "INSERT INTO task_taints (task_id, kind, integration_id, tainted_at)
+                     VALUES ('task_3', 'PRIVATE_DATA', 'ext_mcp', '2026-01-01T00:00:04Z')",
+                    [],
+                )
+                .is_err(),
+            "once per task and kind"
+        );
+        assert!(
+            connection
+                .execute(
+                    "INSERT INTO task_taints (task_id, kind, integration_id, tainted_at)
+                     VALUES ('task_3', 'PUBLIC_DATA', 'ext_mcp', '2026-01-01T00:00:04Z')",
+                    [],
+                )
+                .is_err(),
+            "closed kinds"
+        );
+
+        // A question's taint: closed, and answered once, for its task or no.
+        let question = |id: &str, taint: Option<&str>| {
+            connection.execute(
+                "INSERT INTO approval_requests (id, principal_id, requesting_agent_id, task_id,
+                     capability, resource_scope, reason, risk, status, created_at, taint)
+                 VALUES (?1, 'principal_1', 'agent_1', 'task_1', 'integration.mcp.write',
+                         '{\"kind\":\"NOTHING\"}', 'write', 'UNKNOWN', 'PENDING',
+                         '2026-01-01T00:00:05Z', ?2)",
+                rusqlite::params![id, taint],
+            )
+        };
+        question("approval_1", Some("PRIVATE_DATA")).unwrap();
+        question("approval_2", None).unwrap();
+        assert!(question("approval_3", Some("PUBLIC_DATA")).is_err());
+        let answer = |id: &str, resolution: &str| {
+            connection.execute(
+                "UPDATE approval_requests SET status = 'RESOLVED', resolution = ?2,
+                     resolved_at = '2026-01-01T00:00:06Z' WHERE id = ?1",
+                rusqlite::params![id, resolution],
+            )
+        };
+        for wide in ["ALLOWED_SESSION", "ALLOWED_POLICY"] {
+            assert!(answer("approval_1", wide).is_err(), "{wide}");
+        }
+        answer("approval_1", "ALLOWED_TASK").unwrap();
+        answer("approval_2", "ALLOWED_POLICY").unwrap();
         let broken: i64 = connection
             .query_row("SELECT COUNT(*) FROM pragma_foreign_key_check", [], |row| {
                 row.get(0)

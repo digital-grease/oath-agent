@@ -722,10 +722,13 @@ pub struct TaskTaint {
     /// parent and child or to a fork.
     pub integration_id: crate::ids::ExtensionId,
     /// The operation whose result first carried the data out of the source:
-    /// the call, the resource's read or the prompt's invocation. Carried
-    /// unchanged as the taint passes on, so every tainted task names the
-    /// read it descends from.
-    pub operation_id: crate::ids::OperationId,
+    /// the call, the resource's read, or the delegation a private remote
+    /// agent's task answers. Absent for a prompt its person invoked, which
+    /// no operation stands for: the `task.tainted` that recorded it is
+    /// caused by the person's message. Carried unchanged as the taint passes
+    /// on, so every tainted task names the read it descends from.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operation_id: Option<crate::ids::OperationId>,
     /// The task the taint passed from: a child whose result, message or
     /// change set its parent received, the parent whose delegation admitted
     /// a child, or the task a fork copied. Absent when the task's own read
@@ -828,7 +831,7 @@ mod tests {
             task_id: task,
             kind: TaintKind::PrivateData,
             integration_id: crate::ids::ExtensionId::generate(),
-            operation_id: crate::ids::OperationId::generate(),
+            operation_id: Some(crate::ids::OperationId::generate()),
             from_task_id: None,
             tainted_at: Timestamp::UNIX_EPOCH,
         };

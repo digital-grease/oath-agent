@@ -2257,3 +2257,200 @@ async fn a_verifier_routes_as_verification_preferring_another_family() {
     let share = oath_inference::routing::SAME_FAMILY_KEEPS as f64 / 100.0;
     assert!((kept - share).abs() < 1e-9, "{kept}");
 }
+
+// ── Private-data taint ────────────────────
+
+/// `task` read private data from an integration its person marked private,
+/// as the eighth unit's implementer handed an MCP tool would: the
+/// integration recorded, and the taint as the runtime records it.
+fn taint(lab: &Lab, task: oath_core::ids::TaskId) {
+    use oath_core::event::{NewEvent, StreamRef};
+    use oath_core::time::Clock as _;
+    let now = lab.clock.now();
+    let extension = oath_core::extension::Extension {
+        id: lab.writer.ids().next(),
+        identity: oath_core::extension::ExtensionIdentity {
+            class: oath_core::extension::ExtensionClass::ExternalIntegration,
+            publisher: "person".into(),
+            name: "notes".into(),
+            version: "0.0.0".into(),
+            digest: oath_core::artifact::ContentDigest::new(
+                oath_core::artifact::DigestAlgorithm::Blake3,
+                vec![5; 32],
+            )
+            .unwrap(),
+        },
+        source: oath_core::extension::ExtensionSource::User,
+        location: "/config/notes".into(),
+        workspace_id: None,
+        session_id: None,
+        status: oath_core::extension::ExtensionStatus::Available,
+        enabled_digest: None,
+        installed_identity: None,
+        created_at: now,
+        updated_at: now,
+    };
+    let taint = oath_core::task::TaskTaint {
+        task_id: task,
+        kind: oath_core::task::TaintKind::PrivateData,
+        integration_id: extension.id,
+        operation_id: None,
+        from_task_id: None,
+        tainted_at: now,
+    };
+    lab.writer
+        .commit_all(vec![
+            (
+                NewEvent::builder(
+                    StreamRef::extension(extension.id),
+                    now,
+                    DomainEvent::ExtensionInstalled(oath_core::event::ExtensionInstalled {
+                        extension_id: extension.id,
+                        identity: extension.identity.clone(),
+                        source: extension.source,
+                        cause: oath_core::event::InstallCause::Discovered,
+                    }),
+                )
+                .build(),
+                vec![oath_store::StateMutation::RecordExtension(Box::new(
+                    extension,
+                ))],
+            ),
+            (
+                NewEvent::builder(
+                    StreamRef::task(task),
+                    now,
+                    DomainEvent::TaskTainted(oath_core::event::TaskTainted::from(&taint)),
+                )
+                .build(),
+                vec![oath_store::StateMutation::InsertTaskTaint(taint)],
+            ),
+        ])
+        .unwrap();
+}
+
+fn taints_of(lab: &Lab, task: oath_core::ids::TaskId) -> Vec<oath_core::task::TaskTaint> {
+    oath_store::repository::taint::for_task(&lab.db.reader().unwrap(), task).unwrap()
+}
+
+// A tainted child's change set taints the parent that publishes it, with the
+// publish's outcome, naming the child's task; the parent was clean until the
+// change set reached its workspace.
+#[tokio::test]
+async fn a_tainted_childs_change_set_taints_the_parent_that_publishes_it() {
+    let (lab, session_id, named, host) = run_naming_host(
+        |_| {},
+        |named| {
+            let mut turns = implement_then_verify("PASS")(named);
+            turns.pop();
+            turns.push(publish(named.changeset));
+            turns.push(answer("published"));
+            turns
+        },
+    )
+    .await;
+    let root_task = session::get(&lab.db.reader().unwrap(), session_id)
+        .unwrap()
+        .unwrap()
+        .current_task_id
+        .unwrap();
+    taint(&lab, named.implementer);
+    assert!(taints_of(&lab, root_task).is_empty(), "clean before");
+    let asked =
+        oath_store::repository::approval::list_for_task(&lab.db.reader().unwrap(), root_task)
+            .unwrap();
+    desk(&lab)
+        .resolve(
+            asked[0].id,
+            oath_core::capability::ApprovalResolution::AllowedOnce,
+            oath_core::principal::LOCAL_USER,
+        )
+        .unwrap();
+    host.resume(session_id, Cancellation::new()).await.unwrap();
+    assert_eq!(
+        changeset(&lab, named.changeset).status,
+        oath_core::workspace::ChangeSetStatus::Published
+    );
+    let taints = taints_of(&lab, root_task);
+    assert_eq!(taints.len(), 1);
+    assert_eq!(taints[0].from_task_id, Some(named.implementer));
+    let events = lab.events(session_id);
+    let publish = events
+        .iter()
+        .find_map(|e| match &e.payload {
+            DomainEvent::ToolCallRequested(r) if r.tool_name == "changeset.publish" => {
+                Some(r.operation_id)
+            }
+            _ => None,
+        })
+        .unwrap();
+    let completed = events
+        .iter()
+        .find(|e| matches!(&e.payload, DomainEvent::OperationCompleted(c) if c.operation_id == publish))
+        .unwrap();
+    let tainted = events
+        .iter()
+        .find(|e| matches!(&e.payload, DomainEvent::TaskTainted(t) if t.task_id == root_task))
+        .unwrap();
+    assert_eq!(tainted.causation_id, Some(completed.id));
+    assert_eq!(tainted.global_seq.get(), completed.global_seq.get() + 1);
+}
+
+// A verifier handed a tainted child's change set is tainted at its admission,
+// though its delegating parent is clean, naming the change set's maker's task;
+// and the parent joining the verifier is tainted in turn.
+#[tokio::test]
+async fn a_verifier_handed_a_tainted_childs_change_set_is_tainted_at_its_admission() {
+    let mut named = Named::placeholders();
+    let script = |named: Named| {
+        vec![
+            delegate("implementer"),
+            join(),
+            create_notes(),
+            complete(named.implementer, 2),
+            answer("done"),
+            // The root's first prompt ends here.
+            answer("implemented"),
+            delegate_verifier(named.changeset),
+            join(),
+            shell("cat notes.txt"),
+            verdict(named.verifier, "PASS"),
+            answer("checked"),
+            answer("the change set was verified"),
+        ]
+    };
+    let mut settled = None;
+    for _ in 0..6 {
+        let lab = Lab::new();
+        let host = lab.host(&script(named));
+        let session_id = host.create_session("write notes").await.unwrap();
+        let _ = host
+            .prompt(session_id, "add notes", Cancellation::new())
+            .await;
+        // Between the implementer's join and the verifier's delegation,
+        // its task reads private data.
+        let implemented = named_by(&lab, session_id, named);
+        taint(&lab, implemented.implementer);
+        let _ = host
+            .prompt(session_id, "now verify", Cancellation::new())
+            .await;
+        let learned = named_by(&lab, session_id, named);
+        if learned == named {
+            settled = Some((lab, session_id));
+            break;
+        }
+        named = learned;
+    }
+    let (lab, session_id) = settled.expect("the identities settled");
+    let root_task = session::get(&lab.db.reader().unwrap(), session_id)
+        .unwrap()
+        .unwrap()
+        .current_task_id
+        .unwrap();
+    let verifier = taints_of(&lab, named.verifier);
+    assert_eq!(verifier.len(), 1, "tainted at its admission");
+    assert_eq!(verifier[0].from_task_id, Some(named.implementer));
+    let root = taints_of(&lab, root_task);
+    assert_eq!(root.len(), 1, "and its parent, joining it");
+    assert_eq!(root[0].from_task_id, Some(named.verifier));
+}

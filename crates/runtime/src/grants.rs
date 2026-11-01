@@ -350,6 +350,36 @@ pub fn commit_with_held(
     now: Timestamp,
     attribute: impl Fn(NewEventBuilder) -> NewEventBuilder,
 ) -> RuntimeResult<oath_core::event::EventEnvelope> {
+    commit_with_held_and(
+        writer,
+        event,
+        mutations,
+        operation_id,
+        held,
+        now,
+        attribute,
+        Vec::new(),
+    )
+}
+
+/// As [`commit_with_held`], with `with` committed after the operation's
+/// event in the same transaction: what its result carried into its task,
+/// a taint, each event of which names the operation's as its cause.
+///
+/// # Errors
+///
+/// As [`commit_with_held`].
+#[allow(clippy::too_many_arguments)]
+pub fn commit_with_held_and(
+    writer: &EventWriter,
+    event: NewEvent,
+    mutations: Vec<StateMutation>,
+    operation_id: OperationId,
+    held: Held,
+    now: Timestamp,
+    attribute: impl Fn(NewEventBuilder) -> NewEventBuilder,
+    with: Vec<(NewEvent, Vec<StateMutation>)>,
+) -> RuntimeResult<oath_core::event::EventEnvelope> {
     // Its identity is given here, so the grants' events can name it as
     // their cause before the writer commits it.
     let mut event = event;
@@ -358,6 +388,7 @@ pub fn commit_with_held(
     }
     let caused_by = event.id;
     let mut batch = vec![(event, mutations)];
+    batch.extend(with);
     batch.extend(held_changes(
         writer.database(),
         operation_id,

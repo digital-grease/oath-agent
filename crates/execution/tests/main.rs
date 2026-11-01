@@ -22,6 +22,7 @@ mod long_running_processes;
 mod operation_authorization;
 mod policy_broker;
 mod policy_settings;
+mod private_data_taint;
 mod process_grants;
 #[cfg(target_os = "linux")]
 mod protected_paths;

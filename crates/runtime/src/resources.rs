@@ -248,7 +248,7 @@ impl ExtensionHost {
             .await?;
         // The server answered, and its answer is not yet recorded.
         oath_core::failpoint!("mcp.response_received");
-        taints_on_read(context, extension, config);
+        let taints = taints_on_read(context, extension, config);
         let identity = &extension.identity;
         let mut lines = vec![format!(
             "resource {uri} of integration {name} (source mcp:{name}), integration {} {}, read \
@@ -316,22 +316,27 @@ impl ExtensionHost {
             }),
             state: Vec::new(),
             artifacts: outcome.artifacts,
+            taints,
         })
     }
 }
 
-/// Where a read from a private integration taints its task: a resource read, or
-/// a prompt a person invoked, of an integration whose configuration says `data
-/// = "private"`, records `TaskTaint` in the commit of the result that caused
-/// it.
-///
-/// **The taint hook, deliberately empty.** Nothing reads `data` yet and no
-/// taint is recorded, so this changes nothing; fills it, here and at a tool's
-/// call, and the commit of the read's result is where its record joins.
-pub(crate) const fn taints_on_read(
+/// What a read from `extension` carries into the reading task: a resource read,
+/// or a prompt its person invoked, of an integration whose configuration says
+/// `data = "private"`, taints the task, the taint recorded in the commit of the
+/// result that caused it: the read's outcome, or the person's message that
+/// carries the prompt's answer. A prompt names no operation:
+/// `context.operation` is absent for it.
+pub(crate) fn taints_on_read(
     context: &CapabilityContext,
     extension: &Extension,
     config: &IntegrationConfig,
-) {
-    let _ = (context, extension, config);
+) -> Vec<crate::taint::Tainting> {
+    crate::taint::Tainting::on_read(
+        extension.id,
+        config.data,
+        context.operation.map(|operation| operation.operation_id),
+    )
+    .into_iter()
+    .collect()
 }

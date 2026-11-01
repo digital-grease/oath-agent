@@ -653,6 +653,24 @@ pub const BUILT_IN_REVEAL_RULE: PolicyRuleId = PolicyRuleId::from_uuid(uuid::Uui
     0x6f61_7468_0000_4000_8000_7265_7600_0001,
 ));
 
+/// The host's built-in rule that a task tainted by private data asks its
+/// person before every open-world send: an `integration.mcp.write` to an
+/// integration its system's or person's configuration does not mark private, an
+/// `integration.a2a.delegate` to a remote agent not marked private, the
+/// delegation and an answer to its task alike, and a process's own
+/// `network.connect`.
+///
+/// Held at the profile layer, as [`BUILT_IN_INTEGRATION_RULE`] is, and not
+/// a stored rule: the broker evaluates it where the request's task is
+/// tainted and the request is one of those sends, turning every verdict but
+/// a `DENY` into this question. A person's standing answer and a policy
+/// file's `ALLOW` do not waive it, and a `DENY` still denies; only an
+/// answer given to a question this rule asked, once for its operation or
+/// for its task, answers it.
+pub const BUILT_IN_TAINT_RULE: PolicyRuleId = PolicyRuleId::from_uuid(uuid::Uuid::from_u128(
+    0x6f61_7468_0000_4000_8000_7461_696e_0001,
+));
+
 /// The capabilities a process holds of its own and no agent does: what an
 /// `exec`'s or a `process.start`'s `grants` and `env_refs` ask for, held by
 /// the [`GrantSubject::Process`] subject for one operation
@@ -682,11 +700,34 @@ pub fn is_reveal(capability: &Capability) -> bool {
 /// host would refuse.
 #[must_use]
 pub fn answer_offered(capability: &Capability, resolution: ApprovalResolution) -> bool {
-    !is_reveal(capability)
+    answer_offered_for(capability, None, resolution)
+}
+
+/// As [`answer_offered`], for a question asked for `taint`: one the
+/// built-in taint rule asked ([`BUILT_IN_TAINT_RULE`]) is answered once,
+/// for its task, or denied, and never for a session or from now on, since
+/// an answer that outlives its task would waive the question in a task its
+/// person never saw tainted. The one rule the approval desk refuses an answer
+/// by and a client offers its person answers by.
+#[must_use]
+pub fn answer_offered_for(
+    capability: &Capability,
+    taint: Option<crate::task::TaintKind>,
+    resolution: ApprovalResolution,
+) -> bool {
+    let reveal = !is_reveal(capability)
         || matches!(
             resolution,
             ApprovalResolution::AllowedOnce | ApprovalResolution::Denied
-        )
+        );
+    let tainted = taint.is_none()
+        || matches!(
+            resolution,
+            ApprovalResolution::AllowedOnce
+                | ApprovalResolution::AllowedTask
+                | ApprovalResolution::Denied
+        );
+    reveal && tainted
 }
 
 /// The rules the host evaluates for `capability` without storing them:
@@ -1733,6 +1774,23 @@ pub struct ApprovalRequest {
     /// shown its identity and version. Absent for every other request.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub extension_id: Option<crate::ids::ExtensionId>,
+    /// The taint it is asked for, when the built-in taint rule asks it
+    /// ([`BUILT_IN_TAINT_RULE`]): its task read private data, and an open-world
+    /// send is asked about whatever a standing answer or a policy file's
+    /// `ALLOW` says. Answered once or for its task alone ([`Self::offers`]),
+    /// and only such an answer answers the rule. Absent for every other
+    /// request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub taint: Option<crate::task::TaintKind>,
+}
+
+impl ApprovalRequest {
+    /// Whether this request may be answered `resolution`
+    /// ([`answer_offered_for`]).
+    #[must_use]
+    pub fn offers(&self, resolution: ApprovalResolution) -> bool {
+        answer_offered_for(&self.capability, self.taint, resolution)
+    }
 }
 
 #[cfg(test)]
@@ -1777,6 +1835,37 @@ mod tests {
 
     fn later() -> Timestamp {
         Timestamp::from_unix_nanos(10_000_000_000).unwrap()
+    }
+
+    // A question the built-in taint rule asked is answered once, for its task,
+    // or denied, never for a session or from now on, so no answer to it
+    // outlives its task; and a secret's value stays once or denied whether or
+    // not its task is tainted.
+    #[test]
+    fn a_taints_question_is_answered_once_for_its_task_or_denied() {
+        use ApprovalResolution as R;
+        let write: Capability = "integration.mcp.write".parse().unwrap();
+        let reveal: Capability = "secrets.reveal".parse().unwrap();
+        let taint = Some(crate::task::TaintKind::PrivateData);
+        for (resolution, tainted, plain, revealed) in [
+            (R::AllowedOnce, true, true, true),
+            (R::AllowedTask, true, true, false),
+            (R::AllowedSession, false, true, false),
+            (R::AllowedPolicy, false, true, false),
+            (R::Denied, true, true, true),
+        ] {
+            assert_eq!(answer_offered_for(&write, taint, resolution), tainted);
+            assert_eq!(answer_offered_for(&write, None, resolution), plain);
+            assert_eq!(answer_offered(&write, resolution), plain);
+            assert_eq!(answer_offered_for(&reveal, taint, resolution), revealed);
+        }
+        assert_ne!(BUILT_IN_TAINT_RULE, BUILT_IN_INTEGRATION_RULE);
+        assert!(
+            built_in_rules(&write)
+                .iter()
+                .all(|r| r.id != BUILT_IN_TAINT_RULE),
+            "the taint rule is the broker's, never a stored or listed one"
+        );
     }
 
     // A derived grant is live only while every ancestor is ACTIVE and

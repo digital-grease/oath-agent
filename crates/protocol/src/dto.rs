@@ -718,6 +718,71 @@ pub struct TaskSummary {
     pub assigned_agent_id: Option<AgentId>,
     /// When it last changed.
     pub updated_at: Timestamp,
+    /// Its taints, by kind: it read private data, and each of its sends
+    /// outward is asked about. Never cleared within its task. Additive, and
+    /// absent when none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub taints: Vec<TaskTaintSummary>,
+}
+
+/// What a task's taint says, as a client is shown it (converted taint kinds).
+/// Closed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum TaintKind {
+    /// It read from a source its person marked private.
+    PrivateData,
+}
+
+impl From<oath_core::task::TaintKind> for TaintKind {
+    fn from(kind: oath_core::task::TaintKind) -> Self {
+        match kind {
+            oath_core::task::TaintKind::PrivateData => Self::PrivateData,
+        }
+    }
+}
+
+/// A task's taint, as a client is shown it: what it says, the private
+/// integration it came from, by its name where the host still knows it, the
+/// read it descends from and the task it passed from. Never what was read.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct TaskTaintSummary {
+    /// What it says.
+    pub kind: TaintKind,
+    /// The private integration whose data the task read.
+    pub integration_id: oath_core::ids::ExtensionId,
+    /// That integration's configured name, when its record is still known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub integration: Option<String>,
+    /// The read it descends from; absent for a prompt its person invoked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operation_id: Option<oath_core::ids::OperationId>,
+    /// The task it passed from, absent when the task's own read caused it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_task_id: Option<TaskId>,
+    /// When it was recorded.
+    pub tainted_at: Timestamp,
+}
+
+impl TaskTaintSummary {
+    /// The client's view of `taint`, naming its integration by
+    /// `integration`'s name when that is its record.
+    #[must_use]
+    pub fn from_domain(
+        taint: &oath_core::task::TaskTaint,
+        integration: Option<&oath_core::extension::Extension>,
+    ) -> Self {
+        Self {
+            kind: taint.kind.into(),
+            integration_id: taint.integration_id,
+            integration: integration
+                .filter(|record| record.id == taint.integration_id)
+                .map(|record| record.identity.name.clone()),
+            operation_id: taint.operation_id,
+            from_task_id: taint.from_task_id,
+            tainted_at: taint.tainted_at,
+        }
+    }
 }
 
 impl TaskSummary {
@@ -735,7 +800,15 @@ impl TaskSummary {
             status: state.status.into(),
             assigned_agent_id: task.assigned_agent_id,
             updated_at: state.updated_at,
+            taints: Vec::new(),
         }
+    }
+
+    /// The same summary, showing the task's `taints`.
+    #[must_use]
+    pub fn with_taints(mut self, taints: Vec<TaskTaintSummary>) -> Self {
+        self.taints = taints;
+        self
     }
 }
 
@@ -988,6 +1061,11 @@ pub struct PendingApproval {
     /// other request.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub extension: Option<ApprovalExtension>,
+    /// The taint it is asked for, when the built-in taint rule asked it:
+    /// its task read private data, named here with its source, and it is
+    /// answered once, for its task, or denied. Absent for every other request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub taint: Option<TaskTaintSummary>,
 }
 
 /// The extension a question was raised for, as a person is shown it: its
@@ -1050,7 +1128,43 @@ impl PendingApproval {
             created_at: request.created_at,
             expires_at: request.expires_at,
             extension: shown,
+            taint: None,
         }
+    }
+
+    /// The same question, naming the taint it was asked for, `taint`, its
+    /// task's record of the kind the request names. A request asked for no
+    /// taint, or a record of another task or kind, names none.
+    #[must_use]
+    pub fn with_taint(
+        mut self,
+        request: &ApprovalRequest,
+        taint: Option<&oath_core::task::TaskTaint>,
+        integration: Option<&oath_core::extension::Extension>,
+    ) -> Self {
+        self.taint = taint
+            .filter(|taint| request.taint == Some(taint.kind) && taint.task_id == request.task_id)
+            .map(|taint| TaskTaintSummary::from_domain(taint, integration));
+        self
+    }
+
+    /// The answers a client offers its person for this question, by the
+    /// host's own rule ([`oath_core::capability::answer_offered_for`]): a
+    /// secret's value once or denied, a tainted task's send once, for its
+    /// task, or denied, every other question every answer.
+    #[must_use]
+    pub fn offers(&self, answer: ApprovalAnswer) -> bool {
+        self.capability
+            .parse::<oath_core::capability::Capability>()
+            .map_or(true, |capability| {
+                oath_core::capability::answer_offered_for(
+                    &capability,
+                    self.taint
+                        .as_ref()
+                        .map(|_| oath_core::task::TaintKind::PrivateData),
+                    answer.into(),
+                )
+            })
     }
 }
 
@@ -1852,6 +1966,7 @@ mod tests {
             resolved_by: None,
             extension_id,
             resolved_via: None,
+            taint: None,
         }
     }
 
@@ -2291,6 +2406,93 @@ mod tests {
         );
         assert_eq!(
             serde_json::from_value::<PendingSignIn>(json).unwrap(),
+            pending
+        );
+    }
+
+    // A task's taints are additive on its summary, absent when none and from an
+    // older host's; a question asked for a taint names it with its source,
+    // never a record of another task or kind, and is offered once, for its
+    // task, or no; and a taint names no operation for a prompt.
+    #[test]
+    fn a_taint_is_shown_on_its_task_and_its_question_and_is_additive() {
+        let task = Task {
+            id: TaskId::generate(),
+            session_id: oath_core::ids::SessionId::generate(),
+            parent_task_id: None,
+            assigned_agent_id: None,
+            objective: "triage".into(),
+            deliverable: None,
+            success_criteria: Vec::new(),
+            initial_constraints: Vec::new(),
+            capability_request: Vec::new(),
+            context_spec: Default::default(),
+            workspace_spec: Default::default(),
+            budget_id: None,
+            result_schema: None,
+            contract_version: 1,
+            created_at: Timestamp::UNIX_EPOCH,
+            amended_at: None,
+            continues_task_id: None,
+            forked_from_task_id: None,
+        };
+        let state = DomainTaskState::initial(task.id, Timestamp::UNIX_EPOCH);
+        let clean = TaskSummary::from_domain(&task, &state);
+        let json = serde_json::to_value(&clean).unwrap();
+        assert!(json.get("taints").is_none(), "absent when none");
+        assert_eq!(serde_json::from_value::<TaskSummary>(json).unwrap(), clean);
+
+        let notes = oath_core::ids::ExtensionId::generate();
+        let taint = oath_core::task::TaskTaint {
+            task_id: task.id,
+            kind: oath_core::task::TaintKind::PrivateData,
+            integration_id: notes,
+            operation_id: None,
+            from_task_id: None,
+            tainted_at: Timestamp::UNIX_EPOCH,
+        };
+        let shown = TaskTaintSummary::from_domain(&taint, None);
+        let wire = serde_json::to_value(&shown).unwrap();
+        assert_eq!(wire["kind"], "PRIVATE_DATA");
+        assert!(wire.get("operation_id").is_none(), "a prompt names none");
+        assert!(wire.get("integration").is_none(), "no record, no name");
+        let tainted = clean.clone().with_taints(vec![shown.clone()]);
+        assert_eq!(serde_json::to_value(&tainted).unwrap()["taints"][0], wire);
+
+        let mut asked = request(ResourceScope::integration(notes), None);
+        asked.task_id = task.id;
+        let plain = PendingApproval::from_domain(&asked).with_taint(&asked, Some(&taint), None);
+        assert_eq!(
+            plain.taint, None,
+            "a question not asked for a taint names none"
+        );
+        assert!(plain.offers(ApprovalAnswer::AllowedSession));
+        asked.taint = Some(oath_core::task::TaintKind::PrivateData);
+        let pending = PendingApproval::from_domain(&asked).with_taint(&asked, Some(&taint), None);
+        assert_eq!(pending.taint, Some(shown));
+        for (answer, offered) in [
+            (ApprovalAnswer::AllowedOnce, true),
+            (ApprovalAnswer::AllowedTask, true),
+            (ApprovalAnswer::AllowedSession, false),
+            (ApprovalAnswer::AllowedPolicy, false),
+            (ApprovalAnswer::Denied, true),
+        ] {
+            assert_eq!(pending.offers(answer), offered, "{answer:?}");
+        }
+        let elsewhere = oath_core::task::TaskTaint {
+            task_id: TaskId::generate(),
+            ..taint
+        };
+        assert_eq!(
+            PendingApproval::from_domain(&asked)
+                .with_taint(&asked, Some(&elsewhere), None)
+                .taint,
+            None,
+            "another task's record is never named"
+        );
+        let json = serde_json::to_value(&pending).unwrap();
+        assert_eq!(
+            serde_json::from_value::<PendingApproval>(json).unwrap(),
             pending
         );
     }

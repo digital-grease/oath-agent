@@ -498,6 +498,7 @@ impl ExtensionHost {
                     }),
                     state: Vec::new(),
                     artifacts: Vec::new(),
+                    taints: Vec::new(),
                 })
             }
             Ok(Sent::Message(message)) => {
@@ -540,6 +541,7 @@ impl ExtensionHost {
                     }),
                     state: Vec::new(),
                     artifacts: result.map(|r| r.artifacts).unwrap_or_default(),
+                    taints: Vec::new(),
                 })
             }
             Err(error) => Err(self.unsent(&remote, &error, caused_by)),
@@ -685,7 +687,37 @@ impl ExtensionHost {
                 .caused_by(caused_by)
                 .build()
         };
-        self.writer.commit_all(vec![
+        // A private remote agent's task is tainted from its delegation: all it
+        // will return, its result, its artifacts and its questions, is that
+        // agent's, and the delegating task is tainted on receiving any of it as
+        // from a tainted child.
+        let tainted = crate::taint::commits(
+            &crate::taint::Tainting::on_read(
+                agent.extension_id,
+                agent.config.data,
+                Some(operation.operation_id),
+            )
+            .map(|tainting| oath_core::task::TaskTaint {
+                task_id,
+                kind: tainting.kind,
+                integration_id: tainting.integration_id,
+                operation_id: tainting.operation_id,
+                from_task_id: None,
+                tainted_at: now,
+            })
+            .into_iter()
+            .collect::<Vec<_>>(),
+            |builder| {
+                builder
+                    .principal(context.principal_id)
+                    .session(context.session_id)
+                    .task(task_id)
+                    .agent(context.agent_id)
+                    .workspace(context.workspace_id)
+                    .caused_by(caused_by)
+            },
+        );
+        let mut batch = vec![
             (
                 event(
                     StreamRef::task(task_id),
@@ -723,7 +755,9 @@ impl ExtensionHost {
                 ),
                 vec![StateMutation::InsertRemoteTask(Box::new(remote.clone()))],
             ),
-        ])?;
+        ];
+        batch.extend(tainted);
+        self.writer.commit_all(batch)?;
         Ok(remote)
     }
 
@@ -1426,6 +1460,7 @@ impl ExtensionHost {
             }),
             state: Vec::new(),
             artifacts: Vec::new(),
+            taints: Vec::new(),
         })
     }
 

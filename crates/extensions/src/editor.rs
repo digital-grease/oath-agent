@@ -122,6 +122,9 @@ pub fn offered(session_id: SessionId, server: Server) -> Result<Offered, Refusal
                     exclude: Vec::new(),
                     resources: true,
                     prompts: true,
+                    // An editor's server is never marked private: nothing
+                    // its person configured says so.
+                    data: None,
                 },
                 Vec::new(),
             )
@@ -166,6 +169,9 @@ pub fn offered(session_id: SessionId, server: Server) -> Result<Offered, Refusal
                     exclude: Vec::new(),
                     resources: true,
                     prompts: true,
+                    // An editor's server is never marked private: nothing
+                    // its person configured says so.
+                    data: None,
                 },
                 headers,
             )

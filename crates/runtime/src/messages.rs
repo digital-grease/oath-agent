@@ -525,6 +525,14 @@ pub struct Reader {
 /// context holding it has been sent to its recipient's model. `caused_by` is
 /// the invocation that sent it.
 ///
+/// A message from a tainted task taints its recipient's, in the same commit
+/// as its read, caused by it: a child's to its parent, a parent's to its child,
+/// and a private remote agent's question, whose task is tainted from its
+/// delegation. **Judgment:** the sender's task as it is when the message is
+/// read, not as it was when the message was sent, so a message sent just before
+/// its sender was tainted still taints, erring toward the question rather than
+/// a clock's order.
+///
 /// # Errors
 ///
 /// Returns the store's error.
@@ -538,27 +546,49 @@ pub fn mark_read(
     if messages.is_empty() {
         return Ok(());
     }
-    let batch = messages
-        .iter()
-        .map(|message_id| {
-            (
-                NewEvent::builder(
-                    StreamRef::agent(reader.agent_id),
-                    clock.now(),
-                    DomainEvent::AgentMessageRead(AgentMessageRead {
-                        message_id: *message_id,
-                    }),
-                )
+    let db = writer.database();
+    let mut batch = Vec::new();
+    let mut tainted: Vec<oath_core::task::TaskTaint> = Vec::new();
+    for message_id in messages {
+        let read = writer.ids().next();
+        batch.push((
+            NewEvent::builder(
+                StreamRef::agent(reader.agent_id),
+                clock.now(),
+                DomainEvent::AgentMessageRead(AgentMessageRead {
+                    message_id: *message_id,
+                }),
+            )
+            .id(read)
+            .principal(reader.principal_id)
+            .session(reader.session_id)
+            .task(reader.task_id)
+            .agent(reader.agent_id)
+            .caused_by(caused_by)
+            .build(),
+            vec![StateMutation::MarkAgentMessageRead(*message_id)],
+        ));
+        let Some(message) = agent_message::get(&db.reader()?, *message_id)? else {
+            continue;
+        };
+        if message.task_id == reader.task_id {
+            continue;
+        }
+        let passing = crate::taint::passed_from(db, message.task_id)?;
+        let fresh: Vec<_> = crate::taint::new_taints(db, reader.task_id, &passing, clock.now())?
+            .into_iter()
+            .filter(|taint| !tainted.iter().any(|held| held.kind == taint.kind))
+            .collect();
+        batch.extend(crate::taint::commits(&fresh, |builder| {
+            builder
                 .principal(reader.principal_id)
                 .session(reader.session_id)
                 .task(reader.task_id)
                 .agent(reader.agent_id)
-                .caused_by(caused_by)
-                .build(),
-                vec![StateMutation::MarkAgentMessageRead(*message_id)],
-            )
-        })
-        .collect();
+                .caused_by(read)
+        }));
+        tainted.extend(fresh);
+    }
     writer.commit_all(batch)?;
     Ok(())
 }

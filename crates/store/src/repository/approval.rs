@@ -34,7 +34,7 @@ const ENTITY: &str = "approval request";
 
 const COLUMNS: &str = "id, principal_id, requesting_agent_id, task_id, operation_id, capability, \
                        resource_scope, reason, risk, status, created_at, resolved_at, resolution, \
-                       resolved_by, expires_at, extension_id, resolved_via";
+                       resolved_by, expires_at, extension_id, resolved_via, taint";
 
 /// Record a request raised to a principal.
 ///
@@ -48,7 +48,7 @@ pub(crate) fn insert(tx: &Transaction<'_>, request: &ApprovalRequest) -> StoreRe
     let result = tx.execute(
         &format!(
             "INSERT INTO approval_requests ({COLUMNS})
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)"
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)"
         ),
         params![
             request.id.to_string(),
@@ -68,6 +68,7 @@ pub(crate) fn insert(tx: &Transaction<'_>, request: &ApprovalRequest) -> StoreRe
             request.expires_at.map(|at| at.to_rfc3339()),
             request.extension_id.map(|id| id.to_string()),
             request.resolved_via,
+            request.taint.as_ref().map(enum_to_sql).transpose()?,
         ],
     );
     result
@@ -314,5 +315,10 @@ fn from_row(row: &rusqlite::Row<'_>) -> StoreResult<ApprovalRequest> {
         expires_at: opt_timestamp_from_sql(TABLE, "expires_at", opt_text(row, 14)?)?,
         extension_id: opt_id_from_sql::<ExtensionId>(TABLE, "extension_id", opt_text(row, 15)?)?,
         resolved_via: opt_text(row, 16)?,
+        // The taint it was asked for, absent on every row written before
+        // migration 0039.
+        taint: opt_text(row, 17)?
+            .map(|raw| enum_from_sql(TABLE, "taint", &raw))
+            .transpose()?,
     })
 }

@@ -101,10 +101,12 @@ pub enum ApprovalError {
     },
     /// The answer is not one this request may be given: a `secrets.reveal`
     /// is answered once, for the process that asked, or denied, never for a
-    /// task, a session or as a standing rule. The request stays pending, for an
-    /// answer it may be given.
+    /// task, a session or as a standing rule; and a question the built-in taint
+    /// rule asked is answered once, for its task, or denied, never for a
+    /// session or as a standing rule. The request stays pending, for an answer
+    /// it may be given.
     #[error(
-        "approval request {approval_id} asks for a secret's value, which is allowed once or denied, not {resolution:?}"
+        "approval request {approval_id} is not answered {resolution:?}: a secret's value is allowed once or denied, and a send from a task that read private data is allowed once, for its task, or denied"
     )]
     AnswerNotOffered {
         /// Which request.
@@ -190,6 +192,16 @@ impl ApprovalDesk {
         risk: ApprovalRisk,
         extension_id: Option<oath_core::ids::ExtensionId>,
     ) -> Result<ApprovalRequest, ApprovalError> {
+        // A tainted task's open-world send is the built-in taint rule's
+        // question: recorded as such, so only an answer to it answers the rule,
+        // and named, with its source, in the question its person reads. Read
+        // here, where every question is raised, so no caller can raise one
+        // without it.
+        let taint = crate::taint::constraining(&self.db, request)?;
+        let mut reason = reason.into();
+        if let Some(taint) = &taint {
+            reason = format!("{reason}; {}", crate::taint::describe(&self.db, taint)?);
+        }
         let raised = ApprovalRequest {
             id: self.writer.ids().next(),
             principal_id: request.principal_id,
@@ -198,7 +210,7 @@ impl ApprovalDesk {
             operation_id,
             capability: request.capability.clone(),
             resource_scope: request.resource_scope.clone(),
-            reason: reason.into(),
+            reason,
             risk,
             status: ApprovalStatus::Pending,
             created_at: self.clock.now(),
@@ -208,6 +220,7 @@ impl ApprovalDesk {
             resolved_by: None,
             extension_id,
             resolved_via: None,
+            taint: taint.map(|taint| taint.kind),
         };
         let mut event = NewEvent::builder(
             StreamRef::task(raised.task_id),
@@ -271,10 +284,11 @@ impl ApprovalDesk {
             return Err(ApprovalError::NotPending { approval_id });
         }
         // A secret's value is the person's to give for each process: once, or
-        // not at all. Any wider answer is refused before it is recorded, and
-        // the question stays open. The rule clients offer their answers by, so
-        // none offers what this refuses.
-        if !oath_core::capability::answer_offered(&request.capability, resolution) {
+        // not at all; and a tainted task's send is allowed once or for its task
+        // at most. Any wider answer is refused before it is recorded, and the
+        // question stays open. The rule clients offer their answers by, so none
+        // offers what this refuses.
+        if !request.offers(resolution) {
             return Err(ApprovalError::AnswerNotOffered {
                 approval_id,
                 resolution,

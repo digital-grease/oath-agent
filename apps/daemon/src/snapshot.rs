@@ -66,7 +66,7 @@ pub fn build(
             task_repo::get(&reader, task_id)?,
             task_repo::get_state(&reader, task_id)?,
         ) {
-            (Some(task), Some(state)) => Some(TaskSummary::from_domain(&task, &state)),
+            (Some(task), Some(state)) => Some(task_summary(db, &task, &state)?),
             _ => None,
         },
         None => None,
@@ -78,7 +78,7 @@ pub fn build(
             continue;
         };
         if is_in_flight(state.status) {
-            active_tasks.push(TaskSummary::from_domain(&task, &state));
+            active_tasks.push(task_summary(db, &task, &state)?);
         }
     }
 
@@ -141,10 +141,24 @@ pub fn build(
                 .map(|id| oath_store::repository::extension::get(&reader, id))
                 .transpose()?
                 .flatten();
-            Ok(PendingApproval::from_domain_with(
-                request,
-                extension.as_ref(),
-            ))
+            // The taint it is asked for, with its source.
+            let taint = request
+                .taint
+                .map(|kind| oath_store::repository::taint::get(&reader, request.task_id, kind))
+                .transpose()?
+                .flatten();
+            let source = taint
+                .as_ref()
+                .map(|taint| oath_store::repository::extension::get(&reader, taint.integration_id))
+                .transpose()?
+                .flatten();
+            Ok(
+                PendingApproval::from_domain_with(request, extension.as_ref()).with_taint(
+                    request,
+                    taint.as_ref(),
+                    source.as_ref(),
+                ),
+            )
         })
         .collect::<Result<_, oath_store::StoreError>>()?,
         pending_memory_questions: pending_memory_questions(db, session_id)?,
@@ -382,5 +396,28 @@ pub fn summarize_task(db: &Arc<Database>, task_id: TaskId) -> DaemonResult<Optio
     let Some(state) = task_repo::get_state(&reader, task_id)? else {
         return Ok(None);
     };
-    Ok(Some(TaskSummary::from_domain(&task, &state)))
+    Ok(Some(task_summary(db, &task, &state)?))
+}
+
+/// `task` as a client sees it, with its taints: each naming its private
+/// integration by its name while its record is known.
+///
+/// # Errors
+///
+/// Returns the store's error.
+pub fn task_summary(
+    db: &Database,
+    task: &oath_core::task::Task,
+    state: &oath_core::task::TaskState,
+) -> Result<TaskSummary, oath_store::StoreError> {
+    let reader = db.reader()?;
+    let mut taints = Vec::new();
+    for taint in oath_store::repository::taint::for_task(&reader, task.id)? {
+        let source = oath_store::repository::extension::get(&reader, taint.integration_id)?;
+        taints.push(oath_protocol::dto::TaskTaintSummary::from_domain(
+            &taint,
+            source.as_ref(),
+        ));
+    }
+    Ok(TaskSummary::from_domain(task, state).with_taints(taints))
 }

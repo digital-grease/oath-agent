@@ -619,6 +619,7 @@ impl ExtensionHost {
                 },
             ))],
             artifacts,
+            taints: Vec::new(),
         })
     }
 

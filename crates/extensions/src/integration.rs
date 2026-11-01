@@ -15,6 +15,7 @@
 //! exclude = []
 //! resources = true                    # false hides its resources
 //! prompts = true                      # false hides its prompts
+//! data = "private"                    # what it returns taints the task
 //! ```
 //!
 //! A remote agent names its card, and nothing it would run:
@@ -26,7 +27,15 @@
 //! credential = "reviewer"             # a credential binding's name
 //! header = "X-Api-Key"                # bearer by default
 //! description = "Reviews a change"    # the card's otherwise
+//! data = "private"                    # what it returns taints the task
 //! ```
+//!
+//! `data = "private"` marks a private source: what it returns taints the task
+//! that reads it, and while a task is tainted each of its sends outward is
+//! asked about. Unmarked when absent; any other value refuses the integration,
+//! so a misspelling never leaves a source a person meant to mark private
+//! unmarked. A project's marking taints and never exempts its destination from
+//! the question ([`oath_core::extension::keeps_private`]).
 //!
 //! A remote agent's file is read from the system's and the person's
 //! configuration only, never a project's ([`crate::discovery`]): naming
@@ -41,7 +50,7 @@
 use std::net::IpAddr;
 use std::path::Path;
 
-use oath_core::extension::{IntegrationConfig, IntegrationTransport, WorkspaceRequest};
+use oath_core::extension::{DataClass, IntegrationConfig, IntegrationTransport, WorkspaceRequest};
 use oath_core::remote_agent::RemoteAgentConfig;
 
 use crate::refusal::Refusal;
@@ -75,6 +84,7 @@ const KNOWN: &[&str] = &[
     "exclude",
     "resources",
     "prompts",
+    "data",
 ];
 
 /// Headers a credential may never be sent in: those the transport itself
@@ -198,6 +208,7 @@ pub fn read(text: &str) -> Result<Read, Refusal> {
                 description: string("description")?
                     .map(|d| cut(d.trim(), MAX_DESCRIPTION_CHARS))
                     .filter(|d| !d.is_empty()),
+                data: data(string("data")?.as_deref())?,
             };
             check_remote_agent(&config)?;
             return Ok(Read {
@@ -242,12 +253,23 @@ pub fn read(text: &str) -> Result<Read, Refusal> {
         exclude: strings("exclude")?.unwrap_or_default(),
         resources: shown("resources")?,
         prompts: shown("prompts")?,
+        data: data(string("data")?.as_deref())?,
     };
     check(&config)?;
     Ok(Read {
         config: Configured::Mcp(config),
         unknown_keys,
     })
+}
+
+/// What `data` says: `"private"`, or nothing. Any other value refuses, failing
+/// closed.
+fn data(value: Option<&str>) -> Result<Option<DataClass>, Refusal> {
+    match value {
+        None => Ok(None),
+        Some("private") => Ok(Some(DataClass::Private)),
+        Some(_) => Err(refuse("`data` is \"private\", or absent")),
+    }
 }
 
 /// Refuse a configuration no remote agent may have: its card is HTTPS, or
@@ -521,5 +543,32 @@ mod tests {
         assert!(read(&A2A.replace("a2a", "acp")).is_err());
         assert!(read(&format!("{STDIO}card = \"https://x\"\n")).is_err());
         assert!(read(&format!("{STDIO}protocol = \"mcp\"\n")).is_ok());
+    }
+
+    // An MCP server's and a remote agent's `data = "private"` marks it a
+    // private source; absent, it is unmarked; and any other value refuses the
+    // integration, so a misspelling never leaves a source its person meant to
+    // mark private unmarked. `data` is a key this build knows.
+    #[test]
+    fn data_private_marks_a_server_or_a_remote_agent_and_any_other_value_refuses() {
+        let mcp = |extra: &str| read(&format!("{STDIO}{extra}"));
+        let Configured::Mcp(marked) = mcp("data = \"private\"\n").unwrap().config else {
+            panic!("an MCP server")
+        };
+        assert_eq!(marked.data, Some(DataClass::Private));
+        let Configured::Mcp(unmarked) = mcp("").unwrap().config else {
+            panic!("an MCP server")
+        };
+        assert_eq!(unmarked.data, None);
+        assert!(mcp("data = \"private\"\n").unwrap().unknown_keys.is_empty());
+        let a2a = |extra: &str| read(&format!("{A2A}{extra}"));
+        let Configured::A2a(agent) = a2a("data = \"private\"\n").unwrap().config else {
+            panic!("a remote agent")
+        };
+        assert_eq!(agent.data, Some(DataClass::Private));
+        for wrong in ["\"Private\"", "\"public\"", "\"\"", "true", "[\"private\"]"] {
+            assert!(mcp(&format!("data = {wrong}\n")).is_err(), "{wrong}");
+            assert!(a2a(&format!("data = {wrong}\n")).is_err(), "{wrong}");
+        }
     }
 }

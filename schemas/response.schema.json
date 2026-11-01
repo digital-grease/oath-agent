@@ -1033,6 +1033,13 @@
         "updated_at": {
           "description": "When it last changed.",
           "$ref": "#/$defs/Timestamp"
+        },
+        "taints": {
+          "description": "Its taints, by kind: it read private data, and each of its sends outward is\nasked about. Never cleared within its task. Additive, and absent when none.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/TaskTaintSummary"
+          }
         }
       },
       "required": [
@@ -1101,6 +1108,78 @@
       "description": "Opaque durable identifier of the form `agent_<uuid>`.",
       "type": "string",
       "pattern": "^agent_[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+    },
+    "TaskTaintSummary": {
+      "description": "A task's taint, as a client is shown it: what it says, the private\nintegration it came from, by its name where the host still knows it, the\nread it descends from and the task it passed from. Never what was read.",
+      "type": "object",
+      "properties": {
+        "kind": {
+          "description": "What it says.",
+          "$ref": "#/$defs/TaintKind"
+        },
+        "integration_id": {
+          "description": "The private integration whose data the task read.",
+          "$ref": "#/$defs/ExtensionId"
+        },
+        "integration": {
+          "description": "That integration's configured name, when its record is still known.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "operation_id": {
+          "description": "The read it descends from; absent for a prompt its person invoked.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/OperationId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "from_task_id": {
+          "description": "The task it passed from, absent when the task's own read caused it.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TaskId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "tainted_at": {
+          "description": "When it was recorded.",
+          "$ref": "#/$defs/Timestamp"
+        }
+      },
+      "required": [
+        "kind",
+        "integration_id",
+        "tainted_at"
+      ]
+    },
+    "TaintKind": {
+      "description": "What a task's taint says, as a client is shown it (converted taint kinds).\nClosed.",
+      "oneOf": [
+        {
+          "description": "It read from a source its person marked private.",
+          "type": "string",
+          "const": "PRIVATE_DATA"
+        }
+      ]
+    },
+    "ExtensionId": {
+      "description": "Opaque durable identifier of the form `extension_<uuid>`.",
+      "type": "string",
+      "pattern": "^extension_[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+    },
+    "OperationId": {
+      "description": "Opaque durable identifier of the form `operation_<uuid>`.",
+      "type": "string",
+      "pattern": "^operation_[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
     },
     "SessionListResult": {
       "description": "Result of [`Method::SessionList`].",
@@ -1499,6 +1578,17 @@
               "type": "null"
             }
           ]
+        },
+        "taint": {
+          "description": "The taint it is asked for, when the built-in taint rule asked it: its task\nread private data, named here with its source, and it is answered once, for\nits task, or denied. Absent for every other request.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TaskTaintSummary"
+            },
+            {
+              "type": "null"
+            }
+          ]
         }
       },
       "required": [
@@ -1515,11 +1605,6 @@
       "description": "Opaque durable identifier of the form `approval_<uuid>`.",
       "type": "string",
       "pattern": "^approval_[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
-    },
-    "OperationId": {
-      "description": "Opaque durable identifier of the form `operation_<uuid>`.",
-      "type": "string",
-      "pattern": "^operation_[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
     },
     "ApprovalRiskLevel": {
       "description": "How much a question puts at stake (risk, in the protocol's own spelling).\nExplanatory only; it authorizes nothing.",
@@ -1588,11 +1673,6 @@
         "version",
         "digest"
       ]
-    },
-    "ExtensionId": {
-      "description": "Opaque durable identifier of the form `extension_<uuid>`.",
-      "type": "string",
-      "pattern": "^extension_[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
     },
     "ExtensionKind": {
       "description": "What an extension is (converted). A runtime plugin has a wire value stores\none; the conversion stays fallible, so a class a later build adds is refused\nrather than invented.",

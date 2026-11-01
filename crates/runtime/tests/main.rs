@@ -56,6 +56,7 @@ mod outside_text;
 mod plan_deployments;
 mod plugin_host;
 mod policy_files;
+mod private_data_taint;
 mod process_secrets;
 mod python_execution;
 mod remote_delegation;

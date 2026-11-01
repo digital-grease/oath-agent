@@ -1464,6 +1464,7 @@ impl TurnRunner<'_> {
                     evidence_authority: None,
                     viewed: None,
                     needs_sign_in: false,
+                    taints: Vec::new(),
                 };
                 if let Err(reason) = self
                     .record_tool_outcome(handle, turn_id, &mut progress, &call.call, &refused)
@@ -3979,6 +3980,7 @@ impl TurnRunner<'_> {
             tool: call.name.clone(),
             capability: raised.capability.to_string(),
             reason: raised.reason.clone(),
+            taint: raised.taint,
         });
         // Asked, and nothing of the call run: a host that ends here leaves
         // the execution `UNKNOWN`, the question withdrawn and the call
@@ -4177,6 +4179,7 @@ impl TurnRunner<'_> {
             evidence_authority: None,
             viewed: None,
             needs_sign_in: false,
+            taints: Vec::new(),
         }
     }
 
@@ -4355,8 +4358,26 @@ impl TurnRunner<'_> {
                 .agent(handle.agent_id)
                 .workspace(handle.workspace_id)
         };
-        progress.last_event = self.commit_with_held(
-            attribute(builder).caused_by(progress.last_event),
+        // What its result carried into the task, a taint, commits with it,
+        // caused by its outcome's event, and only when it completed: a failed
+        // read carried nothing in.
+        let outcome_event = self.writer.ids().next();
+        let taints = if outcome.status == OperationStatus::Completed {
+            crate::taint::record(
+                self.writer.database(),
+                progress.task.id,
+                &outcome.taints,
+                self.clock.now(),
+                |builder| attribute(builder).caused_by(outcome_event),
+            )?
+        } else {
+            Vec::new()
+        };
+        progress.last_event = crate::grants::commit_with_held_and(
+            self.writer,
+            attribute(builder.id(outcome_event))
+                .caused_by(progress.last_event)
+                .build(),
             std::iter::once(StateMutation::SetOperationStatus {
                 operation_id: outcome.operation_id,
                 status: outcome.status,
@@ -4371,8 +4392,11 @@ impl TurnRunner<'_> {
             .collect(),
             outcome.operation_id,
             held,
+            self.clock.now(),
             attribute,
-        )?;
+            taints,
+        )?
+        .id;
         Ok(())
     }
 
@@ -6802,6 +6826,7 @@ fn python_outcome(
         evidence_authority: None,
         viewed: None,
         needs_sign_in: false,
+        taints: Vec::new(),
     })
 }
 

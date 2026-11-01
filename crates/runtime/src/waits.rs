@@ -62,6 +62,9 @@ pub struct WaitingQuestion {
     pub capability: String,
     /// What the person is asked, concretely.
     pub reason: String,
+    /// The taint it is asked for, when the built-in taint rule asked it,
+    /// which is then answered once, for its task, or denied.
+    pub taint: Option<oath_core::task::TaintKind>,
 }
 
 /// How a host's executions wait.
@@ -247,6 +250,7 @@ mod tests {
             tool: "inspect.file".to_owned(),
             capability: "filesystem.read".to_owned(),
             reason: "read src/lib.rs".to_owned(),
+            taint: None,
         };
         waits.tell(question.clone());
         assert_eq!(heard.recv().await.unwrap(), question);

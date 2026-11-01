@@ -1543,3 +1543,104 @@ async fn a_join_from_python_returns_once_its_child_ends_while_a_remote_task_it_d
         "the join returned with its child, not once the remote task ended"
     );
 }
+
+// A remote agent its person marks `data = "private"` taints the task it is
+// delegated, from its delegation, and its result taints the delegating task in
+// the commit of the join that shows it, naming that task and keeping the source
+// and the delegation it descends from; a second send to it, the agent being
+// private, is not asked on the taint's account, the person's answer for the
+// session still answering it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_private_remote_agents_result_taints_the_task_that_joins_it() {
+    // Each send names a task of its own, and each is done when asked.
+    let mut sent = 0;
+    let agent = Agent::start(Box::new(move |request: &Received| match request.method() {
+        "card" => card(port_of(request), false),
+        "SendMessage" => {
+            sent += 1;
+            rpc(
+                request,
+                json!({"task": {"id": format!("task-{sent}"), "contextId": "ctx-1",
+                                "status": {"state": "TASK_STATE_SUBMITTED"}}}),
+            )
+        }
+        "GetTask" => {
+            let mut done = completed();
+            done["id"] = request.body["params"]["id"].clone();
+            rpc(request, done)
+        }
+        _ => Answer::Hang,
+    }))
+    .await;
+    let lab = Lab::new(&agent);
+    std::fs::write(
+        lab.dir.path().join("config/integrations/reviewer.toml"),
+        format!(
+            "schema_version = 1\nprotocol = \"a2a\"\ncard = \"{}\"\ndata = \"private\"\n",
+            agent.card_url()
+        ),
+    )
+    .unwrap();
+    let (_rt, session_id, outcome) = run(
+        &lab,
+        &[
+            delegate(&[]),
+            join(),
+            delegate(&[]),
+            join(),
+            text("reviewed twice"),
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(outcome.outcome, LoopOutcome::TurnComplete, "{outcome:?}");
+    let reader = lab.db.reader().unwrap();
+    let reviewer = extension::remote_agents(&reader).unwrap()[0].extension_id;
+    let root_task = session::get(&reader, session_id)
+        .unwrap()
+        .unwrap()
+        .current_task_id
+        .unwrap();
+    drop(reader);
+    let remote = lab.remote_tasks(session_id);
+    let delegations = lab.operations(session_id, "agents.delegate_remote");
+    let taints_of =
+        |task| oath_store::repository::taint::for_task(&lab.db.reader().unwrap(), task).unwrap();
+    // Its task tainted from its delegation.
+    let first = taints_of(remote[0].task_id);
+    assert_eq!(
+        (
+            first[0].integration_id,
+            first[0].operation_id,
+            first[0].from_task_id
+        ),
+        (reviewer, Some(delegations[0].id), None)
+    );
+    // The delegating task, by the first join's commit.
+    let root = taints_of(root_task);
+    assert_eq!(root.len(), 1, "once");
+    assert_eq!(
+        (
+            root[0].integration_id,
+            root[0].operation_id,
+            root[0].from_task_id
+        ),
+        (reviewer, Some(delegations[0].id), Some(remote[0].task_id))
+    );
+    let events = lab.events(session_id);
+    let first_join = lab.operations(session_id, "agents.join")[0].id;
+    let completed = events
+        .iter()
+        .find(|e| matches!(&e.payload, DomainEvent::OperationCompleted(c) if c.operation_id == first_join))
+        .unwrap();
+    let tainted = events
+        .iter()
+        .find(|e| matches!(&e.payload, DomainEvent::TaskTainted(t) if t.task_id == root_task))
+        .unwrap();
+    assert_eq!(tainted.causation_id, Some(completed.id));
+    assert_eq!(tainted.global_seq.get(), completed.global_seq.get() + 1);
+    // The second send went once, unasked: the agent is private.
+    assert_eq!(agent.calls("SendMessage").len(), 2);
+    let asked = approval::list_for_task(&lab.db.reader().unwrap(), root_task).unwrap();
+    assert_eq!(asked.len(), 1, "{asked:?}");
+}

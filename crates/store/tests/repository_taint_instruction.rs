@@ -102,6 +102,7 @@ fn integration(h: &Harness, name: &str, session: Option<&Bootstrap>) -> Extensio
                     exclude: Vec::new(),
                     resources: true,
                     prompts: true,
+                    data: None,
                 },
                 catalog_version: 0,
                 protocol_version: None,
@@ -177,7 +178,7 @@ fn taint_of(
         task_id,
         kind: TaintKind::PrivateData,
         integration_id,
-        operation_id,
+        operation_id: Some(operation_id),
         from_task_id,
         tainted_at: h.now(),
     }

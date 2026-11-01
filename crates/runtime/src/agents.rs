@@ -665,6 +665,13 @@ impl AgentHost {
         };
         let mut handed = Vec::new();
         let mut seen = std::collections::HashSet::new();
+        // The tasks whose taints the child receives at its admission: its
+        // delegating task's, each handed change set's and result's source's,
+        // and a restart's lost task's, whose work its restart continues.
+        let mut received_from = vec![caller_task.id];
+        if let Some(restart) = restart {
+            received_from.push(restart.lost_task.id);
+        }
         for input in &request.inputs {
             if !seen.insert(*input) {
                 return Err(refused("an input is named twice"));
@@ -678,6 +685,7 @@ impl AgentHost {
                         .map(|owner| agent_repo::get_agent(&reader, owner))
                         .transpose()?
                         .flatten();
+                    received_from.extend(maker.as_ref().map(|maker| maker.task_id));
                     if !ended_child(maker) {
                         return Err(refused(format!(
                             "change set {id} was not made by one of this agent's ended children"
@@ -694,10 +702,15 @@ impl AgentHost {
                     // A child's, or a remote task this agent delegated; a
                     // result is recorded only once its source has ended.
                     let own = match (result.agent_id, result.remote_task_id) {
-                        (Some(agent), _) => ended_child(agent_repo::get_agent(&reader, agent)?),
+                        (Some(agent), _) => {
+                            let source = agent_repo::get_agent(&reader, agent)?;
+                            received_from.extend(source.as_ref().map(|source| source.task_id));
+                            ended_child(source)
+                        }
                         (None, Some(remote)) => {
-                            oath_store::repository::remote_task::get(&reader, remote)?
-                                .is_some_and(|task| task.requested_by_agent_id == caller.id)
+                            let source = oath_store::repository::remote_task::get(&reader, remote)?;
+                            received_from.extend(source.as_ref().map(|source| source.task_id));
+                            source.is_some_and(|task| task.requested_by_agent_id == caller.id)
                         }
                         (None, None) => false,
                     };
@@ -1040,6 +1053,42 @@ impl AgentHost {
                 ))],
             ));
         }
+        // What it receives at admission taints it in the same commit: a
+        // delegation from a tainted task, a tainted maker's change set or a
+        // tainted source's result handed to it, and the lost task a restart
+        // continues.
+        let mut passing = Vec::new();
+        for from in &received_from {
+            match crate::taint::passed_from(&self.db, *from) {
+                Ok(taints) => passing.extend(taints),
+                Err(error) => {
+                    let _ =
+                        self.workspaces
+                            .discard(view.id, "the child could not be admitted", &by);
+                    return Err(as_capability_error(error));
+                }
+            }
+        }
+        let taints = match crate::taint::new_taints(&self.db, child_task_id, &passing, now) {
+            Ok(taints) => taints,
+            Err(error) => {
+                let _ = self
+                    .workspaces
+                    .discard(view.id, "the child could not be admitted", &by);
+                return Err(as_capability_error(error));
+            }
+        };
+        batch.extend(crate::taint::commits(&taints, |builder| {
+            let builder = builder
+                .principal(context.principal_id)
+                .session(context.session_id)
+                .task(child_task_id)
+                .agent(child_id);
+            match caused_by {
+                Some(cause) => builder.caused_by(cause),
+                None => builder,
+            }
+        }));
         // Its view made, and nothing of its admission committed.
         oath_core::failpoint!("agents.admitting");
         if let Err(error) = self.writer.commit_all(batch) {
@@ -1653,7 +1702,7 @@ pub struct CancelRequest {
 }
 
 /// A host failure said as a tool's failure.
-fn as_capability_error(error: crate::error::RuntimeError) -> CapabilityError {
+pub(crate) fn as_capability_error(error: crate::error::RuntimeError) -> CapabilityError {
     match error {
         crate::error::RuntimeError::Store(error) => CapabilityError::Storage(error),
         other => CapabilityError::UnsupportedOperation {
@@ -2106,6 +2155,65 @@ impl AgentHost {
         Ok((text, joined(values, &pending, messages), shown))
     }
 
+    /// What the results a join of `targets` shows carry into the joining
+    /// task: the taints of each child's task whose result is recorded, and of
+    /// each remote task's local task that has ended, a private remote agent's
+    /// task tainted from its delegation; each passed on, recorded with the
+    /// join's outcome. A target still running shows nothing yet, and passes
+    /// nothing.
+    ///
+    /// # Errors
+    ///
+    /// Returns the store's error.
+    pub fn received_taints(
+        &self,
+        targets: &JoinTargets,
+    ) -> Result<Vec<crate::taint::Tainting>, CapabilityError> {
+        let pending = self.pending(targets)?;
+        let reader = self.db.reader()?;
+        let mut tasks = Vec::new();
+        for id in targets
+            .agents
+            .iter()
+            .filter(|id| !pending.agents.contains(id))
+        {
+            if let Some(agent) = agent_repo::get_agent(&reader, *id)? {
+                tasks.push(agent.task_id);
+            }
+        }
+        for id in targets
+            .remote
+            .iter()
+            .filter(|id| !pending.remote.contains(id))
+        {
+            if let Some(remote) = oath_store::repository::remote_task::get(&reader, *id)? {
+                tasks.push(remote.task_id);
+            }
+        }
+        drop(reader);
+        let mut out = Vec::new();
+        for task in tasks {
+            out.extend(crate::taint::passed_from(&self.db, task).map_err(as_capability_error)?);
+        }
+        Ok(out)
+    }
+
+    /// What a change set carries into the task that receives it: the taints of
+    /// the task of the child whose view made it, each passed on. A parent
+    /// receives one when it publishes it into its workspace, recorded with the
+    /// publish's outcome, and a verifier when it is admitted to a view holding
+    /// it.
+    ///
+    /// # Errors
+    ///
+    /// Returns the store's error.
+    pub fn changeset_taints(
+        &self,
+        changeset_id: oath_core::ids::ChangeSetId,
+    ) -> crate::error::RuntimeResult<Vec<crate::taint::Tainting>> {
+        changeset_taints(&self.db, changeset_id)
+    }
+
     /// Of `targets`, those whose result is not yet recorded: what a join
     /// still waits for.
     ///
@@ -2256,6 +2364,29 @@ impl AgentHost {
         }
         text.push_str(&unresulted);
         Ok((text, values))
+    }
+}
+
+/// The taints of the task of the child whose view made `changeset_id`,
+/// each passed on ([`AgentHost::changeset_taints`]); none for a change set
+/// no child's view made.
+fn changeset_taints(
+    db: &Database,
+    changeset_id: oath_core::ids::ChangeSetId,
+) -> crate::error::RuntimeResult<Vec<crate::taint::Tainting>> {
+    let reader = db.reader()?;
+    let maker = oath_store::repository::changeset::get(&reader, changeset_id)?
+        .and_then(|changeset| {
+            workspace_repo::get(&reader, changeset.source_workspace_id)
+                .ok()
+                .flatten()
+        })
+        .and_then(|view| view.owner_agent_id)
+        .and_then(|owner| agent_repo::get_agent(&reader, owner).ok().flatten());
+    drop(reader);
+    match maker {
+        Some(maker) => crate::taint::passed_from(db, maker.task_id),
+        None => Ok(Vec::new()),
     }
 }
 

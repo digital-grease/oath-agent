@@ -17,6 +17,10 @@
 //!   configuration, as any new session's are; none of the parent's grants or
 //!   answers, once or for its task, is carried.
 //! - **The person's pin**, copied, recorded on the fork's stream as a pin is.
+//! - **Its parent task's taint at the cut**, copied, naming the parent's
+//!   task and keeping its source and read
+//!   (item 13): the history to the cut is in its context, and the fork asks
+//!   before each send outward as its parent would.
 //! - **The same folder**, as it is now, not as it was at the cut; its first
 //!   turn is told so ([`fork_notice`]).
 //! - **Its kernel** starts, at its first execution, from the parent's save
@@ -316,6 +320,27 @@ impl InProcessSessionRuntime {
                 ],
             ),
         ];
+        // The parent task's taint at the cut, copied (item 13): what the fork's
+        // history holds of the parent's reads up to the cut is in its context,
+        // so a taint the parent's task held by then passes, naming that task
+        // and keeping its source and read.
+        batch.extend(crate::taint::commits(
+            &crate::taint::new_taints(
+                &self.db,
+                task_id,
+                &self.taints_at_cut(parent_task.id, fork_cursor)?,
+                now,
+            )?,
+            |builder| {
+                builder
+                    .principal(by)
+                    .session(session_id)
+                    .task(task_id)
+                    .agent(agent_id)
+                    .workspace(workspace_id)
+                    .caused_by(fork_cursor.event_id)
+            },
+        ));
         // The person's pin, copied: the fork's own record of it, so its route
         // is explained by its own history as any pin is.
         if let Some(pin) = parent.route_pin {
@@ -358,6 +383,33 @@ impl InProcessSessionRuntime {
             fork_cursor,
             checkpoint_id: checkpoint.id,
         })
+    }
+}
+
+impl InProcessSessionRuntime {
+    /// The taints `task` held at `cut`, each passed on: those whose
+    /// `task.tainted` is at or before the cut. A taint recorded after it, by a
+    /// result its history does not hold, is not.
+    fn taints_at_cut(
+        &self,
+        task: TaskId,
+        cut: LedgerCursor,
+    ) -> RuntimeResult<Vec<crate::taint::Tainting>> {
+        let recorded: Vec<oath_core::task::TaintKind> = oath_store::EventStore::read(
+            &self.events,
+            &oath_store::EventQuery::for_stream(StreamRef::task(task)),
+        )?
+        .into_iter()
+        .filter(|event| event.global_seq <= cut.global_seq)
+        .filter_map(|event| match event.payload {
+            DomainEvent::TaskTainted(tainted) => Some(tainted.kind),
+            _ => None,
+        })
+        .collect();
+        Ok(crate::taint::passed_from(&self.db, task)?
+            .into_iter()
+            .filter(|tainting| recorded.contains(&tainting.kind))
+            .collect())
     }
 }
 
