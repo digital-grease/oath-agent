@@ -33,9 +33,23 @@ impl Lab {
     /// A trusted project with a local server whose command lies within it,
     /// and a person's own declarative skill.
     fn new() -> Self {
+        Self::with(&[])
+    }
+
+    /// The same, with `extra` files written first, each by its path within
+    /// the lab's root, `{project}` and `{root}` in its content replaced.
+    fn with(extra: &[(&str, &str)]) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let root = std::fs::canonicalize(dir.path()).unwrap();
         let project = root.join("repo");
+        for (path, content) in extra {
+            write(
+                &root.join(path),
+                &content
+                    .replace("{project}", &project.display().to_string())
+                    .replace("{root}", &root.display().to_string()),
+            );
+        }
         write(&project.join("tools/server/run"), "#!/bin/sh\n");
         write(
             &project.join(".oath/integrations/tracker.toml"),
@@ -201,4 +215,82 @@ fn an_enable_or_disable_is_a_persons_act() {
         }
         other => panic!("{other:?}"),
     }
+}
+
+// A project's local server's declared network and secret references are shown
+// with its launch before a person enables it, and by the enable's answer: each
+// variable with the binding it names and how that binding would arrive, a
+// stand-in at its own destinations, a value, or nothing and why, and every
+// destination its process would reach. A server that declares nothing shows
+// nothing new, so an older client reads the listing as before.
+#[test]
+fn a_listing_and_an_enable_show_a_servers_declaration_resolved() {
+    use oath_protocol::command::SecretDelivery;
+    let lab = Lab::with(&[
+        (
+            "config/credentials.toml",
+            "schema_version = 1\n\
+             [credentials.gh-token]\nprocess = true\ndestinations = [\"api.example.com:443\"]\n\
+             inject = \"bearer\"\nenvironment = \"GH\"\n\
+             [credentials.signer]\nprocess = true\nreveal = true\nenvironment = \"SIGNER\"\n",
+        ),
+        ("repo/tools/fetch/run", "#!/bin/sh\n"),
+        (
+            "repo/.oath/integrations/fetch.toml",
+            "schema_version = 1\ntransport = \"stdio\"\n\
+             command = [\"{project}/tools/fetch/run\"]\ndirectory = \"{project}/tools/fetch\"\n\
+             network = [\"registry.example.com:443\"]\n\
+             [env]\nTOKEN = \"gh-token\"\nKEY = \"signer\"\nOTHER = \"absent\"\n",
+        ),
+    ]);
+    let listed = lab.list();
+    let tracker = listed.iter().find(|e| e.name == "tracker").unwrap();
+    assert_eq!(tracker.declared, None);
+    assert!(
+        !serde_json::to_string(tracker).unwrap().contains("declared"),
+        "absent when it declares nothing"
+    );
+    let fetch = listed.iter().find(|e| e.name == "fetch").unwrap();
+    assert!(!fetch.takes_part);
+    let declared = fetch.declared.as_ref().expect("its declaration shown");
+    assert_eq!(declared.network, ["registry.example.com:443"]);
+    assert_eq!(
+        declared.destinations,
+        ["registry.example.com:443", "api.example.com:443"],
+        "its own and its stand-in's binding's"
+    );
+    let env = |variable: &str| {
+        declared
+            .env
+            .iter()
+            .find(|e| e.variable == variable)
+            .unwrap()
+            .clone()
+    };
+    let token = env("TOKEN");
+    assert_eq!(
+        (token.binding.as_str(), token.delivery),
+        ("gh-token", SecretDelivery::StandIn)
+    );
+    assert_eq!(token.destinations, ["api.example.com:443"]);
+    assert_eq!(env("KEY").delivery, SecretDelivery::Value);
+    let other = env("OTHER");
+    assert_eq!(other.delivery, SecretDelivery::Unavailable);
+    assert!(other.why.is_some());
+
+    let enabled = match oath_daemon::answer_extension_request(
+        &lab.host,
+        Some(LOCAL_USER),
+        Request::ExtensionEnable(ExtensionEnableParams {
+            extension_id: fetch.extension_id,
+            digest: Some(fetch.digest.clone()),
+            visibility: None,
+        }),
+    )
+    .unwrap()
+    {
+        Response::ExtensionEnable(result) => result.extension,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(enabled.declared.as_ref(), Some(declared));
 }

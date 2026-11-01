@@ -55,6 +55,7 @@ fn config(read: &[&str], exclude: &[&str]) -> IntegrationConfig {
         resources: true,
         prompts: true,
         data: None,
+        declared: oath_core::extension::LaunchDeclaration::default(),
     }
 }
 

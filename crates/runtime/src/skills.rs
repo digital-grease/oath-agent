@@ -13,6 +13,12 @@
 //! the host are the filesystem and artifact calls those grants cover, each run
 //! as an ordinary operation of the calling agent, so a skill and a direct tool
 //! meet one privilege system.
+//!
+//! A skill whose manifest declares `network` or `env` has each invocation
+//! ask for them, joined to its authorization, per-process grants minted for its
+//! runner's process, which runs through its own egress gateway; what it
+//! returns, or says in failing, is scrubbed of what it holds. A child never
+//! invokes one.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -64,6 +70,9 @@ pub struct SkillLauncher {
     roots: crate::roots::RootDirectories,
     data_dir: PathBuf,
     artifacts: Arc<dyn oath_store::artifact::ArtifactStore>,
+    /// Where a manifest's declared references are read at an invocation; `None`
+    /// refuses every invocation of a skill that declares one.
+    secrets: Option<Arc<dyn oath_execution::process_secrets::ProcessSecrets>>,
 }
 
 impl SkillLauncher {
@@ -82,7 +91,19 @@ impl SkillLauncher {
             roots,
             data_dir,
             artifacts,
+            secrets: None,
         }
+    }
+
+    /// The same, a manifest's declared references read through `secrets`: the
+    /// bindings for processes a person declared.
+    #[must_use]
+    pub fn with_secrets(
+        mut self,
+        secrets: Arc<dyn oath_execution::process_secrets::ProcessSecrets>,
+    ) -> Self {
+        self.secrets = Some(secrets);
+        self
     }
 }
 
@@ -332,13 +353,33 @@ impl ExtensionHost {
                     "the arguments do not match the export's schema: {e}"
                 ))
             })?;
+        // A runner whose manifest declares network or secrets is launched
+        // under its own grants, asked for each invocation, which only a root
+        // agent asks for: a child's invocation of one is refused before
+        // anything is asked, as its delegation refuses handing one.
+        let declared = installed
+            .skill
+            .manifest
+            .as_ref()
+            .map(|m| m.declared.clone())
+            .unwrap_or_default();
+        if child && !declared.is_empty() {
+            return Err(unsupported(child_invocation_refused(local_name)));
+        }
         // A child's, over the export its delegation handed it alone; a root's,
         // over its session's workspace.
-        let authorization = if child {
+        let mut authorization = if child {
             capability.authorize_skill_invoke_item(context, installed.extension.id, &export.name)?
         } else {
             capability.authorize_skill_invoke(context)?
         };
+        if !declared.is_empty() {
+            authorization = authorization.joined(capability.authorize_launch(
+                context,
+                installed.extension.id,
+                &declared,
+            )?)?;
+        }
         Ok((
             authorization,
             SkillCall {
@@ -394,19 +435,41 @@ impl ExtensionHost {
             .installed(&manifest.environment_digest)
             .ok_or_else(|| skill_failed(FailureKind::Dependency, &install_again(), None))?;
 
+        // What its runner holds of its own, as its manifest declared it and
+        // this invocation's authorization granted it, read now; nothing for a
+        // skill that declares nothing.
+        let declared = manifest.declared.clone();
+        let elevated = if declared.is_empty() {
+            oath_execution::supervisor::Elevated::none()
+        } else {
+            oath_execution::capability::process::launch_elevation(
+                authorization,
+                call.installed.extension.id,
+                launcher.secrets.as_deref(),
+            )?
+            .ok_or_else(|| {
+                unsupported(format!(
+                    "skill {} declares network or secrets, and this invocation holds no launch \
+                     of its runner; nothing ran",
+                    identity.qualified()
+                ))
+            })?
+        };
         let intersection = self.mint_intersection(&context, operation_id, &call.export)?;
-        let result = self
-            .run_invocation(
-                &launcher,
-                &runtime,
-                &environment,
-                &context,
-                &call,
-                &intersection,
-                calls,
-                cancel,
-            )
-            .await;
+        // Boxed: an invocation's future is large, and the turn's would carry
+        // it inline.
+        let result = Box::pin(self.run_invocation(
+            &launcher,
+            &runtime,
+            &environment,
+            &context,
+            &call,
+            &intersection,
+            calls,
+            cancel,
+            elevated,
+        ))
+        .await;
         self.revoke_intersection(&context, &intersection);
         result
     }
@@ -422,8 +485,12 @@ impl ExtensionHost {
         intersection: &Intersection,
         calls: &mut dyn SkillCalls,
         cancel: Option<tokio::sync::watch::Receiver<bool>>,
+        elevated: oath_execution::supervisor::Elevated,
     ) -> CapabilityResult<ToolResult> {
         let access = intersection.access();
+        // What it returns or says in failing is scrubbed of what it holds,
+        // as a process's output is.
+        let scrubber = elevated.scrubber();
         let workspace_root = launcher.roots.path(context.workspace_id).ok_or_else(|| {
             CapabilityError::ProcessFailed {
                 detail: "the session's workspace is not open on this host".to_owned(),
@@ -431,8 +498,8 @@ impl ExtensionHost {
         })?;
         let channelled = launcher
             .supervisor
-            .start_channelled(Launch {
-                elevated: oath_execution::supervisor::Elevated::none(),
+            .start_extension(Launch {
+                elevated,
                 context,
                 access,
                 workspace_root: &workspace_root,
@@ -502,6 +569,7 @@ impl ExtensionHost {
             },
         })?;
         let writable = access == WorkspaceAccess::ReadWrite;
+        let invoked = scrubbed(&scrubber, invoked);
         self.judge(launcher, context, call, invoked, gate.denied)
             .map_err(|error| if writable { ambiguous(error) } else { error })
     }
@@ -671,6 +739,7 @@ impl ExtensionHost {
                 resource_scope: workspace.clone(),
                 operation: None,
                 process: None,
+                launching: None,
             });
             let parent = caller.iter().find(|g| {
                 g.capability == *capability
@@ -915,6 +984,51 @@ fn stored(traceback: Option<oath_core::ids::ArtifactId>) -> String {
     traceback.map_or_else(String::new, |id| {
         format!("; its traceback is stored as artifact {id}")
     })
+}
+
+/// Why a child agent does not invoke `local_name`, an export of a skill
+/// whose manifest declares network or secrets: each invocation asks for its
+/// runner's own grants, which only a root agent asks for.
+#[must_use]
+pub fn child_invocation_refused(local_name: &str) -> String {
+    format!(
+        "`{local_name}` is an export of an executable skill whose manifest declares network or \
+         secrets, which each invocation asks its person for, and a child agent never invokes \
+         one: its root invokes it"
+    )
+}
+
+/// `invoked` with every form of each value and stand-in `scrubber` holds
+/// replaced in what it returned and in what its failure says. A result is
+/// scrubbed as its JSON text, which a replacement keeps JSON; one that would no
+/// longer parse is kept as the scrubbed text.
+fn scrubbed(
+    scrubber: &oath_execution::scrub::Scrubber,
+    mut invoked: oath_execution::python::skill::Invoked,
+) -> oath_execution::python::skill::Invoked {
+    if !scrubber.is_active() {
+        return invoked;
+    }
+    let text = |value: &str| {
+        String::from_utf8_lossy(&oath_execution::scrub::Scrubber::whole(
+            scrubber,
+            value.as_bytes(),
+        ))
+        .into_owned()
+    };
+    invoked.outcome = match invoked.outcome {
+        Ok(value) => {
+            let scrubbed = text(&value.to_string());
+            Ok(serde_json::from_str(&scrubbed).unwrap_or(serde_json::Value::String(scrubbed)))
+        }
+        Err(mut failure) => {
+            failure.name = text(&failure.name);
+            failure.message = text(&failure.message);
+            failure.traceback = text(&failure.traceback);
+            Err(failure)
+        }
+    };
+    invoked
 }
 
 #[cfg(test)]

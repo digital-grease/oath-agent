@@ -56,6 +56,10 @@ pub struct Manifest {
     /// names the skill's environment: two skills share one only when both
     /// are identical.
     pub environment_digest: ContentDigest,
+    /// What its runner's launch declares it may reach and hold: `network`
+    /// and `[env]` ([`crate::declaration`]), shown when a person installs it,
+    /// covered by its digest, and asked for at each invocation.
+    pub declared: oath_core::extension::LaunchDeclaration,
 }
 
 /// One export of an executable skill.
@@ -246,6 +250,12 @@ struct RawManifest {
     runtime: RawRuntime,
     #[serde(default)]
     exports: Vec<RawExport>,
+    /// Its runner's network, read by [`crate::declaration::read`].
+    #[serde(default)]
+    network: Option<toml::Value>,
+    /// Its runner's secret references, likewise.
+    #[serde(default)]
+    env: Option<toml::Value>,
 }
 
 #[derive(serde::Deserialize)]
@@ -300,6 +310,8 @@ fn read_manifest(
     if raw.exports.is_empty() {
         return Err(Refusal::Manifest("an executable skill has an export"));
     }
+    let declared = crate::declaration::read(raw.network.as_ref(), raw.env.as_ref())
+        .map_err(Refusal::Manifest)?;
     let requirements = package.get("requirements.txt").ok_or(Refusal::Manifest(
         "an executable skill has a requirements.txt",
     ))?;
@@ -381,6 +393,7 @@ fn read_manifest(
         Manifest {
             exports,
             environment_digest: digest(hasher),
+            declared,
         },
     ))
 }
@@ -619,6 +632,61 @@ mod tests {
         assert_eq!(
             manifest.exports[0].capability_ceiling,
             ["filesystem.read".parse::<Capability>().unwrap()]
+        );
+    }
+
+    // An executable skill's manifest declares its runner's network and secret
+    // references, and the package's digest, which a person installs and a
+    // project's enable is at, covers them: a changed declaration is a new
+    // digest and a new environment.
+    #[test]
+    fn a_manifests_declaration_is_read_and_its_digest_covers_it() {
+        // The keys are top-level, so they go before the first table.
+        let declaring = MANIFEST.replacen(
+            "[runtime]",
+            "network = [\"api.example.com:443\"]\n[env]\nTOKEN = \"gh-token\"\n[runtime]",
+            1,
+        );
+        let skill = read(
+            "release-audit",
+            &executable(&declaring, REQUIREMENTS),
+            "user",
+            &supported(),
+        )
+        .unwrap();
+        let manifest = skill.manifest.as_ref().unwrap();
+        assert_eq!(
+            manifest.declared.network[0].to_string(),
+            "api.example.com:443"
+        );
+        assert_eq!(manifest.declared.env["TOKEN"], "gh-token");
+        let plain = read(
+            "release-audit",
+            &executable(MANIFEST, REQUIREMENTS),
+            "user",
+            &supported(),
+        )
+        .unwrap();
+        assert!(plain.manifest.as_ref().unwrap().declared.is_empty());
+        assert_ne!(skill.identity.digest, plain.identity.digest);
+        assert_ne!(
+            manifest.environment_digest,
+            plain.manifest.unwrap().environment_digest
+        );
+        // A manifest never defines a binding.
+        let defining = MANIFEST.replacen(
+            "[runtime]",
+            "[env.TOKEN]\nkeyring = { service = \"oath\", account = \"gh\" }\n[runtime]",
+            1,
+        );
+        assert!(
+            read(
+                "release-audit",
+                &executable(&defining, REQUIREMENTS),
+                "user",
+                &supported()
+            )
+            .is_err()
         );
     }
 

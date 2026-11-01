@@ -125,6 +125,10 @@ pub fn offered(session_id: SessionId, server: Server) -> Result<Offered, Refusal
                     // An editor's server is never marked private: nothing
                     // its person configured says so.
                     data: None,
+                    // Nor does it declare network or secrets: no file a
+                    // person enables at a digest names them, so it runs with
+                    // none, as before.
+                    declared: oath_core::extension::LaunchDeclaration::default(),
                 },
                 Vec::new(),
             )
@@ -172,6 +176,10 @@ pub fn offered(session_id: SessionId, server: Server) -> Result<Offered, Refusal
                     // An editor's server is never marked private: nothing
                     // its person configured says so.
                     data: None,
+                    // Nor does it declare network or secrets: no file a
+                    // person enables at a digest names them, so it runs with
+                    // none, as before.
+                    declared: oath_core::extension::LaunchDeclaration::default(),
                 },
                 headers,
             )

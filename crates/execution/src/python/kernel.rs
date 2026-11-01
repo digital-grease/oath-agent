@@ -341,6 +341,10 @@ impl Kernel {
             stdin,
             stdout,
             control,
+            // A kernel's holds nothing; a skill's runner's result and
+            // failure are scrubbed by the skill manager, which holds the
+            // same.
+            scrubber: _,
         } = channelled;
         let mut reader = FrameReader::new(stdout);
         let first = tokio::time::timeout(HELLO_TIMEOUT, reader.read()).await;

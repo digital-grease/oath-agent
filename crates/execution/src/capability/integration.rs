@@ -153,6 +153,34 @@ pub trait IntegrationCapability: Send + Sync + std::fmt::Debug {
         context: &CapabilityContext,
         integration_id: oath_core::ids::ExtensionId,
     ) -> CapabilityResult<Authorization>;
+
+    /// Authorize the launch of `extension_id`'s process, a local MCP server
+    /// or an executable skill's runner, holding what `declared` says, for
+    /// the call `context` names ([`super::process::authorize_launch`]): joined
+    /// to the call's own authorization, so its questions are asked before
+    /// anything of the call is sent.
+    ///
+    /// Refused unless the host gave this capability what a launch needs, as
+    /// a child agent's is not: a launch asking for nothing of its own is
+    /// never asked for here.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::CapabilityError::UnsupportedOperation`] where no
+    /// launch may be authorized, and as
+    /// [`super::process::authorize_launch`].
+    fn authorize_launch(
+        &self,
+        context: &CapabilityContext,
+        extension_id: oath_core::ids::ExtensionId,
+        declared: &oath_core::extension::LaunchDeclaration,
+    ) -> CapabilityResult<Authorization> {
+        let _ = (context, extension_id, declared);
+        Err(crate::CapabilityError::UnsupportedOperation {
+            detail: "this agent launches no server or skill that declares network or secrets"
+                .to_owned(),
+        })
+    }
 }
 
 /// The capability an MCP tool of `classification` is called under.
@@ -219,13 +247,37 @@ pub fn require_skill_invoke(authorization: &Authorization) -> CapabilityResult<(
 #[derive(Debug)]
 pub struct BrokeredIntegration {
     broker: Arc<dyn CapabilityBroker>,
+    /// What a launch's declaration is authorized with, a root agent's alone:
+    /// where its references' bindings are found, and the supervisor whose
+    /// identities its process is minted from.
+    launches: Option<(
+        Arc<dyn crate::process_secrets::ProcessSecrets>,
+        Arc<crate::supervisor::ProcessSupervisor>,
+    )>,
 }
 
 impl BrokeredIntegration {
-    /// Deciding through `broker`.
+    /// Deciding through `broker`, authorizing no launch of its own.
     #[must_use]
     pub fn new(broker: Arc<dyn CapabilityBroker>) -> Self {
-        Self { broker }
+        Self {
+            broker,
+            launches: None,
+        }
+    }
+
+    /// The same, authorizing a launch's declaration, its references'
+    /// bindings found by `secrets` and its process's identity minted by
+    /// `supervisor`: a root agent's, as a root's processes alone name secret
+    /// references.
+    #[must_use]
+    pub fn with_launches(
+        mut self,
+        secrets: Arc<dyn crate::process_secrets::ProcessSecrets>,
+        supervisor: Arc<crate::supervisor::ProcessSupervisor>,
+    ) -> Self {
+        self.launches = Some((secrets, supervisor));
+        self
     }
 }
 
@@ -315,6 +367,28 @@ impl IntegrationCapability for BrokeredIntegration {
             self.broker.as_ref(),
             &remote_delegation_capability(),
             oath_core::capability::ResourceScope::integration(integration_id),
+        )
+    }
+
+    fn authorize_launch(
+        &self,
+        context: &CapabilityContext,
+        extension_id: oath_core::ids::ExtensionId,
+        declared: &oath_core::extension::LaunchDeclaration,
+    ) -> CapabilityResult<Authorization> {
+        let Some((secrets, supervisor)) = &self.launches else {
+            return Err(crate::CapabilityError::UnsupportedOperation {
+                detail: "this agent launches no server or skill that declares network or secrets"
+                    .to_owned(),
+            });
+        };
+        super::process::authorize_launch(
+            context,
+            self.broker.as_ref(),
+            Some(secrets.as_ref()),
+            supervisor.next_process_id(),
+            extension_id,
+            declared,
         )
     }
 }

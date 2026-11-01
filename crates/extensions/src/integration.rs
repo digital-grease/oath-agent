@@ -16,7 +16,16 @@
 //! resources = true                    # false hides its resources
 //! prompts = true                      # false hides its prompts
 //! data = "private"                    # what it returns taints the task
+//! network = ["api.github.com:443"]    # stdio: where its process may connect
+//!
+//! [env]                               # stdio: variables, each naming a
+//! GITHUB_TOKEN = "gh-token"           # binding for processes
 //! ```
+//!
+//! A local server's `network` and `env` are its launch's declaration
+//! ([`crate::declaration`]): shown when a person enables it, covered by its
+//! digest, and asked for at each launch. A remote server declares neither, its
+//! network being its own.
 //!
 //! A remote agent names its card, and nothing it would run:
 //!
@@ -85,6 +94,8 @@ const KNOWN: &[&str] = &[
     "resources",
     "prompts",
     "data",
+    "network",
+    "env",
 ];
 
 /// Headers a credential may never be sent in: those the transport itself
@@ -114,6 +125,8 @@ const MCP_ONLY: &[&str] = &[
     "exclude",
     "resources",
     "prompts",
+    "network",
+    "env",
 ];
 
 /// What a configuration configures.
@@ -254,6 +267,8 @@ pub fn read(text: &str) -> Result<Read, Refusal> {
         resources: shown("resources")?,
         prompts: shown("prompts")?,
         data: data(string("data")?.as_deref())?,
+        declared: crate::declaration::read(table.get("network"), table.get("env"))
+            .map_err(refuse)?,
     };
     check(&config)?;
     Ok(Read {
@@ -335,6 +350,14 @@ pub(crate) fn check(config: &IntegrationConfig) -> Result<(), Refusal> {
             }
             if config.workspace != WorkspaceRequest::None {
                 return Err(refuse("a remote integration sees no workspace"));
+            }
+            // A remote server's network is its own, and no process of this
+            // host's holds its secrets.
+            if !config.declared.is_empty() {
+                return Err(refuse(
+                    "`network` and `env` are a local integration's: a remote server's network \
+                     is its own",
+                ));
             }
             if config.header.is_some() && config.credential.is_none() {
                 return Err(refuse("`header` says where a `credential` goes"));
@@ -569,6 +592,38 @@ mod tests {
         for wrong in ["\"Private\"", "\"public\"", "\"\"", "true", "[\"private\"]"] {
             assert!(mcp(&format!("data = {wrong}\n")).is_err(), "{wrong}");
             assert!(a2a(&format!("data = {wrong}\n")).is_err(), "{wrong}");
+        }
+    }
+    // A local server's configuration declares its process's network and secret
+    // references, each variable naming a binding for processes by name; a
+    // remote server and a remote agent declare neither, their network being
+    // their own; and a declaration that would define a binding, rather than
+    // name one, refuses the integration.
+    #[test]
+    fn a_local_server_declares_network_and_env_and_a_remote_one_neither() {
+        let Configured::Mcp(config) = read(&format!(
+            "{STDIO}network = [\"api.github.com:443\"]\n[env]\nGITHUB_TOKEN = \"gh-token\"\n"
+        ))
+        .unwrap()
+        .config
+        else {
+            panic!("an MCP server")
+        };
+        assert_eq!(config.declared.network[0].to_string(), "api.github.com:443");
+        assert_eq!(config.declared.env["GITHUB_TOKEN"], "gh-token");
+        assert!(read(STDIO).unwrap().unknown_keys.is_empty());
+        let http = "schema_version = 1\ntransport = \"http\"\nurl = \"https://x/mcp\"\n";
+        assert!(read(&format!("{http}network = [\"x:443\"]\n")).is_err());
+        assert!(read(&format!("{http}[env]\nT = \"b\"\n")).is_err());
+        assert!(read(&format!("{A2A}network = [\"x:443\"]\n")).is_err());
+        assert!(read(&format!("{A2A}[env]\nT = \"b\"\n")).is_err());
+        for defining in [
+            "[env]\nGITHUB_TOKEN = { keyring = { service = \"oath\", account = \"gh\" } }\n",
+            "[env.GITHUB_TOKEN]\nenvironment = \"GH\"\n",
+            "[env]\nGITHUB_TOKEN = { value = \"ghp_inline\" }\n",
+        ] {
+            let refused = read(&format!("{STDIO}{defining}")).unwrap_err();
+            assert!(refused.to_string().contains("never here"), "{refused}");
         }
     }
 }

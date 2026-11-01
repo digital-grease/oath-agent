@@ -133,6 +133,7 @@ fn integration(
                     resources: true,
                     prompts: true,
                     data,
+                    declared: oath_core::extension::LaunchDeclaration::default(),
                 },
                 catalog_version: 0,
                 protocol_version: None,

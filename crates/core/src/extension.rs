@@ -283,6 +283,45 @@ pub struct IntegrationConfig {
     /// unmarked, so one recorded before reads back with its own bytes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub data: Option<DataClass>,
+    /// A local server's declared network and secret references: asked for at
+    /// each launch, and empty for a remote server, whose network is its own.
+    /// Its two keys are absent from a stored configuration that declares
+    /// nothing, so one recorded before reads back with its own bytes.
+    #[serde(flatten)]
+    pub declared: LaunchDeclaration,
+}
+
+/// What a local MCP server's configuration or an executable skill's
+/// manifest declares its launched process may reach and hold: `network`,
+/// destinations form, and `env`, each variable mapped to the name of a
+/// `process:<name>` credential binding, which only the system's or the person's
+/// `credentials.toml` declares.
+///
+/// A declaration grants nothing: it is shown to a person when they enable or
+/// install the extension, covered by its digest, and each launch asks for what
+/// it declares through per-process grants, `network.connect` and `secrets.use`
+/// asked unless a person's standing answer waives them, and `secrets.reveal`
+/// never waived. A binding that declares destinations gives the process a
+/// stand-in, whose destinations join its network as an `exec`'s do.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct LaunchDeclaration {
+    /// Where its process may connect, through its egress gateway.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub network: Vec<crate::egress::NetworkDestination>,
+    /// Its environment variables, each naming the `process:<name>` binding
+    /// put in it, by the binding's name.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub env: std::collections::BTreeMap<String, String>,
+}
+
+impl LaunchDeclaration {
+    /// Whether it declares nothing: a launch that asks for nothing of its
+    /// own, as every local server and skill.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.network.is_empty() && self.env.is_empty()
+    }
 }
 
 /// What an integration's person says of the data it holds: its configuration's
@@ -862,6 +901,7 @@ mod tests {
             resources: true,
             prompts: true,
             data: None,
+            declared: LaunchDeclaration::default(),
         };
         assert_eq!(config.classify("get_issue"), ToolClassification::Read);
         assert_eq!(config.classify("create_issue"), ToolClassification::Write);
@@ -897,6 +937,27 @@ mod tests {
         let config: IntegrationConfig = serde_json::from_value(older.clone()).unwrap();
         assert_eq!(config.data, None);
         assert_eq!(serde_json::to_value(&config).unwrap(), older);
+    }
+
+    // A local server's declaration is stored with its configuration, its
+    // network as typed destinations and its env as variables naming bindings,
+    // and absent when it declares nothing, so one stored before reads back with
+    // its own bytes (the test above).
+    #[test]
+    fn a_declaration_is_stored_with_its_configuration_and_absent_when_empty() {
+        let stored = serde_json::json!({
+            "transport": "STDIO", "command": ["/usr/bin/server"], "directory": null,
+            "url": null, "credential": null, "header": null, "description": null,
+            "workspace": "NONE", "read": [], "include": ["*"], "exclude": [],
+            "network": [{"kind": "HOST", "host": "api.github.com", "port": 443}],
+            "env": {"GITHUB_TOKEN": "gh-token"}
+        });
+        let config: IntegrationConfig = serde_json::from_value(stored.clone()).unwrap();
+        assert!(!config.declared.is_empty());
+        assert_eq!(config.declared.network[0].to_string(), "api.github.com:443");
+        assert_eq!(config.declared.env["GITHUB_TOKEN"], "gh-token");
+        assert_eq!(serde_json::to_value(&config).unwrap(), stored);
+        assert!(LaunchDeclaration::default().is_empty());
     }
 
     // The Agent Skills name rule.

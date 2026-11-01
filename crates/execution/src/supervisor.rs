@@ -95,8 +95,10 @@ pub struct Launch<'a> {
     pub protection: crate::protected::Protection,
     /// What the process holds of its own: the identity its grants were
     /// minted for, its destinations and its secrets' values. [`Elevated::none`]
-    /// for every process that asked for nothing, and always for a kernel's, a
-    /// local server's or a skill's, which never ask.
+    /// for every process that asked for nothing, and always for a kernel's,
+    /// which never asks; a local server's or a skill's runner's holds what its
+    /// declaration was granted for that launch, launched by
+    /// [`ProcessSupervisor::start_extension`].
     pub elevated: Elevated,
 }
 
@@ -145,7 +147,8 @@ impl Elevated {
     /// each stand-in, and each credential a stand-in stands for, which the
     /// process never holds and its gateway scrubs from every response
     /// besides.
-    fn scrubber(&self) -> crate::scrub::Scrubber {
+    #[must_use]
+    pub fn scrubber(&self) -> crate::scrub::Scrubber {
         crate::scrub::Scrubber::for_values(
             self.secrets
                 .iter()
@@ -591,24 +594,50 @@ impl ProcessSupervisor {
     /// Launch a process whose standard streams are a channel: a kernel.
     /// Registered as [`ProcessSupervisor::start`] registers one, with no
     /// operation of its own, and never held among the processes the process
-    /// tools reach.
+    /// tools reach. A kernel holds nothing of its own: a launch naming anything
+    /// is refused.
     ///
     /// # Errors
     ///
     /// As [`ProcessSupervisor::run`].
     pub async fn start_channelled(
         &self,
-        mut launch: Launch<'_>,
+        launch: Launch<'_>,
     ) -> CapabilityResult<crate::background::Channelled> {
-        let context = launch.context;
-        // A kernel, a local server and a skill's runner never ask for
-        // anything of their own.
+        // A kernel never asks for anything of its own.
         if !launch.elevated.is_empty() {
             return Err(CapabilityError::InvalidArguments {
                 detail: "a channelled process holds no grant or secret of its own".to_owned(),
             });
         }
-        let (prepared, process_id, sandbox_id, protected, _no_network) = self
+        self.start_channel(launch).await
+    }
+
+    /// Launch an extension's process whose standard streams are a channel:
+    /// a local MCP server, or an executable skill's runner, holding what
+    /// its configuration's or manifest's declaration was granted for this
+    /// launch, if anything: its own grants, minted for the identity it is
+    /// registered as, its egress gateway, ended and recorded with it, and its
+    /// values and stand-ins, put in its environment as an `exec`'s are, what it
+    /// writes to standard error scrubbed of them as it is kept
+    /// ([`crate::background::Channelled::scrubber`] is for its channel).
+    ///
+    /// # Errors
+    ///
+    /// As [`ProcessSupervisor::run`].
+    pub async fn start_extension(
+        &self,
+        launch: Launch<'_>,
+    ) -> CapabilityResult<crate::background::Channelled> {
+        self.start_channel(launch).await
+    }
+
+    async fn start_channel(
+        &self,
+        mut launch: Launch<'_>,
+    ) -> CapabilityResult<crate::background::Channelled> {
+        let context = launch.context;
+        let (prepared, process_id, sandbox_id, protected, egress) = self
             .register(
                 context,
                 launch.access,
@@ -630,12 +659,15 @@ impl ProcessSupervisor {
             &launch.cwd,
             &launch.command,
             true,
-            &Elevated::none(),
+            &launch.elevated,
         ) {
             Ok(child) => child,
             Err(error) => {
-                tracing::warn!(%error, "a registered kernel could not be launched");
+                tracing::warn!(%error, "a registered channelled process could not be launched");
                 self.unwatch(process_id);
+                if let Some(egress) = egress {
+                    egress.finish().await;
+                }
                 self.ended(context, process_id, empty_end(ProcessStatus::Failed));
                 return Err(CapabilityError::ProcessFailed {
                     detail: format!("{} could not be launched", launch.command.program),
@@ -652,8 +684,10 @@ impl ProcessSupervisor {
             clock: Arc::clone(&self.clock),
             artifacts: Arc::clone(&self.artifacts),
             protected,
-            scrubber: crate::scrub::Scrubber::none(),
-            egress: None,
+            // What it holds of its own, its values and stand-ins, scrubbed
+            // from what it writes; nothing for one that holds none.
+            scrubber: launch.elevated.scrubber(),
+            egress,
         }))
     }
 

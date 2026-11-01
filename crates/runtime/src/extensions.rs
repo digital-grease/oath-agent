@@ -646,13 +646,26 @@ impl ExtensionHost {
                 .cloned()
                 .collect();
         let discovery = oath_extensions::discover(&self.directories, project, &supported);
-        oath_extensions::sync(
+        let report = oath_extensions::sync(
             &self.db,
             &self.writer,
             self.clock.as_ref(),
             &discovery,
             oath_core::principal::LOCAL_USER,
         )?;
+        // A project's server whose digest changed, and with it perhaps its
+        // declared network or secrets, is disabled by the sync until a
+        // person enables it again; one running now is stopped, its own
+        // grants revoked.
+        if let Some(gateway) = &self.gateway {
+            for disabled in &report.disabled {
+                gateway.stop_integration(
+                    *disabled,
+                    "its integration's digest changed, so it is disabled until a person enables \
+                     it again",
+                );
+            }
+        }
         let reader = self.db.reader()?;
         let mut records = Vec::new();
         for found in &discovery.found {
@@ -996,9 +1009,34 @@ impl ExtensionHost {
         };
         for (found, record) in taking_part {
             if let FoundKind::Integration { name, config } = &found.kind {
+                // A local server that declares network or secrets is started
+                // for a listing holding nothing, and only until its catalog has
+                // been listed once: after that a search reads the catalog
+                // recorded, and a call starts it.
+                if !config.declared.is_empty() && !gateway.running(context.session_id, record.id) {
+                    let listed = self
+                        .db
+                        .reader()
+                        .ok()
+                        .and_then(|reader| extension_repo::get_integration(&reader, record.id).ok())
+                        .flatten()
+                        .is_some_and(|i| i.catalog_version > 0);
+                    if listed {
+                        continue;
+                    }
+                }
                 // A session not kept fails the connection before anything is
                 // sent: its credential is asked for first.
-                match gateway.connection(context, &record, name, config).await {
+                match gateway
+                    .connection(
+                        context,
+                        &record,
+                        name,
+                        config,
+                        crate::gateway::Launching::Listing,
+                    )
+                    .await
+                {
                     Ok(_) => {}
                     Err(CapabilityError::SignInNeeded { .. }) => signed_out.push(name.clone()),
                     Err(error) => {
@@ -1255,6 +1293,7 @@ impl ExtensionHost {
         context: &CapabilityContext,
         local_name: &str,
         arguments: &str,
+        child: bool,
     ) -> CapabilityResult<(Authorization, McpCall)> {
         if self.gateway.is_none() {
             return Err(CapabilityError::UnsupportedOperation {
@@ -1283,6 +1322,15 @@ impl ExtensionHost {
             tool.extension_id,
             &tool.remote_name,
         )?;
+        let authorization = self.with_launch(
+            capability,
+            context,
+            &extension,
+            &name,
+            &config,
+            authorization,
+            child,
+        )?;
         Ok((
             authorization,
             McpCall {
@@ -1295,6 +1343,52 @@ impl ExtensionHost {
                 },
             },
         ))
+    }
+
+    /// `authorization`, a call's to `extension`'s server, with the launch
+    /// of its local server joined to it when the call would start that
+    /// server under its declaration
+    /// ([`crate::gateway::McpGateway::needs_launch`]): its `network.connect`,
+    /// `secrets.use` and `secrets.reveal` asked for its process before anything
+    /// of the call is sent, built-in rules, and under the taint rule while the
+    /// task is tainted.
+    ///
+    /// **Judgment**: a child agent's call reaches such a server while it
+    /// runs, started by its root's call, and never starts one, since only a
+    /// root agent asks for a process's own grants; refused, saying so, before
+    /// anything is asked.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CapabilityError::UnsupportedOperation`] for a child's call
+    /// that would start one, and the launch's refusal or question.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn with_launch(
+        &self,
+        capability: &dyn oath_execution::capability::integration::IntegrationCapability,
+        context: &CapabilityContext,
+        extension: &Extension,
+        name: &str,
+        config: &oath_core::extension::IntegrationConfig,
+        authorization: Authorization,
+        child: bool,
+    ) -> CapabilityResult<Authorization> {
+        let Some(gateway) = &self.gateway else {
+            return Ok(authorization);
+        };
+        if !gateway.needs_launch(context.session_id, extension, config) {
+            return Ok(authorization);
+        }
+        if child {
+            return Err(CapabilityError::UnsupportedOperation {
+                detail: crate::gateway::child_launch_refused(name),
+            });
+        }
+        authorization.joined(capability.authorize_launch(
+            context,
+            extension.id,
+            &config.declared,
+        )?)
     }
 
     /// Send an authorized call.
@@ -1343,7 +1437,13 @@ impl ExtensionHost {
                 })?;
         let context = authorization.context();
         let connection = gateway
-            .connection(context, &call.extension, &call.name, &call.config)
+            .connection(
+                context,
+                &call.extension,
+                &call.name,
+                &call.config,
+                crate::gateway::Launching::Call(authorization),
+            )
             .await?;
         // Its request leaves the host next, once there is a connection to
         // write it.
@@ -1854,6 +1954,98 @@ pub struct Listed {
     pub prompts: Vec<oath_core::extension::IntegrationPrompt>,
     /// How many resources and templates its server last listed, shown.
     pub resources: usize,
+    /// A local server's or an executable skill's declared network and
+    /// secret references, resolved for a person to read before enabling or
+    /// installing it; `None` when it declares nothing.
+    pub declared: Option<DeclaredReach>,
+}
+
+/// What an extension's declaration asks for at each launch, resolved
+/// against the bindings a person declared, for a person to read: shown at
+/// `extension.enable`, in `extension.list` and by `oath extension install`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeclaredReach {
+    /// The destinations it names itself.
+    pub network: Vec<oath_core::egress::NetworkDestination>,
+    /// Each variable it names, with its binding and how it would arrive.
+    pub env: Vec<DeclaredReference>,
+    /// Every destination its process would reach: its own and each
+    /// stand-in's binding's, as a launch would ask for them.
+    pub destinations: Vec<oath_core::egress::NetworkDestination>,
+}
+
+/// One variable a declaration names.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeclaredReference {
+    /// The variable.
+    pub variable: String,
+    /// The binding for processes it names, by name.
+    pub binding: String,
+    /// How the binding would arrive, as it is declared now.
+    pub delivery: DeclaredDelivery,
+}
+
+/// How a declared binding would reach its process.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DeclaredDelivery {
+    /// A stand-in, swapped at these destinations alone.
+    StandIn(Vec<oath_core::egress::NetworkDestination>),
+    /// Its value, revealed to the process under `secrets.reveal`.
+    Value,
+    /// Nothing, and why: a launch naming it is refused.
+    Unavailable(&'static str),
+}
+
+/// `declared` resolved against the bindings for processes `db` holds now: each
+/// reference's delivery, and every destination its process would reach. A
+/// binding is read by name and never its material.
+///
+/// # Errors
+///
+/// Returns the store's error.
+pub fn resolve_declared(
+    db: &Database,
+    declared: &oath_core::extension::LaunchDeclaration,
+) -> RuntimeResult<DeclaredReach> {
+    let reader = db.reader()?;
+    let mut destinations = declared.network.clone();
+    let mut env = Vec::with_capacity(declared.env.len());
+    for (variable, binding) in &declared.env {
+        let found = oath_store::repository::credential::find(&reader, binding)?.filter(|b| {
+            b.provider_or_integration == oath_core::process::process_binding_target(&b.name)
+        });
+        let delivery = match found {
+            None => DeclaredDelivery::Unavailable(
+                "no binding for processes has this name in the system's or the person's \
+                 credentials.toml",
+            ),
+            Some(b) if b.status != oath_core::inference::CredentialStatus::Active => {
+                DeclaredDelivery::Unavailable("the binding is revoked")
+            }
+            Some(b) if b.reveal => DeclaredDelivery::Value,
+            Some(b) if !b.destinations.is_empty() && b.injection.is_some() => {
+                for destination in &b.destinations {
+                    if !destinations.contains(destination) {
+                        destinations.push(destination.clone());
+                    }
+                }
+                DeclaredDelivery::StandIn(b.destinations)
+            }
+            Some(_) => DeclaredDelivery::Unavailable(
+                "the binding declares neither destinations with their form nor reveal",
+            ),
+        };
+        env.push(DeclaredReference {
+            variable: variable.clone(),
+            binding: binding.clone(),
+            delivery,
+        });
+    }
+    Ok(DeclaredReach {
+        network: declared.network.clone(),
+        env,
+        destinations,
+    })
 }
 
 impl ExtensionHost {
@@ -2166,6 +2358,7 @@ impl ExtensionHost {
                     .map(|i| i.extension.id),
             );
         }
+        let installed = self.installed_skills()?;
         let mut out = Vec::new();
         for record in extension_repo::list(&reader)? {
             let root = match record.workspace_id {
@@ -2285,7 +2478,26 @@ impl ExtensionHost {
                 }
                 _ => 0,
             };
+            // What its launch declares: a local server's, from its
+            // configuration as recorded; an executable skill's, from the
+            // manifest found, else the one installed.
+            let declaration = match (&integration, found.get(&record.id)) {
+                (Some(i), _) => Some(i.config.declared.clone()),
+                (None, Some(f)) => match &f.kind {
+                    FoundKind::Skill(skill) => skill.manifest.as_ref().map(|m| m.declared.clone()),
+                    _ => None,
+                },
+                (None, None) => installed
+                    .iter()
+                    .find(|i| i.extension.id == record.id)
+                    .and_then(|i| i.skill.manifest.as_ref().map(|m| m.declared.clone())),
+            };
+            let declared = match declaration.filter(|d| !d.is_empty()) {
+                Some(declaration) => Some(resolve_declared(&self.db, &declaration)?),
+                None => None,
+            };
             out.push(Listed {
+                declared,
                 prompts,
                 resources,
                 found: found.contains_key(&record.id) || installed_elsewhere,
@@ -2350,6 +2562,11 @@ impl ExtensionHost {
             extension_id,
             by,
         )?;
+        // Its servers running now stop, their own grants revoked first, so
+        // nothing it was granted at a launch outlives the person's act.
+        if let Some(gateway) = &self.gateway {
+            gateway.stop_integration(extension_id, "its integration was disabled by its person");
+        }
         let lock_failure = self.relock(&extension)?;
         Ok(Enablement {
             extension,

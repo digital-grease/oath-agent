@@ -130,6 +130,17 @@ impl ExtensionHost {
             extension.id,
             IntegrationItem::Resource(request.uri.clone()),
         )?;
+        // A child is never offered this tool, so the read is a root's, and may
+        // start its server under its declaration.
+        let authorization = self.with_launch(
+            capability,
+            context,
+            &extension,
+            &name,
+            &config,
+            authorization,
+            false,
+        )?;
         Ok((
             authorization,
             McpCall {
@@ -239,7 +250,15 @@ impl ExtensionHost {
                     detail: "this host reaches no MCP server".to_owned(),
                 })?;
         let context = authorization.context();
-        let connection = gateway.connection(context, extension, name, config).await?;
+        let connection = gateway
+            .connection(
+                context,
+                extension,
+                name,
+                config,
+                crate::gateway::Launching::Call(authorization),
+            )
+            .await?;
         // A read is safely retried and never marked; the mark is the turn's to
         // keep or not.
         mark.dispatched(Vec::new())?;

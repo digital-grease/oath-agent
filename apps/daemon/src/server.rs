@@ -3527,6 +3527,7 @@ fn extension_entry(
             })
             .collect(),
         resources: u32::try_from(listed.resources).unwrap_or(u32::MAX),
+        declared: listed.declared.map(declared_entry),
         remote_agent: listed
             .remote_agent
             .map(|agent| oath_protocol::command::RemoteAgentEntry {
@@ -3545,6 +3546,49 @@ fn extension_entry(
                     }),
             }),
     })
+}
+
+/// What an extension declares its launched process may reach and hold,
+/// resolved, as the protocol shows it: by `extension.list` and
+/// `extension.enable`, and by `oath extension install` at the person's
+/// terminal.
+#[must_use]
+pub fn declared_entry(
+    reach: oath_runtime::extensions::DeclaredReach,
+) -> oath_protocol::command::ExtensionDeclaredEntry {
+    use oath_protocol::command::{DeclaredSecretEntry, SecretDelivery};
+    use oath_runtime::extensions::DeclaredDelivery;
+    let text = |destinations: &[oath_core::egress::NetworkDestination]| {
+        destinations.iter().map(ToString::to_string).collect()
+    };
+    oath_protocol::command::ExtensionDeclaredEntry {
+        network: text(&reach.network),
+        env: reach
+            .env
+            .into_iter()
+            .map(|reference| {
+                let (delivery, destinations, why) = match reference.delivery {
+                    DeclaredDelivery::StandIn(destinations) => {
+                        (SecretDelivery::StandIn, text(&destinations), None)
+                    }
+                    DeclaredDelivery::Value => (SecretDelivery::Value, Vec::new(), None),
+                    DeclaredDelivery::Unavailable(why) => (
+                        SecretDelivery::Unavailable,
+                        Vec::new(),
+                        Some(why.to_owned()),
+                    ),
+                };
+                DeclaredSecretEntry {
+                    variable: reference.variable,
+                    binding: reference.binding,
+                    delivery,
+                    destinations,
+                    why,
+                }
+            })
+            .collect(),
+        destinations: text(&reach.destinations),
+    }
 }
 
 /// Read a remote agent's card again and record it, as `principal`: the

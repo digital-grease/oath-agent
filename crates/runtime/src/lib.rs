@@ -199,6 +199,12 @@
 //! admission. It has no catalog and no discovery tool, and reads its instruction
 //! files from the person's folder at its parent's standing, as a root turn does.
 //!
+//! A local server or an executable skill may declare network and secret
+//! references: [`gateway`] and [`skills`] join each launch's questions to the call
+//! that starts it, launch it under the grants minted for its process, through its
+//! own egress gateway, and stop a disabled integration's servers with their grants
+//! revoked; a child reaches a running one and never starts one.
+//!
 //! # The session lifecycle
 //!
 //! A person pauses a session, and it starts no model call: a turn finishes what it

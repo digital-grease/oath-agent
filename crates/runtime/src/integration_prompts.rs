@@ -159,6 +159,7 @@ impl ExtensionHost {
             ),
             operation: None,
             process: None,
+            launching: None,
         };
         if let oath_execution::PolicyVerdict::Deny { rule_id } = broker.policy_verdict(&asked)? {
             return Err(refused(format!(
@@ -166,8 +167,17 @@ impl ExtensionHost {
                 request.prompt
             )));
         }
+        // The person's own act, which asks nothing: what runs is reused, and
+        // a server not running is started holding nothing of its own
+        // ([`crate::gateway::Launching::Listing`]).
         let connection = match gateway
-            .connection(context, &extension, &name, &config)
+            .connection(
+                context,
+                &extension,
+                &name,
+                &config,
+                crate::gateway::Launching::Listing,
+            )
             .await
         {
             Ok(connection) => connection,

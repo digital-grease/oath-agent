@@ -5,15 +5,27 @@
 //! listed and recorded; it is listed again when the server says its tools
 //! changed.
 //!
-//! A local server is started in a bubblewrap sandbox of its own, with no
-//! network, its install directory read-only and a private home, and a view
-//! of the session's workspace only where its configuration asks for one and
-//! the root agent's grants give it: grants derived for the server's
+//! A local server is started in a bubblewrap sandbox of its own, its
+//! install directory read-only and a private home, and a view of the
+//! session's workspace only where its configuration asks for one and the
+//! root agent's grants give it: grants derived for the server's
 //! `IntegrationSession`, which shape its sandbox and authorize nothing. It
 //! is an attached process of the root agent's, at most
 //! [`MAX_LOCAL_SERVERS_PER_SESSION`] to a session, and stops when the
 //! session closes or the host stops; its standard error is kept as an
 //! artifact with its end.
+//!
+//! It has no network and no secret unless its configuration declares them: then
+//! a model's call that starts it carries its launch's authorization
+//! ([`Launching::Call`]), per-process grants minted for its process, and it
+//! runs through its own egress gateway exactly as a process granted network
+//! does, what it writes scrubbed of what it holds. A search's listing and a
+//! person's prompt start it holding nothing ([`Launching::Listing`]), and a
+//! call stops such a server and starts it again under its launch. A server
+//! whose own grants are revoked, or whose declaration has changed since it
+//! started, is started again at the next call; one whose integration is
+//! disabled is stopped at once, its grants revoked
+//! ([`McpGateway::stop_integration`]).
 //!
 //! A remote server's credential is resolved at each request, and
 //! only while the `IntegrationSession` holds `secrets.use` for it, which the
@@ -170,6 +182,9 @@ pub enum ContentValue {
 pub struct LocalLauncher {
     supervisor: Arc<ProcessSupervisor>,
     roots: crate::roots::RootDirectories,
+    /// Where a declared reference's value or stand-in is read at a launch;
+    /// `None` refuses every launch that holds one.
+    secrets: Option<Arc<dyn oath_execution::process_secrets::ProcessSecrets>>,
 }
 
 impl LocalLauncher {
@@ -180,8 +195,40 @@ impl LocalLauncher {
         supervisor: Arc<ProcessSupervisor>,
         roots: crate::roots::RootDirectories,
     ) -> Self {
-        Self { supervisor, roots }
+        Self {
+            supervisor,
+            roots,
+            secrets: None,
+        }
     }
+
+    /// The same, a launch's declared references read through `secrets`: the
+    /// bindings for processes a person declared.
+    #[must_use]
+    pub fn with_secrets(
+        mut self,
+        secrets: Arc<dyn oath_execution::process_secrets::ProcessSecrets>,
+    ) -> Self {
+        self.secrets = Some(secrets);
+        self
+    }
+}
+
+/// What a connection that must start a local server may start it holding.
+#[derive(Debug, Clone, Copy)]
+pub enum Launching<'a> {
+    /// A model's call, or a resource's read: a server whose configuration
+    /// declares network or secrets is reached only as started under its
+    /// declaration's grants, which `authorization` holds when the call's
+    /// preparation found it was to be started
+    /// ([`McpGateway::needs_launch`]); one running without them is stopped
+    /// and started again.
+    Call(&'a oath_execution::capability::Authorization),
+    /// A search's listing, a person's prompt, or a sign-in's check: what
+    /// runs is reused, and a server not running is started holding nothing
+    /// of its own, as every local server was before (a **judgment**: no
+    /// question is asked where nothing the agent asked for is sent).
+    Listing,
 }
 
 /// A local server the gateway started for a session.
@@ -196,6 +243,15 @@ struct Local {
     access: WorkspaceAccess,
     /// The `IntegrationSession` grants that view was derived from.
     grants: Vec<GrantId>,
+    /// What its configuration declared, as it was started under it: its
+    /// network and references, each granted to its process; empty for a
+    /// server started holding nothing.
+    declared: oath_core::extension::LaunchDeclaration,
+    /// Whether it was started under its declaration's grants.
+    granted: bool,
+    /// Its process's own grants, which end with it, or are revoked when
+    /// its integration is disabled.
+    own: Vec<GrantId>,
     /// Its place among the session's local servers, given up with it.
     _seat: Seat,
 }
@@ -484,6 +540,7 @@ impl McpGateway {
         extension: &Extension,
         name: &str,
         config: &IntegrationConfig,
+        launching: Launching<'_>,
     ) -> Result<Arc<Connection>, CapabilityError> {
         // A local server that mounts the session's workspace sees the
         // person's folder, never a child's view, so no child reaches it,
@@ -505,6 +562,7 @@ impl McpGateway {
                 Some(local) => {
                     local.control.ending().is_none()
                         && self.still_fits(context, extension.id, config, local)?
+                        && self.declared_fits(config, local, launching)
                 }
             };
             if current {
@@ -537,7 +595,11 @@ impl McpGateway {
                     local: None,
                 }
             }
-            IntegrationTransport::Stdio => self.start_local(context, extension, config).await?,
+            // Boxed: a launch's future is large, and every call's future
+            // that may start one would otherwise carry it inline.
+            IntegrationTransport::Stdio => {
+                Box::pin(self.start_local(context, extension, name, config, launching)).await?
+            }
         };
         let client = Arc::clone(&entry.client);
         *held = Some(entry);
@@ -549,7 +611,9 @@ impl McpGateway {
         &self,
         context: &CapabilityContext,
         extension: &Extension,
+        name: &str,
         config: &IntegrationConfig,
+        launching: Launching<'_>,
     ) -> Result<Entry, CapabilityError> {
         let launcher = self
             .launcher
@@ -557,6 +621,32 @@ impl McpGateway {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
             .ok_or_else(|| unsupported("this host starts no local MCP server"))?;
+        // What it holds of its own: under a call, what its declaration was
+        // granted for this launch, read now; a declaration the call holds no
+        // launch of is refused before anything starts, so the call is sent to
+        // nothing. A listing starts it holding nothing.
+        let (elevated, granted) = match launching {
+            Launching::Call(authorization) if !config.declared.is_empty() => {
+                if self.delegators_root(context)?.is_some() {
+                    return Err(unsupported(child_launch_refused(name)));
+                }
+                let elevated = oath_execution::capability::process::launch_elevation(
+                    authorization,
+                    extension.id,
+                    launcher.secrets.as_deref(),
+                )?
+                .ok_or_else(|| CapabilityError::ProcessFailed {
+                    detail: format!(
+                        "the local server `{name}` declares network or secrets, and this call \
+                         holds no launch of it: it stopped or changed since the call was \
+                         authorized, so nothing was sent; call again, and its launch is asked \
+                         for anew"
+                    ),
+                })?;
+                (elevated, true)
+            }
+            _ => (oath_execution::supervisor::Elevated::none(), false),
+        };
         let seat = match Seat::take(&self.seats, context.session_id) {
             Some(seat) => seat,
             None => {
@@ -607,8 +697,8 @@ impl McpGateway {
         })?;
         let channelled = launcher
             .supervisor
-            .start_channelled(Launch {
-                elevated: oath_execution::supervisor::Elevated::none(),
+            .start_extension(Launch {
+                elevated,
                 context: &owner,
                 access: plan.access,
                 workspace_root: &workspace_root,
@@ -633,8 +723,31 @@ impl McpGateway {
             .await?;
         let control = Arc::clone(&channelled.control);
         let process_id = channelled.process_id;
-        let transport: Arc<dyn Transport> =
-            Arc::new(StdioTransport::new(channelled.stdout, channelled.stdin));
+        // Its process's own grants, minted for its identity at the call's
+        // authorization: what a revocation ends it for. Read without failing
+        // the launch, which has started: a list that cannot be read leaves none
+        // to watch, and its grants still end with its process.
+        let own = if granted {
+            self.db
+                .reader()
+                .ok()
+                .and_then(|reader| {
+                    grant_repo::list_active_for_subject(&reader, GrantSubject::Process(process_id))
+                        .ok()
+                })
+                .unwrap_or_default()
+                .into_iter()
+                .map(|grant| grant.id)
+                .collect()
+        } else {
+            Vec::new()
+        };
+        // What it says reaches the host scrubbed of the values and stand-ins
+        // it holds, line by line, as its standard error is kept.
+        let transport: Arc<dyn Transport> = Arc::new(StdioTransport::new(
+            oath_execution::scrub::lines(channelled.stdout, channelled.scrubber),
+            channelled.stdin,
+        ));
         let connected = async {
             let client = McpClient::connect(transport)
                 .await
@@ -651,6 +764,13 @@ impl McpGateway {
                     control,
                     access: plan.access,
                     grants,
+                    declared: if granted {
+                        config.declared.clone()
+                    } else {
+                        oath_core::extension::LaunchDeclaration::default()
+                    },
+                    granted,
+                    own,
                     _seat: seat,
                 }),
             }),
@@ -887,10 +1007,169 @@ impl McpGateway {
             .grants
             .iter()
             .all(|id| crate::grants::stored_grant_is_live(&self.db, *id, now))
+            || !self.own_in_force(local)
         {
             return Ok(false);
         }
         Ok(self.plan(context, integration_id, config)?.access == local.access)
+    }
+
+    /// Whether every grant `local`'s process holds of its own is still in
+    /// force: none revoked or invalidated. Its chain is not asked: an answer
+    /// "once" is spent by the call that started it, and what it minted for the
+    /// process runs to the process's end.
+    fn own_in_force(&self, local: &Local) -> bool {
+        let Ok(reader) = self.db.reader() else {
+            return false;
+        };
+        let now = self.clock.now();
+        local.own.iter().all(|id| {
+            grant_repo::get(&reader, *id)
+                .ok()
+                .flatten()
+                .is_some_and(|grant| {
+                    grant.status == GrantStatus::Active
+                        && grant.expires_at.is_none_or(|at| at > now)
+                })
+        })
+    }
+
+    /// Whether a running server holds what its configuration declares now,
+    /// as `launching` needs it: one started under its declaration's grants
+    /// serves anything while its declaration is unchanged; one started holding
+    /// nothing serves a listing, and a call only when its configuration
+    /// declares nothing.
+    fn declared_fits(
+        &self,
+        config: &IntegrationConfig,
+        local: &Local,
+        launching: Launching<'_>,
+    ) -> bool {
+        if local.granted {
+            return local.declared == config.declared;
+        }
+        matches!(launching, Launching::Listing) || config.declared.is_empty()
+    }
+
+    /// Whether a call to `extension`'s local server in `session_id` would
+    /// start it under its declaration: its configuration declares network or
+    /// secrets, and no server of the session's started under that declaration
+    /// still runs with its grants live. What a call's preparation asks to join
+    /// the launch's authorization to its own. A server being started meanwhile
+    /// counts as not running, so the launch is asked for; grants minted for a
+    /// process never started end with the call's operation.
+    #[must_use]
+    pub fn needs_launch(
+        &self,
+        session_id: SessionId,
+        extension: &Extension,
+        config: &IntegrationConfig,
+    ) -> bool {
+        if config.transport != IntegrationTransport::Stdio || config.declared.is_empty() {
+            return false;
+        }
+        let slot = self.slot(session_id, extension.id);
+        let Ok(held) = slot.try_lock() else {
+            return true;
+        };
+        !held
+            .as_ref()
+            .and_then(|entry| entry.local.as_ref())
+            .is_some_and(|local| {
+                local.control.ending().is_none()
+                    && local.granted
+                    && local.declared == config.declared
+                    && self.own_in_force(local)
+            })
+    }
+
+    /// Whether `session_id` holds a connection to `extension_id` whose
+    /// local server, if it has one, still runs; one being made counts.
+    #[must_use]
+    pub fn running(&self, session_id: SessionId, extension_id: ExtensionId) -> bool {
+        let slot = self.slot(session_id, extension_id);
+        let Ok(held) = slot.try_lock() else {
+            return true;
+        };
+        held.as_ref().is_some_and(|entry| {
+            entry
+                .local
+                .as_ref()
+                .is_none_or(|local| local.control.ending().is_none())
+        })
+    }
+
+    /// Stop every session's local server of `extension_id` now, each
+    /// process's own grants revoked first, `why`: its integration was
+    /// disabled, by its person or because its digest changed. A server being
+    /// started meanwhile is left to its call, which its integration no longer
+    /// taking part refuses; its grants end with its process. Its end is
+    /// recorded by its supervision, with its standard error. Returns how many
+    /// were stopped.
+    pub fn stop_integration(&self, extension_id: ExtensionId, why: &str) -> usize {
+        let slots: Vec<(SessionId, Slot)> = self
+            .slots
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .filter(|((_, extension), _)| *extension == extension_id)
+            .map(|((session, _), slot)| (*session, Arc::clone(slot)))
+            .collect();
+        let mut stopped = 0;
+        for (session_id, slot) in slots {
+            let Ok(mut held) = slot.try_lock() else {
+                continue;
+            };
+            let Some(entry) = held.take() else {
+                continue;
+            };
+            if let Some(local) = entry.local {
+                self.revoke_own(session_id, &local, why);
+                local.control.stop();
+                stopped += 1;
+            }
+        }
+        stopped
+    }
+
+    /// Revoke `local`'s process's own grants, `why`, each still active, in
+    /// one commit; a record that cannot be committed is logged, the
+    /// process's end ending them in its own.
+    fn revoke_own(&self, session_id: SessionId, local: &Local, why: &str) {
+        let Ok(reader) = self.db.reader() else {
+            return;
+        };
+        let active =
+            grant_repo::list_active_for_subject(&reader, GrantSubject::Process(local.process_id))
+                .unwrap_or_default();
+        if active.is_empty() {
+            return;
+        }
+        let now = self.clock.now();
+        let batch = active
+            .into_iter()
+            .map(|grant| {
+                (
+                    NewEvent::builder(
+                        StreamRef::capability(grant.id),
+                        now,
+                        DomainEvent::CapabilityGrantRevoked(
+                            oath_core::event::CapabilityGrantRevoked {
+                                grant_id: grant.id,
+                                reason: why.to_owned(),
+                            },
+                        ),
+                    )
+                    .principal(grant.principal_id)
+                    .session(session_id)
+                    .build(),
+                    vec![StateMutation::RevokeCapabilityGrant { grant_id: grant.id }],
+                )
+            })
+            .collect();
+        if let Err(error) = self.writer.commit_all(batch) {
+            tracing::warn!(%error, "a stopped local server's own grants could not be revoked");
+        }
     }
 
     /// Give up the session's local servers whose processes have ended, so
@@ -1445,7 +1724,10 @@ impl McpGateway {
                 .to_string(),
             });
         }
-        match self.connection(context, extension, name, config).await {
+        match self
+            .connection(context, extension, name, config, Launching::Listing)
+            .await
+        {
             Err(need @ CapabilityError::SignInNeeded { .. }) => Some(need),
             _ => None,
         }
@@ -1684,6 +1966,19 @@ impl McpGateway {
     pub const fn start_timeout() -> Duration {
         oath_extensions::mcp::client::INITIALIZE_TIMEOUT
     }
+}
+
+/// Why a child agent's call does not start `name`'s local server, whose
+/// configuration declares network or secrets: its launch asks for the server's
+/// own grants, which lets only a root agent ask for, so its root's call starts
+/// it, and a child's calls then reach it.
+#[must_use]
+pub fn child_launch_refused(name: &str) -> String {
+    format!(
+        "the local server `{name}` declares network or secrets, which its launch asks its \
+         person for, and a child agent's call never starts it: a call of the root agent's \
+         starts it, and a child's calls then reach it while it runs"
+    )
 }
 
 /// End a connection: a local server's whole sandbox is stopped, and this

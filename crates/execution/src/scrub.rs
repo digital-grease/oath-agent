@@ -258,9 +258,99 @@ impl Clone for Scrubber {
     }
 }
 
+/// How much of a channel [`lines`] reads at once.
+const LINES_CHUNK_BYTES: usize = 16 * 1024;
+
+/// `reader`, a channel of lines, read through `scrubber`: every form of
+/// each value and stand-in its process holds replaced as it passes, and
+/// each line released whole once its end is read, so no line waits on the
+/// next for what it held back (a local MCP server's standard output, whose
+/// every message is one line, reaches the host scrubbed, as its standard error
+/// is).
+///
+/// A value is looked for within a line: a message of JSON-RPC holds no raw
+/// line break, so one that held a value across one would not be what the
+/// process was given. Memory is bounded by the longest form, never by a
+/// line. A `scrubber` that replaces nothing gives `reader` back as it is.
+#[must_use]
+pub fn lines<R>(reader: R, scrubber: Scrubber) -> Box<dyn tokio::io::AsyncRead + Unpin + Send>
+where
+    R: tokio::io::AsyncRead + Unpin + Send + 'static,
+{
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    if !scrubber.is_active() {
+        return Box::new(reader);
+    }
+    let (mut write, read) = tokio::io::duplex(4 * LINES_CHUNK_BYTES);
+    tokio::spawn(async move {
+        let (mut reader, mut scrubber) = (reader, scrubber);
+        let mut buffer = vec![0_u8; LINES_CHUNK_BYTES];
+        loop {
+            let read = match reader.read(&mut buffer).await {
+                Ok(0) | Err(_) => break,
+                Ok(read) => read,
+            };
+            let mut out = Vec::with_capacity(read);
+            for piece in buffer[..read].split_inclusive(|byte| *byte == b'\n') {
+                match piece.split_last() {
+                    Some((b'\n', line)) => {
+                        out.extend(scrubber.feed(line));
+                        out.extend(scrubber.finish());
+                        out.push(b'\n');
+                    }
+                    _ => out.extend(scrubber.feed(piece)),
+                }
+            }
+            if write.write_all(&out).await.is_err() {
+                return;
+            }
+        }
+        let _ = write.write_all(&scrubber.finish()).await;
+    });
+    Box::new(read)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // A local server's channel reaches the host scrubbed of what its process
+    // holds, each line released whole when its end is read, a value split
+    // across reads still replaced, and a channel holding nothing passed through
+    // as it is.
+    #[tokio::test]
+    async fn a_channels_lines_are_scrubbed_and_each_released_at_its_end() {
+        use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _};
+        let value = b"s3cr3t-value-41";
+        let (mut process, host) = tokio::io::duplex(1024);
+        let mut lines =
+            tokio::io::BufReader::new(super::lines(host, Scrubber::for_values([value.as_slice()])))
+                .lines();
+        process.write_all(b"{\"text\":\"s3cr3t-va").await.unwrap();
+        process.write_all(b"lue-41 and more\"}\n").await.unwrap();
+        let first = lines.next_line().await.unwrap().unwrap();
+        assert_eq!(first, "{\"text\":\"[secret redacted] and more\"}");
+        // A line ending where a form could begin is not held for the next.
+        process.write_all(b"{\"tail\":\"s3cr\"}\n").await.unwrap();
+        let second = lines.next_line().await.unwrap().unwrap();
+        assert_eq!(second, "{\"tail\":\"s3cr\"}");
+        // A line ending in what could begin a value is released whole at
+        // its end, the held bytes with it, not prefixed to the next.
+        process.write_all(b"ends s3c\n").await.unwrap();
+        assert_eq!(lines.next_line().await.unwrap().unwrap(), "ends s3c");
+        process.write_all(b"next\n").await.unwrap();
+        assert_eq!(lines.next_line().await.unwrap().unwrap(), "next");
+        drop(process);
+        assert!(lines.next_line().await.unwrap().is_none());
+
+        let (mut plain, host) = tokio::io::duplex(64);
+        let mut passed = tokio::io::BufReader::new(super::lines(host, Scrubber::none())).lines();
+        plain.write_all(b"s3cr3t-value-41\n").await.unwrap();
+        assert_eq!(
+            passed.next_line().await.unwrap().unwrap(),
+            "s3cr3t-value-41"
+        );
+    }
 
     const VALUE: &[u8] = b"s3cr3t-t0ken-value";
 

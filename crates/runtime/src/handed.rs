@@ -136,6 +136,20 @@ pub fn resolve(
                      so it cannot be handed"
                 ))
             })?;
+            // Each invocation of a skill that declares network or secrets
+            // asks for its runner's own grants, which a child never asks
+            // for: never handed.
+            if installed
+                .skill
+                .manifest
+                .as_ref()
+                .is_some_and(|manifest| !manifest.declared.is_empty())
+            {
+                return Err(refused(format!(
+                    "{}, so it is never handed to a child",
+                    crate::skills::child_invocation_refused(name)
+                )));
+            }
             items.push(HandedItem {
                 name: name.clone(),
                 capability: skill_invoke_capability(),

@@ -402,6 +402,16 @@ versions = [1, 2]
             ),
             (EXPORTER.replace("[1, 2]", "[7]"), bin.clone()),
             (format!("shell = \"sh -c x\"\n{EXPORTER}"), bin.clone()),
+            // A runtime plugin has no network and no secret of its own: what
+            // lets a local server or a skill declare, its manifest refuses.
+            (
+                format!("network = [\"collector.example:4318\"]\n{EXPORTER}"),
+                bin.clone(),
+            ),
+            (
+                EXPORTER.replace("[launch]", "[env]\nTOKEN = \"otel\"\n[launch]"),
+                bin.clone(),
+            ),
         ];
         for (manifest, files) in &cases {
             let mut all = vec![("plugin.toml", manifest.as_str())];

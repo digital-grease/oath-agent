@@ -245,6 +245,7 @@ impl CapabilityContext {
             },
             operation: self.operation,
             process: None,
+            launching: None,
         }
     }
 

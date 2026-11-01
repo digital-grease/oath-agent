@@ -746,6 +746,7 @@ fn recorded_integration(lab: &Lab, name: &str) -> oath_core::ids::ExtensionId {
                         resources: true,
                         prompts: true,
                         data: None,
+                        declared: oath_core::extension::LaunchDeclaration::default(),
                     },
                     catalog_version: 0,
                     protocol_version: None,

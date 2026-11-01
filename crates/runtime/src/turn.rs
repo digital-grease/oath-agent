@@ -3928,6 +3928,7 @@ impl TurnRunner<'_> {
             resource_scope: resource_scope.clone(),
             operation: None,
             process: None,
+            launching: None,
         };
         // The question names the extension whose tool it is, for an MCP
         // tool's or a skill's, and the remote agent a delegation or an answer
@@ -7548,23 +7549,41 @@ fn question_reason(
     let named = |binding_id: &oath_core::ids::CredentialBindingId| {
         binding_name.map_or_else(|| binding_id.to_string(), str::to_owned)
     };
+    // The process a call of an MCP tool, a resource's read or a skill's
+    // export asks for is the one it starts, as the extension declared it, so a
+    // person knows whose network and secrets these are.
+    let (process, declared) = if tool.starts_with("`mcp.")
+        || tool.starts_with(&format!("`{}`", crate::resources::TOOL))
+    {
+        (
+            "the local MCP server it starts",
+            "; the server's configuration declares it",
+        )
+    } else if tool.starts_with("`skill.") {
+        (
+            "the skill's runner it starts",
+            "; the skill's manifest declares it",
+        )
+    } else {
+        ("its process", "")
+    };
     match (capability.to_string().as_str(), scope) {
         ("secrets.reveal", ResourceScope::Credential { binding_id }) => format!(
-            "{tool} asks for the value of credential binding {}, in its process's \
-             environment, for this process alone (secrets.reveal)",
+            "{tool} asks for the value of credential binding {}, in the environment of \
+             {process}, for this process alone (secrets.reveal){declared}",
             named(binding_id)
         ),
         ("secrets.use", ResourceScope::Credential { binding_id }) => format!(
-            "{tool} asks that its process use credential binding {} through a stand-in, \
+            "{tool} asks that {process} use credential binding {} through a stand-in, \
              which the host's egress gateway swaps for the credential only in requests to the \
-             binding's own destinations (secrets.use)",
+             binding's own destinations (secrets.use){declared}",
             named(binding_id)
         ),
         ("network.connect", ResourceScope::Network { destinations }) => {
             let named: Vec<String> = destinations.iter().map(ToString::to_string).collect();
             format!(
-                "{tool} asks that its process reach {} through the host's egress gateway \
-                 (network.connect)",
+                "{tool} asks that {process} reach {} through the host's egress gateway \
+                 (network.connect){declared}",
                 named.join(", ")
             )
         }
@@ -7645,6 +7664,34 @@ mod tests {
             network.contains("reach evil.example.com:443, crates.io:443"),
             "{network}"
         );
+        // A launch's question names the server or skill runner whose
+        // declaration asks, never "its process".
+        let server = question_reason(
+            "mcp.github.search",
+            false,
+            &"network.connect".parse().unwrap(),
+            &ResourceScope::Network {
+                destinations: vec!["api.github.com:443".parse().unwrap()],
+            },
+            None,
+        );
+        assert!(
+            server.contains("the local MCP server it starts reach api.github.com:443"),
+            "{server}"
+        );
+        assert!(
+            server.ends_with("the server's configuration declares it"),
+            "{server}"
+        );
+        let runner = question_reason(
+            "skill.fetch.get",
+            false,
+            &"secrets.reveal".parse().unwrap(),
+            &credential,
+            Some("signer"),
+        );
+        assert!(runner.contains("the skill's runner it starts"), "{runner}");
+        assert!(runner.contains("for this process alone"), "{runner}");
         let workspace = oath_core::ids::WorkspaceId::generate();
         let path = question_reason(
             "fs.write",

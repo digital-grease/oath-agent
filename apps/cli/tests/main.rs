@@ -12,6 +12,7 @@ mod doctor;
 mod egress_forwarder;
 mod eval_commands;
 mod execution_waits;
+mod extension_declarations;
 mod harness_commands;
 mod home_folder;
 mod inherited_descriptors;

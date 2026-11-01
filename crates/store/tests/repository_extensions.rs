@@ -140,6 +140,7 @@ fn config() -> IntegrationConfig {
         resources: true,
         prompts: true,
         data: None,
+        declared: oath_core::extension::LaunchDeclaration::default(),
     }
 }
 

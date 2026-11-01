@@ -91,6 +91,10 @@ pub struct Installed {
     /// A runtime plugin's manifest, as read, for a person to review before
     /// enabling it.
     pub plugin: Option<crate::plugin::Plugin>,
+    /// An executable skill's declared network and secret references, as
+    /// its manifest reads, for a person to read as it is installed; nothing for
+    /// a plugin, which has no network.
+    pub declared: oath_core::extension::LaunchDeclaration,
 }
 
 /// Where the package an installed skill runs from is kept: named by its
@@ -242,6 +246,7 @@ pub fn install(
             environment: Some(environment),
             newly,
             plugin: None,
+            declared: manifest.declared.clone(),
         }
     })
 }
@@ -282,6 +287,8 @@ fn install_plugin(
         environment,
         newly,
         plugin: Some(plugin.clone()),
+        // A runtime plugin declares no network: its manifest refuses the keys.
+        declared: oath_core::extension::LaunchDeclaration::default(),
     })
 }
 

@@ -2398,6 +2398,13 @@ fn run(cli: &Cli) -> Result<(), CliError> {
             {
                 println!("a project's skill takes part once a person enables it");
             }
+            // What its runner's launch declares, resolved, shown as it is
+            // installed: each invocation asks for it.
+            if !installed.declared.is_empty() {
+                let reach = oath_runtime::extensions::resolve_declared(db, &installed.declared)
+                    .map_err(CliError::Runtime)?;
+                print_declared(&oath_daemon::server::declared_entry(reach), "");
+            }
             // What a plugin asks for, shown before a person enables it.
             if let Some(plugin) = &installed.plugin {
                 for declared in &plugin.interfaces {
@@ -5122,6 +5129,9 @@ fn print_extension(entry: &oath_protocol::command::ExtensionEntry) {
             launch.directory.as_deref().unwrap_or("its private home")
         );
     }
+    if let Some(declared) = &entry.declared {
+        print_declared(declared, "  ");
+    }
     if let Some(agent) = &entry.remote_agent {
         println!("  card at   {}", agent.card_url);
         match &agent.card {
@@ -5183,6 +5193,44 @@ fn print_extension(entry: &oath_protocol::command::ExtensionEntry) {
             } else {
                 ", no longer listed"
             }
+        );
+    }
+}
+
+/// What an extension declares its launched process may reach and hold,
+/// for a person to read before enabling or installing it, each line led by
+/// `indent`.
+fn print_declared(declared: &oath_protocol::command::ExtensionDeclaredEntry, indent: &str) {
+    use oath_protocol::command::SecretDelivery;
+    for destination in &declared.network {
+        println!("{indent}network   {destination}");
+    }
+    for reference in &declared.env {
+        let how = match reference.delivery {
+            SecretDelivery::StandIn => format!(
+                "a stand-in, swapped only at {}",
+                reference.destinations.join(", ")
+            ),
+            SecretDelivery::Value => {
+                "its value, asked of you at each launch and never waived".to_owned()
+            }
+            SecretDelivery::Unavailable => format!(
+                "nothing: {}",
+                reference
+                    .why
+                    .as_deref()
+                    .unwrap_or("the binding cannot be used")
+            ),
+        };
+        println!(
+            "{indent}env       {} from binding {}: {how}",
+            reference.variable, reference.binding
+        );
+    }
+    if !declared.destinations.is_empty() {
+        println!(
+            "{indent}reaches   {} through its egress gateway, asked at each launch",
+            declared.destinations.join(", ")
         );
     }
 }

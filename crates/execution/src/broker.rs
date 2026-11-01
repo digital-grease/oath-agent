@@ -52,6 +52,13 @@ pub struct CapabilityRequest {
     /// [`oath_core::capability::PROCESS_ONLY_CAPABILITIES`] made for no
     /// process is answered `UNSUPPORTED`: no agent holds them.
     pub process: Option<oath_core::ids::ProcessId>,
+    /// The extension whose launch the process is, when the request is a
+    /// local MCP server's or an executable skill's runner's own, asked for
+    /// at its launch from what its configuration or manifest declares: what the
+    /// built-in taint rule names such a launch's network by
+    /// ([`crate::taint::OpenWorldSend::ExtensionNetwork`]). `None` for every
+    /// other request, an `exec`'s and a `process.start`'s included.
+    pub launching: Option<oath_core::ids::ExtensionId>,
 }
 
 /// The operation an authority check is made for.
@@ -187,6 +194,7 @@ mod tests {
             resource_scope: ResourceScope::Nothing,
             operation: None,
             process: None,
+            launching: None,
         }
     }
 

@@ -1454,6 +1454,62 @@ pub struct ExtensionEntry {
     /// which an agent may read; absent when none.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub resources: u32,
+    /// What a local server's configuration or an executable skill's
+    /// manifest declares its launched process may reach and hold, with the
+    /// destinations it resolves to, for a person to read before enabling or
+    /// installing it; absent when it declares nothing. Each launch still asks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub declared: Option<ExtensionDeclaredEntry>,
+}
+
+/// What an extension declares its launched process may reach and hold, as
+/// a person is shown it. Never a credential: a binding by its name, and how it
+/// would reach the process.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct ExtensionDeclaredEntry {
+    /// The destinations it names itself, in their text form.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub network: Vec<String>,
+    /// Each variable it names, with the binding put in it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub env: Vec<DeclaredSecretEntry>,
+    /// Every destination its process would reach through its egress
+    /// gateway: those it names and those of each stand-in's binding, which
+    /// join its network as an `exec`'s do.
+    pub destinations: Vec<String>,
+}
+
+/// One variable an extension's declaration names.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct DeclaredSecretEntry {
+    /// The variable.
+    pub variable: String,
+    /// The binding for processes it names, by the binding's name.
+    pub binding: String,
+    /// How the binding would reach the process, as it is declared now.
+    pub delivery: SecretDelivery,
+    /// The destinations a stand-in is swapped at, for one.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub destinations: Vec<String>,
+    /// Why it would reach nothing, for one that would not.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub why: Option<String>,
+}
+
+/// How a declared binding would reach an extension's process. Closed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum SecretDelivery {
+    /// A stand-in, which its egress gateway swaps for the credential at the
+    /// binding's own destinations alone, under `secrets.use`.
+    StandIn,
+    /// Its value, revealed to that process alone under `secrets.reveal`,
+    /// asked of the person at each launch and never waived.
+    Value,
+    /// Nothing: no binding for processes has that name, or it is revoked,
+    /// or declares neither destinations nor reveal; a launch naming it is
+    /// refused.
+    Unavailable,
 }
 
 #[allow(clippy::trivially_copy_pass_by_ref)] // serde's `skip_serializing_if` passes a reference.

@@ -3089,7 +3089,10 @@ fn supervisor_over(
     // names one.
     match (
         config.egress_forwarder.clone(),
-        oath_execution::egress::default_root(),
+        config
+            .egress_root
+            .clone()
+            .or_else(oath_execution::egress::default_root),
     ) {
         (Some(forwarder), Some(root)) => {
             let host = oath_execution::egress::EgressHost::new(root, forwarder);
@@ -3674,19 +3677,40 @@ impl InProcessSessionRuntime {
     /// supervisor, over its workspace.
     fn launch_local_servers(&self) {
         if let Some(extensions) = &self.extensions {
-            extensions.launch_with(crate::gateway::LocalLauncher::new(
-                Arc::clone(&self.supervisor),
-                self.roots.directories(),
-            ));
-            if let Some(data_dir) = &self.config.python_data_dir {
-                extensions.run_skills_with(crate::skills::SkillLauncher::new(
+            // A declaration's references read where a root's processes'
+            // are.
+            extensions.launch_with(
+                crate::gateway::LocalLauncher::new(
                     Arc::clone(&self.supervisor),
                     self.roots.directories(),
-                    data_dir.clone(),
-                    Arc::clone(&self.artifacts),
-                ));
+                )
+                .with_secrets(self.process_secrets()),
+            );
+            if let Some(data_dir) = &self.config.python_data_dir {
+                extensions.run_skills_with(
+                    crate::skills::SkillLauncher::new(
+                        Arc::clone(&self.supervisor),
+                        self.roots.directories(),
+                        data_dir.clone(),
+                        Arc::clone(&self.artifacts),
+                    )
+                    .with_secrets(self.process_secrets()),
+                );
             }
         }
+    }
+
+    /// Where a root agent's processes' secret references, and a local
+    /// server's or a skill's declared ones, are resolved: the bindings a
+    /// person declared for processes, through the resolver every live
+    /// deployment uses.
+    fn process_secrets(&self) -> Arc<dyn oath_execution::process_secrets::ProcessSecrets> {
+        Arc::new(oath_execution::process_secrets::StoredProcessSecrets::new(
+            Arc::clone(&self.db),
+            Arc::clone(&self.writer),
+            Arc::clone(&self.clock),
+            Arc::clone(&self.resolver),
+        ))
     }
 
     /// The artifact store this runtime writes tool output to.
@@ -3954,6 +3978,7 @@ impl InProcessSessionRuntime {
             },
             operation: None,
             process: None,
+            launching: None,
         };
         if let oath_execution::PolicyVerdict::Deny { rule_id } = broker.policy_verdict(&request)? {
             return Err(RuntimeError::Refused(format!(
@@ -4260,7 +4285,8 @@ impl InProcessSessionRuntime {
             root.classified.clone(),
         );
         // The root agent meets the host's extensions whole; a child, only what
-        // its delegation hands it.
+        // its delegation hands it. The root alone authorizes a local server's
+        // or a skill's declared network and secrets at its launch.
         Ok(match &extensions {
             Some(extensions) => catalog.with_extensions(
                 Arc::new(
@@ -4272,7 +4298,8 @@ impl InProcessSessionRuntime {
                             Vec::new(),
                             SupportedCapabilities::this_build(),
                         ),
-                    )),
+                    ))
+                    .with_launches(self.process_secrets(), Arc::clone(&self.supervisor)),
                 ),
                 extensions.clone(),
             ),

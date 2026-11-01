@@ -5556,6 +5556,17 @@
           "type": "integer",
           "format": "uint32",
           "minimum": 0
+        },
+        "declared": {
+          "description": "What a local server's configuration or an executable skill's manifest\ndeclares its launched process may reach and hold, with the destinations it\nresolves to, for a person to read before enabling or installing it; absent\nwhen it declares nothing. Each launch still asks.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ExtensionDeclaredEntry"
+            },
+            {
+              "type": "null"
+            }
+          ]
         }
       },
       "required": [
@@ -5872,6 +5883,93 @@
       "required": [
         "name",
         "required"
+      ]
+    },
+    "ExtensionDeclaredEntry": {
+      "description": "What an extension declares its launched process may reach and hold, as a\nperson is shown it. Never a credential: a binding by its name, and how it\nwould reach the process.",
+      "type": "object",
+      "properties": {
+        "network": {
+          "description": "The destinations it names itself, in their text form.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "env": {
+          "description": "Each variable it names, with the binding put in it.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/DeclaredSecretEntry"
+          }
+        },
+        "destinations": {
+          "description": "Every destination its process would reach through its egress gateway: those\nit names and those of each stand-in's binding, which join its network as an\n`exec`'s do.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "required": [
+        "destinations"
+      ]
+    },
+    "DeclaredSecretEntry": {
+      "description": "One variable an extension's declaration names.",
+      "type": "object",
+      "properties": {
+        "variable": {
+          "description": "The variable.",
+          "type": "string"
+        },
+        "binding": {
+          "description": "The binding for processes it names, by the binding's name.",
+          "type": "string"
+        },
+        "delivery": {
+          "description": "How the binding would reach the process, as it is declared now.",
+          "$ref": "#/$defs/SecretDelivery"
+        },
+        "destinations": {
+          "description": "The destinations a stand-in is swapped at, for one.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "why": {
+          "description": "Why it would reach nothing, for one that would not.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "variable",
+        "binding",
+        "delivery"
+      ]
+    },
+    "SecretDelivery": {
+      "description": "How a declared binding would reach an extension's process. Closed.",
+      "oneOf": [
+        {
+          "description": "A stand-in, which its egress gateway swaps for the credential at the\nbinding's own destinations alone, under `secrets.use`.",
+          "type": "string",
+          "const": "STAND_IN"
+        },
+        {
+          "description": "Its value, revealed to that process alone under `secrets.reveal`,\nasked of the person at each launch and never waived.",
+          "type": "string",
+          "const": "VALUE"
+        },
+        {
+          "description": "Nothing: no binding for processes has that name, or it is revoked,\nor declares neither destinations nor reveal; a launch naming it is\nrefused.",
+          "type": "string",
+          "const": "UNAVAILABLE"
+        }
       ]
     },
     "ExtensionEnablementResult": {

@@ -8,53 +8,43 @@
 //!
 //! # The boundary came first
 //!
-//! Shipped [`CapabilityBroker`] and one implementation that denies everything,
-//! so that the first tool written had an authority check to call rather than
-//! quietly doing without. The design ends with "denial dominates allowance", and
-//! [`DenyAllBroker`] remains the default.
+//! Shipped [`CapabilityBroker`] and one implementation that denies everything, so that the first tool written had an authority
+//! check to call rather than quietly doing without. The design ends with "denial dominates allowance", and [`DenyAllBroker`]
+//! remains the default.
 //!
 //! # What it holds
 //!
-//! * [`PolicyBroker`] — the broker describes: it evaluates a request against
-//!   stored policy, stored grants, and the host's session grants, and answers
-//!   with one four outcomes. It mints a grant when policy allows and none is
-//!   held, and spends one-use grants, committing both with their events;
-//! * [`policy`] — restrictive merge, with the explanation for. A pure function
-//!   the broker calls;
+//! * [`PolicyBroker`] — the broker describes: it evaluates a request against stored policy, stored grants, and the host's
+//!   session grants, and answers with one four outcomes. It mints a grant when policy allows and none is held, and spends
+//!   one-use grants, committing both with their events;
+//! * [`policy`] — restrictive merge, with the explanation for. A pure function the broker calls;
 //! * [`ApprovalDesk`] — the approval flow: it raises a request when the broker
 //!   answers `APPROVAL_REQUIRED`, and records an answer together with what it
 //!   mints, a grant for once, the task or the session, or a standing rule;
-//! * [`delegation`] — child-grant derivation: the parent's delegable authority,
-//!   intersected with the child's profile ceiling, lifetime table. The broker
-//!   checks a derived grant's whole chain at use;
+//! * [`delegation`] — child-grant derivation: the parent's delegable authority, intersected with the child's profile ceiling,
+//!   lifetime table. The broker checks a derived grant's whole chain at use;
 //! * [`SupportedCapabilities`] — what this build can enforce. Anything else
 //!   is `UNSUPPORTED` (invariant 8);
-//! * [`capability`] — the SDK: filesystem, process and artifact families that
-//!   authorize *inside* the shared implementation, which is what means by a
-//!   direct action and a Python action converging;
+//! * [`capability`] — the SDK: filesystem, process and artifact families that authorize *inside* the shared implementation,
+//!   which is what means by a direct action and a Python action converging;
 //! * [`workspace::WorkspaceRoot`] — path containment for one view: the
 //!   session's [`oath_core::workspace::WorkspaceMode::LiveRw`] workspace, or
 //!   a child's [`oath_core::workspace::WorkspaceMode::SnapshotRo`] snapshot;
-//! * [`sandbox`] — the second enforcement plane: a spec derived from the grants
-//!   held, and [`BubblewrapBackend`], which enforces it or refuses to launch;
-//!   every sandbox is launched through a fixed trampoline into a cgroup of its
-//!   own, in a subtree delegated to the host, with the spec's memory, task and
-//!   CPU limits, and under the syscall filter its spec names, held in a sealed
-//!   memfd;
-//! * [`setting`] — policy settings, questions only policy answers, evaluated
-//!   under the same merge and trust rule as capability rules;
+//! * [`sandbox`] — the second enforcement plane: a spec derived from the grants held, and [`BubblewrapBackend`], which enforces
+//!   it or refuses to launch; every sandbox is launched through a fixed trampoline into a cgroup of its own, in a subtree
+//!   delegated to the host, with the spec's memory, task and CPU limits, and under the syscall filter its spec names, held in a
+//!   sealed memfd;
+//! * [`setting`] — policy settings, questions only policy answers, evaluated under the same merge and trust rule as capability
+//!   rules;
 //! * [`supervisor`] — the process supervisor, which registers every process
-//!   and its sandbox before launching it and records how it ended commits a
-//!   call's [`DispatchMark`] as the last thing before the spawn, so nothing
-//!   leaves the host unmarked;
+//!   and its sandbox before launching it and records how it ended commits a call's [`DispatchMark`] as the last thing before
+//!   the spawn, so nothing leaves the host unmarked;
 //! * [`background`] — the long-running processes the supervisor holds for the
 //!   agent that started them, read from cursors and ended with their host;
-//! * [`python`] — the managed Python runtime, provisioned by `uv`, and the
-//!   host's end of a kernel: the protocol, framing and client an executable
-//!   skill's own environment and the runner its invocation speaks a display's
-//!   assembly from its frames, bounded and checked, since the kernel is
-//!   untrusted. It knows nothing of sessions or events: what a kernel's or a
-//!   skill's host call may do is the caller's to decide and record;
+//! * [`python`] — the managed Python runtime, provisioned by `uv`, and the host's end of a kernel: the protocol, framing and
+//!   client an executable skill's own environment and the runner its invocation speaks a display's assembly from its frames,
+//!   bounded and checked, since the kernel is untrusted. It knows nothing of sessions or events: what a kernel's or a skill's
+//!   host call may do is the caller's to decide and record;
 //! * [`isolation`] — workspace roots and views, change sets, the all-or-nothing
 //!   publish journal and the recovery a host runs before it serves;
 //! * [`package`] — an extension's package, read through the same no-follow
@@ -62,31 +52,27 @@
 //! * [`credential`] — the host's credential resolver, over the Secret Service
 //!   keyring and the environment, which the provider adapter and the MCP
 //!   gateway share;
-//! * [`process_secrets`] and [`scrub`]: a process's secret references, the
-//!   `process:<name>` bindings they name, the record that a value was asked for
-//!   and the value read at its launch; and the scrubbing of every value a
-//!   process holds out of what it prints;
-//! * [`account`]: the account store, the host's per-machine state directory and
-//!   identity, a ChatGPT account's record, its tokens in the keyring or a
-//!   protected file and in no record, and the lock renewal, signing in and
-//!   signing out take, shared by every kind of sign-in;
-//! * [`oauth_session`]: a remote MCP server's session, one kind of that store,
-//!   its record under `oauth/` and its tokens under `mcp:<extension id>`;
-//! * [`taint`]: which requests are a tainted task's open-world sends, which the
-//!   broker asks about under the built-in taint rule, whatever a standing answer
-//!   or a policy file's `ALLOW` says, and how a question names the taint.
+//! * [`process_secrets`] and [`scrub`]: a process's secret references, the `process:<name>` bindings they name, the record that
+//!   a value was asked for and the value read at its launch; and the scrubbing of every value a process holds out of what it
+//!   prints;
+//! * [`account`]: the account store, the host's per-machine state directory and identity, a ChatGPT account's record, its
+//!   tokens in the keyring or a protected file and in no record, and the lock renewal, signing in and signing out take, shared
+//!   by every kind of sign-in;
+//! * [`oauth_session`]: a remote MCP server's session, one kind of that store, its record under `oauth/` and its tokens under
+//!   `mcp:<extension id>`;
+//! * [`taint`]: which requests are a tainted task's open-world sends, which the broker asks about under the built-in taint
+//!   rule, whatever a standing answer or a policy file's `ALLOW` says, and how a question names the taint.
 //!
 //! # What is still deliberately absent
 //!
 //! Workspace views, change sets and publishing are built ([`isolation`]); a
 //! child's view is mounted into its sandbox, and a change set a verifier
-//! passed is published for a parent or a person. There is no presenter that puts
-//! an approval in front of a person; it is later work. The egress gateway is
-//! built ([`egress`]): a process's network goes through it alone, and a stand-in
-//! for a secret is swapped by it alone, over TLS it terminates for the
-//! stand-in's destinations. Nothing is stubbed permissively: warns against "an
-//! unsandboxed shortcut", and a host that cannot build a sandbox, or the gateway
-//! or the authority a process needs, runs no process at all.
+//! passed is published for a parent or a person. There is no presenter that puts an approval in front of a person; it is later
+//! work. The egress gateway is built ([`egress`]): a process's network goes through it alone, and a stand-in for a secret is
+//! swapped by it alone, over TLS it terminates for the stand-in's destinations. A local MCP server's or an executable skill's
+//! runner's launch holds what its declaration was granted the same way ([`capability::process::authorize_launch`],
+//! [`ProcessSupervisor::start_extension`]). Nothing is stubbed permissively: warns against "an unsandboxed shortcut", and a
+//! host that cannot build a sandbox, or the gateway or the authority a process needs, runs no process at all.
 
 #![forbid(unsafe_code)]
 

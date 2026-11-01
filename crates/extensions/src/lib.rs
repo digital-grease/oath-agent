@@ -23,6 +23,8 @@
 //!   YAML the Agent Skills format uses, and nothing more;
 //! - [`skill`]: a declarative skill, and an executable skill's manifest and
 //!   hash-locked requirements, with their digests;
+//! - [`declaration`]: a local server's or an executable skill's declared
+//!   `network` and `env`, naming bindings for processes and never defining one;
 //! - [`integration`]: an MCP integration's configuration file;
 //! - [`credentials`]: credential bindings declared in configuration, naming
 //!   where material is read from and never holding it;
@@ -71,6 +73,7 @@
 pub mod a2a;
 pub mod catalog;
 pub mod credentials;
+pub mod declaration;
 pub mod destination;
 pub mod discovery;
 pub mod editor;

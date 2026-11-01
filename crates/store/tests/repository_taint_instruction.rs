@@ -103,6 +103,7 @@ fn integration(h: &Harness, name: &str, session: Option<&Bootstrap>) -> Extensio
                     resources: true,
                     prompts: true,
                     data: None,
+                    declared: oath_core::extension::LaunchDeclaration::default(),
                 },
                 catalog_version: 0,
                 protocol_version: None,

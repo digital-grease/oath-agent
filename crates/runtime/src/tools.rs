@@ -1679,7 +1679,13 @@ impl ToolCatalog {
             // A selected MCP tool, by its local name.
             name if name.starts_with("mcp.") => match &self.extensions {
                 Some((capability, host)) => host
-                    .prepare_mcp(capability.as_ref(), context, name, &call.arguments)
+                    .prepare_mcp(
+                        capability.as_ref(),
+                        context,
+                        name,
+                        &call.arguments,
+                        self.child.is_some(),
+                    )
                     .map(|(authorization, mcp)| {
                         (authorization, PreparedRequest::Mcp(Box::new(mcp)))
                     }),

@@ -26,10 +26,11 @@ use crate::broker::CapabilityRequest;
 
 /// An open-world send a tainted task's person is asked about.
 ///
-/// ** **: a local MCP server's or an executable skill's network at its launch,
-/// once that unit gives them one, is a send of its own and is added here as a
-/// variant, [`send_of`] recognizing the launch's request, so a tainted task's
-/// call that would start such a server or skill asks as these do.
+/// A local MCP server's or an executable skill's network at its launch is a
+/// send of its own, [`OpenWorldSend::ExtensionNetwork`], which [`send_of`]
+/// recognizes by the launch's request naming its extension
+/// ([`CapabilityRequest::launching`]), so a tainted task's call that would
+/// start such a server or skill asks as these do.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OpenWorldSend {
     /// `integration.mcp.write` to an integration that the system's or the
@@ -49,6 +50,20 @@ pub enum OpenWorldSend {
     /// A process's own `network.connect`: a destination its egress gateway
     /// would let it reach.
     ProcessNetwork,
+    /// The `network.connect` a local MCP server's or an executable skill's
+    /// runner's launch asks for from its declaration: the destinations its
+    /// configuration or manifest names, and those of the stand-ins its `env`
+    /// names.
+    ///
+    /// **Judgment**: asked while the task is tainted even of a server whose
+    /// person keeps it private ([`oath_core::extension::keeps_private`]),
+    /// whose writes are not: that marking vouches for the integration as a
+    /// destination of the agent's writes, and says nothing of the hosts its
+    /// process reaches, which its declaration names.
+    ExtensionNetwork {
+        /// The server or skill being launched.
+        integration_id: ExtensionId,
+    },
 }
 
 /// The integration a request's scope names, if it names one.
@@ -75,7 +90,10 @@ fn is(capability: &Capability, name: &str) -> bool {
 pub fn send_of(db: &Database, request: &CapabilityRequest) -> StoreResult<Option<OpenWorldSend>> {
     let capability = &request.capability;
     if is(capability, "network.connect") {
-        return Ok(Some(OpenWorldSend::ProcessNetwork));
+        return Ok(Some(match request.launching {
+            Some(integration_id) => OpenWorldSend::ExtensionNetwork { integration_id },
+            None => OpenWorldSend::ProcessNetwork,
+        }));
     }
     let mcp = is(capability, "integration.mcp.write");
     let a2a = is(capability, "integration.a2a.delegate");

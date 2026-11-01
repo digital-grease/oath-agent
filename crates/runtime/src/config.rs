@@ -195,6 +195,10 @@ pub struct RuntimeConfig {
     /// library's tests: the host then keeps no authority, and a process holding
     /// a stand-in is refused its sandbox.
     pub egress_authority: Option<PathBuf>,
+    /// Where the egress gateways' sockets are made: `None`, the host's
+    /// runtime directory, `$XDG_RUNTIME_DIR/oath/egress`; a directory of its
+    /// own for a test, so nothing it runs leaves a socket among the host's.
+    pub egress_root: Option<PathBuf>,
     /// Where memory's vectors come from, if anywhere. `None`: recall runs its
     /// exact and full-text channels only.
     pub embedding: Option<EmbeddingConfig>,
@@ -291,6 +295,7 @@ impl RuntimeConfig {
             plan_issuer: PlanIssuer::default(),
             egress_forwarder: None,
             egress_authority: None,
+            egress_root: None,
             embedding: None,
             curator: None,
             retry_timing: oath_inference::chain::RetryTiming::default(),
@@ -470,6 +475,14 @@ impl RuntimeConfig {
     #[must_use]
     pub fn with_egress_authority(mut self, state: impl Into<PathBuf>) -> Self {
         self.egress_authority = Some(state.into());
+        self
+    }
+
+    /// Make the egress gateways' sockets under `root` rather than the
+    /// host's runtime directory: a test's own directory.
+    #[must_use]
+    pub fn with_egress_root(mut self, root: impl Into<PathBuf>) -> Self {
+        self.egress_root = Some(root.into());
         self
     }
 

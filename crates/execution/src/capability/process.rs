@@ -55,7 +55,8 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use oath_core::capability::{Capability, ResourceScope};
 use oath_core::egress::NetworkDestination;
-use oath_core::ids::{CredentialBindingId, ProcessId};
+use oath_core::extension::LaunchDeclaration;
+use oath_core::ids::{CredentialBindingId, ExtensionId, ProcessId};
 use oath_core::inference::CredentialStatus;
 use oath_core::process::CommandLine;
 use oath_core::sandbox::{SecretForm, SecretReference};
@@ -218,6 +219,10 @@ pub struct ProcessAuthority {
     pub(crate) destinations: Vec<NetworkDestination>,
     /// Its references, by variable.
     pub(crate) secrets: Vec<SecretReference>,
+    /// The extension whose launch the process is: a local MCP server's or
+    /// an executable skill's runner's, asked for from its declaration; `None`
+    /// for an `exec`'s or a `process.start`'s.
+    pub(crate) extension_id: Option<ExtensionId>,
 }
 
 /// The refusal a child agent's call naming `grants` or `env_refs` meets: its
@@ -771,126 +776,17 @@ impl LocalProcess {
                 detail: CHILD_ELEVATION_REFUSED.to_owned(),
             });
         }
-        let (mut destinations, references) = check_elevation(elevation)?;
-        if scoped.operation.is_none() {
-            return Err(CapabilityError::InvalidArguments {
-                detail: "a process's own grants are asked for by an operation".to_owned(),
-            });
-        }
-        let mut secrets: Vec<SecretReference> = Vec::with_capacity(references.len());
-        for (variable, name) in references {
-            let source =
-                self.secrets
-                    .as_ref()
-                    .ok_or_else(|| CapabilityError::UnsupportedOperation {
-                        detail: "this host resolves no secret reference".to_owned(),
-                    })?;
-            let binding = source.binding(&name)?.ok_or_else(|| {
-                CapabilityError::InvalidArguments {
-                    detail: format!(
-                        "no credential binding for processes is named {name}; a person declares \
-                         one in credentials.toml with process = true"
-                    ),
-                }
-            })?;
-            // A revoked binding refuses its next reference.
-            if binding.status != CredentialStatus::Active {
-                return Err(CapabilityError::InvalidArguments {
-                    detail: format!("credential binding {name} is revoked"),
-                });
-            }
-            let form = if binding.reveal {
-                SecretForm::Value
-            } else if !binding.destinations.is_empty() {
-                SecretForm::StandIn
-            } else {
-                return Err(CapabilityError::InvalidArguments {
-                    detail: format!(
-                        "credential binding {name} declares neither destinations nor reveal"
-                    ),
-                });
-            };
-            // A stand-in is swapped by the process's egress gateway at the
-            // binding's destinations, in the form it declares, so the process
-            // reaches them: they join its `network.connect`. A binding recorded
-            // before its form was (migration 0036) has none, and gives nothing
-            // until it is declared again.
-            if form == SecretForm::StandIn {
-                if binding.injection.is_none() {
-                    return Err(CapabilityError::InvalidArguments {
-                        detail: format!(
-                            "credential binding {name} declares no form for its credential in \
-                             a request; a person declares one in credentials.toml with inject"
-                        ),
-                    });
-                }
-                for destination in &binding.destinations {
-                    if !destinations.contains(destination) {
-                        destinations.push(destination.clone());
-                    }
-                }
-            }
-            secrets.push(SecretReference {
-                variable,
-                binding_id: binding.id,
-                form,
-            });
-        }
-        if destinations.len() > MAX_PROCESS_DESTINATIONS {
-            return Err(CapabilityError::InvalidArguments {
-                detail: format!(
-                    "a process names at most {MAX_PROCESS_DESTINATIONS} destinations; its grants \
-                     and its stand-ins' bindings name {}",
-                    destinations.len()
-                ),
-            });
-        }
-        let process_id = self.supervisor.next_process_id();
-        let for_process = |capability: Capability, resource_scope: ResourceScope| {
-            let mut request = scoped.request_for(&capability);
-            request.resource_scope = resource_scope;
-            request.process = Some(process_id);
-            request
-        };
-        let mut requests = vec![scoped.request_for(&base)];
-        if !destinations.is_empty() {
-            requests.push(for_process(
-                network_connect_capability(),
-                ResourceScope::Network {
-                    destinations: destinations.clone(),
-                },
-            ));
-        }
-        let mut asked: Vec<CredentialBindingId> = Vec::new();
-        for reference in &secrets {
-            if !asked.contains(&reference.binding_id) {
-                asked.push(reference.binding_id);
-                let capability = match reference.form {
-                    SecretForm::Value => secrets_reveal_capability(),
-                    SecretForm::StandIn => secrets_use_capability(),
-                };
-                requests.push(for_process(
-                    capability,
-                    ResourceScope::Credential {
-                        binding_id: reference.binding_id,
-                    },
-                ));
-            }
-        }
-        // Recorded before any decision is made, for a value alone: a
-        // stand-in reveals nothing.
-        if let Some(source) = &self.secrets {
-            for reference in secrets.iter().filter(|r| r.form == SecretForm::Value) {
-                source.reveal_requested(&scoped, reference.binding_id, &reference.variable)?;
-            }
-        }
-        Ok(scoped
-            .authorize_requests(self.broker.as_ref(), &requests)?
-            .for_process(ProcessAuthority {
-                process_id,
-                destinations,
-                secrets,
-            }))
+        let (destinations, references) = check_elevation(elevation)?;
+        authorize_elevated(
+            &scoped,
+            self.broker.as_ref(),
+            self.secrets.as_deref(),
+            self.supervisor.next_process_id(),
+            vec![scoped.request_for(&base)],
+            destinations,
+            references,
+            None,
+        )
     }
 
     /// What the process `authorization` launches holds of its own, its
@@ -901,62 +797,7 @@ impl LocalProcess {
         &self,
         authorization: &Authorization,
     ) -> CapabilityResult<crate::supervisor::Elevated> {
-        let Some(process) = authorization.process() else {
-            return Ok(crate::supervisor::Elevated::none());
-        };
-        if !process.destinations.is_empty() {
-            authorization.require(&[network_connect_capability()])?;
-        }
-        let mut values = Vec::with_capacity(process.secrets.len());
-        let mut stand_ins = Vec::new();
-        if !process.secrets.is_empty() {
-            if process.secrets.iter().any(|r| r.form == SecretForm::Value) {
-                authorization.require(&[secrets_reveal_capability()])?;
-            }
-            if process
-                .secrets
-                .iter()
-                .any(|r| r.form == SecretForm::StandIn)
-            {
-                authorization.require(&[secrets_use_capability()])?;
-            }
-            let source =
-                self.secrets
-                    .as_ref()
-                    .ok_or_else(|| CapabilityError::UnsupportedOperation {
-                        detail: "this host resolves no secret reference".to_owned(),
-                    })?;
-            for reference in &process.secrets {
-                match reference.form {
-                    SecretForm::Value => {
-                        values.push((reference.clone(), source.value(reference.binding_id)?));
-                    }
-                    SecretForm::StandIn => {
-                        let (injection, destinations, credential) =
-                            source.stand_in(reference.binding_id)?;
-                        let token = crate::egress::stand_in::new_token()
-                            .map_err(|detail| CapabilityError::ProcessFailed { detail })?;
-                        values.push((
-                            reference.clone(),
-                            oath_core::secret::Secret::new(token.to_string()),
-                        ));
-                        stand_ins.push(crate::egress::stand_in::StandIn::new(
-                            reference.binding_id,
-                            token,
-                            &credential,
-                            injection,
-                            destinations,
-                        ));
-                    }
-                }
-            }
-        }
-        Ok(crate::supervisor::Elevated {
-            process_id: Some(process.process_id),
-            destinations: process.destinations.clone(),
-            secrets: values,
-            stand_ins,
-        })
+        elevate(authorization, self.secrets.as_deref())
     }
 
     /// The same capability, its processes' writable workspaces protecting
@@ -1346,6 +1187,298 @@ impl ProcessCapability for LocalProcess {
             limit_reached: supervised.limit_reached,
         })
     }
+}
+
+/// Authorize what a process asks for itself: `requests`, those of the call
+/// that launches it, and, each for the process `process_id`,
+/// `network.connect` over `destinations` and every destination a stand-in's
+/// binding declares, `secrets.reveal` over each binding giving a value and
+/// `secrets.use` over each giving a stand-in.
+///
+/// Each reference's binding is found and a revoked one refused; a value
+/// asked for is recorded `secret.reveal.requested` before any decision;
+/// the whole is decided together, doubtful first. `launching` names the
+/// extension whose launch the process is, for a local server's or a
+/// skill's runner's.
+#[allow(clippy::too_many_arguments)]
+fn authorize_elevated(
+    scoped: &CapabilityContext,
+    broker: &dyn CapabilityBroker,
+    secrets_source: Option<&dyn crate::process_secrets::ProcessSecrets>,
+    process_id: ProcessId,
+    mut requests: Vec<crate::broker::CapabilityRequest>,
+    mut destinations: Vec<NetworkDestination>,
+    references: Vec<(String, String)>,
+    launching: Option<ExtensionId>,
+) -> CapabilityResult<Authorization> {
+    if scoped.operation.is_none() {
+        return Err(CapabilityError::InvalidArguments {
+            detail: "a process's own grants are asked for by an operation".to_owned(),
+        });
+    }
+    let mut secrets: Vec<SecretReference> = Vec::with_capacity(references.len());
+    for (variable, name) in references {
+        let source = secrets_source.ok_or_else(|| CapabilityError::UnsupportedOperation {
+            detail: "this host resolves no secret reference".to_owned(),
+        })?;
+        let binding = source
+            .binding(&name)?
+            .ok_or_else(|| CapabilityError::InvalidArguments {
+                detail: format!(
+                    "no credential binding for processes is named {name}; a person declares one \
+                     in credentials.toml with process = true"
+                ),
+            })?;
+        // A revoked binding refuses its next reference.
+        if binding.status != CredentialStatus::Active {
+            return Err(CapabilityError::InvalidArguments {
+                detail: format!("credential binding {name} is revoked"),
+            });
+        }
+        let form = if binding.reveal {
+            SecretForm::Value
+        } else if !binding.destinations.is_empty() {
+            SecretForm::StandIn
+        } else {
+            return Err(CapabilityError::InvalidArguments {
+                detail: format!(
+                    "credential binding {name} declares neither destinations nor reveal"
+                ),
+            });
+        };
+        // A stand-in is swapped by the process's egress gateway at the
+        // binding's destinations, in the form it declares, so the process
+        // reaches them: they join its `network.connect`. A binding recorded
+        // before its form was (migration 0036) has none, and gives nothing
+        // until it is declared again.
+        if form == SecretForm::StandIn {
+            if binding.injection.is_none() {
+                return Err(CapabilityError::InvalidArguments {
+                    detail: format!(
+                        "credential binding {name} declares no form for its credential in a \
+                         request; a person declares one in credentials.toml with inject"
+                    ),
+                });
+            }
+            for destination in &binding.destinations {
+                if !destinations.contains(destination) {
+                    destinations.push(destination.clone());
+                }
+            }
+        }
+        secrets.push(SecretReference {
+            variable,
+            binding_id: binding.id,
+            form,
+        });
+    }
+    if destinations.len() > MAX_PROCESS_DESTINATIONS {
+        return Err(CapabilityError::InvalidArguments {
+            detail: format!(
+                "a process names at most {MAX_PROCESS_DESTINATIONS} destinations; its grants and \
+                 its stand-ins' bindings name {}",
+                destinations.len()
+            ),
+        });
+    }
+    let for_process = |capability: Capability, resource_scope: ResourceScope| {
+        let mut request = scoped.request_for(&capability);
+        request.resource_scope = resource_scope;
+        request.process = Some(process_id);
+        request.launching = launching;
+        request
+    };
+    if !destinations.is_empty() {
+        requests.push(for_process(
+            network_connect_capability(),
+            ResourceScope::Network {
+                destinations: destinations.clone(),
+            },
+        ));
+    }
+    let mut asked: Vec<CredentialBindingId> = Vec::new();
+    for reference in &secrets {
+        if !asked.contains(&reference.binding_id) {
+            asked.push(reference.binding_id);
+            let capability = match reference.form {
+                SecretForm::Value => secrets_reveal_capability(),
+                SecretForm::StandIn => secrets_use_capability(),
+            };
+            requests.push(for_process(
+                capability,
+                ResourceScope::Credential {
+                    binding_id: reference.binding_id,
+                },
+            ));
+        }
+    }
+    // Recorded before any decision is made, for a value alone: a stand-in
+    // reveals nothing.
+    if let Some(source) = secrets_source {
+        for reference in secrets.iter().filter(|r| r.form == SecretForm::Value) {
+            source.reveal_requested(scoped, reference.binding_id, &reference.variable)?;
+        }
+    }
+    Ok(scoped
+        .authorize_requests(broker, &requests)?
+        .for_process(ProcessAuthority {
+            process_id,
+            destinations,
+            secrets,
+            extension_id: launching,
+        }))
+}
+
+/// Authorize the launch of `extension_id`'s process, a local MCP server or
+/// an executable skill's runner, as `process_id`, holding what `declared`
+/// says: its `network` and `env`, asked for as an `exec`'s `grants` and
+/// `env_refs` are, each for that process alone. Built-in rules,
+/// `network.connect` and `secrets.use` are asked unless a person's standing
+/// answer waives them, and `secrets.reveal` is asked each time and never
+/// waived; while the task is tainted, the network is the taint rule's question
+/// ([`crate::taint::OpenWorldSend::ExtensionNetwork`]).
+///
+/// Joined to the authorization of the call that needs the launch, so its
+/// questions are asked, and its grants minted for the process, before
+/// anything of the call is sent. `context` is the call's, with its
+/// operation; `secrets` is the host's, a root agent's alone.
+///
+/// # Errors
+///
+/// Returns [`CapabilityError::InvalidArguments`] for a declaration past a
+/// process's bounds, a binding not found, revoked or without its form, and
+/// a context with no operation; [`CapabilityError::UnsupportedOperation`]
+/// for references on a host that resolves none; and the broker's refusal
+/// or question, as for any request.
+pub fn authorize_launch(
+    context: &CapabilityContext,
+    broker: &dyn CapabilityBroker,
+    secrets: Option<&dyn crate::process_secrets::ProcessSecrets>,
+    process_id: ProcessId,
+    extension_id: ExtensionId,
+    declared: &LaunchDeclaration,
+) -> CapabilityResult<Authorization> {
+    let elevation = ProcessElevation {
+        grants: if declared.network.is_empty() {
+            Vec::new()
+        } else {
+            vec![ProcessGrantRequest {
+                capability: "network.connect".to_owned(),
+                destinations: declared.network.iter().map(ToString::to_string).collect(),
+            }]
+        },
+        env_refs: declared.env.clone(),
+    };
+    let (destinations, references) = check_elevation(&elevation)?;
+    authorize_elevated(
+        context,
+        broker,
+        secrets,
+        process_id,
+        Vec::new(),
+        destinations,
+        references,
+        Some(extension_id),
+    )
+}
+
+/// What the process `authorization` launches holds of its own, its values
+/// read now, at its launch, and a stand-in made now for each binding that
+/// gives one, with the credential it stands for, which its gateway alone is
+/// given. Nothing for an authorization that names no process of its own.
+///
+/// # Errors
+///
+/// Returns [`CapabilityError::NotAuthorized`] when the authorization does
+/// not cover what the process holds, and the source's errors for a binding
+/// revoked since, or material that cannot be read.
+pub fn elevate(
+    authorization: &Authorization,
+    secrets_source: Option<&dyn crate::process_secrets::ProcessSecrets>,
+) -> CapabilityResult<crate::supervisor::Elevated> {
+    let Some(process) = authorization.process() else {
+        return Ok(crate::supervisor::Elevated::none());
+    };
+    if !process.destinations.is_empty() {
+        authorization.require(&[network_connect_capability()])?;
+    }
+    let mut values = Vec::with_capacity(process.secrets.len());
+    let mut stand_ins = Vec::new();
+    if !process.secrets.is_empty() {
+        if process.secrets.iter().any(|r| r.form == SecretForm::Value) {
+            authorization.require(&[secrets_reveal_capability()])?;
+        }
+        if process
+            .secrets
+            .iter()
+            .any(|r| r.form == SecretForm::StandIn)
+        {
+            authorization.require(&[secrets_use_capability()])?;
+        }
+        let source = secrets_source.ok_or_else(|| CapabilityError::UnsupportedOperation {
+            detail: "this host resolves no secret reference".to_owned(),
+        })?;
+        for reference in &process.secrets {
+            match reference.form {
+                SecretForm::Value => {
+                    values.push((reference.clone(), source.value(reference.binding_id)?));
+                }
+                SecretForm::StandIn => {
+                    let (injection, destinations, credential) =
+                        source.stand_in(reference.binding_id)?;
+                    let token = crate::egress::stand_in::new_token()
+                        .map_err(|detail| CapabilityError::ProcessFailed { detail })?;
+                    values.push((
+                        reference.clone(),
+                        oath_core::secret::Secret::new(token.to_string()),
+                    ));
+                    stand_ins.push(crate::egress::stand_in::StandIn::new(
+                        reference.binding_id,
+                        token,
+                        &credential,
+                        injection,
+                        destinations,
+                    ));
+                }
+            }
+        }
+    }
+    Ok(crate::supervisor::Elevated {
+        process_id: Some(process.process_id),
+        destinations: process.destinations.clone(),
+        secrets: values,
+        stand_ins,
+    })
+}
+
+/// What `extension_id`'s launch holds of its own, as `authorization`
+/// authorized it ([`authorize_launch`]), read now ([`elevate`]); `None`
+/// when the authorization names no launch of that extension, so a launch
+/// it does not cover holds nothing and is refused by its caller.
+///
+/// # Errors
+///
+/// As [`elevate`].
+pub fn launch_elevation(
+    authorization: &Authorization,
+    extension_id: ExtensionId,
+    secrets: Option<&dyn crate::process_secrets::ProcessSecrets>,
+) -> CapabilityResult<Option<crate::supervisor::Elevated>> {
+    match authorization.process() {
+        Some(process) if process.extension_id == Some(extension_id) => {
+            elevate(authorization, secrets).map(Some)
+        }
+        _ => Ok(None),
+    }
+}
+
+/// Whether `authorization` authorizes a launch of `extension_id`'s process
+/// of its own ([`authorize_launch`]).
+#[must_use]
+pub fn authorizes_launch(authorization: &Authorization, extension_id: ExtensionId) -> bool {
+    authorization
+        .process()
+        .is_some_and(|process| process.extension_id == Some(extension_id))
 }
 
 /// What an agent is told of a bound its process's sandbox reached: in `exec`'s

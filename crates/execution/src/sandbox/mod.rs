@@ -220,6 +220,7 @@ impl WorkspaceAccess {
                 },
                 operation: None,
                 process: None,
+                launching: None,
             })
         };
         if !holds("filesystem.read") {

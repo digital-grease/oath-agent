@@ -624,6 +624,11 @@ pub struct Channelled {
     pub stdout: tokio::process::ChildStdout,
     /// Stopping it, and learning how it ended.
     pub control: Arc<ChannelControl>,
+    /// What its channel's reader scrubs from what it says: the values and
+    /// stand-ins an extension's process holds of its own
+    /// ([`crate::scrub::lines`]); nothing for a kernel's, which holds none. Its
+    /// standard error is scrubbed by the same before it is kept.
+    pub scrubber: crate::scrub::Scrubber,
 }
 
 /// Stopping a channelled process, and learning how it ended.
@@ -678,9 +683,10 @@ pub(crate) fn supervise_channel(adoption: Adoption) -> Channelled {
         artifacts,
         protected,
         scrubber,
-        // A channelled process, a kernel's, a local server's or a skill's
-        // runner's, never holds network of its own.
-        egress: _,
+        // A kernel's holds none; a local server's or a skill's runner's, what
+        // its declaration was granted for this launch, ended and recorded
+        // before its end, as a held process's is.
+        egress,
     } = adoption;
     let stdin = child
         .stdin
@@ -707,7 +713,9 @@ pub(crate) fn supervise_channel(adoption: Adoption) -> Channelled {
         process_id,
         vec![(Arc::clone(&stderr), ArtifactKind::ProcessStderr)],
     )
+    .holding(egress)
     .watching(protected.clone());
+    let channel_scrubber = scrubber.clone();
     tokio::spawn(async move {
         let abandoned = abandoned;
         let err = tokio::spawn(drain(err_pipe, Arc::clone(&stderr), scrubber));
@@ -742,6 +750,9 @@ pub(crate) fn supervise_channel(adoption: Adoption) -> Channelled {
             stdout_artifact_id: None,
             stderr_artifact_id,
         };
+        // Its gateway, if it held one, ends with it, and what it reached is
+        // recorded before its end.
+        let abandoned = abandoned.finish_egress().await;
         abandoned.disarm();
         // Told at its session's next root turn, and walked before its end is
         // recorded, as a held process is.
@@ -760,6 +771,7 @@ pub(crate) fn supervise_channel(adoption: Adoption) -> Channelled {
         stdin,
         stdout,
         control,
+        scrubber: channel_scrubber,
     }
 }
 

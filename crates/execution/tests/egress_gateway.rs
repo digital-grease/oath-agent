@@ -1832,3 +1832,238 @@ fn refusals_of_ever_new_destinations_are_recorded_within_a_bound_and_the_rest_co
         "nothing past the bound by name"
     );
 }
+
+// ── An extension's launch ──────────────────────────────────────────────────
+
+/// Launch the probe with `actions` as an extension's channelled process, a
+/// local MCP server's or a skill's runner's, holding what `declared` was
+/// granted at `authorization`'s launch, and return what each action found,
+/// read from its channel, with the process's identity.
+fn launch_probe(
+    lab: &Lab,
+    supervisor: &Arc<ProcessSupervisor>,
+    context: CapabilityContext,
+    elevated: oath_execution::supervisor::Elevated,
+    actions: &serde_json::Value,
+) -> (Vec<serde_json::Value>, oath_core::ids::ProcessId) {
+    use tokio::io::AsyncBufReadExt as _;
+    let owner = CapabilityContext {
+        operation: None,
+        ..context
+    };
+    runtime().block_on(async {
+        let channelled = supervisor
+            .start_extension(oath_execution::supervisor::Launch {
+                context: &owner,
+                access: oath_execution::sandbox::WorkspaceAccess::Hidden,
+                workspace_root: &lab.workspace,
+                cwd: oath_execution::sandbox::HOME_TARGET.to_owned(),
+                command: oath_core::process::CommandLine {
+                    program: "/usr/bin/python3".into(),
+                    args: vec!["-c".into(), PROBE.into(), actions.to_string()],
+                },
+                timeout: Duration::MAX,
+                cancel: None,
+                python_runtime: None,
+                extensions: Vec::new(),
+                dispatch: None,
+                protection: oath_execution::protected::Protection::classified(
+                    oath_execution::protected::ClassifiedPaths::none(),
+                ),
+                elevated,
+            })
+            .await
+            .unwrap();
+        let process_id = channelled.process_id;
+        let control = Arc::clone(&channelled.control);
+        let mut lines = tokio::io::BufReader::new(oath_execution::scrub::lines(
+            channelled.stdout,
+            channelled.scrubber,
+        ))
+        .lines();
+        let mut found = None;
+        while let Some(line) = lines.next_line().await.unwrap() {
+            if let Some(json) = line.strip_prefix("probe=") {
+                found = Some(serde_json::from_str(json).unwrap());
+            }
+        }
+        drop(channelled.stdin);
+        control.ended().await;
+        (
+            found.unwrap_or_else(|| panic!("{}", control.stderr_tail(4096))),
+            process_id,
+        )
+    })
+}
+
+// A local server's or a skill's runner's launch, authorized from its
+// declaration through per-process grants, runs through an egress gateway of its
+// own exactly as a process granted network does. It reaches a destination it
+// declared; a destination it did not declare is refused, though the person's
+// standing answer covers it, since a process holds what it names and nothing
+// more; a name it declared that resolves to a metadata, private or loopback
+// address is refused at the address, never dialled; its use and refusals are
+// recorded on the stream of its owner before its end; and its own grants,
+// minted for its process, end with it. A kernel's channel, which never asks,
+// still refuses anything held.
+#[cfg(target_os = "linux")]
+#[test]
+fn an_extensions_launch_reaches_only_its_declared_destinations_and_no_refused_address_they_name() {
+    let lab = Lab::new();
+    let p = lab.port();
+    // The person's standing answer covers every test name below
+    // `example.com`: wider than the declaration, which is all the
+    // process is granted.
+    lab.allow_network(&lab.destinations());
+    let declared = oath_core::extension::LaunchDeclaration {
+        network: [
+            "service.example.com",
+            "metadata.example.com",
+            "private.example.com",
+            "loopback.example.com",
+        ]
+        .map(|host| format!("{host}:{p}").parse().unwrap())
+        .to_vec(),
+        env: BTreeMap::new(),
+    };
+    let extension_id: oath_core::ids::ExtensionId = lab.world.ids.next_id();
+    let supervisor = lab.supervisor(true);
+    let broker = lab.broker();
+    let context = lab.context(lab.operation("mcp.probe.call"));
+    let authorization = oath_execution::capability::process::authorize_launch(
+        &context,
+        broker.as_ref(),
+        None,
+        supervisor.next_process_id(),
+        extension_id,
+        &declared,
+    )
+    .unwrap();
+    assert!(oath_execution::capability::process::authorizes_launch(
+        &authorization,
+        extension_id
+    ));
+    let other: oath_core::ids::ExtensionId = lab.world.ids.next_id();
+    assert!(
+        oath_execution::capability::process::launch_elevation(&authorization, other, None)
+            .unwrap()
+            .is_none(),
+        "a launch authorized for one extension holds nothing for another"
+    );
+    // A kernel's channel refuses what a launch holds.
+    let elevated = || {
+        oath_execution::capability::process::launch_elevation(&authorization, extension_id, None)
+            .unwrap()
+            .unwrap()
+    };
+    let refused = runtime().block_on(supervisor.start_channelled(
+        oath_execution::supervisor::Launch {
+            context: &context,
+            access: oath_execution::sandbox::WorkspaceAccess::Hidden,
+            workspace_root: &lab.workspace,
+            cwd: oath_execution::sandbox::HOME_TARGET.to_owned(),
+            command: oath_core::process::CommandLine {
+                program: "/usr/bin/true".into(),
+                args: Vec::new(),
+            },
+            timeout: Duration::MAX,
+            cancel: None,
+            python_runtime: None,
+            extensions: Vec::new(),
+            dispatch: None,
+            protection: oath_execution::protected::Protection::classified(
+                oath_execution::protected::ClassifiedPaths::none(),
+            ),
+            elevated: elevated(),
+        },
+    ));
+    assert!(refused.is_err(), "a kernel's channel holds nothing");
+
+    let (found, process_id) = launch_probe(
+        &lab,
+        &supervisor,
+        context,
+        elevated(),
+        &serde_json::json!([
+            {"op": "connect", "host": "service.example.com", "port": p, "payload": reversed(PAYLOAD)},
+            {"op": "connect", "host": "service6.example.com", "port": p},
+            {"op": "connect", "host": "metadata.example.com", "port": p},
+            {"op": "connect", "host": "private.example.com", "port": p},
+            {"op": "connect", "host": "loopback.example.com", "port": p},
+            {"op": "direct", "host": "127.0.0.1", "port": p},
+        ]),
+    );
+    assert_eq!(found[0]["status"], "200", "{found:?}");
+    assert_eq!(found[0]["reply"], format!("{PAYLOAD}\n"));
+    for refused in &found[1..5] {
+        assert_ne!(refused["status"], "200", "{found:?}");
+    }
+    assert_ne!(
+        found[5]["status"], "connected",
+        "nothing routes out but the proxy"
+    );
+
+    let denied = lab.denied();
+    let reason = |host: &str| {
+        denied
+            .iter()
+            .find(|d| d.host == host)
+            .map(|d| d.reason)
+            .unwrap_or_else(|| panic!("{host} refused and recorded: {denied:?}"))
+    };
+    assert_eq!(
+        reason("service6.example.com"),
+        EgressDenialReason::NotGranted
+    );
+    for host in [
+        "metadata.example.com",
+        "private.example.com",
+        "loopback.example.com",
+    ] {
+        assert_eq!(reason(host), EgressDenialReason::AddressRefused, "{host}");
+    }
+    assert!(
+        denied.iter().all(|d| d.process_id == process_id),
+        "recorded as the launched process's"
+    );
+    // Asked of the resolver only for what it declared, and the refused
+    // classes never dialled: the connector maps the public address alone.
+    assert!(
+        !lab.resolver
+            .asked()
+            .iter()
+            .any(|name| name == "service6.example.com"),
+        "an undeclared name is never resolved"
+    );
+    let used = lab.used();
+    assert_eq!(used.len(), 1, "{used:?}");
+    assert_eq!(used[0].host, "service.example.com");
+    assert_eq!(used[0].process_id, process_id);
+    let events = lab.events();
+    let at = |find: &dyn Fn(&DomainEvent) -> bool| events.iter().position(|e| find(&e.payload));
+    let used_at = at(&|e| matches!(e, DomainEvent::EgressUsed(_))).unwrap();
+    let ended_at =
+        at(&|e| matches!(e, DomainEvent::ProcessEnded(ended) if ended.process_id == process_id))
+            .expect("its end recorded");
+    assert!(used_at < ended_at, "its use recorded before its end");
+    // Its own grant, minted for its process alone, ended with it.
+    let reader = lab.world.db.reader().unwrap();
+    let own: Vec<_> = events
+        .iter()
+        .filter_map(|e| match &e.payload {
+            DomainEvent::CapabilityGrantIssued(issued)
+                if issued.subject == oath_core::capability::GrantSubject::Process(process_id) =>
+            {
+                oath_store::repository::grant::get(&reader, issued.grant_id).unwrap()
+            }
+            _ => None,
+        })
+        .collect();
+    assert!(!own.is_empty(), "the launch's grant is the process's own");
+    assert!(
+        own.iter()
+            .all(|g| g.status != oath_core::capability::GrantStatus::Active),
+        "{own:?}"
+    );
+    assert!(lab.sockets().is_empty(), "its gateway's socket removed");
+}

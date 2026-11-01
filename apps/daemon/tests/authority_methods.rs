@@ -65,6 +65,7 @@ impl Store {
             resource_scope: ResourceScope::Nothing,
             operation: None,
             process: None,
+            launching: None,
         };
         ApprovalDesk::new(
             Arc::clone(&self.db),
