@@ -56,12 +56,14 @@ mod delete;
 mod fork;
 mod kernel_restart;
 mod lifecycle;
+mod sign_in_waits;
 mod waits;
 
 pub use checkpoints::checkpoint_task_state;
 pub use delete::{Deleted, finish_deletions};
 pub use fork::Forked;
 pub(crate) use fork::fork_notice;
+pub use sign_in_waits::{DeclinedSignIn, PendingSignIn, decline_in, signed_in_sessions_in};
 
 use crate::config::{ModelSource, RuntimeConfig};
 
@@ -518,6 +520,74 @@ pub trait SessionRuntime: Send + Sync + std::fmt::Debug {
         Ok(false)
     }
 
+    /// The calls in `session_id`'s waiting turns that wait for their person
+    /// to sign in to a remote MCP server, oldest first: what its snapshot
+    /// lists beside its approvals and questions.
+    ///
+    /// # Errors
+    ///
+    /// Returns the store's error.
+    fn pending_sign_ins(&self, session_id: SessionId) -> RuntimeResult<Vec<PendingSignIn>> {
+        let _ = session_id;
+        Ok(Vec::new())
+    }
+
+    /// The active sessions whose turn waits on a sign-in that is over, to
+    /// `integration_id`'s alone when it is given: what a host resumes once an
+    /// `integration.signed_in` commits, here or in another process.
+    ///
+    /// # Errors
+    ///
+    /// Returns the store's error.
+    fn signed_in_sessions(
+        &self,
+        integration_id: Option<oath_core::ids::ExtensionId>,
+    ) -> RuntimeResult<Vec<SessionId>> {
+        let _ = integration_id;
+        Ok(Vec::new())
+    }
+
+    /// `by` declines to sign in to `integration_id`: each call `by`'s
+    /// waiting turns hold for it, in `session_id` alone when given, fails
+    /// definitely. The caller resumes the sessions it names.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError::Refused`] when no call waits for it, and for a
+    /// runtime that holds no call for a sign-in.
+    fn decline_sign_in(
+        &self,
+        by: PrincipalId,
+        integration_id: oath_core::ids::ExtensionId,
+        session_id: Option<SessionId>,
+    ) -> RuntimeResult<DeclinedSignIn> {
+        let _ = (by, integration_id, session_id);
+        Err(RuntimeError::Refused(
+            "this runtime holds no call for a sign-in".to_owned(),
+        ))
+    }
+
+    /// Start `by`'s sign-in of the remote MCP server `integration_id` for a
+    /// client, or join the one in flight, and return the address its person
+    /// opens and what consent shows: the host listens on `127.0.0.1` for the
+    /// one callback and opens nothing itself.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError::Refused`] for an integration that does not
+    /// sign in, a sign-in that failed before its address was known, and a
+    /// runtime that reads no integrations.
+    async fn start_sign_in(
+        &self,
+        by: PrincipalId,
+        integration_id: oath_core::ids::ExtensionId,
+    ) -> RuntimeResult<crate::client_sign_in::StartedSignIn> {
+        let _ = (by, integration_id);
+        Err(RuntimeError::Refused(
+            "this runtime reaches no integration that signs in".to_owned(),
+        ))
+    }
+
     /// Read a session's current state.
     ///
     /// # Errors
@@ -762,6 +832,9 @@ pub struct InProcessSessionRuntime {
     /// How a call from an execution's code waits inside its execution, and
     /// who hears of each question it waits on.
     waits: crate::waits::ExecutionWaits,
+    /// The sign-ins its clients started that are in flight, one per
+    /// integration.
+    client_sign_ins: crate::client_sign_in::ClientSignIns,
 }
 
 /// The children a host is running now, by agent.
@@ -1890,6 +1963,7 @@ impl InProcessSessionRuntime {
                 paused: false,
                 waiting_on_processes: Vec::new(),
                 waiting_on_question: None,
+                waiting_on_sign_in: None,
             });
         let ended = agent_repo::get_agent(&self.db.reader()?, child_id)?
             .is_none_or(|agent| agent.status.is_terminal());
@@ -2087,6 +2161,7 @@ impl InProcessSessionRuntime {
                 paused: false,
                 waiting_on_processes: Vec::new(),
                 waiting_on_question: None,
+                waiting_on_sign_in: None,
             });
         let host = self.agent_host().ok_or_else(|| {
             RuntimeError::Configuration("this host makes no views, so runs no children".to_owned())
@@ -2169,6 +2244,7 @@ impl InProcessSessionRuntime {
                 paused: false,
                 waiting_on_processes: Vec::new(),
                 waiting_on_question: None,
+                waiting_on_sign_in: None,
             });
         }
         Ok(last)
@@ -3150,6 +3226,7 @@ impl InProcessSessionRuntime {
             pauses: Arc::new(tokio::sync::watch::Sender::new(0)),
             resolver,
             waits: crate::waits::ExecutionWaits::new(config_asks_a_person),
+            client_sign_ins: crate::client_sign_in::ClientSignIns::default(),
         };
         built.python = built.python_host();
         built.launch_local_servers();
@@ -4241,6 +4318,40 @@ impl SessionRuntime for InProcessSessionRuntime {
         Some(Self::process_endings(self))
     }
 
+    fn pending_sign_ins(&self, session_id: SessionId) -> RuntimeResult<Vec<PendingSignIn>> {
+        Self::pending_sign_ins(self, session_id)
+    }
+
+    fn signed_in_sessions(
+        &self,
+        integration_id: Option<oath_core::ids::ExtensionId>,
+    ) -> RuntimeResult<Vec<SessionId>> {
+        Self::signed_in_sessions(self, integration_id)
+    }
+
+    fn decline_sign_in(
+        &self,
+        by: PrincipalId,
+        integration_id: oath_core::ids::ExtensionId,
+        session_id: Option<SessionId>,
+    ) -> RuntimeResult<DeclinedSignIn> {
+        Self::decline_sign_in(self, by, integration_id, session_id)
+    }
+
+    async fn start_sign_in(
+        &self,
+        by: PrincipalId,
+        integration_id: oath_core::ids::ExtensionId,
+    ) -> RuntimeResult<crate::client_sign_in::StartedSignIn> {
+        let host = self
+            .extensions
+            .as_ref()
+            .ok_or_else(|| RuntimeError::Refused("this host reads no integrations".to_owned()))?;
+        self.client_sign_ins
+            .start(host, Arc::clone(&self.clock), by, integration_id)
+            .await
+    }
+
     fn waits_on_process(
         &self,
         session_id: SessionId,
@@ -4610,6 +4721,21 @@ impl InProcessSessionRuntime {
             .iter()
             .filter(|event| matches!(event.payload, E::InferenceInvocationStarted(_)))
             .count() as u64;
+        // The calls it held for their person's sign-in end unsent with it, each
+        // with why: an approval answered before it was held is not what it
+        // waited on.
+        let mut joins = joins;
+        let held_for_sign_in: Vec<OperationId> = self
+            .held_sign_in_calls(turn, &self.events_for_turn(turn)?)?
+            .into_iter()
+            .map(|held| held.operation_id)
+            .collect();
+        for operation_id in &held_for_sign_in {
+            joins.push((
+                *operation_id,
+                "the turn was cancelled while the call waited for its person to sign in",
+            ));
+        }
 
         let desk = self.approval_desk();
         let reader = self.db.reader()?;
@@ -4626,6 +4752,7 @@ impl InProcessSessionRuntime {
                     // death.
                     let call_waits = a.operation_id.is_some_and(|op| {
                         requested.contains(&op)
+                            && !held_for_sign_in.contains(&op)
                             && oath_store::repository::operation::get(&reader, op)
                                 .ok()
                                 .flatten()
@@ -4816,6 +4943,7 @@ impl InProcessSessionRuntime {
             paused: false,
             waiting_on_processes: Vec::new(),
             waiting_on_question: None,
+            waiting_on_sign_in: None,
         })
     }
 
@@ -4962,6 +5090,39 @@ impl InProcessSessionRuntime {
         let mut held_joins = Vec::new();
         let mut held_waits = Vec::new();
         let mut answers = Vec::new();
+        // Its wait on a sign-in, and the calls held for one: not resumed until
+        // the person signs in or declines.
+        let sign_in_wait = self.sign_in_wait(turn, &all)?;
+        if let Some(wait) = &sign_in_wait
+            && !wait.over
+        {
+            let name = self
+                .extensions
+                .as_ref()
+                .and_then(|host| host.integration_name(wait.integration_id))
+                .unwrap_or_else(|| wait.integration_id.to_string());
+            return Err(RuntimeError::Refused(format!(
+                "the turn is still waiting for its person to sign in to integration {name}; \
+                 sign in with `oath extension login {name}` or from the shell or an editor, \
+                 or decline with `oath extension login {name} --decline`"
+            )));
+        }
+        let held_for_sign_in = self.held_sign_in_calls(turn, &all)?;
+        let held_sign_ins: Vec<_> = held_for_sign_in
+            .iter()
+            .cloned()
+            .map(|call| {
+                Ok((
+                    call.operation_id,
+                    oath_inference::contract::ToolCall {
+                        call_id: call.operation_id.to_string(),
+                        name: call.tool,
+                        arguments: self.content_text(&call.arguments)?,
+                    },
+                    call.integration_id,
+                ))
+            })
+            .collect::<RuntimeResult<_>>()?;
         for event in &events {
             match &event.payload {
                 E::ToolCallRequested(requested) => {
@@ -5060,6 +5221,15 @@ impl InProcessSessionRuntime {
                                 .map_err(|e| RuntimeError::Refused(e.to_string()))?,
                             },
                         ));
+                        continue;
+                    }
+                    // Held for a sign-in, an earlier approval of it spent
+                    // on its authorization: it runs with the calls held
+                    // for one, never twice.
+                    if held_for_sign_in
+                        .iter()
+                        .any(|call| call.operation_id == requested.operation_id)
+                    {
                         continue;
                     }
                     let Some(approval) = approvals
@@ -5247,6 +5417,8 @@ impl InProcessSessionRuntime {
         if held.is_empty()
             && held_joins.is_empty()
             && held_waits.is_empty()
+            && held_sign_ins.is_empty()
+            && sign_in_wait.as_ref().is_none_or(|wait| !wait.over)
             && answer.is_none()
             && !answered_now
             && !paused_wait
@@ -5310,6 +5482,8 @@ impl InProcessSessionRuntime {
             .next_back()
             .or(answered_by)
             .or(person_answered_by)
+            // Signed in: caused by the integration's `integration.signed_in`.
+            .or(sign_in_wait.as_ref().and_then(|wait| wait.signed_in))
             .or(process_ended_by)
             .or(woke_by)
             .or(resumed_by)
@@ -5357,6 +5531,7 @@ impl InProcessSessionRuntime {
             held_joins,
             answer,
             held_waits,
+            held_sign_ins,
             person_answers,
             caused_by,
         })
@@ -5742,6 +5917,7 @@ fn paused_outcome(turn: &oath_core::session::Turn, task_status: TaskStatus) -> T
         paused: true,
         waiting_on_processes: Vec::new(),
         waiting_on_question: None,
+        waiting_on_sign_in: None,
     }
 }
 

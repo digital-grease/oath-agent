@@ -86,6 +86,10 @@ pub struct Knobs {
     pub always_unauthorized: bool,
     /// A scope the resource asks for with `403 insufficient_scope`.
     pub insufficient_scope: Option<String>,
+    /// A scope the resource asks for with `403 insufficient_scope` for a
+    /// `tools/call` alone, as a server whose tools each need their own
+    /// scope does.
+    pub call_insufficient_scope: Option<String>,
     /// The scopes the resource's metadata lists.
     pub scopes_supported: Vec<String>,
     /// Whether the resource's metadata lists the authorization server at
@@ -107,6 +111,7 @@ impl Default for Knobs {
             refuse_renewal: false,
             always_unauthorized: false,
             insufficient_scope: None,
+            call_insufficient_scope: None,
             scopes_supported: vec!["issues:read".to_owned()],
             publishes_protected_resource: true,
             token_prefix: String::new(),
@@ -361,6 +366,19 @@ impl FakeMcpAuth {
                         r#"Bearer error="invalid_token", resource_metadata="{}""#,
                         self.metadata_url()
                     ),
+                )],
+                body: Vec::new(),
+            };
+        }
+        if let Some(scope) = knobs.call_insufficient_scope.as_ref().filter(|_| {
+            serde_json::from_str::<serde_json::Value>(&seen.body)
+                .is_ok_and(|message| message["method"] == "tools/call")
+        }) {
+            return Canned {
+                status: 403,
+                headers: vec![(
+                    "www-authenticate".to_owned(),
+                    format!(r#"Bearer error="insufficient_scope", scope="{scope}""#),
                 )],
                 body: Vec::new(),
             };

@@ -67,6 +67,23 @@ pub trait Renderer: Send {
                 question.question_id, question.question
             ));
         }
+        // Its calls waiting for their person to sign in to a remote MCP
+        // server: the person starts the sign-in, or declines it, from here.
+        for pending in &snapshot.pending_sign_ins {
+            self.line(&format!(
+                "sign-in   {} waits for you to sign in to integration {}{}: `:signin {}` \
+                 starts it, `:decline {}` declines it",
+                pending.tool,
+                pending.integration,
+                pending
+                    .issuer
+                    .as_deref()
+                    .map(|issuer| format!(" at {issuer}"))
+                    .unwrap_or_default(),
+                pending.integration_id,
+                pending.integration_id,
+            ));
+        }
         for process in &snapshot.processes {
             self.line(&format!(
                 "process   {} started by {} at {}",
@@ -221,6 +238,18 @@ pub fn describe(frame: &EventFrame) -> String {
         // nothing else, so HTML and SVG, which can carry script, are named,
         // never rendered.
         "kernel.display.produced" => Some(display(frame)),
+        // A call held for its person's sign-in: the shell starts it or declines
+        // it.
+        "turn.waiting" => frame
+            .data
+            .get("integration_id")
+            .and_then(|value| value.as_str())
+            .map(|integration| {
+                format!(
+                    "  waits for you to sign in to integration {integration}: `:signin` starts \
+                     it, `:decline` declines it"
+                )
+            }),
         "turn.completed" => frame
             .data
             .get("outcome")
@@ -416,6 +445,7 @@ mod tests {
             }],
             processes: Vec::new(),
             pending_questions: Vec::new(),
+            pending_sign_ins: Vec::new(),
             cursor: oath_protocol::cursor::EventCursor::BEGINNING,
         };
         let mut lines = Lines(Vec::new());
@@ -430,6 +460,46 @@ mod tests {
         assert!(shown.contains("may have taken effect"), "{shown}");
         assert!(shown.contains("oath operation resolve"), "{shown}");
         assert!(!shown.to_lowercase().contains("failed"), "{shown}");
+
+        // A call waiting for its person's sign-in is shown with the commands
+        // that start and decline it.
+        let integration = oath_core::ids::ExtensionId::generate();
+        let snapshot = SessionSnapshot {
+            unknown_operations: Vec::new(),
+            pending_sign_ins: vec![oath_protocol::dto::PendingSignIn {
+                integration_id: integration,
+                integration: "tracker".to_owned(),
+                url: Some("https://mcp.example.com/mcp".to_owned()),
+                issuer: Some("https://auth.example.com".to_owned()),
+                scopes: Vec::new(),
+                operation_id,
+                tool: "mcp.tracker.get_issue".to_owned(),
+                agent_id: oath_core::ids::AgentId::generate(),
+                requested_at: now,
+            }],
+            ..snapshot
+        };
+        let mut lines = Lines(Vec::new());
+        lines.snapshot(&snapshot, false);
+        let shown = lines
+            .0
+            .iter()
+            .find(|line| line.starts_with("sign-in"))
+            .expect("the pending sign-in is shown");
+        for part in [
+            "mcp.tracker.get_issue",
+            "integration tracker at https://auth.example.com",
+            &format!(":signin {integration}"),
+            &format!(":decline {integration}"),
+        ] {
+            assert!(shown.contains(part), "{shown}");
+        }
+        let waiting = describe(&frame(
+            PublicEvent::TurnWaiting,
+            serde_json::json!({ "turn_id": "t", "integration_id": integration.to_string() }),
+        ));
+        assert!(waiting.contains(":signin"), "{waiting}");
+        assert!(waiting.contains(&integration.to_string()), "{waiting}");
     }
 
     #[test]

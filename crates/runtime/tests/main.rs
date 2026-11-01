@@ -37,6 +37,7 @@ mod live_provider;
 mod local_mcp_servers;
 mod mcp_calls;
 mod mcp_sign_in;
+mod mcp_sign_in_waits;
 mod memory_curator;
 mod memory_embedding;
 mod memory_host;

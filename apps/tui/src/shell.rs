@@ -8,10 +8,18 @@
 //! The shell is generic over its input and its renderer so that behaviour can be
 //! tested without a terminal. A test drives it with a byte slice and reads back
 //! what it drew; a person drives it with stdin.
+//!
+//! A call waiting for its person to sign in to a remote MCP server is shown
+//! with the snapshot and as its turn waits, and the person answers it with a
+//! command rather than a prompt: `:signin [integration]` asks the host to start
+//! the sign-in and prints what consent shows and the address to open, which the
+//! person opens in their browser, the shell opening nothing; `:decline
+//! [integration]` declines it for this session. Without an integration each
+//! names the one the session last showed waiting.
 
 use std::sync::Arc;
 
-use oath_core::ids::SessionId;
+use oath_core::ids::{ExtensionId, SessionId};
 use oath_protocol::client::{Client, ClientError, EventStream};
 use oath_protocol::command::{
     Request, Response, SessionAttachParams, SessionDetachParams, SessionPromptParams,
@@ -100,7 +108,15 @@ impl Shell {
             prompts_sent: 0,
             incomplete: false,
         };
+        // The integration whose sign-in the session last showed waiting,
+        // which `:signin` and `:decline` name when the person names none.
+        let mut waiting_sign_in: Option<ExtensionId> = None;
         if let Response::SessionAttach(result) = attached {
+            waiting_sign_in = result
+                .snapshot
+                .pending_sign_ins
+                .first()
+                .map(|pending| pending.integration_id);
             renderer.snapshot(&result.snapshot, result.replay_available);
             if !result.replay_available && resume_from.is_some() {
                 // When replay was not satisfiable the client discards its
@@ -119,6 +135,7 @@ impl Shell {
 
         let mut lines = tokio::io::BufReader::new(input).lines();
         let (sent_tx, mut sent_rx) = tokio::sync::mpsc::channel::<Result<(), String>>(8);
+        let (said_tx, mut said_rx) = tokio::sync::mpsc::channel::<Vec<String>>(8);
         let mut input_open = true;
         // A prompt sent but not yet answered. Input ending does not end the
         // shell while one is outstanding: the person asked for something, and
@@ -134,6 +151,15 @@ impl Shell {
                 frame = events.next() => match frame {
                     Some(frame) => {
                         let mine = frame.session_id.is_none_or(|id| id == self.session_id);
+                        if mine
+                            && frame.event == oath_protocol::event_name::PublicEvent::TurnWaiting
+                            && let Some(integration) = frame
+                                .data
+                                .get("integration_id")
+                                .and_then(|value| serde_json::from_value(value.clone()).ok())
+                        {
+                            waiting_sign_in = Some(integration);
+                        }
                         // The position advances only for *this* session's
                         // frames. A cursor is a position in the history of the
                         // session it came, so adopting one from another session
@@ -181,6 +207,12 @@ impl Shell {
                     }
                 },
 
+                Some(said) = said_rx.recv() => {
+                    for line in said {
+                        renderer.line(&line);
+                    }
+                },
+
                 Some(result) = sent_rx.recv() => {
                     awaiting = awaiting.saturating_sub(1);
                     if let Err(message) = result {
@@ -199,6 +231,31 @@ impl Shell {
                         }
                         if matches!(line.as_str(), ":quit" | ":q") {
                             break;
+                        }
+                        // A sign-in started or declined, never a prompt.
+                        if let Some(act) = SignInAct::parse(&line) {
+                            let integration = match act.integration {
+                                Some(Ok(integration)) => Some(integration),
+                                Some(Err(())) => {
+                                    renderer.line(
+                                        "(name the integration by the identity the session shows)",
+                                    );
+                                    continue;
+                                }
+                                None => waiting_sign_in,
+                            };
+                            let Some(integration) = integration else {
+                                renderer.line("(no call of this session waits for a sign-in)");
+                                continue;
+                            };
+                            let client = Arc::clone(&self.client);
+                            let session_id = self.session_id;
+                            let said = said_tx.clone();
+                            tokio::spawn(async move {
+                                let lines = act.run(&client, session_id, integration).await;
+                                let _ = said.send(lines).await;
+                            });
+                            continue;
                         }
                         outcome.prompts_sent += 1;
                         awaiting += 1;
@@ -242,5 +299,99 @@ impl Shell {
             }))
             .await;
         Ok(outcome)
+    }
+}
+
+/// A person's `:signin` or `:decline`.
+struct SignInAct {
+    decline: bool,
+    /// The integration named, or `Err` for words that do not name one.
+    integration: Option<Result<ExtensionId, ()>>,
+}
+
+impl SignInAct {
+    fn parse(line: &str) -> Option<Self> {
+        let (decline, rest) = match line.strip_prefix(":signin") {
+            Some(rest) => (false, rest),
+            None => (true, line.strip_prefix(":decline")?),
+        };
+        if !rest.is_empty() && !rest.starts_with(char::is_whitespace) {
+            return None;
+        }
+        let rest = rest.trim();
+        Some(Self {
+            decline,
+            integration: (!rest.is_empty()).then(|| rest.parse().map_err(|_| ())),
+        })
+    }
+
+    /// Ask the host, and say what came of it in lines to show. The address
+    /// is printed for the person to open: the shell opens nothing.
+    async fn run(
+        &self,
+        client: &Client,
+        session_id: SessionId,
+        integration_id: ExtensionId,
+    ) -> Vec<String> {
+        use oath_protocol::command::{IntegrationSignInDeclineParams, IntegrationSignInParams};
+        let request = if self.decline {
+            Request::IntegrationSignInDecline(IntegrationSignInDeclineParams {
+                integration_id,
+                session_id: Some(session_id),
+            })
+        } else {
+            Request::IntegrationSignIn(IntegrationSignInParams { integration_id })
+        };
+        match client.call(request).await {
+            Ok(Response::IntegrationSignIn(started)) => {
+                let mut lines = started.consent.clone();
+                lines.push(format!(
+                    "Open this address in your browser to sign in{}:",
+                    if started.already_started {
+                        " (a sign-in already under way)"
+                    } else {
+                        ""
+                    }
+                ));
+                lines.push(started.address);
+                lines.push(format!(
+                    "The host waits for your browser until {}; the call goes on once you sign in.",
+                    started.waits_until
+                ));
+                lines
+            }
+            Ok(Response::IntegrationSignInDecline(declined)) => vec![format!(
+                "(declined: {} call(s) will not be sent, and the agent is told)",
+                declined.operations.len()
+            )],
+            Ok(_) => vec!["(the host answered something else)".to_owned()],
+            Err(error) => vec![format!("(refused: {error})")],
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // `:signin` and `:decline` are commands, never prompts, each naming the
+    // integration or the one last shown waiting; words that name none are not
+    // taken for one.
+    #[test]
+    fn signing_in_and_declining_are_commands_and_never_prompts() {
+        let id = ExtensionId::generate();
+        let named = SignInAct::parse(&format!(":signin {id}")).unwrap();
+        assert!(!named.decline);
+        assert_eq!(named.integration, Some(Ok(id)));
+        let bare = SignInAct::parse(":decline").unwrap();
+        assert!(bare.decline);
+        assert_eq!(bare.integration, None);
+        assert_eq!(
+            SignInAct::parse(":signin tracker").unwrap().integration,
+            Some(Err(()))
+        );
+        assert!(SignInAct::parse(":signing in").is_none());
+        assert!(SignInAct::parse("please :signin").is_none());
+        assert!(SignInAct::parse("sign in to the tracker").is_none());
     }
 }

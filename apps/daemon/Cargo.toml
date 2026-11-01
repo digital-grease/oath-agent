@@ -37,6 +37,9 @@ tracing = { workspace = true }
 [dev-dependencies]
 oath-extensions = { workspace = true }
 tempfile = { workspace = true }
+# The fake MCP server and authorization server a held call's sign-in is
+# made against; never in a build that serves a person.
+oath-runtime = { workspace = true, features = ["test-issuer"] }
 
 [[test]]
 name = "integration"

@@ -784,6 +784,40 @@
         "method",
         "params"
       ]
+    },
+    {
+      "description": "See [`IntegrationSignInParams`].",
+      "type": "object",
+      "properties": {
+        "method": {
+          "type": "string",
+          "const": "integration.sign_in"
+        },
+        "params": {
+          "$ref": "#/$defs/IntegrationSignInParams"
+        }
+      },
+      "required": [
+        "method",
+        "params"
+      ]
+    },
+    {
+      "description": "See [`IntegrationSignInDeclineParams`].",
+      "type": "object",
+      "properties": {
+        "method": {
+          "type": "string",
+          "const": "integration.sign_in.decline"
+        },
+        "params": {
+          "$ref": "#/$defs/IntegrationSignInDeclineParams"
+        }
+      },
+      "required": [
+        "method",
+        "params"
+      ]
     }
   ],
   "$defs": {
@@ -2263,6 +2297,43 @@
       },
       "required": [
         "session_id"
+      ]
+    },
+    "IntegrationSignInParams": {
+      "description": "Parameters for [`Method::IntegrationSignIn`].\n\nThe person's act, refused on a connection with no peer identity (item 4).\nThe host runs the sign-in a person runs at their terminal with `oath\nextension login`, listening on `127.0.0.1` for the one callback, and answers\nonce the address is known; the browser's return, the session kept and\n`integration.signed_in` follow, and wake every call waiting on the\nintegration. **The host opens nothing itself**: the client shows its person\nthe consent and the address. One sign-in at a time per integration: a second\nrequest while one is in flight is given the same address. Refused for an\nintegration that does not sign in: a local or an editor's server, a\nproject's not enabled, or one whose credential is not an `OAUTH` binding of\nit.",
+      "type": "object",
+      "properties": {
+        "integration_id": {
+          "description": "The integration, by its extension.",
+          "$ref": "#/$defs/ExtensionId"
+        }
+      },
+      "required": [
+        "integration_id"
+      ]
+    },
+    "IntegrationSignInDeclineParams": {
+      "description": "Parameters for [`Method::IntegrationSignInDecline`].\n\nThe person's act: each call of theirs that waits on the integration's\nsign-in, in the session named or every session of theirs, fails definitely,\nsince nothing of it was sent, and its turn goes on, the agent told by the\ncall's result. Refused when no call waits on it.",
+      "type": "object",
+      "properties": {
+        "integration_id": {
+          "description": "The integration, by its extension.",
+          "$ref": "#/$defs/ExtensionId"
+        },
+        "session_id": {
+          "description": "The session whose calls are declined; every session of the person's\nwhen absent.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SessionId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "integration_id"
       ]
     }
   }

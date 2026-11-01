@@ -39,7 +39,7 @@ use serde_json::{Value, json};
 
 /// A keyring held in memory: the person's is never touched.
 #[derive(Debug, Default)]
-struct MemoryKeyring(Mutex<BTreeMap<(String, String), String>>);
+pub(crate) struct MemoryKeyring(Mutex<BTreeMap<(String, String), String>>);
 
 impl Keyring for MemoryKeyring {
     fn get(&self, service: &str, account: &str) -> Result<Option<Secret>, String> {
@@ -75,7 +75,7 @@ impl AccountKeyring for MemoryKeyring {
 /// among it. Installed for the whole test process, as each test runs in a
 /// process of its own.
 #[derive(Clone, Default)]
-struct Logged(Arc<Mutex<Vec<u8>>>);
+pub(crate) struct Logged(pub(crate) Arc<Mutex<Vec<u8>>>);
 
 impl std::io::Write for Logged {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
@@ -96,7 +96,7 @@ impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Logged {
     }
 }
 
-fn capture_logs() -> Logged {
+pub(crate) fn capture_logs() -> Logged {
     let logged = Logged::default();
     let subscriber = tracing_subscriber::fmt()
         .with_max_level(tracing::Level::TRACE)
@@ -107,20 +107,20 @@ fn capture_logs() -> Logged {
     logged
 }
 
-struct Lab {
-    dir: tempfile::TempDir,
-    db: Arc<Database>,
-    writer: Arc<EventWriter>,
-    artifacts: Arc<dyn ArtifactStore>,
-    clock: Arc<FixedClock>,
-    keyring: Arc<MemoryKeyring>,
-    fakes: Vec<(String, Arc<FakeMcpAuth>)>,
+pub(crate) struct Lab {
+    pub(crate) dir: tempfile::TempDir,
+    pub(crate) db: Arc<Database>,
+    pub(crate) writer: Arc<EventWriter>,
+    pub(crate) artifacts: Arc<dyn ArtifactStore>,
+    pub(crate) clock: Arc<FixedClock>,
+    pub(crate) keyring: Arc<MemoryKeyring>,
+    pub(crate) fakes: Vec<(String, Arc<FakeMcpAuth>)>,
 }
 
 impl Lab {
     /// A lab whose integrations are `names`, each a fake of its own whose
     /// tokens begin with its name, each bound by an `OAUTH` binding.
-    async fn new(names: &[&str]) -> Self {
+    pub(crate) async fn new(names: &[&str]) -> Self {
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(dir.path().join("workspace")).unwrap();
         let config = dir.path().join("config");
@@ -169,16 +169,16 @@ impl Lab {
         }
     }
 
-    fn fake(&self, name: &str) -> &Arc<FakeMcpAuth> {
+    pub(crate) fn fake(&self, name: &str) -> &Arc<FakeMcpAuth> {
         &self.fakes.iter().find(|(n, _)| n == name).unwrap().1
     }
 
-    fn state_root(&self) -> std::path::PathBuf {
+    pub(crate) fn state_root(&self) -> std::path::PathBuf {
         self.dir.path().join("state/oath")
     }
 
     /// The sessions, as one process of the host has them.
-    fn sessions(&self) -> McpSessions {
+    pub(crate) fn sessions(&self) -> McpSessions {
         McpSessions::new(
             StateDirectory::at(self.state_root()),
             self.keyring.clone(),
@@ -187,7 +187,7 @@ impl Lab {
         )
     }
 
-    fn directories(&self) -> ExtensionDirectories {
+    pub(crate) fn directories(&self) -> ExtensionDirectories {
         ExtensionDirectories {
             system: None,
             user: Some(self.dir.path().join("config")),
@@ -195,7 +195,7 @@ impl Lab {
         }
     }
 
-    fn host(&self) -> ExtensionHost {
+    pub(crate) fn host(&self) -> ExtensionHost {
         let (host, notices) = ExtensionHost::load(
             Arc::clone(&self.db),
             Arc::clone(&self.writer),
@@ -208,17 +208,17 @@ impl Lab {
         host.with_mcp_sessions(mcp_sign_in::slot(Some(self.sessions())))
     }
 
-    fn target(&self, name: &str) -> McpTarget {
+    pub(crate) fn target(&self, name: &str) -> McpTarget {
         let host = self.host();
         host.oauth_target(name).unwrap().1
     }
 
     /// Sign `name` in, playing the browser; what the person was shown.
-    async fn sign_in(&self, name: &str) -> Vec<String> {
+    pub(crate) async fn sign_in(&self, name: &str) -> Vec<String> {
         self.try_sign_in(name, TokenPlace::File).await.unwrap()
     }
 
-    async fn try_sign_in(
+    pub(crate) async fn try_sign_in(
         &self,
         name: &str,
         place: TokenPlace,
@@ -240,7 +240,7 @@ impl Lab {
         Ok(shown.lock().unwrap().clone())
     }
 
-    fn runtime(&self, turns: &[Value]) -> InProcessSessionRuntime {
+    pub(crate) fn runtime(&self, turns: &[Value]) -> InProcessSessionRuntime {
         let config = RuntimeConfig::new(
             self.dir.path().join("workspace"),
             ModelSource::Scripted {
@@ -269,7 +269,7 @@ impl Lab {
     /// searched and the tool selected first, answering the question it is
     /// asked: whether it succeeded, and what it returned or why the first
     /// step that failed failed.
-    async fn call(&self, name: &str) -> (bool, String) {
+    pub(crate) async fn call(&self, name: &str) -> (bool, String) {
         let tool = format!("mcp.{name}.get_issue");
         let rt = self.runtime(&[
             call("integrations.search_tools", json!({"query": "issue"})),
@@ -302,7 +302,7 @@ impl Lab {
             .unwrap_or((false, "the tool was never called".to_owned()))
     }
 
-    fn pending(&self, session_id: SessionId) -> bool {
+    pub(crate) fn pending(&self, session_id: SessionId) -> bool {
         let reader = self.db.reader().unwrap();
         let Some(task) = session::get(&reader, session_id)
             .unwrap()
@@ -317,7 +317,7 @@ impl Lab {
             .any(|a| a.status == oath_core::capability::ApprovalStatus::Pending)
     }
 
-    fn answer(&self, session_id: SessionId) {
+    pub(crate) fn answer(&self, session_id: SessionId) {
         let reader = self.db.reader().unwrap();
         let task = session::get(&reader, session_id)
             .unwrap()
@@ -342,13 +342,13 @@ impl Lab {
         .unwrap();
     }
 
-    fn events(&self) -> Vec<EventEnvelope> {
+    pub(crate) fn events(&self) -> Vec<EventEnvelope> {
         oath_store::SqliteEventStore::from_writer(&self.writer)
             .read(&EventQuery::after(oath_core::event::GlobalSeq::new(0)))
             .unwrap()
     }
 
-    fn observed(&self, session_id: SessionId, tool: &str) -> Vec<(bool, String)> {
+    pub(crate) fn observed(&self, session_id: SessionId, tool: &str) -> Vec<(bool, String)> {
         let events = oath_store::SqliteEventStore::from_writer(&self.writer)
             .read(&EventQuery::for_session(session_id))
             .unwrap();
@@ -372,7 +372,7 @@ impl Lab {
             .collect()
     }
 
-    fn extension_id(&self, name: &str) -> ExtensionId {
+    pub(crate) fn extension_id(&self, name: &str) -> ExtensionId {
         oath_store::repository::extension::find_integration(&self.db.reader().unwrap(), name)
             .unwrap()
             .unwrap()
@@ -380,7 +380,7 @@ impl Lab {
     }
 
     /// Every file under the lab's directory, as text where it is.
-    fn every_file(&self) -> Vec<(std::path::PathBuf, String)> {
+    pub(crate) fn every_file(&self) -> Vec<(std::path::PathBuf, String)> {
         fn walk(dir: &std::path::Path, out: &mut Vec<(std::path::PathBuf, String)>) {
             for entry in std::fs::read_dir(dir).unwrap().flatten() {
                 let path = entry.path();
@@ -398,7 +398,7 @@ impl Lab {
 }
 
 #[derive(Debug)]
-struct NoEnvironment;
+pub(crate) struct NoEnvironment;
 
 impl oath_execution::credential::Environment for NoEnvironment {
     fn get(&self, _variable: &str) -> Option<Secret> {
@@ -408,7 +408,7 @@ impl oath_execution::credential::Environment for NoEnvironment {
 
 /// The person's browser: the authorization server sends it back to the
 /// host's loopback listener, which it then asks.
-fn browse(fake: &FakeMcpAuth, url: &str) {
+pub(crate) fn browse(fake: &FakeMcpAuth, url: &str) {
     let target = fake.authorize(url);
     let port = FakeMcpAuth::callback_port(url);
     let mut browser = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
@@ -417,7 +417,7 @@ fn browse(fake: &FakeMcpAuth, url: &str) {
     let _ = browser.read_to_string(&mut page);
 }
 
-fn text(message: &str) -> Value {
+pub(crate) fn text(message: &str) -> Value {
     json!({
         "kind": "RESPOND",
         "finish_reason": "STOP",
@@ -425,7 +425,7 @@ fn text(message: &str) -> Value {
     })
 }
 
-fn call(name: &str, arguments: Value) -> Value {
+pub(crate) fn call(name: &str, arguments: Value) -> Value {
     json!({
         "kind": "RESPOND",
         "finish_reason": "TOOL_CALL",
@@ -439,7 +439,7 @@ fn call(name: &str, arguments: Value) -> Value {
 }
 
 /// Whether any of `tokens` is in `text`.
-fn holds_any(text: &str, tokens: &[String]) -> Option<String> {
+pub(crate) fn holds_any(text: &str, tokens: &[String]) -> Option<String> {
     tokens.iter().find(|t| text.contains(t.as_str())).cloned()
 }
 
@@ -571,10 +571,11 @@ async fn a_person_signs_in_and_a_call_carries_the_session_to_its_url_alone() {
     assert_eq!(holds_any(&logs, &issued), None, "{logs}");
 }
 
-// Leaves it: a call to a server whose session is gone fails definitively,
-// naming the command, and sends no credential; instead.
+// A call to a server whose session is gone is held for its person's sign-in,
+// never sent, and no credential goes with anything (the third failed it
+// definitively). What wakes it is `mcp_sign_in_waits`'s.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_call_signed_out_fails_definitively_and_names_the_command() {
+async fn a_call_signed_out_is_held_and_sends_no_credential() {
     let lab = Lab::new(&["tracker"]).await;
     let fake = Arc::clone(lab.fake("tracker"));
     lab.sign_in("tracker").await;
@@ -586,18 +587,26 @@ async fn a_call_signed_out_fails_definitively_and_names_the_command() {
     let before = fake.seen().len();
     let (ok, why) = lab.call("tracker").await;
     assert!(!ok);
-    assert!(why.starts_with("Failed"), "{why}");
-    assert!(why.contains("oath extension login tracker"), "{why}");
+    assert_eq!(why, "the tool was never called", "held, not ended");
     assert!(
         fake.seen()[before..]
             .iter()
             .all(|s| s.header("authorization").is_none()),
         "no credential was sent"
     );
+    assert!(
+        fake.seen()[before..]
+            .iter()
+            .all(|s| !s.body.contains("\"tools/call\"")),
+        "nothing of the call was sent"
+    );
 }
 
 /// The posts to the MCP endpoint since `from`.
-fn posts_since(fake: &FakeMcpAuth, from: usize) -> Vec<oath_inference::oauth::testing::Seen> {
+pub(crate) fn posts_since(
+    fake: &FakeMcpAuth,
+    from: usize,
+) -> Vec<oath_inference::oauth::testing::Seen> {
     fake.seen()[from..]
         .iter()
         .filter(|s| s.target == "/mcp" && s.method == "POST")
@@ -659,8 +668,8 @@ async fn two_processes_never_renew_one_session_at_once() {
 }
 
 // A 401 is told to the session, which renews once, and the request is sent once
-// more; a second 401 is never sent again, and fails the call definitively as
-// needing a sign-in.
+// more; a second 401 is never sent again, and holds the call for its person's
+// sign-in, never sent (the third failed it definitively).
 #[tokio::test(flavor = "multi_thread")]
 async fn a_second_401_is_never_retried_blindly() {
     let lab = Lab::new(&["tracker"]).await;
@@ -671,8 +680,7 @@ async fn a_second_401_is_never_retried_blindly() {
     let (from, renewed) = (fake.seen().len(), fake.renewals());
     let (ok, why) = lab.call("tracker").await;
     assert!(!ok);
-    assert!(why.starts_with("Failed"), "never UNKNOWN: {why}");
-    assert!(why.contains("oath extension login tracker"), "{why}");
+    assert_eq!(why, "the tool was never called", "held, never UNKNOWN");
     // Each request refused: sent, renewed once, sent once more with the
     // renewed token, and no more.
     let posts = posts_since(&fake, from);
@@ -716,8 +724,9 @@ async fn a_refused_renewal_forgets_the_session_and_asks_a_sign_in() {
     assert!(!state.signed_in);
 }
 
-// A 403 asking for more scope fails the call as needing more consent, for the
-// scopes granted and those asked, and is never sent again.
+// A 403 asking for more scope needs more consent, for the scopes granted and
+// those asked, kept for the next sign-in; the call is held for it and never
+// sent again.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_403_asking_more_scope_needs_more_consent() {
     let lab = Lab::new(&["tracker"]).await;
@@ -728,9 +737,18 @@ async fn a_403_asking_more_scope_needs_more_consent() {
     let (from, renewed) = (fake.seen().len(), fake.renewals());
     let (ok, why) = lab.call("tracker").await;
     assert!(!ok);
-    assert!(why.contains("issues:write"), "{why}");
-    assert!(why.contains("issues:read"), "the scopes granted too: {why}");
-    assert!(why.contains("oath extension login tracker"), "{why}");
+    assert_eq!(why, "the tool was never called", "held");
+    let record: oath_execution::oauth_session::McpSessionRecord = lab
+        .sessions()
+        .store()
+        .read(&lab.extension_id("tracker").to_string())
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        record.asked_scopes,
+        ["issues:read", "issues:write"],
+        "the scopes granted and those asked, for the next sign-in"
+    );
     // Never renewed and never sent again: the search's connection and the
     // call's each sent its `initialize` once.
     assert_eq!(fake.renewals(), renewed);

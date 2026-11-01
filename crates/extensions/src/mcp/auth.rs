@@ -198,9 +198,9 @@ pub enum SignInReason {
     MoreConsent,
 }
 
-/// A call that needs its person to sign in: the call fails definitively,
-/// since the server refused before acting, and the next unit holds it
-/// until the person signs. Never carries a token.
+/// A call that needs its person to sign in: definite, since the server
+/// refused before acting or nothing was sent; the runtime holds a model's
+/// call until the person signs in or declines. Never carries a token.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SignInNeeded {
     /// The integration, by its configured name.
@@ -221,7 +221,7 @@ impl std::fmt::Display for SignInNeeded {
         write!(
             f,
             "integration {} needs its person to sign in: {}; sign in with `oath extension login \
-             {}`",
+             {}` or from the shell or an editor",
             self.integration, self.detail, self.integration
         )
     }

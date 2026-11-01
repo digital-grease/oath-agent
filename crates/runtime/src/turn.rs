@@ -111,6 +111,9 @@ pub struct TurnOutcome {
     pub waiting_on_processes: Vec<oath_core::ids::ProcessId>,
     /// The question it waits for its person to answer. `None` unless it waits.
     pub waiting_on_question: Option<oath_core::ids::PersonQuestionId>,
+    /// The integration whose person must sign in before the calls it holds
+    /// are sent, when it waits on one.
+    pub waiting_on_sign_in: Option<oath_core::ids::ExtensionId>,
 }
 
 /// A cooperative cancellation signal.
@@ -348,6 +351,11 @@ struct TurnProgress {
     /// The question this turn asked its person and waits to have answered: what
     /// `turn.waiting` names, and what is withdrawn if the turn ends instead.
     asked: Option<oath_core::ids::PersonQuestionId>,
+    /// Calls held until their remote MCP server's person signs in, or
+    /// consents to more, with the integration each is: each operation
+    /// `REQUESTED` and nothing of it sent. The first's integration is what
+    /// `turn.waiting` names; each is cancelled if the turn ends instead.
+    held_sign_ins: Vec<(OperationId, oath_core::ids::ExtensionId)>,
     /// Whether the route of the model call whose answer is being acted on
     /// takes an image: what `artifact.view` is refused by when it does not.
     /// None until a call is routed, and a resumed turn reads its last one's.
@@ -527,6 +535,7 @@ impl TurnRunner<'_> {
             paused: false,
             held_waits: Vec::new(),
             asked: None,
+            held_sign_ins: Vec::new(),
             route_takes_images: None,
         };
         progress.output_contract = self.output_contract(&progress.task)?;
@@ -604,8 +613,10 @@ impl TurnRunner<'_> {
                     StreamRef::turn(turn_id),
                     self.clock.now(),
                     DomainEvent::TurnWaiting(oath_core::event::TurnWaiting {
-                        // A call held for a sign-in is 's.
-                        integration_id: None,
+                        // The first call held for its person's sign-in; one
+                        // to another integration is held again, if it still
+                        // needs one, when this wait is over.
+                        integration_id: progress.held_sign_ins.first().map(|(_, id)| *id),
                         paused: progress.paused,
                         process_ids: waiting_on_processes.clone(),
                         question_id: progress.asked,
@@ -723,6 +734,11 @@ impl TurnRunner<'_> {
                 Vec::new()
             },
             waiting_on_question: progress.asked.filter(|_| outcome == LoopOutcome::Waiting),
+            waiting_on_sign_in: progress
+                .held_sign_ins
+                .first()
+                .map(|(_, id)| *id)
+                .filter(|_| outcome == LoopOutcome::Waiting),
         })
     }
 
@@ -1196,6 +1212,14 @@ impl TurnRunner<'_> {
                 "the turn ended before any process it waited for did".to_owned(),
             )?;
         }
+        // A call held for its person's sign-in ends unsent with it.
+        for (operation_id, _) in std::mem::take(&mut progress.held_sign_ins) {
+            cancel(
+                progress,
+                operation_id,
+                "the turn ended before its person signed in to the integration".to_owned(),
+            )?;
+        }
         // And the question it asked its person, unanswered.
         if let Some(question_id) = progress.asked.take()
             && let Some(withdrawn) = crate::questions::withdraw(
@@ -1261,6 +1285,7 @@ impl TurnRunner<'_> {
             held_joins,
             answer,
             held_waits,
+            held_sign_ins,
             person_answers,
             caused_by,
         } = resumption;
@@ -1304,6 +1329,7 @@ impl TurnRunner<'_> {
             paused: false,
             held_waits: Vec::new(),
             asked: None,
+            held_sign_ins: Vec::new(),
             route_takes_images: None,
         };
         progress.output_contract = self.output_contract(&progress.task)?;
@@ -1437,6 +1463,7 @@ impl TurnRunner<'_> {
                     state: Vec::new(),
                     evidence_authority: None,
                     viewed: None,
+                    needs_sign_in: false,
                 };
                 if let Err(reason) = self
                     .record_tool_outcome(handle, turn_id, &mut progress, &call.call, &refused)
@@ -1519,6 +1546,46 @@ impl TurnRunner<'_> {
                 }
             }
         }
+        // The calls it held for a sign-in are prepared again now: each is
+        // sent once if its integration needs no sign-in now, held again if
+        // it still does, and one the person declined ended already, its
+        // failure among the turn's history.
+        let mut sign_ins = held_sign_ins.into_iter();
+        if stop.is_none() {
+            // Each held call runs, as a response's calls each run when one
+            // is held (`execute`), and the turn then waits on what it holds.
+            let mut held_again = false;
+            for (operation_id, call, integration) in sign_ins.by_ref() {
+                if self.cancellation.is_cancelled() {
+                    progress.held_sign_ins.push((operation_id, integration));
+                    stop = Some(Ok(LoopOutcome::Cancelled));
+                    break;
+                }
+                match self
+                    .authorize_and_run(
+                        handle,
+                        turn_id,
+                        &mut progress,
+                        &mut budget,
+                        operation_id,
+                        &call,
+                        &CallOrigin::Model,
+                    )
+                    .await
+                {
+                    Ok(Some(_)) => {}
+                    Ok(None) => held_again = true,
+                    Err(reason) => {
+                        stop = Some(Err(reason));
+                        break;
+                    }
+                }
+            }
+            // Held again: the turn waits on what it now holds.
+            if stop.is_none() && held_again {
+                stop = Some(Ok(LoopOutcome::Waiting));
+            }
+        }
         // Stopped short of a new wait: the calls not reached end with the
         // turn, recorded cancelled by `finish`. A new wait leaves them
         // requested, for the next resumption to decide.
@@ -1535,7 +1602,14 @@ impl TurnRunner<'_> {
             progress
                 .held_waits
                 .extend(waits.map(|(operation_id, _)| (operation_id, Vec::new())));
+            progress
+                .held_sign_ins
+                .extend(sign_ins.map(|(operation_id, _, integration)| (operation_id, integration)));
         } else if matches!(stop, Some(Ok(LoopOutcome::Waiting))) {
+            // And the calls held for a sign-in not reached, still held.
+            progress
+                .held_sign_ins
+                .extend(sign_ins.map(|(operation_id, _, integration)| (operation_id, integration)));
             // A new wait carries the joins not reached, with the children
             // each waits for, so the next `turn.waiting` still names them and
             // the next resumption shows their results.
@@ -3045,6 +3119,33 @@ impl TurnRunner<'_> {
                     })
                     .map(Some);
             }
+            // A call to a remote MCP server whose person must sign in, or
+            // consent to more, is held before anything of it is sent: its
+            // operation stays `REQUESTED`, and the turn waits durably until
+            // the integration's `integration.signed_in` commits or the person
+            // declines. It is held after its authorization and any approval, so
+            // a call the person would refuse never asks them to sign in.
+            if let Some(need) = self.catalog.sign_in_need(&prepared).await {
+                if origin.can_wait() {
+                    progress
+                        .held_sign_ins
+                        .push((operation_id, need.integration_id));
+                    return Ok(None);
+                }
+                // Code is not held: it is told, definitely, and its model's
+                // own call of the tool waits (the fourth unit's judgment).
+                let refused = ToolCatalog::failed(
+                    operation_id,
+                    call,
+                    &oath_execution::CapabilityError::SignInNeeded {
+                        integration: need.integration,
+                        scopes: need.scopes,
+                        detail: need.detail,
+                    },
+                );
+                self.record_call_outcome(handle, turn_id, progress, call, &refused, origin)?;
+                return Ok(Some(refused));
+            }
             break prepared;
         };
 
@@ -3084,6 +3185,9 @@ impl TurnRunner<'_> {
                 .map(Some);
         }
         self.begin_operation(handle, turn_id, progress, operation_id, call, &prepared)?;
+        // The integration an MCP call is to, should its server refuse it as
+        // needing a sign-in.
+        let mcp_integration = prepared.mcp_integration();
 
         let stop = origin.stop(self);
         let outcome = if prepared.python().is_some() {
@@ -3123,6 +3227,19 @@ impl TurnRunner<'_> {
             outcome
         };
         self.record_call_outcome(handle, turn_id, progress, call, &outcome, origin)?;
+        // A call its server refused before acting as needing its person's
+        // sign-in, or more consent, ended definitely, and cannot return to
+        // `REQUESTED` (forward only): the model's call is asked again as a new
+        // operation, held unsent until the person signs in, then sent once.
+        if outcome.needs_sign_in
+            && origin.can_wait()
+            && let Some(integration) = mcp_integration
+        {
+            let again =
+                self.request_operation(handle, turn_id, progress, call, progress.last_event)?;
+            progress.held_sign_ins.push((again, integration));
+            return Ok(None);
+        }
         // The messages a join showed whole are read with it, and not
         // compiled again as unread; one it had no room for is. A message is
         // read once its recipient's model is told of it, so what a join from
@@ -4059,6 +4176,7 @@ impl TurnRunner<'_> {
             state: Vec::new(),
             evidence_authority: None,
             viewed: None,
+            needs_sign_in: false,
         }
     }
 
@@ -6671,6 +6789,7 @@ fn python_outcome(
         state: Vec::new(),
         evidence_authority: None,
         viewed: None,
+        needs_sign_in: false,
     })
 }
 
@@ -7024,6 +7143,15 @@ pub(crate) struct Resumption {
     /// The `process.wait` calls it held, one of whose processes has ended
     /// for each, which it now runs.
     pub(crate) held_waits: Vec<(OperationId, oath_inference::contract::ToolCall)>,
+    /// The calls it held for their remote MCP server's person to sign in,
+    /// with the integration each is to, which it now prepares again, each
+    /// sent once if its integration no longer needs a sign-in and held
+    /// again if it does.
+    pub(crate) held_sign_ins: Vec<(
+        OperationId,
+        oath_inference::contract::ToolCall,
+        oath_core::ids::ExtensionId,
+    )>,
     /// The person's answers to the questions it asked, in order, as its
     /// model is told them: each the result of the call that asked.
     pub(crate) person_answers: Vec<String>,

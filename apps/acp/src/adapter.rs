@@ -387,6 +387,7 @@ impl Adapter {
                         .map(|agent| agent.agent_id),
                 );
                 session.seed(&snapshot.pending_approvals);
+                session.seed_sign_ins(&snapshot.pending_sign_ins);
             }
         }
         replayed
@@ -772,19 +773,24 @@ impl Adapter {
             .map(|session| (session.id, session.cwd.clone(), session.cursor))
             .collect();
         for (session_id, cwd, cursor) in again {
-            let me = Arc::clone(self);
-            let client = Arc::clone(&client);
-            tokio::spawn(async move {
-                // What happened while the connection was down is history the
-                // editor has not seen, so it is shown.
-                let shown = me
-                    .attach(&client, session_id, cwd, cursor, true)
-                    .await
-                    .is_ok();
-                if shown {
+            // What happened while the connection was down is history the
+            // editor has not seen, so it is shown, and shown before the
+            // request that connected again goes on: a prompt sent while its
+            // session's replay was still arriving would have its own message
+            // taken for history and shown again (found, whose extra listener on
+            // the daemon's ledger moved the race's timing). Its questions are
+            // put to the editor after.
+            let shown = self
+                .attach(&client, session_id, cwd, cursor, true)
+                .await
+                .is_ok();
+            if shown {
+                let me = Arc::clone(self);
+                let client = Arc::clone(&client);
+                tokio::spawn(async move {
                     me.present_waiting(&client, session_id).await;
-                }
-            });
+                });
+            }
         }
         Ok(client)
     }
@@ -935,6 +941,7 @@ impl Adapter {
                 }
             }
             Effect::Present(question) => self.present(client, session_id, question).await,
+            Effect::PresentSignIn(ask) => self.present_sign_in(client, session_id, ask).await,
             Effect::Withdraw(request) => self.withdraw(request).await,
         }
     }
@@ -1009,6 +1016,158 @@ impl Adapter {
         for question in questions {
             self.present(client, session_id, question).await;
         }
+        let sign_ins = self
+            .state()
+            .sessions
+            .get_mut(&session_id)
+            .map(Session::unpresented_sign_ins)
+            .unwrap_or_default();
+        for ask in sign_ins {
+            self.present_sign_in(client, session_id, ask).await;
+        }
+    }
+
+    /// Ask the editor whether to start a waiting call's sign-in or decline
+    /// it, as it is asked an approval. Starting it gives the editor the address
+    /// to open and what consent shows; the adapter, like the host, opens
+    /// nothing.
+    async fn present_sign_in(
+        self: &Arc<Self>,
+        client: &Arc<Client>,
+        session_id: SessionId,
+        ask: session::SignInAsk,
+    ) {
+        self.update(session_id, session::sign_in_call(&ask)).await;
+        let (request, answer) = self
+            .peer
+            .request(
+                "session/request_permission",
+                to_value(&RequestPermission {
+                    session_id: session_id.to_string(),
+                    tool_call: PermissionToolCall {
+                        tool_call_id: ask.tool_call_id(),
+                        title: format!("Sign in to {}?", ask.name()),
+                        status: ToolCallStatus::Pending,
+                        content: vec![ToolCallContent::text(ask.text())],
+                    },
+                    options: translate::sign_in_options(),
+                }),
+            )
+            .await;
+        let still_asked = {
+            let mut state = self.state();
+            state
+                .sessions
+                .get_mut(&session_id)
+                .and_then(|session| session.sign_ins.get_mut(&ask.integration_id))
+                .map(|asked| asked.request = Some(request))
+                .is_some()
+        };
+        if !still_asked {
+            self.withdraw(request).await;
+            return;
+        }
+        let me = Arc::clone(self);
+        let client = Arc::clone(client);
+        tokio::spawn(async move {
+            let answered = answer.await.ok().and_then(Result::ok);
+            me.signed_in_or_declined(&client, session_id, ask, answered)
+                .await;
+        });
+    }
+
+    /// The editor chose to start a sign-in or decline it, or neither: one
+    /// it cancelled is left waiting for the person elsewhere.
+    async fn signed_in_or_declined(
+        &self,
+        client: &Client,
+        session_id: SessionId,
+        ask: session::SignInAsk,
+        answer: Option<Value>,
+    ) {
+        if let Some(session) = self.state().sessions.get_mut(&session_id)
+            && let Some(asked) = session.sign_ins.get_mut(&ask.integration_id)
+        {
+            asked.request = None;
+        }
+        let Some(crate::wire::PermissionOutcome::Selected { option_id }) = answer
+            .and_then(|value| serde_json::from_value::<PermissionResponse>(value).ok())
+            .map(|response| response.outcome)
+        else {
+            return;
+        };
+        let content = match translate::sign_in_answer(&option_id) {
+            Some(translate::SignInAnswer::SignIn) => match client
+                .call(Request::IntegrationSignIn(
+                    oath_protocol::command::IntegrationSignInParams {
+                        integration_id: ask.integration_id,
+                    },
+                ))
+                .await
+            {
+                Ok(Response::IntegrationSignIn(started)) => {
+                    let mut content: Vec<ToolCallContent> = started
+                        .consent
+                        .iter()
+                        .map(|line| ToolCallContent::text(line.clone()))
+                        .collect();
+                    content.push(ToolCallContent::text(
+                        "Open this address in your browser to sign in; the call goes on once \
+                         you have.",
+                    ));
+                    content.push(ToolCallContent::Content {
+                        content: ContentBlock::ResourceLink {
+                            uri: started.address,
+                            name: format!("Sign in to {}", started.integration),
+                            mime_type: None,
+                        },
+                    });
+                    (ToolCallStatus::InProgress, content)
+                }
+                Ok(_) => return,
+                Err(error) => (
+                    ToolCallStatus::Failed,
+                    vec![ToolCallContent::text(format!(
+                        "The sign-in could not start: {error}"
+                    ))],
+                ),
+            },
+            Some(translate::SignInAnswer::Decline) => match client
+                .call(Request::IntegrationSignInDecline(
+                    oath_protocol::command::IntegrationSignInDeclineParams {
+                        integration_id: ask.integration_id,
+                        session_id: Some(session_id),
+                    },
+                ))
+                .await
+            {
+                Ok(_) => (
+                    ToolCallStatus::Failed,
+                    vec![ToolCallContent::text(
+                        "Declined: the call is not sent, and the agent is told.",
+                    )],
+                ),
+                Err(error) => (
+                    ToolCallStatus::Failed,
+                    vec![ToolCallContent::text(format!(
+                        "The decline was not taken: {error}"
+                    ))],
+                ),
+            },
+            None => {
+                tracing::warn!(%option_id, "the editor chose an answer it was not offered");
+                return;
+            }
+        };
+        self.update(
+            session_id,
+            SessionUpdate::ToolCallUpdate(ToolCallUpdate {
+                tool_call_id: ask.tool_call_id(),
+                status: Some(content.0),
+                content: Some(content.1),
+            }),
+        )
+        .await;
     }
 
     /// Put a question to the editor, offering once, for the task or no, and say

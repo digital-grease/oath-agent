@@ -139,6 +139,67 @@ impl Harness {
         .await
     }
 
+    /// Start a daemon whose integrations are configured in `config`, as a
+    /// person's user configuration, and whose MCP sessions are `sessions`,
+    /// never the person's, driven by `script`; its root agent reads the
+    /// catalog (a call that needs a sign-in).
+    pub async fn start_with_integrations(
+        script: &str,
+        config: PathBuf,
+        sessions: oath_runtime::mcp_sign_in::McpSessions,
+    ) -> Self {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let data_dir = dir.path().join("data");
+        let workspace = dir.path().join("workspace");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        std::fs::create_dir_all(&workspace).unwrap();
+        let endpoint = Endpoint::unix(dir.path().join("s"));
+        let mut runtime = RuntimeConfig::new(
+            &workspace,
+            ModelSource::Scripted {
+                script: script.to_owned(),
+            },
+        )
+        .granting(
+            tool_capabilities()
+                .into_iter()
+                .chain(["integration.catalog.read"])
+                .map(str::to_owned)
+                .collect::<Vec<_>>(),
+        )
+        .expect("runtime config")
+        .with_state_dir(&data_dir)
+        .with_mcp_sessions(sessions);
+        runtime.extension_directories = oath_runtime::extensions::ExtensionDirectories {
+            system: None,
+            user: Some(config),
+            project: false,
+        };
+        let mut daemon_config = DaemonConfig::new(endpoint.clone(), data_dir, runtime);
+        daemon_config.mining = None;
+        let daemon = Daemon::open(&daemon_config).expect("open the daemon");
+        let shutdown = Shutdown::new();
+        let listener =
+            oath_protocol::transport::listen(&daemon_config.endpoint).expect("bind the socket");
+        let serving = Arc::clone(&daemon);
+        let stopping = shutdown.clone();
+        let server = tokio::spawn(async move {
+            serving
+                .serve_on(listener, stopping)
+                .await
+                .expect("serve the client protocol");
+        });
+        Self {
+            dir,
+            endpoint,
+            shutdown,
+            daemon,
+            server,
+            projects: false,
+            python: false,
+        }
+    }
+
     /// Stop this daemon and start another over the same data directory and
     /// workspace, as a host restart does, driven by `script`.
     pub async fn restart_with(self, script: &str) -> Self {

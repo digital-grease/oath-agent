@@ -15,11 +15,13 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 
 use oath_core::ids::{
-    AgentId, ApprovalRequestId, ArtifactId, InvocationId, OperationId, SessionId, TurnId,
+    AgentId, ApprovalRequestId, ArtifactId, ExtensionId, InvocationId, OperationId, SessionId,
+    TurnId,
 };
 use oath_protocol::cursor::EventCursor;
 use oath_protocol::dto::{
-    ApprovalRiskLevel, OperationResolution, OperationState, PendingApproval, TurnOutcome,
+    ApprovalRiskLevel, OperationResolution, OperationState, PendingApproval, PendingSignIn,
+    TurnOutcome,
 };
 use oath_protocol::envelope::EventFrame;
 use oath_protocol::event_name::PublicEvent;
@@ -68,6 +70,8 @@ pub(crate) struct Session {
     pub(crate) prompt: Option<Prompt>,
     /// The questions waiting, by approval.
     pub(crate) asked: HashMap<ApprovalRequestId, Asked>,
+    /// The sign-ins waiting calls need, by integration.
+    pub(crate) sign_ins: HashMap<ExtensionId, AskedSignIn>,
     /// The tool calls the editor has been shown.
     calls: HashSet<OperationId>,
     /// The text streamed for each of the root's calls not yet complete.
@@ -150,6 +154,58 @@ impl Prompt {
 pub(crate) struct Asked {
     /// The question.
     pub(crate) question: Question,
+    /// Whether it has been put to the editor, or is being.
+    pub(crate) presenting: bool,
+    /// The editor's request it was put in, while unanswered there.
+    pub(crate) request: Option<i64>,
+}
+
+/// A sign-in a waiting call needs, as the editor is asked it: start it or
+/// decline it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SignInAsk {
+    /// The integration, by its extension.
+    pub(crate) integration_id: ExtensionId,
+    /// Its configured name, when a snapshot gave it.
+    pub(crate) integration: Option<String>,
+    /// The tool of the call that waits, when a snapshot gave it.
+    pub(crate) tool: Option<String>,
+    /// The turn that waits, when a frame named it.
+    pub(crate) turn_id: Option<TurnId>,
+}
+
+impl SignInAsk {
+    /// The tool call it is shown against: its own.
+    pub(crate) fn tool_call_id(&self) -> String {
+        format!("sign-in-{}", self.integration_id)
+    }
+
+    /// How the integration is named to the person.
+    pub(crate) fn name(&self) -> String {
+        self.integration
+            .clone()
+            .unwrap_or_else(|| self.integration_id.to_string())
+    }
+
+    /// What the person is asked, in words.
+    pub(crate) fn text(&self) -> String {
+        format!(
+            "{} waits for you to sign in to integration {}. Signing in opens nothing by \
+             itself: you are given the address to open in your browser. Declining fails the \
+             call, and the agent is told.",
+            self.tool
+                .as_deref()
+                .map_or_else(|| "A call".to_owned(), |tool| format!("The call to {tool}")),
+            self.name()
+        )
+    }
+}
+
+/// A sign-in the editor is asked, or is to be.
+#[derive(Debug)]
+pub(crate) struct AskedSignIn {
+    /// What is asked.
+    pub(crate) ask: SignInAsk,
     /// Whether it has been put to the editor, or is being.
     pub(crate) presenting: bool,
     /// The editor's request it was put in, while unanswered there.
@@ -251,6 +307,9 @@ pub(crate) enum Effect {
     },
     /// Put a question to the editor.
     Present(Question),
+    /// Ask the editor whether to start a waiting call's sign-in or decline
+    /// it.
+    PresentSignIn(SignInAsk),
     /// Withdraw a question the editor was asked and the host no longer
     /// asks, naming the editor's request.
     Withdraw(i64),
@@ -268,6 +327,7 @@ impl Session {
             replay: None,
             prompt: None,
             asked: HashMap::new(),
+            sign_ins: HashMap::new(),
             calls: HashSet::new(),
             streamed: HashMap::new(),
             finished: VecDeque::new(),
@@ -295,6 +355,60 @@ impl Session {
                     request: None,
                 });
         }
+    }
+
+    /// Take in the sign-ins a snapshot shows waiting, as asked but not yet
+    /// put to the editor.
+    pub(crate) fn seed_sign_ins(&mut self, pending: &[PendingSignIn]) {
+        for pending in pending {
+            let asked = self
+                .sign_ins
+                .entry(pending.integration_id)
+                .or_insert_with(|| AskedSignIn {
+                    ask: SignInAsk {
+                        integration_id: pending.integration_id,
+                        integration: None,
+                        tool: None,
+                        turn_id: None,
+                    },
+                    presenting: false,
+                    request: None,
+                });
+            asked.ask.integration = Some(pending.integration.clone());
+            asked.ask.tool = Some(pending.tool.clone());
+        }
+    }
+
+    /// The sign-ins waiting that have not been put to the editor, now
+    /// marked as being put.
+    pub(crate) fn unpresented_sign_ins(&mut self) -> Vec<SignInAsk> {
+        let mut asks: Vec<SignInAsk> = self
+            .sign_ins
+            .values_mut()
+            .filter(|asked| !asked.presenting)
+            .map(|asked| {
+                asked.presenting = true;
+                asked.ask.clone()
+            })
+            .collect();
+        asks.sort_by_key(|ask| ask.integration_id.to_string());
+        asks
+    }
+
+    /// End what `turn` waited for a sign-in on, but `keep`'s: each the
+    /// editor was asked is withdrawn there.
+    fn end_sign_ins(&mut self, turn: TurnId, keep: Option<ExtensionId>) -> Vec<Effect> {
+        let ended: Vec<ExtensionId> = self
+            .sign_ins
+            .iter()
+            .filter(|(id, asked)| asked.ask.turn_id == Some(turn) && Some(**id) != keep)
+            .map(|(id, _)| *id)
+            .collect();
+        ended
+            .into_iter()
+            .filter_map(|id| self.sign_ins.remove(&id))
+            .filter_map(|asked| asked.request.map(Effect::Withdraw))
+            .collect()
     }
 
     /// The questions waiting that have not been put to the editor, now
@@ -534,9 +648,43 @@ impl Session {
                 }
             }
             PublicEvent::TurnCompleted => {
+                // A sign-in the ended turn waited on is asked no more, a
+                // child's turn's included.
+                if let Some(body) = body::<bodies::TurnEnded>(frame) {
+                    effects.extend(self.end_sign_ins(body.turn_id, None));
+                }
                 if let (true, Some(body)) = (from_root, body::<bodies::TurnEnded>(frame)) {
                     remember(&mut self.endings, (body.turn_id, body.outcome));
                     self.settle_prompt();
+                }
+            }
+            // A call held for its person's sign-in, a root's or a child's: the
+            // editor is asked to start it or decline it, as it is asked an
+            // approval, and the prompt stays open while the turn waits, as it
+            // does for an approval.
+            PublicEvent::TurnWaiting => {
+                if let Some(body) = body::<bodies::Waiting>(frame) {
+                    effects.extend(self.end_sign_ins(body.turn_id, body.integration_id));
+                    if let Some(integration_id) = body.integration_id {
+                        let asked =
+                            self.sign_ins
+                                .entry(integration_id)
+                                .or_insert_with(|| AskedSignIn {
+                                    ask: SignInAsk {
+                                        integration_id,
+                                        integration: None,
+                                        tool: None,
+                                        turn_id: None,
+                                    },
+                                    presenting: false,
+                                    request: None,
+                                });
+                        asked.ask.turn_id = Some(body.turn_id);
+                        if live && !asked.presenting {
+                            asked.presenting = true;
+                            effects.push(Effect::PresentSignIn(asked.ask.clone()));
+                        }
+                    }
                 }
             }
             PublicEvent::AgentOutputDelta => {
@@ -977,6 +1125,13 @@ mod bodies {
     }
 
     #[derive(Debug, Deserialize)]
+    pub(super) struct Waiting {
+        pub(super) turn_id: TurnId,
+        #[serde(default)]
+        pub(super) integration_id: Option<oath_core::ids::ExtensionId>,
+    }
+
+    #[derive(Debug, Deserialize)]
     pub(super) struct TurnEnded {
         pub(super) turn_id: TurnId,
         pub(super) outcome: TurnOutcome,
@@ -1053,6 +1208,18 @@ mod bodies {
     pub(super) struct ApprovalEnded {
         pub(super) approval_id: ApprovalRequestId,
     }
+}
+
+/// The tool call a sign-in is asked against, its own.
+pub(crate) fn sign_in_call(ask: &SignInAsk) -> SessionUpdate {
+    SessionUpdate::ToolCall(ToolCall {
+        tool_call_id: ask.tool_call_id(),
+        title: format!("Sign in to {}", ask.name()),
+        kind: ToolKind::Other,
+        status: ToolCallStatus::Pending,
+        locations: Vec::new(),
+        raw_input: None,
+    })
 }
 
 /// A tool call for a question no tool call the editor was shown is behind:
@@ -1311,7 +1478,85 @@ mod tests {
     }
 
     // A question is put to the editor when it is raised, and withdrawn there
-    // when it ends another way.
+    // when it ends another way. A call waiting for its person's sign-in, a
+    // root's or a child's, is put to the editor once, to start or decline, and
+    // withdrawn there when the turn waits on something else or ends; a
+    // snapshot's pending sign-in names the integration and the call.
+    #[test]
+    fn a_call_waiting_for_a_sign_in_is_put_to_the_editor_once_and_withdrawn_when_its_turn_moves_on()
+    {
+        let (mut session, _root) = session();
+        let child = AgentId::generate();
+        let integration = ExtensionId::generate();
+        let turn = TurnId::generate();
+        let waits = json!({ "turn_id": turn, "approval_ids": [], "integration_id": integration });
+        let effects = session.observe(&frame(
+            PublicEvent::TurnWaiting,
+            Some(1),
+            Some(child),
+            waits.clone(),
+        ));
+        assert!(
+            matches!(effects.as_slice(), [Effect::PresentSignIn(ask)]
+                if ask.integration_id == integration && ask.turn_id == Some(turn)),
+            "{effects:?}"
+        );
+        assert!(session.unpresented_sign_ins().is_empty(), "put once");
+        let again = session.observe(&frame(
+            PublicEvent::TurnWaiting,
+            Some(2),
+            Some(child),
+            waits,
+        ));
+        assert!(again.is_empty(), "never twice: {again:?}");
+        session.sign_ins.get_mut(&integration).unwrap().request = Some(7);
+        // The turn waits on something else now: the sign-in is asked no more.
+        let moved = session.observe(&frame(
+            PublicEvent::TurnWaiting,
+            Some(3),
+            Some(child),
+            json!({ "turn_id": turn, "approval_ids": [ApprovalRequestId::generate()] }),
+        ));
+        assert!(
+            matches!(moved.as_slice(), [Effect::Withdraw(7)]),
+            "{moved:?}"
+        );
+        assert!(session.sign_ins.is_empty());
+
+        // From a snapshot: named, and put to the editor once.
+        let operation = OperationId::generate();
+        session.seed_sign_ins(&[PendingSignIn {
+            integration_id: integration,
+            integration: "tracker".into(),
+            url: None,
+            issuer: None,
+            scopes: Vec::new(),
+            operation_id: operation,
+            tool: "mcp.tracker.get_issue".into(),
+            agent_id: child,
+            requested_at: oath_core::time::Timestamp::UNIX_EPOCH,
+        }]);
+        let asks = session.unpresented_sign_ins();
+        assert_eq!(asks.len(), 1);
+        assert_eq!(asks[0].name(), "tracker");
+        assert!(asks[0].text().contains("mcp.tracker.get_issue"));
+        assert!(asks[0].text().contains("opens nothing"));
+        assert!(session.unpresented_sign_ins().is_empty());
+        // Its turn ends: withdrawn.
+        session.sign_ins.get_mut(&integration).unwrap().ask.turn_id = Some(turn);
+        session.sign_ins.get_mut(&integration).unwrap().request = Some(9);
+        let ended = session.observe(&frame(
+            PublicEvent::TurnCompleted,
+            Some(4),
+            Some(child),
+            json!({ "turn_id": turn, "status": "CANCELLED", "outcome": "CANCELLED" }),
+        ));
+        assert!(
+            matches!(ended.as_slice(), [Effect::Withdraw(9)]),
+            "{ended:?}"
+        );
+    }
+
     #[test]
     fn a_question_is_presented_once_and_withdrawn_when_answered_elsewhere() {
         let (mut session, root) = session();

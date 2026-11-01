@@ -276,6 +276,16 @@
           "description": "Restart a session's Python kernel, saving its namespace first, or setting it\naside when the person asks for a clean one: the session's person's act.\nDeclared, and served from its fourth.",
           "type": "string",
           "const": "kernel.restart"
+        },
+        {
+          "description": "Start the person's sign-in to a remote MCP server for a call that waits on\nit, or join the one in flight: the host listens on `127.0.0.1` for the one\ncallback and answers with the address the person opens and what consent\nshows; it opens nothing itself. The person's act.",
+          "type": "string",
+          "const": "integration.sign_in"
+        },
+        {
+          "description": "Decline to sign in to a remote MCP server: each call waiting on it fails\ndefinitely, and its turn goes on. The person's act.",
+          "type": "string",
+          "const": "integration.sign_in.decline"
         }
       ]
     }

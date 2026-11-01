@@ -88,6 +88,22 @@ impl McpSessions {
         }
     }
 
+    /// Sessions kept in `state`, their tokens in `keyring` where kept
+    /// there, their servers reached over the host's own HTTPS transport: a
+    /// host's own, or another's kept in a directory of its own.
+    ///
+    /// # Errors
+    ///
+    /// Says why: no certificate store.
+    pub fn over_https(
+        state: oath_execution::account::StateDirectory,
+        keyring: Arc<dyn oath_execution::account::AccountKeyring>,
+        clock: Arc<dyn Clock>,
+    ) -> Result<Self, String> {
+        let transport = oath_inference::http::HyperTransport::new().map_err(|e| e.to_string())?;
+        Ok(Self::new(state, keyring, Arc::new(transport), clock))
+    }
+
     /// The host's own: its state directory, the Secret Service, its HTTPS
     /// transport and the system clock.
     ///
@@ -524,6 +540,13 @@ pub async fn sign_in(
         target.scopes.clone()
     } else if !request.challenge_scopes.is_empty() {
         request.challenge_scopes.clone()
+    } else if let Some(asked) = previous
+        .as_ref()
+        .filter(|record| !record.asked_scopes.is_empty())
+    {
+        // The scopes its server last asked for, which a waiting call needs,
+        // whether the person signs in at the terminal or from a client.
+        asked.asked_scopes.clone()
     } else {
         protected
             .as_ref()
@@ -596,6 +619,9 @@ pub async fn sign_in(
         }),
         saved_at: now.to_rfc3339(),
         tokens: None,
+        // What the server asked for is asked for now, so a sign-in
+        // clears it.
+        asked_scopes: Vec::new(),
     };
     let kept = McpSessionTokens {
         access: tokens.access,
@@ -756,6 +782,45 @@ pub fn state(sessions: &McpSessions, target: &McpTarget) -> Result<SessionState,
     })
 }
 
+/// What a sign-in started now would ask, as a waiting call's pending
+/// sign-in shows it before any discovery: never a token.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Wanted {
+    /// The authorization server: the binding's, else the one the session
+    /// kept for this URL was signed in at; `None` until discovery names it.
+    pub issuer: Option<String>,
+    /// The scopes it would ask for: the binding's, else those the server
+    /// last asked for; none asks for the server's own choice.
+    pub scopes: Vec<String>,
+}
+
+/// What a sign-in of `target` started now would ask (order for the scopes,
+/// before the metadata is read). A record that cannot be read is taken as none.
+#[must_use]
+pub fn wanted(sessions: &McpSessions, target: &McpTarget) -> Wanted {
+    let record = sessions
+        .store
+        .read::<McpSessionRecord>(&target.name())
+        .ok()
+        .flatten()
+        .filter(|record| {
+            target
+                .resource()
+                .is_ok_and(|resource| record.resource == resource)
+        });
+    Wanted {
+        issuer: target
+            .issuer
+            .clone()
+            .or_else(|| record.as_ref().map(|r| r.issuer.clone())),
+        scopes: if target.scopes.is_empty() {
+            record.map(|r| r.asked_scopes).unwrap_or_default()
+        } else {
+            target.scopes.clone()
+        },
+    }
+}
+
 /// Why a session's access could not be had.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AccessError {
@@ -883,6 +948,36 @@ impl McpSession {
             return self.renew().await;
         }
         Ok((tokens.access, record.scopes))
+    }
+
+    /// Keep `scopes` as what its server asked a sign-in for, under the
+    /// session's lock, its record read again once the lock is held: what the
+    /// next sign-in asks for when the binding names none, and what a waiting
+    /// call's pending sign-in shows. Nothing is kept for an integration with no
+    /// record, nor for no scopes.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] when the record cannot be read or written.
+    pub async fn ask_for(&self, scopes: &[String]) -> Result<(), StoreError> {
+        if scopes.is_empty() {
+            return Ok(());
+        }
+        let name = self.target.name();
+        let lock = shared::hold(&self.sessions.store, &name).await?;
+        let Some(mut record) = self.sessions.store.read::<McpSessionRecord>(&name)? else {
+            return Ok(());
+        };
+        if record.asked_scopes == scopes {
+            return Ok(());
+        }
+        record.asked_scopes = scopes.to_vec();
+        let store = self.sessions.store.clone();
+        let written = tokio::task::spawn_blocking(move || store.write_record(&record))
+            .await
+            .map_err(|e| StoreError::Busy(format!("{name}: {e}")))?;
+        drop(lock);
+        written
     }
 
     /// The server refused `refused`: mark it expired under the lock, unless

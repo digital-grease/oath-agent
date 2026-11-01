@@ -167,6 +167,15 @@
 //! the gateway sends its access token from, renewal, signing out, and the state
 //! `oath extension list` shows.
 //!
+//! A call whose server needs its person to sign in, or to consent to more,
+//! is held unsent: its operation stays `REQUESTED` and its turn waits durably,
+//! `turn.waiting` naming the integration, until the integration's
+//! `integration.signed_in` commits, from the terminal or from a client, when it is
+//! sent once; a person's decline fails it definitely, and a cancelled turn ends it
+//! unsent. [`session`] holds the wait, lists a session's pending sign-ins and
+//! declines them; [`client_sign_in`] runs a sign-in a client starts through the
+//! daemon, one per integration, giving back the address its person opens.
+//!
 //! # The session lifecycle
 //!
 //! A person pauses a session, and it starts no model call: a turn finishes what it
@@ -218,6 +227,7 @@ pub mod action;
 pub mod agents;
 pub mod budget;
 pub mod checkpoint;
+pub mod client_sign_in;
 pub mod config;
 pub mod curator;
 mod displays;
@@ -295,9 +305,9 @@ pub use oath_execution::egress::forwarder::{
     run as run_egress_forwarder,
 };
 pub use session::{
-    AgentCancellation, AnsweredQuestion, Archived, ChangesetPublication, Deleted, Forked,
-    InProcessSessionRuntime, InitialTask, SessionHandle, SessionRecords, SessionRuntime,
-    checkpoint_task_state,
+    AgentCancellation, AnsweredQuestion, Archived, ChangesetPublication, DeclinedSignIn, Deleted,
+    Forked, InProcessSessionRuntime, InitialTask, PendingSignIn, SessionHandle, SessionRecords,
+    SessionRuntime, checkpoint_task_state,
 };
 pub use tools::{ToolCatalog, ToolOutcome};
 pub use turn::{Cancellation, TurnOutcome};

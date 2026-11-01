@@ -191,6 +191,9 @@ pub fn build(
         .iter()
         .map(oath_protocol::dto::PendingQuestion::from_domain)
         .collect(),
+        // The runtime's to read, its waits being its own: filled by the
+        // caller.
+        pending_sign_ins: Vec::new(),
         cursor,
     })
 }
@@ -215,6 +218,23 @@ fn pending_memory_questions(
         });
     }
     Ok(out)
+}
+
+/// A call waiting for its person's sign-in, as a client is shown it: never a
+/// token.
+#[must_use]
+pub fn pending_sign_in(pending: oath_runtime::PendingSignIn) -> oath_protocol::dto::PendingSignIn {
+    oath_protocol::dto::PendingSignIn {
+        integration_id: pending.integration_id,
+        integration: pending.integration,
+        url: pending.url,
+        issuer: pending.issuer,
+        scopes: pending.scopes,
+        operation_id: pending.operation_id,
+        tool: pending.tool,
+        agent_id: pending.agent_id,
+        requested_at: pending.requested_at,
+    }
 }
 
 /// Whether a task counts as in flight for the snapshot's `active_tasks`.

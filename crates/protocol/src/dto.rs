@@ -830,6 +830,13 @@ pub struct SessionSnapshot {
     /// `question.answer`.
     #[serde(default)]
     pub pending_questions: Vec<PendingQuestion>,
+    /// The calls in the session's waiting turns that wait for their person
+    /// to sign in to a remote MCP server, or to consent to more, oldest
+    /// first: what a client starts with `integration.sign_in` or declines
+    /// with `integration.sign_in.decline`. Never a token. Additive, and absent
+    /// when none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pending_sign_ins: Vec<PendingSignIn>,
     /// The position the client should replay from.
     ///
     /// A client that already had a cursor gets replay up to here; one attaching
@@ -2207,6 +2214,7 @@ mod tests {
             unknown_operations: Vec::new(),
             processes: Vec::new(),
             pending_questions: Vec::new(),
+            pending_sign_ins: Vec::new(),
             cursor: EventCursor::BEGINNING,
         };
         let json = serde_json::to_value(&snapshot).unwrap();
@@ -2236,6 +2244,7 @@ mod tests {
             unknown_operations: Vec::new(),
             processes: Vec::new(),
             pending_questions: Vec::new(),
+            pending_sign_ins: Vec::new(),
             cursor: EventCursor::BEGINNING,
         };
         let mut json = serde_json::to_value(&snapshot).unwrap();
@@ -2245,6 +2254,44 @@ mod tests {
         assert_eq!(
             serde_json::from_value::<SessionSnapshot>(json).unwrap(),
             snapshot
+        );
+    }
+
+    #[test]
+    fn a_pending_sign_in_is_additive_and_names_no_token() {
+        // The list is absent when empty and from an older host's snapshot; an
+        // entry names the integration, its server and the waiting call alone.
+        let pending = PendingSignIn {
+            integration_id: oath_core::ids::ExtensionId::generate(),
+            integration: "tracker".into(),
+            url: Some("https://mcp.example.com/mcp".into()),
+            issuer: None,
+            scopes: vec!["issues:read".into()],
+            operation_id: oath_core::ids::OperationId::generate(),
+            tool: "mcp.tracker.get_issue".into(),
+            agent_id: AgentId::generate(),
+            requested_at: Timestamp::UNIX_EPOCH,
+        };
+        let json = serde_json::to_value(&pending).unwrap();
+        assert!(json.get("issuer").is_none());
+        let mut fields: Vec<&String> = json.as_object().unwrap().keys().collect();
+        fields.sort();
+        assert_eq!(
+            fields,
+            [
+                "agent_id",
+                "integration",
+                "integration_id",
+                "operation_id",
+                "requested_at",
+                "scopes",
+                "tool",
+                "url"
+            ]
+        );
+        assert_eq!(
+            serde_json::from_value::<PendingSignIn>(json).unwrap(),
+            pending
         );
     }
 
@@ -2637,6 +2684,39 @@ impl PendingQuestion {
             asked_at: question.asked_at,
         }
     }
+}
+
+/// A call waiting for its person to sign in to a remote MCP server, or to
+/// consent to more there: the integration, where the host would act as them, the
+/// authorization server where it is known before discovery, the scopes a sign-in
+/// would ask for, and the waiting call. Never a token. A client starts the
+/// sign-in with `integration.sign_in` or declines it with
+/// `integration.sign_in.decline`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct PendingSignIn {
+    /// The integration's extension: what both methods name.
+    pub integration_id: oath_core::ids::ExtensionId,
+    /// The integration's configured name.
+    pub integration: String,
+    /// Its URL: where the host acts as the person once they sign in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    /// The authorization server, where it is known before the sign-in
+    /// reads the server's metadata.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub issuer: Option<String>,
+    /// The scopes a sign-in would ask for; none asks for the server's own
+    /// choice.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub scopes: Vec<String>,
+    /// The waiting call's operation, still `REQUESTED`.
+    pub operation_id: oath_core::ids::OperationId,
+    /// The waiting call's tool, by its local name.
+    pub tool: String,
+    /// The agent whose call it is: the root's or a child's.
+    pub agent_id: AgentId,
+    /// When the call was asked for.
+    pub requested_at: Timestamp,
 }
 
 /// A scope question waiting for the person: what they asked to be remembered,

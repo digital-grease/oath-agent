@@ -624,17 +624,33 @@ enum ExtensionCommand {
     /// session once you sign in in your browser.
     ///
     /// While it is signed in, the host acts as you at that server whenever
-    /// an agent's call to it is authorized. Run at your own terminal.
+    /// an agent's call to it is authorized. Run at your own terminal. A call
+    /// that waited for the sign-in then goes on.
+    ///
+    /// With `--decline`, signs in to nothing: each call that waits for this
+    /// integration's sign-in fails, and its agent is told.
     Login {
         /// The integration, by its configured name.
         integration: String,
         /// Print the address to open rather than opening a browser.
-        #[arg(long)]
+        #[arg(long, conflicts_with = "decline")]
         no_browser: bool,
         /// Where the session's tokens are kept: your keyring, or a
         /// protected file in the host's state directory.
-        #[arg(long, value_enum, default_value = "keyring")]
+        #[arg(
+            long,
+            value_enum,
+            default_value = "keyring",
+            conflicts_with = "decline"
+        )]
         store: accounts::Store,
+        /// Decline to sign in: every call of yours waiting for this
+        /// integration's sign-in fails, its agent told, rather than waiting.
+        #[arg(long)]
+        decline: bool,
+        /// With `--decline`, only this session's waiting calls.
+        #[arg(long, requires = "decline", value_name = "SESSION")]
+        session: Option<oath_core::ids::SessionId>,
     },
     /// Sign out of a remote MCP server: the session is revoked where the
     /// server offers revocation, and forgotten here either way.
@@ -2295,7 +2311,15 @@ fn run(cli: &Cli) -> Result<(), CliError> {
             integration,
             no_browser,
             store,
-        }) => mcp_accounts::login(cli, integration, *no_browser, *store),
+            decline,
+            session,
+        }) => {
+            if *decline {
+                mcp_accounts::decline(cli, integration, *session)
+            } else {
+                mcp_accounts::login(cli, integration, *no_browser, *store)
+            }
+        }
         Command::Extension(ExtensionCommand::Logout { integration }) => {
             mcp_accounts::logout(cli, integration)
         }
@@ -3220,6 +3244,29 @@ fn print_snapshot(snapshot: &oath_protocol::dto::SessionSnapshot) {
         }
     );
     println!("cursor    {}", snapshot.cursor);
+}
+
+/// The daemon serving this data directory, if one is: the endpoint named
+/// with `--socket` or `--daemon`, or the default one when something answers
+/// on it.
+pub(crate) fn serving_daemon(cli: &Cli) -> Option<Endpoint> {
+    if let Ok(Some(endpoint)) = connection(cli) {
+        return Some(endpoint);
+    }
+    let endpoint = default_endpoint(cli).ok()?;
+    #[cfg(unix)]
+    if let oath_protocol::transport::Endpoint::UnixSocket(path) = &endpoint
+        && std::os::unix::net::UnixStream::connect(path).is_ok()
+    {
+        return Some(endpoint);
+    }
+    None
+}
+
+/// Run one call on `endpoint` and close: [`block_on_client`] for another
+/// module.
+pub(crate) fn call_daemon(endpoint: &Endpoint, request: Request) -> Result<Response, CliError> {
+    block_on_client(endpoint, |client| async move { client.call(request).await })
 }
 
 /// Refuse an embedded command while a daemon is serving the same state.

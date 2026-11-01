@@ -839,15 +839,28 @@ async fn an_editor_loads_a_fork_with_its_parents_conversation_to_the_cut() {
         .unwrap();
 
     let (person, _events) = host.person().await;
-    let Response::SessionFork(forked) = person
-        .call(Request::SessionFork(
-            oath_protocol::command::SessionForkParams {
-                session_id: parent.parse().unwrap(),
-            },
-        ))
-        .await
-        .expect("forked")
-    else {
+    // The prompt ends with its turn; the session's work after a turn, the
+    // curator's pass and its checkpoint, may still hold it, and a fork is
+    // refused until it is idle, so the person asks again until it is.
+    let deadline = std::time::Instant::now() + WAIT;
+    let forked = loop {
+        match person
+            .call(Request::SessionFork(
+                oath_protocol::command::SessionForkParams {
+                    session_id: parent.parse().unwrap(),
+                },
+            ))
+            .await
+        {
+            Err(oath_protocol::client::ClientError::Server(error))
+                if error.message.contains("busy") && std::time::Instant::now() < deadline =>
+            {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            answered => break answered.expect("forked"),
+        }
+    };
+    let Response::SessionFork(forked) = forked else {
         panic!("not a fork")
     };
     let fork = forked.session.session_id.to_string();
@@ -1150,14 +1163,33 @@ async fn an_editors_delete_archives_the_session() {
         )
         .await
         .unwrap();
-    editor
-        .call(
-            "session/delete",
-            json!({ "sessionId": session }),
-            &mut Vec::new(),
-        )
-        .await
-        .expect("deleted, as an archive");
+    // The prompt ends with its turn; the session's work after a turn may
+    // still hold it, and an archive is refused until it is idle, so the
+    // editor asks again until it is, as a person would.
+    let deadline = std::time::Instant::now() + WAIT;
+    loop {
+        match editor
+            .call(
+                "session/delete",
+                json!({ "sessionId": session }),
+                &mut Vec::new(),
+            )
+            .await
+        {
+            Err(error)
+                if error["message"]
+                    .as_str()
+                    .is_some_and(|m| m.contains("busy"))
+                    && std::time::Instant::now() < deadline =>
+            {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            deleted => {
+                deleted.expect("deleted, as an archive");
+                break;
+            }
+        }
+    }
     let listed = editor
         .call("session/list", json!({ "cwd": folder }), &mut Vec::new())
         .await

@@ -252,3 +252,24 @@ fn doctor_reports_a_session_whose_configuration_is_gone_and_keeps_it() {
         "the record, its tokens and its lock are all kept"
     );
 }
+
+// `--decline` signs in to nothing, and with no call waiting for the integration
+// it is refused, saying so; `--session` is a decline's alone; a sign-in with
+// nothing waiting names no session to resume.
+#[test]
+fn a_decline_with_nothing_waiting_is_refused_and_signs_in_nothing() {
+    let env = Env::new();
+    let declined = env.oath(&["extension", "login", "tracker", "--decline"]);
+    assert!(!declined.status.success());
+    let said = String::from_utf8_lossy(&declined.stderr);
+    assert!(
+        said.contains("no call waits for a sign-in to integration tracker"),
+        "{said}"
+    );
+    assert!(env.fake.issued().is_empty(), "nothing signed in");
+    let session = oath_core::ids::SessionId::generate().to_string();
+    let lone = env.oath(&["extension", "login", "tracker", "--session", &session]);
+    assert!(!lone.status.success(), "--session is a decline's alone");
+    let shown = env.login();
+    assert!(!shown.contains("Session "), "{shown}");
+}

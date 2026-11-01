@@ -267,9 +267,16 @@ impl<T: Transport> McpClient<T> {
         // Once the request is written, only the server's own refusal is a
         // definite failure: any other failure, while the answer was awaited
         // or read, leaves what the server did unknown. A credential that could
-        // not be used was never sent.
+        // not be used was never sent, and a `401` or a `403` asking more scope,
+        // or the sign-in either needs, is the server's refusal before it acted,
+        // definite, so its call is held for the sign-in and not left `UNKNOWN`.
         let ambiguous = |error: McpError| match error {
-            McpError::Remote { .. } | McpError::Timeout | McpError::Credential(_) => error,
+            McpError::Remote { .. }
+            | McpError::Timeout
+            | McpError::Credential(_)
+            | McpError::Unauthorized(_)
+            | McpError::Forbidden(_)
+            | McpError::SignInNeeded(_) => error,
             McpError::Interrupted(_) => error,
             other => McpError::Interrupted(other.to_string()),
         };

@@ -19,6 +19,7 @@ mod grant_sweep;
 mod host_lock;
 mod interrupted_tasks;
 mod kernel_restart;
+mod mcp_sign_in_waits;
 mod memory_methods;
 mod mining;
 mod operation_resolve;

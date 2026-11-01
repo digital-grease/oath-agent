@@ -68,12 +68,21 @@ impl InProcessSessionRuntime {
     }
 
     /// Whether a waiting turn's last wait is on something that has not come:
-    /// a question its person has not answered, or processes none of which
-    /// has ended. A host's own resumes pass such a turn by.
+    /// a question its person has not answered, processes none of which has
+    /// ended, or a sign-in its person has neither given nor declined. A host's
+    /// own resumes pass such a turn by.
     pub(super) fn waits_for_what_has_not_come(&self, turn: &Turn) -> RuntimeResult<bool> {
         let Some(wait) = self.last_wait(turn)? else {
             return Ok(false);
         };
+        // A sign-in its person has not given nor declined.
+        if wait.integration_id.is_some()
+            && self
+                .sign_in_wait(turn, &self.events_for_turn(turn)?)?
+                .is_some_and(|wait| !wait.over)
+        {
+            return Ok(true);
+        }
         let reader = self.db.reader()?;
         if let Some(question_id) = wait.question_id
             && question_repo::get(&reader, question_id)?

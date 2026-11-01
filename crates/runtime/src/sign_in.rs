@@ -119,7 +119,7 @@ pub async fn wait_for_callback<T>(
             (
                 "200 OK",
                 "<!doctype html><title>oath-agent</title><p>The sign-in is back with \
-                 oath-agent. You can close this window and return to your terminal.</p>",
+                 oath-agent. You can close this window.</p>",
             )
         } else {
             ("404 Not Found", "")

@@ -128,6 +128,13 @@
       },
       "default": []
     },
+    "pending_sign_ins": {
+      "description": "The calls in the session's waiting turns that wait for their person to sign\nin to a remote MCP server, or to consent to more, oldest first: what a\nclient starts with `integration.sign_in` or declines with\n`integration.sign_in.decline`. Never a token. Additive, and absent when\nnone.",
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/PendingSignIn"
+      }
+    },
     "cursor": {
       "description": "The position the client should replay from.\n\nA client that already had a cursor gets replay up to here; one attaching\nfresh simply starts here.",
       "$ref": "#/$defs/EventCursor"
@@ -1205,6 +1212,65 @@
       "description": "Opaque durable identifier of the form `question_<uuid>`.",
       "type": "string",
       "pattern": "^question_[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+    },
+    "PendingSignIn": {
+      "description": "A call waiting for its person to sign in to a remote MCP server, or to\nconsent to more there: the integration, where the host would act as them,\nthe authorization server where it is known before discovery, the scopes a\nsign-in would ask for, and the waiting call. Never a token. A client starts\nthe sign-in with `integration.sign_in` or declines it with\n`integration.sign_in.decline`.",
+      "type": "object",
+      "properties": {
+        "integration_id": {
+          "description": "The integration's extension: what both methods name.",
+          "$ref": "#/$defs/ExtensionId"
+        },
+        "integration": {
+          "description": "The integration's configured name.",
+          "type": "string"
+        },
+        "url": {
+          "description": "Its URL: where the host acts as the person once they sign in.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "issuer": {
+          "description": "The authorization server, where it is known before the sign-in\nreads the server's metadata.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "scopes": {
+          "description": "The scopes a sign-in would ask for; none asks for the server's own\nchoice.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "operation_id": {
+          "description": "The waiting call's operation, still `REQUESTED`.",
+          "$ref": "#/$defs/OperationId"
+        },
+        "tool": {
+          "description": "The waiting call's tool, by its local name.",
+          "type": "string"
+        },
+        "agent_id": {
+          "description": "The agent whose call it is: the root's or a child's.",
+          "$ref": "#/$defs/AgentId"
+        },
+        "requested_at": {
+          "description": "When the call was asked for.",
+          "$ref": "#/$defs/Timestamp"
+        }
+      },
+      "required": [
+        "integration_id",
+        "integration",
+        "operation_id",
+        "tool",
+        "agent_id",
+        "requested_at"
+      ]
     }
   }
 }

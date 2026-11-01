@@ -112,6 +112,20 @@ pub struct McpCall {
     arguments: serde_json::Value,
 }
 
+/// What a call to a remote MCP server waits for when its person must sign
+/// in, or consent to more, before it is sent. Never a token.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SignInNeed {
+    /// The integration's extension, which `turn.waiting` names.
+    pub integration_id: oath_core::ids::ExtensionId,
+    /// Its configured name.
+    pub integration: String,
+    /// The scopes a sign-in would ask for, where the server named any.
+    pub scopes: Vec<String>,
+    /// What the agent and the person are told.
+    pub detail: String,
+}
+
 /// What one of the extension tools did.
 #[derive(Debug)]
 pub struct ToolResult {
@@ -870,9 +884,9 @@ impl ExtensionHost {
         match request {
             ExtensionToolRequest::Search { query, limit } => {
                 require_catalog_read(authorization)?;
-                self.connect_all(authorization.context()).await;
+                let signed_out = self.connect_all(authorization.context()).await;
                 let most = self.tools.search_results as usize;
-                self.search(query, limit.unwrap_or(most).clamp(1, most))
+                self.search(query, limit.unwrap_or(most).clamp(1, most), &signed_out)
                     .map(plain)
             }
             ExtensionToolRequest::Use { tool } => {
@@ -889,21 +903,64 @@ impl ExtensionHost {
 
     /// Connect the session to every integration that takes part and that it
     /// has not reached yet, so a search sees their catalogs. A server that
-    /// cannot be reached is skipped, and said so in the log.
-    async fn connect_all(&self, context: &CapabilityContext) {
+    /// cannot be reached is skipped, and said so in the log. Returns the
+    /// configured names of those that need their person to sign, which a search
+    /// names to the agent.
+    async fn connect_all(&self, context: &CapabilityContext) -> Vec<String> {
+        let mut signed_out = Vec::new();
         let Some(gateway) = &self.gateway else {
-            return;
+            return signed_out;
         };
         let Ok(taking_part) = self.taking_part() else {
-            return;
+            return signed_out;
         };
         for (found, record) in taking_part {
-            if let FoundKind::Integration { name, config } = &found.kind
-                && let Err(error) = gateway.connection(context, &record, name, config).await
-            {
-                tracing::warn!(%error, integration = %name, "an integration could not be reached");
+            if let FoundKind::Integration { name, config } = &found.kind {
+                // A session not kept fails the connection before anything is
+                // sent: its credential is asked for first.
+                match gateway.connection(context, &record, name, config).await {
+                    Ok(_) => {}
+                    Err(CapabilityError::SignInNeeded { .. }) => signed_out.push(name.clone()),
+                    Err(error) => {
+                        tracing::warn!(%error, integration = %name, "an integration could not be reached");
+                    }
+                }
             }
         }
+        signed_out
+    }
+
+    /// Whether `call` needs its person to sign in, or to consent to more,
+    /// before anything of it is sent, and what for. `None` for a call that may
+    /// be sent now, or that will fail for another reason when it is.
+    pub async fn sign_in_need(
+        &self,
+        context: &CapabilityContext,
+        call: &McpCall,
+    ) -> Option<SignInNeed> {
+        let gateway = self.gateway.as_ref()?;
+        match gateway
+            .sign_in_need(context, &call.extension, &call.name, &call.config)
+            .await?
+        {
+            CapabilityError::SignInNeeded {
+                integration,
+                scopes,
+                detail,
+            } => Some(SignInNeed {
+                integration_id: call.extension.id,
+                integration,
+                scopes,
+                detail,
+            }),
+            _ => None,
+        }
+    }
+
+    /// The integration a call of `call` is to.
+    #[must_use]
+    pub const fn integration_of(call: &McpCall) -> oath_core::ids::ExtensionId {
+        call.extension.id
     }
 
     /// The integration that takes part and offers `local_name`, available,
@@ -1282,7 +1339,12 @@ impl ExtensionHost {
         Ok(items)
     }
 
-    fn search(&self, query: &str, limit: usize) -> CapabilityResult<(String, serde_json::Value)> {
+    fn search(
+        &self,
+        query: &str,
+        limit: usize,
+        signed_out: &[String],
+    ) -> CapabilityResult<(String, serde_json::Value)> {
         let items = self.searchable().map_err(store_failure)?;
         let found = catalog::search(query, limit, &items);
         let mut lines = Vec::new();
@@ -1327,7 +1389,7 @@ impl ExtensionHost {
                 }
             }
         }
-        let text = if lines.is_empty() {
+        let mut text = if lines.is_empty() {
             "nothing in the catalog matches; try other words".to_owned()
         } else {
             format!(
@@ -1337,7 +1399,23 @@ impl ExtensionHost {
                 lines.join("\n")
             )
         };
-        Ok((text, serde_json::json!({ "results": values })))
+        // The integrations whose person has not signed in, by the names the
+        // person configured: the host's own words, never the server's, so
+        // the agent knows they exist and may ask its person to sign in
+        // ('s judgment).
+        let mut waiting = Vec::new();
+        for name in signed_out {
+            text.push_str(&format!(
+                "\nintegration {name} needs its person to sign in before its tools are listed; \
+                 a call to one of its tools waits until they sign in or decline"
+            ));
+            waiting.push(serde_json::json!({ "integration": name, "needs_sign_in": true }));
+        }
+        let mut value = serde_json::json!({ "results": values });
+        if !waiting.is_empty() {
+            value["signed_out"] = serde_json::Value::Array(waiting);
+        }
+        Ok((text, value))
     }
 
     fn activate(
@@ -1727,6 +1805,34 @@ impl ExtensionHost {
             ))
         })?;
         Ok((current, target))
+    }
+
+    /// The configured name of the integration `id`, among those found.
+    #[must_use]
+    pub fn integration_name(&self, id: oath_core::ids::ExtensionId) -> Option<String> {
+        self.records()
+            .iter()
+            .find_map(|(found, record)| match &found.kind {
+                FoundKind::Integration { name, .. } if record.id == id => Some(name.clone()),
+                _ => None,
+            })
+    }
+
+    /// What a sign-in of the integration `id` started now would ask, and
+    /// its name and URL, for a waiting call's pending sign-in: `None` for one
+    /// that signs in to nothing. Never a token.
+    #[must_use]
+    pub fn sign_in_wanted(
+        &self,
+        id: oath_core::ids::ExtensionId,
+    ) -> Option<(String, String, crate::mcp_sign_in::Wanted)> {
+        let integration = extension_repo::get_integration(&self.db.reader().ok()?, id)
+            .ok()
+            .flatten()?;
+        let target = self.oauth_target_of(id, &integration).ok().flatten()?;
+        let sessions = crate::mcp_sign_in::sessions_of(&self.sessions).ok()?;
+        let wanted = crate::mcp_sign_in::wanted(&sessions, &target);
+        Some((target.integration, target.url, wanted))
     }
 
     /// The person's MCP sessions.

@@ -234,6 +234,18 @@ pub enum Method {
     /// person's act. Declared, and served from its fourth.
     #[serde(rename = "kernel.restart")]
     KernelRestart,
+
+    /// Start the person's sign-in to a remote MCP server for a call that
+    /// waits on it, or join the one in flight: the host listens on
+    /// `127.0.0.1` for the one callback and answers with the address the
+    /// person opens and what consent shows; it opens nothing itself. The
+    /// person's act.
+    #[serde(rename = "integration.sign_in")]
+    IntegrationSignIn,
+    /// Decline to sign in to a remote MCP server: each call waiting on it
+    /// fails definitely, and its turn goes on. The person's act.
+    #[serde(rename = "integration.sign_in.decline")]
+    IntegrationSignInDecline,
 }
 
 impl Method {
@@ -290,6 +302,8 @@ impl Method {
             Self::SessionOfferServers => "session.offer_servers",
             Self::ModelList => "model.list",
             Self::KernelRestart => "kernel.restart",
+            Self::IntegrationSignIn => "integration.sign_in",
+            Self::IntegrationSignInDecline => "integration.sign_in.decline",
         }
     }
 
@@ -346,6 +360,8 @@ impl Method {
             Self::SessionOfferServers,
             Self::ModelList,
             Self::KernelRestart,
+            Self::IntegrationSignIn,
+            Self::IntegrationSignInDecline,
         ]
     }
 
@@ -404,6 +420,8 @@ impl Method {
                 | Self::ExtensionDisable
                 | Self::ExtensionFetchCard
                 | Self::KernelRestart
+                | Self::IntegrationSignIn
+                | Self::IntegrationSignInDecline
         )
     }
 }
@@ -1968,6 +1986,78 @@ pub struct KernelRestartParams {
     pub clean: bool,
 }
 
+/// Parameters for [`Method::IntegrationSignIn`].
+///
+/// The person's act, refused on a connection with no peer identity (item 4).
+/// The host runs the sign-in a person runs at their terminal with `oath
+/// extension login`, listening on `127.0.0.1` for the one callback, and answers
+/// once the address is known; the browser's return, the session kept and
+/// `integration.signed_in` follow, and wake every call waiting on the
+/// integration. **The host opens nothing itself**: the client shows its person
+/// the consent and the address. One sign-in at a time per integration: a second
+/// request while one is in flight is given the same address. Refused for an
+/// integration that does not sign in: a local or an editor's server, a
+/// project's not enabled, or one whose credential is not an `OAUTH` binding of
+/// it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct IntegrationSignInParams {
+    /// The integration, by its extension.
+    pub integration_id: oath_core::ids::ExtensionId,
+}
+
+/// Result of [`Method::IntegrationSignIn`]: what the person opens and is
+/// shown before they do. Never a token: the address carries the attempt's
+/// `state` and PKCE challenge, never its verifier.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct IntegrationSignInResult {
+    /// The integration, by its extension.
+    pub integration_id: oath_core::ids::ExtensionId,
+    /// Its configured name.
+    pub integration: String,
+    /// Its URL: where the host acts as the person once signed in.
+    pub url: String,
+    /// The authorization server they sign in at.
+    pub issuer: String,
+    /// The scopes asked for; none asks for the server's default.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub scopes: Vec<String>,
+    /// What the person is shown, in the host's words, before they open the
+    /// address.
+    pub consent: Vec<String>,
+    /// The authorization address the person opens in their browser.
+    pub address: String,
+    /// Until when the host's listener waits for the browser to come back.
+    pub waits_until: Timestamp,
+    /// Whether the sign-in was already in flight, and this is its address.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub already_started: bool,
+}
+
+/// Parameters for [`Method::IntegrationSignInDecline`].
+///
+/// The person's act: each call of theirs that waits on the integration's
+/// sign-in, in the session named or every session of theirs, fails definitely,
+/// since nothing of it was sent, and its turn goes on, the agent told by the
+/// call's result. Refused when no call waits on it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct IntegrationSignInDeclineParams {
+    /// The integration, by its extension.
+    pub integration_id: oath_core::ids::ExtensionId,
+    /// The session whose calls are declined; every session of the person's
+    /// when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<SessionId>,
+}
+
+/// Result of [`Method::IntegrationSignInDecline`]: what the decline ended.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct IntegrationSignInDeclineResult {
+    /// The calls that failed, by operation.
+    pub operations: Vec<oath_core::ids::OperationId>,
+    /// The sessions whose turns go on.
+    pub sessions: Vec<SessionId>,
+}
+
 /// Result of [`Method::KernelRestart`]: what the restart did.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct KernelRestartResult {
@@ -2142,6 +2232,12 @@ pub enum Request {
     /// See [`KernelRestartParams`].
     #[serde(rename = "kernel.restart")]
     KernelRestart(KernelRestartParams),
+    /// See [`IntegrationSignInParams`].
+    #[serde(rename = "integration.sign_in")]
+    IntegrationSignIn(IntegrationSignInParams),
+    /// See [`IntegrationSignInDeclineParams`].
+    #[serde(rename = "integration.sign_in.decline")]
+    IntegrationSignInDecline(IntegrationSignInDeclineParams),
 }
 
 impl Request {
@@ -2195,6 +2291,8 @@ impl Request {
             Self::ExtensionDisable(_) => Method::ExtensionDisable,
             Self::ExtensionFetchCard(_) => Method::ExtensionFetchCard,
             Self::KernelRestart(_) => Method::KernelRestart,
+            Self::IntegrationSignIn(_) => Method::IntegrationSignIn,
+            Self::IntegrationSignInDecline(_) => Method::IntegrationSignInDecline,
         }
     }
 
@@ -2250,6 +2348,10 @@ impl Request {
                 // Restarting a kernel is the session's person's act, recorded
                 // with who asked.
                 | Self::KernelRestart(_)
+                // Signing in is the person's consent, and declining ends
+                // their waiting calls.
+                | Self::IntegrationSignIn(_)
+                | Self::IntegrationSignInDecline(_)
         )
     }
 }
@@ -2399,6 +2501,12 @@ pub enum Response {
     /// See [`KernelRestartResult`].
     #[serde(rename = "kernel.restart")]
     KernelRestart(KernelRestartResult),
+    /// See [`IntegrationSignInResult`].
+    #[serde(rename = "integration.sign_in")]
+    IntegrationSignIn(IntegrationSignInResult),
+    /// See [`IntegrationSignInDeclineResult`].
+    #[serde(rename = "integration.sign_in.decline")]
+    IntegrationSignInDecline(IntegrationSignInDeclineResult),
 }
 
 impl Response {
@@ -2452,6 +2560,8 @@ impl Response {
             Self::ExtensionDisable(_) => Method::ExtensionDisable,
             Self::ExtensionFetchCard(_) => Method::ExtensionFetchCard,
             Self::KernelRestart(_) => Method::KernelRestart,
+            Self::IntegrationSignIn(_) => Method::IntegrationSignIn,
+            Self::IntegrationSignInDecline(_) => Method::IntegrationSignInDecline,
         }
     }
 }
@@ -2606,6 +2716,13 @@ mod tests {
                 session_id: SessionId::generate(),
                 clean: true,
             }),
+            Request::IntegrationSignIn(IntegrationSignInParams {
+                integration_id: oath_core::ids::ExtensionId::generate(),
+            }),
+            Request::IntegrationSignInDecline(IntegrationSignInDeclineParams {
+                integration_id: oath_core::ids::ExtensionId::generate(),
+                session_id: None,
+            }),
         ] {
             assert!(
                 request.method().has_typed_shape(),
@@ -2636,6 +2753,30 @@ mod tests {
                 .get("archived")
                 .is_none()
         );
+    }
+
+    #[test]
+    fn signing_in_from_a_client_and_declining_are_the_persons_acts_with_their_wire_names() {
+        // Two methods, each the identified person's act; a decline names a
+        // session or, absent, every session of theirs.
+        let integration_id = oath_core::ids::ExtensionId::generate();
+        let sign_in = Request::IntegrationSignIn(IntegrationSignInParams { integration_id });
+        assert_eq!(sign_in.method().as_str(), "integration.sign_in");
+        assert!(sign_in.acts_on_authority());
+        let json = serde_json::to_value(&sign_in).unwrap();
+        assert_eq!(json["method"], "integration.sign_in");
+        assert_eq!(serde_json::from_value::<Request>(json).unwrap(), sign_in);
+        let decline = Request::IntegrationSignInDecline(IntegrationSignInDeclineParams {
+            integration_id,
+            session_id: None,
+        });
+        assert_eq!(decline.method().as_str(), "integration.sign_in.decline");
+        assert!(decline.acts_on_authority());
+        let json = serde_json::to_value(&decline).unwrap();
+        assert!(json["params"].get("session_id").is_none());
+        assert_eq!(serde_json::from_value::<Request>(json).unwrap(), decline);
+        assert!(Method::all().contains(&Method::IntegrationSignIn));
+        assert!(Method::all().contains(&Method::IntegrationSignInDecline));
     }
 
     #[test]

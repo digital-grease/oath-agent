@@ -21,10 +21,13 @@
 //! configuration names. No model ever holds or sees it. A binding of `type =
 //! "OAUTH"` is read from the session its person signed in, its access token
 //! renewed as it is used and sent to the integration's URL alone; a `401` is
-//! told to the session, which renews once, and a second, or a renewal that
-//! cannot be made, fails the call definitively as needing a sign-in. An
-//! editor's remote server's headers are held here for its session, never
-//! recorded, and sent as given at each request under the same `secrets.use`.
+//! told to the session, which renews once, and a second, a renewal that cannot
+//! be made, or a `403` asking more scope is a need for its person to sign in,
+//! the scopes the server asked kept for the next sign-in. Before a call is
+//! sent, [`McpGateway::sign_in_need`] says whether its integration needs a
+//! sign-in now, so the turn holds the call unsent. An editor's remote server's
+//! headers are held here for its session, never recorded, and sent as given at
+//! each request under the same `secrets.use`.
 //!
 //! A call's result is external evidence: its text items joined, its structured
 //! content kept as JSON, and its images, audio and embedded binary resources
@@ -250,6 +253,13 @@ fn failed(error: &McpError) -> CapabilityError {
         McpError::Interrupted(_) => CapabilityError::Interrupted {
             detail: format!("{error}; whether the server did it is not known"),
         },
+        // Refused before the server acted, or never sent: definite, and a
+        // model's call is held for its person's sign-in.
+        McpError::SignInNeeded(need) => CapabilityError::SignInNeeded {
+            integration: need.integration.clone(),
+            scopes: need.scopes.clone(),
+            detail: need.to_string(),
+        },
         other => CapabilityError::ProcessFailed {
             detail: other.to_string(),
         },
@@ -456,9 +466,13 @@ impl McpGateway {
                         config,
                     )
                     .map_err(|e| unsupported(e.to_string()))?;
-                let client = McpClient::connect(transport)
-                    .await
-                    .map_err(|e| failed(&e))?;
+                let client = match McpClient::connect(transport).await {
+                    Ok(client) => client,
+                    Err(error) => {
+                        self.keep_asked(extension, name, config, &error).await;
+                        return Err(failed(&error));
+                    }
+                };
                 self.list(extension, &client).await?;
                 Entry {
                     client: Arc::new(client),
@@ -1109,6 +1123,9 @@ impl McpGateway {
         if matches!(result, Err(McpError::Timeout | McpError::Interrupted(_))) {
             self.forget(session_id, extension.id, connection).await;
         }
+        if let Err(error) = &result {
+            self.keep_asked_for(extension, error).await;
+        }
         if connection.take_list_changed()
             && let Err(error) = self.list(extension, connection).await
         {
@@ -1117,6 +1134,128 @@ impl McpGateway {
         }
         let result = result.map_err(|e| failed(&e))?;
         self.outcome(result)
+    }
+
+    /// The OAuth session of `extension`, the integration `name` configured
+    /// by `config`, when its credential is an active `OAUTH` binding of it:
+    /// a remote server's, never an editor's.
+    fn oauth_session(
+        &self,
+        extension: &Extension,
+        name: &str,
+        config: &IntegrationConfig,
+    ) -> Option<crate::mcp_sign_in::McpSession> {
+        if config.transport != IntegrationTransport::Http
+            || extension.source == ExtensionSource::Editor
+        {
+            return None;
+        }
+        let url = config.url.as_deref()?;
+        let binding = config.credential.as_deref()?;
+        let stored = oath_store::repository::credential::find(&self.db.reader().ok()?, binding)
+            .ok()
+            .flatten()
+            .filter(|b| {
+                b.status == oath_core::inference::CredentialStatus::Active
+                    && b.credential_type == oath_core::inference::CredentialType::OAuth
+            })?;
+        let target = crate::mcp_sign_in::McpTarget::of(extension.id, name, url, &stored).ok()?;
+        let sessions = crate::mcp_sign_in::sessions_of(&self.sessions).ok()?;
+        Some(crate::mcp_sign_in::McpSession::new(sessions, target))
+    }
+
+    /// Whether a call to `extension` needs its person to sign in, or to
+    /// consent to more, before anything of it is sent: its session is not kept
+    /// or no longer matches the configuration, read from its record and never
+    /// its tokens; or a connection, which sends the session's token at
+    /// `initialize`, is refused as needing one. `None` for an integration that
+    /// signs in to nothing, and for any other failure, which the call itself
+    /// meets and reports. A connection made here is the one the call then uses.
+    pub async fn sign_in_need(
+        &self,
+        context: &CapabilityContext,
+        extension: &Extension,
+        name: &str,
+        config: &IntegrationConfig,
+    ) -> Option<CapabilityError> {
+        let session = self.oauth_session(extension, name, config)?;
+        let target = session.target().clone();
+        let sessions = crate::mcp_sign_in::sessions_of(&self.sessions).ok()?;
+        let state = crate::mcp_sign_in::state(&sessions, &target).ok()?;
+        if !state.signed_in || !state.current {
+            let why = if state.signed_in {
+                "the session kept was signed in for another URL, issuer or client than the \
+                 integration's configuration names now"
+            } else {
+                "it is not signed in"
+            };
+            let wanted = crate::mcp_sign_in::wanted(&sessions, &target);
+            return Some(CapabilityError::SignInNeeded {
+                integration: name.to_owned(),
+                scopes: wanted.scopes,
+                detail: oath_extensions::mcp::auth::SignInNeeded {
+                    integration: name.to_owned(),
+                    reason: if state.signed_in {
+                        oath_extensions::mcp::auth::SignInReason::Stale
+                    } else {
+                        oath_extensions::mcp::auth::SignInReason::NotSignedIn
+                    },
+                    scopes: Vec::new(),
+                    challenge: oath_extensions::mcp::auth::Challenge::default(),
+                    detail: why.to_owned(),
+                }
+                .to_string(),
+            });
+        }
+        match self.connection(context, extension, name, config).await {
+            Err(need @ CapabilityError::SignInNeeded { .. }) => Some(need),
+            _ => None,
+        }
+    }
+
+    /// Keep the scopes a server asked a sign-in for, when `error` is its
+    /// need for more consent or names the scope a refusal wants: what the next
+    /// sign-in asks for, from the terminal or a client. A record that cannot be
+    /// written is logged; the call's own failure stands.
+    async fn keep_asked(
+        &self,
+        extension: &Extension,
+        name: &str,
+        config: &IntegrationConfig,
+        error: &McpError,
+    ) {
+        let McpError::SignInNeeded(need) = error else {
+            return;
+        };
+        if need.scopes.is_empty() {
+            return;
+        }
+        let Some(session) = self.oauth_session(extension, name, config) else {
+            return;
+        };
+        if let Err(error) = session.ask_for(&need.scopes).await {
+            tracing::warn!(%error, integration = %name,
+                "the scopes the server asked for could not be kept for the next sign-in");
+        }
+    }
+
+    /// As [`Self::keep_asked`], for a call to the stored integration of
+    /// `extension`.
+    async fn keep_asked_for(&self, extension: &Extension, error: &McpError) {
+        if !matches!(error, McpError::SignInNeeded(_)) {
+            return;
+        }
+        let stored = match self.db.reader() {
+            Ok(reader) => oath_store::repository::extension::get_integration(&reader, extension.id)
+                .ok()
+                .flatten(),
+            Err(_) => None,
+        };
+        let Some(stored) = stored else {
+            return;
+        };
+        self.keep_asked(extension, &stored.name, &stored.config, error)
+            .await;
     }
 
     /// Drop the session's connection to `extension_id` if it is still

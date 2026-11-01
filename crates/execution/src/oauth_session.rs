@@ -98,6 +98,14 @@ pub struct McpSessionRecord {
     pub saved_at: String,
     /// Where its tokens are; absent while it is signed out.
     pub tokens: Option<TokenPlace>,
+    /// The scopes its server last asked a sign-in for, beyond or in place
+    /// of those granted: a `403`'s `insufficient_scope` with the scopes
+    /// granted, or the scope a refusal named. What the next sign-in asks for
+    /// when the binding names none, from the terminal or a client, and what a
+    /// waiting call's pending sign-in shows. A sign-in writes a record without
+    /// them; absent when none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub asked_scopes: Vec<String>,
 }
 
 impl McpSessionRecord {
@@ -268,6 +276,7 @@ mod tests {
             access_expires_at: Some(100),
             saved_at: "1970-01-01T00:00:00Z".to_owned(),
             tokens: None,
+            asked_scopes: Vec::new(),
         }
     }
 

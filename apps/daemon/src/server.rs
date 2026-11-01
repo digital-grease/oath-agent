@@ -39,7 +39,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use oath_core::event::{DomainEvent, EventEnvelope, GlobalSeq};
-use oath_core::ids::{PrincipalId, SessionId};
+use oath_core::ids::{ExtensionId, PrincipalId, SessionId};
 use oath_core::time::{Clock, SystemClock};
 use oath_protocol::command::{
     ApprovalResolveParams, ApprovalResolveResult, GrantRevokeParams, MemoryActResult,
@@ -606,6 +606,7 @@ impl Daemon {
         tracing::info!(endpoint = %listener.describe(), "serving the client protocol");
         self.resume_what_waited();
         self.resume_when_processes_end(shutdown.clone());
+        self.resume_when_signed_in(shutdown.clone());
         self.start_plugins();
         self.watch_for_idle_sessions(shutdown.clone());
         self.sweep_grants_while_serving(shutdown.clone());
@@ -1117,12 +1118,20 @@ impl Daemon {
             }
 
             Request::SessionAttach(SessionAttachParams { session_id, cursor }) => {
-                let snapshot = snapshot::build(
+                let mut snapshot = snapshot::build(
                     &self.db,
                     self.events.as_ref(),
                     self.artifacts.as_ref(),
                     session_id,
                 )?;
+                // Its calls waiting for a sign-in, read after the cursor as
+                // the rest is.
+                snapshot.pending_sign_ins = self
+                    .runtime
+                    .pending_sign_ins(session_id)?
+                    .into_iter()
+                    .map(snapshot::pending_sign_in)
+                    .collect();
                 // Replay is the conditional half, and the client must be able
                 // to read whether it was satisfiable rather than infer it from
                 // an empty replay, which is what a caught-up client sees.
@@ -1582,6 +1591,58 @@ impl Daemon {
                     Response::QuestionAnswer(oath_protocol::command::QuestionAnswerResult {
                         session_id: answered.session_id,
                     }),
+                    None,
+                ))
+            }
+
+            Request::IntegrationSignIn(oath_protocol::command::IntegrationSignInParams {
+                integration_id,
+            }) => {
+                let by = identified(connection.principal)?;
+                // The person's consent: the host runs the sign-in and its
+                // listener on `127.0.0.1`, and the client shows the address;
+                // the host opens nothing. Its `integration.signed_in` wakes the
+                // calls that wait.
+                let started = self.runtime.start_sign_in(by, integration_id).await?;
+                Ok((
+                    Response::IntegrationSignIn(oath_protocol::command::IntegrationSignInResult {
+                        integration_id: started.integration_id,
+                        integration: started.consent.integration.clone(),
+                        url: started.consent.url.clone(),
+                        issuer: started.consent.issuer.clone(),
+                        scopes: started.consent.scopes.clone(),
+                        consent: started.consent.lines(),
+                        address: started.address,
+                        waits_until: started.waits_until,
+                        already_started: started.already_started,
+                    }),
+                    None,
+                ))
+            }
+
+            Request::IntegrationSignInDecline(
+                oath_protocol::command::IntegrationSignInDeclineParams {
+                    integration_id,
+                    session_id,
+                },
+            ) => {
+                let by = identified(connection.principal)?;
+                // Recorded at once, as an answer is, and each turn it lets go
+                // on resumes behind what its session is doing; a paused
+                // session's only once its person resumes it.
+                let declined = self
+                    .runtime
+                    .decline_sign_in(by, integration_id, session_id)?;
+                for session_id in &declined.sessions {
+                    self.resume_in_background(*session_id);
+                }
+                Ok((
+                    Response::IntegrationSignInDecline(
+                        oath_protocol::command::IntegrationSignInDeclineResult {
+                            operations: declined.operations,
+                            sessions: declined.sessions,
+                        },
+                    ),
                     None,
                 ))
             }
@@ -2157,6 +2218,62 @@ impl Daemon {
         });
     }
 
+    /// While serving, resume the turns waiting on a remote MCP server's
+    /// sign-in once it is over: at once for an `integration.signed_in` this
+    /// host commits, a client's sign-in, heard on its ledger's bus; and every
+    /// [`SIGN_IN_POLL`] for one another process commits, a person's `oath
+    /// extension login` at their terminal, or a decline. A listener that fell
+    /// behind looks at once. Each resume goes through the session's worker, and
+    /// one whose wait is not over is refused there.
+    fn resume_when_signed_in(self: &Arc<Self>, shutdown: Shutdown) {
+        let mut bus = self.writer.subscribe();
+        // Held weakly, so a daemon that has stopped is let go of at once
+        // rather than kept alive by its listener.
+        let daemon = Arc::downgrade(self);
+        tokio::spawn(async move {
+            let mut poll =
+                tokio::time::interval_at(tokio::time::Instant::now() + SIGN_IN_POLL, SIGN_IN_POLL);
+            poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                // What to look for: every sign-in that is over, or one
+                // integration's; `None` for an event that is no sign-in.
+                let look: Option<Option<ExtensionId>> = tokio::select! {
+                    () = shutdown.wait() => break,
+                    _ = poll.tick() => Some(None),
+                    heard = bus.recv() => match heard {
+                        Ok(event) => match &event.payload {
+                            oath_core::event::DomainEvent::IntegrationSignedIn(signed) => {
+                                Some(Some(signed.extension_id))
+                            }
+                            _ => None,
+                        },
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => Some(None),
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                    },
+                };
+                let Some(integration) = look else {
+                    continue;
+                };
+                let Some(daemon) = daemon.upgrade() else {
+                    break;
+                };
+                if daemon.stopping() {
+                    break;
+                }
+                match daemon.runtime.signed_in_sessions(integration) {
+                    Ok(sessions) => {
+                        for session_id in sessions {
+                            daemon.resume_in_background(session_id);
+                        }
+                    }
+                    Err(error) => {
+                        tracing::warn!(%error, "could not find turns a sign-in lets go on");
+                    }
+                }
+            }
+        });
+    }
+
     /// Resume `session_id`'s waiting turn if it waits on `process_id`, which
     /// has ended. Asked through the session's worker, behind anything the
     /// session is doing, so a turn still running when the process ended has
@@ -2724,6 +2841,16 @@ fn result_of(response: &Response) -> serde_json::Value {
     })
 }
 
+/// How often a serving daemon looks for a sign-in another process committed,
+/// a person's `oath extension login` at their terminal or a decline there,
+/// to resume the turns it lets go on.
+///
+/// **Provisional**: a person who has just signed in in their browser and
+/// come back sees the call go on within a couple of seconds, and the look
+/// is one read of the waiting turns, of which a host has few. A sign-in
+/// through a client is heard at once, on the ledger's bus.
+pub const SIGN_IN_POLL: std::time::Duration = std::time::Duration::from_secs(2);
+
 /// Whether a method starts work the host would have to finish.
 ///
 /// First step is "stop accepting new work". A read is not new work: answering
@@ -2737,6 +2864,10 @@ const fn starts_work(method: Method) -> bool {
             | Method::SessionFork
             // An answer resumes the turn that waited on it.
             | Method::QuestionAnswer
+            // A sign-in runs a listener, and its end or a decline resumes
+            // the turns that waited.
+            | Method::IntegrationSignIn
+            | Method::IntegrationSignInDecline
     )
 }
 

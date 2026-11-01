@@ -125,6 +125,11 @@ pub struct ToolOutcome {
     /// model's next context and no later one. Held in memory alone: its bytes
     /// are the artifact's, never the record's.
     pub viewed: Option<Arc<ViewedImage>>,
+    /// Whether the call failed because its remote MCP server needs its
+    /// person to sign in, or to consent to more: refused before it acted
+    /// or never sent, so definite, and a model's call is then asked again
+    /// once the person signs.
+    pub needs_sign_in: bool,
 }
 
 impl ToolOutcome {
@@ -535,6 +540,21 @@ impl ToolCatalog {
                 .any_ended(&prepared.authorization, process_ids)
                 .is_ok_and(|ended| !ended)
         })
+    }
+
+    /// Whether a prepared call to a remote MCP server needs its person to
+    /// sign in, or to consent to more, before anything of it is sent: the turn
+    /// then holds it `REQUESTED`. `None` for any other call.
+    pub async fn sign_in_need(
+        &self,
+        prepared: &PreparedCall,
+    ) -> Option<crate::extensions::SignInNeed> {
+        let PreparedRequest::Mcp(call) = &prepared.request else {
+            return None;
+        };
+        let (_, host) = self.extensions.as_ref()?;
+        host.sign_in_need(prepared.authorization.context(), call)
+            .await
     }
 
     /// Whether this catalogue is a child's, which is never offered
@@ -1701,6 +1721,7 @@ impl ToolCatalog {
                 state: success.state,
                 evidence_authority: None,
                 viewed: success.viewed,
+                needs_sign_in: false,
             },
             Err(error) => failure(operation_id, &call, &error),
         }
@@ -1751,6 +1772,7 @@ impl ToolCatalog {
                     state: success.state,
                     evidence_authority: None,
                     viewed: None,
+                    needs_sign_in: false,
                 }
             }
             Err(error) => failure(operation_id, &call, &error),
@@ -2511,6 +2533,17 @@ impl PreparedCall {
         }
     }
 
+    /// The integration a call of a remote or local MCP server's tool is.
+    #[must_use]
+    pub fn mcp_integration(&self) -> Option<oath_core::ids::ExtensionId> {
+        match &self.request {
+            PreparedRequest::Mcp(call) => {
+                Some(crate::extensions::ExtensionHost::integration_of(call))
+            }
+            _ => None,
+        }
+    }
+
     /// The processes a `process.wait` names.
     #[must_use]
     pub fn waited_processes(&self) -> Option<&[oath_core::ids::ProcessId]> {
@@ -2724,6 +2757,7 @@ fn failure(operation_id: OperationId, call: &ToolCall, error: &CapabilityError) 
         state: Vec::new(),
         evidence_authority: None,
         viewed: None,
+        needs_sign_in: matches!(error, CapabilityError::SignInNeeded { .. }),
     }
 }
 

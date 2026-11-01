@@ -199,6 +199,22 @@ pub enum CapabilityError {
         detail: String,
     },
 
+    /// A remote MCP server needs its person to sign in, or to consent to
+    /// more, before it serves the call: nothing of the call was sent, or the
+    /// server refused it before acting, so the call definitely did not happen.
+    /// The model's call is held until the person signs in; a call that cannot
+    /// wait fails with this.
+    #[error("{detail}")]
+    SignInNeeded {
+        /// The integration, by its configured name.
+        integration: String,
+        /// The scopes a new sign-in would ask for, where the server named
+        /// any: those granted and those it asks, for more consent.
+        scopes: Vec<String>,
+        /// What the agent and the person are told, naming no material.
+        detail: String,
+    },
+
     /// The artifact store or the catalog failed.
     #[error(transparent)]
     Storage(#[from] oath_store::StoreError),
@@ -261,6 +277,7 @@ impl CapabilityError {
             | Self::Timeout { .. }
             | Self::Cancelled
             | Self::Interrupted { .. }
+            | Self::SignInNeeded { .. }
             | Self::Storage(_)
             | Self::Io { .. } => "failed",
         }

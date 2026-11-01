@@ -379,6 +379,40 @@ fn taken(capability: &str, answer: ApprovalAnswer) -> bool {
 
 /// The answers an editor offers its person for a question asking for
 /// `capability`: those of [`OPTIONS`] the host takes for it.
+/// What a person answers a waiting call's sign-in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SignInAnswer {
+    /// Start the sign-in, and be given the address to open.
+    SignIn,
+    /// Decline it: the call fails, and the agent is told.
+    Decline,
+}
+
+/// The options a sign-in is asked with: start it, or decline it.
+pub(crate) fn sign_in_options() -> Vec<PermissionOption> {
+    vec![
+        PermissionOption {
+            option_id: "sign_in".to_owned(),
+            name: "Sign in".to_owned(),
+            kind: PermissionOptionKind::AllowOnce,
+        },
+        PermissionOption {
+            option_id: "decline".to_owned(),
+            name: "Decline".to_owned(),
+            kind: PermissionOptionKind::RejectOnce,
+        },
+    ]
+}
+
+/// What the option chosen means, for an option the sign-in offered alone.
+pub(crate) fn sign_in_answer(option_id: &str) -> Option<SignInAnswer> {
+    match option_id {
+        "sign_in" => Some(SignInAnswer::SignIn),
+        "decline" => Some(SignInAnswer::Decline),
+        _ => None,
+    }
+}
+
 pub(crate) fn options(capability: &str) -> Vec<PermissionOption> {
     OPTIONS
         .into_iter()
@@ -405,6 +439,21 @@ pub(crate) fn answer(option_id: &str, capability: &str) -> Option<ApprovalAnswer
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // A sign-in is offered as starting it or declining it, and nothing else an
+    // editor chooses is taken for either.
+    #[test]
+    fn a_sign_in_is_offered_as_start_or_decline_and_nothing_else_is_taken() {
+        let offered: Vec<String> = sign_in_options()
+            .into_iter()
+            .map(|option| option.option_id)
+            .collect();
+        assert_eq!(offered, ["sign_in", "decline"]);
+        assert_eq!(sign_in_answer("sign_in"), Some(SignInAnswer::SignIn));
+        assert_eq!(sign_in_answer("decline"), Some(SignInAnswer::Decline));
+        assert_eq!(sign_in_answer("allow_once"), None);
+        assert_eq!(sign_in_answer(""), None);
+    }
 
     // An editor answers once, for the task, or no, and an option it invents
     // answers nothing, whatever its kind.

@@ -473,6 +473,23 @@ impl SignInStore {
         write_private(&path, text.as_bytes())
     }
 
+    /// Write `record` alone, its tokens left where they are: a change to
+    /// what a record says beside its tokens, such as the scopes a server
+    /// asked for. The caller holds the sign-in's lock and read the record under
+    /// it, so no renewal's write is lost.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] when it cannot be written.
+    pub fn write_record<R: SignInRecord>(&self, record: &R) -> Result<(), StoreError> {
+        let path = self.record_path(record.name())?;
+        private_dir(&self.state.root)?;
+        sign_ins_dir(&self.directory())?;
+        let text = serde_json::to_string_pretty(record)
+            .map_err(|e| StoreError::Malformed(path.clone(), e.to_string()))?;
+        write_private(&path, text.as_bytes())
+    }
+
     /// Keep `record`, first trying `place` for its tokens and falling back
     /// to the file when the keyring cannot be used. Returns where they went.
     ///
