@@ -20,7 +20,7 @@ Model        = replaceable reasoning engine
 
 ## Status
 
-**Complete**, the third of four from what milestones carried forward. An agent
+**Complete**, the last of four from what milestones carried forward. An agent
 works one task in one workspace, end to end and durably, under capabilities and
 a Linux sandbox; a client reaches it over a socket without owning any of it;
 and a person answers its questions, trusts its workspaces and writes its
@@ -70,7 +70,15 @@ and its task through the same tools and checks the model's own calls go
 through; a call from code that needs a person's approval waits for their
 answer, and a person restarts a kernel, sees what its code displays, shows the
 model an image of it when the model asks, and adds the packages that code
-imports, which no agent can.
+imports, which no agent can. A person signs in to a remote MCP server whose
+authorization server it names, from a terminal, the shell or an editor, and a
+call that needs the sign-in waits for it and is sent once; an agent reads a
+server's resources and a person invokes its prompts, each kept as the server's
+words; a server a person marks private taints the task that reads from it,
+after which every send outward asks them; a trusted folder's `AGENTS.md`
+directs the agent, and one an agent may have changed waits for its person; a
+child is handed exactly the skills and tools its delegation names; and a local
+server or a skill reaches only the destinations and secrets it declared.
 
 A milestone is complete only after two sweeps: an adversarial review whose
 findings survive independent refutation, and a documentation adherence check:
@@ -204,7 +212,17 @@ What works today:
   `oath extension install` into an environment of its own, runs in its own
   sandbox with its caller's grants within its ceiling, as a direct tool or
   from the kernel. A project's code takes part only once a person enables it,
-  with `oath extension enable`, at the digest they were shown;
+  with `oath extension enable`, at the digest they were shown. The design adds
+  a remote server's sign-in by OAuth (`oath extension login`, or from the shell
+  or an editor through the daemon), its session's tokens kept where only its
+  person can read them and renewed without them, a call that needs the sign-in
+  held until it is given or declined; a server's resources, read with
+  `integrations.read_resource`, and its prompts, invoked by a person alone;
+  `data = "private"`, whose reads taint their task so each later write,
+  delegation or network grant is asked of the person; a folder's `AGENTS.md`
+  compiled at the project's standing once the folder is trusted; skills and MCP
+  tools handed to a child by name; and `network` and `env` declared by a local
+  server or a skill, granted at each launch;
 - multi-provider routing: models and deployments declared in `models.toml`,
   each recorded by name, a provider's key bound to its deployment in
   `credentials.toml`; one router for every agent and the memory curator,
@@ -345,8 +363,9 @@ What works today:
   `extension`, `acp`, `eval`, `profile` and `status` subcommands,
   running each session either in process or through the daemon.
 
-What deliberately does not exist yet: project instructions, and skills and MCP
-tools for child agents; MCP resources, prompts and OAuth; credential pools and
+What deliberately does not exist yet: MCP resource subscriptions, argument
+completion and sampling, and taint from file reads, memory or a kernel;
+credential pools and
 quotas, providers beyond the three, a local inference server the harness
 manages, and learned routing; workers in processes of their own with
 heartbeats, processes that outlive their host, a tool a person declares safe
@@ -359,8 +378,8 @@ remote agent, and the editor's own file and terminal methods; measured capabilit
 adopts into routing, graph retrieval, and resuming an interrupted experiment;
 learned retrieval, learned routing and automatic profile refinement, which
 places after the evaluation loop; and subscription accounts for Anthropic,
-exporting a ChatGPT account to another host, and signing in from an editor
-rather than a terminal..
+exporting a ChatGPT account to another host, and signing in to ChatGPT from an
+editor rather than a terminal..
 
 ## Building
 
@@ -407,6 +426,10 @@ $ cargo nextest run -p oath-cli --features fault-injection --test fault_matrix -
 
 ## Milestone records
 
+- Extensions and MCP: a remote server's sign-in by OAuth and a call held for
+  it, resources and prompts, private-data taint, project instructions, what a
+  child is handed, declared network and secrets for local servers and skills,
+  and what its sweep found.
 - The Python SDK and kernel: the six modules and their parity with the direct
   tools, handles and restoring them, a person's restart, display data, waiting
   inside an execution, an image on request, packages a person adds, and what
