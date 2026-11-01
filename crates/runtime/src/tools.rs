@@ -548,6 +548,25 @@ impl ToolCatalog {
         })
     }
 
+    /// End each process `owner` started that still runs holding network
+    /// `task_id`'s private-data taint did not answer, its own grants revoked
+    /// first, and return those ended. The turn calls it once the task is tainted,
+    /// before a call runs, and before a result that taints it is read.
+    ///
+    /// **Judgment**: a process's destinations are fixed at its launch (choice 12),
+    /// so a network granted before the taint would carry out whatever reached the
+    /// process after it, through `process.stdin` or the workspace it reads, though a
+    /// launch now would be asked on the taint's account. It is ended, as a local
+    /// server whose grant no longer answers is, and starting it again asks; asking
+    /// at each `process.stdin` instead would leave the workspace's way in open.
+    pub async fn end_networks_before_taint(
+        &self,
+        task_id: oath_core::ids::TaskId,
+        owner: oath_core::ids::AgentId,
+    ) -> Vec<oath_core::ids::ProcessId> {
+        self.process.end_networks_before_taint(task_id, owner).await
+    }
+
     /// Whether a prepared call to a remote MCP server needs its person to
     /// sign in, or to consent to more, before anything of it is sent: the turn
     /// then holds it `REQUESTED`. `None` for any other call.
@@ -1763,7 +1782,11 @@ impl ToolCatalog {
             authorization,
             request,
         } = prepared;
-        match self.run(authorization, request, cancel, mark).await {
+        let mut carried = Carried::default();
+        match self
+            .run(authorization, request, cancel, mark, &mut carried)
+            .await
+        {
             Ok(success) => ToolOutcome {
                 operation_id,
                 kind: call.name.clone(),
@@ -1784,7 +1807,14 @@ impl ToolCatalog {
                 needs_sign_in: false,
                 taints: success.taints,
             },
-            Err(error) => failure(operation_id, &call, &error),
+            Err(error) => {
+                // What a failure's answer still carried in, a private MCP
+                // server's error result, stays with its outcome.
+                let mut outcome = failure(operation_id, &call, &error);
+                outcome.taints = carried.taints;
+                outcome.artifacts = carried.artifacts;
+                outcome
+            }
         }
     }
 
@@ -2008,6 +2038,7 @@ impl ToolCatalog {
         request: PreparedRequest,
         cancel: Option<tokio::sync::watch::Receiver<bool>>,
         mark: &mut dyn DispatchMark,
+        carried: &mut Carried,
     ) -> Result<Success, CapabilityError> {
         match request {
             PreparedRequest::Read(request) => {
@@ -2278,10 +2309,15 @@ impl ToolCatalog {
                 }),
             },
             PreparedRequest::Mcp(call) => match &self.extensions {
-                Some((_, host)) => host
-                    .call_mcp(&authorization, *call, mark)
-                    .await
-                    .map(Success::from_extension),
+                Some((_, host)) => match host.call_mcp(&authorization, *call, mark).await {
+                    Ok(result) => Ok(Success::from_extension(result)),
+                    Err(failed) => {
+                        let failed = *failed;
+                        carried.taints = failed.taints;
+                        carried.artifacts = failed.artifacts;
+                        Err(failed.error)
+                    }
+                },
                 None => Err(CapabilityError::UnsupportedOperation {
                     detail: "this host offers no extensions".to_owned(),
                 }),
@@ -2852,6 +2888,15 @@ fn failure(operation_id: OperationId, call: &ToolCall, error: &CapabilityError) 
         needs_sign_in: matches!(error, CapabilityError::SignInNeeded { .. }),
         taints: Vec::new(),
     }
+}
+
+/// What a failed call's answer still carried into its task: a private MCP
+/// server's error result, its words in the failure the agent reads
+/// ([`crate::extensions::CallFailure`]); empty for every other failure.
+#[derive(Default)]
+struct Carried {
+    taints: Vec<crate::taint::Tainting>,
+    artifacts: Vec<ArtifactId>,
 }
 
 struct Success {

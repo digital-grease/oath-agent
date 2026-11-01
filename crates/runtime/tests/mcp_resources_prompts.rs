@@ -67,6 +67,9 @@ pub(crate) struct Script {
     pub(crate) reads: BTreeMap<String, Value>,
     /// What `prompts/get` answers.
     pub(crate) answer: Value,
+    /// What `tools/call` answers in place of `tool_result`, when set: a
+    /// response's `result` or `error`, its `jsonrpc` and `id` filled in.
+    pub(crate) tool_reply: Option<Value>,
 }
 
 impl Script {
@@ -101,6 +104,7 @@ impl Script {
                     {"role": "user", "content": {"type": "resource_link", "uri": "tracker://unlisted/notes", "name": "notes"}}
                 ]
             }),
+            tool_reply: None,
         }
     }
 }
@@ -174,7 +178,15 @@ pub(crate) async fn server(script: Script) -> (u16, Seen) {
                         Some(answer(json!({"resourceTemplates": script.templates})))
                     }
                     "prompts/list" => Some(answer(json!({"prompts": script.prompts}))),
-                    "tools/call" => Some(answer(json!({"content": script.tool_result}))),
+                    "tools/call" => Some(match &script.tool_reply {
+                        Some(reply) => {
+                            let mut reply = reply.clone();
+                            reply["jsonrpc"] = json!("2.0");
+                            reply["id"] = message["id"].clone();
+                            reply
+                        }
+                        None => answer(json!({"content": script.tool_result})),
+                    }),
                     "resources/read" => {
                         let uri = message["params"]["uri"].as_str().unwrap_or("");
                         Some(match script.reads.get(uri) {

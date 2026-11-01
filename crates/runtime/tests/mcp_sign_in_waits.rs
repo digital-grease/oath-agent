@@ -885,3 +885,307 @@ async fn a_childs_held_call_is_declined_or_withdrawn_as_a_roots_is() {
     assert_eq!(tool_calls(&lab), before, "nothing was ever sent");
     rt.shutdown().await;
 }
+
+/// One response holding two calls, `first` then `second`, each a tool and
+/// its arguments.
+fn two_calls(
+    first: (&str, serde_json::Value),
+    second: (&str, serde_json::Value),
+) -> serde_json::Value {
+    json!({
+        "kind": "RESPOND",
+        "finish_reason": "TOOL_CALL",
+        "items": [
+            { "kind": "TOOL_CALL", "call_id": "1", "name": first.0,
+              "arguments": first.1.to_string() },
+            { "kind": "TOOL_CALL", "call_id": "2", "name": second.0,
+              "arguments": second.1.to_string() },
+        ]
+    })
+}
+
+/// Make the tracker's `get_issue` a write, which its person is asked about.
+fn tracker_writes(lab: &Lab) {
+    std::fs::write(
+        lab.dir.path().join("config/integrations/tracker.toml"),
+        format!(
+            "schema_version = 1\ntransport = \"http\"\nurl = \"{}\"\ncredential = \"tracker-oauth\"\n",
+            lab.fake("tracker").resource()
+        ),
+    )
+    .unwrap();
+}
+
+/// Answer `operation_id`'s question in `session_id`, as its person, with
+/// `resolution`.
+fn resolve(
+    lab: &Lab,
+    session_id: SessionId,
+    operation_id: OperationId,
+    resolution: oath_core::capability::ApprovalResolution,
+) {
+    let reader = lab.db.reader().unwrap();
+    let task = session::get(&reader, session_id)
+        .unwrap()
+        .unwrap()
+        .current_task_id
+        .unwrap();
+    let asked = oath_store::repository::approval::list_for_task(&reader, task)
+        .unwrap()
+        .into_iter()
+        .find(|a| {
+            a.operation_id == Some(operation_id)
+                && a.status == oath_core::capability::ApprovalStatus::Pending
+        })
+        .expect("its question is pending");
+    oath_execution::ApprovalDesk::new(
+        Arc::clone(&lab.db),
+        Arc::clone(&lab.writer),
+        lab.clock.clone() as Arc<dyn oath_core::time::Clock>,
+    )
+    .resolve(asked.id, resolution, LOCAL_USER)
+    .unwrap();
+}
+
+/// Prompt a new session of `rt`, answering each question asked once, until
+/// the turn waits on two questions about `tools`' calls at once: their
+/// operations, in the order asked.
+async fn asked_together(
+    lab: &Lab,
+    rt: &InProcessSessionRuntime,
+    tools: [&str; 2],
+) -> (SessionId, [OperationId; 2]) {
+    let session_id = rt.create_session("issues").await.unwrap();
+    let mut outcome = rt
+        .prompt(session_id, "check issues 7 and 8", Cancellation::new())
+        .await
+        .unwrap();
+    loop {
+        assert_eq!(outcome.outcome, LoopOutcome::Waiting, "{outcome:?}");
+        let first = operations_of(lab, session_id, tools[0]);
+        let second = operations_of(lab, session_id, tools[1]);
+        let ours: Vec<OperationId> = if tools[0] == tools[1] {
+            first
+        } else {
+            first.into_iter().chain(second).collect()
+        };
+        if let [a, b] = ours[..] {
+            assert_eq!(outcome.waiting_on.len(), 2, "both asked at once");
+            return (session_id, [a, b]);
+        }
+        lab.answer(session_id);
+        outcome = rt.resume(session_id, Cancellation::new()).await.unwrap();
+    }
+}
+
+// ("a call's own answer decides it"): two writes to an integration whose person
+// is not signed in, asked together, the first allowed for the task and the
+// second denied; the resumption holds the first for the sign-in before it
+// reaches the second. The denied call is never taken for one held for the
+// sign-in: it is not listed as waiting for it, and once the person signs in it
+// ends denied, never sent, though the first answer's grant would cover it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_denied_call_a_resumption_did_not_reach_is_never_held_for_a_sign_in_nor_sent() {
+    let lab = Lab::new(&["tracker"]).await;
+    tracker_writes(&lab);
+    listed_then_signed_out(&lab).await;
+    let before = tool_calls(&lab);
+    let id = lab.extension_id("tracker");
+    let rt = lab.runtime(&[
+        call("integrations.search_tools", json!({"query": "issue"})),
+        call("integrations.use", json!({"tool": TOOL})),
+        two_calls((TOOL, json!({"id": 7})), (TOOL, json!({"id": 8}))),
+        text("done"),
+    ]);
+    let (session_id, [seven, eight]) = asked_together(&lab, &rt, [TOOL, TOOL]).await;
+    resolve(
+        &lab,
+        session_id,
+        seven,
+        oath_core::capability::ApprovalResolution::AllowedTask,
+    );
+    resolve(
+        &lab,
+        session_id,
+        eight,
+        oath_core::capability::ApprovalResolution::Denied,
+    );
+
+    let waiting = rt.resume(session_id, Cancellation::new()).await.unwrap();
+    assert_eq!(waiting.outcome, LoopOutcome::Waiting);
+    assert_eq!(waiting.waiting_on_sign_in, Some(id));
+    let pending: Vec<OperationId> = rt
+        .pending_sign_ins(session_id)
+        .unwrap()
+        .iter()
+        .map(|p| p.operation_id)
+        .collect();
+    assert_eq!(pending, [seven], "the denied call waits for no sign-in");
+    assert_eq!(tool_calls(&lab), before, "nothing sent yet");
+
+    lab.sign_in("tracker").await;
+    let resumed = rt.resume(session_id, Cancellation::new()).await.unwrap();
+    assert_eq!(resumed.outcome, LoopOutcome::TurnComplete);
+    assert_eq!(status_of(&lab, seven), OperationStatus::Completed);
+    assert_eq!(status_of(&lab, eight), OperationStatus::Failed);
+    assert!(lab.events().iter().any(|e| matches!(&e.payload,
+        DomainEvent::OperationFailed(f) if f.operation_id == eight && f.error.contains("denied"))));
+    assert_eq!(
+        tool_calls(&lab),
+        before + 1,
+        "the denied call was never sent"
+    );
+    rt.shutdown().await;
+}
+
+// A call to another integration, allowed, that a resumption did not reach
+// because an earlier call of its response was held for a sign-in, waits on its
+// own answer and on no sign-in: it is not listed as waiting for one, a decline
+// does not fail it, and once the turn goes on it is sent on the answer it was
+// given.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_allowed_call_a_resumption_did_not_reach_is_not_held_for_a_sign_in() {
+    let lab = Lab::new(&["tracker", "vault"]).await;
+    tracker_writes(&lab);
+    lab.sign_in("vault").await;
+    assert!(lab.call("vault").await.0, "the vault's catalog is listed");
+    listed_then_signed_out(&lab).await;
+    let id = lab.extension_id("tracker");
+    let vault_tool = "mcp.vault.get_issue";
+    let vault_calls = || {
+        lab.fake("vault")
+            .seen()
+            .iter()
+            .filter(|s| s.target == "/mcp" && s.body.contains("\"tools/call\""))
+            .count()
+    };
+    let vault_before = vault_calls();
+    let rt = lab.runtime(&[
+        call("integrations.search_tools", json!({"query": "issue"})),
+        call("integrations.use", json!({"tool": TOOL})),
+        call("integrations.use", json!({"tool": vault_tool})),
+        two_calls((TOOL, json!({"id": 7})), (vault_tool, json!({"id": 8}))),
+        text("done"),
+    ]);
+    let (session_id, [seven, eight]) = asked_together(&lab, &rt, [TOOL, vault_tool]).await;
+    resolve(
+        &lab,
+        session_id,
+        seven,
+        oath_core::capability::ApprovalResolution::AllowedOnce,
+    );
+    resolve(
+        &lab,
+        session_id,
+        eight,
+        oath_core::capability::ApprovalResolution::AllowedOnce,
+    );
+
+    let waiting = rt.resume(session_id, Cancellation::new()).await.unwrap();
+    assert_eq!(waiting.waiting_on_sign_in, Some(id));
+    let pending = rt.pending_sign_ins(session_id).unwrap();
+    assert_eq!(pending.len(), 1, "{pending:?}");
+    assert_eq!(pending[0].operation_id, seven);
+
+    let declined = rt
+        .decline_sign_in(LOCAL_USER, id, Some(session_id))
+        .unwrap();
+    assert_eq!(declined.operations, [seven]);
+    assert_eq!(status_of(&lab, eight), OperationStatus::Requested);
+    let resumed = rt.resume(session_id, Cancellation::new()).await.unwrap();
+    assert_eq!(resumed.outcome, LoopOutcome::TurnComplete);
+    assert_eq!(status_of(&lab, seven), OperationStatus::Failed);
+    assert_eq!(status_of(&lab, eight), OperationStatus::Completed);
+    assert_eq!(vault_calls(), vault_before + 1, "sent once, on its answer");
+    rt.shutdown().await;
+}
+
+/// Answer every question `session_id` waits on, as its person, for the
+/// session, until its turn stops on something other than a question.
+async fn answered_for_the_session(
+    lab: &Lab,
+    rt: &InProcessSessionRuntime,
+    session_id: SessionId,
+    mut outcome: TurnOutcome,
+) -> TurnOutcome {
+    while outcome.outcome == LoopOutcome::Waiting && lab.pending(session_id) {
+        let reader = lab.db.reader().unwrap();
+        let pending =
+            oath_store::repository::approval::list_pending_for_session(&reader, session_id)
+                .unwrap();
+        drop(reader);
+        for asked in pending {
+            oath_execution::ApprovalDesk::new(
+                Arc::clone(&lab.db),
+                Arc::clone(&lab.writer),
+                lab.clock.clone() as Arc<dyn oath_core::time::Clock>,
+            )
+            .resolve(
+                asked.id,
+                oath_core::capability::ApprovalResolution::AllowedSession,
+                LOCAL_USER,
+            )
+            .unwrap();
+        }
+        outcome = rt.resume(session_id, Cancellation::new()).await.unwrap();
+    }
+    outcome
+}
+
+// A sign-in that commits after a call was held for it and before its turn's
+// `turn.waiting`, while another call of the same response is still in flight,
+// wakes the wait: the held call is sent once and the turn goes on, rather than
+// waiting on a sign-in that has already come.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sign_in_committed_between_a_calls_hold_and_its_wait_wakes_the_wait() {
+    let lab = Lab::new(&["tracker", "vault"]).await;
+    lab.sign_in("tracker").await;
+    lab.sign_in("vault").await;
+    let vault_tool = "mcp.vault.get_issue";
+    let rt = lab.runtime(&[
+        // First, each tool used once and allowed for the session, so the
+        // second prompt's calls run in its response's first pass.
+        call("integrations.search_tools", json!({"query": "issue"})),
+        call("integrations.use", json!({"tool": TOOL})),
+        call("integrations.use", json!({"tool": vault_tool})),
+        call(TOOL, json!({"id": 1})),
+        call(vault_tool, json!({"id": 2})),
+        text("warm"),
+        two_calls((TOOL, json!({"id": 7})), (vault_tool, json!({"id": 8}))),
+        text("done"),
+    ]);
+    let session_id = rt.create_session("issues").await.unwrap();
+    let first = rt
+        .prompt(session_id, "look around", Cancellation::new())
+        .await
+        .unwrap();
+    let first = answered_for_the_session(&lab, &rt, session_id, first).await;
+    assert_eq!(first.outcome, LoopOutcome::TurnComplete, "{first:?}");
+    lab.host()
+        .sign_out_integration("tracker", LOCAL_USER)
+        .await
+        .unwrap();
+    let before = tool_calls(&lab);
+    let gate = Arc::new(oath_inference::oauth::testing::CallGate::default());
+    lab.fake("vault")
+        .set(|k| k.call_gate = Some(Arc::clone(&gate)));
+
+    // The tracker's call is held, and the vault's is in flight: the person
+    // signs in now, before the turn writes its wait.
+    let drive = rt.prompt(session_id, "check issues 7 and 8", Cancellation::new());
+    let sign_in = async {
+        tokio::time::timeout(std::time::Duration::from_secs(60), gate.arrived.notified())
+            .await
+            .expect("the vault's call arrived");
+        lab.sign_in("tracker").await;
+        gate.release.notify_one();
+    };
+    let (outcome, ()) = tokio::join!(drive, sign_in);
+    let outcome = outcome.unwrap();
+    assert_eq!(outcome.outcome, LoopOutcome::TurnComplete, "{outcome:?}");
+    let held = *operations_of(&lab, session_id, TOOL).last().unwrap();
+    assert_eq!(status_of(&lab, held), OperationStatus::Completed);
+    assert_eq!(tool_calls(&lab), before + 1, "sent once");
+    assert!(!waiting(&lab, session_id));
+    rt.shutdown().await;
+}

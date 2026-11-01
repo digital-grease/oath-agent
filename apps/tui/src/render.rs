@@ -606,6 +606,7 @@ mod tests {
                 operation_id,
                 tool: "mcp.tracker.get_issue".to_owned(),
                 agent_id: oath_core::ids::AgentId::generate(),
+                turn_id: oath_core::ids::TurnId::generate(),
                 requested_at: now,
             }],
             ..snapshot

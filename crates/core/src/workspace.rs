@@ -866,8 +866,11 @@ pub enum InstructionWriter {
     /// background process, a kernel, a local server or a skill. Coarse, and
     /// failing closed: the host cannot tell whether it wrote this file.
     Process,
-    /// A root agent's file tool named the path: `patch`, from the model or
-    /// from code, writing it or renaming a file onto it.
+    /// A root agent's file tool, `patch`, from the model or from code, ran
+    /// in the folder or in one that holds the file. Coarse, and failing
+    /// closed, as for a process: a patch writes whatever its path resolves
+    /// to through the links in its folder, so the path it names does not
+    /// tell which file it wrote.
     FileTool,
     /// A session of this host was deleted, and with it the record of what
     /// its agents did, so whether one wrote the file can no longer be told.
@@ -882,7 +885,7 @@ impl InstructionWriter {
         match self {
             Self::ChangeSet => "a change set holding it was published",
             Self::Process => "a process ran with the folder writable",
-            Self::FileTool => "an agent's file tool wrote it",
+            Self::FileTool => "an agent's file tool wrote where it could reach it",
             Self::DeletedSession => {
                 "a session was deleted, and what its agents wrote can no longer be told"
             }

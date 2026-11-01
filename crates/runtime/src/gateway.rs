@@ -106,6 +106,47 @@ pub struct CallOutcome {
     pub links: Vec<String>,
 }
 
+/// A call or a resource's read that failed
+/// ([`McpGateway::call`], [`McpGateway::read_resource`]), and whether the
+/// server answered it: a tool's result marked `isError`, or a JSON-RPC
+/// error, whose words reach the caller as the failure's and so carry in
+/// what a result from that server carries, a private integration's
+/// tainting the task that reads them.
+#[derive(Debug)]
+pub struct Failed {
+    /// Why, as the operation records it and its caller reads it.
+    pub error: CapabilityError,
+    /// Whether the server answered with its own words, which `error`
+    /// quotes; `false` for a failure the host met, and for an answer lost,
+    /// whose words never reached the caller.
+    pub answered: bool,
+    /// The artifacts an `isError` result's media were stored in, which the
+    /// failure names to its caller and its outcome keeps.
+    pub artifacts: Vec<ArtifactId>,
+}
+
+impl From<CapabilityError> for Box<Failed> {
+    fn from(error: CapabilityError) -> Self {
+        Box::new(Failed {
+            error,
+            answered: false,
+            artifacts: Vec::new(),
+        })
+    }
+}
+
+impl Failed {
+    /// The failure `error` is: answered when the server's own words are in
+    /// it, a JSON-RPC error's message.
+    fn of(error: &McpError, mapped: CapabilityError) -> Box<Self> {
+        Box::new(Self {
+            error: mapped,
+            answered: matches!(error, McpError::Remote { .. }),
+            artifacts: Vec::new(),
+        })
+    }
+}
+
 /// What a resource's read produced: each item, stored as an artifact.
 #[derive(Debug, Default)]
 pub struct ReadOutcome {
@@ -261,6 +302,10 @@ struct Local {
 struct Entry {
     client: Arc<Connection>,
     local: Option<Local>,
+    /// How many times its integration had been stopped when its connection
+    /// began ([`McpGateway::stop_integration`]): one made before a stop
+    /// is never used after it.
+    generation: u64,
 }
 
 /// A session's place for one integration: empty, or holding its connection.
@@ -324,6 +369,10 @@ pub struct McpGateway {
     broker: PolicyBroker,
     launcher: std::sync::RwLock<Option<LocalLauncher>>,
     slots: std::sync::Mutex<HashMap<(SessionId, ExtensionId), Slot>>,
+    /// How many times each integration's servers were stopped because it
+    /// was disabled ([`Self::stop_integration`]): what fences a connection
+    /// begun before a disable, so its server is never kept or its call sent.
+    stops: std::sync::Mutex<HashMap<ExtensionId, u64>>,
     seats: Seats,
     /// An editor's servers' headers, by session and server, held in this
     /// process alone and never stored.
@@ -467,6 +516,7 @@ impl McpGateway {
             broker,
             launcher: std::sync::RwLock::new(None),
             slots: std::sync::Mutex::default(),
+            stops: std::sync::Mutex::default(),
             seats: Arc::default(),
             held: Arc::default(),
             sessions: crate::mcp_sign_in::slot(None),
@@ -530,10 +580,18 @@ impl McpGateway {
     ///
     /// # Errors
     ///
+    /// A connection to an integration that no longer takes part is
+    /// refused, and one its integration was disabled while it was being
+    /// made is not kept: its server is stopped, its own grants revoked
+    /// first, and nothing of the call that needed it is sent (item 35).
+    ///
+    /// # Errors
+    ///
     /// Returns [`CapabilityError`] when the server cannot be started,
     /// reached or initialized, the session already runs
-    /// [`MAX_LOCAL_SERVERS_PER_SESSION`] local servers, or the catalog cannot
-    /// be recorded.
+    /// [`MAX_LOCAL_SERVERS_PER_SESSION`] local servers, the catalog cannot
+    /// be recorded, or the integration does not take part, or stopped
+    /// taking part meanwhile.
     pub async fn connection(
         &self,
         context: &CapabilityContext,
@@ -554,8 +612,19 @@ impl McpGateway {
                  reaches it"
             )));
         }
+        // Read before whether it takes part, which a disable changes before
+        // it stops anything: a disable this misses moves the count, which is
+        // read again below, so nothing it disabled is kept or reached.
+        let since = self.generation(extension.id);
+        self.takes_part(extension, name)?;
         let slot = self.slot(context.session_id, extension.id);
         let mut held = slot.lock().await;
+        if self.generation(extension.id) != since {
+            if let Some(stale) = held.take() {
+                self.stop_stale(context.session_id, stale).await;
+            }
+            return Err(disabled_meanwhile(name));
+        }
         if let Some(entry) = held.as_ref() {
             let current = match &entry.local {
                 None => true,
@@ -564,12 +633,19 @@ impl McpGateway {
                         && self.still_fits(context, extension.id, config, local)?
                         && self.declared_fits(config, local, launching)
                 }
-            };
+            } && entry.generation == since;
             if current {
                 return Ok(Arc::clone(&entry.client));
             }
             let stale = held.take().expect("present just above");
-            stop(stale).await;
+            if stale.generation == since {
+                stop(stale).await;
+            } else {
+                // Made before a disable it outlived, the integration
+                // enabled again since: its grants end now, as the
+                // disable's would have ended them.
+                self.stop_stale(context.session_id, stale).await;
+            }
         }
         let entry = match config.transport {
             IntegrationTransport::Http => {
@@ -593,17 +669,66 @@ impl McpGateway {
                 Entry {
                     client: Arc::new(client),
                     local: None,
+                    generation: since,
                 }
             }
             // Boxed: a launch's future is large, and every call's future
             // that may start one would otherwise carry it inline.
             IntegrationTransport::Stdio => {
-                Box::pin(self.start_local(context, extension, name, config, launching)).await?
+                Box::pin(self.start_local(context, extension, name, config, launching, since))
+                    .await?
             }
         };
+        // Disabled while it was being made, which can take seconds: never
+        // kept, and nothing of the call that needed it sent. A disable after
+        // this finds it kept, and stops it once this lock is let go.
+        if self.generation(extension.id) != since {
+            self.stop_stale(context.session_id, entry).await;
+            return Err(disabled_meanwhile(name));
+        }
         let client = Arc::clone(&entry.client);
         *held = Some(entry);
         Ok(client)
+    }
+
+    /// How many times `extension_id`'s servers were stopped because it was
+    /// disabled.
+    fn generation(&self, extension_id: ExtensionId) -> u64 {
+        self.stops
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&extension_id)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// Refuse a connection to `extension`, the integration `name`, unless
+    /// its record takes part now; a record that cannot be read refuses it,
+    /// failing closed.
+    fn takes_part(&self, extension: &Extension, name: &str) -> Result<(), CapabilityError> {
+        let current = oath_store::repository::extension::get(&self.db.reader()?, extension.id)?;
+        if current.is_some_and(|current| current.takes_part()) {
+            return Ok(());
+        }
+        Err(CapabilityError::NotFound {
+            detail: format!("integration {name} does not take part now, so nothing was sent"),
+        })
+    }
+
+    /// Stop `entry`, made before its integration was disabled: its local
+    /// server's own grants revoked first, then the server stopped.
+    async fn stop_stale(&self, session_id: SessionId, entry: Entry) {
+        if let Some(local) = &entry.local {
+            revoke_own(
+                &self.db,
+                &self.writer,
+                self.clock.as_ref(),
+                session_id,
+                local,
+                "its integration was disabled while its server was starting or in use",
+            );
+        }
+        stop(entry).await;
     }
 
     /// Start `extension`'s local server for the session and connect to it.
@@ -614,6 +739,7 @@ impl McpGateway {
         name: &str,
         config: &IntegrationConfig,
         launching: Launching<'_>,
+        generation: u64,
     ) -> Result<Entry, CapabilityError> {
         let launcher = self
             .launcher
@@ -773,6 +899,7 @@ impl McpGateway {
                     own,
                     _seat: seat,
                 }),
+                generation,
             }),
             Err(error) => {
                 // Its standard error is stored with its end, as an
@@ -1101,12 +1228,26 @@ impl McpGateway {
 
     /// Stop every session's local server of `extension_id` now, each
     /// process's own grants revoked first, `why`: its integration was
-    /// disabled, by its person or because its digest changed. A server being
-    /// started meanwhile is left to its call, which its integration no longer
-    /// taking part refuses; its grants end with its process. Its end is
+    /// disabled, by its person or because its digest changed. Its end is
     /// recorded by its supervision, with its standard error. Returns how many
-    /// were stopped.
+    /// were stopped at once.
+    ///
+    /// Called once the disable is recorded. A connection being made or used
+    /// meanwhile holds its slot: the count of the integration's stops,
+    /// moved first, makes that connection refuse its call and stop a
+    /// server it started rather than keep it, and the slot is waited for,
+    /// so a server kept just before the count moved is stopped as soon as
+    /// it is let go.
     pub fn stop_integration(&self, extension_id: ExtensionId, why: &str) -> usize {
+        let stopped_at = {
+            let mut stops = self
+                .stops
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let count = stops.entry(extension_id).or_default();
+            *count += 1;
+            *count
+        };
         let slots: Vec<(SessionId, Slot)> = self
             .slots
             .lock()
@@ -1118,13 +1259,21 @@ impl McpGateway {
         let mut stopped = 0;
         for (session_id, slot) in slots {
             let Ok(mut held) = slot.try_lock() else {
+                self.stop_when_free(session_id, slot, stopped_at, why);
                 continue;
             };
             let Some(entry) = held.take() else {
                 continue;
             };
             if let Some(local) = entry.local {
-                self.revoke_own(session_id, &local, why);
+                revoke_own(
+                    &self.db,
+                    &self.writer,
+                    self.clock.as_ref(),
+                    session_id,
+                    &local,
+                    why,
+                );
                 local.control.stop();
                 stopped += 1;
             }
@@ -1132,44 +1281,37 @@ impl McpGateway {
         stopped
     }
 
-    /// Revoke `local`'s process's own grants, `why`, each still active, in
-    /// one commit; a record that cannot be committed is logged, the
-    /// process's end ending them in its own.
-    fn revoke_own(&self, session_id: SessionId, local: &Local, why: &str) {
-        let Ok(reader) = self.db.reader() else {
+    /// Wait for `slot`, held by a connection being made or used, and then
+    /// stop what it keeps that was made before the stop `stopped_at`
+    /// counted, its own grants revoked first, `why`. A host with no async
+    /// runtime to wait on leaves it to the connection, which refuses its
+    /// call and stops what it started, and to its session's close.
+    fn stop_when_free(&self, session_id: SessionId, slot: Slot, stopped_at: u64, why: &str) {
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            tracing::warn!("a disabled integration's busy server could not be waited for");
             return;
         };
-        let active =
-            grant_repo::list_active_for_subject(&reader, GrantSubject::Process(local.process_id))
-                .unwrap_or_default();
-        if active.is_empty() {
-            return;
-        }
-        let now = self.clock.now();
-        let batch = active
-            .into_iter()
-            .map(|grant| {
-                (
-                    NewEvent::builder(
-                        StreamRef::capability(grant.id),
-                        now,
-                        DomainEvent::CapabilityGrantRevoked(
-                            oath_core::event::CapabilityGrantRevoked {
-                                grant_id: grant.id,
-                                reason: why.to_owned(),
-                            },
-                        ),
-                    )
-                    .principal(grant.principal_id)
-                    .session(session_id)
-                    .build(),
-                    vec![StateMutation::RevokeCapabilityGrant { grant_id: grant.id }],
-                )
-            })
-            .collect();
-        if let Err(error) = self.writer.commit_all(batch) {
-            tracing::warn!(%error, "a stopped local server's own grants could not be revoked");
-        }
+        let db = Arc::clone(&self.db);
+        let writer = Arc::clone(&self.writer);
+        let clock = Arc::clone(&self.clock);
+        let why = why.to_owned();
+        runtime.spawn(async move {
+            let mut held = slot.lock().await;
+            if !held
+                .as_ref()
+                .is_some_and(|entry| entry.generation < stopped_at)
+            {
+                return;
+            }
+            let Some(entry) = held.take() else {
+                return;
+            };
+            drop(held);
+            if let Some(local) = &entry.local {
+                revoke_own(&db, &writer, clock.as_ref(), session_id, local, &why);
+            }
+            stop(entry).await;
+        });
     }
 
     /// Give up the session's local servers whose processes have ended, so
@@ -1253,21 +1395,33 @@ impl McpGateway {
         connection: &Arc<Connection>,
         extension: &Extension,
         uri: &str,
-    ) -> Result<ReadOutcome, CapabilityError> {
+    ) -> Result<ReadOutcome, Box<Failed>> {
         let result = connection
             .read_resource(uri, oath_extensions::mcp::client::CALL_TIMEOUT)
             .await;
         self.after(session_id, connection, extension, &result).await;
-        let items = result.map_err(|error| match error {
-            McpError::TooLarge("resource") => CapabilityError::ProcessFailed {
-                detail: format!(
-                    "the resource is larger than {} MiB, the most one read takes; nothing of it \
-                     was kept",
-                    oath_core::extension::MAX_RESOURCE_READ_BYTES / (1024 * 1024)
-                ),
-            },
-            other => failed(&other),
+        let items = result.map_err(|error| {
+            let mapped = match &error {
+                McpError::TooLarge("resource") => CapabilityError::ProcessFailed {
+                    detail: format!(
+                        "the resource is larger than {} MiB, the most one read takes; nothing \
+                         of it was kept",
+                        oath_core::extension::MAX_RESOURCE_READ_BYTES / (1024 * 1024)
+                    ),
+                },
+                other => failed(other),
+            };
+            Failed::of(&error, mapped)
         })?;
+        self.kept(items).map_err(Into::into)
+    }
+
+    /// Each item of a read decoded and checked whole, then stored, so a
+    /// read that fails keeps nothing.
+    fn kept(
+        &self,
+        items: Vec<oath_extensions::mcp::client::ResourceItem>,
+    ) -> Result<ReadOutcome, CapabilityError> {
         // Decoded and checked whole before anything is stored, so a read
         // that fails keeps nothing.
         let mut decoded = Vec::with_capacity(items.len());
@@ -1628,7 +1782,8 @@ impl McpGateway {
     ///
     /// Returns [`CapabilityError::Timeout`] for a call that did not answer in
     /// time, and [`CapabilityError::ProcessFailed`] for one the server
-    /// refused or that reported an error.
+    /// refused or that reported an error, each [`Failed`], answered when the
+    /// server's words are in it.
     pub async fn call(
         &self,
         session_id: SessionId,
@@ -1636,7 +1791,7 @@ impl McpGateway {
         extension: &Extension,
         remote_name: &str,
         arguments: serde_json::Value,
-    ) -> Result<CallOutcome, CapabilityError> {
+    ) -> Result<CallOutcome, Box<Failed>> {
         let result = connection
             .call_tool(
                 remote_name,
@@ -1649,7 +1804,7 @@ impl McpGateway {
         // is not used again: the next need connects afresh, starting a local
         // server again.
         self.after(session_id, connection, extension, &result).await;
-        let result = result.map_err(|e| failed(&e))?;
+        let result = result.map_err(|e| Failed::of(&e, failed(&e)))?;
         self.outcome(result)
     }
 
@@ -1797,7 +1952,7 @@ impl McpGateway {
         }
     }
 
-    fn outcome(&self, result: CallResult) -> Result<CallOutcome, CapabilityError> {
+    fn outcome(&self, result: CallResult) -> Result<CallOutcome, Box<Failed>> {
         let mut lines = Vec::new();
         let mut artifacts = Vec::new();
         let mut content = Vec::new();
@@ -1858,10 +2013,16 @@ impl McpGateway {
             lines.push(structured.to_string());
         }
         let observation = lines.join("\n");
+        // The tool's answer, marked an error: the call failed, and what the
+        // server said is still its answer, which the caller is shown.
         if result.is_error {
-            return Err(CapabilityError::ProcessFailed {
-                detail: format!("the tool reported an error: {observation}"),
-            });
+            return Err(Box::new(Failed {
+                error: CapabilityError::ProcessFailed {
+                    detail: format!("the tool reported an error: {observation}"),
+                },
+                answered: true,
+                artifacts,
+            }));
         }
         Ok(CallOutcome {
             observation,
@@ -1984,6 +2145,62 @@ pub fn child_launch_refused(name: &str) -> String {
 /// End a connection: a local server's whole sandbox is stopped, and this
 /// returns once its end, with its standard error as an artifact, is
 /// recorded.
+/// Revoke `local`'s process's own grants, `why`, each still active, in one
+/// commit; a record that cannot be committed is logged, the process's end
+/// ending them in its own.
+fn revoke_own(
+    db: &Database,
+    writer: &EventWriter,
+    clock: &dyn Clock,
+    session_id: SessionId,
+    local: &Local,
+    why: &str,
+) {
+    let Ok(reader) = db.reader() else {
+        return;
+    };
+    let active =
+        grant_repo::list_active_for_subject(&reader, GrantSubject::Process(local.process_id))
+            .unwrap_or_default();
+    if active.is_empty() {
+        return;
+    }
+    let now = clock.now();
+    let batch = active
+        .into_iter()
+        .map(|grant| {
+            (
+                NewEvent::builder(
+                    StreamRef::capability(grant.id),
+                    now,
+                    DomainEvent::CapabilityGrantRevoked(oath_core::event::CapabilityGrantRevoked {
+                        grant_id: grant.id,
+                        reason: why.to_owned(),
+                    }),
+                )
+                .principal(grant.principal_id)
+                .session(session_id)
+                .build(),
+                vec![StateMutation::RevokeCapabilityGrant { grant_id: grant.id }],
+            )
+        })
+        .collect();
+    if let Err(error) = writer.commit_all(batch) {
+        tracing::warn!(%error, "a stopped local server's own grants could not be revoked");
+    }
+}
+
+/// The refusal of a call whose integration was disabled while its
+/// connection was being made: nothing of it sent.
+fn disabled_meanwhile(name: &str) -> CapabilityError {
+    CapabilityError::NotFound {
+        detail: format!(
+            "integration {name} was disabled while this call's connection was being made, so \
+             nothing was sent, and a server started for it was stopped"
+        ),
+    }
+}
+
 async fn stop(entry: Entry) {
     if let Some(local) = entry.local {
         local.control.stop();

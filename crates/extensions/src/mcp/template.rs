@@ -31,9 +31,19 @@ enum Part<'t> {
     Value,
 }
 
+/// The most expressions a template that names a URI holds.
+///
+/// **Provisional** (beyond): a match takes a pass over the URI for each part of
+/// its template, and a template is a server's, so the number of its parts is
+/// bounded, failing closed: a template with more names no URI here, and what it
+/// lists is read by a listed URI or a link. Sixteen, since a resource template
+/// names a handful of things (a project, an issue, a file) and one of sixteen
+/// is already past what any server this host was built against lists.
+const MAX_TEMPLATE_VALUES: usize = 16;
+
 /// The parts of `template`, or `None` for one this does not read: an
-/// unclosed or empty expression, or one with an operator, a modifier or
-/// more than one variable.
+/// unclosed or empty expression, one with an operator, a modifier or
+/// more than one variable, or more than [`MAX_TEMPLATE_VALUES`] of them.
 fn parts(template: &str) -> Option<Vec<Part<'_>>> {
     let mut parts = Vec::new();
     let mut rest = template;
@@ -55,6 +65,9 @@ fn parts(template: &str) -> Option<Vec<Part<'_>>> {
                     return None;
                 }
                 parts.push(Part::Value);
+                if parts.iter().filter(|p| **p == Part::Value).count() > MAX_TEMPLATE_VALUES {
+                    return None;
+                }
                 rest = &rest[close + 1..];
             }
             Some(open) => {
@@ -79,37 +92,81 @@ fn parts(template: &str) -> Option<Vec<Part<'_>>> {
     Some(parts)
 }
 
-/// Whether `value` is one simple string expansion could give and stays one
-/// value: unreserved characters and percent-encodings, at least one, whose
-/// decoding holds no `/` or `\` and is not `.` or `..`.
-fn one_value(value: &str) -> bool {
-    let bytes = value.as_bytes();
-    let mut decoded = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if b == b'%' {
-            let hex = |c: u8| (c as char).to_digit(16);
-            let (Some(high), Some(low)) = (
-                bytes.get(i + 1).copied().and_then(hex),
-                bytes.get(i + 2).copied().and_then(hex),
-            ) else {
-                return false;
-            };
-            decoded.push(u8::try_from(high * 16 + low).unwrap_or(0));
-            i += 3;
-        } else if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
-            decoded.push(b);
-            i += 1;
-        } else {
-            return false;
+/// The token of a value that begins at one byte of a URI.
+#[derive(Debug, Clone, Copy, Default)]
+struct Token {
+    /// Its length: 1 for an unreserved character (`ALPHA`, `DIGIT`, `-`,
+    /// `.`, `_`, `~`), 3 for a percent-encoding, 0 where no value's token
+    /// begins.
+    len: usize,
+    /// Whether it decodes to `.`.
+    dot: bool,
+    /// Whether it decodes to `/` or `\`, which no value holds.
+    splits: bool,
+}
+
+/// The token beginning at each byte of `uri`.
+fn tokens(uri: &[u8]) -> Vec<Token> {
+    let hex = |c: Option<&u8>| c.and_then(|c| (*c as char).to_digit(16));
+    (0..uri.len())
+        .map(|at| match uri[at] {
+            b'%' => match (hex(uri.get(at + 1)), hex(uri.get(at + 2))) {
+                (Some(high), Some(low)) => {
+                    let decoded = high * 16 + low;
+                    Token {
+                        len: 3,
+                        dot: decoded == u32::from(b'.'),
+                        splits: decoded == u32::from(b'/') || decoded == u32::from(b'\\'),
+                    }
+                }
+                _ => Token::default(),
+            },
+            b if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') => Token {
+                len: 1,
+                dot: b == b'.',
+                splits: false,
+            },
+            _ => Token::default(),
+        })
+        .collect()
+}
+
+/// Each byte of `uri` that `literal` begins at, places that overlap
+/// among them, found in one pass (Knuth, Morris and Pratt): the work is
+/// the URI's length and the literal's, not their product.
+fn places(literal: &[u8], uri: &[u8]) -> Vec<bool> {
+    let mut found = vec![false; uri.len() + 1];
+    if literal.is_empty() {
+        found.fill(true);
+        return found;
+    }
+    // For each prefix of the literal, the longest proper prefix of it that
+    // is also its suffix.
+    let mut border = vec![0; literal.len()];
+    let mut held = 0;
+    for at in 1..literal.len() {
+        while held > 0 && literal[at] != literal[held] {
+            held = border[held - 1];
+        }
+        if literal[at] == literal[held] {
+            held += 1;
+        }
+        border[at] = held;
+    }
+    let mut held = 0;
+    for (at, byte) in uri.iter().enumerate() {
+        while held > 0 && *byte != literal[held] {
+            held = border[held - 1];
+        }
+        if *byte == literal[held] {
+            held += 1;
+        }
+        if held == literal.len() {
+            found[at + 1 - held] = true;
+            held = border[held - 1];
         }
     }
-    !decoded.is_empty()
-        && !decoded.contains(&b'/')
-        && !decoded.contains(&b'\\')
-        && decoded != b"."
-        && decoded != b".."
+    found
 }
 
 /// Whether `uri` is one `template` names, as this module reads a template.
@@ -118,28 +175,80 @@ pub fn names(template: &str, uri: &str) -> bool {
     let Some(parts) = parts(template) else {
         return false;
     };
-    matches_from(&parts, uri)
+    matches(&parts, uri.as_bytes())
 }
 
-fn matches_from(parts: &[Part<'_>], uri: &str) -> bool {
-    match parts.split_first() {
-        None => uri.is_empty(),
-        Some((Part::Literal(text), rest)) => uri
-            .strip_prefix(text)
-            .is_some_and(|after| matches_from(rest, after)),
-        Some((Part::Value, rest)) => match rest.first() {
-            // The last part: the value is all that is left.
-            None => one_value(uri),
-            // The value runs to the next literal's first place that lets the
-            // rest match: a value holds no reserved character, so a literal
-            // that begins with one is found where the value ends.
-            Some(Part::Literal(next)) => uri
-                .match_indices(next)
-                .map(|(at, _)| at)
-                .any(|at| one_value(&uri[..at]) && matches_from(rest, &uri[at..])),
-            Some(Part::Value) => false,
-        },
+// What a value's tokens so far are, at a byte a value could reach.
+/// A value may begin here.
+const START: u8 = 1;
+/// One token, decoding to `.`, so far.
+const ONE_DOT: u8 = 2;
+/// Two tokens, each decoding to `.`, so far.
+const TWO_DOTS: u8 = 4;
+/// A whole value: one or more tokens, none `/` or `\`, not `.` or `..`.
+const WHOLE: u8 = 8;
+
+/// Whether `parts`, in order, cover the whole of `uri`.
+///
+/// One pass forward over the parts, carrying the set of bytes each could
+/// end at (the backtracking search this replaces tried every split of a URI
+/// among a template's values, and a template of a few values joined by one
+/// literal took hours over a URI of 2 KiB that did not match). A literal moves
+/// each byte it is found at past itself; a value moves each byte it may begin
+/// at along its tokens, one at a time, to every byte that ends a whole value.
+/// Tokens begin where the one before ends, so a value's tokens from two
+/// beginnings that reach one byte go on alike, and what each byte holds is a
+/// few flags. A literal's places are found in one pass too ([`places`]), so the
+/// work is at most the parts, no more than [`MAX_TEMPLATE_VALUES`] values and a
+/// literal after each, times the URI's bytes, with the template's own length.
+fn matches(parts: &[Part<'_>], uri: &[u8]) -> bool {
+    let tokens = tokens(uri);
+    let mut reach = vec![false; uri.len() + 1];
+    reach[0] = true;
+    let mut flags = vec![0u8; uri.len() + 1];
+    for part in parts {
+        let mut next = vec![false; uri.len() + 1];
+        match part {
+            Part::Literal(text) => {
+                let found = places(text.as_bytes(), uri);
+                for (at, reached) in reach.iter().enumerate() {
+                    if *reached && found[at] {
+                        next[at + text.len()] = true;
+                    }
+                }
+            }
+            Part::Value => {
+                for (flag, reached) in flags.iter_mut().zip(&reach) {
+                    *flag = if *reached { START } else { 0 };
+                }
+                for at in 0..uri.len() {
+                    let (held, token) = (flags[at], tokens[at]);
+                    if held == 0 || token.len == 0 || token.splits {
+                        continue;
+                    }
+                    let mut after = 0;
+                    if held & START != 0 {
+                        after |= if token.dot { ONE_DOT } else { WHOLE };
+                    }
+                    if held & ONE_DOT != 0 {
+                        after |= if token.dot { TWO_DOTS } else { WHOLE };
+                    }
+                    if held & (TWO_DOTS | WHOLE) != 0 {
+                        after |= WHOLE;
+                    }
+                    flags[at + token.len] |= after;
+                }
+                for (reached, flag) in next.iter_mut().zip(&flags) {
+                    *reached = flag & WHOLE != 0;
+                }
+            }
+        }
+        if !next.contains(&true) {
+            return false;
+        }
+        reach = next;
     }
+    reach[uri.len()]
 }
 
 #[cfg(test)]
@@ -199,5 +308,92 @@ mod tests {
         ] {
             assert!(!names(template, "file:///abc"), "{template}");
         }
+    }
+
+    // A value of dots other than `.` and `..` is one value, and a literal is
+    // found wherever it falls, two places of it overlapping or not.
+    #[test]
+    fn a_value_ends_wherever_the_literal_after_it_lets_the_rest_match() {
+        let notes = "file:///notes/{name}";
+        for name in ["...", ".a", "a..", "%2e%2e%2e", "%41"] {
+            assert!(names(notes, &format!("file:///notes/{name}")), "{name}");
+        }
+        assert!(names("x://{v}aa", "x://baaa"));
+        assert!(names("x://{a}-{b}/end", "x://a-b-c/end"));
+        assert!(names("x://{a}.{b}", "x://x..y"));
+        assert!(!names("x://{a}-{b}/end", "x://a-b-c/end/"));
+        assert!(!names("x://{a}-{b}/end", "x://-/end"));
+    }
+
+    // Provisional: a template of more values than the bound names no URI,
+    // failing closed, and one at the bound does.
+    #[test]
+    fn a_template_of_more_values_than_the_bound_names_nothing() {
+        let template = |n: usize| {
+            let values: Vec<String> = (0..n).map(|i| format!("{{v{i}}}")).collect();
+            format!("x://{}", values.join("/"))
+        };
+        let uri = |n: usize| format!("x://{}", vec!["a"; n].join("/"));
+        assert!(names(&template(16), &uri(16)));
+        assert!(!names(&template(17), &uri(17)));
+    }
+
+    // Overlapping places of a literal are each found, in one pass.
+    #[test]
+    fn a_literal_is_found_at_every_place_it_begins() {
+        let found = |literal: &str, uri: &str| -> Vec<usize> {
+            super::places(literal.as_bytes(), uri.as_bytes())
+                .iter()
+                .enumerate()
+                .filter_map(|(at, found)| found.then_some(at))
+                .collect()
+        };
+        assert_eq!(found("aa", "aaaa"), [0, 1, 2]);
+        assert_eq!(found("aba", "ababa"), [0, 2]);
+        assert_eq!(found("abc", "ababc"), [2]);
+        assert_eq!(found("x", "abc"), Vec::<usize>::new());
+    }
+
+    // A template is a server's, and a URI is the model's, so neither may make a
+    // match take longer than one pass over the URI per part. Many values joined
+    // by one literal, against a URI of 2 KiB (`MAX_RESOURCE_URI_BYTES`) of that
+    // literal's places with no match, tried every split before, and took hours;
+    // the match runs on a thread, so a failure is a timeout, not a hung test.
+    #[test]
+    fn a_hostile_template_and_uri_are_matched_in_one_pass_not_by_trying_every_split() {
+        let values: Vec<String> = (0..16).map(|i| format!("{{v{i}}}")).collect();
+        let cases = [
+            (
+                format!("x://{}/end", values[..6].join("-")),
+                format!("x://{}", "a-".repeat(1_022)),
+            ),
+            (
+                format!("x://{}/end", values.join("-")),
+                format!("x://{}a", "a-".repeat(1_021)),
+            ),
+            (
+                format!("x://{{a}}{}{{b}}/end", "-a".repeat(500)),
+                format!("x://{}", "a-".repeat(1_022)),
+            ),
+            (
+                format!("x://{}.md", values[..8].join(".")),
+                format!("x://{}", "a.".repeat(1_022)),
+            ),
+        ];
+        let (done, finished) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let named: Vec<bool> = cases
+                .iter()
+                .map(|(template, uri)| {
+                    assert!(uri.len() <= 2_048);
+                    names(template, uri)
+                })
+                .collect();
+            done.send(named).unwrap();
+        });
+        let named = finished
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("four matches over 2 KiB finish in well under ten seconds");
+        assert_eq!(named, [false; 4]);
     }
 }

@@ -920,6 +920,98 @@ impl ProcessSupervisor {
         HeldHandle { supervisor: self }
     }
 
+    /// End each process `owner` started that still runs holding network
+    /// `task_id`'s private-data taint did not answer
+    /// ([`crate::taint::network_before_taint`]), called once the task is
+    /// tainted or its result about to taint it, before anything of what
+    /// tainted it reaches the agent or its code. Each one's own grants are
+    /// revoked first, saying why, as a disabled server's are, then it is ended
+    /// at once and its end recorded `CANCELLED`, its output kept. One whose
+    /// grants cannot be read is ended, failing closed. Returns those ended,
+    /// which starting again asks about on the taint's account.
+    pub async fn end_networks_before_taint(
+        &self,
+        task_id: oath_core::ids::TaskId,
+        owner: oath_core::ids::AgentId,
+    ) -> Vec<ProcessId> {
+        let database = self.writer.database();
+        let mut ended = Vec::new();
+        for (process_id, session_id) in self.held.running_of(owner) {
+            let before = crate::taint::network_before_taint(database, task_id, process_id)
+                .unwrap_or_else(|error| {
+                    tracing::warn!(%error, %process_id, "a process's grants could not be read");
+                    true
+                });
+            if !before {
+                continue;
+            }
+            self.revoke_for_taint(task_id, session_id, process_id);
+            // Ended by the host, never asked to end first, so a command
+            // that exits on its signal is not recorded as its own exit.
+            if self.held.end(process_id, owner).await.is_ok() {
+                ended.push(process_id);
+            }
+        }
+        ended
+    }
+
+    /// Revoke `process_id`'s own grants still active, each saying that
+    /// `task_id`'s taint ended them, in one commit; one that cannot be
+    /// committed is logged, the process's end invalidating them in its own.
+    fn revoke_for_taint(
+        &self,
+        task_id: oath_core::ids::TaskId,
+        session_id: oath_core::ids::SessionId,
+        process_id: ProcessId,
+    ) {
+        let active = self.writer.database().reader().and_then(|reader| {
+            oath_store::repository::grant::list_active_for_subject(
+                &reader,
+                oath_core::capability::GrantSubject::Process(process_id),
+            )
+        });
+        let active = match active {
+            Ok(active) => active,
+            Err(error) => {
+                tracing::warn!(%error, %process_id, "a process's grants could not be read");
+                return;
+            }
+        };
+        let now = self.clock.now();
+        let batch: Vec<_> = active
+            .into_iter()
+            .map(|grant| {
+                (
+                    NewEvent::builder(
+                        StreamRef::capability(grant.id),
+                        now,
+                        DomainEvent::CapabilityGrantRevoked(
+                            oath_core::event::CapabilityGrantRevoked {
+                                grant_id: grant.id,
+                                reason: format!(
+                                    "task {task_id} read private data after process \
+                                     {process_id} was granted its network, and a grant from \
+                                     before the taint answers nothing"
+                                ),
+                            },
+                        ),
+                    )
+                    .principal(grant.principal_id)
+                    .session(session_id)
+                    .task(task_id)
+                    .build(),
+                    vec![StateMutation::RevokeCapabilityGrant { grant_id: grant.id }],
+                )
+            })
+            .collect();
+        if batch.is_empty() {
+            return;
+        }
+        if let Err(error) = self.writer.commit_all(batch) {
+            tracing::warn!(%error, %process_id, "a tainted task's process's grants could not be revoked");
+        }
+    }
+
     /// Hear of each held process's end from now on, each told once its
     /// `process.ended` has committed: how the runtime learns that a turn
     /// waiting on one may go on. An end is in the store whether or not anything

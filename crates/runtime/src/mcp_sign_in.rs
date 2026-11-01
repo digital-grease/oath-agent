@@ -456,6 +456,30 @@ enum ClientPlan {
     Register,
 }
 
+/// Forget the client the host registered for `name`'s session, which its
+/// authorization server refused as `invalid_client`: the record is kept,
+/// signed out, and the next sign-in registers a client again rather than
+/// offering one the server no longer knows (RFC 7591). A client the person
+/// configured is theirs, and kept. The caller holds the session's lock. Only
+/// `client_id`'s, and only while the session is signed out: a sign-in since
+/// registered another, or still holds tokens, whose renewal is what tells.
+fn drop_registration(
+    sessions: &McpSessions,
+    name: &str,
+    client_id: &str,
+) -> Result<(), StoreError> {
+    let Some(mut record) = sessions.store.read::<McpSessionRecord>(name)? else {
+        return Ok(());
+    };
+    if !record.client_registered || record.client_id != client_id || record.tokens.is_some() {
+        return Ok(());
+    }
+    record.client_registered = false;
+    record.client_id = String::new();
+    record.client_method = ClientMethod::None;
+    sessions.store.write_record(&record)
+}
+
 /// Sign `target` in: discover its authorization server, have a client,
 /// show the person `present`'s consent, hand the authorization URL to
 /// `open`, wait for the browser to come back, and keep the session once
@@ -569,6 +593,7 @@ pub async fn sign_in(
         .map_err(McpSignInError::Listener)?
         .port();
     let attempt = Attempt::loopback(port, CALLBACK_PATH)?;
+    let reused = matches!(plan, ClientPlan::Reuse { .. });
     let (client_id, method, secret, registered) = match plan {
         ClientPlan::Configured(id) => (id, RegisteredMethod::None, None, false),
         ClientPlan::Reuse {
@@ -595,12 +620,15 @@ pub async fn sign_in(
         target.scopes.clone()
     } else if !request.challenge_scopes.is_empty() {
         request.challenge_scopes.clone()
-    } else if let Some(asked) = previous
-        .as_ref()
-        .filter(|record| !record.asked_scopes.is_empty())
-    {
+    } else if let Some(asked) = previous.as_ref().filter(|record| {
+        !record.asked_scopes.is_empty()
+            && record.resource == resource
+            && record.issuer == server.issuer
+    }) {
         // The scopes its server last asked for, which a waiting call needs,
-        // whether the person signs in at the terminal or from a client.
+        // whether the person signs in at the terminal or from a client; a
+        // record kept for another URL or issuer is not used, so no server is
+        // asked another's scopes.
         asked.asked_scopes.clone()
     } else {
         protected
@@ -631,9 +659,25 @@ pub async fn sign_in(
     .map_err(McpSignInError::Listener)?;
     drop(listener);
     let code = attempt.accept(&callback)?;
-    let (tokens, _): (oauth::Tokens, Standard) = attempt
+    let (tokens, _): (oauth::Tokens, Standard) = match attempt
         .exchange(transport, &shared_server, &client, &code, Some(&resource))
-        .await?;
+        .await
+    {
+        Ok(exchanged) => exchanged,
+        Err(error) => {
+            // A kept registration the server no longer knows is not offered
+            // again: the next sign-in registers.
+            if reused
+                && matches!(&error, SignInError::Issuer { code: Some(code), .. }
+                    if code == "invalid_client")
+                && let Ok(lock) = shared::hold(&sessions.store, &name).await
+            {
+                let _ = drop_registration(sessions, &name, &client_id);
+                drop(lock);
+            }
+            return Err(error.into());
+        }
+    };
     // An ID token is checked only where `openid` was asked, against this
     // attempt's nonce.
     if let (Some(id_token), Some(nonce)) = (&tokens.id_token, attempt.nonce_for(&asked)) {
@@ -850,7 +894,9 @@ pub struct Wanted {
 }
 
 /// What a sign-in of `target` started now would ask (order for the scopes,
-/// before the metadata is read). A record that cannot be read is taken as none.
+/// before the metadata is read). A record that cannot be read is taken as none,
+/// and so is one kept for another URL, or for another issuer than the binding
+/// names, as [`sign_in`] takes it.
 #[must_use]
 pub fn wanted(sessions: &McpSessions, target: &McpTarget) -> Wanted {
     let record = sessions
@@ -861,7 +907,7 @@ pub fn wanted(sessions: &McpSessions, target: &McpTarget) -> Wanted {
         .filter(|record| {
             target
                 .resource()
-                .is_ok_and(|resource| record.resource == resource)
+                .is_ok_and(|resource| record.matches(&resource, target.issuer.as_deref(), None))
         });
     Wanted {
         issuer: target
@@ -1123,9 +1169,15 @@ impl McpSession {
                 )));
             }
             Err(ended) => {
-                // Spent, refused, or a client the server no longer knows:
-                // forgotten here, so nothing tries it again.
+                // Spent or refused: its tokens forgotten here, so nothing
+                // tries them again. A client the server no longer knows
+                // goes with them where the host registered it, so the next
+                // sign-in registers again rather than offering it; the lock is
+                // still held.
                 let _ = self.sessions.store.sign_out::<McpSessionRecord>(&name);
+                if matches!(ended, RefreshError::InvalidClient) {
+                    let _ = drop_registration(&self.sessions, &name, &record.client_id);
+                }
                 return Err(self.needs(
                     SignInReason::RenewalFailed,
                     &format!("its session could not be renewed ({ended})"),

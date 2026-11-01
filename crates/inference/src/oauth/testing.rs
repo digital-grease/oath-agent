@@ -105,6 +105,19 @@ pub struct Knobs {
     /// the resource `tracker://changelog` and the prompt `triage`, each
     /// answering with text naming it.
     pub resources_and_prompts: bool,
+    /// A gate each `tools/call` waits at before it is answered, so a test
+    /// acts while a call is in flight.
+    pub call_gate: Option<Arc<CallGate>>,
+}
+
+/// A gate a `tools/call` waits at: it says it has arrived, then waits to be
+/// let through, once for each call.
+#[derive(Debug, Default)]
+pub struct CallGate {
+    /// Told as each call arrives.
+    pub arrived: tokio::sync::Notify,
+    /// Waited on by each call before it is answered.
+    pub release: tokio::sync::Notify,
 }
 
 impl Default for Knobs {
@@ -125,6 +138,7 @@ impl Default for Knobs {
             token_prefix: String::new(),
             client_secret: false,
             resources_and_prompts: false,
+            call_gate: None,
         }
     }
 }
@@ -150,6 +164,9 @@ struct Grants {
     issued: u64,
     /// How many authorization codes it minted.
     minted_codes: u64,
+    /// The clients it registered and then forgot: the token endpoint
+    /// refuses each as `invalid_client`.
+    forgotten: BTreeSet<String>,
 }
 
 #[derive(Debug, Default)]
@@ -195,6 +212,16 @@ impl FakeMcpAuth {
     /// Change how it answers.
     pub fn set(&self, change: impl FnOnce(&mut Knobs)) {
         change(&mut lock(&self.knobs));
+    }
+
+    /// Forget every client it registered, as a server that deletes its
+    /// dynamically registered clients does: the token endpoint refuses each
+    /// as `invalid_client` from now on, and a registration made later is
+    /// known.
+    pub fn forget_clients(&self) {
+        let mut grants = lock(&self.grants);
+        let known: Vec<String> = grants.clients.keys().cloned().collect();
+        grants.forgotten.extend(known);
     }
 
     /// The resource's URL, its MCP endpoint: `http://127.0.0.1:<port>/mcp`.
@@ -324,6 +351,14 @@ impl FakeMcpAuth {
             body: String::from_utf8_lossy(&body).into_owned(),
         };
         lock(&self.seen).push(seen.clone());
+        let gate = lock(&self.knobs).call_gate.clone();
+        if let Some(gate) = gate
+            && role == Role::Resource
+            && seen.body.contains("\"tools/call\"")
+        {
+            gate.arrived.notify_one();
+            gate.release.notified().await;
+        }
         let reply = match role {
             Role::Resource => self.resource_answer(&seen),
             Role::Issuer => self.issuer_answer(&seen),
@@ -554,6 +589,12 @@ impl FakeMcpAuth {
                     && form.get("client_secret") != Some(secret)
                 {
                     return error("invalid_client");
+                }
+                if form
+                    .get("client_id")
+                    .is_some_and(|client| grants.forgotten.contains(client))
+                {
+                    return json(401, &serde_json::json!({"error": "invalid_client"}));
                 }
                 match form.get("grant_type").map(String::as_str) {
                     Some("authorization_code") => {

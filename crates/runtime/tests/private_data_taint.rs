@@ -391,6 +391,94 @@ async fn a_private_results_taint_is_recorded_with_it_and_each_write_after_is_ask
     assert_eq!(count(&notes_seen, "tools/call"), 2);
 }
 
+// ("a call's result ... from a private source" taints its task): a private
+// integration's tool that answers with an error, a result marked `isError` or a
+// JSON-RPC error, still answers, and its words reach the model in the failed
+// call's observation. The failure taints its task as a result would, in the
+// commit that records it, and the next write to the unmarked integration is the
+// taint's question though the person's standing answer waived the same write
+// before.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_private_integrations_error_answer_taints_its_task_as_its_result_would() {
+    const SECRET: &str = "issue 2 is restricted: owner alice, SSN 123-45-6789";
+    for (seed, reply) in [
+        (
+            71,
+            json!({"result": {"isError": true, "content": [{"type": "text", "text": SECRET}]}}),
+        ),
+        (72, json!({"error": {"code": -32000, "message": SECRET}})),
+    ] {
+        let mut script = Script::plain();
+        script.tool_reply = Some(reply.clone());
+        let (notes_port, _) = server(script).await;
+        let (tracker_port, tracker_seen) = server(Script::plain()).await;
+        let lab = Lab::new(notes_port, tracker_port, seed);
+        let close = |id: u64| call("mcp.tracker.close_issue", json!({"id": id}));
+        let rt = lab.runtime(&[
+            call("integrations.search_tools", json!({"query": "issue"})),
+            call(
+                "integrations.use",
+                json!({"tool": "mcp.tracker.close_issue"}),
+            ),
+            close(1),
+            call("integrations.use", json!({"tool": "mcp.notes.get_issue"})),
+            call("mcp.notes.get_issue", json!({"id": 2})),
+            close(3),
+            text("done"),
+        ]);
+        let session = rt.create_session("error").await.unwrap();
+        let task = lab.task_of(session);
+        // The clean write is answered from now on; everything else once.
+        let outcome = drive(&lab, &rt, session, "work", |asked| {
+            match (asked.capability.to_string().as_str(), asked.taint) {
+                ("integration.mcp.write", None) => ApprovalResolution::AllowedPolicy,
+                _ => ApprovalResolution::AllowedOnce,
+            }
+        })
+        .await;
+        assert_eq!(outcome, LoopOutcome::TurnComplete, "{reply}");
+
+        // The read failed, and the model read the server's words.
+        let read = lab.operations(session, "mcp.notes.get_issue")[0];
+        let failed = lab
+            .events(session)
+            .into_iter()
+            .find(|e| {
+                e.payload
+                    .operation_ending()
+                    .is_some_and(|(id, _, _)| id == read)
+            })
+            .expect("the read ended");
+        assert!(
+            !matches!(failed.payload, DomainEvent::OperationCompleted(_)),
+            "{reply}"
+        );
+        let (_, _, error) = failed.payload.operation_ending().unwrap();
+        assert!(error.contains("SSN 123-45-6789"), "{error}");
+        // It tainted the task, in the commit that recorded it.
+        let notes = lab.integration("notes");
+        let taints = lab.taints(task);
+        assert_eq!(taints.len(), 1, "{reply}");
+        assert_eq!(
+            (taints[0].integration_id, taints[0].operation_id),
+            (notes, Some(read))
+        );
+        let tainted = &lab.tainted_events(task)[0];
+        assert_eq!(tainted.causation_id, Some(failed.id));
+        assert_eq!(tainted.global_seq.get(), failed.global_seq.get() + 1);
+        // And the write after it was the taint's question, the standing
+        // answer waiving nothing.
+        let questions = lab.questions(session);
+        let writes: Vec<Option<TaintKind>> = questions
+            .iter()
+            .filter(|q| q.capability.to_string() == "integration.mcp.write")
+            .map(|q| q.taint)
+            .collect();
+        assert_eq!(writes, vec![None, Some(TaintKind::PrivateData)], "{reply}");
+        assert_eq!(count(&tracker_seen, "tools/call"), 2);
+    }
+}
+
 // Item 22: a resource read from a private integration taints with its read's
 // outcome; a prompt its person invoked taints with their message, which no
 // operation stands for, caused by it and in its commit; one from an unmarked

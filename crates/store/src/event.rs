@@ -1023,6 +1023,63 @@ impl EventWriter {
         Ok(envelopes)
     }
 
+    /// Decide what to commit inside the write transaction, and commit it
+    /// there: `decide` reads through the transaction's connection, and may
+    /// look outside the store too, and returns its answer with the events
+    /// to append, none for a decision that changes nothing. Nothing else is
+    /// committed between what `decide` reads and what it commits, so a
+    /// record that says "nothing had happened when this was read" is true
+    /// at its own position in the ledger, and whatever happens next comes
+    /// after it.
+    ///
+    /// For a decision about something outside the store that the ledger's
+    /// own records can change, as whether an agent could have written an
+    /// instruction file the host reads and then accepts. It holds the writer
+    /// for as long as `decide` runs, so `decide` does little: never a network
+    /// call, never a wait on another commit, and never a commit of its own,
+    /// which would wait on itself.
+    ///
+    /// # Errors
+    ///
+    /// Whatever `decide` returns, and then nothing is committed; otherwise
+    /// as [`Self::commit_all`].
+    pub fn commit_deciding<T, E>(
+        &self,
+        decide: impl FnOnce(&Connection) -> Result<(T, Vec<(NewEvent, Vec<StateMutation>)>), E>,
+    ) -> Result<(T, Vec<EventEnvelope>), E>
+    where
+        E: From<StoreError>,
+    {
+        let mut connection = self.db.writer();
+        // IMMEDIATE, as `commit_all`'s: the write lock is taken before
+        // `decide` reads, so what it reads is what the commit follows.
+        let tx = connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(StoreError::from)?;
+        let (answer, batch) = decide(&tx)?;
+        if batch.is_empty() {
+            drop(tx);
+            return Ok((answer, Vec::new()));
+        }
+        let recorded_at = self.clock.now();
+        let mut envelopes = Vec::with_capacity(batch.len());
+        for (event, mutations) in batch {
+            envelopes.push(self.append(&tx, event, &mutations, recorded_at)?);
+        }
+        oath_core::failpoint!(
+            "store.commit",
+            |injected: oath_core::failpoint::Injected| {
+                E::from(StoreError::Sqlite(injected_sqlite(injected)))
+            }
+        );
+        tx.commit().map_err(StoreError::from)?;
+        drop(connection);
+        for envelope in &envelopes {
+            let _ = self.bus.send(Arc::new(envelope.clone()));
+        }
+        Ok((answer, envelopes))
+    }
+
     /// Delete a session and everything it holds, as `by`: the one removal
     /// of history this writer makes. See [`crate::deletion`] for what goes and
     /// what is kept.

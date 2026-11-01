@@ -139,24 +139,6 @@ pub fn reached_by(tool: &str, arguments: &serde_json::Value) -> Vec<String> {
     paths.iter().filter_map(|path| normalize(path)).collect()
 }
 
-/// The paths a patch with `arguments` writes, normalized: its path and each
-/// rename's target. `None` when one of them cannot be normalized, so a
-/// caller that asks whether a patch wrote a file fails closed.
-#[must_use]
-pub fn written_by_patch(arguments: &serde_json::Value) -> Option<Vec<String>> {
-    let mut written = Vec::new();
-    let path = arguments.get("path")?.as_str()?;
-    written.push(normalize(path)?);
-    if let Some(operations) = arguments.get("operations").and_then(|o| o.as_array()) {
-        for operation in operations {
-            if let Some(to) = operation.get("to") {
-                written.push(normalize(to.as_str()?)?);
-            }
-        }
-    }
-    Some(written)
-}
-
 /// Every directory whose instruction files apply when `reached` were
 /// reached: the folder's root, the empty path, first, then each directory
 /// between the root and each path reached, the path itself included since

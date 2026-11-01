@@ -7,7 +7,8 @@
 //! is over, so a host that restarted finds what a running one would:
 //!
 //! - **signed in**, when the integration's `integration.signed_in` has
-//!   committed since the turn began to wait, from the terminal or a client;
+//!   committed since its call was held ([`wait_of`]), from the terminal or
+//!   a client;
 //!   the held call is then prepared again and sent once, or held again if
 //!   its server still needs a sign-in;
 //! - **declined**, when the person declines: each call held for that
@@ -25,7 +26,8 @@
 //! integration, its authorization server where it is known, the scopes a
 //! sign-in would ask for, and the waiting call's tool.
 
-use oath_core::event::{DomainEvent, EventEnvelope, EventType, NewEvent, StreamRef};
+use oath_core::capability::{ApprovalResolution, ApprovalStatus};
+use oath_core::event::{DomainEvent, EventEnvelope, EventType, GlobalSeq, NewEvent, StreamRef};
 use oath_core::ids::{AgentId, EventId, ExtensionId, OperationId, PrincipalId, SessionId, TurnId};
 use oath_core::operation::OperationStatus;
 use oath_core::session::{SessionStatus, Turn, TurnStatus};
@@ -52,6 +54,9 @@ pub(crate) struct HeldSignInCall {
     pub(crate) integration_id: ExtensionId,
     /// When the model asked for it.
     pub(crate) requested_at: Timestamp,
+    /// Its request's place in the ledger: its need for a sign-in was found
+    /// after it.
+    pub(crate) requested_seq: GlobalSeq,
 }
 
 /// A turn's wait on a sign-in, read from the store.
@@ -108,9 +113,12 @@ type EventsOf<'a> = &'a dyn Fn(&Turn) -> RuntimeResult<Vec<EventEnvelope>>;
 /// The calls `turn` holds for a sign-in, read from `events`: when its last
 /// `turn.waiting` names an integration, each call of the turn still
 /// `REQUESTED` that is neither a join nor a process wait nor held for an
-/// approval that wait names. Each is the integration its tool is of; one
-/// whose tool no longer resolves is counted as the wait's, so it is never
-/// stranded. None when the turn waits on no sign-in.
+/// approval that wait names, and that was authorized before it was held:
+/// one asked of no one, or whose latest answer allowed it. A call denied,
+/// or whose question was never answered, was never authorized, so it was
+/// never held for a sign-in, and its own answer decides it. Each is the
+/// integration its tool is of; one whose tool no longer resolves is counted as
+/// the wait's, so it is never stranded. None when the turn waits on no sign-in.
 pub(crate) fn held_calls(
     db: &Database,
     turn: &Turn,
@@ -140,6 +148,21 @@ pub(crate) fn held_calls(
         {
             continue;
         }
+        // Held only after its authorization and any approval: one whose latest
+        // question was denied, or never answered, never reached the hold.
+        let authorized = approvals
+            .iter()
+            .filter(|a| a.operation_id == Some(requested.operation_id))
+            .max_by_key(|a| a.created_at)
+            .is_none_or(|latest| {
+                latest.status == ApprovalStatus::Resolved
+                    && latest
+                        .resolution
+                        .is_some_and(|resolution| resolution != ApprovalResolution::Denied)
+            });
+        if !authorized {
+            continue;
+        }
         let still_requested = operation_repo::get(&reader, requested.operation_id)?
             .is_some_and(|op| op.status == OperationStatus::Requested);
         if !still_requested {
@@ -153,6 +176,7 @@ pub(crate) fn held_calls(
             arguments: requested.arguments.clone(),
             integration_id,
             requested_at: event.occurred_at,
+            requested_seq: event.global_seq,
         });
     }
     Ok(held)
@@ -160,8 +184,18 @@ pub(crate) fn held_calls(
 
 /// `turn`'s wait on a sign-in, if its last `turn.waiting` names one, and
 /// whether it is over: an `integration.signed_in` of that integration
-/// committed after the wait, or no call of the turn still held for it, a
-/// person having declined.
+/// committed after its need was found, or no call of the turn still held
+/// for it, a person having declined.
+///
+/// The need is found as the call is prepared, and `turn.waiting` commits
+/// only once the response's other calls have run; a sign-in that commits
+/// between the two would otherwise be before the wait and never wake it. So a
+/// sign-in counts from the earliest held call's request, or from the turn's
+/// last resumption, where the held calls were prepared again, if that is later:
+/// one that came before either did not answer the need this wait is for, so a
+/// wait is never woken twice by one sign-in. A sign-in after the request and
+/// before the need, its person since signed out, wakes the turn once, and the
+/// call is held again.
 pub(crate) fn wait_of(
     db: &Database,
     store: &SqliteEventStore,
@@ -182,10 +216,35 @@ pub(crate) fn wait_of(
     let Some(integration_id) = integration_id else {
         return Ok(None);
     };
+    let held = held_calls(db, turn, events)?;
+    let still_held = held
+        .iter()
+        .any(|call| call.integration_id == integration_id);
+    // The latest the need could have been found before: the turn's last
+    // resumption before its wait, or the earliest held call's request.
+    let resumed = events
+        .iter()
+        .filter(|event| event.global_seq < waited_at)
+        .rev()
+        .find_map(|event| match &event.payload {
+            DomainEvent::TurnResumed(resumed) if resumed.turn_id == turn.id => {
+                Some(event.global_seq)
+            }
+            _ => None,
+        });
+    let requested = held
+        .iter()
+        .filter(|call| call.integration_id == integration_id)
+        .map(|call| call.requested_seq)
+        .min();
+    let since = match (resumed, requested) {
+        (Some(resumed), Some(requested)) => resumed.max(requested),
+        (one, other) => one.or(other).unwrap_or(waited_at),
+    };
     let signed_in = store
         .read(&oath_store::EventQuery {
             stream: Some(StreamRef::extension(integration_id)),
-            after_global_seq: Some(waited_at),
+            after_global_seq: Some(since),
             event_type: Some(
                 EventType::new("integration.signed_in")
                     .expect("a built-in event type name is valid"),
@@ -195,9 +254,6 @@ pub(crate) fn wait_of(
         })?
         .first()
         .map(|event| event.id);
-    let still_held = held_calls(db, turn, events)?
-        .iter()
-        .any(|call| call.integration_id == integration_id);
     Ok(Some(SignInWait {
         integration_id,
         over: signed_in.is_some() || !still_held,

@@ -449,6 +449,21 @@ pub trait ProcessCapability: Send + Sync + std::fmt::Debug {
         mark: &mut dyn DispatchMark,
     ) -> CapabilityResult<ControlOutcome>;
 
+    /// End each process `owner` started that still runs holding network
+    /// `task_id`'s private-data taint did not answer, its own grants
+    /// revoked first, and return those ended
+    /// ([`crate::supervisor::ProcessSupervisor::end_networks_before_taint`]):
+    /// the host's own act once the task is tainted, under no agent's authority.
+    ///
+    /// Required, with no default: an implementation that holds processes
+    /// says how it ends them, rather than leave a network a taint should
+    /// have ended in force.
+    async fn end_networks_before_taint(
+        &self,
+        task_id: oath_core::ids::TaskId,
+        owner: oath_core::ids::AgentId,
+    ) -> Vec<oath_core::ids::ProcessId>;
+
     /// Whether any of `process_ids`, each the caller's, has ended, under an
     /// authorization for [`ProcessControl::Wait`]: whether a `process.wait`
     /// answers at once or its turn waits durably for one to end. Reads only, so
@@ -1068,6 +1083,16 @@ impl ProcessCapability for LocalProcess {
                 ))
             }
         }
+    }
+
+    async fn end_networks_before_taint(
+        &self,
+        task_id: oath_core::ids::TaskId,
+        owner: oath_core::ids::AgentId,
+    ) -> Vec<oath_core::ids::ProcessId> {
+        self.supervisor
+            .end_networks_before_taint(task_id, owner)
+            .await
     }
 
     fn any_ended(

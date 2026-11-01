@@ -195,6 +195,47 @@ fn an_attempt_is_general_over_its_server_client_scopes_resource_and_callback_pat
     assert!(!q.contains_key("scope") && !q.contains_key("resource"));
 }
 
+// RFC 6749: an authorization endpoint a remote server's metadata names with a
+// query of its own keeps it, the request's parameters added after it with `&`,
+// never a second `?` that would fold the client into the endpoint's last value.
+#[test]
+fn an_authorization_endpoints_own_query_is_kept_and_the_request_added_after_it() {
+    let attempt = Attempt::loopback(40123, "/callback").unwrap();
+    for (endpoint, kept) in [
+        (
+            "https://login.example/tenant/authorize?p=b2c_1_signin",
+            "p=b2c_1_signin&",
+        ),
+        (
+            "https://login.example/tenant/authorize?p=b2c_1_signin&",
+            "p=b2c_1_signin&",
+        ),
+        ("https://login.example/tenant/authorize?", ""),
+    ] {
+        let server = AuthorizationServer {
+            authorization_endpoint: endpoint.to_owned(),
+            ..server()
+        };
+        let url = attempt.authorization_url(&server, &request(&["files.read"], None));
+        let url = url.expose_to_send();
+        assert_eq!(url.matches('?').count(), 1, "{url}");
+        let (at, query) = url.split_once('?').unwrap();
+        assert_eq!(at, "https://login.example/tenant/authorize");
+        assert!(query.starts_with(&format!("{kept}client_id=")), "{url}");
+        let q = pairs(query);
+        assert_eq!(q["client_id"], "client-123");
+        if !kept.is_empty() {
+            assert_eq!(q["p"], "b2c_1_signin");
+        }
+    }
+    // One with no query of its own is asked as before.
+    let url = attempt.authorization_url(&server(), &request(&[], None));
+    assert!(
+        url.expose_to_send()
+            .starts_with("https://login.example/oauth2/authorize?client_id=")
+    );
+}
+
 // `nonce` and the ID token's check only when `openid` is among the scopes.
 #[test]
 fn an_attempt_sends_a_nonce_only_when_it_asks_for_openid() {

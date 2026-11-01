@@ -2438,6 +2438,7 @@ mod tests {
             operation_id: oath_core::ids::OperationId::generate(),
             tool: "mcp.tracker.get_issue".into(),
             agent_id: AgentId::generate(),
+            turn_id: TurnId::generate(),
             requested_at: Timestamp::UNIX_EPOCH,
         };
         let json = serde_json::to_value(&pending).unwrap();
@@ -2454,6 +2455,7 @@ mod tests {
                 "requested_at",
                 "scopes",
                 "tool",
+                "turn_id",
                 "url"
             ]
         );
@@ -2970,6 +2972,10 @@ pub struct PendingSignIn {
     pub tool: String,
     /// The agent whose call it is: the root's or a child's.
     pub agent_id: AgentId,
+    /// The turn that waits: what a client that learned of the wait from a
+    /// snapshot, and not from its `turn.waiting`, withdraws its question
+    /// by when that turn goes on or ends.
+    pub turn_id: TurnId,
     /// When the call was asked for.
     pub requested_at: Timestamp,
 }

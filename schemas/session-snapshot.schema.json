@@ -1345,6 +1345,10 @@
           "description": "The agent whose call it is: the root's or a child's.",
           "$ref": "#/$defs/AgentId"
         },
+        "turn_id": {
+          "description": "The turn that waits: what a client that learned of the wait from a snapshot,\nand not from its `turn.waiting`, withdraws its question by when that turn\ngoes on or ends.",
+          "$ref": "#/$defs/TurnId"
+        },
         "requested_at": {
           "description": "When the call was asked for.",
           "$ref": "#/$defs/Timestamp"
@@ -1356,6 +1360,7 @@
         "operation_id",
         "tool",
         "agent_id",
+        "turn_id",
         "requested_at"
       ]
     },

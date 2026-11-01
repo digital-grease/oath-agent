@@ -343,7 +343,8 @@ impl Kernel {
             control,
             // A kernel's holds nothing; a skill's runner's result and
             // failure are scrubbed by the skill manager, which holds the
-            // same.
+            // same, and refuses a host call whose arguments carry what it
+            // holds.
             scrubber: _,
         } = channelled;
         let mut reader = FrameReader::new(stdout);

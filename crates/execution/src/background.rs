@@ -316,6 +316,18 @@ impl HeldProcesses {
         self.endings.subscribe()
     }
 
+    /// The processes `owner` started that this host holds and that still
+    /// run, each with its session.
+    pub(crate) fn running_of(&self, owner: AgentId) -> Vec<(ProcessId, SessionId)> {
+        let mut running: Vec<(ProcessId, SessionId)> = lock(&self.held)
+            .iter()
+            .filter(|(_, h)| h.owner == owner && h.ending().is_none())
+            .map(|(process_id, h)| (*process_id, h.session))
+            .collect();
+        running.sort_unstable();
+        running
+    }
+
     /// How many of `session`'s processes are running.
     pub(crate) fn running_in(&self, session: SessionId) -> usize {
         lock(&self.held)
@@ -545,6 +557,23 @@ impl HeldProcesses {
             if !gone {
                 held.request_stop();
             }
+            let mut ended = held.ended.clone();
+            let _ = ended.wait_for(Option::is_some).await;
+        }
+        Ok(held.report(process_id))
+    }
+
+    /// End the sandbox at once, without first asking the command to end,
+    /// and report once its end is recorded: an end the host decided, never
+    /// one a command's own exit could be taken for.
+    pub(crate) async fn end(
+        &self,
+        process_id: ProcessId,
+        owner: AgentId,
+    ) -> Result<Report, HeldError> {
+        let held = self.get(process_id, owner)?;
+        if held.ending().is_none() {
+            held.request_stop();
             let mut ended = held.ended.clone();
             let _ = ended.wait_for(Option::is_some).await;
         }

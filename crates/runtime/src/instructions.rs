@@ -30,9 +30,13 @@
 //! since its last acceptance, and otherwise recorded as changed and not
 //! followed until a person accepts its digest
 //! (`workspace.instruction.changed`). "Could have written" is a root agent's
-//! `patch` naming the path, a published change set holding it, a process that
-//! ran with the folder writable, or a session deleted since, whose records are
-//! gone with it.
+//! `patch`, a published change set holding the path, a process that ran with
+//! the folder writable, or a session deleted since, whose records are gone with
+//! it, each in the folder or in any folder that holds it or that it holds
+//! ([`oath_store::repository::instruction::writers_since`]). A changed file is
+//! read again, judged and its record committed in one transaction of the
+//! ledger's writer, so nothing an agent starts comes between the read and the
+//! record that follows it.
 //!
 //! Nothing here grants anything: a file decides only whose words a fragment
 //! carries, and no fragment reaches the broker.
@@ -293,7 +297,9 @@ pub struct Reader<'a> {
     pub db: &'a Database,
     /// The ledger's writer, for the records a read changes.
     pub writer: &'a EventWriter,
-    /// Where a call's arguments past the inline bound are kept.
+    /// Where a call's arguments past the inline bound are kept. Not read
+    /// to judge a patch, which counts whatever it names, and kept for the
+    /// reader's callers.
     pub artifacts: &'a dyn ArtifactStore,
     /// The host's clock.
     pub clock: &'a dyn Clock,
@@ -425,54 +431,74 @@ impl Held {
 
     /// Read the file at `path`, and hold what it is.
     fn read(&mut self, reader: &Reader<'_>, folder: &Folder, path: String) -> RuntimeResult<()> {
-        // An untrusted folder's file is only named, so none of it is read.
-        let limit = if self.trusted {
-            MAX_INSTRUCTION_FILE_BYTES
-        } else {
-            0
-        };
-        let found =
-            match oath_execution::isolation::read_project_file(&folder.host_path, &path, limit) {
-                Ok(found) => found,
-                Err(error) => {
-                    tracing::warn!(%error, %path, "an instruction file could not be read");
-                    return Ok(());
-                }
-            };
-        let (size, content) = match found {
-            oath_execution::isolation::Bounded::File { size, content } => (size, content),
-            // Nothing, or a link or something not a regular file at the
-            // path, which is never read.
-            oath_execution::isolation::Bounded::Absent
-            | oath_execution::isolation::Bounded::Other => return Ok(()),
-        };
         if !self.trusted {
-            // Named in the notice; nothing read, nothing recorded.
-            self.untrusted.push(path);
+            // An untrusted folder's file is only named, so none of it is
+            // read: named in the notice, nothing recorded.
+            if read_file(folder, &path, 0).is_some() {
+                self.untrusted.push(path);
+            }
             return Ok(());
         }
-        let content = match content.map(String::from_utf8) {
-            None => HeldContent::NotShown {
-                why: "more than the 32768 bytes one file is shown whole",
-            },
-            Some(Err(_)) => HeldContent::NotShown {
-                why: "not UTF-8 text",
-            },
-            Some(Ok(text)) => {
-                let digest = oath_store::artifact::content_digest(text.as_bytes());
-                match settle(reader, folder.workspace_id, &path, &digest)? {
-                    Standing::Followed => HeldContent::Followed {
-                        text,
-                        digest: digest.to_string(),
+        // Read and judged first without the writer: a file whose content
+        // is its record's commits nothing, as one read every turn is.
+        let now = reader.clock.now();
+        let first = match read_file(folder, &path, MAX_INSTRUCTION_FILE_BYTES) {
+            None => return Ok(()),
+            Some((size, Read::NotShown(why))) => Some((size, HeldContent::NotShown { why })),
+            Some((size, Read::Text { text, digest })) => {
+                instruction_repo::get(&reader.db.reader()?, folder.workspace_id, &path)?
+                    .filter(|record| record.digest == digest)
+                    .map(|record| (size, held_content(text, &digest, as_recorded(&record))))
+            }
+        };
+        let held = match first {
+            Some(held) => held,
+            // Changed: read again, judged and recorded under the ledger's
+            // writer, so an agent's write that begins after this read is
+            // recorded after the record it makes, and is in the next
+            // window.
+            None => {
+                let (held, _) = reader.writer.commit_deciding(
+                    |connection| -> RuntimeResult<(Option<(u64, HeldContent)>, Vec<_>)> {
+                        Ok(match read_file(folder, &path, MAX_INSTRUCTION_FILE_BYTES) {
+                            None => (None, Vec::new()),
+                            Some((size, Read::NotShown(why))) => {
+                                (Some((size, HeldContent::NotShown { why })), Vec::new())
+                            }
+                            Some((size, Read::Text { text, digest })) => {
+                                let workspace_id = folder.workspace_id;
+                                let record =
+                                    instruction_repo::get(connection, workspace_id, &path)?;
+                                let writers = || {
+                                    let since = instruction_repo::last_accepted(
+                                        connection,
+                                        workspace_id,
+                                        &path,
+                                    )?;
+                                    instruction_repo::writers_since(
+                                        connection,
+                                        workspace_id,
+                                        &path,
+                                        since,
+                                    )
+                                };
+                                let (standing, commit) =
+                                    decide(record, writers, workspace_id, &path, &digest, now)?;
+                                (
+                                    Some((size, held_content(text, &digest, standing))),
+                                    commit.into_iter().collect(),
+                                )
+                            }
+                        })
                     },
-                    Standing::Changed(writer) => HeldContent::ChangedByAgent {
-                        text,
-                        digest: digest.to_string(),
-                        writer,
-                    },
+                )?;
+                match held {
+                    Some(held) => held,
+                    None => return Ok(()),
                 }
             }
         };
+        let (size, content) = held;
         self.files.push(HeldFile {
             path,
             size,
@@ -535,45 +561,111 @@ enum Standing {
     Changed(Option<InstructionWriter>),
 }
 
+/// An event and the records it commits with.
+type Commit = (NewEvent, Vec<StateMutation>);
+
+/// What a read of a folder's file found.
+enum Read {
+    /// Text shown whole, and its digest.
+    Text { text: String, digest: ContentDigest },
+    /// A file not shown, and why.
+    NotShown(&'static str),
+}
+
+/// Read the folder's file at `path` through no-follow handles, at most
+/// `limit` bytes of it: its size and what was read, or `None` when there
+/// is nothing at the path, a link or something not a regular file, which
+/// is never read, or it cannot be read.
+fn read_file(folder: &Folder, path: &str, limit: u64) -> Option<(u64, Read)> {
+    let found = match oath_execution::isolation::read_project_file(&folder.host_path, path, limit) {
+        Ok(found) => found,
+        Err(error) => {
+            tracing::warn!(%error, %path, "an instruction file could not be read");
+            return None;
+        }
+    };
+    let oath_execution::isolation::Bounded::File { size, content } = found else {
+        return None;
+    };
+    Some((
+        size,
+        match content.map(String::from_utf8) {
+            None => Read::NotShown("more than the 32768 bytes one file is shown whole"),
+            Some(Err(_)) => Read::NotShown("not UTF-8 text"),
+            Some(Ok(text)) => {
+                let digest = oath_store::artifact::content_digest(text.as_bytes());
+                Read::Text { text, digest }
+            }
+        },
+    ))
+}
+
+/// What a file read with `digest` is held as, standing as it does.
+fn held_content(text: String, digest: &ContentDigest, standing: Standing) -> HeldContent {
+    match standing {
+        Standing::Followed => HeldContent::Followed {
+            text,
+            digest: digest.to_string(),
+        },
+        Standing::Changed(writer) => HeldContent::ChangedByAgent {
+            text,
+            digest: digest.to_string(),
+            writer,
+        },
+    }
+}
+
+/// How a file whose content is its record's stands: as the record says.
+fn as_recorded(record: &InstructionFile) -> Standing {
+    if record.accepted {
+        Standing::Followed
+    } else {
+        Standing::Changed(None)
+    }
+}
+
 /// Decide whether the file at `path`, read now with `digest`, is followed,
-/// recording what changed: content the record holds is as the record says;
-/// changed content is accepted by the host when no agent of it could have
-/// written it since the file's last acceptance, and otherwise recorded as
-/// changed, not followed until a person accepts it; a file already not accepted
-/// stays so until a person accepts it.
-fn settle(
-    reader: &Reader<'_>,
+/// and what to commit for it, from its `record` and, for changed content,
+/// `writers`, what could have written it since its last acceptance: content the
+/// record holds is as the record says, and nothing is committed; changed
+/// content is accepted by the host when nothing could have written it, and
+/// otherwise recorded as changed, not followed until a person accepts it; a
+/// file already not accepted stays so until a person accepts it. Both are read,
+/// and what it decides committed, through [`EventWriter::commit_deciding`], so
+/// the acceptance's position in the ledger is the read's.
+fn decide(
+    record: Option<InstructionFile>,
+    writers: impl FnOnce() -> oath_store::StoreResult<Option<InstructionWriter>>,
     workspace_id: WorkspaceId,
     path: &str,
     digest: &ContentDigest,
-) -> RuntimeResult<Standing> {
-    let connection = reader.db.reader()?;
-    let record = instruction_repo::get(&connection, workspace_id, path)?;
+    now: Timestamp,
+) -> RuntimeResult<(Standing, Option<Commit>)> {
     if let Some(record) = &record
         && &record.digest == digest
     {
-        return Ok(if record.accepted {
-            Standing::Followed
-        } else {
-            Standing::Changed(None)
-        });
+        return Ok((as_recorded(record), None));
     }
-    let since = instruction_repo::last_accepted(&connection, workspace_id, path)?;
-    drop(connection);
-    let writer = could_have_written(reader, workspace_id, path, since)?;
-    let now = reader.clock.now();
+    let writer = writers()?;
     let held_back = writer.is_some() || record.as_ref().is_some_and(|r| !r.accepted);
-    if held_back {
-        let file = InstructionFile {
-            workspace_id,
-            path: path.to_owned(),
-            digest: digest.clone(),
-            accepted: false,
-            accepted_by: None,
-            accepted_at: None,
-            read_at: now,
-        };
-        reader.writer.commit(
+    if !held_back {
+        return Ok((
+            Standing::Followed,
+            Some(accepted(workspace_id, path, digest, None, now)),
+        ));
+    }
+    let file = InstructionFile {
+        workspace_id,
+        path: path.to_owned(),
+        digest: digest.clone(),
+        accepted: false,
+        accepted_by: None,
+        accepted_at: None,
+        read_at: now,
+    };
+    Ok((
+        Standing::Changed(writer),
+        Some((
             NewEvent::builder(
                 StreamRef::workspace(workspace_id),
                 now,
@@ -587,23 +679,19 @@ fn settle(
             .workspace(workspace_id)
             .build(),
             vec![StateMutation::RecordInstructionFile(file)],
-        )?;
-        return Ok(Standing::Changed(writer));
-    }
-    record_accepted(reader.writer, workspace_id, path, digest, None, now)?;
-    Ok(Standing::Followed)
+        )),
+    ))
 }
 
-/// Commit `digest` of the folder's file at `path` as accepted, by `by` or
-/// by the host on reading it.
-fn record_accepted(
-    writer: &EventWriter,
+/// The commit of `digest` of the folder's file at `path` as accepted, by
+/// `by` or by the host on reading it.
+fn accepted(
     workspace_id: WorkspaceId,
     path: &str,
     digest: &ContentDigest,
     by: Option<PrincipalId>,
     now: Timestamp,
-) -> RuntimeResult<()> {
+) -> Commit {
     let file = InstructionFile {
         workspace_id,
         path: path.to_owned(),
@@ -627,45 +715,10 @@ fn record_accepted(
     if let Some(by) = by {
         event = event.principal(by);
     }
-    writer.commit(
+    (
         event.build(),
         vec![StateMutation::RecordInstructionFile(file)],
-    )?;
-    Ok(())
-}
-
-/// What of this host could have written the folder's file at `path` after
-/// `since`, the first found: the store's answer, or a root agent's patch whose
-/// arguments name the path, one whose arguments cannot be read failing closed.
-fn could_have_written(
-    reader: &Reader<'_>,
-    workspace_id: WorkspaceId,
-    path: &str,
-    since: Option<oath_core::event::GlobalSeq>,
-) -> RuntimeResult<Option<InstructionWriter>> {
-    let writers = instruction_repo::writers_since(&reader.db.reader()?, workspace_id, path, since)?;
-    if writers.found.is_some() {
-        return Ok(writers.found);
-    }
-    for arguments in &writers.patches {
-        let text = match arguments {
-            ContentRef::Inline { text, .. } => Some(text.clone()),
-            ContentRef::Artifact { artifact_id, .. } => reader
-                .artifacts
-                .get(*artifact_id)
-                .ok()
-                .and_then(|bytes| String::from_utf8(bytes).ok()),
-        };
-        let written = text
-            .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
-            .and_then(|arguments| rules::written_by_patch(&arguments));
-        match written {
-            Some(paths) if !paths.iter().any(|p| p == path) => {}
-            // It names the path, or cannot be read to tell.
-            _ => return Ok(Some(InstructionWriter::FileTool)),
-        }
-    }
-    Ok(None)
+    )
 }
 
 /// One instruction file a person accepted, or found accepted already.
@@ -746,65 +799,77 @@ pub fn accept(
         }
     };
     drop(connection);
+    let folder = Folder {
+        workspace_id,
+        host_path: PathBuf::from(&host_path),
+    };
     let mut out = Vec::new();
     for record in records {
-        let wanted = digest.unwrap_or(&record.digest);
-        let now = match oath_execution::isolation::read_project_file(
-            Path::new(&host_path),
-            &record.path,
-            MAX_INSTRUCTION_FILE_BYTES,
-        ) {
-            Ok(oath_execution::isolation::Bounded::File {
-                content: Some(bytes),
-                ..
-            }) => oath_store::artifact::content_digest(&bytes),
-            Ok(oath_execution::isolation::Bounded::File { content: None, .. }) => {
+        let wanted = digest.unwrap_or(&record.digest).clone();
+        let path = record.path;
+        // Read, compared and recorded under the ledger's writer, so an
+        // agent's write that begins after the person's read is recorded
+        // after their acceptance, and is in the next window.
+        let (accepted_now, _) = writer.commit_deciding(|connection| -> RuntimeResult<_> {
+            let record =
+                instruction_repo::get(connection, workspace_id, &path)?.ok_or_else(|| {
+                    RuntimeError::Refused(format!(
+                        "the host has not read {path} as an instruction file of this folder"
+                    ))
+                })?;
+            let now = match oath_execution::isolation::read_project_file(
+                &folder.host_path,
+                &path,
+                MAX_INSTRUCTION_FILE_BYTES,
+            ) {
+                Ok(oath_execution::isolation::Bounded::File {
+                    content: Some(bytes),
+                    ..
+                }) => oath_store::artifact::content_digest(&bytes),
+                Ok(oath_execution::isolation::Bounded::File { content: None, .. }) => {
+                    return Err(RuntimeError::Refused(format!(
+                        "{path} is larger than an instruction file is shown whole, so there is \
+                         nothing of it to accept"
+                    )));
+                }
+                Ok(_) => {
+                    return Err(RuntimeError::Refused(format!(
+                        "{path} is not a regular file in the folder now"
+                    )));
+                }
+                Err(error) => {
+                    return Err(RuntimeError::Refused(format!(
+                        "{path} cannot be read: {error}"
+                    )));
+                }
+            };
+            if now != wanted {
                 return Err(RuntimeError::Refused(format!(
-                    "{} is larger than an instruction file is shown whole, so there is nothing \
-                     of it to accept",
-                    record.path
+                    "{path} is not {wanted} now but {now}: look at it again and accept what it \
+                     says now"
                 )));
             }
-            Ok(_) => {
-                return Err(RuntimeError::Refused(format!(
-                    "{} is not a regular file in the folder now",
-                    record.path
-                )));
+            if record.accepted && record.digest == wanted {
+                return Ok((
+                    Accepted {
+                        path: path.clone(),
+                        digest: now,
+                        recorded: false,
+                    },
+                    Vec::new(),
+                ));
             }
-            Err(error) => {
-                return Err(RuntimeError::Refused(format!(
-                    "{} cannot be read: {error}",
-                    record.path
-                )));
-            }
-        };
-        if &now != wanted {
-            return Err(RuntimeError::Refused(format!(
-                "{} is not {wanted} now but {now}: look at it again and accept what it says now",
-                record.path
-            )));
-        }
-        if record.accepted && &record.digest == wanted {
-            out.push(Accepted {
-                path: record.path,
-                digest: now,
-                recorded: false,
-            });
-            continue;
-        }
-        record_accepted(
-            writer,
-            workspace_id,
-            &record.path,
-            &now,
-            Some(by),
-            clock.now(),
-        )?;
-        out.push(Accepted {
-            path: record.path,
-            digest: now,
-            recorded: true,
-        });
+            let commit = accepted(workspace_id, &path, &now, Some(by), clock.now());
+            Ok((
+                Accepted {
+                    path: path.clone(),
+                    digest: now,
+                    recorded: true,
+                },
+                vec![commit],
+            ))
+        })?;
+        out.push(accepted_now);
     }
     Ok(out)
 }

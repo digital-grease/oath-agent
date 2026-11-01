@@ -934,6 +934,143 @@ async fn a_registration_and_its_port_are_reused() {
     assert_ne!(read()["redirect_port"], second["redirect_port"]);
 }
 
+/// The session record kept for `name`.
+fn kept(lab: &Lab, name: &str) -> oath_execution::oauth_session::McpSessionRecord {
+    lab.sessions()
+        .store()
+        .read(&lab.extension_id(name).to_string())
+        .unwrap()
+        .unwrap()
+}
+
+/// How many clients `fake` was asked to register.
+fn registrations(fake: &FakeMcpAuth) -> usize {
+    fake.seen()
+        .iter()
+        .filter(|s| s.target == "/register")
+        .count()
+}
+
+// RFC 7591: a renewal the authorization server refuses as `invalid_client`
+// takes the client the host registered with the session, so the next sign-in
+// registers a client again rather than offering one the server no longer knows,
+// which would never sign in again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_registered_client_refused_at_renewal_is_registered_again_at_the_next_sign_in() {
+    let lab = Lab::new(&["tracker"]).await;
+    let fake = Arc::clone(lab.fake("tracker"));
+    fake.set(|k| k.expires_in = Some(60));
+    lab.sign_in("tracker").await;
+    fake.set(|k| k.expires_in = Some(3600));
+    assert_eq!(kept(&lab, "tracker").client_id, "client-1");
+    fake.forget_clients();
+    let error = McpSession::new(lab.sessions(), lab.target("tracker"))
+        .access()
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&error, AccessError::NeedsSignIn { reason, .. }
+            if *reason == oath_extensions::mcp::auth::SignInReason::RenewalFailed),
+        "{error:?}"
+    );
+    assert!(!kept(&lab, "tracker").client_registered);
+
+    lab.try_sign_in("tracker", TokenPlace::File)
+        .await
+        .expect("a new registration signs in");
+    assert_eq!(registrations(&fake), 2);
+    let record = kept(&lab, "tracker");
+    assert_eq!(record.client_id, "client-2");
+    assert!(record.client_registered);
+    assert!(
+        McpSession::new(lab.sessions(), lab.target("tracker"))
+            .access()
+            .await
+            .is_ok()
+    );
+}
+
+// RFC 7591: a kept registration the token endpoint refuses as `invalid_client`
+// at a sign-in's exchange is not offered again: that sign-in fails, and the
+// next registers a client and signs in.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_kept_registration_refused_at_the_exchange_is_not_offered_again() {
+    let lab = Lab::new(&["tracker"]).await;
+    let fake = Arc::clone(lab.fake("tracker"));
+    lab.sign_in("tracker").await;
+    lab.host()
+        .sign_out_integration("tracker", LOCAL_USER)
+        .await
+        .unwrap();
+    fake.forget_clients();
+    let refused = lab
+        .try_sign_in("tracker", TokenPlace::File)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(refused.contains("invalid_client"), "{refused}");
+    assert_eq!(registrations(&fake), 1, "the kept registration was offered");
+
+    lab.try_sign_in("tracker", TokenPlace::File)
+        .await
+        .expect("a new registration signs in");
+    assert_eq!(registrations(&fake), 2);
+    assert_eq!(kept(&lab, "tracker").client_id, "client-2");
+}
+
+// The scopes a server asked for are kept with the sign-in they are about, and a
+// record kept for another URL or issuer is not used: a sign-in asks the server
+// for its own scopes, never another's, and a waiting call's pending sign-in
+// shows none of them.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stale_records_asked_scopes_are_not_asked_of_another_url_or_issuer() {
+    let lab = Lab::new(&["tracker"]).await;
+    let fake = Arc::clone(lab.fake("tracker"));
+    lab.sign_in("tracker").await;
+    let current = kept(&lab, "tracker");
+    for stale in [
+        oath_execution::oauth_session::McpSessionRecord {
+            resource: format!("{}/elsewhere", fake.resource()),
+            asked_scopes: vec!["old:admin".into()],
+            ..current.clone()
+        },
+        oath_execution::oauth_session::McpSessionRecord {
+            issuer: "http://127.0.0.1:1".into(),
+            asked_scopes: vec!["old:admin".into()],
+            ..current.clone()
+        },
+    ] {
+        lab.sessions().store().write_record(&stale).unwrap();
+        let shown = lab.sign_in("tracker").await.join("\n");
+        assert!(!shown.contains("old:admin"), "{shown}");
+        assert!(shown.contains("issues:read"), "{shown}");
+        // What the server was asked, and so granted: its own scopes.
+        assert_eq!(kept(&lab, "tracker").scopes, ["issues:read"]);
+    }
+
+    // Nor are they what a waiting call's pending sign-in shows, for a
+    // binding naming another issuer than the record's.
+    let stale = oath_execution::oauth_session::McpSessionRecord {
+        asked_scopes: vec!["old:admin".into()],
+        ..kept(&lab, "tracker")
+    };
+    lab.sessions().store().write_record(&stale).unwrap();
+    let elsewhere = McpTarget {
+        issuer: Some("http://127.0.0.1:1".into()),
+        ..lab.target("tracker")
+    };
+    assert!(
+        mcp_sign_in::wanted(&lab.sessions(), &elsewhere)
+            .scopes
+            .is_empty()
+    );
+    assert_eq!(
+        mcp_sign_in::wanted(&lab.sessions(), &lab.target("tracker")).scopes,
+        ["old:admin"],
+        "the record's own server's are still shown"
+    );
+}
+
 /// A sign-in that is refused before anything is kept: nothing is kept,
 /// and nothing of the authorization server's, but what `asked` allows, was
 /// asked.

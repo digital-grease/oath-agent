@@ -1084,3 +1084,57 @@ fn committing_the_same_event_identity_twice_is_reported_as_such() {
         "a replayed event id is a duplicate, not a stream conflict: got {err:?}"
     );
 }
+
+// What a deciding commit reads and what it commits are one transaction of the
+// writer, so nothing another writer begins while it decides is committed before
+// it. An instruction file's acceptance is decided so, and the next read's
+// window, which starts at the acceptance, then starts at the read.
+#[test]
+fn nothing_is_committed_between_what_a_deciding_commit_reads_and_what_it_commits() {
+    let h = Harness::new();
+    let b = h.bootstrap();
+    let theirs = h.user_message(b.session_id, "another writer's start");
+    let decision = h.user_message(b.session_id, "the decision");
+    let (go, gone) = std::sync::mpsc::channel::<()>();
+    let (done, finished) = std::sync::mpsc::channel::<()>();
+    std::thread::scope(|scope| {
+        let writer = &h.writer;
+        let other = scope.spawn(move || {
+            gone.recv().unwrap();
+            let envelope = writer.commit(theirs, Vec::new()).unwrap();
+            done.send(()).unwrap();
+            envelope
+        });
+        let (head, decided) = h
+            .writer
+            .commit_deciding(|connection| -> Result<_, StoreError> {
+                let head: i64 =
+                    connection
+                        .query_row("SELECT MAX(global_seq) FROM events", [], |row| row.get(0))?;
+                go.send(()).unwrap();
+                assert!(
+                    finished
+                        .recv_timeout(std::time::Duration::from_millis(300))
+                        .is_err(),
+                    "another writer committed while the decision was being made"
+                );
+                Ok((head, vec![(decision, Vec::new())]))
+            })
+            .unwrap();
+        let theirs = other.join().unwrap();
+        assert_eq!(
+            decided[0].global_seq.get(),
+            u64::try_from(head).unwrap() + 1,
+            "the decision is the position after what it read"
+        );
+        assert!(theirs.global_seq > decided[0].global_seq);
+    });
+    // A decision that commits nothing ends its transaction and commits
+    // nothing.
+    let (answer, none) = h
+        .writer
+        .commit_deciding(|_| -> Result<_, StoreError> { Ok((7, Vec::new())) })
+        .unwrap();
+    assert_eq!(answer, 7);
+    assert!(none.is_empty());
+}

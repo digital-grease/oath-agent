@@ -28,10 +28,8 @@ use oath_execution::capability::process::{
     MAX_PROCESS_DESTINATIONS, MAX_SECRET_REFERENCES, check_variable,
 };
 
-/// The keys a declaration takes.
-pub const KEYS: [&str; 2] = ["network", "env"];
-
-/// Read a declaration from its two keys, either absent.
+/// Read a declaration from its two keys, `network` and `env`, either
+/// absent.
 ///
 /// # Errors
 ///

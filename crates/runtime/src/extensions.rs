@@ -188,6 +188,55 @@ pub struct ToolResult {
     pub taints: Vec<crate::taint::Tainting>,
 }
 
+/// An MCP call or resource read that failed, with what its server's answer
+/// still carried into the calling task: a tool's result marked `isError`,
+/// or a JSON-RPC error, is the server's answer, its words in the failure
+/// the agent or its code reads, so a private integration's taints that task
+/// as its result would, recorded with the failed operation's outcome. A failure
+/// the host met, or an answer lost, carries nothing in.
+#[derive(Debug)]
+pub struct CallFailure {
+    /// Why it failed.
+    pub error: CapabilityError,
+    /// The taints the server's answer carries into the calling task.
+    pub taints: Vec<crate::taint::Tainting>,
+    /// The artifacts an `isError` result's media were stored in.
+    pub artifacts: Vec<oath_core::ids::ArtifactId>,
+}
+
+impl From<CapabilityError> for Box<CallFailure> {
+    fn from(error: CapabilityError) -> Self {
+        Box::new(CallFailure {
+            error,
+            taints: Vec::new(),
+            artifacts: Vec::new(),
+        })
+    }
+}
+
+impl CallFailure {
+    /// `failed`, a call's or a read's of `extension`, configured by
+    /// `config`, for the call `context` makes: tainting when its server
+    /// answered and its configuration marks it private.
+    pub(crate) fn of(
+        failed: crate::gateway::Failed,
+        context: &CapabilityContext,
+        extension: &Extension,
+        config: &oath_core::extension::IntegrationConfig,
+    ) -> Box<Self> {
+        let taints = if failed.answered {
+            crate::resources::taints_on_read(context, extension, config)
+        } else {
+            Vec::new()
+        };
+        Box::new(Self {
+            error: failed.error,
+            taints,
+            artifacts: failed.artifacts,
+        })
+    }
+}
+
 /// A parsed call of one of the extension tools.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ExtensionToolRequest {
@@ -1316,6 +1365,10 @@ impl ExtensionHost {
         oath_inference::validation::JsonSchemaValidator::new()
             .validate(&tool.input_schema, &arguments)
             .map_err(|e| invalid(format!("the arguments do not match the tool's schema: {e}")))?;
+        // A child's call that would start a server declaring network or
+        // secrets is refused before its own authorization is decided, so
+        // its person is never asked about a call that could not be sent.
+        self.refuse_child_launch(context, &extension, &name, &config, child)?;
         let authorization = capability.authorize_mcp(
             context,
             tool.classification,
@@ -1379,11 +1432,9 @@ impl ExtensionHost {
         if !gateway.needs_launch(context.session_id, extension, config) {
             return Ok(authorization);
         }
-        if child {
-            return Err(CapabilityError::UnsupportedOperation {
-                detail: crate::gateway::child_launch_refused(name),
-            });
-        }
+        // Asked again here, after the call's own authorization, should the
+        // server have stopped meanwhile.
+        self.refuse_child_launch(context, extension, name, config, child)?;
         authorization.joined(capability.authorize_launch(
             context,
             extension.id,
@@ -1391,18 +1442,48 @@ impl ExtensionHost {
         )?)
     }
 
+    /// Refuse a child agent's call to `extension`, the integration `name`
+    /// configured by `config`, when it would start that server under its
+    /// declaration ([`Self::with_launch`]'s judgment): checked before anything
+    /// of the call is authorized, so nothing is asked of its person for a call
+    /// that is never sent.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CapabilityError::UnsupportedOperation`] for such a call.
+    fn refuse_child_launch(
+        &self,
+        context: &CapabilityContext,
+        extension: &Extension,
+        name: &str,
+        config: &oath_core::extension::IntegrationConfig,
+        child: bool,
+    ) -> CapabilityResult<()> {
+        let launches = self
+            .gateway
+            .as_ref()
+            .is_some_and(|gateway| gateway.needs_launch(context.session_id, extension, config));
+        if child && launches {
+            return Err(CapabilityError::UnsupportedOperation {
+                detail: crate::gateway::child_launch_refused(name),
+            });
+        }
+        Ok(())
+    }
+
     /// Send an authorized call.
     ///
     /// # Errors
     ///
-    /// Returns [`CapabilityError`] when the authorization does not cover it,
-    /// the server cannot be reached, or the call fails or times out.
+    /// Returns a [`CallFailure`] when the authorization does not cover it,
+    /// the server cannot be reached, or the call fails or times out: one
+    /// whose server answered, a private integration's, carrying its taint.
     pub async fn call_mcp(
         &self,
         authorization: &Authorization,
         call: McpCall,
         mark: &mut dyn oath_execution::DispatchMark,
-    ) -> CapabilityResult<ToolResult> {
+    ) -> Result<ToolResult, Box<CallFailure>> {
         let (tool, arguments) = match call.target {
             McpTarget::Tool { tool, arguments } => (*tool, arguments),
             McpTarget::Resource { uri } => {
@@ -1418,7 +1499,7 @@ impl ExtensionHost {
                     .await;
             }
         };
-        let call = ToolCall {
+        let mut call = ToolCall {
             extension: call.extension,
             name: call.name,
             config: call.config,
@@ -1454,11 +1535,22 @@ impl ExtensionHost {
                 &connection,
                 &call.extension,
                 &call.tool.remote_name,
-                call.arguments,
+                std::mem::take(&mut call.arguments),
             )
-            .await?;
+            .await
+            .map_err(|failed| CallFailure::of(*failed, context, &call.extension, &call.config))?;
         // The service answered, and its answer is not yet recorded.
         oath_core::failpoint!("mcp.response_received");
+        Ok(self.answered(context, call, outcome)?)
+    }
+
+    /// The result of `call`, which its server answered with `outcome`.
+    fn answered(
+        &self,
+        context: &CapabilityContext,
+        call: ToolCall,
+        outcome: crate::gateway::CallOutcome,
+    ) -> CapabilityResult<ToolResult> {
         // The links it gave reach this task, from this server alone.
         self.reached(context.task_id, call.extension.id, &outcome.links);
         let now = self.clock.now();

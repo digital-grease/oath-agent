@@ -764,3 +764,62 @@ fn a_read_is_not_constrained_by_taint() {
         .is_allowed()
     );
 }
+
+// (a grant from before the taint answers nothing) choice 12 (a process's
+// destinations fixed at its launch): the network a running process holds of its
+// own is told apart by what granted it. One a standing answer granted before
+// the taint is network the taint did not answer, and the host ends that process
+// once its task is tainted; one an answer to this task's own taint question
+// granted is kept; one holding no network has none to end; and another task's
+// answer answers nothing for this one.
+#[test]
+fn a_processs_network_from_before_its_tasks_taint_is_told_apart_from_one_the_taint_answered() {
+    let w = World::new();
+    let notes = integration(&w, "notes", ExtensionSource::User, Some(DataClass::Private));
+    standing(&w, "network.connect", network());
+    let early: ProcessId = w.ids.next_id();
+    assert!(
+        decide(
+            &w,
+            &request(
+                &w,
+                "network.connect",
+                network(),
+                Some(operation(&w)),
+                Some(early)
+            )
+        )
+        .is_allowed()
+    );
+    let holding_none: ProcessId = w.ids.next_id();
+    taint(&w, w.task_id, notes);
+    let late: ProcessId = w.ids.next_id();
+    let asked = request(
+        &w,
+        "network.connect",
+        network(),
+        Some(operation(&w)),
+        Some(late),
+    );
+    assert_eq!(decide(&w, &asked), AuthorizationDecision::ApprovalRequired);
+    let (question, _) = answered(&w, &asked, ApprovalResolution::AllowedOnce).unwrap();
+    assert_eq!(question.taint, Some(TaintKind::PrivateData));
+    assert!(decide(&w, &asked).is_allowed());
+    let before = |task: TaskId, process: ProcessId| {
+        oath_execution::taint::network_before_taint(&w.db, task, process).unwrap()
+    };
+    assert!(
+        before(w.task_id, early),
+        "granted under a standing answer, before the taint"
+    );
+    assert!(
+        !before(w.task_id, late),
+        "granted by an answer to this task's taint question"
+    );
+    assert!(!before(w.task_id, holding_none), "no network of its own");
+    let (_, other) = another_task(&w);
+    assert!(
+        before(other, late),
+        "an answer to another task's question answers nothing for this one"
+    );
+}

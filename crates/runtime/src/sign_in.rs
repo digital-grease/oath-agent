@@ -14,8 +14,9 @@
 //!   write back a session it ended ([`sign_out`]).
 //!
 //! A ChatGPT account uses each ([`crate::accounts`]), with what is OpenAI's
-//! alone kept there; a remote MCP server's sign-in is 's. The protocol is
-//! `oath_inference::oauth`'s, and the keeping `oath_execution::account`'s.
+//! alone kept there, and so does a remote MCP server's sign-in
+//! ([`crate::mcp_sign_in`]). The protocol is `oath_inference::oauth`'s, and
+//! the keeping `oath_execution::account`'s.
 
 use std::time::Duration;
 

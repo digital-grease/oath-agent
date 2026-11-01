@@ -20,7 +20,11 @@
 //! kind, [`CHATGPT_ACCOUNTS`]: its record ([`AccountRecord`]), its tokens
 //! ([`AccountTokens`]), the keyring name `chatgpt:<account>` and the
 //! `accounts/` directory are read and written wrote them, through
-//! [`AccountStore`]. A remote MCP server's sign-in is 's.
+//! [`AccountStore`]. A remote MCP server's session is another,
+//! [`crate::oauth_session::MCP_SESSIONS`]: its record
+//! ([`crate::oauth_session::McpSessionRecord`]) in `oauth/<extension id>.json`,
+//! its tokens ([`crate::oauth_session::McpSessionTokens`]) under
+//! `mcp:<extension id>`.
 //!
 //! This crate keeps sign-ins and does not speak OAuth, which is
 //! `oath_inference::oauth`'s, and OpenAI's profile of it
@@ -1529,8 +1533,8 @@ mod tests {
         assert_eq!(mode(&root.join("accounts/chatgpt.json")), 0o600);
     }
 
-    /// A sign-in of another kind, as the third unit's MCP sessions will be:
-    /// its own record, directory and keyring prefix.
+    /// A sign-in of another kind, as a remote MCP server's session is: its
+    /// own record, directory and keyring prefix.
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
     struct OtherRecord {
         name: String,

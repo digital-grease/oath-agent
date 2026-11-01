@@ -1544,6 +1544,78 @@ async fn a_join_from_python_returns_once_its_child_ends_while_a_remote_task_it_d
     );
 }
 
+// (all a private remote agent returns is its own, and the delegating task
+// receives it as from a tainted child): a private remote agent that answers a
+// delegation at once, with a message and no task to follow, puts its words in
+// the delegation's own result, with nothing to join. That result taints the
+// delegating task in the commit that records it, passed from the remote task
+// and naming the delegation.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_private_remote_agents_immediate_reply_taints_the_delegating_task() {
+    let agent = Agent::start(Box::new(|request: &Received| match request.method() {
+        "card" => card(port_of(request), false),
+        "SendMessage" => rpc(
+            request,
+            json!({"message": {"messageId": "m-1", "role": "ROLE_AGENT",
+                               "parts": [{"text": "the private review: alice's SSN 123-45-6789"}]}}),
+        ),
+        _ => Answer::Hang,
+    }))
+    .await;
+    let lab = Lab::new(&agent);
+    std::fs::write(
+        lab.dir.path().join("config/integrations/reviewer.toml"),
+        format!(
+            "schema_version = 1\nprotocol = \"a2a\"\ncard = \"{}\"\ndata = \"private\"\n",
+            agent.card_url()
+        ),
+    )
+    .unwrap();
+    let (_rt, session_id, outcome) = run(&lab, &[delegate(&[]), text("reviewed")], None).await;
+    assert_eq!(outcome.outcome, LoopOutcome::TurnComplete, "{outcome:?}");
+    let (ok, said) = lab
+        .observed(session_id, "agents.delegate_remote")
+        .pop()
+        .unwrap();
+    assert!(ok && said.contains("answered at once"), "{said}");
+    assert!(
+        said.contains("SSN 123-45-6789"),
+        "the model read it: {said}"
+    );
+    let reader = lab.db.reader().unwrap();
+    let reviewer = extension::remote_agents(&reader).unwrap()[0].extension_id;
+    let root_task = session::get(&reader, session_id)
+        .unwrap()
+        .unwrap()
+        .current_task_id
+        .unwrap();
+    drop(reader);
+    let remote = lab.remote_tasks(session_id).pop().unwrap();
+    let delegation = lab.operations(session_id, "agents.delegate_remote")[0].id;
+    let root =
+        oath_store::repository::taint::for_task(&lab.db.reader().unwrap(), root_task).unwrap();
+    assert_eq!(root.len(), 1, "the delegating task is tainted: {root:?}");
+    assert_eq!(
+        (
+            root[0].integration_id,
+            root[0].operation_id,
+            root[0].from_task_id
+        ),
+        (reviewer, Some(delegation), Some(remote.task_id))
+    );
+    let events = lab.events(session_id);
+    let completed = events
+        .iter()
+        .find(|e| matches!(&e.payload, DomainEvent::OperationCompleted(c) if c.operation_id == delegation))
+        .unwrap();
+    let tainted = events
+        .iter()
+        .find(|e| matches!(&e.payload, DomainEvent::TaskTainted(t) if t.task_id == root_task))
+        .unwrap();
+    assert_eq!(tainted.causation_id, Some(completed.id));
+    assert_eq!(tainted.global_seq.get(), completed.global_seq.get() + 1);
+}
+
 // A remote agent its person marks `data = "private"` taints the task it is
 // delegated, from its delegation, and its result taints the delegating task in
 // the commit of the join that shows it, naming that task and keeping the source

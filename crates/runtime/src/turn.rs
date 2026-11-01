@@ -363,9 +363,13 @@ struct TurnProgress {
     /// takes an image: what `artifact.view` is refused by when it does not.
     /// None until a call is routed, and a resumed turn reads its last one's.
     route_takes_images: Option<bool>,
-    /// The folder's project instruction files this root turn holds, read at
-    /// its start and for each directory its work reaches, each held for the
-    /// rest of the turn. None for a child's turn: what a child is handed is 's.
+    /// The folder's project instruction files this turn holds, read at its
+    /// start and for each directory its work reaches, each held for the rest
+    /// of the turn. A child's turn reads its own the same way, from the
+    /// person's folder at its parent's standing: the root's, those of the paths
+    /// its delegation offered, and those its own work reaches (item 27). Some
+    /// for every turn once `TurnRunner::begin_instructions` has run, root or
+    /// child; None only before it.
     instructions: Option<crate::instructions::Held>,
 }
 
@@ -1627,6 +1631,13 @@ impl TurnRunner<'_> {
                 .held_sign_ins
                 .extend(sign_ins.map(|(operation_id, _, integration)| (operation_id, integration)));
         } else if matches!(stop, Some(Ok(LoopOutcome::Waiting))) {
+            // The answered calls not reached stay requested, and the new
+            // wait names their questions, so the next resumption decides
+            // each by its own answer, never taking one for a call held for
+            // a sign-in.
+            progress
+                .held
+                .extend(held.map(|call| (call.approval_id, call.operation_id)));
             // And the calls held for a sign-in not reached, still held.
             progress
                 .held_sign_ins
@@ -3218,13 +3229,19 @@ impl TurnRunner<'_> {
                 })
                 .map(Some);
         }
+        // A tainted task's agent keeps no process running on network its
+        // taint did not answer: ended before this call runs, so nothing the
+        // call carries reaches one.
+        let mut ended = self
+            .end_networks_before_taint(handle, progress, false)
+            .await;
         self.begin_operation(handle, turn_id, progress, operation_id, call, &prepared)?;
         // The integration an MCP call is to, should its server refuse it as
         // needing a sign-in.
         let mcp_integration = prepared.mcp_integration();
 
         let stop = origin.stop(self);
-        let outcome = if prepared.python().is_some() {
+        let mut outcome = if prepared.python().is_some() {
             self.run_python(
                 handle,
                 turn_id,
@@ -3260,6 +3277,14 @@ impl TurnRunner<'_> {
             }
             outcome
         };
+        // A result that taints the task ends them too, before the agent or
+        // its code reads it, and the agent is told which.
+        if !outcome.taints.is_empty() {
+            ended.extend(self.end_networks_before_taint(handle, progress, true).await);
+        }
+        if !ended.is_empty() {
+            outcome.observation.push_str(&ended_for_taint(&ended));
+        }
         self.record_call_outcome(handle, turn_id, progress, call, &outcome, origin)?;
         // A call its server refused before acting as needing its person's
         // sign-in, or more consent, ended definitely, and cannot return to
@@ -4295,6 +4320,39 @@ impl TurnRunner<'_> {
         Ok(())
     }
 
+    /// End this agent's processes that still run holding network its
+    /// task's private-data taint did not answer, when the task is tainted
+    /// or `tainting`, a result about to taint it
+    /// ([`crate::tools::ToolCatalog::end_networks_before_taint`]). A store
+    /// that cannot say whether the task is tainted ends them, failing
+    /// closed. Returns those ended.
+    async fn end_networks_before_taint(
+        &self,
+        handle: &SessionHandle,
+        progress: &TurnProgress,
+        tainting: bool,
+    ) -> Vec<oath_core::ids::ProcessId> {
+        let tainted = tainting
+            || self
+                .writer
+                .database()
+                .reader()
+                .and_then(|reader| {
+                    oath_store::repository::taint::get(
+                        &reader,
+                        progress.task.id,
+                        oath_core::task::TaintKind::PrivateData,
+                    )
+                })
+                .map_or(true, |taint| taint.is_some());
+        if !tainted {
+            return Vec::new();
+        }
+        self.catalog
+            .end_networks_before_taint(progress.task.id, handle.agent_id)
+            .await
+    }
+
     /// Commit a tool's result and keep its observation for the next compilation.
     ///
     /// A tool result is not appended to a conversation array. It becomes an
@@ -4402,20 +4460,18 @@ impl TurnRunner<'_> {
                 .workspace(handle.workspace_id)
         };
         // What its result carried into the task, a taint, commits with it,
-        // caused by its outcome's event, and only when it completed: a failed
-        // read carried nothing in.
+        // caused by its outcome's event, whatever its status: a failure carries
+        // one only when its server answered with words the agent then reads, a
+        // private MCP server's error result, and every other failure carries
+        // none.
         let outcome_event = self.writer.ids().next();
-        let taints = if outcome.status == OperationStatus::Completed {
-            crate::taint::record(
-                self.writer.database(),
-                progress.task.id,
-                &outcome.taints,
-                self.clock.now(),
-                |builder| attribute(builder).caused_by(outcome_event),
-            )?
-        } else {
-            Vec::new()
-        };
+        let taints = crate::taint::record(
+            self.writer.database(),
+            progress.task.id,
+            &outcome.taints,
+            self.clock.now(),
+            |builder| attribute(builder).caused_by(outcome_event),
+        )?;
         progress.last_event = crate::grants::commit_with_held_and(
             self.writer,
             attribute(builder.id(outcome_event))
@@ -7612,6 +7668,17 @@ fn question_reason(
         }
         _ => format!("{tool} needs {capability}"),
     }
+}
+
+/// What the agent is told of the processes `ended` because its task's
+/// private-data taint did not answer the network each held.
+fn ended_for_taint(ended: &[oath_core::ids::ProcessId]) -> String {
+    let named: Vec<String> = ended.iter().map(ToString::to_string).collect();
+    format!(
+        "\n[process {} stopped: this task read private data, and the network each was granted \
+         before that answers nothing; starting one again is asked about on the taint's account]",
+        named.join(", ")
+    )
 }
 
 #[cfg(test)]

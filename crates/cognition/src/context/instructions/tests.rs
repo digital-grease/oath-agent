@@ -89,24 +89,6 @@ fn only_ancestors_of_reached_paths_apply_and_never_within_git_or_oath() {
     assert!(!within_protected("docs/AGENTS.md"));
 }
 
-// What a patch wrote is its path and each rename's target, and a path that
-// cannot be compared fails closed.
-#[test]
-fn a_patch_writes_its_path_and_its_renames_and_an_unreadable_one_fails_closed() {
-    assert_eq!(
-        written_by_patch(
-            &json!({"path": "x.md", "operations": [{"op": "RENAME", "to": "AGENTS.md"}]})
-        ),
-        Some(vec!["x.md".to_owned(), "AGENTS.md".to_owned()])
-    );
-    assert_eq!(written_by_patch(&json!({"path": "../AGENTS.md"})), None);
-    assert_eq!(written_by_patch(&json!({"operations": []})), None);
-    assert_eq!(
-        written_by_patch(&json!({"path": "a", "operations": [{"op": "RENAME", "to": 7}]})),
-        None
-    );
-}
-
 // One fragment per file, kind and role `PROJECT_INSTRUCTION`, at
 // `TRUSTED_PROJECT_POLICY` and P2, rendered `FULL` with no cheaper rendering,
 // so it is never gisted; labelled with its path, saying it grants nothing and
@@ -172,7 +154,10 @@ fn a_file_an_agent_may_have_changed_is_evidence_marked_and_not_followed() {
     let text = &fragment.renderings[0].text;
     assert!(text.contains("CHANGED BY AN AGENT"), "{text}");
     assert!(text.contains("NOT followed"), "{text}");
-    assert!(text.contains("an agent's file tool wrote it"), "{text}");
+    assert!(
+        text.contains("an agent's file tool wrote where it could reach it"),
+        "{text}"
+    );
 }
 
 // 32 KiB a file, 64 KiB and 16 files a compilation; past them a pointer naming

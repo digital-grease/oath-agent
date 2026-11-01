@@ -1196,10 +1196,14 @@ impl InProcessSessionRuntime {
         // between the wait's check and the turn's `turn.waiting` was told of to
         // no one waiting yet, and a listener that missed the telling looked
         // before the wait was written, so the turn is resumed now rather than
-        // left waiting on an end that has come (found by its sweep).
+        // left waiting on an end that has come (found by its sweep). And one
+        // whose wait on a sign-in was over before it was written: a sign-in
+        // committed after its call was held and before its `turn.waiting` found
+        // no turn waiting to wake.
         let outcome = if outcome.waiting_on_agents.is_empty()
             && outcome.waiting_on_remote.is_empty()
             && !self.process_wait_is_over(&outcome)?
+            && !self.sign_in_wait_is_over(&outcome)?
         {
             outcome
         } else {
@@ -1229,7 +1233,7 @@ impl InProcessSessionRuntime {
         if outcome.status != TurnStatus::Waiting
             || outcome.waiting_on_processes.is_empty()
             || outcome.paused
-            || !outcome.waiting_on.is_empty()
+            || self.waits_on_a_pending_approval(outcome)?
             || outcome.waiting_on_question.is_some()
         {
             return Ok(false);
@@ -1243,6 +1247,48 @@ impl InProcessSessionRuntime {
             }
         }
         Ok(false)
+    }
+
+    /// Whether `outcome` waits on an approval still unanswered: a wait names
+    /// too the answered ones of calls its resumption did not reach, which
+    /// the next resumption decides.
+    fn waits_on_a_pending_approval(&self, outcome: &TurnOutcome) -> RuntimeResult<bool> {
+        if outcome.waiting_on.is_empty() {
+            return Ok(false);
+        }
+        let reader = self.db.reader()?;
+        for approval_id in &outcome.waiting_on {
+            if oath_store::repository::approval::get(&reader, *approval_id)?.is_none_or(|request| {
+                request.status == oath_core::capability::ApprovalStatus::Pending
+            }) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Whether `outcome` waits on a sign-in that is over by now: one that
+    /// committed after its call was held and before the turn's
+    /// `turn.waiting`, which nothing else would wake. A turn paused is not
+    /// resumed here; one waiting on more besides is refused by its resumption,
+    /// and stays waiting.
+    fn sign_in_wait_is_over(&self, outcome: &TurnOutcome) -> RuntimeResult<bool> {
+        if outcome.status != TurnStatus::Waiting
+            || outcome.waiting_on_sign_in.is_none()
+            || outcome.paused
+        {
+            return Ok(false);
+        }
+        let Some(turn) = session_repo::get_turn(&self.db.reader()?, outcome.turn_id)? else {
+            return Ok(false);
+        };
+        if turn.status != TurnStatus::Waiting {
+            return Ok(false);
+        }
+        let events = self.events_for_turn(&turn)?;
+        Ok(self
+            .sign_in_wait(&turn, &events)?
+            .is_some_and(|wait| wait.over))
     }
 
     /// The interruption a session's task waits to be continued from, if its

@@ -16,10 +16,13 @@
 //! the broker, a model's call and a call from code alike, decide it the same
 //! way.
 
-use oath_core::capability::{Capability, ResourceScope};
-use oath_core::ids::ExtensionId;
+use oath_core::capability::{Capability, GrantIssuer, GrantSubject, ResourceScope};
+use oath_core::ids::{ExtensionId, ProcessId, TaskId};
 use oath_core::task::{TaintKind, TaskTaint};
-use oath_store::repository::{extension as extension_repo, taint as taint_repo};
+use oath_store::repository::{
+    approval as approval_repo, extension as extension_repo, grant as grant_repo,
+    taint as taint_repo,
+};
 use oath_store::{Database, StoreResult};
 
 use crate::broker::CapabilityRequest;
@@ -138,6 +141,44 @@ pub fn constraining(db: &Database, request: &CapabilityRequest) -> StoreResult<O
         return Ok(None);
     }
     taint_repo::get(&db.reader()?, request.task_id, TaintKind::PrivateData)
+}
+
+/// Whether `process_id` holds network its task's private-data taint did
+/// not answer, were `task_id` tainted: an active `network.connect` of its
+/// own that no answer to `task_id`'s own taint question minted, so one granted
+/// before the taint, or under a standing answer, a policy file's `ALLOW` or
+/// another task's answer (a grant from before the taint answers nothing).
+///
+/// A process's destinations are fixed at its launch (provisional choice 12), so
+/// such a process would keep sending whatever reaches it after the taint,
+/// through its standard input or the workspace it reads, unasked: the host
+/// stops it once its task is tainted (stops a local server whose grant no
+/// longer answers).
+///
+/// # Errors
+///
+/// Returns the store's error; the caller treats a process it cannot judge
+/// as holding such network, failing closed.
+pub fn network_before_taint(
+    db: &Database,
+    task_id: TaskId,
+    process_id: ProcessId,
+) -> StoreResult<bool> {
+    let reader = db.reader()?;
+    for grant in grant_repo::list_active_for_subject(&reader, GrantSubject::Process(process_id))? {
+        if !is(&grant.capability, "network.connect") {
+            continue;
+        }
+        let answered_under_taint = match grant.issued_by {
+            GrantIssuer::Approval { approval_id } => approval_repo::get(&reader, approval_id)?
+                .is_some_and(|asked| asked.taint.is_some() && asked.task_id == task_id),
+            _ => false,
+        };
+        if !answered_under_taint {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// How a question names `taint` to its person, in one line: the private

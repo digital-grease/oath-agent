@@ -43,7 +43,7 @@ impl AccountKeyring for MemoryKeyring {
     }
 }
 
-/// A sign-in of another kind than ChatGPT's, as the third unit's will be.
+/// A sign-in of another kind than ChatGPT's, as a remote MCP server's is.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct Other {
     name: String,

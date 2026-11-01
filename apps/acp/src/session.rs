@@ -173,7 +173,7 @@ pub(crate) struct SignInAsk {
     pub(crate) integration: Option<String>,
     /// The tool of the call that waits, when a snapshot gave it.
     pub(crate) tool: Option<String>,
-    /// The turn that waits, when a frame named it.
+    /// The turn that waits, as a frame or a snapshot named it.
     pub(crate) turn_id: Option<TurnId>,
 }
 
@@ -412,7 +412,8 @@ impl Session {
     }
 
     /// Take in the sign-ins a snapshot shows waiting, as asked but not yet
-    /// put to the editor.
+    /// put to the editor, each with the turn that waits, so its turn going on
+    /// or ending withdraws it as a live one's does.
     pub(crate) fn seed_sign_ins(&mut self, pending: &[PendingSignIn]) {
         for pending in pending {
             let asked = self
@@ -430,6 +431,7 @@ impl Session {
                 });
             asked.ask.integration = Some(pending.integration.clone());
             asked.ask.tool = Some(pending.tool.clone());
+            asked.ask.turn_id = Some(pending.turn_id);
         }
     }
 
@@ -1682,6 +1684,7 @@ mod tests {
             operation_id: operation,
             tool: "mcp.tracker.get_issue".into(),
             agent_id: child,
+            turn_id: turn,
             requested_at: oath_core::time::Timestamp::UNIX_EPOCH,
         }]);
         let asks = session.unpresented_sign_ins();
@@ -1691,7 +1694,6 @@ mod tests {
         assert!(asks[0].text().contains("opens nothing"));
         assert!(session.unpresented_sign_ins().is_empty());
         // Its turn ends: withdrawn.
-        session.sign_ins.get_mut(&integration).unwrap().ask.turn_id = Some(turn);
         session.sign_ins.get_mut(&integration).unwrap().request = Some(9);
         let ended = session.observe(&frame(
             PublicEvent::TurnCompleted,
@@ -1702,6 +1704,57 @@ mod tests {
         assert!(
             matches!(ended.as_slice(), [Effect::Withdraw(9)]),
             "{ended:?}"
+        );
+    }
+
+    // A sign-in an editor learned of from a snapshot, with no `turn.waiting`
+    // replayed, is withdrawn there when its turn ends, as one learned live is,
+    // and a later turn's wait on the same integration is put to the editor
+    // anew, never left behind a stale request naming another call.
+    #[test]
+    fn a_sign_in_seeded_from_a_snapshot_is_withdrawn_when_its_turn_ends_and_a_later_wait_is_asked_anew()
+     {
+        let (mut session, root) = session();
+        let integration = ExtensionId::generate();
+        let first = TurnId::generate();
+        session.seed_sign_ins(&[PendingSignIn {
+            integration_id: integration,
+            integration: "tracker".into(),
+            url: None,
+            issuer: None,
+            scopes: Vec::new(),
+            operation_id: OperationId::generate(),
+            tool: "mcp.tracker.get_issue".into(),
+            agent_id: root,
+            turn_id: first,
+            requested_at: oath_core::time::Timestamp::UNIX_EPOCH,
+        }]);
+        assert_eq!(session.unpresented_sign_ins().len(), 1);
+        session.sign_ins.get_mut(&integration).unwrap().request = Some(11);
+        // Signed in elsewhere, the call sent and the turn ended.
+        let ended = session.observe(&frame(
+            PublicEvent::TurnCompleted,
+            Some(5),
+            Some(root),
+            json!({ "turn_id": first, "status": "COMPLETED", "outcome": "TURN_COMPLETE" }),
+        ));
+        assert!(
+            matches!(ended.as_slice(), [Effect::Withdraw(11)]),
+            "{ended:?}"
+        );
+        assert!(session.sign_ins.is_empty());
+        // A later turn waits on the same integration: asked anew.
+        let later = TurnId::generate();
+        let effects = session.observe(&frame(
+            PublicEvent::TurnWaiting,
+            Some(6),
+            Some(root),
+            json!({ "turn_id": later, "approval_ids": [], "integration_id": integration }),
+        ));
+        assert!(
+            matches!(effects.as_slice(), [Effect::PresentSignIn(ask)]
+                if ask.integration_id == integration && ask.turn_id == Some(later)),
+            "{effects:?}"
         );
     }
 

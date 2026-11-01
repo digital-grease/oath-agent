@@ -461,6 +461,20 @@ impl ExtensionHost {
         let remote = self
             .record_delegation(authorization, &agent, request, operation.requested_by)
             .map_err(|e| failed(format!("the delegation could not be recorded: {e}")))?;
+        // What its answer carries into the delegating task, should the
+        // remote agent answer at once: the remote task's taint, the one its
+        // delegation recorded above, passed on as a join would pass it.
+        let passed: Vec<crate::taint::Tainting> = crate::taint::Tainting::on_read(
+            agent.extension_id,
+            agent.config.data,
+            Some(operation.operation_id),
+        )
+        .map(|tainting| crate::taint::Tainting {
+            from_task_id: Some(remote.task_id),
+            ..tainting
+        })
+        .into_iter()
+        .collect();
         // Recorded, and its send not yet marked dispatched.
         oath_core::failpoint!("remote.recorded");
         mark.dispatched(Vec::new())?;
@@ -541,7 +555,11 @@ impl ExtensionHost {
                     }),
                     state: Vec::new(),
                     artifacts: result.map(|r| r.artifacts).unwrap_or_default(),
-                    taints: Vec::new(),
+                    // Its answer reached the delegating task in this
+                    // result, with nothing to join: a private agent's
+                    // taints it here, as a tainted child's result taints
+                    // its parent.
+                    taints: passed,
                 })
             }
             Err(error) => Err(self.unsent(&remote, &error, caused_by)),
@@ -1316,6 +1334,14 @@ impl ExtensionHost {
         let client = self
             .client_for(&agent, remote.session_id, context.principal_id)
             .map_err(|e| failed(e.to_string()))?;
+        // What a reply at once carries into the answering task: the remote
+        // task's taints, passed on. Read before the send, so a store that
+        // cannot be read sends nothing.
+        let passed = crate::taint::passed_from(&self.db, remote.task_id).map_err(|e| {
+            failed(format!(
+                "the remote task's taint could not be read, so nothing was sent: {e}"
+            ))
+        })?;
         mark.dispatched(Vec::new())?;
         let sent = client
             .send(&Outbound {
@@ -1460,7 +1486,11 @@ impl ExtensionHost {
             }),
             state: Vec::new(),
             artifacts: Vec::new(),
-            taints: Vec::new(),
+            // A reply quoted here reached the answering task in this
+            // result: a private agent's taints it, as its delegation's
+            // immediate answer does. A reply that said nothing carried nothing
+            // in.
+            taints: if said.is_empty() { Vec::new() } else { passed },
         })
     }
 

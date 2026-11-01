@@ -238,7 +238,7 @@ impl ExtensionHost {
         config: &IntegrationConfig,
         uri: String,
         mark: &mut dyn oath_execution::DispatchMark,
-    ) -> CapabilityResult<ToolResult> {
+    ) -> Result<ToolResult, Box<crate::extensions::CallFailure>> {
         oath_execution::capability::integration::require_mcp(
             authorization,
             oath_core::extension::ToolClassification::Read,
@@ -262,9 +262,14 @@ impl ExtensionHost {
         // A read is safely retried and never marked; the mark is the turn's to
         // keep or not.
         mark.dispatched(Vec::new())?;
+        // A JSON-RPC error is the server's answer, which a private
+        // integration's taints with as its contents would.
         let outcome = gateway
             .read_resource(context.session_id, &connection, extension, &uri)
-            .await?;
+            .await
+            .map_err(|failed| {
+                crate::extensions::CallFailure::of(*failed, context, extension, config)
+            })?;
         // The server answered, and its answer is not yet recorded.
         oath_core::failpoint!("mcp.response_received");
         let taints = taints_on_read(context, extension, config);

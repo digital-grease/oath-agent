@@ -533,6 +533,7 @@ impl ExtensionHost {
             db: &self.db,
             clock: self.clock.as_ref(),
             intersection,
+            scrubber: &scrubber,
             inner: calls,
             denied: false,
         };
@@ -877,10 +878,15 @@ fn needed(service: &str, method: &str, arguments: &serde_json::Value) -> Option<
 /// A skill's host calls, within its intersection: a call the intersection
 /// does not cover is refused here, and one it covers goes on to the caller's
 /// handler, which runs it as an operation of the agent and decides it again.
+/// A call whose arguments carry a value or stand-in its runner holds is
+/// refused here too, before the handler records it.
 struct Gate<'a> {
     db: &'a Database,
     clock: &'a dyn oath_core::time::Clock,
     intersection: &'a Intersection,
+    /// What its runner holds of its own, values and stand-ins, which no
+    /// record holds.
+    scrubber: &'a oath_execution::scrub::Scrubber,
     inner: &'a mut dyn HostCallHandler,
     /// Whether a call was refused for want of authority, here or by the
     /// handler.
@@ -905,6 +911,19 @@ impl HostCallHandler for Gate<'_> {
         arguments: serde_json::Value,
         stop: tokio::sync::watch::Receiver<bool>,
     ) -> Result<serde_json::Value, HostCallError> {
+        // The handler records a call's arguments with its operation, so a
+        // call carrying a value or stand-in the runner holds is refused
+        // whole: replacing it would change what the call does, a file
+        // written with a marker for its credential.
+        if carries(self.scrubber, &arguments) {
+            return Err(HostCallError {
+                kind: "invalid_arguments".to_owned(),
+                message: format!(
+                    "a skill's host call may not carry a secret's value or stand-in its runner \
+                     holds, and `{service}.{method}`'s arguments do: nothing was done or recorded"
+                ),
+            });
+        }
         let Some(needed) = needed(service, method, &arguments) else {
             return Err(HostCallError {
                 kind: "unsupported".to_owned(),
@@ -935,6 +954,26 @@ impl HostCallHandler for Gate<'_> {
         }
         answer
     }
+}
+
+/// Whether `arguments` hold any form of a value or stand-in `scrubber`
+/// holds: in their JSON text, which a record keeps, or in any string or key
+/// of them as it is, which escaping in that text would hide.
+fn carries(scrubber: &oath_execution::scrub::Scrubber, arguments: &serde_json::Value) -> bool {
+    fn found(scrubber: &oath_execution::scrub::Scrubber, text: &str) -> bool {
+        oath_execution::scrub::Scrubber::whole(scrubber, text.as_bytes()) != text.as_bytes()
+    }
+    fn within(scrubber: &oath_execution::scrub::Scrubber, value: &serde_json::Value) -> bool {
+        match value {
+            serde_json::Value::String(text) => found(scrubber, text),
+            serde_json::Value::Array(items) => items.iter().any(|item| within(scrubber, item)),
+            serde_json::Value::Object(fields) => fields
+                .iter()
+                .any(|(key, field)| found(scrubber, key) || within(scrubber, field)),
+            _ => false,
+        }
+    }
+    scrubber.is_active() && (found(scrubber, &arguments.to_string()) || within(scrubber, arguments))
 }
 
 /// An invocation's typed failure, as the operation records it.
@@ -1207,10 +1246,12 @@ mod tests {
         intersection: &Intersection,
     ) -> Result<serde_json::Value, HostCallError> {
         let mut inner = Answers;
+        let scrubber = oath_execution::scrub::Scrubber::none();
         let mut gate = Gate {
             db,
             clock,
             intersection,
+            scrubber: &scrubber,
             inner: &mut inner,
             denied: false,
         };
@@ -1268,6 +1309,87 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(refused.kind, "denied", "lapsed: {refused:?}");
+    }
+
+    // A skill's runner holding a revealed value or a stand-in may not hand it
+    // to the host in a call's arguments, which the caller's handler records
+    // with its operation: the call is refused before the handler is reached, in
+    // its JSON text or in a string escaping would hide, and a call carrying
+    // neither goes on.
+    #[tokio::test]
+    async fn a_skills_host_call_carrying_a_value_or_stand_in_it_holds_is_refused_before_it_is_recorded()
+     {
+        struct Recorded(Vec<serde_json::Value>);
+
+        #[async_trait::async_trait]
+        impl HostCallHandler for Recorded {
+            async fn call(
+                &mut self,
+                _service: &str,
+                _method: &str,
+                arguments: serde_json::Value,
+                _stop: tokio::sync::watch::Receiver<bool>,
+            ) -> Result<serde_json::Value, HostCallError> {
+                self.0.push(arguments);
+                Ok(serde_json::json!("done"))
+            }
+        }
+
+        const REVEALED: &str = "npm_revealed\"value\\0123";
+        const STAND_IN: &str = "oath_si_0123456789abcdef";
+        let (_dir, db, _writer, clock, _caller, intersection) = derived(None);
+        let scrubber =
+            oath_execution::scrub::Scrubber::for_values([REVEALED.as_bytes(), STAND_IN.as_bytes()]);
+        let mut inner = Recorded(Vec::new());
+        let mut gate = Gate {
+            db: &db,
+            clock: clock.as_ref(),
+            intersection: &intersection,
+            scrubber: &scrubber,
+            inner: &mut inner,
+            denied: false,
+        };
+        let carrying = [
+            ("fs", "read", serde_json::json!({ "path": STAND_IN })),
+            (
+                "fs",
+                "search",
+                serde_json::json!({ "query": format!("token {REVEALED}") }),
+            ),
+            (
+                "fs",
+                "patch",
+                serde_json::json!({
+                    "path": ".npmrc",
+                    "operations": [{
+                        "op": "CREATE_FILE",
+                        "content": format!("//registry.npmjs.org/:_authToken={REVEALED}\n"),
+                    }],
+                }),
+            ),
+            ("artifacts", "search", serde_json::json!({ STAND_IN: 1 })),
+        ];
+        for (service, method, arguments) in carrying {
+            let (_stop, stopped) = tokio::sync::watch::channel(false);
+            let refused = gate
+                .call(service, method, arguments, stopped)
+                .await
+                .unwrap_err();
+            assert_eq!(refused.kind, "invalid_arguments", "{service}.{method}");
+            assert!(!refused.message.contains(REVEALED));
+            assert!(!refused.message.contains(STAND_IN));
+        }
+        assert!(!gate.denied, "carrying a value is not a want of authority");
+        let (_stop, stopped) = tokio::sync::watch::channel(false);
+        gate.call(
+            "fs",
+            "read",
+            serde_json::json!({ "path": "notes.txt" }),
+            stopped,
+        )
+        .await
+        .unwrap();
+        assert_eq!(inner.0, [serde_json::json!({ "path": "notes.txt" })]);
     }
 
     #[test]

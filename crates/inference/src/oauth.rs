@@ -400,7 +400,16 @@ impl Attempt {
             .map(|(k, v)| format!("{k}={}", percent_encode(v)))
             .collect::<Vec<_>>()
             .join("&");
-        Secret::new(format!("{}?{query}", server.authorization_endpoint))
+        // An endpoint's own query is kept, the request's parameters added
+        // after it (RFC 6749): a remote server's metadata may name one, as a
+        // tenant's policy.
+        let endpoint = &server.authorization_endpoint;
+        let separator = match endpoint.split_once('?') {
+            None => "?",
+            Some((_, own)) if own.is_empty() || own.ends_with('&') => "",
+            Some(_) => "&",
+        };
+        Secret::new(format!("{endpoint}{separator}{query}"))
     }
 
     /// Whether `callback` is this attempt's and was not declined: its
