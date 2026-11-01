@@ -180,6 +180,13 @@ pub struct UserMessageReceived {
     /// could attach anything.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub attachments: Vec<EditorAttachment>,
+    /// The MCP prompt the person invoked with it, the integration, the
+    /// prompt and the arguments they gave, as their words. What the server
+    /// answered is not here: it is stored as an artifact and compiled as the
+    /// server's. Absent from a message that invoked none, and from every record
+    /// written.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub integration_prompt: Option<crate::extension::IntegrationPromptInvocation>,
 }
 
 /// Content a person's editor attached to a message, as the editor showed it
@@ -669,6 +676,13 @@ pub struct IntegrationCatalogUpdated {
     pub added: u32,
     /// How many it no longer lists.
     pub removed: u32,
+    /// How many resources and resource templates it listed. Additive: 0, and
+    /// absent, when it lists none, or before the host asks for them.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub resources: u32,
+    /// How many prompts it listed. Additive, as `resources` is.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub prompts: u32,
 }
 
 /// A remote agent's card was read and differs from the one recorded before
@@ -2542,6 +2556,11 @@ pub struct TurnWaiting {
     /// have started a model call. Additive, and absent when false.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub paused: bool,
+    /// The MCP integration a held call waits to have signed in, or to be
+    /// given more consent at. Woken by that integration's
+    /// `integration.signed_in`. Additive: no other wait has one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub integration_id: Option<crate::ids::ExtensionId>,
 }
 
 /// A Python kernel announced itself and is `RUNNING`.
@@ -2874,6 +2893,103 @@ impl From<&crate::kernel_environment::KernelEnvironment> for KernelEnvironmentRe
     }
 }
 
+/// A person signed in to a remote MCP server by OAuth, and the host keeps
+/// the session.
+///
+/// On the integration's extension's stream, attributed to the person. The
+/// session's record and tokens are outside the store, so this names the
+/// sign-in and never a token, a code or a client's secret. Its commit wakes
+/// every call held waiting on the integration's sign-in. Withheld from
+/// clients: a client reads what is signed in from the snapshot.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct IntegrationSignedIn {
+    /// The integration.
+    pub extension_id: crate::ids::ExtensionId,
+    /// The authorization server signed in at, its issuer identifier.
+    pub issuer: String,
+    /// The scopes it granted.
+    pub scopes: Vec<String>,
+    /// When the access it gave expires, if it said; renewal is the host's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<crate::time::Timestamp>,
+    /// Who signed in.
+    pub signed_in_by: PrincipalId,
+}
+
+/// A person signed out of a remote MCP server, and the host keeps its
+/// session no longer.
+///
+/// On the integration's extension's stream, attributed to the person.
+/// Withheld from clients, as signing in is.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct IntegrationSignedOut {
+    /// The integration.
+    pub extension_id: crate::ids::ExtensionId,
+    /// Whether the issuer revoked the session; false where it offers no
+    /// revocation, and the person is told to revoke the app at the server.
+    pub revoked: bool,
+    /// Who signed out.
+    pub signed_out_by: PrincipalId,
+}
+
+/// A task read from a private source, and is tainted.
+///
+/// On the task's stream, once per task and kind, committed with the result
+/// that caused it and inserting the `TaskTaint`. Exposed to clients: a person
+/// is asked about every open-world write while it holds, and a client shows
+/// why.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct TaskTainted {
+    /// The task.
+    pub task_id: crate::ids::TaskId,
+    /// What it says.
+    pub kind: crate::task::TaintKind,
+    /// The private integration whose data it read.
+    pub integration_id: crate::ids::ExtensionId,
+    /// The read it descends from.
+    pub operation_id: OperationId,
+    /// The task it passed from, absent when the task's own read caused it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_task_id: Option<crate::ids::TaskId>,
+}
+
+impl From<&crate::task::TaskTaint> for TaskTainted {
+    fn from(taint: &crate::task::TaskTaint) -> Self {
+        Self {
+            task_id: taint.task_id,
+            kind: taint.kind,
+            integration_id: taint.integration_id,
+            operation_id: taint.operation_id,
+            from_task_id: taint.from_task_id,
+        }
+    }
+}
+
+/// A project instruction file's content was accepted, and is followed.
+///
+/// On the folder's root workspace's stream, the record being the folder's
+/// and no session's. A person's acceptance names them and is attributed to
+/// them; the host's, on reading a file no agent of it could have written
+/// since its last accepted read, names no one. Inserts or updates the
+/// `InstructionFile` in the same commit. Withheld from clients: a client reads
+/// unaccepted files from the snapshot.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct WorkspaceInstructionAccepted {
+    /// The folder, by its root workspace.
+    pub workspace_id: WorkspaceId,
+    /// The file, relative to the folder.
+    pub path: String,
+    /// The digest of the content accepted.
+    pub digest: ContentDigest,
+    /// The person who accepted it; absent when the host did.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accepted_by: Option<PrincipalId>,
+}
+
 /// A name as a kernel listing keeps it: at most
 /// [`KernelSnapshotCreated::NAME_CHARS`] characters.
 fn listed_name(name: &str) -> String {
@@ -3109,6 +3225,18 @@ pub enum DomainEvent {
     /// See [`KernelEnvironmentRecorded`].
     #[serde(rename = "kernel.environment.recorded")]
     KernelEnvironmentRecorded(KernelEnvironmentRecorded),
+    /// See [`IntegrationSignedIn`].
+    #[serde(rename = "integration.signed_in")]
+    IntegrationSignedIn(IntegrationSignedIn),
+    /// See [`IntegrationSignedOut`].
+    #[serde(rename = "integration.signed_out")]
+    IntegrationSignedOut(IntegrationSignedOut),
+    /// See [`TaskTainted`].
+    #[serde(rename = "task.tainted")]
+    TaskTainted(TaskTainted),
+    /// See [`WorkspaceInstructionAccepted`].
+    #[serde(rename = "workspace.instruction.accepted")]
+    WorkspaceInstructionAccepted(WorkspaceInstructionAccepted),
     /// See [`MemoryProposalCreated`].
     #[serde(rename = "memory.proposal.created")]
     MemoryProposalCreated(MemoryProposalCreated),
@@ -3432,6 +3560,10 @@ impl DomainEvent {
             Self::KernelNamespaceDiscarded(_) => "kernel.namespace.discarded",
             Self::KernelDisplayProduced(_) => "kernel.display.produced",
             Self::KernelEnvironmentRecorded(_) => "kernel.environment.recorded",
+            Self::IntegrationSignedIn(_) => "integration.signed_in",
+            Self::IntegrationSignedOut(_) => "integration.signed_out",
+            Self::TaskTainted(_) => "task.tainted",
+            Self::WorkspaceInstructionAccepted(_) => "workspace.instruction.accepted",
             Self::MemoryProposalCreated(_) => "memory.proposal.created",
             Self::MemoryProposalRefused(_) => "memory.proposal.refused",
             Self::MemoryCurated(_) => "memory.curated",
@@ -3607,6 +3739,11 @@ mod tests {
                 fork_cursor: None,
             }),
             DomainEvent::UserMessageReceived(UserMessageReceived {
+                integration_prompt: Some(crate::extension::IntegrationPromptInvocation {
+                    integration_id: crate::ids::ExtensionId::generate(),
+                    prompt: "triage".into(),
+                    arguments: [("issue".to_owned(), "42".to_owned())].into(),
+                }),
                 content: ContentRef::inline("hi").unwrap(),
                 attachments: Vec::new(),
             }),
@@ -3895,6 +4032,7 @@ mod tests {
                 turn_id: TurnId::generate(),
             }),
             DomainEvent::TurnWaiting(TurnWaiting {
+                integration_id: Some(crate::ids::ExtensionId::generate()),
                 paused: false,
                 process_ids: Vec::new(),
                 question_id: None,
@@ -4191,6 +4329,8 @@ mod tests {
                 path: "references/checklist.md".into(),
             }),
             DomainEvent::IntegrationCatalogUpdated(IntegrationCatalogUpdated {
+                prompts: 2,
+                resources: 5,
                 extension_id: crate::ids::ExtensionId::generate(),
                 identity: identity(),
                 catalog_version: 2,
@@ -4466,6 +4606,31 @@ mod tests {
                 replaces: Some(crate::ids::KernelEnvironmentId::generate()),
                 recorded_by: crate::principal::LOCAL_USER,
             }),
+            DomainEvent::IntegrationSignedIn(IntegrationSignedIn {
+                extension_id: crate::ids::ExtensionId::generate(),
+                issuer: "https://auth.example.com".into(),
+                scopes: vec!["repo".into()],
+                expires_at: Some(Timestamp::UNIX_EPOCH),
+                signed_in_by: crate::principal::LOCAL_USER,
+            }),
+            DomainEvent::IntegrationSignedOut(IntegrationSignedOut {
+                extension_id: crate::ids::ExtensionId::generate(),
+                revoked: true,
+                signed_out_by: crate::principal::LOCAL_USER,
+            }),
+            DomainEvent::TaskTainted(TaskTainted {
+                task_id: crate::ids::TaskId::generate(),
+                kind: crate::task::TaintKind::PrivateData,
+                integration_id: crate::ids::ExtensionId::generate(),
+                operation_id: OperationId::generate(),
+                from_task_id: Some(crate::ids::TaskId::generate()),
+            }),
+            DomainEvent::WorkspaceInstructionAccepted(WorkspaceInstructionAccepted {
+                workspace_id: WorkspaceId::generate(),
+                path: "docs/AGENTS.md".into(),
+                digest: digest(),
+                accepted_by: Some(crate::principal::LOCAL_USER),
+            }),
             DomainEvent::ProtectedPathAttempt(
                 ProtectedPathAttempt::new(
                     ProcessId::generate(),
@@ -4725,11 +4890,15 @@ mod tests {
                 DomainEvent::EgressUsed(_) => 134,
                 DomainEvent::SecretRevealRequested(_) => 135,
                 DomainEvent::KernelEnvironmentRecorded(_) => 136,
+                DomainEvent::IntegrationSignedIn(_) => 137,
+                DomainEvent::IntegrationSignedOut(_) => 138,
+                DomainEvent::TaskTainted(_) => 139,
+                DomainEvent::WorkspaceInstructionAccepted(_) => 140,
             }
         }
         let listed: std::collections::BTreeSet<usize> =
             all_variants().iter().map(ordinal).collect();
-        assert_eq!(listed.len(), 137);
+        assert_eq!(listed.len(), 141);
     }
 
     #[test]
@@ -4786,8 +4955,9 @@ mod tests {
         // agent's card and five remote task rows; five session lifecycle rows,
         // a runtime checkpoint and three person-question rows; namespace
         // discard and display rows; protected path, two egress rows and a
-        // secret's reveal; kernel environment.
-        assert_eq!(all_variants().len(), 137);
+        // secret's reveal; kernel environment; sign-in and sign-out, a task's
+        // taint and an instruction file's acceptance.
+        assert_eq!(all_variants().len(), 141);
     }
 
     #[test]
@@ -4876,6 +5046,8 @@ mod tests {
                 "inference.route.selected",
                 "integration.card.recorded",
                 "integration.catalog.updated",
+                "integration.signed_in",
+                "integration.signed_out",
                 "kernel.display.produced",
                 "kernel.ended",
                 "kernel.environment.recorded",
@@ -4944,6 +5116,7 @@ mod tests {
                 "task.created",
                 "task.deliverable.produced",
                 "task.state.updated",
+                "task.tainted",
                 "tool.call.requested",
                 "turn.completed",
                 "turn.resumed",
@@ -4953,6 +5126,7 @@ mod tests {
                 "working_memory.item.expired",
                 "workspace.created",
                 "workspace.ended",
+                "workspace.instruction.accepted",
                 "workspace.protected_path.attempted",
                 "workspace.trust.granted",
                 "workspace.trust.revoked",
@@ -5395,5 +5569,53 @@ mod tests {
         );
         let wire = serde_json::to_value(&none).unwrap();
         assert!(wire.get("text").is_none(), "{wire}");
+    }
+
+    // `turn.waiting`'s `integration_id`, `integration.catalog.updated`'s counts
+    // and a person's message's `integration_prompt` are additive, so a record
+    // written before reads back as it was and is written back without them; a
+    // taint's event carries its record's fields.
+    #[test]
+    fn milestone_19s_additions_are_additive_and_a_taint_carries_its_record() {
+        let turn = crate::ids::TurnId::generate();
+        let older = serde_json::json!({"turn_id": turn, "approval_ids": []});
+        let waiting: TurnWaiting = serde_json::from_value(older.clone()).unwrap();
+        assert_eq!(waiting.integration_id, None);
+        assert_eq!(serde_json::to_value(&waiting).unwrap(), older);
+        let extension = crate::ids::ExtensionId::generate();
+        let catalog = serde_json::json!({
+            "extension_id": extension,
+            "identity": {"class": "EXTERNAL_INTEGRATION", "publisher": "acme",
+                         "name": "github", "version": "1",
+                         "digest": "blake3:0101010101010101010101010101010101010101010101010101010101010101"},
+            "catalog_version": 3, "listed": 4, "added": 1, "removed": 0,
+        });
+        let updated: IntegrationCatalogUpdated = serde_json::from_value(catalog.clone()).unwrap();
+        assert_eq!((updated.resources, updated.prompts), (0, 0));
+        assert_eq!(serde_json::to_value(&updated).unwrap(), catalog);
+        let message = serde_json::json!({"content": {"kind": "INLINE", "text": "hi"}});
+        let received: UserMessageReceived = serde_json::from_value(message.clone()).unwrap();
+        assert!(received.integration_prompt.is_none());
+        assert_eq!(serde_json::to_value(&received).unwrap(), message);
+        let taint = crate::task::TaskTaint {
+            task_id: crate::ids::TaskId::generate(),
+            kind: crate::task::TaintKind::PrivateData,
+            integration_id: extension,
+            operation_id: OperationId::generate(),
+            from_task_id: None,
+            tainted_at: Timestamp::UNIX_EPOCH,
+        };
+        let tainted = TaskTainted::from(&taint);
+        assert_eq!(
+            (
+                tainted.task_id,
+                tainted.integration_id,
+                tainted.operation_id
+            ),
+            (taint.task_id, taint.integration_id, taint.operation_id)
+        );
+        let wire = serde_json::to_value(&tainted).unwrap();
+        assert_eq!(wire["kind"], "PRIVATE_DATA");
+        assert!(wire.get("from_task_id").is_none(), "{wire}");
     }
 }

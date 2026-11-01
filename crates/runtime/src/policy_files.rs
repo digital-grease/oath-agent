@@ -715,7 +715,7 @@ fn integration_scope(
     Ok(match resolve(name, remote)? {
         Some(integration_id) => Scoped::To(oath_core::capability::ResourceScope::Integration {
             integration_id,
-            tool,
+            item: tool.map(oath_core::capability::IntegrationItem::Tool),
         }),
         None => Scoped::Unknown,
     })

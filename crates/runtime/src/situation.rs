@@ -697,6 +697,7 @@ mod tests {
         // is not shown them again.
         let artifact_id = ArtifactId::generate();
         let message = oath_core::event::UserMessageReceived {
+            integration_prompt: None,
             content: ContentRef::inline("what does this do?").unwrap(),
             attachments: vec![oath_core::event::EditorAttachment {
                 artifact_id,

@@ -729,6 +729,7 @@ fn only_a_waiting_turn_resumes() {
             &h,
             StreamRef::session(b.session_id),
             DomainEvent::TurnWaiting(TurnWaiting {
+                integration_id: None,
                 paused: false,
                 process_ids: Vec::new(),
                 question_id: None,

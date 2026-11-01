@@ -302,7 +302,18 @@ pub enum StateMutation {
         server_description: Option<String>,
         /// Every tool it listed and offers.
         tools: Vec<oath_core::extension::IntegrationTool>,
+        /// Every resource and template it listed, replacing those before.
+        resources: Vec<oath_core::extension::IntegrationResource>,
+        /// Every prompt it listed, replacing those before.
+        prompts: Vec<oath_core::extension::IntegrationPrompt>,
     },
+    /// Record a task's taint, once per task and kind. Commits with
+    /// `task.tainted`.
+    InsertTaskTaint(oath_core::task::TaskTaint),
+    /// Record a folder's instruction file as last read, or what changed in
+    /// it. Commits with `workspace.instruction.accepted` when its content is
+    /// accepted.
+    RecordInstructionFile(oath_core::workspace::InstructionFile),
     /// Record a tool's selection, or its use again. Commits with the
     /// operation that selected or called it.
     RecordIntegrationSelection(Box<oath_core::extension::IntegrationSelection>),
@@ -1361,9 +1372,9 @@ fn apply_mutation(
 ) -> StoreResult<()> {
     use repository::{
         agent, agent_message, approval, budget, catalog, changeset, constraint, context,
-        credential, extension, grant, inference, kernel, kernel_environment, memory, operation,
-        person_question, plugin, policy, principal, process, projection, remote_task,
-        runtime_checkpoint, sandbox, session, session_deletion, task, trust, working_memory,
+        credential, extension, grant, inference, instruction, kernel, kernel_environment, memory,
+        operation, person_question, plugin, policy, principal, process, projection, remote_task,
+        runtime_checkpoint, sandbox, session, session_deletion, taint, task, trust, working_memory,
         workspace,
     };
 
@@ -1725,6 +1736,8 @@ fn apply_mutation(
             protocol_version,
             server_description,
             tools,
+            resources,
+            prompts,
         } => extension::replace_catalog(
             tx,
             *extension_id,
@@ -1732,7 +1745,11 @@ fn apply_mutation(
             protocol_version.as_deref(),
             server_description.as_deref(),
             tools,
+            resources,
+            prompts,
         )?,
+        StateMutation::InsertTaskTaint(t) => taint::insert(tx, t)?,
+        StateMutation::RecordInstructionFile(f) => instruction::record(tx, f)?,
         StateMutation::RecordIntegrationSelection(s) => extension::record_selection(tx, s)?,
         StateMutation::DropIntegrationSelection {
             agent_id,

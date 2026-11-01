@@ -401,6 +401,7 @@ fn every_stream_kind_survives_a_storage_round_trip() {
                     stream.clone(),
                     h.now(),
                     DomainEvent::UserMessageReceived(UserMessageReceived {
+                        integration_prompt: None,
                         content: oath_core::event::ContentRef::inline("probe").unwrap(),
                         attachments: Vec::new(),
                     }),

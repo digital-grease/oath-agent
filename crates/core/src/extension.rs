@@ -331,6 +331,210 @@ pub struct IntegrationTool {
     pub available: bool,
 }
 
+/// One resource, or resource template, of an MCP integration's catalog.
+///
+/// Listed with the tools, from `resources/list` and
+/// `resources/templates/list`, and replaced whole with each listing: a URI
+/// is read only when its server listed it, matches a listed template, or a
+/// link from the same server reached the task. Its text is the server's
+/// words, evidence and never instruction.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct IntegrationResource {
+    /// Its integration.
+    pub extension_id: ExtensionId,
+    /// Its URI, or, for a template, its RFC 6570 form.
+    pub uri: String,
+    /// Whether it is a template rather than one resource.
+    pub template: bool,
+    /// The server's name for it.
+    pub name: String,
+    /// A title for a person, as the server gave it.
+    pub title: Option<String>,
+    /// The server's description, cut.
+    pub description: Option<String>,
+    /// Its media type, as the server gave it.
+    pub media_type: Option<String>,
+    /// The catalog version it was listed in.
+    pub catalog_version: u64,
+}
+
+/// The longest resource URI or template recorded.
+///
+/// **Provisional**: 2 KiB, a URL's practical bound, so a listing a server pads
+/// cannot fill the catalog, and a longer one is left out of it.
+pub const MAX_RESOURCE_URI_BYTES: usize = 2_048;
+
+/// One prompt of an MCP integration's catalog.
+///
+/// Offered to the person alone, never to a model: a prompt is user-invoked,
+/// and what it returns is compiled as the server's words.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct IntegrationPrompt {
+    /// Its integration.
+    pub extension_id: ExtensionId,
+    /// The server's name for it.
+    pub name: String,
+    /// A title for a person, as the server gave it.
+    pub title: Option<String>,
+    /// The server's description, cut.
+    pub description: Option<String>,
+    /// The arguments it takes, in the server's order.
+    pub arguments: Vec<PromptArgument>,
+    /// The catalog version it was listed in.
+    pub catalog_version: u64,
+}
+
+/// One argument a prompt takes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct PromptArgument {
+    /// Its name.
+    pub name: String,
+    /// The server's description of it, cut.
+    pub description: Option<String>,
+    /// Whether the prompt needs it.
+    pub required: bool,
+}
+
+/// A person's invocation of an MCP prompt, as their message records it: the
+/// integration, the prompt and the arguments they gave, their words. What the
+/// server answered is not here; it is stored as an artifact and compiled as the
+/// server's.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct IntegrationPromptInvocation {
+    /// The integration.
+    pub integration_id: ExtensionId,
+    /// The prompt, by its name.
+    pub prompt: String,
+    /// Each argument's value, by its name; every value a string.
+    pub arguments: std::collections::BTreeMap<String, String>,
+}
+
+/// The most arguments a prompt's invocation carries.
+///
+/// **Provisional**: question bound, sixteen.
+pub const MAX_PROMPT_ARGUMENTS: usize = 16;
+
+/// The most characters one argument's value carries.
+///
+/// **Provisional**: question bound, 4,000.
+pub const MAX_PROMPT_ARGUMENT_CHARS: usize = 4_000;
+
+/// Whether `text` is a name a server's item can be recorded by: not empty,
+/// no longer than [`MAX_RESOURCE_URI_BYTES`], with no control character.
+fn recordable(text: &str) -> bool {
+    !text.is_empty() && text.len() <= MAX_RESOURCE_URI_BYTES && !text.chars().any(char::is_control)
+}
+
+impl IntegrationResource {
+    /// Refuse a resource the catalog cannot hold: an empty, overlong or
+    /// control-bearing URI or name, an empty media type, or a version
+    /// before the first listing.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::error::DomainError::Malformed`] naming the rule.
+    pub fn validate(&self) -> Result<(), crate::error::DomainError> {
+        let malformed = |field, reason| Err(crate::error::DomainError::Malformed { field, reason });
+        if !recordable(&self.uri) {
+            return malformed(
+                "integration_resource.uri",
+                "1 to 2,048 bytes with no control character",
+            );
+        }
+        if !recordable(&self.name) {
+            return malformed(
+                "integration_resource.name",
+                "1 to 2,048 bytes with no control character",
+            );
+        }
+        if self.media_type.as_deref().is_some_and(|m| !recordable(m)) {
+            return malformed(
+                "integration_resource.media_type",
+                "1 to 2,048 bytes with no control character when given",
+            );
+        }
+        if self.catalog_version == 0 {
+            return malformed(
+                "integration_resource.catalog_version",
+                "listed in a catalog version, the first being 1",
+            );
+        }
+        Ok(())
+    }
+}
+
+impl IntegrationPrompt {
+    /// Refuse a prompt the catalog cannot hold: an empty or control-bearing
+    /// name, an argument with none or named twice, or a version before the
+    /// first listing.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::error::DomainError::Malformed`] naming the rule.
+    pub fn validate(&self) -> Result<(), crate::error::DomainError> {
+        let malformed = |field, reason| Err(crate::error::DomainError::Malformed { field, reason });
+        if !recordable(&self.name) {
+            return malformed(
+                "integration_prompt.name",
+                "1 to 2,048 bytes with no control character",
+            );
+        }
+        let mut names = std::collections::BTreeSet::new();
+        for argument in &self.arguments {
+            if !recordable(&argument.name) || !names.insert(argument.name.as_str()) {
+                return malformed(
+                    "integration_prompt.arguments",
+                    "each argument is named, once, with no control character",
+                );
+            }
+        }
+        if self.catalog_version == 0 {
+            return malformed(
+                "integration_prompt.catalog_version",
+                "listed in a catalog version, the first being 1",
+            );
+        }
+        Ok(())
+    }
+}
+
+impl IntegrationPromptInvocation {
+    /// Refuse an invocation past its bounds: no prompt named, more than
+    /// [`MAX_PROMPT_ARGUMENTS`] arguments, an argument with no name or a
+    /// control character in it, or a value past
+    /// [`MAX_PROMPT_ARGUMENT_CHARS`] characters.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::error::DomainError::Malformed`] naming the rule.
+    pub fn validate(&self) -> Result<(), crate::error::DomainError> {
+        let malformed = |field, reason| Err(crate::error::DomainError::Malformed { field, reason });
+        if !recordable(&self.prompt) {
+            return malformed(
+                "integration_prompt.prompt",
+                "1 to 2,048 bytes with no control character",
+            );
+        }
+        if self.arguments.len() > MAX_PROMPT_ARGUMENTS {
+            return malformed("integration_prompt.arguments", "at most sixteen arguments");
+        }
+        for (name, value) in &self.arguments {
+            if !recordable(name) || value.chars().count() > MAX_PROMPT_ARGUMENT_CHARS {
+                return malformed(
+                    "integration_prompt.arguments",
+                    "each argument named with no control character, its value at most 4,000 \
+                     characters",
+                );
+            }
+        }
+        Ok(())
+    }
+}
+
 /// A tool an agent selected for its task.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
@@ -587,5 +791,91 @@ mod tests {
         for bad in ["", "Release", "-a", "a-", "a--b", "a_b", &"a".repeat(65)] {
             assert!(!valid_skill_name(bad), "{bad}");
         }
+    }
+
+    // A resource, a prompt and a person's invocation of one are held to the
+    // catalog's and the invocation's bounds, and refused past them.
+    #[test]
+    fn a_resource_a_prompt_and_an_invocation_are_held_to_their_bounds() {
+        let id = ExtensionId::generate();
+        let resource = IntegrationResource {
+            extension_id: id,
+            uri: "file:///repo/README.md".into(),
+            template: false,
+            name: "README".into(),
+            title: None,
+            description: Some("the readme".into()),
+            media_type: Some("text/markdown".into()),
+            catalog_version: 1,
+        };
+        assert!(resource.validate().is_ok());
+        for refused in [
+            IntegrationResource {
+                uri: String::new(),
+                ..resource.clone()
+            },
+            IntegrationResource {
+                uri: format!("file:///{}", "a".repeat(MAX_RESOURCE_URI_BYTES)),
+                ..resource.clone()
+            },
+            IntegrationResource {
+                name: "a\nb".into(),
+                ..resource.clone()
+            },
+            IntegrationResource {
+                media_type: Some(String::new()),
+                ..resource.clone()
+            },
+            IntegrationResource {
+                catalog_version: 0,
+                ..resource.clone()
+            },
+        ] {
+            assert!(refused.validate().is_err(), "{refused:?}");
+        }
+        let argument = |name: &str| PromptArgument {
+            name: name.into(),
+            description: None,
+            required: true,
+        };
+        let prompt = IntegrationPrompt {
+            extension_id: id,
+            name: "triage".into(),
+            title: None,
+            description: None,
+            arguments: vec![argument("issue"), argument("label")],
+            catalog_version: 2,
+        };
+        assert!(prompt.validate().is_ok());
+        assert!(
+            IntegrationPrompt {
+                arguments: vec![argument("issue"), argument("issue")],
+                ..prompt.clone()
+            }
+            .validate()
+            .is_err()
+        );
+        let invocation = IntegrationPromptInvocation {
+            integration_id: id,
+            prompt: "triage".into(),
+            arguments: [("issue".to_owned(), "x".repeat(MAX_PROMPT_ARGUMENT_CHARS))].into(),
+        };
+        assert!(invocation.validate().is_ok());
+        let long = IntegrationPromptInvocation {
+            arguments: [(
+                "issue".to_owned(),
+                "x".repeat(MAX_PROMPT_ARGUMENT_CHARS + 1),
+            )]
+            .into(),
+            ..invocation.clone()
+        };
+        assert!(long.validate().is_err());
+        let many = IntegrationPromptInvocation {
+            arguments: (0..=MAX_PROMPT_ARGUMENTS)
+                .map(|i| (format!("a{i}"), String::new()))
+                .collect(),
+            ..invocation.clone()
+        };
+        assert!(many.validate().is_err());
     }
 }

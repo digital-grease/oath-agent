@@ -736,6 +736,7 @@ impl CredentialBinding {
     ///
     /// Returns [`crate::error::DomainError::Malformed`] naming the rule.
     pub fn validate(&self) -> Result<(), crate::error::DomainError> {
+        self.validate_oauth()?;
         let malformed = |reason| {
             Err(crate::error::DomainError::Malformed {
                 field: "credential_binding.process",
@@ -775,6 +776,50 @@ impl CredentialBinding {
     }
 }
 
+impl CredentialBinding {
+    /// Refuse an OAuth binding that is not an integration's, read from its
+    /// own session alone: an `OAUTH` binding is for an MCP integration, never a
+    /// deployment, an exporter's destination or processes, and has exactly one
+    /// source, the `OAUTH_SESSION` of that integration; and an `OAUTH_SESSION`
+    /// is the source of an `OAUTH` binding alone.
+    fn validate_oauth(&self) -> Result<(), crate::error::DomainError> {
+        let malformed = |reason| {
+            Err(crate::error::DomainError::Malformed {
+                field: "credential_binding.oauth",
+                reason,
+            })
+        };
+        let sessions = self
+            .storage_ref
+            .iter()
+            .filter(|source| matches!(source, CredentialSource::OAuthSession { .. }))
+            .count();
+        if self.credential_type != CredentialType::OAuth {
+            if sessions > 0 {
+                return malformed("an OAuth session is the source of an OAUTH binding alone");
+            }
+            return Ok(());
+        }
+        // An integration's name is a skill's form, which no deployment's,
+        // exporter's or process's recorded target, each prefixed, can take.
+        let target = &self.provider_or_integration;
+        if !crate::extension::valid_skill_name(target) {
+            return malformed("an OAUTH binding is for an MCP integration");
+        }
+        let [source @ CredentialSource::OAuthSession { integration, .. }] =
+            self.storage_ref.as_slice()
+        else {
+            return malformed(
+                "an OAUTH binding is read from its integration's OAuth session alone",
+            );
+        };
+        if integration != target {
+            return malformed("an OAUTH binding's session is its own integration's");
+        }
+        source.validate()
+    }
+}
+
 /// What a deployment's binding records as its `provider_or_integration`:
 /// `deployment:<name>`, a form no integration's name can take, so that an
 /// integration naming a provider's binding is refused rather than handed the
@@ -809,6 +854,130 @@ pub enum CredentialSource {
         /// The account's name, as `oath model login` gave it.
         account: String,
     },
+    /// The OAuth session the host keeps for an MCP integration, signed in
+    /// by its person, for a [`CredentialType::OAuth`] binding alone and
+    /// its one source. Its tokens are outside the store, its record a file
+    /// under the host's state directory; this names which session, and how a
+    /// person signs in to make one, never a token.
+    #[serde(rename = "OAUTH_SESSION")]
+    OAuthSession {
+        /// The integration whose session it is: the binding's own, by its
+        /// configured name.
+        integration: String,
+        /// The authorization server to sign in at, which the integration's
+        /// protected resource metadata must list; the first it lists when
+        /// absent.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        issuer: Option<String>,
+        /// A client the person registered with the authorization server;
+        /// the host registers itself when absent.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        client_id: Option<String>,
+        /// The loopback port a configured client's redirect names.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        redirect_port: Option<u16>,
+        /// The scopes to ask for, the person's choice before the server's.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        scopes: Vec<String>,
+    },
+}
+
+/// The most scopes an [`CredentialSource::OAuthSession`] names.
+///
+/// **Provisional**: more than any server's documented set a person would ask
+/// for at once.
+pub const MAX_OAUTH_SCOPES: usize = 32;
+
+/// The longest issuer, client identity or scope an
+/// [`CredentialSource::OAuthSession`] names.
+///
+/// **Provisional**: longer than any issuer URL or client identity a server
+/// issues, short enough to show a person whole.
+pub const MAX_OAUTH_FIELD_BYTES: usize = 512;
+
+impl CredentialSource {
+    /// Refuse an OAuth session's source that could not name a sign-in: an
+    /// issuer that is not an `https` or `http` URL with a host and no
+    /// fragment, a client identity outside RFC 6749's visible characters, a
+    /// port below 1024, which an unprivileged host cannot listen on, or a
+    /// scope that is not RFC 6749 token, more than [`MAX_OAUTH_SCOPES`] of them
+    /// or one twice. Every other source is what its kind says and is not
+    /// checked here.
+    ///
+    /// Whether an `http` issuer may be used is the sign-in's to decide,
+    /// against the integration's own URL.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::error::DomainError::Malformed`] naming the rule.
+    pub fn validate(&self) -> Result<(), crate::error::DomainError> {
+        let Self::OAuthSession {
+            integration,
+            issuer,
+            client_id,
+            redirect_port,
+            scopes,
+        } = self
+        else {
+            return Ok(());
+        };
+        let malformed = |field, reason| Err(crate::error::DomainError::Malformed { field, reason });
+        if integration.is_empty() {
+            return malformed(
+                "credential_binding.storage_ref.integration",
+                "an OAuth session names its integration",
+            );
+        }
+        let bounded = |text: &str| !text.is_empty() && text.len() <= MAX_OAUTH_FIELD_BYTES;
+        if let Some(issuer) = issuer {
+            let rest = issuer
+                .strip_prefix("https://")
+                .or_else(|| issuer.strip_prefix("http://"));
+            let host_given = rest.is_some_and(|r| !r.is_empty() && !r.starts_with('/'));
+            if !bounded(issuer)
+                || !host_given
+                || issuer.contains('#')
+                || issuer.chars().any(|c| c.is_whitespace() || c.is_control())
+            {
+                return malformed(
+                    "credential_binding.storage_ref.issuer",
+                    "an https or http URL with a host and no fragment, at most 512 bytes",
+                );
+            }
+        }
+        if let Some(client_id) = client_id
+            && (!bounded(client_id) || !client_id.bytes().all(|b| (0x20..=0x7e).contains(&b)))
+        {
+            return malformed(
+                "credential_binding.storage_ref.client_id",
+                "1 to 512 visible characters",
+            );
+        }
+        if redirect_port.is_some_and(|port| port < 1024) {
+            return malformed(
+                "credential_binding.storage_ref.redirect_port",
+                "a port from 1024, which an unprivileged host can listen on",
+            );
+        }
+        let token = |b: u8| b == 0x21 || (0x23..=0x5b).contains(&b) || (0x5d..=0x7e).contains(&b);
+        let distinct = scopes
+            .iter()
+            .collect::<std::collections::BTreeSet<_>>()
+            .len()
+            == scopes.len();
+        if scopes.len() > MAX_OAUTH_SCOPES
+            || !distinct
+            || !scopes
+                .iter()
+                .all(|scope| bounded(scope) && scope.bytes().all(token))
+        {
+            return malformed(
+                "credential_binding.storage_ref.scopes",
+                "at most 32 distinct scope tokens",
+            );
+        }
+        Ok(())
+    }
 }
 
 /// What kind of credential a binding refers to.
@@ -1284,6 +1453,133 @@ pub enum RetryReason {
 
 #[cfg(test)]
 mod tests {
+
+    // An OAUTH binding is an MCP integration's, read from that integration's
+    // OAuth session alone, and an OAuth session is an OAUTH binding's source
+    // alone; the session names a sign-in a person can make, never a token.
+    #[test]
+    fn an_oauth_binding_is_an_integrations_read_from_its_own_session_alone() {
+        let session = |integration: &str| CredentialSource::OAuthSession {
+            integration: integration.into(),
+            issuer: Some("https://auth.example.com".into()),
+            client_id: None,
+            redirect_port: Some(8_765),
+            scopes: vec!["repo".into(), "read:org".into()],
+        };
+        let binding = |kind, target: &str, sources: Vec<CredentialSource>| CredentialBinding {
+            id: CredentialBindingId::generate(),
+            name: "github-oauth".into(),
+            credential_type: kind,
+            provider_or_integration: target.into(),
+            principal_id: crate::principal::LOCAL_USER,
+            storage_ref: sources,
+            policy_tags: Vec::new(),
+            status: CredentialStatus::Active,
+            destinations: Vec::new(),
+            reveal: false,
+            injection: None,
+        };
+        let ok = binding(CredentialType::OAuth, "github", vec![session("github")]);
+        assert!(ok.validate().is_ok());
+        let wire = serde_json::to_value(&ok.storage_ref).unwrap();
+        assert_eq!(wire[0]["kind"], "OAUTH_SESSION");
+        assert_eq!(wire[0]["integration"], "github");
+        assert!(wire[0].get("client_id").is_none(), "{wire}");
+        let back: Vec<CredentialSource> = serde_json::from_value(wire).unwrap();
+        assert_eq!(back, ok.storage_ref);
+        let key = CredentialSource::Environment {
+            variable: "GITHUB_TOKEN".into(),
+        };
+        for refused in [
+            // Another integration's session.
+            binding(CredentialType::OAuth, "github", vec![session("gitlab")]),
+            // A key beside it, or in its place.
+            binding(
+                CredentialType::OAuth,
+                "github",
+                vec![session("github"), key.clone()],
+            ),
+            binding(CredentialType::OAuth, "github", vec![key.clone()]),
+            binding(CredentialType::OAuth, "github", Vec::new()),
+            // A deployment's or processes' binding.
+            binding(
+                CredentialType::OAuth,
+                &deployment_binding_target("sonnet"),
+                vec![session(&deployment_binding_target("sonnet"))],
+            ),
+            // A session read for an API key.
+            binding(CredentialType::ApiKey, "github", vec![session("github")]),
+            // A session that could name no sign-in.
+            binding(
+                CredentialType::OAuth,
+                "github",
+                vec![CredentialSource::OAuthSession {
+                    integration: "github".into(),
+                    issuer: Some("ftp://auth.example.com".into()),
+                    client_id: None,
+                    redirect_port: None,
+                    scopes: Vec::new(),
+                }],
+            ),
+            binding(
+                CredentialType::OAuth,
+                "github",
+                vec![CredentialSource::OAuthSession {
+                    integration: "github".into(),
+                    issuer: Some("https://auth.example.com/#x".into()),
+                    client_id: None,
+                    redirect_port: None,
+                    scopes: Vec::new(),
+                }],
+            ),
+            binding(
+                CredentialType::OAuth,
+                "github",
+                vec![CredentialSource::OAuthSession {
+                    integration: "github".into(),
+                    issuer: None,
+                    client_id: Some("client\tid".into()),
+                    redirect_port: None,
+                    scopes: Vec::new(),
+                }],
+            ),
+            binding(
+                CredentialType::OAuth,
+                "github",
+                vec![CredentialSource::OAuthSession {
+                    integration: "github".into(),
+                    issuer: None,
+                    client_id: None,
+                    redirect_port: Some(80),
+                    scopes: Vec::new(),
+                }],
+            ),
+            binding(
+                CredentialType::OAuth,
+                "github",
+                vec![CredentialSource::OAuthSession {
+                    integration: "github".into(),
+                    issuer: None,
+                    client_id: None,
+                    redirect_port: None,
+                    scopes: vec!["a b".into()],
+                }],
+            ),
+            binding(
+                CredentialType::OAuth,
+                "github",
+                vec![CredentialSource::OAuthSession {
+                    integration: "github".into(),
+                    issuer: None,
+                    client_id: None,
+                    redirect_port: None,
+                    scopes: vec!["repo".into(), "repo".into()],
+                }],
+            ),
+        ] {
+            assert!(refused.validate().is_err(), "{:?}", refused.storage_ref);
+        }
+    }
     use super::*;
 
     #[test]

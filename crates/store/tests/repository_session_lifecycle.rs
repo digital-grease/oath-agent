@@ -829,6 +829,7 @@ fn an_archive_is_refused_while_a_turn_of_the_session_waits() {
                 StreamRef::turn(turn.id),
                 h.now(),
                 DomainEvent::TurnWaiting(oath_core::event::TurnWaiting {
+                    integration_id: None,
                     turn_id: turn.id,
                     approval_ids: Vec::new(),
                     message_id: None,

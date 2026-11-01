@@ -86,6 +86,7 @@ impl Lab {
                     StreamRef::session(self.world.session_id),
                     self.world.now(),
                     DomainEvent::UserMessageReceived(UserMessageReceived {
+                        integration_prompt: None,
                         content: oath_core::event::ContentRef::inline("see the log").unwrap(),
                         attachments: Vec::new(),
                     }),

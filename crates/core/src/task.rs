@@ -117,7 +117,27 @@ pub struct ContextSpec {
     /// How much of a handed-on result's reasoning the child sees.
     #[serde(default)]
     pub sibling_reasoning: SiblingReasoning,
+    /// The declarative skills the delegation hands the child, by name, each
+    /// one its parent may use, activated in the child from its first call. At
+    /// most [`MAX_HANDED_SKILLS`]. Absent from a spec that hands none, and from
+    /// every one written.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skills: Vec<String>,
+    /// The MCP tools and executable skill exports the delegation hands the
+    /// child, by local name (`mcp.<integration>.<tool>`,
+    /// `skill.<skill>.<export>`), each one its parent may use, offered to
+    /// the child as if selected. At most the harness policy's
+    /// `max_selected_tools`. Absent from a spec that hands none, and from every
+    /// one written.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tools: Vec<String>,
 }
+
+/// The most declarative skills a delegation hands a child.
+///
+/// **Provisional**: eight, room for the few a task is about, each one's body
+/// compiled in full into every one of the child's calls.
+pub const MAX_HANDED_SKILLS: usize = 8;
 
 impl ContextSpec {
     /// Whether it offers nothing, as a root task's does. A policy with
@@ -128,6 +148,56 @@ impl ContextSpec {
             && self.artifacts.is_empty()
             && self.inherited_constraint_ids.is_empty()
             && self.inputs.is_empty()
+            && self.skills.is_empty()
+            && self.tools.is_empty()
+    }
+
+    /// Refuse a hand-over a delegation may not make: more than
+    /// [`MAX_HANDED_SKILLS`] skills or `max_tools` tools, a skill's name the
+    /// Agent Skills format does not allow, a tool's name that is neither an MCP
+    /// tool's nor an executable skill export's local name, or one named twice.
+    /// Whether each is one the parent may use is the delegation's to decide,
+    /// against what the session holds; this is the record's own shape.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::error::DomainError::Malformed`] naming the rule.
+    pub fn validate_handed(&self, max_tools: usize) -> Result<(), crate::error::DomainError> {
+        let malformed = |reason| {
+            Err(crate::error::DomainError::Malformed {
+                field: "context_spec",
+                reason,
+            })
+        };
+        if self.skills.len() > MAX_HANDED_SKILLS {
+            return malformed("a delegation hands at most eight skills");
+        }
+        if self.tools.len() > max_tools {
+            return malformed("a delegation hands at most the harness policy's selected tools");
+        }
+        if !self
+            .skills
+            .iter()
+            .all(|skill| crate::extension::valid_skill_name(skill))
+        {
+            return malformed("a handed skill is named as the Agent Skills format allows");
+        }
+        if !self.tools.iter().all(|tool| is_handed_tool_name(tool)) {
+            return malformed(
+                "a handed tool is an MCP tool's or an executable skill export's local name",
+            );
+        }
+        let distinct = |names: &[String]| {
+            names
+                .iter()
+                .collect::<std::collections::BTreeSet<_>>()
+                .len()
+                == names.len()
+        };
+        if !distinct(&self.skills) || !distinct(&self.tools) {
+            return malformed("a delegation hands each skill and each tool once");
+        }
+        Ok(())
     }
 
     /// The change sets it hands on.
@@ -145,6 +215,29 @@ impl ContextSpec {
             ContextInput::Changeset(_) => None,
         })
     }
+}
+
+/// Whether `name` is a local name a delegation may hand a child: an MCP
+/// tool's, `mcp.<integration>.<tool>`, or an executable skill export's,
+/// `skill.<skill>.<export>`, each segment as [`crate::extension::name_segment`]
+/// writes it, at most [`crate::extension::MAX_LOCAL_NAME`] characters.
+fn is_handed_tool_name(name: &str) -> bool {
+    let mut parts = name.split('.');
+    let (Some(family), Some(first), Some(second), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return false;
+    };
+    let segment = |part: &str| {
+        !part.is_empty()
+            && part
+                .chars()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+    };
+    matches!(family, "mcp" | "skill")
+        && segment(first)
+        && segment(second)
+        && name.len() <= crate::extension::MAX_LOCAL_NAME
 }
 
 /// One thing a delegation hands on from an ended sibling: a kind and an
@@ -596,9 +689,159 @@ impl TaskPlan {
     }
 }
 
+/// What a task's taint says about it. Closed: `PRIVATE_DATA` alone in this
+/// build.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum TaintKind {
+    /// The task read from a source its person marked private, `data =
+    /// "private"`: a call's result, a resource or a prompt of a private
+    /// integration, or a tainted child's result, message or change set.
+    PrivateData,
+}
+
+/// A task's taint: the host's record that a task read from a private source.
+///
+/// The host's record beside the task, never a field of [`TaskState`], which
+/// the agent updates, so no `task.update` can clear it. One per task and
+/// kind, recorded by `task.tainted` in the commit of the result that caused
+/// it, and never cleared within its task: a new task begins clean. It
+/// constrains what the task may send outward; it grants nothing and refuses
+/// nothing by itself, the profile layer's built-in rule asking the person in
+/// its place.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct TaskTaint {
+    /// The task tainted.
+    pub task_id: TaskId,
+    /// What it says.
+    pub kind: TaintKind,
+    /// The private integration, MCP server or remote agent, whose data it
+    /// read: the source, carried unchanged as the taint passes between
+    /// parent and child or to a fork.
+    pub integration_id: crate::ids::ExtensionId,
+    /// The operation whose result first carried the data out of the source:
+    /// the call, the resource's read or the prompt's invocation. Carried
+    /// unchanged as the taint passes on, so every tainted task names the
+    /// read it descends from.
+    pub operation_id: crate::ids::OperationId,
+    /// The task the taint passed from: a child whose result, message or
+    /// change set its parent received, the parent whose delegation admitted
+    /// a child, or the task a fork copied. Absent when the task's own read
+    /// caused it.
+    pub from_task_id: Option<TaskId>,
+    /// When it was recorded.
+    pub tainted_at: Timestamp,
+}
+
+impl TaskTaint {
+    /// Refuse a taint that names itself as where it passed from.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::error::DomainError::Malformed`] naming the rule.
+    pub fn validate(&self) -> Result<(), crate::error::DomainError> {
+        if self.from_task_id == Some(self.task_id) {
+            return Err(crate::error::DomainError::Malformed {
+                field: "task_taint.from_task_id",
+                reason: "a taint passes from another task, never from its own",
+            });
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // A delegation hands skills and tools by name, each spelled as the record
+    // allows, at most eight skills and the policy's tools, each once; and a
+    // spec written reads back handing none, written back without either list.
+    #[test]
+    fn a_handed_skill_or_tool_is_named_as_the_record_allows_and_bounded() {
+        let older: ContextSpec = serde_json::from_str(r#"{"files":["a"]}"#).unwrap();
+        assert!(older.skills.is_empty() && older.tools.is_empty());
+        let wire = serde_json::to_value(&older).unwrap();
+        assert!(wire.get("skills").is_none() && wire.get("tools").is_none());
+        let handed = ContextSpec {
+            skills: vec!["pdf-forms".into()],
+            tools: vec!["mcp.github.create_issue".into(), "skill.lint.run".into()],
+            ..ContextSpec::default()
+        };
+        assert!(!handed.is_empty(), "a hand-over is an offer");
+        assert!(handed.validate_handed(16).is_ok());
+        assert!(handed.validate_handed(1).is_err(), "past the tools' bound");
+        let back: ContextSpec =
+            serde_json::from_value(serde_json::to_value(&handed).unwrap()).unwrap();
+        assert_eq!(back, handed);
+        for refused in [
+            ContextSpec {
+                skills: (0..=MAX_HANDED_SKILLS).map(|i| format!("s{i}")).collect(),
+                ..ContextSpec::default()
+            },
+            ContextSpec {
+                skills: vec!["Not A Skill".into()],
+                ..ContextSpec::default()
+            },
+            ContextSpec {
+                skills: vec!["pdf".into(), "pdf".into()],
+                ..ContextSpec::default()
+            },
+            ContextSpec {
+                tools: vec!["filesystem.write".into()],
+                ..ContextSpec::default()
+            },
+            ContextSpec {
+                tools: vec!["mcp.github".into()],
+                ..ContextSpec::default()
+            },
+            ContextSpec {
+                tools: vec!["workspace.read.all".into()],
+                ..ContextSpec::default()
+            },
+            ContextSpec {
+                tools: vec!["mcp.git hub.x".into()],
+                ..ContextSpec::default()
+            },
+            ContextSpec {
+                tools: vec![format!("mcp.a.{}", "b".repeat(64))],
+                ..ContextSpec::default()
+            },
+            ContextSpec {
+                tools: vec!["skill.lint.run".into(), "skill.lint.run".into()],
+                ..ContextSpec::default()
+            },
+        ] {
+            assert!(refused.validate_handed(16).is_err(), "{refused:?}");
+        }
+    }
+
+    // A taint names its kind, its source integration and the read it descends
+    // from, and the task it passed from only when another task's, never its
+    // own.
+    #[test]
+    fn a_taint_passes_from_another_task_and_never_its_own() {
+        let task = TaskId::generate();
+        let mut taint = TaskTaint {
+            task_id: task,
+            kind: TaintKind::PrivateData,
+            integration_id: crate::ids::ExtensionId::generate(),
+            operation_id: crate::ids::OperationId::generate(),
+            from_task_id: None,
+            tainted_at: Timestamp::UNIX_EPOCH,
+        };
+        assert!(taint.validate().is_ok());
+        assert_eq!(
+            serde_json::to_value(TaintKind::PrivateData).unwrap(),
+            "PRIVATE_DATA"
+        );
+        taint.from_task_id = Some(TaskId::generate());
+        assert!(taint.validate().is_ok());
+        taint.from_task_id = Some(task);
+        assert!(taint.validate().is_err());
+    }
 
     #[test]
     fn a_context_spec_written_before_inputs_existed_still_decodes() {

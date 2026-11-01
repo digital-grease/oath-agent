@@ -820,6 +820,62 @@ impl WorkspaceTrust {
     }
 }
 
+/// A project instruction file in a trusted folder, as the host last read it.
+///
+/// One per folder and path. Accepted when it was read while no agent of this
+/// host could have written it since the last accepted read, or when a person
+/// accepted its digest; until then it is compiled as evidence, marked as
+/// changed by an agent, and never followed. Nothing is recorded for an
+/// untrusted folder, whose files are not compiled at all (there). Grants
+/// nothing either way: it decides only whose words a fragment carries.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct InstructionFile {
+    /// The folder, by its root workspace, so every session working in it reads
+    /// the same record.
+    pub workspace_id: WorkspaceId,
+    /// The file, relative to the folder, as [`check_workspace_path`] allows
+    /// it: never within `.git` or `.oath`.
+    pub path: String,
+    /// The digest of the content last read.
+    pub digest: ContentDigest,
+    /// Whether that content is accepted, and so followed.
+    pub accepted: bool,
+    /// The person who accepted it, when a person did; absent when the host
+    /// accepted it on reading it, and while it is not accepted.
+    pub accepted_by: Option<PrincipalId>,
+    /// When it was accepted; present exactly when it is.
+    pub accepted_at: Option<Timestamp>,
+    /// When it was last read.
+    pub read_at: Timestamp,
+}
+
+impl InstructionFile {
+    /// Refuse a record that does not hold together: a path the folder could
+    /// not hold an instruction file at, an acceptance with no time or a time
+    /// with none, or a person named for content not accepted.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DomainError::Malformed`] naming the rule.
+    pub fn validate(&self) -> Result<(), DomainError> {
+        check_workspace_path(&self.path)?;
+        if self.accepted != self.accepted_at.is_some() {
+            return Err(DomainError::Malformed {
+                field: "instruction_file.accepted_at",
+                reason: "present exactly when the content is accepted",
+            });
+        }
+        if self.accepted_by.is_some() && !self.accepted {
+            return Err(DomainError::Malformed {
+                field: "instruction_file.accepted_by",
+                reason: "names a person only for content accepted",
+            });
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1136,5 +1192,66 @@ mod tests {
         assert!(first.validate().is_ok());
         first.files.insert(".git/config".into(), entry(3));
         assert!(first.validate().is_err());
+    }
+
+    // An instruction file's acceptance has a time exactly when it holds, names
+    // a person only when one accepted it, and its path is never within `.git`
+    // or `.oath`.
+    #[test]
+    fn an_instruction_files_acceptance_is_timed_and_names_only_a_person() {
+        let digest =
+            ContentDigest::new(crate::artifact::DigestAlgorithm::Blake3, vec![7; 32]).unwrap();
+        let read = InstructionFile {
+            workspace_id: WorkspaceId::generate(),
+            path: "AGENTS.md".into(),
+            digest,
+            accepted: true,
+            accepted_by: None,
+            accepted_at: Some(Timestamp::UNIX_EPOCH),
+            read_at: Timestamp::UNIX_EPOCH,
+        };
+        assert!(read.validate().is_ok(), "accepted by the host on reading");
+        let by_person = InstructionFile {
+            accepted_by: Some(crate::principal::LOCAL_USER),
+            ..read.clone()
+        };
+        assert!(by_person.validate().is_ok());
+        let changed = InstructionFile {
+            accepted: false,
+            accepted_at: None,
+            ..read.clone()
+        };
+        assert!(
+            changed.validate().is_ok(),
+            "changed by an agent, not accepted"
+        );
+        for refused in [
+            InstructionFile {
+                accepted_at: None,
+                ..read.clone()
+            },
+            InstructionFile {
+                accepted: false,
+                ..read.clone()
+            },
+            InstructionFile {
+                accepted_by: Some(crate::principal::LOCAL_USER),
+                ..changed.clone()
+            },
+            InstructionFile {
+                path: ".git/AGENTS.md".into(),
+                ..read.clone()
+            },
+            InstructionFile {
+                path: "docs/../AGENTS.md".into(),
+                ..read.clone()
+            },
+            InstructionFile {
+                path: "/etc/AGENTS.md".into(),
+                ..read.clone()
+            },
+        ] {
+            assert!(refused.validate().is_err(), "{refused:?}");
+        }
     }
 }

@@ -5,7 +5,7 @@
 
 use crate::common;
 
-use common::{Bootstrap, Harness};
+use common::{Bootstrap, Harness, another};
 use oath_core::artifact::ArtifactKind;
 use oath_core::event::{GlobalSeq, NewEvent, StreamRef};
 use oath_core::ids::MemoryId;
@@ -51,96 +51,6 @@ fn defects(h: &Harness) -> Vec<oath_store::doctor::Finding> {
         .into_iter()
         .filter(|f| f.kind.weight(true) == Weight::Defect)
         .collect()
-}
-
-/// Another session of `a`'s person, with its own task and root agent of
-/// `a`'s profile.
-fn another(h: &Harness, a: &Bootstrap) -> Bootstrap {
-    let session_id: oath_core::ids::SessionId = h.world.next_id();
-    let task_id: oath_core::ids::TaskId = h.world.next_id();
-    let agent_id: oath_core::ids::AgentId = h.world.next_id();
-    let now = h.now();
-    let session = oath_core::session::Session {
-        archived_from: None,
-        id: session_id,
-        principal_id: a.principal_id,
-        root_agent_id: None,
-        status: oath_core::session::SessionStatus::Created,
-        lifecycle: oath_core::session::SessionLifecycle::HostOwned,
-        parent_session_id: None,
-        fork_cursor: None,
-        current_task_id: Some(task_id),
-        active_worker_id: None,
-        created_at: now,
-        updated_at: now,
-        version: 1,
-        route_pin: None,
-    };
-    let task = oath_core::task::Task {
-        forked_from_task_id: None,
-        continues_task_id: None,
-        capability_request: Vec::new(),
-        context_spec: Default::default(),
-        workspace_spec: Default::default(),
-        id: task_id,
-        session_id,
-        parent_task_id: None,
-        assigned_agent_id: None,
-        objective: "another".into(),
-        deliverable: None,
-        success_criteria: Vec::new(),
-        initial_constraints: Vec::new(),
-        budget_id: None,
-        result_schema: None,
-        contract_version: 1,
-        created_at: now,
-        amended_at: None,
-    };
-    let agent = oath_core::agent::AgentInstance {
-        restart_of: None,
-        id: agent_id,
-        profile_id: a.profile_id,
-        principal_id: a.principal_id,
-        session_id,
-        task_id,
-        lineage: oath_core::agent::AgentLineage::root(agent_id),
-        status: oath_core::agent::AgentStatus::Created,
-        budget_id: None,
-        workspace_id: None,
-        created_at: now,
-        completed_at: None,
-    };
-    h.writer
-        .commit(
-            NewEvent::builder(
-                StreamRef::session(session_id),
-                now,
-                oath_core::event::DomainEvent::SessionCreated(oath_core::event::SessionCreated {
-                    session_id,
-                    principal_id: a.principal_id,
-                    parent_session_id: None,
-                    fork_cursor: None,
-                }),
-            )
-            .principal(a.principal_id)
-            .session(session_id)
-            .build(),
-            vec![
-                StateMutation::InsertSession(Box::new(session)),
-                StateMutation::InsertTask(Box::new(task)),
-                StateMutation::InsertTaskState(Box::new(oath_core::task::TaskState::initial(
-                    task_id, now,
-                ))),
-                StateMutation::InsertAgent(Box::new(agent)),
-            ],
-        )
-        .unwrap();
-    Bootstrap {
-        session_id,
-        task_id,
-        agent_id,
-        ..*a
-    }
 }
 
 /// Two sessions whose events interleave, on their own streams and on one

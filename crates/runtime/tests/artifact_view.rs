@@ -127,6 +127,7 @@ impl Lab {
                     StreamRef::session(session_id),
                     self.clock.now(),
                     DomainEvent::UserMessageReceived(UserMessageReceived {
+                        integration_prompt: None,
                         content: ContentRef::inline("here is a plot").unwrap(),
                         attachments: Vec::new(),
                     }),

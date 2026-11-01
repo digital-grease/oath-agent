@@ -604,6 +604,8 @@ impl TurnRunner<'_> {
                     StreamRef::turn(turn_id),
                     self.clock.now(),
                     DomainEvent::TurnWaiting(oath_core::event::TurnWaiting {
+                        // A call held for a sign-in is 's.
+                        integration_id: None,
                         paused: progress.paused,
                         process_ids: waiting_on_processes.clone(),
                         question_id: progress.asked,

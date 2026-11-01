@@ -172,6 +172,10 @@ pub fn record(
                 listed: u32::try_from(catalog.listed).unwrap_or(u32::MAX),
                 added,
                 removed,
+                // Resources and prompts are listed; until then the host asks
+                // for none.
+                resources: 0,
+                prompts: 0,
             }),
         )
         .build(),
@@ -184,6 +188,8 @@ pub fn record(
                 .as_deref()
                 .map(|d| cut(d.trim(), MAX_DESCRIPTION_CHARS)),
             tools: offered,
+            resources: Vec::new(),
+            prompts: Vec::new(),
         }],
     )?;
     catalog.refused.sort_by(|a, b| a.0.cmp(&b.0));

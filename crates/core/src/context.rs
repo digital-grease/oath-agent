@@ -71,6 +71,10 @@ pub enum FragmentKind {
     /// The instructions of the profile the agent runs as: how it works,
     /// never what it may do.
     ProfileInstruction,
+    /// The messages an MCP prompt a person invoked returned: the server's
+    /// template, the person's choice, compiled as the server's words and
+    /// never as the agent's own turns.
+    IntegrationPrompt,
 }
 
 /// The role a fragment plays for the provider renderer.
@@ -117,6 +121,10 @@ pub enum SemanticRole {
     /// A file as a person's editor showed it, rendered as evidence and never
     /// as their instruction.
     EditorContext,
+    /// An MCP prompt's messages, rendered as the server's template the
+    /// person chose, each labelled with the role the server gave it and
+    /// none as the agent's own.
+    IntegrationPrompt,
 }
 
 /// How much standing a fragment has relative to other fragments.
@@ -141,7 +149,9 @@ pub enum ContextAuthority {
     RetrievedMemory,
     /// The task's own coordination state.
     ActiveTaskState,
-    /// Policy carried by a workspace the user has trusted.
+    /// Policy carried by a workspace the user has trusted, and its project
+    /// instructions: how to work in the project, never what may be done
+    /// there, since only a policy file's rules reach the broker.
     TrustedProjectPolicy,
     /// What the user is asking for right now.
     CurrentUserInstruction,
@@ -613,6 +623,7 @@ impl FragmentKind {
         Self::ExtensionCatalog,
         Self::EditorContext,
         Self::ProfileInstruction,
+        Self::IntegrationPrompt,
     ];
 }
 
@@ -633,6 +644,7 @@ impl SemanticRole {
         Self::AgentMessage,
         Self::ExtensionCatalog,
         Self::EditorContext,
+        Self::IntegrationPrompt,
     ];
 }
 
@@ -703,10 +715,11 @@ mod every_value_is_listed {
             FragmentKind::ExtensionCatalog => 16,
             FragmentKind::EditorContext => 17,
             FragmentKind::ProfileInstruction => 18,
+            FragmentKind::IntegrationPrompt => 19,
         };
         let listed: std::collections::BTreeSet<usize> =
             FragmentKind::ALL.iter().map(|v| index(*v)).collect();
-        assert_eq!(listed.len(), 19);
+        assert_eq!(listed.len(), 20);
     }
 
     #[test]
@@ -726,10 +739,11 @@ mod every_value_is_listed {
             SemanticRole::AgentMessage => 11,
             SemanticRole::ExtensionCatalog => 12,
             SemanticRole::EditorContext => 13,
+            SemanticRole::IntegrationPrompt => 14,
         };
         let listed: std::collections::BTreeSet<usize> =
             SemanticRole::ALL.iter().map(|v| index(*v)).collect();
-        assert_eq!(listed.len(), 14);
+        assert_eq!(listed.len(), 15);
     }
 
     #[test]

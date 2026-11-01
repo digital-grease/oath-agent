@@ -1,10 +1,12 @@
 //! The extension store.
 //!
 //! Owns `extensions`, `integrations`, `integration_tools`,
-//! `integration_selections` and `skill_activations`. They are one module
-//! because an integration, its tools and an agent's selections of them are one
-//! aggregate: an integration's catalog is replaced whole, and a selection is
-//! only ever read beside the tool it names.
+//! `integration_selections` and `skill_activations`, and,
+//! `integration_resources` and `integration_prompts`, listed with the tools and
+//! replaced whole with each listing. They are one module because an
+//! integration, its tools and an agent's selections of them are one aggregate:
+//! an integration's catalog is replaced whole, and a selection is only ever
+//! read beside the tool it names.
 //!
 //! An integration speaks MCP or A2A. The two share the table and are read as
 //! different records: [`get_integration`] and [`find_integration`] return MCP
@@ -19,7 +21,7 @@ use rusqlite::{Connection, OptionalExtension as _, Transaction, params};
 use oath_core::artifact::ContentDigest;
 use oath_core::extension::{
     Extension, ExtensionClass, ExtensionIdentity, ExtensionSource, ExtensionStatus, Integration,
-    IntegrationSelection, IntegrationTool, SkillActivation,
+    IntegrationPrompt, IntegrationResource, IntegrationSelection, IntegrationTool, SkillActivation,
 };
 use oath_core::ids::{AgentId, ArtifactId, ExtensionId, SessionId, TaskId, WorkspaceId};
 use oath_core::remote_agent::{RemoteAgent, RemoteAgentCard};
@@ -35,6 +37,8 @@ const INTEGRATIONS: &str = "integrations";
 const TOOLS: &str = "integration_tools";
 const SELECTIONS: &str = "integration_selections";
 const ACTIVATIONS: &str = "skill_activations";
+const RESOURCES: &str = "integration_resources";
+const PROMPTS: &str = "integration_prompts";
 
 const EXTENSION_COLUMNS: &str = "id, class, publisher, name, version, digest, source, location, \
                                  workspace_id, status, enabled_digest, installed_identity, \
@@ -50,6 +54,9 @@ const TOOL_COLUMNS: &str = "extension_id, remote_name, local_name, description, 
 const SELECTION_COLUMNS: &str =
     "agent_id, task_id, extension_id, local_name, selected_at, last_used_at";
 const ACTIVATION_COLUMNS: &str = "agent_id, task_id, extension_id, digest, reference, activated_at";
+const RESOURCE_COLUMNS: &str = "extension_id, uri, template, name, title, description, media_type, \
+                                catalog_version";
+const PROMPT_COLUMNS: &str = "extension_id, name, title, description, arguments, catalog_version";
 
 // ---------------------------------------------------------------------------
 // Writes
@@ -251,15 +258,22 @@ fn an_integration(tx: &Transaction<'_>, id: &str) -> StoreResult<()> {
 /// with `integration.catalog.updated`.
 ///
 /// Every tool not in `tools` is kept, unavailable, so a selection of it is
-/// refused saying why rather than as unknown. `catalog_version` must exceed
-/// the stored one: a catalog is never replaced by an older listing.
+/// refused saying why rather than as unknown. Resources and prompts are
+/// replaced whole: one no longer listed is not kept, since a URI is read
+/// only when its server listed it. `catalog_version` must exceed the stored
+/// one: a catalog is never replaced by an older listing.
 ///
 /// # Errors
 ///
 /// Returns [`StoreError::NotFound`] for an unknown integration,
 /// [`StoreError::InvalidTransition`] for a version not above the stored
-/// one, and [`StoreError::AlreadyExists`] for a local name another available
-/// tool has.
+/// one, [`StoreError::AlreadyExists`] for a local name another available
+/// tool has, or a resource or prompt listed twice, and
+/// [`StoreError::Domain`] for an item of another integration's or one the
+/// domain refuses.
+// One argument for each of `StateMutation::ReplaceIntegrationCatalog`'s
+// fields, the listing being one record of the server's.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn replace_catalog(
     tx: &Transaction<'_>,
     extension_id: ExtensionId,
@@ -267,6 +281,8 @@ pub(crate) fn replace_catalog(
     protocol_version: Option<&str>,
     server_description: Option<&str>,
     tools: &[IntegrationTool],
+    resources: &[IntegrationResource],
+    prompts: &[IntegrationPrompt],
 ) -> StoreResult<()> {
     let id = extension_id.to_string();
     let stored: Option<i64> = tx
@@ -343,6 +359,90 @@ pub(crate) fn replace_catalog(
             ],
         )
         .map_err(|e| classify_insert_error("integration tool", tool.local_name.clone(), e))?;
+    }
+    replace_resources(tx, extension_id, version, resources)?;
+    replace_prompts(tx, extension_id, version, prompts)?;
+    Ok(())
+}
+
+/// Replace an integration's resources with `resources`, each at `version`.
+fn replace_resources(
+    tx: &Transaction<'_>,
+    extension_id: ExtensionId,
+    version: i64,
+    resources: &[IntegrationResource],
+) -> StoreResult<()> {
+    let id = extension_id.to_string();
+    tx.execute(
+        "DELETE FROM integration_resources WHERE extension_id = ?1",
+        [&id],
+    )?;
+    for resource in resources {
+        if resource.extension_id != extension_id {
+            return Err(oath_core::error::DomainError::Malformed {
+                field: "integration_resource.extension_id",
+                reason: "a catalog lists only its own integration's resources",
+            }
+            .into());
+        }
+        resource.validate()?;
+        tx.execute(
+            &format!(
+                "INSERT INTO integration_resources ({RESOURCE_COLUMNS})
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)"
+            ),
+            params![
+                &id,
+                resource.uri,
+                resource.template,
+                resource.name,
+                resource.title,
+                resource.description,
+                resource.media_type,
+                version,
+            ],
+        )
+        .map_err(|e| classify_insert_error("integration resource", resource.uri.clone(), e))?;
+    }
+    Ok(())
+}
+
+/// Replace an integration's prompts with `prompts`, each at `version`.
+fn replace_prompts(
+    tx: &Transaction<'_>,
+    extension_id: ExtensionId,
+    version: i64,
+    prompts: &[IntegrationPrompt],
+) -> StoreResult<()> {
+    let id = extension_id.to_string();
+    tx.execute(
+        "DELETE FROM integration_prompts WHERE extension_id = ?1",
+        [&id],
+    )?;
+    for prompt in prompts {
+        if prompt.extension_id != extension_id {
+            return Err(oath_core::error::DomainError::Malformed {
+                field: "integration_prompt.extension_id",
+                reason: "a catalog lists only its own integration's prompts",
+            }
+            .into());
+        }
+        prompt.validate()?;
+        tx.execute(
+            &format!(
+                "INSERT INTO integration_prompts ({PROMPT_COLUMNS})
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)"
+            ),
+            params![
+                &id,
+                prompt.name,
+                prompt.title,
+                prompt.description,
+                json_to_sql(PROMPTS, "arguments", &prompt.arguments)?,
+                version,
+            ],
+        )
+        .map_err(|e| classify_insert_error("integration prompt", prompt.name.clone(), e))?;
     }
     Ok(())
 }
@@ -660,6 +760,72 @@ pub fn find_tool(
         )
         .optional()?
         .transpose()
+}
+
+/// An integration's resources and templates as its server last listed them,
+/// templates after resources, each by URI.
+///
+/// # Errors
+///
+/// Returns [`StoreError::CorruptRow`] if a stored value cannot be decoded.
+pub fn resources(
+    connection: &Connection,
+    extension_id: ExtensionId,
+) -> StoreResult<Vec<IntegrationResource>> {
+    let mut statement = connection.prepare(&format!(
+        "SELECT {RESOURCE_COLUMNS} FROM integration_resources
+         WHERE extension_id = ?1 ORDER BY template, uri"
+    ))?;
+    let mut rows = statement.query([extension_id.to_string()])?;
+    let mut out = Vec::new();
+    while let Some(row) = rows.next()? {
+        let resource = IntegrationResource {
+            extension_id: id_from_sql(RESOURCES, "extension_id", &column::<String>(row, 0)?)?,
+            uri: column(row, 1)?,
+            template: column(row, 2)?,
+            name: column(row, 3)?,
+            title: opt_text(row, 4)?,
+            description: opt_text(row, 5)?,
+            media_type: opt_text(row, 6)?,
+            catalog_version: u64_from_sql(RESOURCES, "catalog_version", column(row, 7)?)?,
+        };
+        resource
+            .validate()
+            .map_err(|e| StoreError::corrupt(RESOURCES, "row", e))?;
+        out.push(resource);
+    }
+    Ok(out)
+}
+
+/// An integration's prompts as its server last listed them, by name.
+///
+/// # Errors
+///
+/// Returns [`StoreError::CorruptRow`] if a stored value cannot be decoded.
+pub fn prompts(
+    connection: &Connection,
+    extension_id: ExtensionId,
+) -> StoreResult<Vec<IntegrationPrompt>> {
+    let mut statement = connection.prepare(&format!(
+        "SELECT {PROMPT_COLUMNS} FROM integration_prompts WHERE extension_id = ?1 ORDER BY name"
+    ))?;
+    let mut rows = statement.query([extension_id.to_string()])?;
+    let mut out = Vec::new();
+    while let Some(row) = rows.next()? {
+        let prompt = IntegrationPrompt {
+            extension_id: id_from_sql(PROMPTS, "extension_id", &column::<String>(row, 0)?)?,
+            name: column(row, 1)?,
+            title: opt_text(row, 2)?,
+            description: opt_text(row, 3)?,
+            arguments: json_from_sql(PROMPTS, "arguments", &column::<String>(row, 4)?)?,
+            catalog_version: u64_from_sql(PROMPTS, "catalog_version", column(row, 5)?)?,
+        };
+        prompt
+            .validate()
+            .map_err(|e| StoreError::corrupt(PROMPTS, "row", e))?;
+        out.push(prompt);
+    }
+    Ok(out)
 }
 
 /// An agent's selections for its task, least recently used first.

@@ -133,7 +133,8 @@
         "session.question.asked",
         "session.question.answered",
         "session.question.withdrawn",
-        "kernel.display.produced"
+        "kernel.display.produced",
+        "task.tainted"
       ]
     },
     "SessionId": {

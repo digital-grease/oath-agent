@@ -44,7 +44,12 @@
 //! a process's limit reached and applied syscall filter in [`process`], and the
 //! `Network` and `Credential` scopes in [`capability`]. Added [`mod@image`]: which
 //! images a model may be shown by `artifact.view`, read from their bytes, and what
-//! one is estimated to cost in its context.
+//! one is estimated to cost in its context. Added its records beside the ones they
+//! extend: a task's taint and a delegation's handed skills and tools in [`task`], a
+//! folder's instruction file in [`workspace`], an integration's resources and
+//! prompts and a person's prompt invocation in [`extension`], the integration
+//! scope's item in [`capability`], and the `OAUTH_SESSION` credential source in
+//! [`inference`].
 
 #![forbid(unsafe_code)]
 

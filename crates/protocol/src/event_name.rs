@@ -161,6 +161,9 @@ pub enum PublicEvent {
     /// A Python execution displayed something, each representation stored as
     /// an artifact a client fetches.
     KernelDisplayProduced,
+    /// A task read from a source its person marked private, so every
+    /// open-world write of it asks them.
+    TaskTainted,
     /// The host is winding down.
     ///
     /// Not a durable event: clients to be notified and names no event, so this
@@ -249,6 +252,7 @@ impl PublicEvent {
             Self::PersonQuestionAnswered => "session.question.answered",
             Self::PersonQuestionWithdrawn => "session.question.withdrawn",
             Self::KernelDisplayProduced => "kernel.display.produced",
+            Self::TaskTainted => "task.tainted",
             Self::DaemonStopping => "daemon.stopping",
             Self::SessionCaughtUp => "session.caught_up",
             Self::EvalDraftsWaiting => "eval.drafts_waiting",
@@ -313,6 +317,7 @@ impl PublicEvent {
         Self::PersonQuestionAnswered,
         Self::PersonQuestionWithdrawn,
         Self::KernelDisplayProduced,
+        Self::TaskTainted,
     ];
 }
 
@@ -595,6 +600,17 @@ pub const WITHHELD: &[&str] = &[
     "egress.denied",
     "egress.used",
     "secret.reveal.requested",
+    // ── Extensions and MCP, ──────────────────────────────────── A person's
+    // sign-in to an MCP server and their sign-out, on the integration's stream,
+    // and a folder's instruction file accepted, on its root workspace's. None
+    // is on a session's stream, leaves open which events of other streams a
+    // client receives, so they are withheld and their state reaches a client
+    // through the snapshot: the sign-ins a held call waits for and the
+    // instruction files not accepted. An issuer and its scopes, and a folder's
+    // paths, are the host's.
+    "integration.signed_in",
+    "integration.signed_out",
+    "workspace.instruction.accepted",
 ];
 
 /// The wire name for a durable event, or `None` if it has none.
@@ -702,6 +718,12 @@ pub const fn public_name(event: &DomainEvent) -> Option<PublicEvent> {
         // wrote, so a client renders HTML and SVG only with scripts and the
         // network off.
         DomainEvent::KernelDisplayProduced(_) => Some(PublicEvent::KernelDisplayProduced),
+        // ── A task's taint ──────────────────────────────────────────────────
+        // Exposed: while it holds, every open-world write of the task asks the
+        // person, never waived, and a client shows why. The body names the
+        // task, the kind, the private integration and the read it descends
+        // from, and the task it passed from; never what was read.
+        DomainEvent::TaskTainted(_) => Some(PublicEvent::TaskTainted),
         // Not a catch-all for convenience: `DomainEvent` is `#[non_exhaustive]`,
         // so a wildcard is mandatory, and withholding is the default.
         _ => None,

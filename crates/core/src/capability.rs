@@ -245,12 +245,21 @@ pub enum ResourceScope {
         /// The task.
         task_id: TaskId,
     },
-    /// Applies to one MCP integration, or one of its tools.
+    /// Applies to one MCP integration, or one item of it: a tool, a resource
+    /// or a prompt.
+    ///
+    /// Stored as the integration and, beside it, at most one of `tool`,
+    /// `resource` or `prompt` naming the item, so a scope recorded, which named
+    /// a tool as `tool` or nothing as `"tool": null`, reads back as the same
+    /// scope. A stored scope naming two items is refused rather than read as
+    /// either.
     Integration {
         /// The integration, by its extension's identity.
         integration_id: crate::ids::ExtensionId,
-        /// One of its tools, by its remote name; every tool when absent.
-        tool: Option<String>,
+        /// One of its items; every item of it when absent.
+        #[serde(flatten, with = "integration_item_keys")]
+        #[cfg_attr(feature = "schemars", schemars(with = "IntegrationItemKeys"))]
+        item: Option<IntegrationItem>,
     },
     /// The trace projection a runtime plugin may be given, at most at
     /// `visibility`.
@@ -289,7 +298,112 @@ pub enum ResourceScope {
     },
 }
 
+/// One item of an MCP integration a scope may name: a tool, a resource or a
+/// prompt, each by the server's own name for it. Closed: `TOOL`, `RESOURCE`,
+/// `PROMPT`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE", tag = "kind", content = "name")]
+pub enum IntegrationItem {
+    /// A tool, by its remote name.
+    Tool(String),
+    /// A resource, by its URI as its server listed it.
+    Resource(String),
+    /// A prompt, by its name.
+    Prompt(String),
+}
+
+impl IntegrationItem {
+    /// The server's name for it.
+    #[must_use]
+    pub fn name(&self) -> &str {
+        match self {
+            Self::Tool(name) | Self::Resource(name) | Self::Prompt(name) => name,
+        }
+    }
+}
+
+/// How an [`IntegrationItem`] is stored beside its integration in a scope:
+/// at most one of three keys, the first of which is the `tool` every scope
+/// recorded carries.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct IntegrationItemKeys {
+    /// A tool, by its remote name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool: Option<String>,
+    /// A resource, by its URI.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resource: Option<String>,
+    /// A prompt, by its name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt: Option<String>,
+}
+
+/// The serde form of [`ResourceScope::Integration`]'s item, flattened into
+/// the scope as [`IntegrationItemKeys`].
+mod integration_item_keys {
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    use super::{IntegrationItem, IntegrationItemKeys};
+
+    // `serialize_with` hands the field by reference, so the signature is
+    // serde's and not clippy's.
+    #[allow(clippy::ref_option)]
+    pub(super) fn serialize<S: Serializer>(
+        item: &Option<IntegrationItem>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        let mut keys = IntegrationItemKeys::default();
+        match item {
+            None => {}
+            Some(IntegrationItem::Tool(name)) => keys.tool = Some(name.clone()),
+            Some(IntegrationItem::Resource(uri)) => keys.resource = Some(uri.clone()),
+            Some(IntegrationItem::Prompt(name)) => keys.prompt = Some(name.clone()),
+        }
+        keys.serialize(serializer)
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Option<IntegrationItem>, D::Error> {
+        let keys = IntegrationItemKeys::deserialize(deserializer)?;
+        match (keys.tool, keys.resource, keys.prompt) {
+            (None, None, None) => Ok(None),
+            (Some(tool), None, None) => Ok(Some(IntegrationItem::Tool(tool))),
+            (None, Some(uri), None) => Ok(Some(IntegrationItem::Resource(uri))),
+            (None, None, Some(prompt)) => Ok(Some(IntegrationItem::Prompt(prompt))),
+            // Two items in one scope name neither: refused, never read as
+            // the integration whole, which would widen it.
+            _ => Err(serde::de::Error::custom(
+                "an integration scope names at most one of a tool, a resource or a prompt",
+            )),
+        }
+    }
+}
+
 impl ResourceScope {
+    /// The scope of the whole of an integration, every item of it.
+    #[must_use]
+    pub const fn integration(integration_id: crate::ids::ExtensionId) -> Self {
+        Self::Integration {
+            integration_id,
+            item: None,
+        }
+    }
+
+    /// The scope of one item of an integration.
+    #[must_use]
+    pub const fn integration_item(
+        integration_id: crate::ids::ExtensionId,
+        item: IntegrationItem,
+    ) -> Self {
+        Self::Integration {
+            integration_id,
+            item: Some(item),
+        }
+    }
+
     /// A scope over `path` in `workspace_id`, if `path` is a relative,
     /// `/`-separated path with no empty, `.` or `..` component and no NUL:
     /// the form a protected path is named in.
@@ -338,20 +452,23 @@ impl ResourceScope {
                     visibility: wanted,
                 },
             ) => granted == asked && wanted <= most,
+            // An integration covers each of its items, and an item itself
+            // alone: a tool never covers a resource or a prompt of the same
+            // name.
             (
                 Self::Integration {
                     integration_id: granted,
-                    tool: granted_tool,
+                    item: granted_item,
                 },
                 Self::Integration {
                     integration_id: asked,
-                    tool: asked_tool,
+                    item: asked_item,
                 },
             ) => {
                 granted == asked
-                    && match granted_tool {
+                    && match granted_item {
                         None => true,
-                        Some(tool) => asked_tool.as_ref() == Some(tool),
+                        Some(item) => asked_item.as_ref() == Some(item),
                     }
             }
             // Every destination asked for is covered by one granted, on its
@@ -2318,7 +2435,7 @@ mod tests {
         let other = crate::ids::ExtensionId::generate();
         let at = |id, tool: Option<&str>| ResourceScope::Integration {
             integration_id: id,
-            tool: tool.map(str::to_owned),
+            item: tool.map(|t| IntegrationItem::Tool(t.to_owned())),
         };
         assert!(at(github, None).contains(&at(github, None)));
         assert!(at(github, None).contains(&at(github, Some("a"))));
@@ -2337,6 +2454,82 @@ mod tests {
         };
         assert!(server.covers(&at(github, Some("a"))));
         assert!(!server.covers(&ResourceScope::Nothing));
+    }
+
+    // The integration scope's member is an item, a tool, a resource or a
+    // prompt; the integration covers each, and an item covers itself alone,
+    // never an item of another kind that shares its name.
+    #[test]
+    fn an_integration_item_covers_itself_alone_and_never_another_kind() {
+        let github = crate::ids::ExtensionId::generate();
+        let whole = ResourceScope::integration(github);
+        let tool = ResourceScope::integration_item(github, IntegrationItem::Tool("issues".into()));
+        let resource =
+            ResourceScope::integration_item(github, IntegrationItem::Resource("issues".into()));
+        let prompt =
+            ResourceScope::integration_item(github, IntegrationItem::Prompt("issues".into()));
+        for item in [&tool, &resource, &prompt] {
+            assert!(whole.contains(item));
+            assert!(item.contains(item));
+            assert!(!item.contains(&whole));
+        }
+        assert!(!tool.contains(&resource));
+        assert!(!resource.contains(&prompt));
+        assert!(!prompt.contains(&tool));
+        let other = ResourceScope::integration_item(
+            crate::ids::ExtensionId::generate(),
+            IntegrationItem::Resource("issues".into()),
+        );
+        assert!(!whole.contains(&other));
+    }
+
+    // A scope is stored with its item beside the integration, so a tool's scope
+    // recorded, `tool` set or null, reads back as the same scope and is written
+    // back byte for byte the same but for the null; a stored scope naming two
+    // items is refused, never read as the whole integration, which would widen
+    // it.
+    #[test]
+    fn an_integration_scope_reads_its_stored_form_and_refuses_two_items() {
+        let github = crate::ids::ExtensionId::generate();
+        let older = serde_json::json!({
+            "kind": "INTEGRATION", "integration_id": github, "tool": "create_issue",
+        });
+        let read: ResourceScope = serde_json::from_value(older.clone()).unwrap();
+        assert_eq!(
+            read,
+            ResourceScope::integration_item(github, IntegrationItem::Tool("create_issue".into()))
+        );
+        assert_eq!(serde_json::to_value(&read).unwrap(), older);
+        let whole: ResourceScope = serde_json::from_value(serde_json::json!({
+            "kind": "INTEGRATION", "integration_id": github, "tool": null,
+        }))
+        .unwrap();
+        assert_eq!(whole, ResourceScope::integration(github));
+        assert_eq!(
+            serde_json::to_value(&whole).unwrap(),
+            serde_json::json!({"kind": "INTEGRATION", "integration_id": github})
+        );
+        let resource =
+            ResourceScope::integration_item(github, IntegrationItem::Resource("file:///a".into()));
+        let wire = serde_json::to_value(&resource).unwrap();
+        assert_eq!(wire["resource"], "file:///a");
+        assert!(wire.get("tool").is_none(), "{wire}");
+        assert_eq!(
+            serde_json::from_value::<ResourceScope>(wire).unwrap(),
+            resource
+        );
+        let prompt =
+            ResourceScope::integration_item(github, IntegrationItem::Prompt("triage".into()));
+        assert_eq!(
+            serde_json::from_value::<ResourceScope>(serde_json::to_value(&prompt).unwrap())
+                .unwrap(),
+            prompt
+        );
+        let two = serde_json::json!({
+            "kind": "INTEGRATION", "integration_id": github,
+            "tool": "create_issue", "prompt": "triage",
+        });
+        assert!(serde_json::from_value::<ResourceScope>(two).is_err());
     }
 
     // A network scope covers a request only when every destination asked for

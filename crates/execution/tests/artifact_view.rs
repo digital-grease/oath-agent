@@ -100,6 +100,7 @@ impl Lab {
                     StreamRef::session(session_id),
                     self.world.now(),
                     DomainEvent::UserMessageReceived(UserMessageReceived {
+                        integration_prompt: None,
                         content: oath_core::event::ContentRef::inline("a plot").unwrap(),
                         attachments: Vec::new(),
                     }),

@@ -722,7 +722,8 @@
         "session.question.asked",
         "session.question.answered",
         "session.question.withdrawn",
-        "kernel.display.produced"
+        "kernel.display.produced",
+        "task.tainted"
       ]
     },
     "ApprovalAnswer": {
@@ -1107,6 +1108,11 @@
           "description": "`ProfileInstruction`.",
           "type": "string",
           "const": "PROFILE_INSTRUCTION"
+        },
+        {
+          "description": "`IntegrationPrompt`.",
+          "type": "string",
+          "const": "INTEGRATION_PROMPT"
         }
       ]
     },
@@ -1182,6 +1188,11 @@
           "description": "`EditorContext`.",
           "type": "string",
           "const": "EDITOR_CONTEXT"
+        },
+        {
+          "description": "`IntegrationPrompt`.",
+          "type": "string",
+          "const": "INTEGRATION_PROMPT"
         }
       ]
     },

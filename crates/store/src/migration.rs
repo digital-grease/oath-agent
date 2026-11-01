@@ -263,6 +263,15 @@ pub const MIGRATIONS: &[Migration] = &[
         sql: include_str!("migrations/0037_kernel_environments.sql"),
         rebuilds_tables: false,
     },
+    // Extensions and MCP's records: resources and prompts, a task's taint,
+    // instruction files and the `OAUTH_SESSION` source, `credential_bindings`
+    // rebuilt for its checks.
+    Migration {
+        version: 38,
+        name: "extensions_and_mcp",
+        sql: include_str!("migrations/0038_extensions_and_mcp.sql"),
+        rebuilds_tables: true,
+    },
 ];
 
 /// Every migration of the evaluation store, `eval.db`, in ascending version
@@ -1436,5 +1445,273 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn migration_0038_keeps_every_binding_and_holds_milestone_19s_records() {
+        // 0038 rebuilds `credential_bindings`, keeping every row, so an OAUTH
+        // binding is read from its own integration's session alone and a
+        // session for an OAUTH binding alone; and adds an MCP server's
+        // resources and prompts, never a remote agent's, a task's taint once
+        // per task and kind and never from itself, and a folder's instruction
+        // files, a root's and never a view's, an acceptance timed and a person
+        // named only for accepted content.
+        let connection = connection();
+        connection
+            .execute_batch(
+                "CREATE TABLE schema_migrations (
+                     version    INTEGER PRIMARY KEY,
+                     name       TEXT    NOT NULL,
+                     checksum   TEXT    NOT NULL,
+                     applied_at TEXT    NOT NULL
+                 ) STRICT;",
+            )
+            .unwrap();
+        let apply = |below: i64, from: i64| {
+            for migration in MIGRATIONS
+                .iter()
+                .filter(|m| m.version >= from && m.version < below)
+            {
+                if migration.rebuilds_tables {
+                    connection
+                        .pragma_update(None, "foreign_keys", "OFF")
+                        .unwrap();
+                }
+                apply_one(&connection, migration, &checksum(migration.sql)).unwrap();
+                if migration.rebuilds_tables {
+                    connection
+                        .pragma_update(None, "foreign_keys", "ON")
+                        .unwrap();
+                }
+            }
+        };
+        apply(38, 0);
+        let one = r#"[{"kind":"HOST","host":"api.github.com","port":443}]"#;
+        connection
+            .execute_batch(&format!(
+                r#"INSERT INTO principals (id, kind, display_name, tenant_scope, status, created_at)
+                   VALUES ('principal_1', 'USER', 'local', NULL, 'ACTIVE', '2026-01-01T00:00:00Z');
+                   INSERT INTO credential_bindings (id, name, credential_type,
+                       provider_or_integration, principal_id, storage_ref, status)
+                   VALUES ('key', 'key', 'API_KEY', 'github', 'principal_1',
+                           '[{{"kind":"KEYRING","service":"oath","account":"gh"}}]', 'ACTIVE'),
+                          ('plan', 'plan', 'SUBSCRIPTION', 'deployment:gpt', 'principal_1',
+                           '[{{"kind":"ACCOUNT","account":"chatgpt"}}]', 'ACTIVE');
+                   INSERT INTO credential_bindings (id, name, credential_type,
+                       provider_or_integration, principal_id, storage_ref, status,
+                       destinations, injection)
+                   VALUES ('stand-in', 'stand-in', 'API_KEY', 'process:stand-in', 'principal_1',
+                           '[{{"kind":"ENVIRONMENT","variable":"X"}}]', 'ACTIVE', '{one}',
+                           '{{"kind":"BEARER"}}');"#
+            ))
+            .unwrap();
+        let before: Vec<String> = {
+            let mut statement = connection
+                .prepare("SELECT * FROM credential_bindings ORDER BY id")
+                .unwrap();
+            let columns = statement.column_count();
+            statement
+                .query_map([], |row| {
+                    Ok((0..columns)
+                        .map(|i| format!("{:?}", row.get_ref(i).unwrap()))
+                        .collect::<Vec<_>>()
+                        .join("|"))
+                })
+                .unwrap()
+                .map(Result::unwrap)
+                .collect()
+        };
+        apply(39, 38);
+        let after: Vec<String> = {
+            let mut statement = connection
+                .prepare("SELECT * FROM credential_bindings ORDER BY id")
+                .unwrap();
+            let columns = statement.column_count();
+            statement
+                .query_map([], |row| {
+                    Ok((0..columns)
+                        .map(|i| format!("{:?}", row.get_ref(i).unwrap()))
+                        .collect::<Vec<_>>()
+                        .join("|"))
+                })
+                .unwrap()
+                .map(Result::unwrap)
+                .collect()
+        };
+        assert_eq!(before, after, "every binding kept, column for column");
+
+        // OAUTH and its session, each the other's alone.
+        let binding = |id: &str, kind: &str, target: &str, sources: &str| {
+            connection.execute(
+                "INSERT INTO credential_bindings (id, name, credential_type,
+                     provider_or_integration, principal_id, storage_ref, status)
+                 VALUES (?1, ?1, ?2, ?3, 'principal_1', ?4, 'ACTIVE')",
+                rusqlite::params![id, kind, target, sources],
+            )
+        };
+        let session = |integration: &str| {
+            format!(r#"[{{"kind":"OAUTH_SESSION","integration":"{integration}"}}]"#)
+        };
+        binding("gh-oauth", "OAUTH", "github", &session("github")).unwrap();
+        assert!(binding("other", "OAUTH", "github", &session("gitlab")).is_err());
+        assert!(
+            binding(
+                "keyed",
+                "OAUTH",
+                "github",
+                r#"[{"kind":"ENVIRONMENT","variable":"GH"}]"#
+            )
+            .is_err()
+        );
+        assert!(
+            binding(
+                "two",
+                "OAUTH",
+                "github",
+                r#"[{"kind":"OAUTH_SESSION","integration":"github"},{"kind":"ENVIRONMENT","variable":"GH"}]"#
+            )
+            .is_err()
+        );
+        assert!(binding("as-key", "API_KEY", "github", &session("github")).is_err());
+        assert!(
+            binding(
+                "second",
+                "API_KEY",
+                "github",
+                r#"[{"kind":"ENVIRONMENT","variable":"GH"},{"kind":"OAUTH_SESSION","integration":"github"}]"#
+            )
+            .is_err()
+        );
+
+        // Resources and prompts: an MCP server's, never a remote agent's.
+        connection
+            .execute_batch(
+                r#"INSERT INTO extensions (id, class, publisher, name, version, digest, source,
+                       location, status, created_at, updated_at)
+                   VALUES ('ext_mcp', 'EXTERNAL_INTEGRATION', 'acme', 'github', '1', 'blake3:11',
+                           'USER', '/u/github', 'AVAILABLE', '2026-01-01T00:00:00Z',
+                           '2026-01-01T00:00:00Z'),
+                          ('ext_a2a', 'EXTERNAL_INTEGRATION', 'acme', 'helper', '1', 'blake3:22',
+                           'USER', '/u/helper', 'AVAILABLE', '2026-01-01T00:00:00Z',
+                           '2026-01-01T00:00:00Z');
+                   INSERT INTO integrations (extension_id, name, protocol, config)
+                   VALUES ('ext_mcp', 'github', 'MCP', '{}'), ('ext_a2a', 'helper', 'A2A', '{}');"#,
+            )
+            .unwrap();
+        let resource = |extension: &str, uri: &str, template: i64, version: i64| {
+            connection.execute(
+                "INSERT INTO integration_resources (extension_id, uri, template, name,
+                     catalog_version)
+                 VALUES (?1, ?2, ?3, 'readme', ?4)",
+                rusqlite::params![extension, uri, template, version],
+            )
+        };
+        resource("ext_mcp", "file:///README.md", 0, 1).unwrap();
+        resource("ext_mcp", "file:///README.md", 1, 1).unwrap();
+        assert!(
+            resource("ext_mcp", "file:///README.md", 0, 1).is_err(),
+            "once"
+        );
+        assert!(resource("ext_a2a", "file:///README.md", 0, 1).is_err());
+        assert!(resource("ext_mcp", "", 0, 1).is_err());
+        assert!(resource("ext_mcp", &"u".repeat(2_049), 0, 1).is_err());
+        assert!(resource("ext_mcp", "file:///b", 0, 0).is_err());
+        let prompt = |extension: &str, name: &str, arguments: &str| {
+            connection.execute(
+                "INSERT INTO integration_prompts (extension_id, name, arguments, catalog_version)
+                 VALUES (?1, ?2, ?3, 1)",
+                rusqlite::params![extension, name, arguments],
+            )
+        };
+        prompt("ext_mcp", "triage", r#"[{"name":"issue","required":true}]"#).unwrap();
+        assert!(prompt("ext_a2a", "triage", "[]").is_err());
+        assert!(prompt("ext_mcp", "other", "{}").is_err());
+
+        // A taint, once per task and kind, never from its own task.
+        connection
+            .execute_batch(
+                "INSERT INTO sessions (id, principal_id, status, created_at, updated_at)
+                 VALUES ('session_1', 'principal_1', 'ACTIVE', '2026-01-01T00:00:00Z',
+                         '2026-01-01T00:00:00Z');
+                 INSERT INTO tasks (id, session_id, objective, success_criteria,
+                                    initial_constraints, contract_version, created_at)
+                 VALUES ('task_1', 'session_1', 'o', '[]', '[]', 1, '2026-01-01T00:00:00Z'),
+                        ('task_2', 'session_1', 'o', '[]', '[]', 1, '2026-01-01T00:00:00Z');
+                 INSERT INTO operations (id, kind, principal_id, status, recovery_strategy,
+                                         requested_at)
+                 VALUES ('operation_1', 'mcp', 'principal_1', 'REQUESTED',
+                         'NON_IDEMPOTENT_AMBIGUOUS', '2026-01-01T00:00:00Z');",
+            )
+            .unwrap();
+        let taint = |task: &str, kind: &str, from: Option<&str>| {
+            connection.execute(
+                "INSERT INTO task_taints (task_id, kind, integration_id, operation_id,
+                     from_task_id, tainted_at)
+                 VALUES (?1, ?2, 'ext_mcp', 'operation_1', ?3, '2026-01-01T00:00:01Z')",
+                rusqlite::params![task, kind, from],
+            )
+        };
+        taint("task_1", "PRIVATE_DATA", None).unwrap();
+        taint("task_2", "PRIVATE_DATA", Some("task_1")).unwrap();
+        assert!(
+            taint("task_1", "PRIVATE_DATA", None).is_err(),
+            "once per kind"
+        );
+        assert!(
+            taint("task_2", "PUBLIC_DATA", None).is_err(),
+            "closed kinds"
+        );
+        connection
+            .execute("DELETE FROM task_taints WHERE task_id = 'task_2'", [])
+            .unwrap();
+        assert!(taint("task_2", "PRIVATE_DATA", Some("task_2")).is_err());
+
+        // Instruction files: a folder's, an acceptance timed.
+        connection
+            .execute_batch(
+                "INSERT INTO artifacts (id, kind, mime_type, size, digest, compression,
+                                        sensitivity, storage_backend, storage_key,
+                                        retention_class, created_at)
+                 VALUES ('artifact_1', 'BLOB', 'text/plain', 2, 'blake3:22', 'none',
+                         'NORMAL', 'local', 'k', 'DURABLE', '2026-01-01T00:00:00Z');
+                 INSERT INTO workspaces (id, backend, host_path, mode, status, created_at)
+                 VALUES ('root_1', 'HOST_DIRECTORY', '/home/user/p', 'LIVE_RW', 'READY',
+                         '2026-01-01T00:00:00Z');
+                 INSERT INTO workspaces (id, backend, base_manifest_artifact_id,
+                                         parent_workspace_id, mode, status, created_at)
+                 VALUES ('view_1', 'COPY', 'artifact_1', 'root_1', 'SNAPSHOT_RO', 'READY',
+                         '2026-01-01T00:00:00Z');",
+            )
+            .unwrap();
+        let file =
+            |workspace: &str, path: &str, accepted: i64, by: Option<&str>, at: Option<&str>| {
+                connection.execute(
+                    "INSERT INTO instruction_files (workspace_id, path, digest, accepted,
+                     accepted_by, accepted_at, read_at)
+                 VALUES (?1, ?2, 'blake3:33', ?3, ?4, ?5, '2026-01-01T00:00:01Z')",
+                    rusqlite::params![workspace, path, accepted, by, at],
+                )
+            };
+        let at = Some("2026-01-01T00:00:02Z");
+        file("root_1", "AGENTS.md", 1, None, at).unwrap();
+        file("root_1", "docs/AGENTS.md", 1, Some("principal_1"), at).unwrap();
+        file("root_1", "src/AGENTS.md", 0, None, None).unwrap();
+        assert!(
+            file("root_1", "AGENTS.md", 1, None, at).is_err(),
+            "once a path"
+        );
+        assert!(
+            file("view_1", "AGENTS.md", 1, None, at).is_err(),
+            "a view's"
+        );
+        assert!(file("root_1", "a/AGENTS.md", 1, None, None).is_err());
+        assert!(file("root_1", "b/AGENTS.md", 0, None, at).is_err());
+        assert!(file("root_1", "c/AGENTS.md", 0, Some("principal_1"), None).is_err());
+        let broken: i64 = connection
+            .query_row("SELECT COUNT(*) FROM pragma_foreign_key_check", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(broken, 0);
     }
 }

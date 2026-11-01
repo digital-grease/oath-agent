@@ -785,14 +785,11 @@ fn a_rule_naming_an_integration_is_scoped_to_it() {
     assert_eq!(
         scopes,
         [
-            ResourceScope::Integration {
-                integration_id: github,
-                tool: None
-            },
-            ResourceScope::Integration {
-                integration_id: github,
-                tool: Some("search".into())
-            },
+            ResourceScope::integration(github),
+            ResourceScope::integration_item(
+                github,
+                oath_core::capability::IntegrationItem::Tool("search".into())
+            ),
         ]
     );
 }
@@ -857,13 +854,7 @@ fn a_rule_naming_an_integration_means_the_one_the_host_found() {
             _ => None,
         })
         .collect();
-    assert_eq!(
-        scopes,
-        [ResourceScope::Integration {
-            integration_id: found,
-            tool: None
-        }]
-    );
+    assert_eq!(scopes, [ResourceScope::integration(found)]);
 }
 
 // A rule naming an integration no record has is not loaded, and the host is
@@ -952,13 +943,7 @@ fn a_rule_naming_a_remote_agent_is_scoped_to_it() {
             _ => None,
         })
         .collect();
-    assert_eq!(
-        scopes,
-        [ResourceScope::Integration {
-            integration_id: reviewer,
-            tool: None
-        }]
-    );
+    assert_eq!(scopes, [ResourceScope::integration(reviewer)]);
 
     lab.write(
         "user/remote.toml",

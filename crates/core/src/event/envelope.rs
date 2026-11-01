@@ -472,6 +472,7 @@ mod tests {
             StreamRef::session(session),
             Timestamp::UNIX_EPOCH,
             DomainEvent::UserMessageReceived(UserMessageReceived {
+                integration_prompt: None,
                 content: ContentRef::inline("hello").unwrap(),
                 attachments: Vec::new(),
             }),

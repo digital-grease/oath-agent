@@ -1,6 +1,7 @@
 //! The records adds: extensions, integrations and their catalogs, an agent's
 //! selections and activations, credential bindings, and the extension an
-//! approval names. Each is written through the event writer and read back whole.
+//! approval names; resources, prompts and OAuth bindings. Each is written
+//! through the event writer and read back whole.
 
 use crate::common;
 
@@ -20,8 +21,9 @@ use oath_core::event::{
 };
 use oath_core::extension::{
     Extension, ExtensionClass, ExtensionIdentity, ExtensionSource, ExtensionStatus, Integration,
-    IntegrationConfig, IntegrationSelection, IntegrationTool, IntegrationTransport,
-    SkillActivation, ToolClassification, WorkspaceRequest,
+    IntegrationConfig, IntegrationPrompt, IntegrationResource, IntegrationSelection,
+    IntegrationTool, IntegrationTransport, PromptArgument, SkillActivation, ToolClassification,
+    WorkspaceRequest,
 };
 use oath_core::ids::{CredentialBindingId, ExtensionId, WorkspaceId};
 use oath_core::inference::{
@@ -196,6 +198,8 @@ fn list_catalog(
         h,
         StreamRef::extension(extension.id),
         DomainEvent::IntegrationCatalogUpdated(IntegrationCatalogUpdated {
+            prompts: 0,
+            resources: 0,
             extension_id: extension.id,
             identity: extension.identity.clone(),
             catalog_version: version,
@@ -204,6 +208,8 @@ fn list_catalog(
             removed: 0,
         }),
         vec![StateMutation::ReplaceIntegrationCatalog {
+            prompts: Vec::new(),
+            resources: Vec::new(),
             extension_id: extension.id,
             catalog_version: version,
             protocol_version: Some("2025-06-18".into()),
@@ -750,10 +756,7 @@ fn an_approval_names_the_extension_that_raised_it() {
         task_id: b.task_id,
         operation_id: None,
         capability: "filesystem.write".parse::<Capability>().unwrap(),
-        resource_scope: ResourceScope::Integration {
-            integration_id: skill.id,
-            tool: None,
-        },
+        resource_scope: ResourceScope::integration(skill.id),
         reason: "the skill asks to write".into(),
         risk: ApprovalRisk::Medium,
         status: ApprovalStatus::Pending,
@@ -804,10 +807,7 @@ fn a_grant_for_an_integration_session_or_a_skill_invocation_round_trips() {
             principal_id: b.principal_id,
             subject,
             capability: "secrets.use".parse::<Capability>().unwrap(),
-            resource_scope: ResourceScope::Integration {
-                integration_id: integration.id,
-                tool: None,
-            },
+            resource_scope: ResourceScope::integration(integration.id),
             constraints: GrantConstraints::default(),
             issued_by: GrantIssuer::Policy {
                 rule_id: h.world.next_id(),
@@ -1873,4 +1873,242 @@ fn a_process_grant_over_a_network_or_credential_scope_round_trips() {
         destinations: vec!["crates.io:443".parse().unwrap()],
     };
     assert!(!held.iter().any(|g| g.resource_scope.contains(&wider)));
+}
+
+fn resource(extension_id: ExtensionId, uri: &str, template: bool) -> IntegrationResource {
+    IntegrationResource {
+        extension_id,
+        uri: uri.into(),
+        template,
+        name: uri.rsplit('/').next().unwrap_or(uri).into(),
+        title: Some("A file".into()),
+        description: None,
+        media_type: Some("text/markdown".into()),
+        catalog_version: 1,
+    }
+}
+
+fn prompt(extension_id: ExtensionId, name: &str) -> IntegrationPrompt {
+    IntegrationPrompt {
+        extension_id,
+        name: name.into(),
+        title: None,
+        description: Some("triage an issue".into()),
+        arguments: vec![
+            PromptArgument {
+                name: "issue".into(),
+                description: Some("its number".into()),
+                required: true,
+            },
+            PromptArgument {
+                name: "label".into(),
+                description: None,
+                required: false,
+            },
+        ],
+        catalog_version: 1,
+    }
+}
+
+fn list_everything(
+    h: &Harness,
+    extension: &Extension,
+    version: u64,
+    resources: Vec<IntegrationResource>,
+    prompts: Vec<IntegrationPrompt>,
+) -> Result<(), StoreError> {
+    list_at(
+        h,
+        extension,
+        version,
+        Some("2025-06-18"),
+        resources,
+        prompts,
+    )
+}
+
+fn list_at(
+    h: &Harness,
+    extension: &Extension,
+    version: u64,
+    protocol_version: Option<&str>,
+    resources: Vec<IntegrationResource>,
+    prompts: Vec<IntegrationPrompt>,
+) -> Result<(), StoreError> {
+    commit(
+        h,
+        StreamRef::extension(extension.id),
+        DomainEvent::IntegrationCatalogUpdated(IntegrationCatalogUpdated {
+            extension_id: extension.id,
+            identity: extension.identity.clone(),
+            catalog_version: version,
+            listed: 0,
+            added: 0,
+            removed: 0,
+            resources: u32::try_from(resources.len()).unwrap(),
+            prompts: u32::try_from(prompts.len()).unwrap(),
+        }),
+        vec![StateMutation::ReplaceIntegrationCatalog {
+            extension_id: extension.id,
+            catalog_version: version,
+            protocol_version: protocol_version.map(str::to_owned),
+            server_description: None,
+            tools: Vec::new(),
+            resources,
+            prompts,
+        }],
+    )
+}
+
+// An MCP server's resources, templates and prompts are recorded with its
+// catalog, read back whole at its version, and replaced whole by the next
+// listing, so a URI no longer listed is not kept; one listed twice, another
+// integration's, or one the domain refuses is refused with the catalog.
+#[test]
+fn resources_and_prompts_are_replaced_whole_with_each_listing() {
+    let h = Harness::new();
+    let github = integration(&h, "github");
+    let readme = resource(github.id, "file:///repo/README.md", false);
+    let template = resource(github.id, "file:///repo/{path}", true);
+    let triage = prompt(github.id, "triage");
+    list_everything(
+        &h,
+        &github,
+        1,
+        vec![readme.clone(), template.clone()],
+        vec![triage.clone()],
+    )
+    .unwrap();
+    let connection = h.db.reader().unwrap();
+    assert_eq!(
+        extension::resources(&connection, github.id).unwrap(),
+        vec![readme.clone(), template.clone()]
+    );
+    assert_eq!(
+        extension::prompts(&connection, github.id).unwrap(),
+        vec![triage.clone()]
+    );
+
+    let mut changelog = resource(github.id, "file:///repo/CHANGELOG.md", false);
+    changelog.catalog_version = 2;
+    list_everything(&h, &github, 2, vec![changelog.clone()], Vec::new()).unwrap();
+    assert_eq!(
+        extension::resources(&connection, github.id).unwrap(),
+        vec![changelog.clone()],
+        "the README no longer listed is not kept"
+    );
+    assert!(
+        extension::prompts(&connection, github.id)
+            .unwrap()
+            .is_empty()
+    );
+
+    let other = integration(&h, "gitlab");
+    for (resources, prompts) in [
+        (vec![changelog.clone(), changelog.clone()], Vec::new()),
+        (Vec::new(), vec![triage.clone(), triage.clone()]),
+        (vec![resource(other.id, "file:///x", false)], Vec::new()),
+        (
+            vec![IntegrationResource {
+                uri: "file:///a\nb".into(),
+                ..changelog.clone()
+            }],
+            Vec::new(),
+        ),
+        (
+            Vec::new(),
+            vec![IntegrationPrompt {
+                arguments: vec![triage.arguments[0].clone(), triage.arguments[0].clone()],
+                ..triage.clone()
+            }],
+        ),
+    ] {
+        assert!(list_everything(&h, &github, 3, resources, prompts).is_err());
+    }
+    assert_eq!(
+        extension::resources(&connection, github.id).unwrap(),
+        vec![changelog],
+        "a refused listing changes nothing"
+    );
+}
+
+// 's rule: a remote agent lists no resources or prompts.
+#[test]
+fn a_remote_agent_is_refused_resources_and_prompts() {
+    let h = Harness::new();
+    let agent = remote_agent(&h, "helper");
+    // Listed with no MCP revision, so only the refusal of the items stands
+    // in the way, and each names what it refused.
+    let resources = list_at(
+        &h,
+        &agent,
+        1,
+        None,
+        vec![resource(agent.id, "file:///x", false)],
+        Vec::new(),
+    )
+    .unwrap_err();
+    assert!(
+        resources.to_string().contains("no resources"),
+        "{resources}"
+    );
+    let prompts =
+        list_at(&h, &agent, 1, None, Vec::new(), vec![prompt(agent.id, "p")]).unwrap_err();
+    assert!(prompts.to_string().contains("no prompts"), "{prompts}");
+}
+
+// An OAUTH binding is an integration's, read from its own session alone, and
+// round-trips with what its sign-in needs and never a token; the store refuses
+// one of another integration's session, and a session read for an API key.
+#[test]
+fn an_oauth_binding_round_trips_and_is_read_from_its_own_session_alone() {
+    let h = Harness::new();
+    let b = h.bootstrap();
+    let binding = CredentialBinding {
+        destinations: Vec::new(),
+        reveal: false,
+        injection: None,
+        id: h.world.next_id(),
+        name: "github-oauth".into(),
+        credential_type: CredentialType::OAuth,
+        provider_or_integration: "github".into(),
+        principal_id: b.principal_id,
+        storage_ref: vec![CredentialSource::OAuthSession {
+            integration: "github".into(),
+            issuer: Some("https://github.com/login/oauth".into()),
+            client_id: Some("Iv1.abcdef".into()),
+            redirect_port: Some(8_765),
+            scopes: vec!["repo".into()],
+        }],
+        policy_tags: Vec::new(),
+        status: CredentialStatus::Active,
+    };
+    let record = |binding: &CredentialBinding| {
+        commit(
+            &h,
+            StreamRef::system(),
+            DomainEvent::CredentialBindingRecorded(CredentialBindingRecorded {
+                binding: binding.clone(),
+            }),
+            vec![StateMutation::RecordCredentialBinding(Box::new(
+                binding.clone(),
+            ))],
+        )
+    };
+    record(&binding).unwrap();
+    let connection = h.db.reader().unwrap();
+    assert_eq!(
+        credential::find(&connection, "github-oauth").unwrap(),
+        Some(binding.clone())
+    );
+    let mut other = binding.clone();
+    other.id = h.world.next_id();
+    other.name = "gitlab-oauth".into();
+    other.provider_or_integration = "gitlab".into();
+    assert!(matches!(record(&other), Err(StoreError::Domain(_))));
+    let mut keyed = binding.clone();
+    keyed.id = h.world.next_id();
+    keyed.name = "github-key".into();
+    keyed.credential_type = CredentialType::ApiKey;
+    assert!(matches!(record(&keyed), Err(StoreError::Domain(_))));
 }

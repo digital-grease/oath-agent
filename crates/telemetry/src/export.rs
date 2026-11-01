@@ -538,6 +538,10 @@ fn attributes_of(payload: &DomainEvent) -> Vec<(&'static str, String)> {
         // thing an execution displayed; never the display's text or its bytes,
         // which are a body.
         DomainEvent::KernelEnded(e) => put("reason", word(&e.reason)),
+        // A task's taint's kind, a word closed list; never the integration or
+        // the read, which say where a person keeps what they would not have
+        // sent elsewhere.
+        DomainEvent::TaskTainted(e) => put("taint", word(&e.kind)),
         // The design records: which cgroup limit a process reached, why the
         // gateway refused a connection, and what kinds of path a process created
         // that were protected. Each is a word of a closed vocabulary; never a
@@ -657,6 +661,7 @@ mod tests {
 
         let said = envelope(
             DomainEvent::UserMessageReceived(UserMessageReceived {
+                integration_prompt: None,
                 content: ContentRef::inline("my bank password is hunter2").unwrap(),
                 attachments: Vec::new(),
             }),
@@ -873,6 +878,27 @@ mod tests {
             !text.contains("secret-project") && !text.contains("keys.pem"),
             "{text}"
         );
+    }
+
+    // A taint's kind is exported at SAFE, and never its integration or its
+    // read.
+    #[test]
+    fn a_taint_adds_its_kind_and_never_its_source() {
+        let integration = oath_core::ids::ExtensionId::generate();
+        let tainted = envelope(
+            DomainEvent::TaskTainted(oath_core::event::TaskTainted {
+                task_id: oath_core::ids::TaskId::generate(),
+                kind: oath_core::task::TaintKind::PrivateData,
+                integration_id: integration,
+                operation_id: OperationId::generate(),
+                from_task_id: None,
+            }),
+            Sensitivity::Normal,
+        );
+        let record = project_event(&tainted, ExportVisibility::Safe, &NoLookup);
+        assert_eq!(record.attributes["taint"], "PRIVATE_DATA");
+        let text = serde_json::to_string(&record).unwrap();
+        assert!(!text.contains(&integration.to_string()), "{text}");
     }
 
     #[test]

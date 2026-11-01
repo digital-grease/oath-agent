@@ -215,10 +215,10 @@ impl IntegrationCapability for BrokeredIntegration {
         context.authorize_scoped(
             self.broker.as_ref(),
             &mcp_capability(classification),
-            oath_core::capability::ResourceScope::Integration {
+            oath_core::capability::ResourceScope::integration_item(
                 integration_id,
-                tool: Some(tool.to_owned()),
-            },
+                oath_core::capability::IntegrationItem::Tool(tool.to_owned()),
+            ),
         )
     }
 
@@ -230,10 +230,7 @@ impl IntegrationCapability for BrokeredIntegration {
         context.authorize_scoped(
             self.broker.as_ref(),
             &remote_delegation_capability(),
-            oath_core::capability::ResourceScope::Integration {
-                integration_id,
-                tool: None,
-            },
+            oath_core::capability::ResourceScope::integration(integration_id),
         )
     }
 }

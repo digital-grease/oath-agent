@@ -671,6 +671,7 @@ async fn an_artifact_only_it_referenced_goes_with_its_content_and_a_shared_one_i
                     StreamRef::session(session_id),
                     lab.clock.now(),
                     DomainEvent::UserMessageReceived(oath_core::event::UserMessageReceived {
+                        integration_prompt: None,
                         content: ContentRef::inline("see the report").unwrap(),
                         attachments: Vec::new(),
                     }),

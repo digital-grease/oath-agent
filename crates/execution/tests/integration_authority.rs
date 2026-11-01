@@ -16,7 +16,7 @@ use oath_execution::{AuthorizationDecision, CapabilityBroker};
 fn scope(integration: ExtensionId, tool: Option<&str>) -> ResourceScope {
     ResourceScope::Integration {
         integration_id: integration,
-        tool: tool.map(str::to_owned),
+        item: tool.map(|t| oath_core::capability::IntegrationItem::Tool(t.to_owned())),
     }
 }
 

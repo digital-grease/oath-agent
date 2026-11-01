@@ -896,6 +896,10 @@ impl AgentHost {
                 inherited_constraint_ids: inherited_ids,
                 inputs: request.inputs.clone(),
                 sibling_reasoning,
+                // What a delegation hands a child of its parent's skills and
+                // tools is 's.
+                skills: Vec::new(),
+                tools: Vec::new(),
             },
             capability_request: asked
                 .iter()

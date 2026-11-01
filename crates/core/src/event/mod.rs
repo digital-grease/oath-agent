@@ -65,6 +65,9 @@ pub use payload::{
     MemoryScopeQuestionRaised, MemoryScopeQuestionWithdrawn, MemorySuperseded, MemoryVerified,
     RecallChannel, RecallPath, SessionClosed,
 };
+pub use payload::{
+    IntegrationSignedIn, IntegrationSignedOut, TaskTainted, WorkspaceInstructionAccepted,
+};
 pub use payload::{KernelDisplayProduced, KernelEnvironmentRecorded, KernelNamespaceDiscarded};
 pub use payload::{
     PersonQuestionAnswered, PersonQuestionAsked, PersonQuestionWithdrawn, RuntimeCheckpointCreated,

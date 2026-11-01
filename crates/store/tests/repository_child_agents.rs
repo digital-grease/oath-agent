@@ -305,6 +305,8 @@ fn a_delegated_tasks_contract_fields_survive_storage() {
         success_criteria: vec!["the cause is named".into()],
         initial_constraints: vec!["never push on a Friday".into()],
         context_spec: ContextSpec {
+            skills: Vec::new(),
+            tools: Vec::new(),
             files: vec!["src/parse.rs".into()],
             artifacts: vec![artifact(&h, b"log")],
             inherited_constraint_ids: vec![constraint],

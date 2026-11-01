@@ -241,6 +241,9 @@ pub fn body(event: &DomainEvent) -> Option<Value> {
             "process_ids": waiting.process_ids,
             "question_id": waiting.question_id,
             "paused": waiting.paused,
+            // The MCP integration a held call waits to have signed, additive,
+            // its pending sign-in read from the snapshot as the others' are.
+            "integration_id": waiting.integration_id,
         })),
         DomainEvent::SessionClosed(closed) => Some(json!({
             "session_id": closed.session_id,
@@ -289,7 +292,24 @@ pub fn body(event: &DomainEvent) -> Option<Value> {
         // representation's media type, size and artifact, and the plain-text
         // form as the event bounds it. Not the kernel, whose identity is the
         // host's and whose other events are withheld. The media type is closed
-        // list, the same strings on the wire as in the ledger.
+        // list, the same strings on the wire as in the ledger. A task's taint:
+        // the task, the kind, converted and spelled spells it, the private
+        // integration and the read it descends from, and the task it passed
+        // from when another's. Never what was read.
+        DomainEvent::TaskTainted(tainted) => {
+            let mut body = json!({
+                "task_id": tainted.task_id,
+                "kind": match tainted.kind {
+                    oath_core::task::TaintKind::PrivateData => "PRIVATE_DATA",
+                },
+                "integration_id": tainted.integration_id,
+                "operation_id": tainted.operation_id,
+            });
+            if let Some(from) = tainted.from_task_id {
+                body["from_task_id"] = json!(from);
+            }
+            Some(body)
+        }
         DomainEvent::KernelDisplayProduced(display) => {
             let mut body = json!({
                 "operation_id": display.operation_id,

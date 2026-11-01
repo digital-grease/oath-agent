@@ -169,7 +169,7 @@ pub struct DeletedRecords {
     pub events: u64,
     /// Turns.
     pub turns: u64,
-    /// Tasks, with their states and constraints.
+    /// Tasks, with their states, constraints and taints.
     pub tasks: u64,
     /// Agents, the root and its children.
     pub agents: u64,
@@ -218,7 +218,8 @@ pub struct DeletedRecords {
     pub memory_evidence: u64,
     /// Tasks it sent remote agents.
     pub remote_tasks: u64,
-    /// Extensions recorded for it alone, such as an editor's servers.
+    /// Extensions recorded for it alone, such as an editor's servers, with
+    /// their tools, resources and prompts.
     pub extensions: u64,
     /// Policy rules scoped to the session or one of its tasks.
     pub policy_rules: u64,

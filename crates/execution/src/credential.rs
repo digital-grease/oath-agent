@@ -174,6 +174,17 @@ impl CredentialResolver for HostCredentialResolver {
                             .to_owned(),
                     });
                 }
+                // An MCP server's OAuth session is renewed as it is used, by
+                // the token source the runtime gives the gateway, never read
+                // here as if it were a key.
+                CredentialSource::OAuthSession { .. } => {
+                    return Err(CredentialError::Invalid {
+                        binding: name.to_owned(),
+                        detail: "an OAuth session is used through its token source, not read \
+                                 as a key"
+                            .to_owned(),
+                    });
+                }
             };
             if let Some(secret) = found {
                 if secret.expose_to_send().trim().is_empty() {
@@ -372,5 +383,28 @@ mod tests {
             .resolve("anthropic", &sources(true))
             .unwrap_err();
         assert!(matches!(error, CredentialError::Invalid { .. }));
+    }
+
+    // An MCP server's OAuth session is used through its token source, renewed
+    // as it is used, and never read as a key, whatever the keyring or
+    // environment holds under its integration's name.
+    #[test]
+    fn an_oauth_session_is_never_read_as_a_key() {
+        let error = resolver(keyring_with("from-keyring"), &[("GITHUB", "from-env")])
+            .resolve(
+                "github-oauth",
+                &[CredentialSource::OAuthSession {
+                    integration: "github".into(),
+                    issuer: None,
+                    client_id: None,
+                    redirect_port: None,
+                    scopes: Vec::new(),
+                }],
+            )
+            .unwrap_err();
+        assert!(
+            matches!(error, CredentialError::Invalid { .. }),
+            "{error:?}"
+        );
     }
 }

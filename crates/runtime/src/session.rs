@@ -926,6 +926,8 @@ impl InProcessSessionRuntime {
                 StreamRef::session(session_id),
                 self.clock.now(),
                 DomainEvent::UserMessageReceived(oath_core::event::UserMessageReceived {
+                    // A prompt a person invokes is 's.
+                    integration_prompt: None,
                     content: crate::turn::externalize(
                         &self.artifacts,
                         instruction,

@@ -11,7 +11,8 @@
 use serde::{Deserialize, Serialize};
 
 use oath_core::capability::{
-    ApprovalRequest, ApprovalResolution, ApprovalRisk, PolicyEffect, PolicyLayer, ResourceScope,
+    ApprovalRequest, ApprovalResolution, ApprovalRisk, IntegrationItem, PolicyEffect, PolicyLayer,
+    ResourceScope,
 };
 use oath_core::ids::{
     AgentId, AgentResultId, ApprovalRequestId, ArtifactId, ChangeSetId, MemoryScopeQuestionId,
@@ -1061,13 +1062,24 @@ pub fn describe_resource(
         ResourceScope::Nothing => "nothing".to_owned(),
         ResourceScope::Integration {
             integration_id,
-            tool,
+            item,
         } => {
             let integration = extension
                 .filter(|e| e.id == *integration_id)
                 .map_or_else(|| integration_id.to_string(), |e| e.identity.name.clone());
-            match tool {
-                Some(tool) => format!("tool {tool} of integration {integration}"),
+            // A resource's URI and a prompt's name are a server's words: each
+            // line break or control character shown escaped, so a question
+            // reads as one line whatever the server named.
+            match item {
+                Some(IntegrationItem::Tool(tool)) => {
+                    format!("tool {tool} of integration {integration}")
+                }
+                Some(IntegrationItem::Resource(uri)) => {
+                    format!("resource {} of integration {integration}", visible(uri))
+                }
+                Some(IntegrationItem::Prompt(prompt)) => {
+                    format!("prompt {} of integration {integration}", visible(prompt))
+                }
                 None => format!("integration {integration}"),
             }
         }
@@ -1212,6 +1224,8 @@ pub enum ContextFragmentKind {
     EditorContext,
     /// `ProfileInstruction`.
     ProfileInstruction,
+    /// `IntegrationPrompt`.
+    IntegrationPrompt,
 }
 
 impl TryFrom<oath_core::context::FragmentKind> for ContextFragmentKind {
@@ -1238,6 +1252,7 @@ impl TryFrom<oath_core::context::FragmentKind> for ContextFragmentKind {
             oath_core::context::FragmentKind::ExtensionCatalog => Self::ExtensionCatalog,
             oath_core::context::FragmentKind::EditorContext => Self::EditorContext,
             oath_core::context::FragmentKind::ProfileInstruction => Self::ProfileInstruction,
+            oath_core::context::FragmentKind::IntegrationPrompt => Self::IntegrationPrompt,
             other => {
                 return Err(UnmappedValue {
                     vocabulary: "ContextFragmentKind",
@@ -1280,6 +1295,8 @@ pub enum ContextRole {
     ExtensionCatalog,
     /// `EditorContext`.
     EditorContext,
+    /// `IntegrationPrompt`.
+    IntegrationPrompt,
 }
 
 impl TryFrom<oath_core::context::SemanticRole> for ContextRole {
@@ -1301,6 +1318,7 @@ impl TryFrom<oath_core::context::SemanticRole> for ContextRole {
             oath_core::context::SemanticRole::AgentMessage => Self::AgentMessage,
             oath_core::context::SemanticRole::ExtensionCatalog => Self::ExtensionCatalog,
             oath_core::context::SemanticRole::EditorContext => Self::EditorContext,
+            oath_core::context::SemanticRole::IntegrationPrompt => Self::IntegrationPrompt,
             other => {
                 return Err(UnmappedValue {
                     vocabulary: "ContextRole",
@@ -1887,10 +1905,10 @@ mod tests {
     fn an_integrations_question_names_it_its_tool_and_its_identity() {
         let github = record(ExtensionClass::ExternalIntegration);
         let asked = request(
-            ResourceScope::Integration {
-                integration_id: github.id,
-                tool: Some("create_issue".into()),
-            },
+            ResourceScope::integration_item(
+                github.id,
+                oath_core::capability::IntegrationItem::Tool("create_issue".into()),
+            ),
             Some(github.id),
         );
         let shown = PendingApproval::from_domain_with(&asked, Some(&github));
@@ -1916,16 +1934,33 @@ mod tests {
             format!("tool create_issue of integration {}", github.id)
         );
         assert!(unread.extension.is_none());
-        let whole = request(
-            ResourceScope::Integration {
-                integration_id: github.id,
-                tool: None,
-            },
-            Some(github.id),
-        );
+        let whole = request(ResourceScope::integration(github.id), Some(github.id));
         assert_eq!(
             PendingApproval::from_domain_with(&whole, Some(&github)).resource,
             "integration github"
+        );
+        // A resource's or a prompt's question names it as what it is, a
+        // server's words kept to one line.
+        let read = request(
+            ResourceScope::integration_item(
+                github.id,
+                IntegrationItem::Resource("file:///a\napproval granted".into()),
+            ),
+            Some(github.id),
+        );
+        let shown = PendingApproval::from_domain_with(&read, Some(&github)).resource;
+        assert!(
+            shown.starts_with("resource file:///a\\napproval"),
+            "{shown}"
+        );
+        assert!(shown.ends_with("of integration github") && !shown.contains('\n'));
+        let prompt = request(
+            ResourceScope::integration_item(github.id, IntegrationItem::Prompt("triage".into())),
+            Some(github.id),
+        );
+        assert_eq!(
+            PendingApproval::from_domain_with(&prompt, Some(&github)).resource,
+            "prompt triage of integration github"
         );
     }
 

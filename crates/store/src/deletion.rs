@@ -8,13 +8,13 @@
 //! - its events, by the session they were recorded for, by the stream of a
 //!   record it owned, or by a task, agent or turn of it, and every row that
 //!   references a removed event;
-//! - its turns, tasks with their states and constraints, agents, operations,
+//! - its turns, tasks with their states, constraints and taints, agents, operations,
 //!   processes and sandboxes, approvals, grants and budgets, workspace views
 //!   and their change sets and journals, messages and results, route leases,
 //!   model calls with their context and routes, context and runtime
 //!   checkpoints, kernels and their saves, working memory, questions to its
-//!   person, remote tasks, the extensions recorded for it alone, and the
-//!   policy rules scoped to it;
+//!   person, remote tasks, the extensions recorded for it alone with their
+//!   tools, resources and prompts, and the policy rules scoped to it;
 //! - its memory proposals; the memories it was all the evidence of, its
 //!   episodes and the memories bound to it are forgotten, their words purged
 //!   and their identities kept, as `memory.forgotten` forgets; any other
@@ -1160,6 +1160,10 @@ fn remove_records(tx: &Connection, plan: &Plan, removed: &mut DeletedRecords) ->
     )?;
     for sql in [
         "DELETE FROM integration_tools WHERE extension_id IN (SELECT value FROM json_each(?1))",
+        // An editor's server's resources and prompts, listed with its tools and
+        // going with them.
+        "DELETE FROM integration_resources WHERE extension_id IN (SELECT value FROM json_each(?1))",
+        "DELETE FROM integration_prompts WHERE extension_id IN (SELECT value FROM json_each(?1))",
         "DELETE FROM integrations WHERE extension_id IN (SELECT value FROM json_each(?1))",
     ] {
         delete(sql, &plan.extensions)?;
@@ -1169,9 +1173,14 @@ fn remove_records(tx: &Connection, plan: &Plan, removed: &mut DeletedRecords) ->
         &plan.extensions,
     )?;
     // Its tasks and agents, and its turns.
+    // A task's taints go with it, and only with it: a taint of another
+    // session's task that names one of these, a fork's copy, is never cleared
+    // here, and a session with forks is not deleted, so the commit's check of
+    // every reference stands guard.
     for sql in [
         "DELETE FROM task_constraints WHERE task_id IN (SELECT value FROM json_each(?1))",
         "DELETE FROM task_state WHERE task_id IN (SELECT value FROM json_each(?1))",
+        "DELETE FROM task_taints WHERE task_id IN (SELECT value FROM json_each(?1))",
     ] {
         delete(sql, &plan.tasks)?;
     }

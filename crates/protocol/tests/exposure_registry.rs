@@ -68,6 +68,7 @@ fn samples() -> Vec<DomainEvent> {
             fork_cursor: None,
         }),
         DomainEvent::UserMessageReceived(UserMessageReceived {
+            integration_prompt: None,
             content: ContentRef::inline("a question").expect("short enough to inline"),
             attachments: Vec::new(),
         }),
@@ -84,6 +85,7 @@ fn samples() -> Vec<DomainEvent> {
             outcome: LoopOutcome::TurnComplete,
         }),
         DomainEvent::TurnWaiting(TurnWaiting {
+            integration_id: None,
             paused: false,
             process_ids: Vec::new(),
             question_id: None,
@@ -303,7 +305,19 @@ fn samples() -> Vec<DomainEvent> {
             question_id: oath_core::ids::PersonQuestionId::generate(),
         }),
         DomainEvent::KernelDisplayProduced(display()),
+        DomainEvent::TaskTainted(tainted()),
     ]
+}
+
+/// A child's taint, passed from its parent.
+fn tainted() -> oath_core::event::TaskTainted {
+    oath_core::event::TaskTainted {
+        task_id: TaskId::generate(),
+        kind: oath_core::task::TaintKind::PrivateData,
+        integration_id: oath_core::ids::ExtensionId::generate(),
+        operation_id: OperationId::generate(),
+        from_task_id: Some(TaskId::generate()),
+    }
 }
 
 /// A display of an image and its text form.
@@ -675,4 +689,95 @@ fn sandbox_completions_events_are_withheld_as_a_sandbox_refusal_is() {
         );
         assert_eq!(oath_protocol::event_body(&event), None);
     }
+}
+
+#[test]
+fn a_taints_frame_names_its_source_and_never_what_was_read() {
+    // A taint is exposed, so a client can say why its person is asked about
+    // each write; its body names the task, the kind spells it, the private
+    // integration, the read it descends from and the task it passed from, and
+    // nothing the read returned.
+    let tainted = tainted();
+    let body =
+        oath_protocol::event_body(&DomainEvent::TaskTainted(tainted.clone())).expect("exposed");
+    assert_eq!(
+        body,
+        serde_json::json!({
+            "task_id": tainted.task_id,
+            "kind": "PRIVATE_DATA",
+            "integration_id": tainted.integration_id,
+            "operation_id": tainted.operation_id,
+            "from_task_id": tainted.from_task_id,
+        })
+    );
+    let own = oath_core::event::TaskTainted {
+        from_task_id: None,
+        ..tainted
+    };
+    let body = oath_protocol::event_body(&DomainEvent::TaskTainted(own)).expect("exposed");
+    assert!(body.get("from_task_id").is_none(), "{body}");
+}
+
+#[test]
+fn a_sign_in_a_sign_out_and_an_instruction_files_acceptance_are_withheld() {
+    // Item 7: none is on a session's stream, and which events of other streams
+    // a client receives is left open, so each is withheld and its state reaches
+    // a client through the snapshot.
+    let extension_id = oath_core::ids::ExtensionId::generate();
+    for event in [
+        DomainEvent::IntegrationSignedIn(oath_core::event::IntegrationSignedIn {
+            extension_id,
+            issuer: "https://auth.example.com".into(),
+            scopes: vec!["repo".into()],
+            expires_at: None,
+            signed_in_by: PrincipalId::generate(),
+        }),
+        DomainEvent::IntegrationSignedOut(oath_core::event::IntegrationSignedOut {
+            extension_id,
+            revoked: false,
+            signed_out_by: PrincipalId::generate(),
+        }),
+        DomainEvent::WorkspaceInstructionAccepted(oath_core::event::WorkspaceInstructionAccepted {
+            workspace_id: oath_core::ids::WorkspaceId::generate(),
+            path: "AGENTS.md".into(),
+            digest: oath_core::artifact::ContentDigest::new(
+                oath_core::artifact::DigestAlgorithm::Blake3,
+                vec![1; 32],
+            )
+            .unwrap(),
+            accepted_by: None,
+        }),
+    ] {
+        assert_eq!(public_name(&event), None, "{}", event.type_name());
+        assert!(WITHHELD.contains(&event.type_name()));
+        assert!(oath_protocol::event_body(&event).is_none());
+    }
+}
+
+#[test]
+fn a_wait_for_a_sign_in_names_its_integration_and_no_other_wait_does() {
+    // `turn.waiting` gains `integration_id`, read with the snapshot's pending
+    // sign-ins; a wait for anything else has none.
+    let integration = oath_core::ids::ExtensionId::generate();
+    let waiting = TurnWaiting {
+        turn_id: TurnId::generate(),
+        approval_ids: Vec::new(),
+        agent_ids: Vec::new(),
+        message_id: None,
+        remote_task_ids: Vec::new(),
+        process_ids: Vec::new(),
+        question_id: None,
+        paused: false,
+        integration_id: Some(integration),
+    };
+    let body =
+        oath_protocol::event_body(&DomainEvent::TurnWaiting(waiting.clone())).expect("exposed");
+    assert_eq!(body["integration_id"], serde_json::json!(integration));
+    let other = TurnWaiting {
+        integration_id: None,
+        paused: true,
+        ..waiting
+    };
+    let body = oath_protocol::event_body(&DomainEvent::TurnWaiting(other)).expect("exposed");
+    assert!(body["integration_id"].is_null(), "{body}");
 }

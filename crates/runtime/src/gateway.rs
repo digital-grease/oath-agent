@@ -992,10 +992,7 @@ impl McpGateway {
             principal_id,
             subject,
             capability: secrets_use(),
-            resource_scope: ResourceScope::Integration {
-                integration_id,
-                tool: None,
-            },
+            resource_scope: ResourceScope::integration(integration_id),
             constraints: GrantConstraints::default(),
             issued_by: GrantIssuer::Policy {
                 rule_id: BUILT_IN_CREDENTIAL_RULE,
@@ -1268,10 +1265,7 @@ fn secrets_use() -> oath_core::capability::Capability {
 
 /// Whether `subject` holds an active `secrets.use` over `integration_id`.
 fn holds_secrets_use(db: &Database, subject: GrantSubject, integration_id: ExtensionId) -> bool {
-    let wanted = ResourceScope::Integration {
-        integration_id,
-        tool: None,
-    };
+    let wanted = ResourceScope::integration(integration_id);
     db.reader()
         .ok()
         .and_then(|reader| grant_repo::list_active_for_subject(&reader, subject).ok())

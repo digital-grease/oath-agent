@@ -2233,7 +2233,7 @@
           "minimum": 0
         },
         "tasks": {
-          "description": "Tasks, with their states and constraints.",
+          "description": "Tasks, with their states, constraints and taints.",
           "type": "integer",
           "format": "uint64",
           "minimum": 0
@@ -2371,7 +2371,7 @@
           "minimum": 0
         },
         "extensions": {
-          "description": "Extensions recorded for it alone.",
+          "description": "Extensions recorded for it alone, with their tools, resources and\nprompts.",
           "type": "integer",
           "format": "uint64",
           "minimum": 0
@@ -4077,6 +4077,11 @@
           "description": "`ProfileInstruction`.",
           "type": "string",
           "const": "PROFILE_INSTRUCTION"
+        },
+        {
+          "description": "`IntegrationPrompt`.",
+          "type": "string",
+          "const": "INTEGRATION_PROMPT"
         }
       ]
     },
@@ -4152,6 +4157,11 @@
           "description": "`EditorContext`.",
           "type": "string",
           "const": "EDITOR_CONTEXT"
+        },
+        {
+          "description": "`IntegrationPrompt`.",
+          "type": "string",
+          "const": "INTEGRATION_PROMPT"
         }
       ]
     },
