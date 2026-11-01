@@ -72,6 +72,11 @@
 //! attempt under PKCE, its callback checked, the code exchanged, access renewed
 //! and revoked, an ID token checked against the issuer's published keys, and an
 //! account's models. Keeping an account is the host's, not this crate's.
+//!
+//! The protocol any authorization server speaks is [`oauth`], the
+//! provider-neutral OAuth client, and [`chatgpt`] is OpenAI's profile of it: a
+//! remote MCP server's sign-in uses the same client. Nothing in [`oauth`] is
+//! MCP's; this placement leaves open.
 
 #![forbid(unsafe_code)]
 
@@ -88,6 +93,7 @@ pub mod error;
 pub mod fallback;
 pub mod health;
 pub mod http;
+pub mod oauth;
 pub mod openai;
 pub mod probe;
 pub mod routing;

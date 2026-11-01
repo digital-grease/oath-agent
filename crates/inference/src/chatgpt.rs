@@ -1,24 +1,45 @@
 //! Sign in with ChatGPT, for an open-source app: the protocol a person's
 //! ChatGPT plan is reached through (and OpenAI's own documentation, copied).
 //!
-//! What is here is the protocol and nothing about where its results are
-//! kept: an authorization attempt's values and the URL a browser opens, the
-//! callback read and checked, the code exchanged, access renewed and
-//! revoked, an ID token checked against the issuer's published keys, and the
-//! models an account may use. The host keeps an account, and renews it under
-//! a lock, elsewhere (`oath_execution` and `oath_runtime`).
+//! This is OpenAI's profile of the shared client, [`crate::oauth`], which holds
+//! the protocol any authorization server speaks. What is OpenAI's alone stays
+//! here: registration inside the authorization request
+//! (`client_id=dynamic_agent_client` with `agent_name_hint`, the issued client
+//! returned in the callback), `ext_agent_host_id` and the host's identity, the
+//! fixed endpoints in place of discovery, the fixed scopes, resource and plan
+//! scope, `prompt=consent` to turn plan use on, `earliest_refresh_at`, the refresh
+//! error names beyond `invalid_grant`, an ID token required at every sign-in, port
+//! 1455 and `/auth/callback`, and the models an account may use.
+//!
+//! The host keeps an account, and renews it under a lock, elsewhere
+//! (`oath_execution` and `oath_runtime`).
 //!
 //! Every token is a [`Secret`]: it never prints, and nothing here logs a
 //! request. An error names a code or a status, never material.
 
-use std::time::Duration;
-
-use base64::Engine as _;
-use http::{HeaderName, HeaderValue};
 use oath_core::secret::Secret;
 use serde::Deserialize;
 
-use crate::http::{HttpTransport, Reach, TransportError};
+use crate::http::{HttpTransport, Reach};
+use crate::oauth::{self, AuthorizationRequest, AuthorizationServer, Client};
+
+pub use crate::oauth::{
+    CLOCK_LEEWAY_SECONDS, ISSUER_TIMEOUT, Identity, RefreshError, SignInError, bearer,
+    percent_decode, percent_encode, random_text,
+};
+
+// What this module's tests, written against single module, read from it by `use
+// super::*`.
+#[cfg(test)]
+use crate::http::TransportError;
+#[cfg(test)]
+use crate::oauth::{base64url, from_base64url};
+#[cfg(test)]
+use base64::Engine as _;
+#[cfg(test)]
+use http::{HeaderName, HeaderValue};
+#[cfg(test)]
+use std::time::Duration;
 
 /// The name the host registers itself: the app's own, the same on every
 /// installation.
@@ -49,15 +70,6 @@ pub const PREFERRED_PORT: u16 = 1455;
 
 /// Where a person manages their plan's usage.
 pub const USAGE_PAGE: &str = "https://chatgpt.com/settings/usage";
-
-/// How long a call to the issuer may take. **Provisional**: its endpoints
-/// answer at once; thirty seconds covers a slow network, and a person
-/// waiting on a sign-in is told sooner than a turn's own timeout would.
-pub const ISSUER_TIMEOUT: Duration = Duration::from_secs(30);
-
-/// How far an ID token's expiry may lie behind the host's clock and still
-/// be accepted. **Provisional**: a minute absorbs ordinary clock drift.
-pub const CLOCK_LEEWAY_SECONDS: i64 = 60;
 
 /// The issuer's endpoints. [`Issuer::openai`] in production; a test points
 /// them at a loopback server.
@@ -91,61 +103,24 @@ impl Issuer {
             api: RESOURCE.to_owned(),
         }
     }
-}
 
-/// Why a sign-in step failed. Never carries a token.
-#[derive(Debug, thiserror::Error)]
-pub enum SignInError {
-    /// The issuer could not be reached.
-    #[error("the issuer could not be reached: {0}")]
-    Transport(#[from] TransportError),
-    /// The issuer answered with an error.
-    #[error("the issuer answered {status}{}", code.as_ref().map(|c| format!(" ({c})")).unwrap_or_default())]
-    Issuer {
-        /// The HTTP status.
-        status: u16,
-        /// The OAuth `error`, when it gave one.
-        code: Option<String>,
-    },
-    /// The issuer's answer was not what the protocol says.
-    #[error("the issuer's answer could not be read: {0}")]
-    Malformed(String),
-    /// The person or the issuer declined.
-    #[error("the sign-in was declined: {0}")]
-    Denied(String),
-    /// The callback was not this attempt's.
-    #[error("the callback was not this sign-in's: its state does not match")]
-    StateMismatch,
-    /// A new registration's callback named no client.
-    #[error("the sign-in registered no client; sign in again")]
-    NoClientIssued,
-    /// A returning sign-in's callback named another client.
-    #[error("the callback named another client than this account's")]
-    ClientMismatch,
-    /// The ID token did not hold.
-    #[error("the ID token does not hold: {0}")]
-    IdToken(String),
-    /// The operating system's random source failed.
-    #[error("no random value could be made")]
-    Random,
-}
-
-/// Why a renewal failed, as OpenAI's errors page sorts them.
-#[derive(Debug, thiserror::Error)]
-pub enum RefreshError {
-    /// The refresh token can no longer be used: the person signs in again.
-    #[error("the session can no longer be renewed ({0}); sign in again")]
-    Unusable(String),
-    /// The client is not one the issuer knows.
-    #[error("the issuer does not know this client; sign in again")]
-    InvalidClient,
-    /// The issuer could not be reached or failed: the tokens are kept.
-    #[error("the session could not be renewed now: {0}")]
-    Unavailable(String),
+    /// Its endpoints as the shared client reads them: OpenAI offers
+    /// revocation and publishes its keys.
+    #[must_use]
+    pub fn server(&self) -> AuthorizationServer {
+        AuthorizationServer {
+            issuer: self.issuer.clone(),
+            authorization_endpoint: self.authorization.clone(),
+            token_endpoint: self.token.clone(),
+            revocation_endpoint: Some(self.revocation.clone()),
+            jwks_uri: Some(self.jwks.clone()),
+        }
+    }
 }
 
 /// The codes a renewal fails with that end a session (OpenAI's "Refresh
-/// errors").
+/// errors"): RFC 6749's `invalid_grant`, which the shared client always
+/// ends a session on, and OpenAI's own.
 const UNUSABLE: [&str; 6] = [
     "invalid_grant",
     "invalid_refresh_token",
@@ -154,20 +129,6 @@ const UNUSABLE: [&str; 6] = [
     "refresh_token_invalidated",
     "refresh_token_reused",
 ];
-
-/// Random bytes from the operating system, as base64url without padding.
-///
-/// # Errors
-///
-/// Returns [`SignInError::Random`] if the source fails.
-pub fn random_text(bytes: usize) -> Result<String, SignInError> {
-    use ring::rand::SecureRandom as _;
-    let mut buffer = vec![0u8; bytes];
-    ring::rand::SystemRandom::new()
-        .fill(&mut buffer)
-        .map_err(|_| SignInError::Random)?;
-    Ok(base64url(&buffer))
-}
 
 /// A version 4 UUID from the operating system's random source, as the
 /// `urn:uuid:` a host identity is.
@@ -211,62 +172,6 @@ pub fn valid_host_id(id: &str) -> bool {
         })
 }
 
-fn base64url(bytes: &[u8]) -> String {
-    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
-}
-
-fn from_base64url(text: &str) -> Result<Vec<u8>, SignInError> {
-    base64::engine::general_purpose::URL_SAFE_NO_PAD
-        .decode(text.trim_end_matches('='))
-        .map_err(|_| SignInError::IdToken("not base64url".to_owned()))
-}
-
-/// RFC 3986's unreserved characters pass; every other byte is
-/// percent-encoded, as both a query and a form body accept.
-#[must_use]
-pub fn percent_encode(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    for byte in text.bytes() {
-        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
-            out.push(char::from(byte));
-        } else {
-            out.push_str(&format!("%{byte:02X}"));
-        }
-    }
-    out
-}
-
-/// A query component decoded: `+` as a space and `%XX` as its byte, `None`
-/// for a malformed escape or what is not UTF-8.
-#[must_use]
-pub fn percent_decode(text: &str) -> Option<String> {
-    let bytes = text.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'+' => out.push(b' '),
-            b'%' => {
-                let hex = text.get(i + 1..i + 3)?;
-                out.push(u8::from_str_radix(hex, 16).ok()?);
-                i += 2;
-            }
-            other => out.push(other),
-        }
-        i += 1;
-    }
-    String::from_utf8(out).ok()
-}
-
-fn form(pairs: &[(&str, &str)]) -> Vec<u8> {
-    pairs
-        .iter()
-        .map(|(k, v)| format!("{}={}", percent_encode(k), percent_encode(v)))
-        .collect::<Vec<_>>()
-        .join("&")
-        .into_bytes()
-}
-
 /// Which client an attempt signs in with.
 #[derive(Debug)]
 pub enum ClientChoice {
@@ -286,18 +191,22 @@ pub enum ClientChoice {
     },
 }
 
-/// One authorization attempt: its fresh values, kept until its callback.
+/// One authorization attempt: the shared client's [`oauth::Attempt`], its
+/// values read through it, and the client OpenAI's registration chooses.
 #[derive(Debug)]
 pub struct Attempt {
     /// Which client it signs in with.
     pub client: ClientChoice,
-    /// The exact callback, sent with the request and the exchange.
-    pub redirect_uri: String,
-    /// Checked against the callback's.
-    pub state: String,
-    /// Checked against the ID token's.
-    pub nonce: String,
-    verifier: Secret,
+    attempt: oauth::Attempt,
+}
+
+impl std::ops::Deref for Attempt {
+    type Target = oauth::Attempt;
+
+    /// The shared attempt: its redirect, `state` and `nonce`.
+    fn deref(&self) -> &oauth::Attempt {
+        &self.attempt
+    }
 }
 
 impl Attempt {
@@ -309,11 +218,7 @@ impl Attempt {
     pub fn new(client: ClientChoice, port: u16) -> Result<Self, SignInError> {
         Ok(Self {
             client,
-            redirect_uri: format!("http://127.0.0.1:{port}{CALLBACK_PATH}"),
-            state: random_text(32)?,
-            nonce: random_text(32)?,
-            // 32 bytes is 43 characters, within PKCE's 43 to 128.
-            verifier: Secret::new(random_text(32)?),
+            attempt: oauth::Attempt::loopback(port, CALLBACK_PATH)?,
         })
     }
 
@@ -327,44 +232,38 @@ impl Attempt {
         }
     }
 
+    /// What this attempt asks OpenAI for, for host `host_id`: a
+    /// registration or the returning client, every scope, and the API as
+    /// the resource.
+    fn request(&self, host_id: &str) -> AuthorizationRequest {
+        let mut parameters = Vec::new();
+        let client_id = match &self.client {
+            ClientChoice::Register => {
+                parameters.push(("agent_name_hint".to_owned(), AGENT_NAME.to_owned()));
+                REGISTER_CLIENT.to_owned()
+            }
+            ClientChoice::Returning { client_id, consent } => {
+                if *consent {
+                    parameters.push(("prompt".to_owned(), "consent".to_owned()));
+                }
+                client_id.clone()
+            }
+        };
+        parameters.push(("ext_agent_host_id".to_owned(), host_id.to_owned()));
+        AuthorizationRequest {
+            client_id,
+            scopes: SCOPES.split(' ').map(str::to_owned).collect(),
+            resource: Some(RESOURCE.to_owned()),
+            parameters,
+        }
+    }
+
     /// The URL a browser opens, for host `host_id`. It carries the attempt's
     /// state and challenge, so it is shown to the person and never logged.
     #[must_use]
     pub fn authorization_url(&self, issuer: &Issuer, host_id: &str) -> Secret {
-        use sha2::Digest as _;
-        let challenge = base64url(&sha2::Sha256::digest(
-            self.verifier.expose_to_send().as_bytes(),
-        ));
-        let mut pairs: Vec<(&str, String)> = Vec::new();
-        match &self.client {
-            ClientChoice::Register => {
-                pairs.push(("client_id", REGISTER_CLIENT.to_owned()));
-                pairs.push(("agent_name_hint", AGENT_NAME.to_owned()));
-            }
-            ClientChoice::Returning { client_id, consent } => {
-                pairs.push(("client_id", client_id.clone()));
-                if *consent {
-                    pairs.push(("prompt", "consent".to_owned()));
-                }
-            }
-        }
-        pairs.extend([
-            ("ext_agent_host_id", host_id.to_owned()),
-            ("response_type", "code".to_owned()),
-            ("redirect_uri", self.redirect_uri.clone()),
-            ("scope", SCOPES.to_owned()),
-            ("resource", RESOURCE.to_owned()),
-            ("state", self.state.clone()),
-            ("nonce", self.nonce.clone()),
-            ("code_challenge_method", "S256".to_owned()),
-            ("code_challenge", challenge),
-        ]);
-        let query = pairs
-            .iter()
-            .map(|(k, v)| format!("{k}={}", percent_encode(v)))
-            .collect::<Vec<_>>()
-            .join("&");
-        Secret::new(format!("{}?{query}", issuer.authorization))
+        self.attempt
+            .authorization_url(&issuer.server(), &self.request(host_id))
     }
 
     /// The callback checked against this attempt: the client to exchange
@@ -378,12 +277,7 @@ impl Attempt {
     /// when the client is not this attempt's.
     pub fn accept(&self, callback: &Callback) -> Result<(String, Secret), SignInError> {
         // The state first: nothing else of another attempt's callback is read.
-        if callback.state.as_deref() != Some(self.state.as_str()) {
-            return Err(SignInError::StateMismatch);
-        }
-        if let Some(error) = &callback.error {
-            return Err(SignInError::Denied(error.clone()));
-        }
+        self.attempt.check(callback)?;
         let client = match (&self.client, &callback.client_id) {
             (ClientChoice::Register, Some(issued)) if issued != REGISTER_CLIENT => issued.clone(),
             (ClientChoice::Register, _) => return Err(SignInError::NoClientIssued),
@@ -393,12 +287,7 @@ impl Attempt {
             }
             (ClientChoice::Returning { .. }, Some(_)) => return Err(SignInError::ClientMismatch),
         };
-        let code = callback
-            .code
-            .as_ref()
-            .map(|c| Secret::new(c.expose_to_send().to_owned()))
-            .ok_or_else(|| SignInError::Malformed("the callback carries no code".to_owned()))?;
-        Ok((client, code))
+        Ok((client, callback.code()?))
     }
 
     /// Exchange `code` for tokens, as `client`.
@@ -413,35 +302,37 @@ impl Attempt {
         client: &str,
         code: &Secret,
     ) -> Result<Tokens, SignInError> {
-        let body = form(&[
-            ("grant_type", "authorization_code"),
-            ("client_id", client),
-            ("code", code.expose_to_send()),
-            ("code_verifier", self.verifier.expose_to_send()),
-            ("redirect_uri", &self.redirect_uri),
-            ("resource", RESOURCE),
-        ]);
-        let response = post_form(transport, &issuer.token, body).await?;
-        if response.status != 200 {
-            return Err(issuer_error(response.status, &response.body));
-        }
-        Tokens::read(&response.body)
+        let (tokens, more) = self
+            .attempt
+            .exchange::<PlanMembers>(
+                transport,
+                &issuer.server(),
+                &Client::public(client),
+                code,
+                Some(RESOURCE),
+            )
+            .await?;
+        Tokens::from_parts(tokens, more)
     }
 }
 
-/// What came back to the loopback callback.
+/// What came back to the loopback callback: the shared client's
+/// [`oauth::Callback`], and the client OpenAI's registration issued.
 #[derive(Debug, Default)]
 pub struct Callback {
-    /// The authorization code.
-    pub code: Option<Secret>,
-    /// The state it carries back.
-    pub state: Option<String>,
-    /// An OAuth error, when the person or the issuer declined.
-    pub error: Option<String>,
+    /// What every callback carries.
+    pub callback: oauth::Callback,
     /// The client a new registration was issued.
     pub client_id: Option<String>,
-    /// The granted scopes, when the callback names them.
-    pub scope: Option<String>,
+}
+
+impl std::ops::Deref for Callback {
+    type Target = oauth::Callback;
+
+    /// The shared callback: its code, state, error and scope.
+    fn deref(&self) -> &oauth::Callback {
+        &self.callback
+    }
 }
 
 impl Callback {
@@ -449,28 +340,22 @@ impl Callback {
     /// the path is [`CALLBACK_PATH`] and every parameter decodes.
     #[must_use]
     pub fn read(target: &str) -> Option<Self> {
-        let (path, query) = target.split_once('?').unwrap_or((target, ""));
-        if path != CALLBACK_PATH {
-            return None;
-        }
-        let mut out = Self::default();
-        for pair in query.split('&').filter(|p| !p.is_empty()) {
-            let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
-            let value = percent_decode(value)?;
-            match percent_decode(key)?.as_str() {
-                "code" => out.code = Some(Secret::new(value)),
-                "state" => out.state = Some(value),
-                "error" => out.error = Some(value),
-                "client_id" => out.client_id = Some(value),
-                "scope" => out.scope = Some(value),
-                _ => {}
+        let mut client_id = None;
+        let callback = oauth::Callback::read_with(target, CALLBACK_PATH, |key, value| {
+            if key == "client_id" {
+                client_id = Some(value);
             }
-        }
-        Some(out)
+        })?;
+        Some(Self {
+            callback,
+            client_id,
+        })
     }
 }
 
-/// What the token endpoint answers.
+/// What OpenAI's token endpoint answers: the shared client's
+/// [`oauth::Tokens`], an expiry it always gives, and the earliest it will
+/// renew them.
 #[derive(Debug)]
 pub struct Tokens {
     /// The access token, an hour's.
@@ -487,53 +372,29 @@ pub struct Tokens {
     pub earliest_refresh_at: Option<i64>,
 }
 
+/// OpenAI's own member of a token response.
 #[derive(Deserialize)]
-struct TokenBody {
-    access_token: String,
-    #[serde(default)]
-    refresh_token: Option<String>,
-    #[serde(default)]
-    id_token: Option<String>,
-    #[serde(default)]
-    token_type: Option<String>,
-    expires_in: u64,
-    #[serde(default)]
-    scope: Option<String>,
+struct PlanMembers {
     #[serde(default)]
     earliest_refresh_at: Option<serde_json::Value>,
 }
 
 impl Tokens {
-    fn read(body: &[u8]) -> Result<Self, SignInError> {
-        let parsed: TokenBody = serde_json::from_slice(body)
-            .map_err(|_| SignInError::Malformed("not a token response".to_owned()))?;
-        if parsed
-            .token_type
-            .as_deref()
-            .is_some_and(|t| !t.eq_ignore_ascii_case("bearer"))
-        {
-            return Err(SignInError::Malformed("not a bearer token".to_owned()));
-        }
-        if parsed.access_token.is_empty() {
-            return Err(SignInError::Malformed("an empty access token".to_owned()));
-        }
+    fn from_parts(tokens: oauth::Tokens, more: PlanMembers) -> Result<Self, SignInError> {
+        // OpenAI always says how long access lives; an answer that does not
+        // is not its token response.
+        let expires_in = tokens
+            .expires_in
+            .ok_or_else(|| SignInError::Malformed("not a token response".to_owned()))?;
         Ok(Self {
-            access: Secret::new(parsed.access_token),
-            refresh: parsed
-                .refresh_token
-                .filter(|t| !t.is_empty())
-                .map(Secret::new),
-            id_token: parsed.id_token.filter(|t| !t.is_empty()).map(Secret::new),
-            expires_in: parsed.expires_in,
-            scopes: parsed
-                .scope
-                .unwrap_or_default()
-                .split_whitespace()
-                .map(str::to_owned)
-                .collect(),
+            access: tokens.access,
+            refresh: tokens.refresh,
+            id_token: tokens.id_token,
+            expires_in,
+            scopes: tokens.scopes,
             // Its form is not documented: a number of Unix seconds is read,
             // anything else is as if absent.
-            earliest_refresh_at: parsed.earliest_refresh_at.and_then(|v| v.as_i64()),
+            earliest_refresh_at: more.earliest_refresh_at.and_then(|v| v.as_i64()),
         })
     }
 
@@ -555,26 +416,16 @@ pub async fn refresh(
     client: &str,
     refresh: &Secret,
 ) -> Result<Tokens, RefreshError> {
-    let body = form(&[
-        ("grant_type", "refresh_token"),
-        ("client_id", client),
-        ("refresh_token", refresh.expose_to_send()),
-        ("resource", RESOURCE),
-    ]);
-    let response = post_form(transport, &issuer.token, body)
-        .await
-        .map_err(|e| RefreshError::Unavailable(e.to_string()))?;
-    if response.status == 200 {
-        return Tokens::read(&response.body).map_err(|e| RefreshError::Unavailable(e.to_string()));
-    }
-    match oauth_error(&response.body) {
-        Some(code) if UNUSABLE.contains(&code.as_str()) => Err(RefreshError::Unusable(code)),
-        Some(code) if code == "invalid_client" => Err(RefreshError::InvalidClient),
-        code => Err(RefreshError::Unavailable(issuer_error_text(
-            response.status,
-            code.as_deref(),
-        ))),
-    }
+    let (tokens, more) = oauth::refresh::<PlanMembers>(
+        transport,
+        &issuer.server(),
+        &Client::public(client),
+        refresh,
+        Some(RESOURCE),
+        &UNUSABLE,
+    )
+    .await?;
+    Tokens::from_parts(tokens, more).map_err(|e| RefreshError::Unavailable(e.to_string()))
 }
 
 /// End the session of `refresh` at the issuer. An empty `200` is success,
@@ -589,26 +440,14 @@ pub async fn revoke(
     client: &str,
     refresh: &Secret,
 ) -> Result<(), SignInError> {
-    let body = form(&[
-        ("token", refresh.expose_to_send()),
-        ("token_type_hint", "refresh_token"),
-        ("client_id", client),
-    ]);
-    let response = post_form(transport, &issuer.revocation, body).await?;
-    if response.status == 200 {
-        Ok(())
-    } else {
-        Err(issuer_error(response.status, &response.body))
-    }
-}
-
-/// Who an ID token says signed in.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Identity {
-    /// The validated subject: the account's identity.
-    pub subject: String,
-    /// The email it names, when it does.
-    pub email: Option<String>,
+    oauth::revoke(
+        transport,
+        &issuer.server(),
+        &Client::public(client),
+        refresh,
+        "refresh_token",
+    )
+    .await
 }
 
 /// Check `id_token` against the issuer's published keys, its issuer, its
@@ -627,127 +466,15 @@ pub async fn validate_id_token(
     nonce: Option<&str>,
     now_unix: i64,
 ) -> Result<Identity, SignInError> {
-    let bad = |why: &str| SignInError::IdToken(why.to_owned());
-    let token = id_token.expose_to_send();
-    let mut parts = token.split('.');
-    let (Some(header), Some(claims), Some(signature), None) =
-        (parts.next(), parts.next(), parts.next(), parts.next())
-    else {
-        return Err(bad("not a signed token"));
-    };
-    #[derive(Deserialize)]
-    struct Header {
-        alg: String,
-        #[serde(default)]
-        kid: Option<String>,
-    }
-    let head: Header = serde_json::from_slice(&from_base64url(header)?)
-        .map_err(|_| bad("its header cannot be read"))?;
-    if head.alg != "RS256" {
-        return Err(bad("it is not signed with RS256"));
-    }
-    let keys = fetch_keys(transport, issuer).await?;
-    // The key the header names, or, naming none, any the issuer publishes.
-    let candidates: Vec<&Jwk> = keys
-        .iter()
-        .filter(|k| head.kid.is_none() || k.kid == head.kid)
-        .collect();
-    if candidates.is_empty() {
-        return Err(bad("no published key signed it"));
-    }
-    let signed = &token[..header.len() + 1 + claims.len()];
-    let signature = from_base64url(signature)?;
-    let mut verified = false;
-    for key in candidates {
-        let public = ring::signature::RsaPublicKeyComponents {
-            n: from_base64url(&key.n)?,
-            e: from_base64url(&key.e)?,
-        };
-        if public
-            .verify(
-                &ring::signature::RSA_PKCS1_2048_8192_SHA256,
-                signed.as_bytes(),
-                &signature,
-            )
-            .is_ok()
-        {
-            verified = true;
-            break;
-        }
-    }
-    if !verified {
-        return Err(bad("its signature does not verify"));
-    }
-    #[derive(Deserialize)]
-    struct Claims {
-        iss: String,
-        sub: String,
-        aud: serde_json::Value,
-        exp: i64,
-        #[serde(default)]
-        nonce: Option<String>,
-        #[serde(default)]
-        email: Option<String>,
-    }
-    let claims: Claims = serde_json::from_slice(&from_base64url(claims)?)
-        .map_err(|_| bad("its claims cannot be read"))?;
-    if claims.iss != issuer.issuer {
-        return Err(bad("another issuer issued it"));
-    }
-    let audience = match &claims.aud {
-        serde_json::Value::String(one) => one == client,
-        serde_json::Value::Array(many) => many.iter().any(|a| a.as_str() == Some(client)),
-        _ => false,
-    };
-    if !audience {
-        return Err(bad("it was issued to another client"));
-    }
-    if claims.exp + CLOCK_LEEWAY_SECONDS < now_unix {
-        return Err(bad("it has expired"));
-    }
-    if let Some(nonce) = nonce
-        && claims.nonce.as_deref() != Some(nonce)
-    {
-        return Err(bad("its nonce is not this sign-in's"));
-    }
-    if claims.sub.is_empty() {
-        return Err(bad("it names no subject"));
-    }
-    Ok(Identity {
-        subject: claims.sub,
-        email: claims.email,
-    })
-}
-
-#[derive(Deserialize)]
-struct Jwk {
-    #[serde(default)]
-    kty: String,
-    #[serde(default)]
-    kid: Option<String>,
-    #[serde(default)]
-    n: String,
-    #[serde(default)]
-    e: String,
-}
-
-async fn fetch_keys(
-    transport: &dyn HttpTransport,
-    issuer: &Issuer,
-) -> Result<Vec<Jwk>, SignInError> {
-    #[derive(Deserialize)]
-    struct Set {
-        keys: Vec<Jwk>,
-    }
-    let response = transport
-        .get(&issuer.jwks, Vec::new(), ISSUER_TIMEOUT, Reach::Anywhere)
-        .await?;
-    if response.status != 200 {
-        return Err(issuer_error(response.status, &response.body));
-    }
-    let set: Set = serde_json::from_slice(&response.body)
-        .map_err(|_| SignInError::Malformed("not a key set".to_owned()))?;
-    Ok(set.keys.into_iter().filter(|k| k.kty == "RSA").collect())
+    oauth::validate_id_token(
+        transport,
+        &issuer.server(),
+        id_token,
+        client,
+        nonce,
+        now_unix,
+    )
+    .await
 }
 
 /// A model an account may use, as its plan lists it.
@@ -791,7 +518,7 @@ pub async fn catalog(
         )
         .await?;
     if response.status != 200 {
-        return Err(issuer_error(response.status, &response.body));
+        return Err(oauth::issuer_error(response.status, &response.body));
     }
     let list: List = serde_json::from_slice(&response.body)
         .map_err(|_| SignInError::Malformed("not a list of models".to_owned()))?;
@@ -804,63 +531,6 @@ pub async fn catalog(
             slug: m.slug,
         })
         .collect())
-}
-
-/// The `Authorization` header carrying `access`, marked sensitive.
-///
-/// # Errors
-///
-/// Returns [`SignInError::Malformed`] for a token no header can carry.
-pub fn bearer(access: &Secret) -> Result<(HeaderName, HeaderValue), SignInError> {
-    let mut value = HeaderValue::from_str(&format!("Bearer {}", access.expose_to_send()))
-        .map_err(|_| SignInError::Malformed("an access token no header can carry".to_owned()))?;
-    value.set_sensitive(true);
-    Ok((http::header::AUTHORIZATION, value))
-}
-
-async fn post_form(
-    transport: &dyn HttpTransport,
-    url: &str,
-    body: Vec<u8>,
-) -> Result<crate::http::HttpResponse, SignInError> {
-    Ok(transport
-        .post(
-            url,
-            vec![(
-                http::header::CONTENT_TYPE,
-                HeaderValue::from_static("application/x-www-form-urlencoded"),
-            )],
-            body,
-            ISSUER_TIMEOUT,
-            Reach::Anywhere,
-        )
-        .await?)
-}
-
-fn oauth_error(body: &[u8]) -> Option<String> {
-    let value: serde_json::Value = serde_json::from_slice(body).ok()?;
-    value
-        .get("error")
-        .and_then(|e| {
-            e.as_str()
-                .map(str::to_owned)
-                .or_else(|| e.get("code").and_then(|c| c.as_str()).map(str::to_owned))
-        })
-        .filter(|c| c.len() <= 64 && c.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'))
-}
-
-fn issuer_error(status: u16, body: &[u8]) -> SignInError {
-    SignInError::Issuer {
-        status,
-        code: oauth_error(body),
-    }
-}
-
-fn issuer_error_text(status: u16, code: Option<&str>) -> String {
-    code.map_or_else(
-        || format!("the issuer answered {status}"),
-        |c| format!("the issuer answered {status} ({c})"),
-    )
 }
 
 #[cfg(any(test, feature = "test-issuer"))]

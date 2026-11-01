@@ -1,32 +1,42 @@
-//! Signed-in accounts the host keeps, for a ChatGPT plan.
+//! Sign-ins the host keeps for a person, and a ChatGPT plan's accounts
+//! among them.
 //!
-//! An account is two things kept apart. Its **record**, in the host's state
-//! directory, holds nothing secret: whose account it is, the client it was
-//! issued, the host it was registered from, its scopes, when its access
-//! expires, and where its tokens are. Its **tokens**, the ID, access and
-//! refresh tokens together, are one secret in the Secret Service keyring,
-//! or, where no keyring can be reached, a protected file beside the record.
+//! A sign-in is two things kept apart. Its **record**, in the host's state
+//! directory, holds nothing secret: whose it is, the client it was issued,
+//! its scopes, when its access expires, and where its tokens are. Its
+//! **tokens** are one secret in the Secret Service keyring, or, where no
+//! keyring can be reached, a protected file beside the record.
 //!
 //! Every file here is the person's alone: created `0600` in a `0700`
 //! directory, written whole to a temporary file and renamed into place, and
 //! refused, never read, when it is a link, another user's, or readable by
-//! anyone else. Renewing an account's access is serialized across processes
-//! by a lock on the account ([`AccountStore::lock`]), so a rotated refresh
-//! token is never spent twice.
+//! anyone else. Renewing a sign-in's access is serialized across processes
+//! by a lock on it ([`SignInStore::lock`]), so a rotated refresh token is
+//! never spent twice.
 //!
-//! This crate keeps accounts and does not speak OpenAI's protocol, which is
-//! `oath_inference::chatgpt`'s; the runtime joins the two.
+//! The keeping is shared: a [`SignInStore`] keeps the sign-ins of one
+//! [`SignInKind`], a directory of the state directory and a prefix of the
+//! keyring's accounts, whatever its records hold. A ChatGPT account is one
+//! kind, [`CHATGPT_ACCOUNTS`]: its record ([`AccountRecord`]), its tokens
+//! ([`AccountTokens`]), the keyring name `chatgpt:<account>` and the
+//! `accounts/` directory are read and written wrote them, through
+//! [`AccountStore`]. A remote MCP server's sign-in is 's.
+//!
+//! This crate keeps sign-ins and does not speak OAuth, which is
+//! `oath_inference::oauth`'s, and OpenAI's profile of it
+//! `oath_inference::chatgpt`'s; the runtime joins them.
 
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 use crate::credential::{Keyring, Secret};
 
-/// The keyring service an account's tokens are kept under, the one API keys
+/// The keyring service a sign-in's tokens are kept under, the one API keys
 /// are read from.
 pub const KEYRING_SERVICE: &str = "oath";
 
@@ -37,35 +47,62 @@ pub const RECORD_VERSION: u32 = 1;
 /// few hundred bytes, and three tokens a few kilobytes.
 pub const MAX_FILE_BYTES: u64 = 64 * 1024;
 
-/// How long [`AccountStore::lock`] waits for another process's renewal.
+/// How long [`SignInStore::lock`] waits for another process's renewal.
 /// **Provisional**: a renewal is one call to the issuer, bounded by its own
 /// thirty seconds.
 pub const LOCK_WAIT: Duration = Duration::from_secs(45);
 
-/// The keyring account an account's tokens are kept under.
-#[must_use]
-pub fn keyring_account(account: &str) -> String {
-    format!("chatgpt:{account}")
+// ---------------------------------------------------------------------------
+// What every kind of sign-in shares.
+// ---------------------------------------------------------------------------
+
+/// One kind of sign-in the host keeps: where its files are, and under which
+/// keyring accounts its tokens.
+///
+/// A sign-in named `n` of a kind whose directory is `d` and whose prefix is
+/// `p` has its record at `<state>/d/n.json`, its tokens' file, when they are
+/// in a file, at `<state>/d/n.tokens.json`, its lock at `<state>/d/n.lock`,
+/// and its keyring entry under service [`KEYRING_SERVICE`] and account
+/// `p:n`.
+#[derive(Debug, Clone, Copy)]
+pub struct SignInKind {
+    /// Its directory in the state directory.
+    pub directory: &'static str,
+    /// The prefix of its keyring accounts.
+    pub keyring_prefix: &'static str,
+    /// Whether a name is one of its sign-ins' names, safe as a file name
+    /// and holding no `.`, so no record's name is another's tokens' file.
+    pub valid_name: fn(&str) -> bool,
 }
 
-/// Whether `name` is an account's name: lowercase letters, digits and single
-/// hyphens, as a skill's is, so it is safe as a file name.
-#[must_use]
-pub fn valid_account_name(name: &str) -> bool {
-    oath_core::extension::valid_skill_name(name)
+impl SignInKind {
+    /// The keyring account a sign-in of this kind named `name` is kept
+    /// under.
+    #[must_use]
+    pub fn keyring_account(&self, name: &str) -> String {
+        format!("{}:{name}", self.keyring_prefix)
+    }
 }
 
-/// Why an account could not be kept or read. Never carries material.
+/// A ChatGPT plan's accounts: `accounts/`, and `chatgpt:<account>` in the
+/// keyring.
+pub const CHATGPT_ACCOUNTS: SignInKind = SignInKind {
+    directory: "accounts",
+    keyring_prefix: "chatgpt",
+    valid_name: valid_account_name,
+};
+
+/// Why a sign-in could not be kept or read. Never carries material.
 #[derive(Debug, thiserror::Error)]
-pub enum AccountError {
-    /// The name is not an account's name.
-    #[error("{0:?} is not an account's name: lowercase letters, digits and single hyphens")]
+pub enum StoreError {
+    /// The name is not one this kind keeps.
+    #[error("{0:?} is not the name of a sign-in kept here")]
     BadName(String),
-    /// No such account is kept.
-    #[error("no account named {0} is signed in here")]
+    /// No such sign-in is kept.
+    #[error("nothing named {0} is signed in here")]
     Unknown(String),
-    /// The account is kept but signed out.
-    #[error("account {0} is signed out; sign in with `oath model login --account {0}`")]
+    /// The sign-in is kept but signed out.
+    #[error("{0} is signed out")]
     SignedOut(String),
     /// A file or directory is not the person's alone.
     #[error("{} is not the person's alone ({}); it is not read", .0.display(), .1)]
@@ -74,20 +111,20 @@ pub enum AccountError {
     #[error("{} could not be used: {}", .0.display(), .1)]
     Io(PathBuf, std::io::Error),
     /// A file is not what this build writes.
-    #[error("{} is not an account this build reads: {}", .0.display(), .1)]
+    #[error("{} is not what this build writes: {}", .0.display(), .1)]
     Malformed(PathBuf, String),
     /// The keyring could not be used.
     #[error("the keyring could not be used: {0}")]
     Keyring(String),
-    /// Another process held the account's lock too long.
-    #[error("another process is renewing account {0}; try again")]
+    /// Another process held the sign-in's lock too long.
+    #[error("another process is renewing {0}; try again")]
     Busy(String),
     /// No state directory could be found.
     #[error("no state directory: neither XDG_STATE_HOME nor HOME is set")]
     NoStateDirectory,
 }
 
-/// Where an account's tokens are kept.
+/// Where a sign-in's tokens are kept.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum TokenPlace {
@@ -97,84 +134,55 @@ pub enum TokenPlace {
     File,
 }
 
-/// What the host keeps about an account, none of it secret.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct AccountRecord {
-    /// [`RECORD_VERSION`].
-    pub schema_version: u32,
-    /// The account's name, as `oath model login` gave it.
-    pub account: String,
-    /// The issuer that signed its ID token.
-    pub issuer: String,
-    /// The validated subject: who the account is.
-    pub subject: String,
-    /// The email its ID token named, if any.
-    pub email: Option<String>,
-    /// The client the issuer registered for it.
-    pub client_id: String,
-    /// The host identity it was registered or signed in from.
-    pub ext_agent_host_id: String,
-    /// The scopes granted at its last sign-in or renewal.
-    pub scopes: Vec<String>,
-    /// When its access token expires, in Unix seconds; absent signed out.
-    pub access_expires_at: Option<i64>,
-    /// The earliest time, in Unix seconds, the issuer will renew it.
-    pub earliest_refresh_at: Option<i64>,
-    /// When it was last written, RFC 3339.
-    pub saved_at: String,
-    /// Where its tokens are; absent while it is signed out.
-    pub tokens: Option<TokenPlace>,
+/// What a [`SignInStore`] needs of a kind's record.
+pub trait SignInRecord: Serialize + DeserializeOwned {
+    /// The name it is kept under.
+    fn name(&self) -> &str;
+
+    /// Whether, read from the file of `name`, it is one this build reads:
+    /// its version, and its own name. The reason when it is not.
+    ///
+    /// # Errors
+    ///
+    /// Why it is not.
+    fn check(&self, name: &str) -> Result<(), String>;
+
+    /// Where its tokens are; `None` while it is signed out.
+    fn tokens(&self) -> Option<TokenPlace>;
+
+    /// Say where its tokens are.
+    fn set_tokens(&mut self, place: Option<TokenPlace>);
+
+    /// When its access expires, in Unix seconds; `None` when not known.
+    fn access_expires_at(&self) -> Option<i64>;
+
+    /// Say when its access expires: a refused token is marked expired, so
+    /// the next use renews it first.
+    fn set_access_expires_at(&mut self, at: Option<i64>);
+
+    /// Forget what was its session's, where its tokens are included, and
+    /// keep what a later sign-in reuses.
+    fn sign_out(&mut self);
 }
 
-/// An account's tokens, kept together as one secret.
-pub struct AccountTokens {
-    /// The ID token, kept as OpenAI's record form keeps it; never sent.
-    pub id_token: Option<Secret>,
-    /// The access token.
-    pub access: Secret,
-    /// The rotating refresh token.
-    pub refresh: Option<Secret>,
+/// What a [`SignInStore`] needs of a kind's tokens: one secret, kept
+/// together so a renewal replaces them together.
+pub trait SignInTokens: Sized {
+    /// They, as the one secret kept.
+    fn to_secret(&self) -> Secret;
+
+    /// They, read from the one secret kept; why not, naming no material.
+    ///
+    /// # Errors
+    ///
+    /// Why the secret is not this kind's tokens.
+    fn from_secret(material: &Secret) -> Result<Self, String>;
+
+    /// The access token among them.
+    fn access(&self) -> &Secret;
 }
 
-impl std::fmt::Debug for AccountTokens {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("AccountTokens").finish_non_exhaustive()
-    }
-}
-
-impl AccountTokens {
-    fn to_secret(&self) -> Secret {
-        let value = serde_json::json!({
-            "id_token": self.id_token.as_ref().map(Secret::expose_to_send),
-            "access_token": self.access.expose_to_send(),
-            "refresh_token": self.refresh.as_ref().map(Secret::expose_to_send),
-        });
-        Secret::new(value.to_string())
-    }
-
-    fn from_secret(material: &Secret) -> Result<Self, String> {
-        #[derive(Deserialize)]
-        #[serde(deny_unknown_fields)]
-        struct Stored {
-            id_token: Option<String>,
-            access_token: String,
-            refresh_token: Option<String>,
-        }
-        let stored: Stored = serde_json::from_str(material.expose_to_send())
-            .map_err(|_| "not this build's tokens".to_owned())?;
-        if stored.access_token.is_empty() {
-            return Err("an empty access token".to_owned());
-        }
-        Ok(Self {
-            id_token: stored.id_token.map(Secret::new),
-            access: Secret::new(stored.access_token),
-            refresh: stored.refresh_token.map(Secret::new),
-        })
-    }
-}
-
-/// A keyring an account's tokens can be written to as well as read.
+/// A keyring a sign-in's tokens can be written to as well as read.
 pub trait AccountKeyring: Keyring {
     /// Keep `material` for `service` and `account`, replacing any.
     ///
@@ -218,15 +226,15 @@ impl StateDirectory {
     ///
     /// # Errors
     ///
-    /// Returns [`AccountError::NoStateDirectory`] when neither is set.
-    pub fn host() -> Result<Self, AccountError> {
+    /// Returns [`StoreError::NoStateDirectory`] when neither is set.
+    pub fn host() -> Result<Self, StoreError> {
         let base = std::env::var_os("XDG_STATE_HOME")
             .map(PathBuf::from)
             .filter(|p| p.is_absolute())
             .or_else(|| {
                 std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local").join("state"))
             })
-            .ok_or(AccountError::NoStateDirectory)?;
+            .ok_or(StoreError::NoStateDirectory)?;
         Ok(Self::at(base.join("oath")))
     }
 
@@ -242,7 +250,9 @@ impl StateDirectory {
         &self.root
     }
 
-    /// The host's identity, made by `make` the first time and kept.
+    /// The host's identity, made by `make` the first time and kept. OpenAI's
+    /// registration alone names it (`ext_agent_host_id`), so its errors are an
+    /// account's.
     ///
     /// # Errors
     ///
@@ -270,26 +280,518 @@ impl StateDirectory {
     }
 }
 
-/// The accounts in a state directory.
+/// The sign-ins of one kind in a state directory, their tokens in a
+/// keyring where kept there.
 #[derive(Clone)]
-pub struct AccountStore {
+pub struct SignInStore {
     state: StateDirectory,
     keyring: Arc<dyn AccountKeyring>,
+    kind: SignInKind,
+}
+
+impl std::fmt::Debug for SignInStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SignInStore")
+            .field("state", &self.state)
+            .field("kind", &self.kind.directory)
+            .finish_non_exhaustive()
+    }
+}
+
+impl SignInStore {
+    /// The sign-ins of `kind` in `state`, their tokens in `keyring` where
+    /// kept there.
+    #[must_use]
+    pub fn new(state: StateDirectory, keyring: Arc<dyn AccountKeyring>, kind: SignInKind) -> Self {
+        Self {
+            state,
+            keyring,
+            kind,
+        }
+    }
+
+    /// Its state directory.
+    #[must_use]
+    pub const fn state(&self) -> &StateDirectory {
+        &self.state
+    }
+
+    /// The kind it keeps.
+    #[must_use]
+    pub const fn kind(&self) -> SignInKind {
+        self.kind
+    }
+
+    /// The directory its sign-ins are in.
+    #[must_use]
+    pub fn directory(&self) -> PathBuf {
+        self.state.root.join(self.kind.directory)
+    }
+
+    fn record_path(&self, name: &str) -> Result<PathBuf, StoreError> {
+        if !(self.kind.valid_name)(name) {
+            return Err(StoreError::BadName(name.to_owned()));
+        }
+        Ok(self.directory().join(format!("{name}.json")))
+    }
+
+    /// The file `name`'s tokens are in when they are kept in a file.
+    #[must_use]
+    pub fn tokens_path(&self, name: &str) -> PathBuf {
+        self.directory().join(format!("{name}.tokens.json"))
+    }
+
+    /// Every sign-in kept, by name.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] for a directory or record that is not the
+    /// person's alone or cannot be read.
+    pub fn list<R: SignInRecord>(&self) -> Result<Vec<R>, StoreError> {
+        let dir = self.directory();
+        if !dir.exists() {
+            return Ok(Vec::new());
+        }
+        sign_ins_dir(&dir)?;
+        let mut names: Vec<String> = std::fs::read_dir(&dir)
+            .map_err(|e| StoreError::Io(dir.clone(), e))?
+            .filter_map(Result::ok)
+            .filter_map(|e| e.file_name().into_string().ok())
+            .filter_map(|n| n.strip_suffix(".json").map(str::to_owned))
+            .filter(|n| (self.kind.valid_name)(n))
+            .collect();
+        names.sort();
+        let mut out = Vec::new();
+        for name in names {
+            if let Some(record) = self.read(&name)? {
+                out.push(record);
+            }
+        }
+        Ok(out)
+    }
+
+    /// The record of `name`, if it is kept.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] for a bad name, or a record that is not the
+    /// person's alone, cannot be read, or is not this build's.
+    pub fn read<R: SignInRecord>(&self, name: &str) -> Result<Option<R>, StoreError> {
+        let path = self.record_path(name)?;
+        if self.directory().exists() {
+            sign_ins_dir(&self.directory())?;
+        }
+        let Some(text) = read_private(&path)? else {
+            return Ok(None);
+        };
+        let record: R = serde_json::from_str(&text)
+            .map_err(|e| StoreError::Malformed(path.clone(), e.to_string()))?;
+        record
+            .check(name)
+            .map_err(|why| StoreError::Malformed(path, why))?;
+        Ok(Some(record))
+    }
+
+    /// The tokens of `record`, as the one secret they were kept as.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::SignedOut`] for a sign-in with none, and
+    /// [`StoreError`] when they cannot be read.
+    pub fn tokens<R: SignInRecord>(&self, record: &R) -> Result<Secret, StoreError> {
+        let name = record.name();
+        let signed_out = || StoreError::SignedOut(name.to_owned());
+        match record.tokens().ok_or_else(signed_out)? {
+            TokenPlace::Keyring => self
+                .keyring
+                .get(KEYRING_SERVICE, &self.kind.keyring_account(name))
+                .map_err(StoreError::Keyring)?
+                .ok_or_else(signed_out),
+            TokenPlace::File => Ok(Secret::new(
+                read_private(&self.tokens_path(name))?.ok_or_else(signed_out)?,
+            )),
+        }
+    }
+
+    /// The tokens of `record`, read as `T`.
+    ///
+    /// # Errors
+    ///
+    /// As [`SignInStore::tokens`], and [`StoreError::Malformed`] for tokens
+    /// that are not `T`.
+    pub fn read_tokens<R: SignInRecord, T: SignInTokens>(
+        &self,
+        record: &R,
+    ) -> Result<T, StoreError> {
+        let material = self.tokens(record)?;
+        T::from_secret(&material)
+            .map_err(|why| StoreError::Malformed(self.tokens_path(record.name()), why))
+    }
+
+    /// Keep `record` and its tokens, `material`, the tokens first, so a
+    /// record never names tokens that were not written. The record says
+    /// where they go.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] when either cannot be written.
+    pub fn save<R: SignInRecord>(&self, record: &R, material: &Secret) -> Result<(), StoreError> {
+        let name = record.name();
+        let path = self.record_path(name)?;
+        private_dir(&self.state.root)?;
+        sign_ins_dir(&self.directory())?;
+        let before = self.read::<R>(name).ok().flatten().and_then(|r| r.tokens());
+        match record.tokens() {
+            Some(TokenPlace::Keyring) => {
+                self.keyring
+                    .set(KEYRING_SERVICE, &self.kind.keyring_account(name), material)
+                    .map_err(StoreError::Keyring)?;
+                // A file left from an earlier keyring-less sign-in goes.
+                remove_if_present(&self.tokens_path(name))?;
+            }
+            Some(TokenPlace::File) => {
+                write_private(
+                    &self.tokens_path(name),
+                    material.expose_to_send().as_bytes(),
+                )?;
+                // The entry this sign-in kept in the keyring before goes,
+                // where the keyring can be reached at all. One it never
+                // kept there is never touched.
+                if before == Some(TokenPlace::Keyring) {
+                    self.forget_keyring_entry(name);
+                }
+            }
+            None => {
+                return Err(StoreError::Malformed(
+                    path,
+                    "a record saved with tokens says where they are".to_owned(),
+                ));
+            }
+        }
+        let text = serde_json::to_string_pretty(record)
+            .map_err(|e| StoreError::Malformed(path.clone(), e.to_string()))?;
+        write_private(&path, text.as_bytes())
+    }
+
+    /// Keep `record`, first trying `place` for its tokens and falling back
+    /// to the file when the keyring cannot be used. Returns where they went.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] when neither can be written.
+    pub fn save_anywhere<R: SignInRecord>(
+        &self,
+        record: &mut R,
+        material: &Secret,
+        place: TokenPlace,
+    ) -> Result<TokenPlace, StoreError> {
+        record.set_tokens(Some(place));
+        match self.save(record, material) {
+            Err(StoreError::Keyring(detail)) if place == TokenPlace::Keyring => {
+                tracing::info!(name = %record.name(), kind = self.kind.directory, %detail,
+                    "the keyring could not keep the sign-in's tokens; keeping them in a protected file");
+                record.set_tokens(Some(TokenPlace::File));
+                self.save(record, material)?;
+                Ok(TokenPlace::File)
+            }
+            other => other.map(|()| place),
+        }
+    }
+
+    /// Forget `name`'s tokens, wherever they are, and keep its record, as
+    /// [`SignInRecord::sign_out`] leaves it, for a later sign-in.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] when they cannot be removed.
+    pub fn sign_out<R: SignInRecord>(&self, name: &str) -> Result<(), StoreError> {
+        let Some(mut record) = self.read::<R>(name)? else {
+            return Err(StoreError::Unknown(name.to_owned()));
+        };
+        // Only where its record says its tokens are: a sign-in kept in a
+        // file never touches a keyring. One moved from the keyring to a
+        // file had its entry removed when it moved (`save`).
+        if record.tokens() == Some(TokenPlace::Keyring) {
+            self.keyring
+                .delete(KEYRING_SERVICE, &self.kind.keyring_account(name))
+                .map_err(StoreError::Keyring)?;
+        }
+        remove_if_present(&self.tokens_path(name))?;
+        record.sign_out();
+        let path = self.record_path(name)?;
+        let text = serde_json::to_string_pretty(&record)
+            .map_err(|e| StoreError::Malformed(path.clone(), e.to_string()))?;
+        write_private(&path, text.as_bytes())
+    }
+
+    /// Forget `name` whole: its tokens, wherever they are, and its record.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] when anything kept cannot be removed.
+    pub fn forget<R: SignInRecord>(&self, name: &str) -> Result<(), StoreError> {
+        let path = self.record_path(name)?;
+        if self.read::<R>(name)?.is_some() {
+            self.sign_out::<R>(name)?;
+        }
+        remove_if_present(&path)
+    }
+
+    fn forget_keyring_entry(&self, name: &str) {
+        if let Err(detail) = self
+            .keyring
+            .delete(KEYRING_SERVICE, &self.kind.keyring_account(name))
+        {
+            tracing::debug!(%name, kind = self.kind.directory, %detail,
+                "no keyring entry could be removed");
+        }
+    }
+
+    /// Hold `name`'s lock, waiting at most `wait` for another process that
+    /// holds it. Renewal reads the sign-in again once it holds this.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Busy`] after `wait`, and [`StoreError`] for a
+    /// lock file that cannot be opened.
+    pub fn lock(&self, name: &str, wait: Duration) -> Result<SignInLock, StoreError> {
+        self.record_path(name)?;
+        private_dir(&self.state.root)?;
+        sign_ins_dir(&self.directory())?;
+        let path = self.directory().join(format!("{name}.lock"));
+        let file = open_private(&path, false)?;
+        let deadline = std::time::Instant::now() + wait;
+        loop {
+            match file.try_lock() {
+                Ok(()) => return Ok(SignInLock { _file: file }),
+                Err(std::fs::TryLockError::WouldBlock) => {
+                    if std::time::Instant::now() >= deadline {
+                        return Err(StoreError::Busy(name.to_owned()));
+                    }
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+                Err(std::fs::TryLockError::Error(e)) => return Err(StoreError::Io(path, e)),
+            }
+        }
+    }
+}
+
+/// A sign-in's lock, released when dropped.
+#[derive(Debug)]
+pub struct SignInLock {
+    _file: std::fs::File,
+}
+
+// ---------------------------------------------------------------------------
+// A ChatGPT plan's accounts, one kind of sign-in.
+// ---------------------------------------------------------------------------
+
+/// The keyring account an account's tokens are kept under.
+#[must_use]
+pub fn keyring_account(account: &str) -> String {
+    CHATGPT_ACCOUNTS.keyring_account(account)
+}
+
+/// Whether `name` is an account's name: lowercase letters, digits and single
+/// hyphens, as a skill's is, so it is safe as a file name.
+#[must_use]
+pub fn valid_account_name(name: &str) -> bool {
+    oath_core::extension::valid_skill_name(name)
+}
+
+/// Why an account could not be kept or read. Never carries material.
+#[derive(Debug, thiserror::Error)]
+pub enum AccountError {
+    /// The name is not an account's name.
+    #[error("{0:?} is not an account's name: lowercase letters, digits and single hyphens")]
+    BadName(String),
+    /// No such account is kept.
+    #[error("no account named {0} is signed in here")]
+    Unknown(String),
+    /// The account is kept but signed out.
+    #[error("account {0} is signed out; sign in with `oath model login --account {0}`")]
+    SignedOut(String),
+    /// A file or directory is not the person's alone.
+    #[error("{} is not the person's alone ({}); it is not read", .0.display(), .1)]
+    Unsafe(PathBuf, &'static str),
+    /// A file could not be read or written.
+    #[error("{} could not be used: {}", .0.display(), .1)]
+    Io(PathBuf, std::io::Error),
+    /// A file is not what this build writes.
+    #[error("{} is not an account this build reads: {}", .0.display(), .1)]
+    Malformed(PathBuf, String),
+    /// The keyring could not be used.
+    #[error("the keyring could not be used: {0}")]
+    Keyring(String),
+    /// Another process held the account's lock too long.
+    #[error("another process is renewing account {0}; try again")]
+    Busy(String),
+    /// No state directory could be found.
+    #[error("no state directory: neither XDG_STATE_HOME nor HOME is set")]
+    NoStateDirectory,
+}
+
+impl From<StoreError> for AccountError {
+    /// The shared store's error, in an account's words.
+    fn from(error: StoreError) -> Self {
+        match error {
+            StoreError::BadName(name) => Self::BadName(name),
+            StoreError::Unknown(name) => Self::Unknown(name),
+            StoreError::SignedOut(name) => Self::SignedOut(name),
+            StoreError::Unsafe(path, why) => Self::Unsafe(path, why),
+            StoreError::Io(path, error) => Self::Io(path, error),
+            StoreError::Malformed(path, why) => Self::Malformed(path, why),
+            StoreError::Keyring(detail) => Self::Keyring(detail),
+            StoreError::Busy(name) => Self::Busy(name),
+            StoreError::NoStateDirectory => Self::NoStateDirectory,
+        }
+    }
+}
+
+/// What the host keeps about an account, none of it secret.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AccountRecord {
+    /// [`RECORD_VERSION`].
+    pub schema_version: u32,
+    /// The account's name, as `oath model login` gave it.
+    pub account: String,
+    /// The issuer that signed its ID token.
+    pub issuer: String,
+    /// The validated subject: who the account is.
+    pub subject: String,
+    /// The email its ID token named, if any.
+    pub email: Option<String>,
+    /// The client the issuer registered for it.
+    pub client_id: String,
+    /// The host identity it was registered or signed in from.
+    pub ext_agent_host_id: String,
+    /// The scopes granted at its last sign-in or renewal.
+    pub scopes: Vec<String>,
+    /// When its access token expires, in Unix seconds; absent signed out.
+    pub access_expires_at: Option<i64>,
+    /// The earliest time, in Unix seconds, the issuer will renew it.
+    pub earliest_refresh_at: Option<i64>,
+    /// When it was last written, RFC 3339.
+    pub saved_at: String,
+    /// Where its tokens are; absent while it is signed out.
+    pub tokens: Option<TokenPlace>,
+}
+
+impl SignInRecord for AccountRecord {
+    fn name(&self) -> &str {
+        &self.account
+    }
+
+    fn check(&self, name: &str) -> Result<(), String> {
+        if self.schema_version != RECORD_VERSION || self.account != name {
+            return Err("another version's, or another account's".to_owned());
+        }
+        Ok(())
+    }
+
+    fn tokens(&self) -> Option<TokenPlace> {
+        self.tokens
+    }
+
+    fn set_tokens(&mut self, place: Option<TokenPlace>) {
+        self.tokens = place;
+    }
+
+    fn access_expires_at(&self) -> Option<i64> {
+        self.access_expires_at
+    }
+
+    fn set_access_expires_at(&mut self, at: Option<i64>) {
+        self.access_expires_at = at;
+    }
+
+    /// Its tokens and their expiry go; its client and identity stay, for a
+    /// later sign-in.
+    fn sign_out(&mut self) {
+        self.tokens = None;
+        self.access_expires_at = None;
+        self.earliest_refresh_at = None;
+    }
+}
+
+/// An account's tokens, kept together as one secret.
+pub struct AccountTokens {
+    /// The ID token, kept as OpenAI's record form keeps it; never sent.
+    pub id_token: Option<Secret>,
+    /// The access token.
+    pub access: Secret,
+    /// The rotating refresh token.
+    pub refresh: Option<Secret>,
+}
+
+impl std::fmt::Debug for AccountTokens {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AccountTokens").finish_non_exhaustive()
+    }
+}
+
+impl SignInTokens for AccountTokens {
+    fn to_secret(&self) -> Secret {
+        let value = serde_json::json!({
+            "id_token": self.id_token.as_ref().map(Secret::expose_to_send),
+            "access_token": self.access.expose_to_send(),
+            "refresh_token": self.refresh.as_ref().map(Secret::expose_to_send),
+        });
+        Secret::new(value.to_string())
+    }
+
+    fn from_secret(material: &Secret) -> Result<Self, String> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Stored {
+            id_token: Option<String>,
+            access_token: String,
+            refresh_token: Option<String>,
+        }
+        let stored: Stored = serde_json::from_str(material.expose_to_send())
+            .map_err(|_| "not this build's tokens".to_owned())?;
+        if stored.access_token.is_empty() {
+            return Err("an empty access token".to_owned());
+        }
+        Ok(Self {
+            id_token: stored.id_token.map(Secret::new),
+            access: Secret::new(stored.access_token),
+            refresh: stored.refresh_token.map(Secret::new),
+        })
+    }
+
+    fn access(&self) -> &Secret {
+        &self.access
+    }
+}
+
+/// The ChatGPT accounts in a state directory: a [`SignInStore`] of
+/// [`CHATGPT_ACCOUNTS`], its records [`AccountRecord`]s and its tokens
+/// [`AccountTokens`], its errors in an account's words.
+#[derive(Clone)]
+pub struct AccountStore {
+    sign_ins: SignInStore,
 }
 
 impl std::fmt::Debug for AccountStore {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("AccountStore")
-            .field("state", &self.state)
+            .field("state", self.sign_ins.state())
             .finish_non_exhaustive()
     }
 }
+
+/// An account's lock, released when dropped.
+pub type AccountLock = SignInLock;
 
 impl AccountStore {
     /// The accounts in `state`, their tokens in `keyring` where kept there.
     #[must_use]
     pub fn new(state: StateDirectory, keyring: Arc<dyn AccountKeyring>) -> Self {
-        Self { state, keyring }
+        Self {
+            sign_ins: SignInStore::new(state, keyring, CHATGPT_ACCOUNTS),
+        }
     }
 
     /// The host's own: its state directory and the Secret Service.
@@ -307,22 +809,14 @@ impl AccountStore {
     /// Its state directory.
     #[must_use]
     pub const fn state(&self) -> &StateDirectory {
-        &self.state
+        self.sign_ins.state()
     }
 
-    fn dir(&self) -> PathBuf {
-        self.state.root.join("accounts")
-    }
-
-    fn record_path(&self, account: &str) -> Result<PathBuf, AccountError> {
-        if !valid_account_name(account) {
-            return Err(AccountError::BadName(account.to_owned()));
-        }
-        Ok(self.dir().join(format!("{account}.json")))
-    }
-
-    fn tokens_path(&self, account: &str) -> PathBuf {
-        self.dir().join(format!("{account}.tokens.json"))
+    /// The shared store beneath it, for what every kind of sign-in does
+    /// alike: renewal's discipline under the lock, and signing out.
+    #[must_use]
+    pub const fn sign_ins(&self) -> &SignInStore {
+        &self.sign_ins
     }
 
     /// Every account kept, by name.
@@ -332,26 +826,7 @@ impl AccountStore {
     /// Returns [`AccountError`] for a directory or record that is not the
     /// person's alone or cannot be read.
     pub fn list(&self) -> Result<Vec<AccountRecord>, AccountError> {
-        let dir = self.dir();
-        if !dir.exists() {
-            return Ok(Vec::new());
-        }
-        accounts_dir(&dir)?;
-        let mut names: Vec<String> = std::fs::read_dir(&dir)
-            .map_err(|e| AccountError::Io(dir.clone(), e))?
-            .filter_map(Result::ok)
-            .filter_map(|e| e.file_name().into_string().ok())
-            .filter_map(|n| n.strip_suffix(".json").map(str::to_owned))
-            .filter(|n| valid_account_name(n))
-            .collect();
-        names.sort();
-        let mut out = Vec::new();
-        for name in names {
-            if let Some(record) = self.read(&name)? {
-                out.push(record);
-            }
-        }
-        Ok(out)
+        Ok(self.sign_ins.list()?)
     }
 
     /// The record of `account`, if it is kept.
@@ -361,22 +836,7 @@ impl AccountStore {
     /// Returns [`AccountError`] for a bad name, or a record that is not the
     /// person's alone, cannot be read, or is not this build's.
     pub fn read(&self, account: &str) -> Result<Option<AccountRecord>, AccountError> {
-        let path = self.record_path(account)?;
-        if self.dir().exists() {
-            accounts_dir(&self.dir())?;
-        }
-        let Some(text) = read_private(&path)? else {
-            return Ok(None);
-        };
-        let record: AccountRecord = serde_json::from_str(&text)
-            .map_err(|e| AccountError::Malformed(path.clone(), e.to_string()))?;
-        if record.schema_version != RECORD_VERSION || record.account != account {
-            return Err(AccountError::Malformed(
-                path,
-                "another version's, or another account's".to_owned(),
-            ));
-        }
-        Ok(Some(record))
+        Ok(self.sign_ins.read(account)?)
     }
 
     /// The tokens of `record`.
@@ -386,20 +846,7 @@ impl AccountStore {
     /// Returns [`AccountError::SignedOut`] for an account with none, and
     /// [`AccountError`] when they cannot be read.
     pub fn tokens(&self, record: &AccountRecord) -> Result<AccountTokens, AccountError> {
-        let signed_out = || AccountError::SignedOut(record.account.clone());
-        let material = match record.tokens.ok_or_else(signed_out)? {
-            TokenPlace::Keyring => self
-                .keyring
-                .get(KEYRING_SERVICE, &keyring_account(&record.account))
-                .map_err(AccountError::Keyring)?
-                .ok_or_else(signed_out)?,
-            TokenPlace::File => {
-                let path = self.tokens_path(&record.account);
-                Secret::new(read_private(&path)?.ok_or_else(signed_out)?)
-            }
-        };
-        AccountTokens::from_secret(&material)
-            .map_err(|why| AccountError::Malformed(self.tokens_path(&record.account), why))
+        Ok(self.sign_ins.read_tokens(record)?)
     }
 
     /// Keep `record` and its `tokens`, the tokens first, so a record never
@@ -409,49 +856,7 @@ impl AccountStore {
     ///
     /// Returns [`AccountError`] when either cannot be written.
     pub fn save(&self, record: &AccountRecord, tokens: &AccountTokens) -> Result<(), AccountError> {
-        let path = self.record_path(&record.account)?;
-        private_dir(&self.state.root)?;
-        accounts_dir(&self.dir())?;
-        let material = tokens.to_secret();
-        let before = self
-            .read(&record.account)
-            .ok()
-            .flatten()
-            .and_then(|r| r.tokens);
-        match record.tokens {
-            Some(TokenPlace::Keyring) => {
-                self.keyring
-                    .set(
-                        KEYRING_SERVICE,
-                        &keyring_account(&record.account),
-                        &material,
-                    )
-                    .map_err(AccountError::Keyring)?;
-                // A file left from an earlier keyring-less sign-in goes.
-                remove_if_present(&self.tokens_path(&record.account))?;
-            }
-            Some(TokenPlace::File) => {
-                write_private(
-                    &self.tokens_path(&record.account),
-                    material.expose_to_send().as_bytes(),
-                )?;
-                // The entry this account kept in the keyring before goes,
-                // where the keyring can be reached at all. One it never
-                // kept there is never touched.
-                if before == Some(TokenPlace::Keyring) {
-                    self.forget_keyring_entry(&record.account);
-                }
-            }
-            None => {
-                return Err(AccountError::Malformed(
-                    path,
-                    "a record saved with tokens says where they are".to_owned(),
-                ));
-            }
-        }
-        let text = serde_json::to_string_pretty(record)
-            .map_err(|e| AccountError::Malformed(path.clone(), e.to_string()))?;
-        write_private(&path, text.as_bytes())
+        Ok(self.sign_ins.save(record, &tokens.to_secret())?)
     }
 
     /// Keep `record`, first trying `place` for its tokens and falling back
@@ -466,17 +871,9 @@ impl AccountStore {
         tokens: &AccountTokens,
         place: TokenPlace,
     ) -> Result<TokenPlace, AccountError> {
-        record.tokens = Some(place);
-        match self.save(record, tokens) {
-            Err(AccountError::Keyring(detail)) if place == TokenPlace::Keyring => {
-                tracing::info!(account = %record.account, %detail,
-                    "the keyring could not keep the account's tokens; keeping them in a protected file");
-                record.tokens = Some(TokenPlace::File);
-                self.save(record, tokens)?;
-                Ok(TokenPlace::File)
-            }
-            other => other.map(|()| place),
-        }
+        Ok(self
+            .sign_ins
+            .save_anywhere(record, &tokens.to_secret(), place)?)
     }
 
     /// Forget `account`'s tokens, wherever they are, and keep its record,
@@ -486,25 +883,7 @@ impl AccountStore {
     ///
     /// Returns [`AccountError`] when they cannot be removed.
     pub fn sign_out(&self, account: &str) -> Result<(), AccountError> {
-        let Some(mut record) = self.read(account)? else {
-            return Err(AccountError::Unknown(account.to_owned()));
-        };
-        // Only where its record says its tokens are: an account kept in a
-        // file never touches a keyring. One moved from the keyring to a
-        // file had its entry removed when it moved (`save`).
-        if record.tokens == Some(TokenPlace::Keyring) {
-            self.keyring
-                .delete(KEYRING_SERVICE, &keyring_account(account))
-                .map_err(AccountError::Keyring)?;
-        }
-        remove_if_present(&self.tokens_path(account))?;
-        record.tokens = None;
-        record.access_expires_at = None;
-        record.earliest_refresh_at = None;
-        let path = self.record_path(account)?;
-        let text = serde_json::to_string_pretty(&record)
-            .map_err(|e| AccountError::Malformed(path.clone(), e.to_string()))?;
-        write_private(&path, text.as_bytes())
+        Ok(self.sign_ins.sign_out::<AccountRecord>(account)?)
     }
 
     /// Forget `account` whole: its tokens, wherever they are, and its
@@ -515,20 +894,7 @@ impl AccountStore {
     ///
     /// Returns [`AccountError`] when anything kept cannot be removed.
     pub fn forget(&self, account: &str) -> Result<(), AccountError> {
-        let path = self.record_path(account)?;
-        if self.read(account)?.is_some() {
-            self.sign_out(account)?;
-        }
-        remove_if_present(&path)
-    }
-
-    fn forget_keyring_entry(&self, account: &str) {
-        if let Err(detail) = self
-            .keyring
-            .delete(KEYRING_SERVICE, &keyring_account(account))
-        {
-            tracing::debug!(%account, %detail, "no keyring entry could be removed");
-        }
+        Ok(self.sign_ins.forget::<AccountRecord>(account)?)
     }
 
     /// Hold `account`'s lock, waiting at most `wait` for another process
@@ -539,54 +905,36 @@ impl AccountStore {
     /// Returns [`AccountError::Busy`] after `wait`, and [`AccountError`] for
     /// a lock file that cannot be opened.
     pub fn lock(&self, account: &str, wait: Duration) -> Result<AccountLock, AccountError> {
-        self.record_path(account)?;
-        private_dir(&self.state.root)?;
-        accounts_dir(&self.dir())?;
-        let path = self.dir().join(format!("{account}.lock"));
-        let file = open_private(&path, false)?;
-        let deadline = std::time::Instant::now() + wait;
-        loop {
-            match file.try_lock() {
-                Ok(()) => return Ok(AccountLock { _file: file }),
-                Err(std::fs::TryLockError::WouldBlock) => {
-                    if std::time::Instant::now() >= deadline {
-                        return Err(AccountError::Busy(account.to_owned()));
-                    }
-                    std::thread::sleep(Duration::from_millis(25));
-                }
-                Err(std::fs::TryLockError::Error(e)) => return Err(AccountError::Io(path, e)),
-            }
-        }
+        Ok(self.sign_ins.lock(account, wait)?)
     }
 }
 
-/// An account's lock, released when dropped.
-#[derive(Debug)]
-pub struct AccountLock {
-    _file: std::fs::File,
-}
+// ---------------------------------------------------------------------------
+// Files the person alone may read, shared by every kind and by the egress
+// gateway's authority.
+// ---------------------------------------------------------------------------
 
 fn euid() -> u32 {
     rustix::process::geteuid().as_raw()
 }
 
-/// [`private_dir`], and refused, too, when anyone else may list it: the
-/// accounts' own directory, whose names are the person's alone.
-fn accounts_dir(dir: &Path) -> Result<(), AccountError> {
+/// [`private_dir`], and refused, too, when anyone else may list it: a kind's
+/// own directory, whose names are the person's alone.
+fn sign_ins_dir(dir: &Path) -> Result<(), StoreError> {
     use std::os::unix::fs::MetadataExt as _;
     private_dir(dir)?;
     let mode = std::fs::symlink_metadata(dir)
-        .map_err(|e| AccountError::Io(dir.to_owned(), e))?
+        .map_err(|e| StoreError::Io(dir.to_owned(), e))?
         .mode();
     if mode & 0o077 != 0 {
-        return Err(AccountError::Unsafe(dir.to_owned(), "others may read it"));
+        return Err(StoreError::Unsafe(dir.to_owned(), "others may read it"));
     }
     Ok(())
 }
 
 /// Make `dir` `0700` if it is absent, and refuse it when it is a link,
 /// another user's, or writable by anyone else.
-pub(crate) fn private_dir(dir: &Path) -> Result<(), AccountError> {
+pub(crate) fn private_dir(dir: &Path) -> Result<(), StoreError> {
     use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _};
     match std::fs::symlink_metadata(dir) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -594,22 +942,19 @@ pub(crate) fn private_dir(dir: &Path) -> Result<(), AccountError> {
                 .recursive(true)
                 .mode(0o700)
                 .create(dir)
-                .map_err(|e| AccountError::Io(dir.to_owned(), e))?;
+                .map_err(|e| StoreError::Io(dir.to_owned(), e))?;
             Ok(())
         }
-        Err(e) => Err(AccountError::Io(dir.to_owned(), e)),
+        Err(e) => Err(StoreError::Io(dir.to_owned(), e)),
         Ok(meta) => {
             if !meta.is_dir() {
-                return Err(AccountError::Unsafe(dir.to_owned(), "not a directory"));
+                return Err(StoreError::Unsafe(dir.to_owned(), "not a directory"));
             }
             if meta.uid() != euid() {
-                return Err(AccountError::Unsafe(dir.to_owned(), "another user's"));
+                return Err(StoreError::Unsafe(dir.to_owned(), "another user's"));
             }
             if meta.mode() & 0o022 != 0 {
-                return Err(AccountError::Unsafe(
-                    dir.to_owned(),
-                    "others may write to it",
-                ));
+                return Err(StoreError::Unsafe(dir.to_owned(), "others may write to it"));
             }
             Ok(())
         }
@@ -618,7 +963,7 @@ pub(crate) fn private_dir(dir: &Path) -> Result<(), AccountError> {
 
 /// The file at `path`, `None` when absent, refused when it is a link,
 /// another user's, readable by anyone else, or too large.
-pub(crate) fn read_private(path: &Path) -> Result<Option<String>, AccountError> {
+pub(crate) fn read_private(path: &Path) -> Result<Option<String>, StoreError> {
     use std::io::Read as _;
     use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
     let file = match std::fs::OpenOptions::new()
@@ -629,28 +974,28 @@ pub(crate) fn read_private(path: &Path) -> Result<Option<String>, AccountError> 
         Ok(file) => file,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) if e.raw_os_error() == Some(rustix::io::Errno::LOOP.raw_os_error()) => {
-            return Err(AccountError::Unsafe(path.to_owned(), "a link"));
+            return Err(StoreError::Unsafe(path.to_owned(), "a link"));
         }
-        Err(e) => return Err(AccountError::Io(path.to_owned(), e)),
+        Err(e) => return Err(StoreError::Io(path.to_owned(), e)),
     };
     let meta = file
         .metadata()
-        .map_err(|e| AccountError::Io(path.to_owned(), e))?;
+        .map_err(|e| StoreError::Io(path.to_owned(), e))?;
     if !meta.is_file() {
-        return Err(AccountError::Unsafe(path.to_owned(), "not a file"));
+        return Err(StoreError::Unsafe(path.to_owned(), "not a file"));
     }
     if meta.uid() != euid() {
-        return Err(AccountError::Unsafe(path.to_owned(), "another user's"));
+        return Err(StoreError::Unsafe(path.to_owned(), "another user's"));
     }
     if meta.mode() & 0o077 != 0 {
-        return Err(AccountError::Unsafe(path.to_owned(), "others may read it"));
+        return Err(StoreError::Unsafe(path.to_owned(), "others may read it"));
     }
     let mut text = String::new();
     file.take(MAX_FILE_BYTES + 1)
         .read_to_string(&mut text)
-        .map_err(|e| AccountError::Io(path.to_owned(), e))?;
+        .map_err(|e| StoreError::Io(path.to_owned(), e))?;
     if text.len() as u64 > MAX_FILE_BYTES {
-        return Err(AccountError::Malformed(
+        return Err(StoreError::Malformed(
             path.to_owned(),
             "too large".to_owned(),
         ));
@@ -658,7 +1003,7 @@ pub(crate) fn read_private(path: &Path) -> Result<Option<String>, AccountError> 
     Ok(Some(text))
 }
 
-pub(crate) fn open_private(path: &Path, truncate: bool) -> Result<std::fs::File, AccountError> {
+pub(crate) fn open_private(path: &Path, truncate: bool) -> Result<std::fs::File, StoreError> {
     use std::os::unix::fs::OpenOptionsExt as _;
     std::fs::OpenOptions::new()
         .create(true)
@@ -667,20 +1012,20 @@ pub(crate) fn open_private(path: &Path, truncate: bool) -> Result<std::fs::File,
         .mode(0o600)
         .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
         .open(path)
-        .map_err(|e| AccountError::Io(path.to_owned(), e))
+        .map_err(|e| StoreError::Io(path.to_owned(), e))
 }
 
 /// Write `bytes` to `path` whole: a `0600` temporary file beside it,
 /// flushed, then renamed over it, so a reader finds the old file or the new
 /// one and never a part.
-pub(crate) fn write_private(path: &Path, bytes: &[u8]) -> Result<(), AccountError> {
+pub(crate) fn write_private(path: &Path, bytes: &[u8]) -> Result<(), StoreError> {
     let dir = path
         .parent()
-        .ok_or_else(|| AccountError::Unsafe(path.to_owned(), "no directory"))?;
+        .ok_or_else(|| StoreError::Unsafe(path.to_owned(), "no directory"))?;
     let name = path
         .file_name()
         .and_then(|n| n.to_str())
-        .ok_or_else(|| AccountError::Unsafe(path.to_owned(), "no name"))?;
+        .ok_or_else(|| StoreError::Unsafe(path.to_owned(), "no name"))?;
     let temporary = dir.join(format!(".{name}.{}.partial", std::process::id()));
     remove_if_present(&temporary)?;
     let mut file = open_private(&temporary, true)?;
@@ -690,19 +1035,19 @@ pub(crate) fn write_private(path: &Path, bytes: &[u8]) -> Result<(), AccountErro
         .and_then(|()| std::fs::rename(&temporary, path));
     if let Err(e) = written {
         let _ = std::fs::remove_file(&temporary);
-        return Err(AccountError::Io(path.to_owned(), e));
+        return Err(StoreError::Io(path.to_owned(), e));
     }
     // The rename is durable once the directory is.
     std::fs::File::open(dir)
         .and_then(|d| d.sync_all())
-        .map_err(|e| AccountError::Io(dir.to_owned(), e))
+        .map_err(|e| StoreError::Io(dir.to_owned(), e))
 }
 
-fn remove_if_present(path: &Path) -> Result<(), AccountError> {
+fn remove_if_present(path: &Path) -> Result<(), StoreError> {
     match std::fs::remove_file(path) {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(AccountError::Io(path.to_owned(), e)),
+        Err(e) => Err(StoreError::Io(path.to_owned(), e)),
     }
 }
 
@@ -1039,5 +1384,336 @@ mod tests {
         ));
         drop(held);
         store.lock("chatgpt", Duration::from_millis(100)).unwrap();
+    }
+
+    /// An account's record store wrote it, byte for byte: its tokens in a file.
+    const RECORD_BEFORE: &str = r#"{
+  "schema_version": 1,
+  "account": "chatgpt",
+  "issuer": "https://auth.openai.com",
+  "subject": "user-abc",
+  "email": "person@example.com",
+  "client_id": "oaiapp_issued",
+  "ext_agent_host_id": "urn:uuid:00000000-0000-4000-8000-000000000000",
+  "scopes": [
+    "chatgpt.tokens.use.direct"
+  ],
+  "access_expires_at": 1800003600,
+  "earliest_refresh_at": 1800000600,
+  "saved_at": "2027-01-15T08:00:00Z",
+  "tokens": "FILE"
+}"#;
+
+    /// Its tokens' file, byte for byte.
+    const TOKENS_BEFORE: &str =
+        r#"{"id_token":"id-1","access_token":"access-1","refresh_token":"refresh-1"}"#;
+
+    /// Another account's record store wrote it: its tokens in the keyring,
+    /// under `chatgpt:work`, as [`KEYRING_BEFORE`].
+    const KEYRING_RECORD_BEFORE: &str = r#"{
+  "schema_version": 1,
+  "account": "work",
+  "issuer": "https://auth.openai.com",
+  "subject": "user-abc",
+  "email": null,
+  "client_id": "oaiapp_issued",
+  "ext_agent_host_id": "urn:uuid:00000000-0000-4000-8000-000000000000",
+  "scopes": [
+    "chatgpt.tokens.use.direct"
+  ],
+  "access_expires_at": 1800003600,
+  "earliest_refresh_at": null,
+  "saved_at": "2027-01-15T08:00:00Z",
+  "tokens": "KEYRING"
+}"#;
+
+    /// That account's keyring entry, byte for byte.
+    const KEYRING_BEFORE: &str =
+        r#"{"id_token":"id-2","access_token":"access-2","refresh_token":"refresh-2"}"#;
+
+    fn place_before(path: &Path, text: &str) {
+        use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(path.parent().unwrap())
+            .unwrap();
+        let mut file = std::fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .mode(0o600)
+            .open(path)
+            .unwrap();
+        file.write_all(text.as_bytes()).unwrap();
+    }
+
+    // "The account store's shared part is generalized in place, its ChatGPT
+    // records read and written as before." Records, a tokens file and a keyring
+    // entry that store wrote read back, and are written again byte for byte,
+    // under `accounts/` and `chatgpt:<account>`.
+    #[test]
+    fn a_chatgpt_account_kept_before_the_shared_store_reads_back_and_is_written_the_same() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("oath");
+        place_before(&root.join("accounts/chatgpt.json"), RECORD_BEFORE);
+        place_before(&root.join("accounts/chatgpt.tokens.json"), TOKENS_BEFORE);
+        place_before(&root.join("accounts/work.json"), KEYRING_RECORD_BEFORE);
+        let keyring = Arc::new(MemoryKeyring::default());
+        keyring.entries.lock().unwrap().insert(
+            ("oath".to_owned(), "chatgpt:work".to_owned()),
+            KEYRING_BEFORE.to_owned(),
+        );
+        let store = AccountStore::new(StateDirectory::at(&root), keyring.clone());
+
+        let read = store.read("chatgpt").unwrap().unwrap();
+        let mut expected = record("chatgpt");
+        expected.earliest_refresh_at = Some(1_800_000_600);
+        expected.tokens = Some(TokenPlace::File);
+        assert_eq!(read, expected);
+        let tokens = store.tokens(&read).unwrap();
+        assert_eq!(tokens.id_token.as_ref().unwrap().expose_to_send(), "id-1");
+        assert_eq!(tokens.access.expose_to_send(), "access-1");
+        assert_eq!(
+            tokens.refresh.as_ref().unwrap().expose_to_send(),
+            "refresh-1"
+        );
+
+        let work = store.read("work").unwrap().unwrap();
+        assert_eq!(
+            (work.email.as_deref(), work.tokens),
+            (None, Some(TokenPlace::Keyring))
+        );
+        let work_tokens = store.tokens(&work).unwrap();
+        assert_eq!(work_tokens.access.expose_to_send(), "access-2");
+        assert_eq!(
+            store
+                .list()
+                .unwrap()
+                .iter()
+                .map(|r| r.account.as_str())
+                .collect::<Vec<_>>(),
+            ["chatgpt", "work"]
+        );
+
+        // Written again, each is the same bytes in the same places.
+        store.save(&read, &tokens).unwrap();
+        store.save(&work, &work_tokens).unwrap();
+        let text = |name: &str| std::fs::read_to_string(root.join("accounts").join(name)).unwrap();
+        assert_eq!(text("chatgpt.json"), RECORD_BEFORE);
+        assert_eq!(text("chatgpt.tokens.json"), TOKENS_BEFORE);
+        assert_eq!(text("work.json"), KEYRING_RECORD_BEFORE);
+        assert_eq!(
+            keyring.entries.lock().unwrap().clone(),
+            HashMap::from([(
+                ("oath".to_owned(), "chatgpt:work".to_owned()),
+                KEYRING_BEFORE.to_owned()
+            )])
+        );
+        assert_eq!(mode(&root.join("accounts/chatgpt.json")), 0o600);
+    }
+
+    /// A sign-in of another kind, as the third unit's MCP sessions will be:
+    /// its own record, directory and keyring prefix.
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    struct OtherRecord {
+        name: String,
+        url: String,
+        expires_at: Option<i64>,
+        tokens: Option<TokenPlace>,
+    }
+
+    impl SignInRecord for OtherRecord {
+        fn name(&self) -> &str {
+            &self.name
+        }
+
+        fn check(&self, name: &str) -> Result<(), String> {
+            if self.name == name {
+                Ok(())
+            } else {
+                Err("another sign-in's".to_owned())
+            }
+        }
+
+        fn tokens(&self) -> Option<TokenPlace> {
+            self.tokens
+        }
+
+        fn set_tokens(&mut self, place: Option<TokenPlace>) {
+            self.tokens = place;
+        }
+
+        fn access_expires_at(&self) -> Option<i64> {
+            self.expires_at
+        }
+
+        fn set_access_expires_at(&mut self, at: Option<i64>) {
+            self.expires_at = at;
+        }
+
+        fn sign_out(&mut self) {
+            self.tokens = None;
+            self.expires_at = None;
+        }
+    }
+
+    const OTHER: SignInKind = SignInKind {
+        directory: "oauth",
+        keyring_prefix: "mcp",
+        valid_name: |name| name.starts_with("extension-") && valid_account_name(name),
+    };
+
+    // The store is shared by kind. Another kind's sign-in of the same name is
+    // kept apart from a ChatGPT account, in its own directory under the same
+    // refusals, under its own keyring prefix and its own lock, and each kind
+    // refuses a name its rule does not allow.
+    #[test]
+    fn two_kinds_of_sign_in_are_kept_apart_in_one_state_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let keyring = Arc::new(MemoryKeyring::default());
+        let state = StateDirectory::at(dir.path().join("oath"));
+        let accounts = AccountStore::new(state.clone(), keyring.clone());
+        let other = SignInStore::new(state, keyring.clone(), OTHER);
+        let name = "extension-a";
+
+        let mut account = record(name);
+        accounts
+            .save_anywhere(&mut account, &tokens(1), TokenPlace::Keyring)
+            .unwrap();
+        let mut signed = OtherRecord {
+            name: name.to_owned(),
+            url: "https://mcp.example/api".to_owned(),
+            expires_at: Some(1_800_000_000),
+            tokens: None,
+        };
+        assert_eq!(
+            other
+                .save_anywhere(
+                    &mut signed,
+                    &Secret::new("other-material".into()),
+                    TokenPlace::Keyring
+                )
+                .unwrap(),
+            TokenPlace::Keyring
+        );
+        {
+            let entries = keyring.entries.lock().unwrap();
+            assert_eq!(entries.len(), 2);
+            assert!(entries.contains_key(&("oath".to_owned(), "mcp:extension-a".to_owned())));
+            assert!(entries.contains_key(&("oath".to_owned(), "chatgpt:extension-a".to_owned())));
+        }
+        assert_eq!(mode(&dir.path().join("oath/oauth")), 0o700);
+        assert_eq!(mode(&dir.path().join("oath/oauth/extension-a.json")), 0o600);
+        assert_eq!(other.list::<OtherRecord>().unwrap(), [signed.clone()]);
+        assert_eq!(accounts.list().unwrap(), [account.clone()]);
+
+        // One kind's lock does not hold the other's of the same name.
+        let held = other.lock(name, Duration::from_secs(1)).unwrap();
+        let _account_lock = accounts.lock(name, Duration::from_millis(100)).unwrap();
+        assert!(matches!(
+            other.lock(name, Duration::from_millis(100)),
+            Err(StoreError::Busy(_))
+        ));
+        drop(held);
+
+        // Signing one out leaves the other signed in.
+        other.sign_out::<OtherRecord>(name).unwrap();
+        let after = other.read::<OtherRecord>(name).unwrap().unwrap();
+        assert_eq!((after.tokens, after.expires_at), (None, None));
+        assert!(matches!(
+            other.tokens(&after),
+            Err(StoreError::SignedOut(_))
+        ));
+        assert_eq!(
+            accounts
+                .tokens(&accounts.read(name).unwrap().unwrap())
+                .unwrap()
+                .access
+                .expose_to_send(),
+            "access-1"
+        );
+        assert_eq!(keyring.entries.lock().unwrap().len(), 1);
+
+        // Each kind's rule refuses a name the other allows.
+        assert!(matches!(
+            other.read::<OtherRecord>("chatgpt"),
+            Err(StoreError::BadName(_))
+        ));
+        assert!(matches!(
+            other.lock("../accounts/x", LOCK_WAIT),
+            Err(StoreError::BadName(_))
+        ));
+
+        // The same refusals hold of its directory.
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(
+            dir.path().join("oath/oauth"),
+            std::fs::Permissions::from_mode(0o750),
+        )
+        .unwrap();
+        assert!(matches!(
+            other.read::<OtherRecord>(name),
+            Err(StoreError::Unsafe(_, "others may read it"))
+        ));
+        assert!(accounts.read(name).unwrap().is_some());
+    }
+
+    // The shared store names files and reasons, never what a token file holds,
+    // and a sign-in's tokens never reach its record.
+    #[test]
+    fn the_shared_stores_errors_and_records_carry_no_material() {
+        let dir = tempfile::tempdir().unwrap();
+        let keyring = Arc::new(MemoryKeyring::default());
+        let store = SignInStore::new(StateDirectory::at(dir.path()), keyring, OTHER);
+        let mut signed = OtherRecord {
+            name: "extension-b".to_owned(),
+            url: "https://mcp.example/api".to_owned(),
+            expires_at: None,
+            tokens: None,
+        };
+        store
+            .save_anywhere(
+                &mut signed,
+                &Secret::new("file-material".into()),
+                TokenPlace::File,
+            )
+            .unwrap();
+        let record_text =
+            std::fs::read_to_string(dir.path().join("oauth/extension-b.json")).unwrap();
+        assert!(!record_text.contains("file-material"), "{record_text}");
+        assert_eq!(
+            store.tokens(&signed).unwrap().expose_to_send(),
+            "file-material"
+        );
+
+        // A record that names no place for its tokens is refused unwritten.
+        signed.tokens = None;
+        let refused = store
+            .save(&signed, &Secret::new("unwritten-material".into()))
+            .unwrap_err();
+        // A ChatGPT tokens file that is not this build's is refused by name.
+        let accounts = AccountStore::new(
+            StateDirectory::at(dir.path()),
+            Arc::new(MemoryKeyring::default()),
+        );
+        let mut kept = record("chatgpt");
+        accounts
+            .save_anywhere(&mut kept, &tokens(1), TokenPlace::File)
+            .unwrap();
+        std::fs::write(
+            dir.path().join("accounts/chatgpt.tokens.json"),
+            r#"{"access_token":"garbled-material","extra":"x"}"#,
+        )
+        .unwrap();
+        let garbled = accounts.tokens(&kept).unwrap_err();
+        let shown = format!("{refused}{refused:?}{garbled}{garbled:?}{store:?}{accounts:?}");
+        for material in [
+            "file-material",
+            "unwritten-material",
+            "garbled-material",
+            "access-1",
+        ] {
+            assert!(!shown.contains(material), "{material}: {shown}");
+        }
     }
 }

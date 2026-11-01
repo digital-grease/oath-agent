@@ -1,13 +1,15 @@
 //! A person's ChatGPT accounts, signed in, renewed, signed out.
 //!
-//! This joins the protocol, `oath_inference::chatgpt`, to the place
-//! accounts are kept, `oath_execution::account`:
+//! This joins the protocol, `oath_inference::chatgpt`, OpenAI's profile of
+//! the shared OAuth client, to the place accounts are kept,
+//! `oath_execution::account`, through what every sign-in does alike,
+//! [`crate::sign_in`]:
 //!
 //! - [`PlanAccount`] is a deployment's [`TokenSource`]: it reads the
 //!   account's access at the moment of a call and renews it under the
 //!   account's lock when it is about to expire, so two processes never
 //!   spend one rotated refresh token;
-//! - [`sign_in`] listens on `127.0.0.1`, sends the person's browser to the
+//! - [`sign_in()`] listens on `127.0.0.1`, sends the person's browser to the
 //!   issuer, and keeps what comes back once every check holds;
 //! - [`sign_out`], [`import`] and [`catalog`] are the rest a person does.
 //!
@@ -15,17 +17,26 @@
 //! [`Secret`]; the host process alone reads an account.
 
 use std::sync::Arc;
+// What this module's tests, written against module, read from it by `use
+// super::*`.
+#[cfg(test)]
 use std::time::Duration;
 
 use oath_core::secret::Secret;
 use oath_core::time::{Clock, Timestamp};
 use oath_execution::account::{
-    AccountError, AccountLock, AccountRecord, AccountStore, AccountTokens, LOCK_WAIT,
-    RECORD_VERSION, TokenPlace,
+    AccountError, AccountRecord, AccountStore, AccountTokens, LOCK_WAIT, RECORD_VERSION, TokenPlace,
 };
 use oath_inference::chatgpt::{self, Attempt, Callback, ClientChoice, SignInError};
 use oath_inference::credential::{TokenError, TokenSource};
 pub use oath_inference::http::HttpTransport;
+
+use crate::sign_in::{self, ReadAgain, unix_seconds};
+
+/// The bounds and the outcome every sign-in shares, named here named them.
+pub use crate::sign_in::{
+    CALLBACK_READ_WAIT, MAX_CALLBACK_BYTES, RENEW_BEFORE_SECONDS, SIGN_IN_WAIT, SignedOut,
+};
 
 /// What a command that keeps accounts needs of the crates beneath this one,
 /// which the command line does not depend on.
@@ -46,30 +57,6 @@ pub use oath_inference::chatgpt::testing;
 /// Returns the transport's error when the certificate store cannot be read.
 pub fn host_transport() -> Result<Arc<dyn HttpTransport>, oath_inference::http::TransportError> {
     Ok(Arc::new(oath_inference::http::HyperTransport::new()?))
-}
-
-/// How long before its access expires an account is renewed. **Provisional**:
-/// a token need only be valid when a request reaches OpenAI, so this covers
-/// the clocks of this host and the issuer disagreeing and the request's
-/// time in flight, and is a small part of the hour an access token lives.
-pub const RENEW_BEFORE_SECONDS: i64 = 5 * 60;
-
-/// How long a sign-in waits for the browser to come back. **Provisional**:
-/// time to sign in, with a second factor, and consent.
-pub const SIGN_IN_WAIT: Duration = Duration::from_secs(10 * 60);
-
-/// The most of a callback request read. **Provisional**: a callback's line
-/// is a few hundred bytes; a browser's headers fit easily.
-pub const MAX_CALLBACK_BYTES: usize = 8 * 1024;
-
-/// How long the listener waits for one connection's request before it
-/// answers it with nothing and takes the next. **Provisional**: a browser
-/// sends a callback at once; this only keeps a connection that sends
-/// nothing from holding the listener.
-pub const CALLBACK_READ_WAIT: Duration = Duration::from_secs(10);
-
-fn unix_seconds(at: Timestamp) -> i64 {
-    i64::try_from(at.unix_nanos() / 1_000_000_000).unwrap_or(i64::MAX)
 }
 
 fn sign_in_again(account: &str) -> String {
@@ -115,10 +102,9 @@ impl PlanAccount {
 
     fn needs_renewal(&self, record: &AccountRecord) -> bool {
         let now = unix_seconds(self.clock.now());
-        let due = record
-            .access_expires_at
-            .is_none_or(|at| at - now <= RENEW_BEFORE_SECONDS);
-        due && record.earliest_refresh_at.is_none_or(|at| now >= at)
+        // OpenAI's own: never before the earliest it will renew.
+        sign_in::renewal_due(record.access_expires_at, now)
+            && record.earliest_refresh_at.is_none_or(|at| now >= at)
     }
 
     async fn blocking<T: Send + 'static>(
@@ -146,15 +132,23 @@ impl PlanAccount {
     }
 
     async fn renew(&self) -> Result<Secret, TokenError> {
-        let account = self.account.clone();
-        let lock = self
-            .blocking(move |store| store.lock(&account, LOCK_WAIT))
-            .await?;
         // Another process may have renewed it while this one waited.
-        let (mut record, tokens) = self.read().await?;
-        if !self.needs_renewal(&record) {
-            return Ok(tokens.access);
-        }
+        let (lock, mut record, tokens) =
+            match sign_in::read_again_under_lock::<AccountRecord, AccountTokens>(
+                self.store.sign_ins(),
+                &self.account,
+                |record| self.needs_renewal(record),
+            )
+            .await
+            .map_err(|e| account_error(&self.account, e.into()))?
+            {
+                ReadAgain::Current(tokens) => return Ok(tokens.access),
+                ReadAgain::Due {
+                    record,
+                    tokens,
+                    lock,
+                } => (lock, record, tokens),
+            };
         let Some(refresh) = &tokens.refresh else {
             return Err(TokenError::SignedOut(format!(
                 "account {} cannot be renewed; {}",
@@ -300,18 +294,14 @@ impl PlanAccount {
     }
 
     async fn refused(&self, refused: Secret) -> Result<(), TokenError> {
-        let account = self.account.clone();
-        let _lock = self
-            .blocking(move |store| store.lock(&account, LOCK_WAIT))
-            .await?;
-        let (mut record, tokens) = self.read().await?;
-        if tokens.access.expose_to_send() != refused.expose_to_send() {
-            // Already renewed by another call or process.
-            return Ok(());
-        }
-        record.access_expires_at = Some(unix_seconds(self.clock.now()));
-        self.blocking(move |store| store.save(&record, &tokens))
-            .await
+        sign_in::mark_refused::<AccountRecord, AccountTokens>(
+            self.store.sign_ins(),
+            &self.account,
+            refused,
+            unix_seconds(self.clock.now()),
+        )
+        .await
+        .map_err(|e| account_error(&self.account, e.into()))
     }
 }
 
@@ -429,13 +419,9 @@ pub async fn sign_in(
     open: &(dyn Fn(&Secret) + Send + Sync),
 ) -> Result<SignedIn, SignInFailure> {
     let previous = store.read(&request.account)?;
-    let listener = match tokio::net::TcpListener::bind(("127.0.0.1", chatgpt::PREFERRED_PORT)).await
-    {
-        Ok(listener) => listener,
-        Err(_) => tokio::net::TcpListener::bind(("127.0.0.1", 0))
-            .await
-            .map_err(SignInFailure::Listener)?,
-    };
+    let listener = sign_in::listen(Some(chatgpt::PREFERRED_PORT))
+        .await
+        .map_err(SignInFailure::Listener)?;
     let port = listener
         .local_addr()
         .map_err(SignInFailure::Listener)?
@@ -457,10 +443,13 @@ pub async fn sign_in(
     let (attempt, client_id, tokens) = loop {
         let attempt = Attempt::new(client, port)?;
         open(&attempt.authorization_url(issuer, host_id));
-        let callback = tokio::time::timeout(SIGN_IN_WAIT, wait_for_callback(&listener))
-            .await
-            .map_err(|_| SignInFailure::TimedOut)?
-            .map_err(SignInFailure::Listener)?;
+        let callback = tokio::time::timeout(
+            SIGN_IN_WAIT,
+            sign_in::wait_for_callback(&listener, Callback::read),
+        )
+        .await
+        .map_err(|_| SignInFailure::TimedOut)?
+        .map_err(SignInFailure::Listener)?;
         let (client_id, code) = attempt.accept(&callback)?;
         match attempt.exchange(transport, issuer, &client_id, &code).await {
             Ok(tokens) => break (attempt, client_id, tokens),
@@ -518,7 +507,9 @@ pub async fn sign_in(
     let record_subject = identity.subject;
     // Under the account's lock, so no renewal in another process writes
     // over this sign-in; the account read again once it is held.
-    let lock = hold(store, &request.account).await?;
+    let lock = sign_in::hold(store.sign_ins(), &request.account)
+        .await
+        .map_err(AccountError::from)?;
     let current = store.read(&request.account)?;
     if let Some(record) = &current
         && record.subject != record_subject
@@ -547,83 +538,6 @@ pub async fn sign_in(
     })
 }
 
-/// Hold `account`'s lock, waiting as renewal does.
-async fn hold(store: &AccountStore, account: &str) -> Result<AccountLock, AccountError> {
-    let store = store.clone();
-    let account = account.to_owned();
-    let named = account.clone();
-    tokio::task::spawn_blocking(move || store.lock(&account, LOCK_WAIT))
-        .await
-        .map_err(|e| AccountError::Busy(format!("{named}: {e}")))?
-}
-
-/// Read requests on `listener` until one is the callback, answering each:
-/// the callback with a page saying the window may be closed, anything else
-/// with nothing.
-async fn wait_for_callback(listener: &tokio::net::TcpListener) -> std::io::Result<Callback> {
-    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
-    loop {
-        let (mut stream, _) = listener.accept().await?;
-        let mut buffer = Vec::new();
-        let mut chunk = [0u8; 1024];
-        let read = tokio::time::timeout(CALLBACK_READ_WAIT, async {
-            while buffer.len() < MAX_CALLBACK_BYTES && !buffer.windows(4).any(|w| w == b"\r\n\r\n")
-            {
-                // Never past the bound, however the request arrives.
-                let room = (MAX_CALLBACK_BYTES - buffer.len()).min(chunk.len());
-                let n = stream.read(&mut chunk[..room]).await?;
-                if n == 0 {
-                    break;
-                }
-                buffer.extend_from_slice(&chunk[..n]);
-            }
-            Ok::<_, std::io::Error>(())
-        })
-        .await;
-        let line = String::from_utf8_lossy(&buffer);
-        let target = line
-            .lines()
-            .next()
-            .and_then(|l| l.strip_prefix("GET "))
-            .and_then(|l| l.split(' ').next());
-        let callback = match read {
-            Ok(Ok(())) => target.and_then(Callback::read),
-            _ => None,
-        };
-        let (status, body) = if callback.is_some() {
-            (
-                "200 OK",
-                "<!doctype html><title>oath-agent</title><p>The sign-in is back with \
-                 oath-agent. You can close this window and return to your terminal.</p>",
-            )
-        } else {
-            ("404 Not Found", "")
-        };
-        let response = format!(
-            "HTTP/1.1 {status}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\n\
-             Cache-Control: no-store\r\nConnection: close\r\n\r\n{body}",
-            body.len()
-        );
-        let _ = stream.write_all(response.as_bytes()).await;
-        let _ = stream.shutdown().await;
-        if let Some(callback) = callback {
-            return Ok(callback);
-        }
-    }
-}
-
-/// What signing out did.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SignedOut {
-    /// The session was ended at the issuer and forgotten here.
-    Revoked,
-    /// It was forgotten here, but the issuer could not be told: the person
-    /// disconnects the app in ChatGPT's settings.
-    ForgottenOnly,
-    /// It had no session to end.
-    AlreadySignedOut,
-}
-
 /// Sign `account` out: end its session at the issuer, then forget its
 /// tokens here, keeping its client for a later sign-in.
 ///
@@ -639,28 +553,19 @@ pub async fn sign_out(
 ) -> Result<SignedOut, AccountError> {
     // Under the account's lock, so a renewal in another process cannot
     // write back a session this one ended.
-    let _lock = hold(store, account).await?;
-    let record = store
-        .read(account)?
-        .ok_or_else(|| AccountError::Unknown(account.to_owned()))?;
-    if record.tokens.is_none() {
-        return Ok(SignedOut::AlreadySignedOut);
-    }
-    let revoked = match store.tokens(&record) {
-        Ok(AccountTokens {
-            refresh: Some(refresh),
-            ..
-        }) => chatgpt::revoke(transport, issuer, &record.client_id, &refresh)
-            .await
-            .is_ok(),
-        _ => false,
-    };
-    store.sign_out(account)?;
-    Ok(if revoked {
-        SignedOut::Revoked
-    } else {
-        SignedOut::ForgottenOnly
-    })
+    Ok(sign_in::sign_out(
+        store.sign_ins(),
+        account,
+        |record: AccountRecord, tokens: AccountTokens| async move {
+            match tokens.refresh {
+                Some(refresh) => chatgpt::revoke(transport, issuer, &record.client_id, &refresh)
+                    .await
+                    .is_ok(),
+                None => false,
+            }
+        },
+    )
+    .await?)
 }
 
 /// The models `account` may use.

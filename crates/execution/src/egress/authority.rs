@@ -252,7 +252,7 @@ impl HostAuthority {
     }
 
     fn load_or_make(&self) -> Result<Authority, String> {
-        let at = |e: crate::account::AccountError| e.to_string();
+        let at = |e: crate::account::StoreError| e.to_string();
         crate::account::private_dir(&self.directory).map_err(at)?;
         let mode = std::os::unix::fs::MetadataExt::mode(
             &std::fs::symlink_metadata(&self.directory)
@@ -302,7 +302,7 @@ impl HostAuthority {
 
     /// The authority kept, if both its files are.
     fn read(&self) -> Result<Option<Authority>, String> {
-        let at = |e: crate::account::AccountError| e.to_string();
+        let at = |e: crate::account::StoreError| e.to_string();
         let record_path = self.directory.join(RECORD_FILE);
         let (Some(record), Some(key)) = (
             crate::account::read_private(&record_path).map_err(at)?,

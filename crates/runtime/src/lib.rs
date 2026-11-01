@@ -159,6 +159,11 @@
 //! under the account's lock. [`models`] builds such a deployment on the plan route
 //! only, and keeps every session out of the state directory that holds the accounts.
 //!
+//! What every sign-in does alike is [`sign_in`]: the loopback listener, renewal
+//! under a sign-in's lock, a refused token marked expired, and signing out under the
+//! lock. [`accounts`] is a ChatGPT account's use of it, over OpenAI's profile of the
+//! shared OAuth client.
+//!
 //! # The session lifecycle
 //!
 //! A person pauses a session, and it starts no model call: a turn finishes what it
@@ -249,6 +254,7 @@ pub mod remote_tasks;
 pub mod roots;
 pub mod sdk;
 pub mod session;
+pub mod sign_in;
 pub mod situation;
 pub mod skills;
 pub mod tools;
