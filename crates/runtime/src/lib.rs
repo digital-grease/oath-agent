@@ -162,7 +162,10 @@
 //! What every sign-in does alike is [`sign_in`]: the loopback listener, renewal
 //! under a sign-in's lock, a refused token marked expired, and signing out under the
 //! lock. [`accounts`] is a ChatGPT account's use of it, over OpenAI's profile of the
-//! shared OAuth client.
+//! shared OAuth client, and [`mcp_sign_in`] a remote MCP server's: discovery,
+//! registration, the request with its resource indicator, the session's token source
+//! the gateway sends its access token from, renewal, signing out, and the state
+//! `oath extension list` shows.
 //!
 //! # The session lifecycle
 //!
@@ -234,6 +237,7 @@ pub mod interruption;
 pub mod kernel_environments;
 pub mod kernels;
 pub mod leases;
+pub mod mcp_sign_in;
 pub mod memory;
 pub mod memory_tools;
 pub mod messages;

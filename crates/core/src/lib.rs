@@ -49,10 +49,12 @@
 //! folder's instruction file in [`workspace`], an integration's resources and
 //! prompts and a person's prompt invocation in [`extension`], the integration
 //! scope's item in [`capability`], and the `OAUTH_SESSION` credential source in
-//! [`inference`].
+//! [`inference`]. Moved address classes here, to [`address`], so the host's own
+//! fetches of an MCP server's metadata refuse what the egress gateway refuses.
 
 #![forbid(unsafe_code)]
 
+pub mod address;
 pub mod agent;
 pub mod artifact;
 pub mod authority;

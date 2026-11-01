@@ -141,9 +141,12 @@ impl From<McpError> for PluginError {
             McpError::Transport(detail) | McpError::Interrupted(detail) => {
                 Self::Transport(detail.replace("the server", "the plugin"))
             }
-            McpError::Version(_) | McpError::SessionExpired | McpError::Credential(_) => {
-                Self::Protocol(error.to_string())
-            }
+            McpError::Version(_)
+            | McpError::SessionExpired
+            | McpError::Credential(_)
+            | McpError::Unauthorized(_)
+            | McpError::Forbidden(_)
+            | McpError::SignInNeeded(_) => Self::Protocol(error.to_string()),
         }
     }
 }

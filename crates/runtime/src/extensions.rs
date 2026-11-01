@@ -89,6 +89,9 @@ pub struct ExtensionHost {
     pub(crate) remote: Option<crate::remote_agents::RemoteReach>,
     /// How selected and searched tools are presented.
     pub(crate) tools: oath_core::harness::ToolPolicy,
+    /// The person's MCP sessions, which its integrations whose binding is
+    /// `OAUTH` sign in to and are listed.
+    pub(crate) sessions: crate::mcp_sign_in::SessionsSlot,
 }
 
 /// The most selected tools offered at once under the built-in harness
@@ -345,7 +348,15 @@ impl ExtensionHost {
             skills: Arc::default(),
             remote: None,
             tools: oath_core::harness::HarnessPolicy::BUILTIN.tools,
+            sessions: crate::mcp_sign_in::slot(None),
         }
+    }
+
+    /// The same host, keeping its integrations' MCP sessions in `sessions`.
+    #[must_use]
+    pub fn with_mcp_sessions(mut self, sessions: crate::mcp_sign_in::SessionsSlot) -> Self {
+        self.sessions = sessions;
+        self
     }
 
     /// The same host, presenting tools as `policy` says.
@@ -1599,6 +1610,219 @@ pub struct Listed {
     pub url: Option<String>,
     /// A remote agent's record: where its card is, and the card last read.
     pub remote_agent: Option<oath_core::remote_agent::RemoteAgent>,
+    /// A remote integration whose binding is `OAUTH`: its sign-in, never a
+    /// token; `None` for every other extension, and for one whose sessions
+    /// could not be read, which is logged.
+    pub sign_in: Option<crate::mcp_sign_in::SessionState>,
+}
+
+impl ExtensionHost {
+    /// The `OAUTH` target of the stored integration `integration`, the
+    /// extension `id`: a remote one, not an editor's, whose credential names
+    /// an active `OAUTH` binding of it. `None` for any other.
+    fn oauth_target_of(
+        &self,
+        id: oath_core::ids::ExtensionId,
+        integration: &oath_core::extension::Integration,
+    ) -> RuntimeResult<Option<crate::mcp_sign_in::McpTarget>> {
+        let config = &integration.config;
+        let (oath_core::extension::IntegrationTransport::Http, Some(url), Some(binding)) =
+            (config.transport, &config.url, &config.credential)
+        else {
+            return Ok(None);
+        };
+        let Some(binding) = oath_store::repository::credential::find(&self.db.reader()?, binding)?
+        else {
+            return Ok(None);
+        };
+        if binding.status != oath_core::inference::CredentialStatus::Active
+            || binding.credential_type != oath_core::inference::CredentialType::OAuth
+        {
+            return Ok(None);
+        }
+        Ok(crate::mcp_sign_in::McpTarget::of(id, &integration.name, url, &binding).ok())
+    }
+
+    /// The sign-in of the stored integration `integration`, when its
+    /// binding is `OAUTH`.
+    fn sign_in_state(
+        &self,
+        id: oath_core::ids::ExtensionId,
+        integration: &oath_core::extension::Integration,
+    ) -> Option<crate::mcp_sign_in::SessionState> {
+        let target = match self.oauth_target_of(id, integration) {
+            Ok(Some(target)) => target,
+            Ok(None) => return None,
+            Err(error) => {
+                tracing::warn!(%error, "an integration's binding could not be read");
+                return None;
+            }
+        };
+        let sessions = match crate::mcp_sign_in::sessions_of(&self.sessions) {
+            Ok(sessions) => sessions,
+            Err(error) => {
+                tracing::warn!(%error, "the person's MCP sessions cannot be read");
+                return None;
+            }
+        };
+        match crate::mcp_sign_in::state(&sessions, &target) {
+            Ok(state) => Some(state),
+            Err(error) => {
+                tracing::warn!(%error, integration = %target.integration,
+                    "an integration's session could not be read");
+                None
+            }
+        }
+    }
+
+    /// The integration a person names to sign in to or out of: found with
+    /// that configured name, remote, not an editor's, taking part (a
+    /// project's once a person enabled it), its credential an active
+    /// `OAUTH` binding of it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::RuntimeError::Refused`] naming why it cannot sign
+    /// in, and the store's error.
+    pub fn oauth_target(
+        &self,
+        name: &str,
+    ) -> RuntimeResult<(Extension, crate::mcp_sign_in::McpTarget)> {
+        let refused = |why: String| crate::RuntimeError::Refused(why);
+        let records = self.records();
+        let Some((found, record)) = records.iter().find(
+            |(found, _)| matches!(&found.kind, FoundKind::Integration { name: n, .. } if n == name),
+        ) else {
+            return Err(refused(format!(
+                "no integration named {name} is configured"
+            )));
+        };
+        let FoundKind::Integration { config, .. } = &found.kind else {
+            unreachable!("matched above");
+        };
+        if record.source == oath_core::extension::ExtensionSource::Editor {
+            return Err(refused(format!(
+                "integration {name} is an editor's server, whose credentials are the editor's"
+            )));
+        }
+        if config.transport != oath_core::extension::IntegrationTransport::Http {
+            return Err(refused(format!(
+                "integration {name} is a local server, which is given no credential; only a                  remote server signs in"
+            )));
+        }
+        let reader = self.db.reader()?;
+        let current = extension_repo::get(&reader, record.id)?
+            .ok_or_else(|| refused(format!("integration {name} is not recorded")))?;
+        if !current.takes_part() {
+            return Err(refused(format!(
+                "integration {name} does not take part; a project's integration takes part once                  a person enables it with `oath extension enable {}`",
+                current.id
+            )));
+        }
+        let stored = extension_repo::get_integration(&reader, record.id)?
+            .ok_or_else(|| refused(format!("integration {name} is not recorded")))?;
+        let target = self.oauth_target_of(record.id, &stored)?.ok_or_else(|| {
+            refused(format!(
+                "integration {name}'s credential is not an OAUTH binding declared for it in                  credentials.toml; declare one with `type = \"OAUTH\"` and `integration = \"{name}\"`"
+            ))
+        })?;
+        Ok((current, target))
+    }
+
+    /// The person's MCP sessions.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::RuntimeError::Configuration`] when they cannot be
+    /// read.
+    pub fn mcp_sessions(&self) -> RuntimeResult<crate::mcp_sign_in::McpSessions> {
+        crate::mcp_sign_in::sessions_of(&self.sessions).map_err(crate::RuntimeError::Configuration)
+    }
+
+    /// Sign `by` in to the integration `name`: show `present`'s consent, hand
+    /// `open` the address to open, keep the session, and record
+    /// `integration.signed_in` on its extension's stream.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::oauth_target`], and [`crate::RuntimeError::McpSignIn`]
+    /// when the sign-in did not complete; nothing is kept or recorded then.
+    pub async fn sign_in_integration(
+        &self,
+        name: &str,
+        by: oath_core::ids::PrincipalId,
+        request: &crate::mcp_sign_in::SignInRequest,
+        present: &(dyn Fn(&crate::mcp_sign_in::Consent) + Send + Sync),
+        open: &(dyn Fn(&oath_core::secret::Secret) + Send + Sync),
+    ) -> RuntimeResult<crate::mcp_sign_in::McpSignedIn> {
+        let (extension, target) = self.oauth_target(name)?;
+        let sessions = self.mcp_sessions()?;
+        let signed =
+            crate::mcp_sign_in::sign_in(&sessions, &target, request, present, open).await?;
+        let expires_at = signed.record.access_expires_at.and_then(|at| {
+            oath_core::time::Timestamp::from_unix_nanos(i128::from(at) * 1_000_000_000).ok()
+        });
+        self.writer.commit(
+            NewEvent::builder(
+                StreamRef::extension(extension.id),
+                self.clock.now(),
+                DomainEvent::IntegrationSignedIn(oath_core::event::IntegrationSignedIn {
+                    extension_id: extension.id,
+                    issuer: signed.record.issuer.clone(),
+                    scopes: signed.record.scopes.clone(),
+                    expires_at,
+                    signed_in_by: by,
+                }),
+            )
+            .principal(by)
+            .build(),
+            Vec::new(),
+        )?;
+        Ok(signed)
+    }
+
+    /// Sign `by` out of the integration `name`: revoke its session where its
+    /// server offers revocation, forget it here either way, and record
+    /// `integration.signed_out`.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::oauth_target`], and [`crate::RuntimeError::Refused`] for an
+    /// integration never signed in or whose tokens could not be removed.
+    pub async fn sign_out_integration(
+        &self,
+        name: &str,
+        by: oath_core::ids::PrincipalId,
+    ) -> RuntimeResult<crate::mcp_sign_in::McpSignedOut> {
+        use crate::mcp_sign_in::McpSignedOut;
+        let (extension, target) = self.oauth_target(name)?;
+        let sessions = self.mcp_sessions()?;
+        let out = crate::mcp_sign_in::sign_out(&sessions, &target)
+            .await
+            .map_err(|error| match error {
+                oath_execution::account::StoreError::Unknown(_) => crate::RuntimeError::Refused(
+                    format!("integration {name} has never been signed in here"),
+                ),
+                other => crate::RuntimeError::Refused(other.to_string()),
+            })?;
+        if out != McpSignedOut::AlreadySignedOut {
+            self.writer.commit(
+                NewEvent::builder(
+                    StreamRef::extension(extension.id),
+                    self.clock.now(),
+                    DomainEvent::IntegrationSignedOut(oath_core::event::IntegrationSignedOut {
+                        extension_id: extension.id,
+                        revoked: out == McpSignedOut::Revoked,
+                        signed_out_by: by,
+                    }),
+                )
+                .principal(by)
+                .build(),
+                Vec::new(),
+            )?;
+        }
+        Ok(out)
+    }
 }
 
 /// What became of one server an editor offered.
@@ -1778,9 +2002,13 @@ impl ExtensionHost {
                 Some(agent) => found.contains_key(&record.id) && agent.takes_part(&record),
                 None => taking_part.contains(&record.id),
             };
+            let sign_in = integration
+                .as_ref()
+                .and_then(|i| self.sign_in_state(record.id, i));
             out.push(Listed {
                 found: found.contains_key(&record.id) || installed_elsewhere,
                 takes_part,
+                sign_in,
                 remote_agent,
                 transport: integration.map(|i| i.config.transport),
                 shown_as,

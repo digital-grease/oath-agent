@@ -24,10 +24,13 @@
 //! - an ID token checked against the issuer's published keys with `ring`
 //!   ([`validate_id_token`]), and the bearer header ([`bearer`]).
 //!
-//! Discovery (RFC 9728, RFC 8414, OpenID Connect), dynamic registration
-//! (RFC 7591) and a challenge's `WWW-Authenticate` are 's, and not here yet. Nothing
-//! here is MCP's: where a `401` comes from stays in `oath-extensions`, which may not
-//! depend on this crate.
+//! [`discovery`] finds a protected resource's authorization server (RFC 9728, RFC
+//! 8414, OpenID Connect discovery) and registers a client with it (RFC 7591), each
+//! fetch held to what a remote server may name: HTTPS, no redirect, a bounded
+//! document, and no private, loopback or link-local address unless the resource
+//! itself is at one. Nothing here is MCP's: where a `401` comes from, and reading
+//! its `WWW-Authenticate`, stay in `oath-extensions`, which may not depend on this
+//! crate.
 //!
 //! Every token, code, verifier and client secret is a [`Secret`]: it never
 //! prints, and nothing here logs a request. An error names a code or a
@@ -79,6 +82,11 @@ pub struct AuthorizationServer {
     pub revocation_endpoint: Option<String>,
     /// The server's signing keys, where it publishes them.
     pub jwks_uri: Option<String>,
+    /// Where the host's requests to it may connect: anywhere over HTTPS for
+    /// a profile's fixed endpoints, as OpenAI's; public addresses, and the
+    /// local classes its integration is in, for endpoints a remote server's
+    /// metadata named.
+    pub reach: Reach,
 }
 
 /// Why a sign-in step failed. Never carries a token.
@@ -453,6 +461,7 @@ impl Attempt {
             &server.token_endpoint,
             client.headers()?,
             form(&pairs),
+            server.reach,
         )
         .await?;
         if response.status != 200 {
@@ -621,9 +630,15 @@ pub async fn refresh<X: DeserializeOwned>(
     let headers = client
         .headers()
         .map_err(|e| RefreshError::Unavailable(e.to_string()))?;
-    let response = post_form(transport, &server.token_endpoint, headers, form(&pairs))
-        .await
-        .map_err(|e| RefreshError::Unavailable(e.to_string()))?;
+    let response = post_form(
+        transport,
+        &server.token_endpoint,
+        headers,
+        form(&pairs),
+        server.reach,
+    )
+    .await
+    .map_err(|e| RefreshError::Unavailable(e.to_string()))?;
     if response.status == 200 {
         return Tokens::read_with(&response.body)
             .map_err(|e| RefreshError::Unavailable(e.to_string()));
@@ -662,7 +677,14 @@ pub async fn revoke(
         .ok_or(SignInError::NotOffered("revocation"))?;
     let mut pairs = vec![("token", token.expose_to_send()), ("token_type_hint", hint)];
     pairs.extend(client.form_pairs());
-    let response = post_form(transport, endpoint, client.headers()?, form(&pairs)).await?;
+    let response = post_form(
+        transport,
+        endpoint,
+        client.headers()?,
+        form(&pairs),
+        server.reach,
+    )
+    .await?;
     if response.status == 200 {
         Ok(())
     } else {
@@ -719,7 +741,7 @@ pub async fn validate_id_token(
         .jwks_uri
         .as_deref()
         .ok_or_else(|| bad("the issuer publishes no keys"))?;
-    let keys = fetch_keys(transport, jwks).await?;
+    let keys = fetch_keys(transport, jwks, server.reach).await?;
     // The key the header names, or, naming none, any the issuer publishes.
     let candidates: Vec<&Jwk> = keys
         .iter()
@@ -804,13 +826,17 @@ struct Jwk {
     e: String,
 }
 
-async fn fetch_keys(transport: &dyn HttpTransport, jwks: &str) -> Result<Vec<Jwk>, SignInError> {
+async fn fetch_keys(
+    transport: &dyn HttpTransport,
+    jwks: &str,
+    reach: Reach,
+) -> Result<Vec<Jwk>, SignInError> {
     #[derive(Deserialize)]
     struct Set {
         keys: Vec<Jwk>,
     }
     let response = transport
-        .get(jwks, Vec::new(), ISSUER_TIMEOUT, Reach::Anywhere)
+        .get(jwks, Vec::new(), ISSUER_TIMEOUT, reach)
         .await?;
     if response.status != 200 {
         return Err(issuer_error(response.status, &response.body));
@@ -832,11 +858,12 @@ pub fn bearer(access: &Secret) -> Result<(HeaderName, HeaderValue), SignInError>
     Ok((http::header::AUTHORIZATION, value))
 }
 
-async fn post_form(
+pub(crate) async fn post_form(
     transport: &dyn HttpTransport,
     url: &str,
     mut headers: Vec<(HeaderName, HeaderValue)>,
     body: Vec<u8>,
+    reach: Reach,
 ) -> Result<HttpResponse, SignInError> {
     headers.insert(
         0,
@@ -846,7 +873,7 @@ async fn post_form(
         ),
     );
     Ok(transport
-        .post(url, headers, body, ISSUER_TIMEOUT, Reach::Anywhere)
+        .post(url, headers, body, ISSUER_TIMEOUT, reach)
         .await?)
 }
 
@@ -877,6 +904,11 @@ fn issuer_error_text(status: u16, code: Option<&str>) -> String {
         |c| format!("the issuer answered {status} ({c})"),
     )
 }
+
+pub mod discovery;
+
+#[cfg(any(test, feature = "test-issuer"))]
+pub mod testing;
 
 #[cfg(test)]
 mod tests;

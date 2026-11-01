@@ -1386,6 +1386,32 @@ pub struct ExtensionEntry {
     /// A remote agent's card, where it is and what was last read of it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remote_agent: Option<RemoteAgentEntry>,
+    /// A remote MCP server whose credential is an `OAUTH` binding: its
+    /// sign-in, never a token.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sign_in: Option<IntegrationSignInEntry>,
+}
+
+/// A remote MCP server's sign-in, as a person is shown it: whether it is
+/// signed in, at which authorization server, with which scopes, until when,
+/// and never a token.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct IntegrationSignInEntry {
+    /// Whether a session is kept and its tokens with it.
+    pub signed_in: bool,
+    /// Whether what is kept is for the integration's URL, issuer and client
+    /// as configured now; one that is not is not used, and the person signs
+    /// in again.
+    pub current: bool,
+    /// The authorization server it was signed in at, if it ever was.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub issuer: Option<String>,
+    /// The scopes granted.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub scopes: Vec<String>,
+    /// When its access expires, RFC 3339; renewal is the host's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub access_expires_at: Option<String>,
 }
 
 /// A remote agent, as a person is shown it before enabling it.

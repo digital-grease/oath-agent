@@ -11,11 +11,22 @@
 //!
 //! # The credential
 //!
-//! Resolved at each request, by a function the gateway gives, which is where
-//! `secrets.use` is checked, and sent in its header and nowhere else: as a
-//! bearer token in `Authorization` unless the configuration names another
-//! header. Nothing here keeps it past the request. An editor's server's
-//! headers are supplied the same way, at each request, and sent as given.
+//! Had at each request from the supply the gateway gives, which is where
+//! `secrets.use` is checked and an OAuth session renewed, and sent in its
+//! header and nowhere else: as a bearer token in `Authorization` unless the
+//! configuration names another header. Nothing here keeps it past the
+//! request. An editor's server's headers are supplied the same way, at each
+//! request, and sent as given.
+//!
+//! # A `401` and a `403`
+//!
+//! Read as the refusals they are, never as a transport failure: a `401`'s
+//! `WWW-Authenticate` challenge is told to the supply, which may renew the
+//! credential, and the request is sent once more, a request the server refused
+//! before acting and so not a blind retry of an ambiguous one. A second `401`,
+//! or a supply that cannot renew, is the supply's refusal; a `403` naming
+//! `insufficient_scope` is too. The transport never sends a request a third
+//! time.
 
 use std::sync::Arc;
 use std::sync::Mutex;
@@ -25,6 +36,7 @@ use serde_json::Value;
 
 use oath_core::secret::Secret;
 
+use super::auth::{Challenge, CredentialSupplier};
 use super::jsonrpc::{Incoming, McpError, classify, is_id, refusal};
 use super::transport::{Exchange, Transport};
 use crate::http::{EventStream, HttpClient, HttpReply, read_all};
@@ -32,9 +44,6 @@ use crate::http::{EventStream, HttpClient, HttpReply, read_all};
 /// The largest body or event read. **Provisional**: as an stdio line is
 /// bounded, with room for a stream's framing.
 pub const MAX_BODY_BYTES: usize = 4 * 1024 * 1024 + 64 * 1024;
-
-/// Resolves the integration's credential for one request.
-pub type CredentialSupplier = Arc<dyn Fn() -> Result<Secret, McpError> + Send + Sync>;
 
 /// Supplies an editor's server's headers for one request, each sent as
 /// given.
@@ -88,7 +97,7 @@ impl HttpTransport {
         self
     }
 
-    fn headers(&self) -> Result<Vec<(String, String)>, McpError> {
+    fn headers(&self, credential: Option<&Secret>) -> Result<Vec<(String, String)>, McpError> {
         let mut headers = vec![
             ("content-type".to_owned(), "application/json".to_owned()),
             (
@@ -102,8 +111,7 @@ impl HttpTransport {
         if let Some(session) = self.session.lock().expect("unpoisoned").clone() {
             headers.push(("mcp-session-id".to_owned(), session));
         }
-        if let Some((header, supply)) = &self.credential {
-            let secret = supply()?;
+        if let (Some((header, _)), Some(secret)) = (&self.credential, credential) {
             let value = if header.eq_ignore_ascii_case("authorization") {
                 format!("Bearer {}", secret.expose_to_send())
             } else {
@@ -119,10 +127,52 @@ impl HttpTransport {
         Ok(headers)
     }
 
+    /// Send `body` once, with `credential`.
+    async fn send(&self, body: &[u8], credential: Option<&Secret>) -> Result<HttpReply, McpError> {
+        Ok(self
+            .client
+            .post(&self.url, self.headers(credential)?, body.to_vec())
+            .await?)
+    }
+
+    /// Send `body`, with the supply's credential; after a `401`, once more
+    /// with a renewed one, and never a third time.
+    async fn send_authorized(&self, body: &[u8]) -> Result<HttpReply, McpError> {
+        let Some((_, supply)) = &self.credential else {
+            let reply = self.send(body, None).await?;
+            return match reply.status {
+                401 => Err(McpError::Unauthorized(challenge_of(&reply))),
+                _ => Ok(reply),
+            };
+        };
+        let sent = supply.credential().await?;
+        let reply = self.send(body, Some(&sent)).await?;
+        let reply = if reply.status == 401 {
+            let challenge = challenge_of(&reply);
+            drop(reply);
+            supply.refused(&sent, &challenge).await?;
+            let renewed = supply.credential().await?;
+            let again = self.send(body, Some(&renewed)).await?;
+            if again.status == 401 {
+                return Err(supply.refused_again(challenge_of(&again)));
+            }
+            again
+        } else {
+            reply
+        };
+        if reply.status == 403 {
+            let challenge = challenge_of(&reply);
+            if challenge.wants_more_scope() {
+                return Err(supply.more_scope(challenge));
+            }
+        }
+        Ok(reply)
+    }
+
     async fn post(&self, message: &Value) -> Result<HttpReply, McpError> {
         let body = serde_json::to_vec(message).map_err(|e| McpError::Protocol(e.to_string()))?;
         let had_session = self.session.lock().expect("unpoisoned").is_some();
-        let reply = self.client.post(&self.url, self.headers()?, body).await?;
+        let reply = self.send_authorized(&body).await?;
         if reply.status == 404 && had_session {
             *self.session.lock().expect("unpoisoned") = None;
             return Err(McpError::SessionExpired);
@@ -148,6 +198,11 @@ impl HttpTransport {
             while reply.body.next().await.is_some() {}
         }
     }
+}
+
+/// The challenge a refusal carries.
+fn challenge_of(reply: &HttpReply) -> Challenge {
+    Challenge::parse(reply.header("www-authenticate"))
 }
 
 #[async_trait]

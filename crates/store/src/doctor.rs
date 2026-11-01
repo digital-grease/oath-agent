@@ -139,6 +139,12 @@ pub enum FindingKind {
     /// A kernel environment's staging directory a killed `oath python add`
     /// left, whose builder is gone, which the next host's start removes.
     KernelEnvironmentTemporary,
+    /// A remote MCP server's session kept in the host's state directory for
+    /// an integration whose configuration is gone: no integration is
+    /// recorded for it, its file is not where it was, or it no longer names
+    /// an `OAUTH` binding of it. It is the person's to sign out of; doctor
+    /// removes nothing.
+    McpSessionOrphaned,
 }
 
 impl FindingKind {
@@ -179,6 +185,7 @@ impl FindingKind {
             Self::KernelEnvironmentAltered => "kernel_environment_altered",
             Self::KernelEnvironmentOtherRuntime => "kernel_environment_other_runtime",
             Self::KernelEnvironmentTemporary => "kernel_environment_temporary",
+            Self::McpSessionOrphaned => "mcp_session_orphaned",
         }
     }
 
@@ -210,7 +217,8 @@ impl FindingKind {
             | Self::DeletionUnfinished
             | Self::SandboxOrphaned
             | Self::KernelEnvironmentOtherRuntime
-            | Self::KernelEnvironmentTemporary => Weight::Information,
+            | Self::KernelEnvironmentTemporary
+            | Self::McpSessionOrphaned => Weight::Information,
             _ => Weight::Defect,
         }
     }

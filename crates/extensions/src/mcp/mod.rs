@@ -5,6 +5,7 @@
 //! [`oath_core::extension::IntegrationTool`] and the rest, and nothing inward
 //! speaks MCP. Tools only: resources, prompts and sampling are not used.
 
+pub mod auth;
 pub mod catalog;
 pub mod client;
 pub mod http;

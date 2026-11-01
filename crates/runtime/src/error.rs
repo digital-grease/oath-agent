@@ -79,6 +79,10 @@ pub enum RuntimeError {
     /// A probe's run concluded nothing.
     #[error(transparent)]
     Probe(#[from] oath_inference::probe::ProbeError),
+
+    /// A person's sign-in to a remote MCP server did not complete.
+    #[error(transparent)]
+    McpSignIn(#[from] crate::mcp_sign_in::McpSignInError),
 }
 
 /// The result of a runtime call.

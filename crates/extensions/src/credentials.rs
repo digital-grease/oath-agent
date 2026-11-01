@@ -17,6 +17,14 @@
 //! plugin = "otel"                                      # or a telemetry exporter's
 //! environment = "OTEL_COLLECTOR_TOKEN"                 # destination (plugins.toml)
 //!
+//! [credentials.tracker-oauth]
+//! integration = "tracker"                              # a remote MCP server
+//! type = "OAUTH"                                       # its person signs in:
+//! issuer = "https://auth.example.com"                  # `oath extension login`;
+//! client_id = "registered-by-me"                       # each of these four is
+//! redirect_port = 8765                                 # optional: the server's
+//! scopes = ["issues:read"]                             # metadata says the rest
+//!
 //! [credentials.chatgpt-gpt]
 //! deployment = "gpt-plan"                              # a deployment served on
 //! type = "SUBSCRIPTION"                                # a ChatGPT plan, read from
@@ -61,6 +69,14 @@
 //!
 //! A `SUBSCRIPTION` is for a deployment alone and is read from its `account`
 //! alone; an `API_KEY` has no account.
+//!
+//! An `OAUTH` binding is for an MCP integration alone, and is read from the
+//! one session the host keeps for that integration, which its person makes
+//! with `oath extension login`: never a `keyring` entry, an `environment` variable or an
+//! `account`. It may name the authorization server to sign in at (`issuer`), a client the
+//! person registered there (`client_id`, with its `redirect_port`), and the `scopes` to ask
+//! for; only an `OAUTH` binding names them. Whether its integration is a remote one is the
+//! gateway's to check, since a binding is read apart from the integration it names.
 //!
 //! A binding is for one integration, one deployment, one exporter's
 //! destination or processes, never two, and never both, and is recorded so that neither can be
@@ -215,12 +231,17 @@ fn binding(name: &str, entry: &toml::Value) -> Result<Declared, Refusal> {
                 | "keyring"
                 | "environment"
                 | "account"
+                | "issuer"
+                | "client_id"
+                | "redirect_port"
+                | "scopes"
         )
     }) {
         return Err(refuse(
             "a binding names `integration`, `deployment`, `plugin` or `process`, \
              `destinations`, `reveal`, `inject`, `username`, `header`, `type`, `keyring`, \
-             `environment` and `account` only, never the material",
+             `environment`, `account`, `issuer`, `client_id`, `redirect_port` and `scopes` \
+             only, never the material",
         ));
     }
     let target = match (
@@ -267,13 +288,24 @@ fn binding(name: &str, entry: &toml::Value) -> Result<Declared, Refusal> {
     let credential_type = match entry.get("type").map(|v| v.as_str()) {
         None | Some(Some("API_KEY")) => CredentialType::ApiKey,
         Some(Some("SUBSCRIPTION")) => CredentialType::Subscription,
+        Some(Some("OAUTH")) => CredentialType::OAuth,
         _ => {
             return Err(refuse(
-                "`type` is \"API_KEY\" or \"SUBSCRIPTION\": an integration's OAuth is not \
-                 built",
+                "`type` is \"API_KEY\", \"SUBSCRIPTION\" or \"OAUTH\"",
             ));
         }
     };
+    if credential_type == CredentialType::OAuth {
+        return oauth_binding(name, target, entry);
+    }
+    if ["issuer", "client_id", "redirect_port", "scopes"]
+        .iter()
+        .any(|key| entry.contains_key(*key))
+    {
+        return Err(refuse(
+            "only an `OAUTH` binding names `issuer`, `client_id`, `redirect_port` or `scopes`",
+        ));
+    }
     if credential_type == CredentialType::Subscription {
         // A plan is a signed-in account's, used by the deployment it serves
         // and read from the account alone.
@@ -357,6 +389,69 @@ fn binding(name: &str, entry: &toml::Value) -> Result<Declared, Refusal> {
         destinations,
         reveal,
         injection,
+    })
+}
+
+/// An `OAUTH` binding: an integration's, read from the session the host
+/// keeps for it alone, naming what its sign-in asks.
+fn oauth_binding(
+    name: &str,
+    target: BindingTarget,
+    entry: &toml::Table,
+) -> Result<Declared, Refusal> {
+    let BindingTarget::Integration(integration) = &target else {
+        return Err(refuse("an `OAUTH` binding is for an MCP `integration`"));
+    };
+    if ["keyring", "environment", "account"]
+        .iter()
+        .any(|key| entry.contains_key(*key))
+    {
+        return Err(refuse(
+            "an `OAUTH` binding is read from the session its person signs in with `oath \
+             extension login`, never a `keyring` entry, an `environment` variable or an \
+             `account`",
+        ));
+    }
+    let text = |key: &str| -> Result<Option<String>, Refusal> {
+        match entry.get(key) {
+            None => Ok(None),
+            Some(toml::Value::String(value)) => Ok(Some(value.clone())),
+            Some(_) => Err(refuse(format!("`{key}` is a string"))),
+        }
+    };
+    let redirect_port = match entry.get("redirect_port") {
+        None => None,
+        Some(toml::Value::Integer(port)) => Some(
+            u16::try_from(*port).map_err(|_| refuse("`redirect_port` is a port, 1024 to 65535"))?,
+        ),
+        Some(_) => return Err(refuse("`redirect_port` is a port, 1024 to 65535")),
+    };
+    let client_id = text("client_id")?;
+    let scopes = match entry.get("scopes") {
+        None => Vec::new(),
+        Some(toml::Value::Array(items)) => items
+            .iter()
+            .map(|item| item.as_str().map(str::to_owned))
+            .collect::<Option<Vec<_>>>()
+            .ok_or_else(|| refuse("`scopes` is a list of scope names"))?,
+        Some(_) => return Err(refuse("`scopes` is a list of scope names")),
+    };
+    let source = CredentialSource::OAuthSession {
+        integration: integration.clone(),
+        issuer: text("issuer")?,
+        client_id,
+        redirect_port,
+        scopes,
+    };
+    source.validate().map_err(|e| refuse(e.to_string()))?;
+    Ok(Declared {
+        name: name.to_owned(),
+        target,
+        credential_type: CredentialType::OAuth,
+        storage_ref: vec![source],
+        destinations: Vec::new(),
+        reveal: false,
+        injection: None,
     })
 }
 
@@ -537,13 +632,60 @@ mod tests {
         assert!(!read(&top).unwrap_err().to_string().contains(&secret));
     }
 
-    // No integration's OAuth, and a binding names somewhere to read from.
+    // A binding names somewhere to read from; and, an `OAUTH` binding names no
+    // key's source.
     #[test]
     fn a_binding_without_a_source_or_of_another_type_is_refused() {
         let none = "schema_version = 1\n[credentials.github]\nintegration = \"github\"\n";
         assert_eq!(read(none).unwrap().refused.len(), 1);
         let oauth = format!("{FILE}type = \"OAUTH\"\n");
         assert_eq!(read(&oauth).unwrap().refused.len(), 1);
+        let other = format!("{FILE}type = \"PASSWORD\"\n");
+        assert_eq!(read(&other).unwrap().refused.len(), 1);
+    }
+
+    // An `OAUTH` binding is an integration's, read from its own session alone,
+    // naming what its sign-in asks; nothing else names those keys, and it names
+    // no key's source.
+    #[test]
+    fn an_oauth_binding_is_an_integrations_and_reads_its_own_session() {
+        let text = "schema_version = 1\n[credentials.tracker-oauth]\nintegration = \"tracker\"\n\
+                    type = \"OAUTH\"\nissuer = \"https://auth.example.com\"\nclient_id = \"mine\"\n\
+                    redirect_port = 8765\nscopes = [\"issues:read\", \"issues:write\"]\n";
+        let declared = read(text).unwrap();
+        assert!(declared.refused.is_empty(), "{:?}", declared.refused);
+        let binding = &declared.bindings[0];
+        assert_eq!(binding.credential_type, CredentialType::OAuth);
+        assert_eq!(binding.target, BindingTarget::Integration("tracker".into()));
+        assert_eq!(
+            binding.storage_ref,
+            [CredentialSource::OAuthSession {
+                integration: "tracker".into(),
+                issuer: Some("https://auth.example.com".into()),
+                client_id: Some("mine".into()),
+                redirect_port: Some(8765),
+                scopes: vec!["issues:read".into(), "issues:write".into()],
+            }]
+        );
+        let bare =
+            "schema_version = 1\n[credentials.t]\nintegration = \"tracker\"\ntype = \"OAUTH\"\n";
+        assert_eq!(read(bare).unwrap().bindings.len(), 1);
+        for refused in [
+            // A deployment's, or processes'.
+            "schema_version = 1\n[credentials.t]\ndeployment = \"gpt\"\ntype = \"OAUTH\"\n",
+            "schema_version = 1\n[credentials.t]\nprocess = true\nreveal = true\ntype = \"OAUTH\"\n",
+            // A key's source beside it.
+            "schema_version = 1\n[credentials.t]\nintegration = \"tracker\"\ntype = \"OAUTH\"\nenvironment = \"T\"\n",
+            // A sign-in's keys on a key's binding.
+            "schema_version = 1\n[credentials.t]\nintegration = \"tracker\"\nenvironment = \"T\"\nscopes = [\"a\"]\n",
+            // What could name no sign-in.
+            "schema_version = 1\n[credentials.t]\nintegration = \"tracker\"\ntype = \"OAUTH\"\nissuer = \"ftp://x\"\n",
+            "schema_version = 1\n[credentials.t]\nintegration = \"tracker\"\ntype = \"OAUTH\"\nredirect_port = 80\n",
+            "schema_version = 1\n[credentials.t]\nintegration = \"tracker\"\ntype = \"OAUTH\"\nredirect_port = 70000\n",
+            "schema_version = 1\n[credentials.t]\nintegration = \"tracker\"\ntype = \"OAUTH\"\nscopes = \"a\"\n",
+        ] {
+            assert_eq!(read(refused).unwrap().refused.len(), 1, "{refused}");
+        }
     }
 
     // An exporter's destination's binding names its plugin, is recorded in a

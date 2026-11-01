@@ -10,6 +10,7 @@ use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
 
 use oath_core::secret::Secret;
 use oath_extensions::http::{Chunks, HttpClient, HttpError, HttpReply};
+use oath_extensions::mcp::auth::KeySupply;
 use oath_extensions::mcp::http::HttpTransport;
 use oath_extensions::mcp::stdio::StdioTransport;
 use oath_extensions::mcp::{ContentItem, McpClient, McpError};
@@ -507,10 +508,10 @@ async fn a_session_over_http_carries_its_session_revision_and_credential() {
         http.clone(),
         Some((
             None,
-            Arc::new(move || {
+            Arc::new(KeySupply(move || {
                 counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 Ok(Secret::new(supplied.clone()))
-            }),
+            })),
         )),
     );
     let client = McpClient::connect(transport).await.unwrap();
@@ -622,7 +623,9 @@ async fn an_unresolvable_credential_sends_nothing() {
         http.clone(),
         Some((
             Some("x-api-key".into()),
-            Arc::new(|| Err(McpError::Credential("no material".into()))),
+            Arc::new(KeySupply(|| {
+                Err(McpError::Credential("no material".into()))
+            })),
         )),
     ))
     .await
@@ -697,4 +700,200 @@ async fn the_real_client_speaks_to_a_loopback_server_and_nowhere_else_in_the_cle
     .await
     .unwrap();
     assert_eq!(client.list_tools().await.unwrap().len(), 1);
+}
+
+/// A supply as an OAuth session is: it renews once when told its token was
+/// refused, and counts how often it was asked to.
+struct Renewing {
+    current: Mutex<String>,
+    renewals: std::sync::atomic::AtomicU32,
+    renewable: bool,
+}
+
+#[async_trait]
+impl oath_extensions::mcp::auth::CredentialSupply for Renewing {
+    async fn credential(&self) -> Result<Secret, McpError> {
+        Ok(Secret::new(self.current.lock().unwrap().clone()))
+    }
+
+    async fn refused(
+        &self,
+        sent: &Secret,
+        _challenge: &oath_extensions::mcp::auth::Challenge,
+    ) -> Result<(), McpError> {
+        self.renewals
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(sent.expose_to_send(), *self.current.lock().unwrap());
+        if !self.renewable {
+            return Err(McpError::Credential("cannot renew".into()));
+        }
+        *self.current.lock().unwrap() = "renewed".into();
+        Ok(())
+    }
+
+    fn refused_again(&self, challenge: oath_extensions::mcp::auth::Challenge) -> McpError {
+        McpError::Unauthorized(challenge)
+    }
+
+    fn more_scope(&self, challenge: oath_extensions::mcp::auth::Challenge) -> McpError {
+        McpError::Forbidden(challenge)
+    }
+}
+
+fn refusal(status: u16, challenge: &str) -> HttpReply {
+    HttpReply {
+        status,
+        headers: vec![("www-authenticate".into(), challenge.into())],
+        body: Box::new(Fixed(VecDeque::new())),
+    }
+}
+
+fn renewing(renewable: bool) -> Arc<Renewing> {
+    Arc::new(Renewing {
+        current: Mutex::new("first".into()),
+        renewals: std::sync::atomic::AtomicU32::new(0),
+        renewable,
+    })
+}
+
+// A 401 is read as the refusal it is, its challenge told to the supply, and the
+// request sent once more with the renewed token; the server refused before
+// acting, so this is not a blind retry.
+#[tokio::test]
+async fn a_401_is_renewed_once_and_the_request_sent_once_more() {
+    let http = Arc::new(ScriptedHttp {
+        sent: Mutex::default(),
+        script: Mutex::new(Box::new(|body, n| {
+            if n == 1 {
+                refusal(
+                    401,
+                    r#"Bearer error="invalid_token", resource_metadata="https://mcp.example.test/.well-known/oauth-protected-resource/mcp""#,
+                )
+            } else {
+                json_reply(&initialized(body, "2025-06-18"), &[])
+            }
+        })),
+    });
+    let supply = renewing(true);
+    let client = McpClient::connect(HttpTransport::new(
+        "https://mcp.example.test/mcp",
+        http.clone(),
+        Some((None, supply.clone())),
+    ))
+    .await
+    .unwrap();
+    drop(client);
+    let sent = http.sent.lock().unwrap().clone();
+    assert_eq!(sent[0].body["method"], "initialize");
+    assert_eq!(sent[1].body["method"], "initialize");
+    assert_eq!(header(&sent[0], "authorization"), Some("Bearer first"));
+    assert_eq!(header(&sent[1], "authorization"), Some("Bearer renewed"));
+    assert_eq!(supply.renewals.load(std::sync::atomic::Ordering::SeqCst), 1);
+}
+
+// A second 401, after a renewal, is never retried blindly: the request was sent
+// twice, and is a definite refusal, never `Interrupted`.
+#[tokio::test]
+async fn a_second_401_is_never_sent_a_third_time() {
+    let http = Arc::new(ScriptedHttp {
+        sent: Mutex::default(),
+        script: Mutex::new(Box::new(|_, _| {
+            refusal(401, r#"Bearer error="invalid_token", scope="issues:read""#)
+        })),
+    });
+    let supply = renewing(true);
+    let error = McpClient::connect(HttpTransport::new(
+        "https://mcp.example.test/mcp",
+        http.clone(),
+        Some((None, supply.clone())),
+    ))
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(&error, McpError::Unauthorized(c) if c.scope.as_deref() == Some("issues:read")),
+        "{error:?}"
+    );
+    assert_eq!(http.sent.lock().unwrap().len(), 2, "sent twice and no more");
+    assert_eq!(supply.renewals.load(std::sync::atomic::Ordering::SeqCst), 1);
+}
+
+// A renewal that cannot be made ends the request after one send; a key, which
+// nothing renews, likewise.
+#[tokio::test]
+async fn a_401_nothing_can_cure_is_sent_once() {
+    for supply in [
+        renewing(false) as Arc<dyn oath_extensions::mcp::auth::CredentialSupply>,
+        Arc::new(KeySupply(|| Ok(Secret::new("a-key".into())))),
+    ] {
+        let http = Arc::new(ScriptedHttp {
+            sent: Mutex::default(),
+            script: Mutex::new(Box::new(|_, _| refusal(401, "Bearer"))),
+        });
+        let error = McpClient::connect(HttpTransport::new(
+            "https://mcp.example.test/mcp",
+            http.clone(),
+            Some((None, supply)),
+        ))
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(error, McpError::Credential(_) | McpError::Unauthorized(_)),
+            "{error:?}"
+        );
+        assert_eq!(http.sent.lock().unwrap().len(), 1);
+    }
+}
+
+// A 403 naming insufficient_scope asks more consent of the person, through the
+// supply, and is never sent again by the host.
+#[tokio::test]
+async fn a_403_asking_more_scope_is_the_supplys_refusal() {
+    let http = Arc::new(ScriptedHttp {
+        sent: Mutex::default(),
+        script: Mutex::new(Box::new(|_, _| {
+            refusal(
+                403,
+                r#"Bearer error="insufficient_scope", scope="issues:write""#,
+            )
+        })),
+    });
+    let error = McpClient::connect(HttpTransport::new(
+        "https://mcp.example.test/mcp",
+        http.clone(),
+        Some((None, renewing(true))),
+    ))
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(&error, McpError::Forbidden(c) if c.scopes() == ["issues:write"]),
+        "{error:?}"
+    );
+    assert_eq!(http.sent.lock().unwrap().len(), 1);
+}
+
+// A server that asks for a sign-in of an integration with no credential says
+// so, its challenge read, rather than failing as a transport would.
+#[tokio::test]
+async fn a_401_to_an_integration_without_a_credential_is_typed() {
+    let http = Arc::new(ScriptedHttp {
+        sent: Mutex::default(),
+        script: Mutex::new(Box::new(|_, _| {
+            refusal(
+                401,
+                r#"Bearer resource_metadata="https://mcp.example.test/.well-known/oauth-protected-resource""#,
+            )
+        })),
+    });
+    let error = McpClient::connect(HttpTransport::new(
+        "https://mcp.example.test/mcp",
+        http.clone(),
+        None,
+    ))
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(&error, McpError::Unauthorized(c) if c.resource_metadata.is_some()),
+        "{error:?}"
+    );
+    assert_eq!(http.sent.lock().unwrap().len(), 1);
 }

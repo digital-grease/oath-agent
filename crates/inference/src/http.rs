@@ -22,6 +22,17 @@
 //! host named by its address is checked before connecting, since no resolver is
 //! asked.
 //!
+//! # Or only to public addresses, for a URL a remote server chose
+//!
+//! A request may instead be held to public addresses ([`Reach::Public`]):
+//! every address its host's name resolves to is judged by the domain's
+//! address classes (`oath_core::address`), the name refused when any is
+//! refused, and the connection made only to an address judged. A fetch the
+//! host makes of a URL a remote MCP server named, its protected resource or
+//! authorization server metadata, is so held, beside only the local classes
+//! the integration's own URL is. Plain HTTP is then allowed only to a loopback
+//! address, and only where loopback is among those classes.
+//!
 //! # Where it went
 //!
 //! A response carries the address its connection reached, which
@@ -61,6 +72,13 @@ pub enum Reach {
         /// Whether plain HTTP is permitted to such an address, beyond
         /// loopback: the deployment's `local_network` flag.
         plain_http: bool,
+    },
+    /// Only to a public address, or one of the local classes `also` names:
+    /// those the integration a person configured is itself. HTTPS, and plain
+    /// HTTP only to loopback where `also` names it.
+    Public {
+        /// The refused classes this request may still reach.
+        also: oath_core::address::ClassSet,
     },
 }
 
@@ -217,6 +235,30 @@ pub trait HttpTransport: Send + Sync + std::fmt::Debug {
         ))
     }
 
+    /// GET as [`Self::get`] does, reading at most `limit` bytes of the
+    /// body: a document the host bounds below [`MAX_RESPONSE_BYTES`], such
+    /// as a server's metadata. The default reads it whole and refuses it after,
+    /// for a transport that cannot stop early, as a test's.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::get`], and [`TransportError::Read`] for a body past
+    /// `limit`.
+    async fn get_limited(
+        &self,
+        url: &str,
+        headers: Vec<(HeaderName, HeaderValue)>,
+        timeout: Duration,
+        reach: Reach,
+        limit: usize,
+    ) -> Result<HttpResponse, TransportError> {
+        let response = self.get(url, headers, timeout, reach).await?;
+        if response.body.len() > limit {
+            return Err(too_large(limit));
+        }
+        Ok(response)
+    }
+
     /// POST as [`Self::post`] does, and return as soon as the response's
     /// head arrives, its body read as it comes. `timeout` bounds the head;
     /// the caller bounds the body.
@@ -245,6 +287,11 @@ pub trait HttpTransport: Send + Sync + std::fmt::Debug {
     }
 }
 
+/// What a body past a caller's bound is.
+fn too_large(limit: usize) -> TransportError {
+    TransportError::Read(format!("the response is larger than {limit} bytes"))
+}
+
 type Connector<R> =
     hyper_rustls::HttpsConnector<hyper_util::client::legacy::connect::HttpConnector<R>>;
 
@@ -257,6 +304,14 @@ pub struct HyperTransport {
     /// The same, its every name resolved only to addresses on this host's
     /// network ([`Reach::ThisNetwork`]).
     this_network: Client<ThisNetworkResolver>,
+    /// The same, its every name resolved only to public addresses and those
+    /// of the classes a [`Reach::Public`] names: one client for each set,
+    /// made when first needed.
+    public: std::sync::Arc<
+        std::sync::Mutex<
+            std::collections::HashMap<oath_core::address::ClassSet, Client<PublicResolver>>,
+        >,
+    >,
 }
 
 use hyper_util::client::legacy::connect::dns::{GaiResolver, Name};
@@ -294,6 +349,99 @@ impl tower_service::Service<Name> for ThisNetworkResolver {
                 .map_err(|outside| Box::new(outside) as Self::Error)
         })
     }
+}
+
+/// Why a name was not resolved for a request held to public addresses: it
+/// resolves to an address of a class the request may not reach.
+#[derive(Debug, thiserror::Error)]
+#[error("{0} resolves to {1}, an address this request may not reach")]
+struct AddressRefused(String, std::net::IpAddr);
+
+/// A resolver that refuses a name when any address it resolves to is of a
+/// refused class its set does not allow, and otherwise answers them all
+/// (judges a name).
+#[derive(Debug, Clone)]
+struct PublicResolver {
+    inner: GaiResolver,
+    also: oath_core::address::ClassSet,
+}
+
+impl tower_service::Service<Name> for PublicResolver {
+    type Response = std::vec::IntoIter<std::net::SocketAddr>;
+    type Error = Box<dyn std::error::Error + Send + Sync>;
+    type Future = std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<Self::Response, Self::Error>> + Send>,
+    >;
+
+    fn poll_ready(
+        &mut self,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Result<(), Self::Error>> {
+        self.inner.poll_ready(cx).map_err(Into::into)
+    }
+
+    fn call(&mut self, name: Name) -> Self::Future {
+        let resolving = self.inner.call(name.clone());
+        let also = self.also;
+        Box::pin(async move {
+            keep_allowed(name.as_str(), resolving.await?, also)
+                .map(Vec::into_iter)
+                .map_err(|refused| Box::new(refused) as Self::Error)
+        })
+    }
+}
+
+/// Of `addrs`, what `name` resolved to: all of them, canonical, when `also`
+/// allows every one; a refusal naming the first it does not. A name that
+/// resolves to nothing is refused too, as nothing judged can be connected
+/// to.
+fn keep_allowed(
+    name: &str,
+    addrs: impl Iterator<Item = std::net::SocketAddr>,
+    also: oath_core::address::ClassSet,
+) -> Result<Vec<std::net::SocketAddr>, AddressRefused> {
+    let mut kept = Vec::new();
+    for addr in addrs {
+        let ip = oath_core::address::canonical(addr.ip());
+        if !also.allows(ip) {
+            return Err(AddressRefused(name.to_owned(), ip));
+        }
+        kept.push(std::net::SocketAddr::new(ip, addr.port()));
+    }
+    if kept.is_empty() {
+        return Err(AddressRefused(
+            name.to_owned(),
+            std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED),
+        ));
+    }
+    Ok(kept)
+}
+
+/// The classes the host of `url` is in, of those a [`Reach::Public`] may
+/// lend: its literal address's, or every address its name resolves to. For
+/// an integration a person configured, whose metadata may then be fetched
+/// there too.
+///
+/// # Errors
+///
+/// Returns [`TransportError::Refused`] for a URL with no host, and
+/// [`TransportError::Connect`] when its name cannot be resolved.
+pub async fn classes_of(url: &str) -> Result<oath_core::address::ClassSet, TransportError> {
+    let uri: hyper::Uri = url
+        .parse()
+        .map_err(|e| TransportError::Refused(format!("not a URL: {e}")))?;
+    let host = uri
+        .host()
+        .ok_or_else(|| TransportError::Refused("the URL names no host".to_owned()))?;
+    let literal = host.trim_start_matches('[').trim_end_matches(']');
+    if let Ok(ip) = literal.parse::<std::net::IpAddr>() {
+        return Ok(oath_core::address::ClassSet::of([ip]));
+    }
+    let port = uri.port_u16().unwrap_or(443);
+    let addrs = tokio::net::lookup_host((literal, port))
+        .await
+        .map_err(|e| TransportError::Connect(format!("{literal} could not be resolved: {e}")))?;
+    Ok(oath_core::address::ClassSet::of(addrs.map(|a| a.ip())))
 }
 
 /// Of `addrs`, what `name` resolved to, those on this host's network; none
@@ -382,7 +530,42 @@ impl HyperTransport {
         Ok(Self {
             client: client(GaiResolver::new())?,
             this_network: client(ThisNetworkResolver(GaiResolver::new()))?,
+            public: std::sync::Arc::default(),
         })
+    }
+
+    /// The client held to public addresses and those of `also`.
+    fn public_client(
+        &self,
+        also: oath_core::address::ClassSet,
+    ) -> Result<Client<PublicResolver>, TransportError> {
+        let mut clients = self
+            .public
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(found) = clients.get(&also) {
+            return Ok(found.clone());
+        }
+        let made = client(PublicResolver {
+            inner: GaiResolver::new(),
+            also,
+        })?;
+        clients.insert(also, made.clone());
+        Ok(made)
+    }
+
+    /// Send `request` through the client `reach` names.
+    async fn send(
+        &self,
+        request: hyper::Request<Full<Bytes>>,
+        reach: Reach,
+    ) -> Result<hyper::Response<hyper::body::Incoming>, TransportError> {
+        let sent = match reach {
+            Reach::Anywhere => self.client.request(request).await,
+            Reach::ThisNetwork { .. } => self.this_network.request(request).await,
+            Reach::Public { also } => self.public_client(also)?.request(request).await,
+        };
+        sent.map_err(|e| connect_error(&e))
     }
 }
 
@@ -418,8 +601,10 @@ pub fn check_url(url: &str) -> Result<hyper::Uri, TransportError> {
 ///
 /// Returns [`TransportError::Refused`] for what `reach` does not permit.
 pub fn check_reach(url: &str, reach: Reach) -> Result<hyper::Uri, TransportError> {
-    let Reach::ThisNetwork { plain_http } = reach else {
-        return check_url(url);
+    let plain_http = match reach {
+        Reach::Anywhere => return check_url(url),
+        Reach::Public { also } => return check_public(url, also),
+        Reach::ThisNetwork { plain_http } => plain_http,
     };
     let uri: hyper::Uri = url
         .parse()
@@ -454,6 +639,52 @@ pub fn check_reach(url: &str, reach: Reach) -> Result<hyper::Uri, TransportError
     Ok(uri)
 }
 
+/// Refuse a URL a [`Reach::Public`] does not permit: anything but HTTPS,
+/// or plain HTTP to a loopback host where `also` names loopback; and a host
+/// named by an address `also` does not allow. A name is judged as it is
+/// resolved.
+///
+/// # Errors
+///
+/// Returns [`TransportError::Refused`] for what it does not permit.
+pub fn check_public(
+    url: &str,
+    also: oath_core::address::ClassSet,
+) -> Result<hyper::Uri, TransportError> {
+    use oath_core::address::RefusedClass;
+    let uri: hyper::Uri = url
+        .parse()
+        .map_err(|e| TransportError::Refused(format!("not a URL: {e}")))?;
+    let host = uri
+        .host()
+        .ok_or_else(|| TransportError::Refused("the URL names no host".to_owned()))?;
+    match uri.scheme_str() {
+        Some("https") => {}
+        Some("http") if is_loopback(host) && also.contains(RefusedClass::Loopback) => {}
+        Some("http") => {
+            return Err(TransportError::Refused(
+                "plain HTTP is allowed only to a loopback address, for an integration on this \
+                 machine"
+                    .to_owned(),
+            ));
+        }
+        _ => {
+            return Err(TransportError::Refused(
+                "only HTTPS is supported".to_owned(),
+            ));
+        }
+    }
+    let literal = host.trim_start_matches('[').trim_end_matches(']');
+    if let Ok(ip) = literal.parse::<std::net::IpAddr>()
+        && !also.allows(ip)
+    {
+        return Err(TransportError::Refused(format!(
+            "{ip} is an address this request may not reach"
+        )));
+    }
+    Ok(uri)
+}
+
 fn is_loopback(host: &str) -> bool {
     let host = host.trim_start_matches('[').trim_end_matches(']');
     host == "localhost"
@@ -472,8 +703,16 @@ impl HttpTransport for HyperTransport {
         timeout: Duration,
         reach: Reach,
     ) -> Result<HttpResponse, TransportError> {
-        self.whole(hyper::Method::POST, url, headers, body, timeout, reach)
-            .await
+        self.whole(
+            hyper::Method::POST,
+            url,
+            headers,
+            body,
+            timeout,
+            reach,
+            MAX_RESPONSE_BYTES,
+        )
+        .await
     }
 
     async fn get(
@@ -483,8 +722,36 @@ impl HttpTransport for HyperTransport {
         timeout: Duration,
         reach: Reach,
     ) -> Result<HttpResponse, TransportError> {
-        self.whole(hyper::Method::GET, url, headers, Vec::new(), timeout, reach)
-            .await
+        self.whole(
+            hyper::Method::GET,
+            url,
+            headers,
+            Vec::new(),
+            timeout,
+            reach,
+            MAX_RESPONSE_BYTES,
+        )
+        .await
+    }
+
+    async fn get_limited(
+        &self,
+        url: &str,
+        headers: Vec<(HeaderName, HeaderValue)>,
+        timeout: Duration,
+        reach: Reach,
+        limit: usize,
+    ) -> Result<HttpResponse, TransportError> {
+        self.whole(
+            hyper::Method::GET,
+            url,
+            headers,
+            Vec::new(),
+            timeout,
+            reach,
+            limit.min(MAX_RESPONSE_BYTES),
+        )
+        .await
     }
 
     async fn post_streaming(
@@ -504,7 +771,8 @@ impl HttpTransport for HyperTransport {
 
 impl HyperTransport {
     /// One request and its whole response, read within `timeout` and at
-    /// most [`MAX_RESPONSE_BYTES`].
+    /// most `limit` bytes.
+    #[allow(clippy::too_many_arguments)]
     async fn whole(
         &self,
         method: hyper::Method,
@@ -513,6 +781,7 @@ impl HyperTransport {
         body: Vec<u8>,
         timeout: Duration,
         reach: Reach,
+        limit: usize,
     ) -> Result<HttpResponse, TransportError> {
         let uri = check_reach(url, reach)?;
         let mut request = hyper::Request::builder().method(method).uri(uri);
@@ -524,11 +793,7 @@ impl HyperTransport {
             .map_err(|e| TransportError::Refused(e.to_string()))?;
 
         let exchange = async {
-            let sent = match reach {
-                Reach::Anywhere => self.client.request(request).await,
-                Reach::ThisNetwork { .. } => self.this_network.request(request).await,
-            };
-            let response = sent.map_err(|e| connect_error(&e))?;
+            let response = self.send(request, reach).await?;
             let peer = response
                 .extensions()
                 .get::<hyper_util::client::legacy::connect::HttpInfo>()
@@ -543,10 +808,16 @@ impl HyperTransport {
                         .map(|v| (n.as_str().to_owned(), v.to_owned()))
                 })
                 .collect();
-            let body = Limited::new(response.into_body(), MAX_RESPONSE_BYTES)
+            let body = Limited::new(response.into_body(), limit)
                 .collect()
                 .await
-                .map_err(|e| TransportError::Read(e.to_string()))?
+                .map_err(|e| {
+                    if e.is::<http_body_util::LengthLimitError>() {
+                        too_large(limit)
+                    } else {
+                        TransportError::Read(e.to_string())
+                    }
+                })?
                 .to_bytes()
                 .to_vec();
             Ok(HttpResponse {
@@ -576,11 +847,7 @@ impl HyperTransport {
         let request = request
             .body(Full::new(Bytes::from(body)))
             .map_err(|e| TransportError::Refused(e.to_string()))?;
-        let sent = match reach {
-            Reach::Anywhere => self.client.request(request).await,
-            Reach::ThisNetwork { .. } => self.this_network.request(request).await,
-        };
-        sent.map_err(|e| connect_error(&e))
+        self.send(request, reach).await
     }
 }
 
@@ -628,6 +895,9 @@ fn connect_error(error: &(dyn std::error::Error + 'static)) -> TransportError {
     while let Some(current) = source {
         if let Some(outside) = current.downcast_ref::<OutsideThisNetwork>() {
             return TransportError::OutsideThisNetwork(outside.to_string());
+        }
+        if let Some(refused) = current.downcast_ref::<AddressRefused>() {
+            return TransportError::Refused(refused.to_string());
         }
         source = current.source();
     }
@@ -919,6 +1189,70 @@ mod tests {
         ] {
             assert_eq!(place_of(ip.parse().unwrap()), place, "{ip}");
         }
+    }
+
+    // A URL a remote server chose reaches public addresses over HTTPS, and
+    // loopback over plain HTTP, private or link-local addresses only where the
+    // integration's own URL is there.
+    #[test]
+    fn a_public_reach_refuses_what_the_integration_is_not() {
+        use oath_core::address::ClassSet;
+        let none = ClassSet::NONE;
+        let loopback = ClassSet::of(["127.0.0.1".parse().unwrap()]);
+        assert!(check_public("https://auth.example.com/x", none).is_ok());
+        assert!(check_public("https://93.184.215.14/x", none).is_ok());
+        for refused in [
+            "http://auth.example.com/x",
+            "https://10.0.0.7/token",
+            "https://169.254.169.254/latest",
+            "https://[fd00:ec2::254]/",
+            "https://127.0.0.1/x",
+            "http://127.0.0.1:8080/x",
+            "ftp://auth.example.com",
+        ] {
+            assert!(check_public(refused, none).is_err(), "{refused}");
+        }
+        assert!(check_public("http://127.0.0.1:8080/x", loopback).is_ok());
+        assert!(check_public("http://localhost:8080/x", loopback).is_ok());
+        assert!(check_public("https://10.0.0.7/token", loopback).is_err());
+        assert!(check_public("http://10.0.0.7/token", loopback).is_err());
+    }
+
+    // Judges a name: refused when any address it resolves to is of a class the
+    // request may not reach, and otherwise connected only to the addresses
+    // judged.
+    #[test]
+    fn a_name_resolving_to_any_refused_address_is_refused() {
+        use oath_core::address::ClassSet;
+        let addr = |text: &str| -> std::net::SocketAddr { text.parse().unwrap() };
+        let kept = keep_allowed(
+            "auth.example.com",
+            [addr("93.184.215.14:443"), addr("[::ffff:8.8.8.8]:443")].into_iter(),
+            ClassSet::NONE,
+        )
+        .unwrap();
+        assert_eq!(
+            kept[1],
+            addr("8.8.8.8:443"),
+            "judged and connected canonical"
+        );
+        assert!(
+            keep_allowed(
+                "rebind.example.com",
+                [addr("93.184.215.14:443"), addr("10.0.0.1:443")].into_iter(),
+                ClassSet::NONE
+            )
+            .is_err()
+        );
+        assert!(keep_allowed("none.example.com", std::iter::empty(), ClassSet::NONE).is_err());
+        assert!(
+            keep_allowed(
+                "localhost",
+                [addr("127.0.0.1:80"), addr("[::1]:80")].into_iter(),
+                ClassSet::of(["127.0.0.1".parse().unwrap()])
+            )
+            .is_ok()
+        );
     }
 
     #[test]

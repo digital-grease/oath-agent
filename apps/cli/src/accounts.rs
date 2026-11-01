@@ -30,7 +30,7 @@ pub(crate) enum Store {
 }
 
 impl Store {
-    const fn place(self) -> TokenPlace {
+    pub(crate) const fn place(self) -> TokenPlace {
         match self {
             Self::Keyring => TokenPlace::Keyring,
             Self::File => TokenPlace::File,

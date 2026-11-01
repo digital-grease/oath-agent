@@ -50,6 +50,29 @@ pub enum McpError {
     /// The credential could not be used.
     #[error("the integration's credential could not be used: {0}")]
     Credential(String),
+    /// The server answered `401`: it serves no request without a credential
+    /// it accepts, and the one sent, if any, is not one nothing can renew.
+    /// Refused before acting.
+    #[error("the server refused the request without a credential it accepts (401){}", challenge_note(.0))]
+    Unauthorized(super::auth::Challenge),
+    /// The server answered `403`, asking more scope than the credential
+    /// carries. Refused before acting.
+    #[error("the server refused the request: it needs more scope than the credential carries (403){}", challenge_note(.0))]
+    Forbidden(super::auth::Challenge),
+    /// The server needs its person to sign in, or to consent to more,
+    /// before it serves the call: refused before acting, and never sent
+    /// again blindly.
+    #[error("{0}")]
+    SignInNeeded(Box<super::auth::SignInNeeded>),
+}
+
+/// What a challenge adds to a refusal's message: the scopes it asks.
+fn challenge_note(challenge: &super::auth::Challenge) -> String {
+    challenge
+        .scope
+        .as_deref()
+        .map(|scope| format!("; it asks for the scopes {scope}"))
+        .unwrap_or_default()
 }
 
 impl From<crate::http::HttpError> for McpError {

@@ -57,6 +57,7 @@ impl Scenario {
             // Configuration is read from where this test says, not from the
             // machine running it.
             .env("XDG_CONFIG_HOME", self.dir.path().join("config"))
+            .env("XDG_STATE_HOME", self.dir.path().join("state"))
             .env("XDG_RUNTIME_DIR", self.dir.path().join("run"))
             .args(arguments)
             .output()

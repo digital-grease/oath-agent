@@ -3297,6 +3297,19 @@ fn extension_entry(
             .collect(),
         session_id: record.session_id,
         url: listed.url,
+        sign_in: listed
+            .sign_in
+            .map(|state| oath_protocol::command::IntegrationSignInEntry {
+                signed_in: state.signed_in,
+                current: state.current,
+                issuer: state.issuer,
+                scopes: state.scopes,
+                access_expires_at: state.access_expires_at.and_then(|at| {
+                    oath_core::time::Timestamp::from_unix_nanos(i128::from(at) * 1_000_000_000)
+                        .ok()
+                        .map(|t| t.to_rfc3339())
+                }),
+            }),
         remote_agent: listed
             .remote_agent
             .map(|agent| oath_protocol::command::RemoteAgentEntry {

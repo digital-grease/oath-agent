@@ -176,6 +176,10 @@ pub struct RuntimeConfig {
     /// plan is served. `None` for a runtime given none: such a deployment then
     /// refuses the runtime, naming its account.
     pub accounts: Option<oath_execution::account::AccountStore>,
+    /// The person's MCP sessions, which an integration whose binding is
+    /// `OAUTH` is reached. `None` reads the host's own when such a binding is
+    /// first met.
+    pub mcp_sessions: Option<crate::mcp_sign_in::McpSessions>,
     /// Where a ChatGPT plan's accounts are renewed, and the one endpoint
     /// a plan deployment may name: OpenAI's, unless a test points it at a
     /// fake.
@@ -278,6 +282,7 @@ impl RuntimeConfig {
             state_dir: None,
             reserved_paths: Vec::new(),
             accounts: None,
+            mcp_sessions: None,
             plan_issuer: PlanIssuer::default(),
             egress_forwarder: None,
             egress_authority: None,
@@ -411,6 +416,19 @@ impl RuntimeConfig {
             "the host's state directory".to_owned(),
         ));
         self.accounts = Some(store);
+        self
+    }
+
+    /// Reach integrations whose binding is `OAUTH` with the sessions in
+    /// `sessions`, and keep every session out of the state directory that
+    /// holds them.
+    #[must_use]
+    pub fn with_mcp_sessions(mut self, sessions: crate::mcp_sign_in::McpSessions) -> Self {
+        self.reserved_paths.push((
+            sessions.store().state().root().to_owned(),
+            "the host's state directory".to_owned(),
+        ));
+        self.mcp_sessions = Some(sessions);
         self
     }
 

@@ -313,7 +313,7 @@ pub(crate) fn transport_error(error: TransportError) -> ProviderError {
 pub(crate) const fn reach(own: Reach, request: &InferenceRequest) -> Reach {
     match (request.this_network_only, own) {
         (false, own) | (true, own @ Reach::ThisNetwork { .. }) => own,
-        (true, Reach::Anywhere) => Reach::ThisNetwork { plain_http: false },
+        (true, Reach::Anywhere | Reach::Public { .. }) => Reach::ThisNetwork { plain_http: false },
     }
 }
 

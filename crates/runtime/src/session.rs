@@ -2967,14 +2967,20 @@ impl InProcessSessionRuntime {
                     None
                 }
             };
-            let gateway = Arc::new(crate::gateway::McpGateway::new(
-                Arc::clone(&db),
-                Arc::clone(&writer),
-                Arc::clone(&clock),
-                Arc::clone(&artifacts),
-                Arc::clone(&resolver),
-                http.clone(),
-            ));
+            // An integration whose binding is `OAUTH` is reached with the
+            // person's sessions, the gateway and the listing sharing them.
+            let sessions = crate::mcp_sign_in::slot(config.mcp_sessions.clone());
+            let gateway = Arc::new(
+                crate::gateway::McpGateway::new(
+                    Arc::clone(&db),
+                    Arc::clone(&writer),
+                    Arc::clone(&clock),
+                    Arc::clone(&artifacts),
+                    Arc::clone(&resolver),
+                    http.clone(),
+                )
+                .with_sessions(Arc::clone(&sessions)),
+            );
             let mut host = crate::extensions::ExtensionHost::unloaded(
                 Arc::clone(&db),
                 Arc::clone(&writer),
@@ -2982,6 +2988,7 @@ impl InProcessSessionRuntime {
                 config.extension_directories.clone(),
             )
             .with_gateway(gateway)
+            .with_mcp_sessions(sessions)
             .with_tool_policy(config.harness.tools);
             // A remote agent's card is read through the same client.
             if let Some(http) = http {

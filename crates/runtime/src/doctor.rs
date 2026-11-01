@@ -15,7 +15,10 @@
 //! - every folder's kernel environment not on this host as recorded, made
 //!   for another runtime (information), missing or altered (defects), and
 //!   every one a killed `oath python add` left half made, which is
-//!   information and the next start's work.
+//!   information and the next start's work;
+//! - every remote MCP server's session kept in the host's state directory
+//!   for an integration whose configuration is gone, which is information:
+//!   signing out is the person's.
 //!
 //! Nothing here writes, and no event is recorded.
 
@@ -49,6 +52,80 @@ pub fn examine(
     grants(db, now, findings)?;
     orphaned_sandboxes(findings);
     kernel_environments(db, artifacts, state_dir, findings)?;
+    if let Ok(state) = oath_execution::account::StateDirectory::host() {
+        mcp_sessions(db, &state, findings)?;
+    }
+    Ok(())
+}
+
+/// Every MCP session kept in `state` whose integration's configuration is
+/// gone: no integration recorded for its extension, the configuration file
+/// no longer where it was read, or a configuration that no longer names an
+/// active `OAUTH` binding of it. Its tokens are never read, and nothing is
+/// changed.
+///
+/// # Errors
+///
+/// Returns the store's error when the records cannot be read.
+pub fn mcp_sessions(
+    db: &Database,
+    state: &oath_execution::account::StateDirectory,
+    findings: &mut Findings,
+) -> RuntimeResult<()> {
+    use oath_execution::oauth_session::McpSessionRecord;
+    // The keyring is never asked: a record says where its tokens are, and
+    // doctor reads records alone.
+    let store = oath_execution::account::SignInStore::new(
+        state.clone(),
+        Arc::new(oath_execution::credential::SecretServiceKeyring::new()),
+        oath_execution::oauth_session::MCP_SESSIONS,
+    );
+    let records: Vec<McpSessionRecord> = match store.list() {
+        Ok(records) => records,
+        Err(error) => {
+            // The state directory is the person's, not the store's: one that
+            // cannot be read is said in the log, not a failure to look.
+            tracing::info!(%error, "the MCP sessions could not be read");
+            return Ok(());
+        }
+    };
+    let reader = db.reader()?;
+    for record in records {
+        let Ok(id) = record.extension_id.parse::<oath_core::ids::ExtensionId>() else {
+            continue;
+        };
+        let configured = oath_store::repository::extension::get(&reader, id)?
+            .filter(|extension| Path::new(&extension.location).exists())
+            .is_some()
+            && oath_store::repository::extension::get_integration(&reader, id)?
+                .and_then(|integration| integration.config.credential)
+                .map(|binding| oath_store::repository::credential::find(&reader, &binding))
+                .transpose()?
+                .flatten()
+                .is_some_and(|binding| {
+                    binding.status == oath_core::inference::CredentialStatus::Active
+                        && binding.credential_type == oath_core::inference::CredentialType::OAuth
+                        && binding.provider_or_integration == record.integration
+                });
+        if configured {
+            continue;
+        }
+        findings.push(Finding::new(
+            FindingKind::McpSessionOrphaned,
+            format!("MCP session of integration {} ({id})", record.integration),
+            format!(
+                "kept in {} for an integration whose configuration is gone; {}",
+                store.directory().display(),
+                if record.tokens.is_some() {
+                    "it is still signed in: revoke oath-agent's access at the server, then \
+                     remove its files to forget it"
+                } else {
+                    "it is signed out, and its files may be removed"
+                }
+            ),
+            None,
+        ));
+    }
     Ok(())
 }
 

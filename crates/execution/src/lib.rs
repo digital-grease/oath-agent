@@ -69,7 +69,9 @@
 //! * [`account`]: the account store, the host's per-machine state directory and
 //!   identity, a ChatGPT account's record, its tokens in the keyring or a
 //!   protected file and in no record, and the lock renewal, signing in and
-//!   signing out take.
+//!   signing out take, shared by every kind of sign-in;
+//! * [`oauth_session`]: a remote MCP server's session, one kind of that store,
+//!   its record under `oauth/` and its tokens under `mcp:<extension id>`.
 //!
 //! # What is still deliberately absent
 //!
@@ -98,6 +100,7 @@ pub mod egress;
 pub mod error;
 mod grant;
 pub mod isolation;
+pub mod oauth_session;
 pub mod package;
 pub mod policy;
 pub mod process_secrets;

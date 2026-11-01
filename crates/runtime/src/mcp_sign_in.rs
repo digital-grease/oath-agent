@@ -1,0 +1,1042 @@
+//! A person's sign-in to a remote MCP server, and the session the host
+//! keeps for it.
+//!
+//! This joins the shared OAuth client, `oath_inference::oauth` and its
+//! [`discovery`], to the place sessions
+//! are kept, `oath_execution::oauth_session`, through what every sign-in
+//! does alike, [`crate::sign_in`]:
+//!
+//! - [`sign_in`] discovers the server's authorization server, uses a
+//!   configured client or registers one (reusing a registration and its
+//!   port), shows the person what they are about to allow before a browser
+//!   opens, asks with PKCE and the server's resource indicator, and keeps
+//!   the session once every check holds;
+//! - [`McpSession`] is the session's token source: the access token read
+//!   at each request, renewed under the session's lock five minutes before
+//!   it expires or when the server refuses it, the resource indicator in
+//!   every token request, so two processes never spend one rotated refresh
+//!   token;
+//! - [`sign_out`] revokes the refresh token where the server offers
+//!   revocation and forgets the session here either way;
+//! - [`state`] says, for `oath extension list`, whether an integration is
+//!   signed in, its scopes and expiry, never a token.
+//!
+//! The access token is sent to the integration's URL alone, by the MCP
+//! gateway; the refresh token to the token and revocation endpoints alone;
+//! no token reaches a metadata document, the authorization endpoint, an
+//! event, a log or an error.
+
+use std::sync::Arc;
+
+use oath_core::ids::ExtensionId;
+use oath_core::inference::{CredentialBinding, CredentialSource, CredentialType};
+use oath_core::secret::Secret;
+use oath_core::time::Clock;
+use oath_execution::account::{SignInStore, StoreError, TokenPlace};
+use oath_execution::oauth_session::{
+    ClientMethod, MCP_SESSION_VERSION, MCP_SESSIONS, McpSessionRecord, McpSessionTokens,
+};
+use oath_extensions::mcp::auth::SignInReason;
+use oath_inference::http::{HttpTransport, Reach};
+use oath_inference::oauth::discovery::{self, Discovered, DiscoveryError, RegisteredMethod};
+use oath_inference::oauth::{
+    self, Attempt, AuthorizationRequest, AuthorizationServer, Callback, RefreshError, SignInError,
+    Standard,
+};
+
+use crate::sign_in::{self as shared, RENEW_BEFORE_SECONDS, ReadAgain, SIGN_IN_WAIT, unix_seconds};
+
+/// A fake protected resource and authorization server, for the command
+/// line's tests alone.
+#[cfg(feature = "test-issuer")]
+pub use oath_inference::oauth::testing;
+
+/// The path a browser comes back.
+pub const CALLBACK_PATH: &str = "/callback";
+
+/// The host's MCP sessions: where they are kept, how their servers are
+/// reached, and the clock their expiry is read by.
+#[derive(Clone)]
+pub struct McpSessions {
+    store: SignInStore,
+    transport: Arc<dyn HttpTransport>,
+    clock: Arc<dyn Clock>,
+}
+
+impl std::fmt::Debug for McpSessions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("McpSessions")
+            .field("store", &self.store)
+            .finish_non_exhaustive()
+    }
+}
+
+impl McpSessions {
+    /// Sessions kept in `state`, their tokens in `keyring` where kept
+    /// there, their servers reached over `transport`.
+    #[must_use]
+    pub fn new(
+        state: oath_execution::account::StateDirectory,
+        keyring: Arc<dyn oath_execution::account::AccountKeyring>,
+        transport: Arc<dyn HttpTransport>,
+        clock: Arc<dyn Clock>,
+    ) -> Self {
+        Self {
+            store: SignInStore::new(state, keyring, MCP_SESSIONS),
+            transport,
+            clock,
+        }
+    }
+
+    /// The host's own: its state directory, the Secret Service, its HTTPS
+    /// transport and the system clock.
+    ///
+    /// # Errors
+    ///
+    /// Says why: no state directory, or no certificate store.
+    pub fn host() -> Result<Self, String> {
+        let state = oath_execution::account::StateDirectory::host().map_err(|e| e.to_string())?;
+        let transport = oath_inference::http::HyperTransport::new().map_err(|e| e.to_string())?;
+        Ok(Self::new(
+            state,
+            Arc::new(oath_execution::credential::SecretServiceKeyring::new()),
+            Arc::new(transport),
+            Arc::new(oath_core::time::SystemClock),
+        ))
+    }
+
+    /// The shared store beneath them.
+    #[must_use]
+    pub const fn store(&self) -> &SignInStore {
+        &self.store
+    }
+
+    /// Every session record kept, valid or not, by extension.
+    ///
+    /// # Errors
+    ///
+    /// As [`SignInStore::list`].
+    pub fn records(&self) -> Result<Vec<McpSessionRecord>, StoreError> {
+        self.store.list()
+    }
+}
+
+/// The host's sessions, found when first needed and shared by every holder:
+/// the host's own unless a runtime was given its own, as a test's is. The
+/// state directory is read only when an integration's binding is `OAUTH`.
+pub type SessionsSlot = Arc<std::sync::OnceLock<Result<McpSessions, String>>>;
+
+/// A slot holding `sessions`, or the host's when first needed if `None`.
+#[must_use]
+pub fn slot(sessions: Option<McpSessions>) -> SessionsSlot {
+    let slot = SessionsSlot::default();
+    if let Some(sessions) = sessions {
+        let _ = slot.set(Ok(sessions));
+    }
+    slot
+}
+
+/// The sessions in `slot`.
+///
+/// # Errors
+///
+/// Says why the host's could not be had.
+pub fn sessions_of(slot: &SessionsSlot) -> Result<McpSessions, String> {
+    slot.get_or_init(McpSessions::host).clone()
+}
+
+/// What an integration's configuration says of its sign-in: its identity,
+/// its URL, and what its `OAUTH` binding names.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct McpTarget {
+    /// The integration's extension, which its session is kept under.
+    pub extension_id: ExtensionId,
+    /// Its configured name.
+    pub integration: String,
+    /// Its URL, as configured.
+    pub url: String,
+    /// The authorization server its binding names.
+    pub issuer: Option<String>,
+    /// The client its binding names.
+    pub client_id: Option<String>,
+    /// The port its binding names.
+    pub redirect_port: Option<u16>,
+    /// The scopes its binding names.
+    pub scopes: Vec<String>,
+}
+
+impl McpTarget {
+    /// The target of `integration` at `url`, the extension `extension_id`,
+    /// whose binding is `binding`: an `OAUTH` binding of that integration.
+    ///
+    /// # Errors
+    ///
+    /// Says why `binding` is not one.
+    pub fn of(
+        extension_id: ExtensionId,
+        integration: &str,
+        url: &str,
+        binding: &CredentialBinding,
+    ) -> Result<Self, String> {
+        if binding.credential_type != CredentialType::OAuth {
+            return Err(format!(
+                "integration {integration}'s credential binding {} is not an OAUTH binding; \
+                 only an OAUTH binding signs in",
+                binding.name
+            ));
+        }
+        let [
+            CredentialSource::OAuthSession {
+                integration: of,
+                issuer,
+                client_id,
+                redirect_port,
+                scopes,
+            },
+        ] = binding.storage_ref.as_slice()
+        else {
+            return Err(format!(
+                "credential binding {} names no OAuth session",
+                binding.name
+            ));
+        };
+        if of != integration || binding.provider_or_integration != integration {
+            return Err(format!(
+                "credential binding {} is not integration {integration}'s",
+                binding.name
+            ));
+        }
+        Ok(Self {
+            extension_id,
+            integration: integration.to_owned(),
+            url: url.to_owned(),
+            issuer: issuer.clone(),
+            client_id: client_id.clone(),
+            redirect_port: *redirect_port,
+            scopes: scopes.clone(),
+        })
+    }
+
+    fn name(&self) -> String {
+        self.extension_id.to_string()
+    }
+
+    /// The resource its tokens are for: its URL in canonical form.
+    ///
+    /// # Errors
+    ///
+    /// Says why its URL is not a resource's.
+    pub fn resource(&self) -> Result<String, String> {
+        discovery::canonical_resource(&self.url).map_err(|e| e.to_string())
+    }
+
+    fn sign_in_again(&self) -> String {
+        format!("sign in with `oath extension login {}`", self.integration)
+    }
+}
+
+/// What a person is shown before a browser opens.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Consent {
+    /// The integration.
+    pub integration: String,
+    /// Its URL: where the host will act as them.
+    pub url: String,
+    /// The authorization server they sign in at.
+    pub issuer: String,
+    /// The scopes asked for; none asks for the server's default.
+    pub scopes: Vec<String>,
+}
+
+impl Consent {
+    /// What a person is told, in a few lines.
+    #[must_use]
+    pub fn lines(&self) -> Vec<String> {
+        vec![
+            format!(
+                "Signing in to integration {} at {}.",
+                self.integration, self.url
+            ),
+            format!("You sign in at {}.", self.issuer),
+            if self.scopes.is_empty() {
+                "No scopes are asked for: the server grants its default.".to_owned()
+            } else {
+                format!("Asking for: {}.", self.scopes.join(" "))
+            },
+            "While it is signed in, oath-agent acts as you at that server whenever an agent's \
+             call to it is authorized."
+                .to_owned(),
+        ]
+    }
+}
+
+/// Why a sign-in did not complete. Never carries a token, a code or a
+/// client secret.
+#[derive(Debug, thiserror::Error)]
+pub enum McpSignInError {
+    /// The configuration cannot sign in.
+    #[error("{0}")]
+    Configuration(String),
+    /// Discovery or registration refused or failed.
+    #[error(transparent)]
+    Discovery(#[from] DiscoveryError),
+    /// A step of the protocol failed.
+    #[error(transparent)]
+    Protocol(#[from] SignInError),
+    /// The session could not be kept or read.
+    #[error(transparent)]
+    Store(#[from] StoreError),
+    /// The loopback listener failed.
+    #[error("the sign-in's listener failed: {0}")]
+    Listener(std::io::Error),
+    /// The configured client's port is taken.
+    #[error(
+        "port {0}, which the configured client's redirect names, is in use; free it and sign in again"
+    )]
+    PortTaken(u16),
+    /// No callback came in time.
+    #[error("no sign-in came back within {} minutes", SIGN_IN_WAIT.as_secs() / 60)]
+    TimedOut,
+}
+
+/// What a sign-in kept.
+#[derive(Debug, Clone)]
+pub struct McpSignedIn {
+    /// The session's record.
+    pub record: McpSessionRecord,
+    /// Whether this was the integration's first sign-in on this host.
+    pub first: bool,
+}
+
+/// What signing in asks beside the integration: where the tokens go, and,
+/// for a sign-in a server's challenge prompted, its `resource_metadata` and
+/// the scopes it asked for.
+#[derive(Debug, Clone)]
+pub struct SignInRequest {
+    /// Where the tokens go first; the file when the keyring cannot be used.
+    pub place: TokenPlace,
+    /// A `401`'s `resource_metadata`.
+    pub resource_metadata: Option<String>,
+    /// A challenge's scopes, asked for when the binding names none.
+    pub challenge_scopes: Vec<String>,
+}
+
+impl SignInRequest {
+    /// A sign-in no challenge prompted, its tokens going first to `place`.
+    #[must_use]
+    pub const fn at(place: TokenPlace) -> Self {
+        Self {
+            place,
+            resource_metadata: None,
+            challenge_scopes: Vec::new(),
+        }
+    }
+}
+
+/// The reach of the host's requests for an integration at `url`: public
+/// addresses, and the local classes its own URL is.
+async fn reach_for(url: &str) -> Result<Reach, String> {
+    let also = oath_inference::http::classes_of(url)
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(Reach::Public { also })
+}
+
+fn method_of(method: RegisteredMethod) -> ClientMethod {
+    match method {
+        RegisteredMethod::None => ClientMethod::None,
+        RegisteredMethod::SecretPost => ClientMethod::ClientSecretPost,
+        RegisteredMethod::SecretBasic => ClientMethod::ClientSecretBasic,
+    }
+}
+
+fn registered_method(method: ClientMethod) -> RegisteredMethod {
+    match method {
+        ClientMethod::None => RegisteredMethod::None,
+        ClientMethod::ClientSecretPost => RegisteredMethod::SecretPost,
+        ClientMethod::ClientSecretBasic => RegisteredMethod::SecretBasic,
+    }
+}
+
+/// The record's server, every request to it held to `reach`.
+fn server_of(record: &McpSessionRecord, reach: Reach) -> AuthorizationServer {
+    AuthorizationServer {
+        issuer: record.issuer.clone(),
+        authorization_endpoint: record.authorization_endpoint.clone(),
+        token_endpoint: record.token_endpoint.clone(),
+        revocation_endpoint: record.revocation_endpoint.clone(),
+        jwks_uri: record.jwks_uri.clone(),
+        reach,
+    }
+}
+
+/// How the sign-in's client is had.
+enum ClientPlan {
+    /// The person configured it.
+    Configured(String),
+    /// A registration kept from an earlier sign-in, at its port.
+    Reuse {
+        id: String,
+        method: RegisteredMethod,
+        secret: Option<Secret>,
+        port: u16,
+    },
+    /// To be registered.
+    Register,
+}
+
+/// Sign `target` in: discover its authorization server, have a client,
+/// show the person `present`'s consent, hand the authorization URL to
+/// `open`, wait for the browser to come back, and keep the session once
+/// every check holds.
+///
+/// # Errors
+///
+/// Returns [`McpSignInError`]; nothing is kept unless every step held.
+#[allow(clippy::too_many_lines)]
+pub async fn sign_in(
+    sessions: &McpSessions,
+    target: &McpTarget,
+    request: &SignInRequest,
+    present: &(dyn Fn(&Consent) + Send + Sync),
+    open: &(dyn Fn(&Secret) + Send + Sync),
+) -> Result<McpSignedIn, McpSignInError> {
+    let transport = sessions.transport.as_ref();
+    let reach = reach_for(&target.url)
+        .await
+        .map_err(McpSignInError::Configuration)?;
+    let Discovered {
+        resource,
+        protected,
+        server,
+    } = discovery::discover(
+        transport,
+        &target.url,
+        request.resource_metadata.as_deref(),
+        target.issuer.as_deref(),
+        reach,
+    )
+    .await?;
+    let name = target.name();
+    let previous: Option<McpSessionRecord> = sessions.store.read(&name)?;
+
+    // The client: the person's, else a registration kept for this server
+    // whose secret, if it needs one, is still kept, else a new one.
+    let plan = match (&target.client_id, &previous) {
+        (Some(id), _) => ClientPlan::Configured(id.clone()),
+        (None, Some(record))
+            if record.client_registered
+                && record.issuer == server.issuer
+                && record.resource == resource =>
+        {
+            let secret = match record.client_method {
+                ClientMethod::None => Some(None),
+                _ => sessions
+                    .store
+                    .read_tokens::<McpSessionRecord, McpSessionTokens>(record)
+                    .ok()
+                    .and_then(|t| t.client_secret)
+                    .map(Some),
+            };
+            match secret {
+                Some(secret) => ClientPlan::Reuse {
+                    id: record.client_id.clone(),
+                    method: registered_method(record.client_method),
+                    secret,
+                    port: record.redirect_port,
+                },
+                None => ClientPlan::Register,
+            }
+        }
+        _ => ClientPlan::Register,
+    };
+    let (listener, plan) = match plan {
+        ClientPlan::Configured(id) => {
+            let listener = match target.redirect_port {
+                Some(port) => tokio::net::TcpListener::bind(("127.0.0.1", port))
+                    .await
+                    .map_err(|_| McpSignInError::PortTaken(port))?,
+                None => shared::listen(None)
+                    .await
+                    .map_err(McpSignInError::Listener)?,
+            };
+            (listener, ClientPlan::Configured(id))
+        }
+        ClientPlan::Reuse {
+            id,
+            method,
+            secret,
+            port,
+        } => match tokio::net::TcpListener::bind(("127.0.0.1", port)).await {
+            Ok(listener) => (
+                listener,
+                ClientPlan::Reuse {
+                    id,
+                    method,
+                    secret,
+                    port,
+                },
+            ),
+            // The registration names its port exactly; another is a new
+            // registration.
+            Err(_) => (
+                shared::listen(target.redirect_port)
+                    .await
+                    .map_err(McpSignInError::Listener)?,
+                ClientPlan::Register,
+            ),
+        },
+        ClientPlan::Register => (
+            shared::listen(target.redirect_port)
+                .await
+                .map_err(McpSignInError::Listener)?,
+            ClientPlan::Register,
+        ),
+    };
+    let port = listener
+        .local_addr()
+        .map_err(McpSignInError::Listener)?
+        .port();
+    let attempt = Attempt::loopback(port, CALLBACK_PATH)?;
+    let (client_id, method, secret, registered) = match plan {
+        ClientPlan::Configured(id) => (id, RegisteredMethod::None, None, false),
+        ClientPlan::Reuse {
+            id, method, secret, ..
+        } => (id, method, secret, true),
+        ClientPlan::Register => {
+            let endpoint = server.registration_endpoint.as_deref().ok_or_else(|| {
+                McpSignInError::Configuration(format!(
+                    "the authorization server {} offers no registration; register a client \
+                     there and name it as `client_id` in the binding",
+                    server.issuer
+                ))
+            })?;
+            let made =
+                discovery::register(transport, endpoint, &attempt.redirect_uri, reach).await?;
+            (made.client_id, made.method, made.secret, true)
+        }
+    };
+    let client = discovery::client_of(&client_id, method, secret.as_ref());
+
+    // The person's choice first, then the server's narrowest statement
+    // (provisional).
+    let scopes = if !target.scopes.is_empty() {
+        target.scopes.clone()
+    } else if !request.challenge_scopes.is_empty() {
+        request.challenge_scopes.clone()
+    } else {
+        protected
+            .as_ref()
+            .map(|p| p.scopes_supported.clone())
+            .unwrap_or_default()
+    };
+    present(&Consent {
+        integration: target.integration.clone(),
+        url: resource.clone(),
+        issuer: server.issuer.clone(),
+        scopes: scopes.clone(),
+    });
+    let shared_server = server.server(reach);
+    let asked = AuthorizationRequest {
+        client_id: client_id.clone(),
+        scopes: scopes.clone(),
+        resource: Some(resource.clone()),
+        parameters: Vec::new(),
+    };
+    open(&attempt.authorization_url(&shared_server, &asked));
+    let callback = tokio::time::timeout(
+        SIGN_IN_WAIT,
+        shared::wait_for_callback(&listener, |target| Callback::read(target, CALLBACK_PATH)),
+    )
+    .await
+    .map_err(|_| McpSignInError::TimedOut)?
+    .map_err(McpSignInError::Listener)?;
+    drop(listener);
+    let code = attempt.accept(&callback)?;
+    let (tokens, _): (oauth::Tokens, Standard) = attempt
+        .exchange(transport, &shared_server, &client, &code, Some(&resource))
+        .await?;
+    // An ID token is checked only where `openid` was asked, against this
+    // attempt's nonce.
+    if let (Some(id_token), Some(nonce)) = (&tokens.id_token, attempt.nonce_for(&asked)) {
+        oauth::validate_id_token(
+            transport,
+            &shared_server,
+            id_token,
+            &client_id,
+            Some(nonce),
+            unix_seconds(sessions.clock.now()),
+        )
+        .await?;
+    }
+    let now = sessions.clock.now();
+    let mut record = McpSessionRecord {
+        schema_version: MCP_SESSION_VERSION,
+        extension_id: name.clone(),
+        integration: target.integration.clone(),
+        resource,
+        issuer: server.issuer.clone(),
+        authorization_endpoint: server.authorization_endpoint.clone(),
+        token_endpoint: server.token_endpoint.clone(),
+        revocation_endpoint: server.revocation_endpoint.clone(),
+        jwks_uri: server.jwks_uri.clone(),
+        client_id,
+        client_method: method_of(method),
+        client_registered: registered,
+        redirect_port: port,
+        // The scopes granted; the ones asked when the server names none
+        // (RFC 6749: it names them only when they differ).
+        scopes: if tokens.scopes.is_empty() {
+            scopes
+        } else {
+            tokens.scopes.clone()
+        },
+        access_expires_at: tokens.expires_in.map(|seconds| {
+            unix_seconds(now).saturating_add(i64::try_from(seconds).unwrap_or(i64::MAX))
+        }),
+        saved_at: now.to_rfc3339(),
+        tokens: None,
+    };
+    let kept = McpSessionTokens {
+        access: tokens.access,
+        refresh: tokens.refresh,
+        id_token: tokens.id_token,
+        client_secret: secret,
+    };
+    // Under the session's lock, so no renewal in another process writes over
+    // this sign-in; what it replaces read again once it is held.
+    let lock = shared::hold(&sessions.store, &name).await?;
+    let current: Option<McpSessionRecord> = sessions.store.read(&name)?;
+    let replaced = match &current {
+        Some(old) if old.tokens.is_some() => sessions
+            .store
+            .read_tokens::<McpSessionRecord, McpSessionTokens>(old)
+            .ok()
+            .map(|t| (old.clone(), t)),
+        _ => None,
+    };
+    {
+        use oath_execution::account::SignInTokens as _;
+        sessions
+            .store
+            .save_anywhere(&mut record, &kept.to_secret(), request.place)?;
+    }
+    drop(lock);
+    // The session this sign-in replaced is ended where its server offers
+    // revocation, so no live refresh token is left behind it.
+    if let Some((old, old_tokens)) = replaced {
+        revoke_refresh(sessions, &old, &old_tokens).await;
+    }
+    Ok(McpSignedIn {
+        record,
+        first: previous.is_none(),
+    })
+}
+
+/// Revoke `tokens`' refresh token at `record`'s server, where it offers
+/// revocation. The access token is never sent there: it goes to its
+/// integration's URL alone. Whether the server was told.
+async fn revoke_refresh(
+    sessions: &McpSessions,
+    record: &McpSessionRecord,
+    tokens: &McpSessionTokens,
+) -> bool {
+    let Some(refresh) = &tokens.refresh else {
+        return false;
+    };
+    if record.revocation_endpoint.is_none() {
+        return false;
+    }
+    let Ok(reach) = reach_for(&record.resource).await else {
+        return false;
+    };
+    let client = discovery::client_of(
+        &record.client_id,
+        registered_method(record.client_method),
+        tokens.client_secret.as_ref(),
+    );
+    oauth::revoke(
+        sessions.transport.as_ref(),
+        &server_of(record, reach),
+        &client,
+        refresh,
+        "refresh_token",
+    )
+    .await
+    .is_ok()
+}
+
+/// What signing out did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum McpSignedOut {
+    /// The server revoked the session, and it was forgotten here.
+    Revoked,
+    /// It was forgotten here, and the server offers no revocation or could
+    /// not be told: the person revokes the app at the server.
+    ForgottenOnly,
+    /// It had no session to end.
+    AlreadySignedOut,
+}
+
+/// Sign `target` out: under its lock, revoke its refresh token where its
+/// server offers revocation, then forget its tokens here, keeping a public
+/// client's registration.
+///
+/// # Errors
+///
+/// Returns [`StoreError::Unknown`] for an integration never signed in, and
+/// [`StoreError`] when its tokens cannot be removed.
+pub async fn sign_out(
+    sessions: &McpSessions,
+    target: &McpTarget,
+) -> Result<McpSignedOut, StoreError> {
+    let out = shared::sign_out(
+        &sessions.store,
+        &target.name(),
+        |record: McpSessionRecord, tokens: McpSessionTokens| async move {
+            revoke_refresh(sessions, &record, &tokens).await
+        },
+    )
+    .await?;
+    Ok(match out {
+        shared::SignedOut::Revoked => McpSignedOut::Revoked,
+        shared::SignedOut::ForgottenOnly => McpSignedOut::ForgottenOnly,
+        shared::SignedOut::AlreadySignedOut => McpSignedOut::AlreadySignedOut,
+    })
+}
+
+/// An integration's sign-in, as a person is shown it: never a token.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionState {
+    /// Whether a session is kept and its tokens with it.
+    pub signed_in: bool,
+    /// Whether what is kept is for the integration's URL, issuer and client
+    /// as configured now; one that is not is not used.
+    pub current: bool,
+    /// The authorization server it was signed in at.
+    pub issuer: Option<String>,
+    /// The scopes granted.
+    pub scopes: Vec<String>,
+    /// When its access expires, in Unix seconds.
+    pub access_expires_at: Option<i64>,
+    /// Where its tokens are.
+    pub place: Option<TokenPlace>,
+}
+
+/// `target`'s sign-in, as a person is shown it.
+///
+/// # Errors
+///
+/// As [`SignInStore::read`].
+pub fn state(sessions: &McpSessions, target: &McpTarget) -> Result<SessionState, StoreError> {
+    let Some(record) = sessions.store.read::<McpSessionRecord>(&target.name())? else {
+        return Ok(SessionState {
+            signed_in: false,
+            current: false,
+            issuer: None,
+            scopes: Vec::new(),
+            access_expires_at: None,
+            place: None,
+        });
+    };
+    let current = target.resource().is_ok_and(|resource| {
+        record.matches(
+            &resource,
+            target.issuer.as_deref(),
+            target.client_id.as_deref(),
+        )
+    });
+    Ok(SessionState {
+        signed_in: record.tokens.is_some(),
+        current,
+        issuer: Some(record.issuer),
+        scopes: record.scopes,
+        access_expires_at: record.access_expires_at,
+        place: record.tokens,
+    })
+}
+
+/// Why a session's access could not be had.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AccessError {
+    /// Its person must sign in, or sign in again.
+    NeedsSignIn {
+        /// Why.
+        reason: SignInReason,
+        /// What they are told, naming no material.
+        detail: String,
+    },
+    /// It could not be renewed now; the session is kept.
+    Unavailable(String),
+}
+
+/// One integration's session, as its calls use it: the access token read
+/// at each request and renewed as it is used.
+#[derive(Clone)]
+pub struct McpSession {
+    sessions: McpSessions,
+    target: McpTarget,
+}
+
+impl std::fmt::Debug for McpSession {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("McpSession")
+            .field("integration", &self.target.integration)
+            .finish_non_exhaustive()
+    }
+}
+
+impl McpSession {
+    /// `target`'s session in `sessions`.
+    #[must_use]
+    pub const fn new(sessions: McpSessions, target: McpTarget) -> Self {
+        Self { sessions, target }
+    }
+
+    /// The integration it is for.
+    #[must_use]
+    pub const fn target(&self) -> &McpTarget {
+        &self.target
+    }
+
+    fn now(&self) -> i64 {
+        unix_seconds(self.sessions.clock.now())
+    }
+
+    /// Whether access expiring at `expires_at` is due for renewal: within
+    /// [`RENEW_BEFORE_SECONDS`] of it. An expiry the server never gave is
+    /// renewed only when the server refuses the token, never at each use.
+    fn due(&self, expires_at: Option<i64>) -> bool {
+        expires_at.is_some_and(|at| at - self.now() <= RENEW_BEFORE_SECONDS)
+    }
+
+    fn needs(&self, reason: SignInReason, why: &str) -> AccessError {
+        AccessError::NeedsSignIn {
+            reason,
+            detail: format!("{why}; {}", self.target.sign_in_again()),
+        }
+    }
+
+    fn store_error(&self, error: StoreError) -> AccessError {
+        match error {
+            StoreError::Unknown(_) | StoreError::SignedOut(_) => {
+                self.needs(SignInReason::NotSignedIn, "it is not signed in")
+            }
+            StoreError::Busy(_) => AccessError::Unavailable(error.to_string()),
+            // A file that is not the person's alone, or cannot be read, is
+            // not retried into: the person is told.
+            other => self.needs(SignInReason::NotSignedIn, &other.to_string()),
+        }
+    }
+
+    /// Its record, checked to be for the integration as configured now.
+    async fn read(&self) -> Result<(McpSessionRecord, McpSessionTokens), AccessError> {
+        let (record, tokens) = shared::read::<McpSessionRecord, McpSessionTokens>(
+            &self.sessions.store,
+            &self.target.name(),
+        )
+        .await
+        .map_err(|e| self.store_error(e))?;
+        self.check(&record)?;
+        Ok((record, tokens))
+    }
+
+    /// A record whose URL, issuer or configured client no longer matches
+    /// the integration's configuration is not used.
+    fn check(&self, record: &McpSessionRecord) -> Result<(), AccessError> {
+        let resource = self
+            .target
+            .resource()
+            .map_err(|why| self.needs(SignInReason::Stale, &why))?;
+        if !record.matches(
+            &resource,
+            self.target.issuer.as_deref(),
+            self.target.client_id.as_deref(),
+        ) {
+            return Err(self.needs(
+                SignInReason::Stale,
+                "the session kept was signed in for another URL, issuer or client than the \
+                 integration's configuration names now, so it is not used",
+            ));
+        }
+        Ok(())
+    }
+
+    /// The access token for one request, renewed first when it is due.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AccessError`] when there is none to send.
+    pub async fn access(&self) -> Result<Secret, AccessError> {
+        Ok(self.access_granted().await?.0)
+    }
+
+    /// The access token for one request, as [`McpSession::access`] has it,
+    /// and the scopes the session was granted.
+    ///
+    /// # Errors
+    ///
+    /// As [`McpSession::access`].
+    pub async fn access_granted(&self) -> Result<(Secret, Vec<String>), AccessError> {
+        let (record, tokens) = self.read().await?;
+        if self.due(record.access_expires_at) {
+            return self.renew().await;
+        }
+        Ok((tokens.access, record.scopes))
+    }
+
+    /// The server refused `refused`: mark it expired under the lock, unless
+    /// another call or process already replaced it, and renew.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AccessError`] when no renewed token can be had.
+    pub async fn refused(&self, refused: &Secret) -> Result<(Secret, Vec<String>), AccessError> {
+        shared::mark_refused::<McpSessionRecord, McpSessionTokens>(
+            &self.sessions.store,
+            &self.target.name(),
+            Secret::new(refused.expose_to_send().to_owned()),
+            self.now(),
+        )
+        .await
+        .map_err(|e| self.store_error(e))?;
+        let (record, tokens) = self.read().await?;
+        if tokens.access.expose_to_send() != refused.expose_to_send()
+            && !self.due(record.access_expires_at)
+        {
+            // Another call or process renewed it meanwhile.
+            return Ok((tokens.access, record.scopes));
+        }
+        self.renew().await
+    }
+
+    /// Renew under the session's lock, reading it again once the lock is
+    /// held, so a second process finds the first's renewal rather than
+    /// spending a rotated refresh token.
+    async fn renew(&self) -> Result<(Secret, Vec<String>), AccessError> {
+        let name = self.target.name();
+        let (lock, mut record, tokens) = match shared::read_again_under_lock::<
+            McpSessionRecord,
+            McpSessionTokens,
+        >(&self.sessions.store, &name, |record| {
+            self.due(record.access_expires_at)
+        })
+        .await
+        .map_err(|e| self.store_error(e))?
+        {
+            ReadAgain::Current(tokens) => {
+                let (record, _) = self.read().await?;
+                return Ok((tokens.access, record.scopes));
+            }
+            ReadAgain::Due {
+                record,
+                tokens,
+                lock,
+            } => (lock, record, tokens),
+        };
+        self.check(&record)?;
+        let unexpired = record.access_expires_at.is_some_and(|at| at > self.now());
+        let Some(refresh) = &tokens.refresh else {
+            // A session given no refresh token ends with its access token.
+            return Err(self.needs(
+                SignInReason::RenewalFailed,
+                "its access ended and the server gave no refresh token to renew it",
+            ));
+        };
+        let reach = reach_for(&record.resource)
+            .await
+            .map_err(AccessError::Unavailable)?;
+        let client = discovery::client_of(
+            &record.client_id,
+            registered_method(record.client_method),
+            tokens.client_secret.as_ref(),
+        );
+        let renewed = match oauth::refresh::<Standard>(
+            self.sessions.transport.as_ref(),
+            &server_of(&record, reach),
+            &client,
+            refresh,
+            Some(&record.resource),
+            &[],
+        )
+        .await
+        {
+            Ok((renewed, _)) => renewed,
+            Err(RefreshError::Unavailable(why)) => {
+                // The session is kept; a token not yet expired still serves.
+                if unexpired {
+                    return Ok((tokens.access, record.scopes));
+                }
+                return Err(AccessError::Unavailable(format!(
+                    "the session of integration {} could not be renewed now: {why}",
+                    self.target.integration
+                )));
+            }
+            Err(ended) => {
+                // Spent, refused, or a client the server no longer knows:
+                // forgotten here, so nothing tries it again.
+                let _ = self.sessions.store.sign_out::<McpSessionRecord>(&name);
+                return Err(self.needs(
+                    SignInReason::RenewalFailed,
+                    &format!("its session could not be renewed ({ended})"),
+                ));
+            }
+        };
+        let now = self.sessions.clock.now();
+        record.access_expires_at = renewed.expires_in.map(|seconds| {
+            unix_seconds(now).saturating_add(i64::try_from(seconds).unwrap_or(i64::MAX))
+        });
+        if !renewed.scopes.is_empty() {
+            record.scopes.clone_from(&renewed.scopes);
+        }
+        record.saved_at = now.to_rfc3339();
+        let access = Secret::new(renewed.access.expose_to_send().to_owned());
+        let scopes = record.scopes.clone();
+        let next = McpSessionTokens {
+            access: renewed.access,
+            // A rotated refresh token replaces the old; one not rotated is
+            // kept, the old still the one the server holds.
+            refresh: renewed.refresh.or(tokens.refresh),
+            id_token: tokens.id_token,
+            client_secret: tokens.client_secret,
+        };
+        let store = self.sessions.store.clone();
+        tokio::task::spawn_blocking(move || {
+            use oath_execution::account::SignInTokens as _;
+            store.save(&record, &next.to_secret())
+        })
+        .await
+        .map_err(|e| AccessError::Unavailable(e.to_string()))?
+        .map_err(|e| self.store_error(e))?;
+        drop(lock);
+        Ok((access, scopes))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // The person is shown the integration, its URL, the issuer and the scopes,
+    // and told the host acts as them there, before a browser opens.
+    #[test]
+    fn the_consent_shown_names_the_server_the_issuer_and_the_scopes() {
+        let lines = Consent {
+            integration: "tracker".into(),
+            url: "https://mcp.example.com/mcp".into(),
+            issuer: "https://auth.example.com".into(),
+            scopes: vec!["issues:read".into()],
+        }
+        .lines()
+        .join("\n");
+        for part in [
+            "tracker",
+            "https://mcp.example.com/mcp",
+            "https://auth.example.com",
+            "issues:read",
+            "acts as you",
+        ] {
+            assert!(lines.contains(part), "{lines}");
+        }
+    }
+}

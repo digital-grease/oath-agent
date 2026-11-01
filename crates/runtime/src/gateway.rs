@@ -18,9 +18,13 @@
 //! A remote server's credential is resolved at each request, and
 //! only while the `IntegrationSession` holds `secrets.use` for it, which the
 //! gateway mints for the session from the binding the integration's
-//! configuration names. No model ever holds or sees it. An editor's remote
-//! server's headers are held here for its session, never recorded, and sent as
-//! given at each request under the same `secrets.use`.
+//! configuration names. No model ever holds or sees it. A binding of `type =
+//! "OAUTH"` is read from the session its person signed in, its access token
+//! renewed as it is used and sent to the integration's URL alone; a `401` is
+//! told to the session, which renews once, and a second, or a renewal that
+//! cannot be made, fails the call definitively as needing a sign-in. An
+//! editor's remote server's headers are held here for its session, never
+//! recorded, and sent as given at each request under the same `secrets.use`.
 //!
 //! A call's result is external evidence: its text items joined, its structured
 //! content kept as JSON, and its images, audio and embedded binary resources
@@ -219,6 +223,10 @@ pub struct McpGateway {
     /// An editor's servers' headers, by session and server, held in this
     /// process alone and never stored.
     held: HeldHeaders,
+    /// The person's MCP sessions, for an integration whose binding is
+    /// `OAUTH`: the host's, found when first needed, unless the runtime was
+    /// given its own.
+    sessions: crate::mcp_sign_in::SessionsSlot,
 }
 
 /// An editor's servers' headers, shared with each request's supplier.
@@ -349,7 +357,16 @@ impl McpGateway {
             slots: std::sync::Mutex::default(),
             seats: Arc::default(),
             held: Arc::default(),
+            sessions: crate::mcp_sign_in::slot(None),
         }
+    }
+
+    /// The same gateway, reading an `OAUTH` binding's session from
+    /// `sessions`.
+    #[must_use]
+    pub fn with_sessions(mut self, sessions: crate::mcp_sign_in::SessionsSlot) -> Self {
+        self.sessions = sessions;
+        self
     }
 
     /// Hold `headers` for `session_id`'s editor server `extension_id`,
@@ -840,34 +857,76 @@ impl McpGateway {
                     integration_id: extension.id,
                     session_id,
                 };
-                self.grant_secrets_use(
-                    subject,
-                    principal_id,
-                    extension.id,
-                    "the integration's configuration names this credential binding",
-                )?;
-                let db = Arc::clone(&self.db);
-                let resolver = Arc::clone(&self.resolver);
-                let binding = binding.clone();
-                let integration = name.to_owned();
-                let integration_id = extension.id;
-                let supplier: oath_extensions::mcp::http::CredentialSupplier =
-                    Arc::new(move || {
-                        if !holds_secrets_use(&db, subject, integration_id) {
-                            return Err(McpError::Credential(
-                                "the session no longer holds secrets.use for this integration"
-                                    .into(),
-                            ));
-                        }
-                        oath_execution::credential::resolve_stored(
-                            &db,
-                            resolver.as_ref(),
-                            &binding,
-                            &integration,
-                        )
-                        .map_err(|e| McpError::Credential(e.to_string()))
-                    });
-                Some((config.header.clone(), supplier))
+                let stored = oath_store::repository::credential::find(&self.db.reader()?, binding)?
+                    .filter(|b| b.status == oath_core::inference::CredentialStatus::Active);
+                let oauth = stored
+                    .as_ref()
+                    .filter(|b| b.credential_type == oath_core::inference::CredentialType::OAuth);
+                if let Some(oauth) = oauth {
+                    // An OAuth session's token goes in `Authorization` as a
+                    // bearer token, as the specification requires.
+                    if config
+                        .header
+                        .as_deref()
+                        .is_some_and(|h| !h.eq_ignore_ascii_case("authorization"))
+                    {
+                        return Err(RuntimeError::Configuration(format!(
+                            "integration {name}'s OAUTH binding is sent in `Authorization` alone"
+                        )));
+                    }
+                    let target = crate::mcp_sign_in::McpTarget::of(extension.id, name, &url, oauth)
+                        .map_err(RuntimeError::Configuration)?;
+                    let sessions =
+                        crate::mcp_sign_in::sessions_of(&self.sessions).map_err(|why| {
+                            RuntimeError::Configuration(format!(
+                                "integration {name}'s session cannot be read: {why}"
+                            ))
+                        })?;
+                    self.grant_secrets_use(
+                        subject,
+                        principal_id,
+                        extension.id,
+                        "the integration's configuration names this credential binding",
+                    )?;
+                    let supply: oath_extensions::mcp::auth::CredentialSupplier =
+                        Arc::new(OAuthSupply {
+                            session: crate::mcp_sign_in::McpSession::new(sessions, target),
+                            db: Arc::clone(&self.db),
+                            subject,
+                            integration_id: extension.id,
+                            granted: std::sync::Mutex::default(),
+                        });
+                    Some((None, supply))
+                } else {
+                    self.grant_secrets_use(
+                        subject,
+                        principal_id,
+                        extension.id,
+                        "the integration's configuration names this credential binding",
+                    )?;
+                    let db = Arc::clone(&self.db);
+                    let resolver = Arc::clone(&self.resolver);
+                    let binding = binding.clone();
+                    let integration = name.to_owned();
+                    let integration_id = extension.id;
+                    let supply: oath_extensions::mcp::auth::CredentialSupplier =
+                        Arc::new(oath_extensions::mcp::auth::KeySupply(move || {
+                            if !holds_secrets_use(&db, subject, integration_id) {
+                                return Err(McpError::Credential(
+                                    "the session no longer holds secrets.use for this integration"
+                                        .into(),
+                                ));
+                            }
+                            oath_execution::credential::resolve_stored(
+                                &db,
+                                resolver.as_ref(),
+                                &binding,
+                                &integration,
+                            )
+                            .map_err(|e| McpError::Credential(e.to_string()))
+                        }));
+                    Some((config.header.clone(), supply))
+                }
             }
         };
         Ok(Arc::new(HttpTransport::new(url, http, credential)))
@@ -1254,6 +1313,132 @@ async fn stop(entry: Entry) {
     if let Some(local) = entry.local {
         local.control.stop();
         local.control.ended().await;
+    }
+}
+
+/// An integration's OAuth session as its transport's credential supply:
+/// read only while the `IntegrationSession` holds `secrets.use`, renewed
+/// once when the server refuses it, and a refusal nothing cures surfaced as
+/// needing a sign-in. The design holds such a call; until then it fails
+/// definitively.
+struct OAuthSupply {
+    session: crate::mcp_sign_in::McpSession,
+    db: Arc<Database>,
+    subject: GrantSubject,
+    integration_id: ExtensionId,
+    /// The scopes the session was last read with, for a `403`'s new
+    /// consent.
+    granted: std::sync::Mutex<Vec<String>>,
+}
+
+impl OAuthSupply {
+    fn held(&self) -> Result<(), McpError> {
+        if holds_secrets_use(&self.db, self.subject, self.integration_id) {
+            Ok(())
+        } else {
+            Err(McpError::Credential(
+                "the session no longer holds secrets.use for this integration".into(),
+            ))
+        }
+    }
+
+    fn keep(&self, granted: Vec<String>) {
+        *self
+            .granted
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = granted;
+    }
+
+    fn needed(
+        &self,
+        reason: oath_extensions::mcp::auth::SignInReason,
+        detail: String,
+        scopes: Vec<String>,
+        challenge: oath_extensions::mcp::auth::Challenge,
+    ) -> McpError {
+        McpError::SignInNeeded(Box::new(oath_extensions::mcp::auth::SignInNeeded {
+            integration: self.session.target().integration.clone(),
+            reason,
+            scopes,
+            challenge,
+            detail,
+        }))
+    }
+
+    fn access_error(&self, error: crate::mcp_sign_in::AccessError) -> McpError {
+        match error {
+            crate::mcp_sign_in::AccessError::NeedsSignIn { reason, detail } => self.needed(
+                reason,
+                detail,
+                Vec::new(),
+                oath_extensions::mcp::auth::Challenge::default(),
+            ),
+            crate::mcp_sign_in::AccessError::Unavailable(why) => McpError::Credential(why),
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl oath_extensions::mcp::auth::CredentialSupply for OAuthSupply {
+    async fn credential(&self) -> Result<Secret, McpError> {
+        self.held()?;
+        let (token, granted) = self
+            .session
+            .access_granted()
+            .await
+            .map_err(|e| self.access_error(e))?;
+        self.keep(granted);
+        Ok(token)
+    }
+
+    async fn refused(
+        &self,
+        sent: &Secret,
+        _challenge: &oath_extensions::mcp::auth::Challenge,
+    ) -> Result<(), McpError> {
+        self.held()?;
+        let (_, granted) = self
+            .session
+            .refused(sent)
+            .await
+            .map_err(|e| self.access_error(e))?;
+        self.keep(granted);
+        Ok(())
+    }
+
+    fn refused_again(&self, challenge: oath_extensions::mcp::auth::Challenge) -> McpError {
+        let scopes = challenge.scopes();
+        self.needed(
+            oath_extensions::mcp::auth::SignInReason::Refused,
+            "the server refused its session's access token after it was renewed".to_owned(),
+            scopes,
+            challenge,
+        )
+    }
+
+    fn more_scope(&self, challenge: oath_extensions::mcp::auth::Challenge) -> McpError {
+        // The scopes granted and those the challenge asks: never asked by
+        // the host on its own.
+        let mut scopes = self
+            .granted
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        for scope in challenge.scopes() {
+            if !scopes.contains(&scope) {
+                scopes.push(scope);
+            }
+        }
+        self.needed(
+            oath_extensions::mcp::auth::SignInReason::MoreConsent,
+            format!(
+                "the server asks for more consent, the scopes {}; a new sign-in asks for {}",
+                challenge.scope.as_deref().unwrap_or("it did not name"),
+                scopes.join(" ")
+            ),
+            scopes,
+            challenge,
+        )
     }
 }
 

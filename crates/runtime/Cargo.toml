@@ -51,6 +51,9 @@ oath-inference = { workspace = true, features = ["test-issuer"] }
 # use it once more: no act in this build gives a memory an end to its validity,
 # so the expiry test sets one directly as its precondition.
 rusqlite = { workspace = true }
+# What the host logs while an MCP server's session is signed in and renewed,
+# read back to show no token is ever among it.
+tracing-subscriber = { workspace = true }
 
 [[test]]
 name = "integration"

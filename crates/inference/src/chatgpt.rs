@@ -114,6 +114,7 @@ impl Issuer {
             token_endpoint: self.token.clone(),
             revocation_endpoint: Some(self.revocation.clone()),
             jwks_uri: Some(self.jwks.clone()),
+            reach: crate::http::Reach::Anywhere,
         }
     }
 }

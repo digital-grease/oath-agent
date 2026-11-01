@@ -129,6 +129,7 @@ fn server() -> AuthorizationServer {
         token_endpoint: "https://login.example/oauth2/token".to_owned(),
         revocation_endpoint: None,
         jwks_uri: None,
+        reach: crate::http::Reach::Anywhere,
     }
 }
 

@@ -5279,6 +5279,17 @@
               "type": "null"
             }
           ]
+        },
+        "sign_in": {
+          "description": "A remote MCP server whose credential is an `OAUTH` binding: its sign-in,\nnever a token.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/IntegrationSignInEntry"
+            },
+            {
+              "type": "null"
+            }
+          ]
         }
       },
       "required": [
@@ -5497,6 +5508,45 @@
         "streaming",
         "digest",
         "fetched_at"
+      ]
+    },
+    "IntegrationSignInEntry": {
+      "description": "A remote MCP server's sign-in, as a person is shown it: whether it is\nsigned in, at which authorization server, with which scopes, until when,\nand never a token.",
+      "type": "object",
+      "properties": {
+        "signed_in": {
+          "description": "Whether a session is kept and its tokens with it.",
+          "type": "boolean"
+        },
+        "current": {
+          "description": "Whether what is kept is for the integration's URL, issuer and client\nas configured now; one that is not is not used, and the person signs\nin again.",
+          "type": "boolean"
+        },
+        "issuer": {
+          "description": "The authorization server it was signed in at, if it ever was.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "scopes": {
+          "description": "The scopes granted.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "access_expires_at": {
+          "description": "When its access expires, RFC 3339; renewal is the host's.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "signed_in",
+        "current"
       ]
     },
     "ExtensionEnablementResult": {

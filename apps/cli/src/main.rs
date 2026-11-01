@@ -62,6 +62,7 @@ mod acp;
 mod descriptors;
 mod doctor;
 mod eval;
+mod mcp_accounts;
 mod profile;
 mod python_packages;
 
@@ -613,8 +614,34 @@ enum ExtensionCommand {
         path: PathBuf,
     },
     /// The host's extensions: what each is, where it came from, whether it
-    /// takes part, and an integration's tools with their classification.
+    /// takes part, an integration's tools with their classification, and a
+    /// remote server's sign-in: its state, scopes and expiry, never a
+    /// token.
     List,
+    /// Sign in to a remote MCP server whose credential is an `OAUTH`
+    /// binding in your credentials.toml: the host finds the server's
+    /// authorization server, shows you what you are allowing, and keeps the
+    /// session once you sign in in your browser.
+    ///
+    /// While it is signed in, the host acts as you at that server whenever
+    /// an agent's call to it is authorized. Run at your own terminal.
+    Login {
+        /// The integration, by its configured name.
+        integration: String,
+        /// Print the address to open rather than opening a browser.
+        #[arg(long)]
+        no_browser: bool,
+        /// Where the session's tokens are kept: your keyring, or a
+        /// protected file in the host's state directory.
+        #[arg(long, value_enum, default_value = "keyring")]
+        store: accounts::Store,
+    },
+    /// Sign out of a remote MCP server: the session is revoked where the
+    /// server offers revocation, and forgotten here either way.
+    Logout {
+        /// The integration, by its configured name.
+        integration: String,
+    },
     /// Enable an extension at the digest it has now: a project's executable
     /// skill or MCP server takes part only once a person enables it, and its
     /// digest is pinned in the project's `.oath/extensions.lock`.
@@ -2262,6 +2289,17 @@ fn run(cli: &Cli) -> Result<(), CliError> {
             Ok(())
         }
 
+        // A person's act at their terminal, in this process, whatever
+        // --daemon says.
+        Command::Extension(ExtensionCommand::Login {
+            integration,
+            no_browser,
+            store,
+        }) => mcp_accounts::login(cli, integration, *no_browser, *store),
+        Command::Extension(ExtensionCommand::Logout { integration }) => {
+            mcp_accounts::logout(cli, integration)
+        }
+
         Command::Extension(ExtensionCommand::Install { path }) => {
             let data_dir =
                 paths::data_dir(cli.data_dir.clone()).ok_or(CliError::NoDataDirectory)?;
@@ -2345,7 +2383,9 @@ fn run(cli: &Cli) -> Result<(), CliError> {
                         extension_id: *extension,
                     })
                 }
-                ExtensionCommand::Install { .. } => unreachable!("answered above"),
+                ExtensionCommand::Install { .. }
+                | ExtensionCommand::Login { .. }
+                | ExtensionCommand::Logout { .. } => unreachable!("answered above"),
             };
             let response = match &remote {
                 Some(endpoint) => {
@@ -4839,6 +4879,35 @@ fn print_extension(entry: &oath_protocol::command::ExtensionEntry) {
                 "  its card has not been read: `oath extension fetch {}`",
                 entry.extension_id
             ),
+        }
+    }
+    if let Some(sign_in) = &entry.sign_in {
+        let again = format!("`oath extension login {}`", entry.name);
+        if !sign_in.signed_in {
+            println!("  sign-in   not signed in: sign in with {again}");
+        } else if !sign_in.current {
+            println!(
+                "  sign-in   signed in for another URL, issuer or client than its configuration \
+                 names now, so not used: sign in again with {again}"
+            );
+        } else {
+            println!(
+                "  sign-in   signed in at {}{}{}",
+                sign_in
+                    .issuer
+                    .as_deref()
+                    .unwrap_or("its authorization server"),
+                if sign_in.scopes.is_empty() {
+                    String::new()
+                } else {
+                    format!(", scopes {}", sign_in.scopes.join(" "))
+                },
+                sign_in
+                    .access_expires_at
+                    .as_deref()
+                    .map(|at| format!(", access until {at}, renewed by the host"))
+                    .unwrap_or_default()
+            );
         }
     }
     for tool in &entry.tools {
