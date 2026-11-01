@@ -59,11 +59,36 @@ impl Host {
     /// A host reading the person's extensions from `user`, as their
     /// configuration directory holds them.
     pub(crate) async fn start_with_extensions(script: &str, user: PathBuf) -> Self {
-        Self::start_options(tempfile::tempdir().unwrap(), script, false, Some(user)).await
+        Self::start_options(
+            tempfile::tempdir().unwrap(),
+            script,
+            false,
+            Some(user),
+            None,
+        )
+        .await
+    }
+
+    /// A host reading the person's extensions from `user`, its MCP
+    /// sessions `sessions`, never the person's (the extensions and MCP
+    /// acceptance: an editor signs in for a held call).
+    pub(crate) async fn start_signing(
+        script: &str,
+        user: PathBuf,
+        sessions: oath_runtime::mcp_sign_in::McpSessions,
+    ) -> Self {
+        Self::start_options(
+            tempfile::tempdir().unwrap(),
+            script,
+            false,
+            Some(user),
+            Some(sessions),
+        )
+        .await
     }
 
     async fn start_configured(dir: tempfile::TempDir, script: &str, python: bool) -> Self {
-        Self::start_options(dir, script, python, None).await
+        Self::start_options(dir, script, python, None, None).await
     }
 
     async fn start_options(
@@ -71,6 +96,7 @@ impl Host {
         script: &str,
         python: bool,
         user: Option<PathBuf>,
+        sessions: Option<oath_runtime::mcp_sign_in::McpSessions>,
     ) -> Self {
         let data = dir.path().join("data");
         let own = dir.path().join("host");
@@ -86,6 +112,8 @@ impl Host {
         .granting(
             tool_capabilities()
                 .into_iter()
+                // A host that signs in reads its catalog.
+                .chain(sessions.is_some().then_some("integration.catalog.read"))
                 .map(str::to_owned)
                 .collect::<Vec<_>>(),
         )
@@ -101,6 +129,9 @@ impl Host {
             user,
             project: true,
         };
+        if let Some(sessions) = sessions {
+            runtime = runtime.with_mcp_sessions(sessions);
+        }
         if python {
             let runtimes = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("oath-python");
             oath_runtime::python::install(&runtimes)
@@ -258,7 +289,7 @@ impl Editor {
     }
 
     /// Send a request and wait for its answer, keeping what came before.
-    async fn call(
+    pub(crate) async fn call(
         &mut self,
         method: &str,
         params: Value,

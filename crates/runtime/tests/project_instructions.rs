@@ -120,7 +120,7 @@ impl Lab {
             .unwrap();
     }
 
-    fn untrust(&self) {
+    pub(crate) fn untrust(&self) {
         self.authority()
             .untrust_workspace(LOCAL_USER, &self.folder())
             .unwrap();
@@ -135,7 +135,7 @@ impl Lab {
     }
 
     /// Every model call's manifest in `session`'s turn `index`, in order.
-    fn manifests(&self, session: SessionId, index: usize) -> Vec<ContextManifest> {
+    pub(crate) fn manifests(&self, session: SessionId, index: usize) -> Vec<ContextManifest> {
         let turn = self.turns(session)[index];
         inference::list_manifests_for_turn(&self.db.reader().unwrap(), turn).unwrap()
     }
@@ -160,7 +160,7 @@ impl Lab {
         instruction::get(&self.db.reader().unwrap(), self.root(session).id, path).unwrap()
     }
 
-    fn digest(&self, relative: &str) -> String {
+    pub(crate) fn digest(&self, relative: &str) -> String {
         oath_store::artifact::content_digest(&std::fs::read(self.folder().join(relative)).unwrap())
             .to_string()
     }
@@ -202,7 +202,7 @@ pub(crate) fn rewrite(path: &str, line: &str) -> Value {
 }
 
 /// The project instruction fragments a manifest kept, by source.
-fn instructions(manifest: &ContextManifest) -> Vec<&SelectedFragment> {
+pub(crate) fn instructions(manifest: &ContextManifest) -> Vec<&SelectedFragment> {
     manifest
         .selected_fragments
         .iter()
@@ -210,21 +210,24 @@ fn instructions(manifest: &ContextManifest) -> Vec<&SelectedFragment> {
         .collect()
 }
 
-fn sources(manifest: &ContextManifest) -> Vec<String> {
+pub(crate) fn sources(manifest: &ContextManifest) -> Vec<String> {
     instructions(manifest)
         .iter()
         .map(|f| f.source_ref.clone())
         .collect()
 }
 
-fn find<'m>(manifest: &'m ContextManifest, source: &str) -> Option<&'m SelectedFragment> {
+pub(crate) fn find<'m>(
+    manifest: &'m ContextManifest,
+    source: &str,
+) -> Option<&'m SelectedFragment> {
     manifest
         .selected_fragments
         .iter()
         .find(|f| f.source_ref == source)
 }
 
-async fn say(rt: &InProcessSessionRuntime, session: SessionId, words: &str) {
+pub(crate) async fn say(rt: &InProcessSessionRuntime, session: SessionId, words: &str) {
     rt.prompt(session, words, Cancellation::new())
         .await
         .unwrap();

@@ -182,11 +182,7 @@ impl ExtensionHost {
         {
             Ok(connection) => connection,
             Err(CapabilityError::SignInNeeded { detail, .. }) => {
-                return Err(refused(format!(
-                    "integration {name} needs its person to sign in before its prompts are \
-                     read: {detail}. Sign in with `oath extension login {name}`, or `:signin` in \
-                     the shell, then invoke the prompt again"
-                )));
+                return Err(needs_sign_in(&name, &detail));
             }
             Err(error) => {
                 return Err(refused(format!(
@@ -236,10 +232,14 @@ impl ExtensionHost {
                 &request.arguments,
             )
             .await
-            .map_err(|error| {
-                refused(format!(
+            .map_err(|error| match error {
+                // A connection opened while its person was signed in, its
+                // session ended since: refused before anything was sent, as
+                // a new connection's would be.
+                CapabilityError::SignInNeeded { detail, .. } => needs_sign_in(&name, &detail),
+                error => refused(format!(
                     "integration {name} did not answer the prompt: {error}"
-                ))
+                )),
             })?;
         let stored = store(&name, &invocation, &answer, artifacts)?;
         let taints = crate::resources::taints_on_read(context, &extension, &config);
@@ -251,6 +251,17 @@ impl ExtensionHost {
             taints,
         })
     }
+}
+
+/// The refusal of an invocation whose server needs its person to sign in
+/// first, `detail` the need as the server's session said it: how to sign
+/// in, and that the prompt is invoked again after ('s judgment).
+fn needs_sign_in(name: &str, detail: &str) -> RuntimeError {
+    refused(format!(
+        "integration {name} needs its person to sign in before its prompts are read: \
+         {detail}. Sign in with `oath extension login {name}`, or `:signin` in the shell, then \
+         invoke the prompt again"
+    ))
 }
 
 /// The server's text an answer holds: what [`MAX_PROMPT_ANSWER_BYTES`]

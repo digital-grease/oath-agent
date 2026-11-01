@@ -97,6 +97,14 @@ pub struct Knobs {
     pub publishes_protected_resource: bool,
     /// What its tokens begin with, so two fakes' tokens are told apart.
     pub token_prefix: String,
+    /// Whether a registration issues a client secret, `client_secret_post`,
+    /// which the token and revocation endpoints then require, as a server
+    /// that issues one to a client asking for none may (RFC 7591).
+    pub client_secret: bool,
+    /// Whether the resource offers resources and prompts beside its tool:
+    /// the resource `tracker://changelog` and the prompt `triage`, each
+    /// answering with text naming it.
+    pub resources_and_prompts: bool,
 }
 
 impl Default for Knobs {
@@ -115,6 +123,8 @@ impl Default for Knobs {
             scopes_supported: vec!["issues:read".to_owned()],
             publishes_protected_resource: true,
             token_prefix: String::new(),
+            client_secret: false,
+            resources_and_prompts: false,
         }
     }
 }
@@ -131,11 +141,15 @@ struct Pending {
 #[derive(Debug, Default)]
 struct Grants {
     clients: BTreeMap<String, String>,
+    /// The secret each client that was issued one must present.
+    secrets: BTreeMap<String, String>,
     codes: BTreeMap<String, Pending>,
     access: BTreeSet<String>,
     refresh: BTreeSet<String>,
     spent: BTreeSet<String>,
     issued: u64,
+    /// How many authorization codes it minted.
+    minted_codes: u64,
 }
 
 #[derive(Debug, Default)]
@@ -222,6 +236,21 @@ impl FakeMcpAuth {
                     format!("{prefix}refresh-{n}"),
                 ]
             })
+            .collect()
+    }
+
+    /// Every client secret it issued, valid or not.
+    #[must_use]
+    pub fn secrets(&self) -> Vec<String> {
+        lock(&self.grants).secrets.values().cloned().collect()
+    }
+
+    /// Every authorization code it issued, spent or not.
+    #[must_use]
+    pub fn codes(&self) -> Vec<String> {
+        let grants = lock(&self.grants);
+        (1..=grants.minted_codes)
+            .map(|n| format!("code-{n}"))
             .collect()
     }
 
@@ -398,9 +427,38 @@ impl FakeMcpAuth {
         let reply = match message["method"].as_str().unwrap_or("") {
             "initialize" => answer(serde_json::json!({
                 "protocolVersion": "2025-06-18",
-                "capabilities": {"tools": {}},
+                "capabilities": if knobs.resources_and_prompts {
+                    serde_json::json!({"tools": {}, "resources": {}, "prompts": {}})
+                } else {
+                    serde_json::json!({"tools": {}})
+                },
                 "serverInfo": {"name": "tracker", "version": "1"},
             })),
+            "resources/list" if knobs.resources_and_prompts => {
+                answer(serde_json::json!({"resources": [
+                    {"uri": "tracker://changelog", "name": "changelog",
+                     "description": "Every release's notes.", "mimeType": "text/plain"},
+                ]}))
+            }
+            "resources/templates/list" if knobs.resources_and_prompts => {
+                answer(serde_json::json!({"resourceTemplates": []}))
+            }
+            "resources/read" if knobs.resources_and_prompts => {
+                answer(serde_json::json!({"contents": [
+                    {"uri": message["params"]["uri"], "mimeType": "text/plain",
+                     "text": "the changelog says 1.2 shipped"},
+                ]}))
+            }
+            "prompts/list" if knobs.resources_and_prompts => {
+                answer(serde_json::json!({"prompts": [
+                    {"name": "triage", "description": "Triage an issue.", "arguments": []},
+                ]}))
+            }
+            "prompts/get" if knobs.resources_and_prompts => {
+                answer(serde_json::json!({"messages": [
+                    {"role": "user", "content": {"type": "text", "text": "Triage issue 7."}},
+                ]}))
+            }
             "tools/list" => answer(serde_json::json!({"tools": [
                 {"name": "get_issue", "description": "Read an issue by id.",
                  "inputSchema": {"type": "object", "properties": {"id": {"type": "integer"}}}},
@@ -474,6 +532,15 @@ impl FakeMcpAuth {
                 let mut grants = lock(&self.grants);
                 let id = format!("client-{}", grants.clients.len() + 1);
                 grants.clients.insert(id.clone(), redirect.to_owned());
+                if knobs.client_secret {
+                    let secret = format!("{}secret-{}", knobs.token_prefix, grants.clients.len());
+                    grants.secrets.insert(id.clone(), secret.clone());
+                    return json(
+                        201,
+                        &serde_json::json!({"client_id": id, "client_secret": secret,
+                                            "token_endpoint_auth_method": "client_secret_post"}),
+                    );
+                }
                 json(
                     201,
                     &serde_json::json!({"client_id": id, "token_endpoint_auth_method": "none"}),
@@ -482,6 +549,12 @@ impl FakeMcpAuth {
             ("POST", "/token") => {
                 let form = query(&seen.body);
                 let mut grants = lock(&self.grants);
+                if let Some(client) = form.get("client_id")
+                    && let Some(secret) = grants.secrets.get(client)
+                    && form.get("client_secret") != Some(secret)
+                {
+                    return error("invalid_client");
+                }
                 match form.get("grant_type").map(String::as_str) {
                     Some("authorization_code") => {
                         let Some(pending) = form.get("code").and_then(|c| grants.codes.remove(c))
@@ -523,9 +596,15 @@ impl FakeMcpAuth {
             ("POST", "/revoke") if knobs.revocation => {
                 let form = query(&seen.body);
                 let mut grants = lock(&self.grants);
+                // A token and the one issued with it, as RFC 7009 lets a server
+                // revoke the respective tokens of a grant; never a grant's made
+                // since.
                 if let Some(token) = form.get("token") {
                     grants.refresh.remove(token);
-                    grants.access.clear();
+                    grants.access.remove(token);
+                    grants
+                        .access
+                        .remove(&token.replacen("refresh-", "access-", 1));
                 }
                 json(200, &serde_json::json!({}))
             }
@@ -559,7 +638,8 @@ impl FakeMcpAuth {
         if let Some(registered) = grants.clients.get(&client) {
             assert_eq!(registered, &redirect, "the redirect registered");
         }
-        let code = format!("code-{}", grants.codes.len() + grants.issued as usize + 1);
+        grants.minted_codes += 1;
+        let code = format!("code-{}", grants.minted_codes);
         grants.codes.insert(
             code.clone(),
             Pending {

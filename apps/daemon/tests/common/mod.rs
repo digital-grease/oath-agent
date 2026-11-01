@@ -161,6 +161,37 @@ impl Harness {
         extra: &[&str],
     ) -> Self {
         let dir = tempfile::tempdir().expect("temp dir");
+        Self::build_with_integrations(dir, script, config, sessions, extra).await
+    }
+
+    /// Stop this daemon and start another over the same data directory and
+    /// workspace, its integrations configured in `config` and its MCP
+    /// sessions `sessions`, as a host restart does (the extensions and MCP
+    /// acceptance: a taint and a sign-in across a restart).
+    #[allow(dead_code)]
+    pub async fn restart_with_integrations(
+        self,
+        script: &str,
+        config: PathBuf,
+        sessions: oath_runtime::mcp_sign_in::McpSessions,
+        extra: &[&str],
+    ) -> Self {
+        self.shutdown.trigger();
+        tokio::time::timeout(std::time::Duration::from_secs(20), self.server)
+            .await
+            .expect("the daemon wound down when it was asked to")
+            .expect("the server task did not panic");
+        drop(self.daemon);
+        Self::build_with_integrations(self.dir, script, config, sessions, extra).await
+    }
+
+    async fn build_with_integrations(
+        dir: tempfile::TempDir,
+        script: &str,
+        config: PathBuf,
+        sessions: oath_runtime::mcp_sign_in::McpSessions,
+        extra: &[&str],
+    ) -> Self {
         let data_dir = dir.path().join("data");
         let workspace = dir.path().join("workspace");
         std::fs::create_dir_all(&data_dir).unwrap();

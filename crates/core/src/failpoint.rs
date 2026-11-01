@@ -32,6 +32,14 @@ pub const POINTS: &[(&str, &str)] = &[
         "a plan's access renewed by the issuer, the account not yet written",
     ),
     (
+        "mcp_session.renewed",
+        "a remote MCP server's session renewed by its issuer, the session not yet written",
+    ),
+    (
+        "sign_in.waiting",
+        "a turn's wait on its person's sign-in committed, its held calls never sent",
+    ),
+    (
         "turn.tool_requested",
         "a model's call recorded, nothing of it run",
     ),

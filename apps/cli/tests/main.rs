@@ -22,6 +22,7 @@ mod mcp_prompts;
 mod mcp_sign_in_commands;
 mod memory_commands;
 mod plugins_and_interop_acceptance;
+mod extensions_acceptance;
 mod mining_commands;
 mod plugin_daemon;
 mod profile_commands;

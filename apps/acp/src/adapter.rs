@@ -1176,8 +1176,34 @@ impl Adapter {
         self: &Arc<Self>,
         client: &Arc<Client>,
         session_id: SessionId,
-        ask: session::SignInAsk,
+        mut ask: session::SignInAsk,
     ) {
+        // A wait learned from its frame names the integration by its
+        // extension alone; the person is asked by the name they configured
+        // it under, read from the host's listing ('s acceptance), and the name
+        // is kept for a later presentation.
+        if ask.integration.is_none()
+            && let Ok(Response::ExtensionList(listed)) = client
+                .call(Request::ExtensionList(
+                    oath_protocol::command::ExtensionListParams {},
+                ))
+                .await
+        {
+            ask.integration = listed
+                .extensions
+                .into_iter()
+                .find(|entry| entry.extension_id == ask.integration_id)
+                .map(|entry| entry.name);
+            let mut state = self.state();
+            if let Some(asked) = state
+                .sessions
+                .get_mut(&session_id)
+                .and_then(|session| session.sign_ins.get_mut(&ask.integration_id))
+                && asked.ask.integration.is_none()
+            {
+                asked.ask.integration.clone_from(&ask.integration);
+            }
+        }
         self.update(session_id, session::sign_in_call(&ask)).await;
         let (request, answer) = self
             .peer

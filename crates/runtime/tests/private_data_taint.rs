@@ -41,16 +41,16 @@ use crate::mcp_resources_prompts::{Script, Seen, call, server, text};
 
 /// A store and a folder whose person configured `notes`, marked private,
 /// and `tracker`, unmarked, each the scripted server on its port.
-struct Lab {
-    dir: tempfile::TempDir,
-    db: Arc<Database>,
-    writer: Arc<EventWriter>,
-    artifacts: Arc<dyn ArtifactStore>,
-    clock: Arc<FixedClock>,
+pub(crate) struct Lab {
+    pub(crate) dir: tempfile::TempDir,
+    pub(crate) db: Arc<Database>,
+    pub(crate) writer: Arc<EventWriter>,
+    pub(crate) artifacts: Arc<dyn ArtifactStore>,
+    pub(crate) clock: Arc<FixedClock>,
 }
 
 impl Lab {
-    fn new(notes: u16, tracker: u16, seed: u64) -> Self {
+    pub(crate) fn new(notes: u16, tracker: u16, seed: u64) -> Self {
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(dir.path().join("workspace/src")).unwrap();
         std::fs::write(dir.path().join("workspace/src/lib.rs"), "pub fn add() {}\n").unwrap();
@@ -87,7 +87,7 @@ impl Lab {
         }
     }
 
-    fn runtime(&self, turns: &[Value]) -> InProcessSessionRuntime {
+    pub(crate) fn runtime(&self, turns: &[Value]) -> InProcessSessionRuntime {
         let mut grants = tool_capabilities();
         grants.push("integration.catalog.read");
         let config = RuntimeConfig::new(
@@ -114,7 +114,7 @@ impl Lab {
         .unwrap()
     }
 
-    fn integration(&self, name: &str) -> ExtensionId {
+    pub(crate) fn integration(&self, name: &str) -> ExtensionId {
         extension::find_integration(&self.db.reader().unwrap(), name)
             .unwrap()
             .unwrap()
@@ -127,7 +127,7 @@ impl Lab {
             .unwrap()
     }
 
-    fn task_of(&self, session_id: SessionId) -> TaskId {
+    pub(crate) fn task_of(&self, session_id: SessionId) -> TaskId {
         session::get(&self.db.reader().unwrap(), session_id)
             .unwrap()
             .unwrap()
@@ -143,12 +143,12 @@ impl Lab {
             .unwrap()
     }
 
-    fn taints(&self, task: TaskId) -> Vec<TaskTaint> {
+    pub(crate) fn taints(&self, task: TaskId) -> Vec<TaskTaint> {
         taint::for_task(&self.db.reader().unwrap(), task).unwrap()
     }
 
     /// Every question `session_id`'s tasks raised, oldest first.
-    fn questions(&self, session_id: SessionId) -> Vec<ApprovalRequest> {
+    pub(crate) fn questions(&self, session_id: SessionId) -> Vec<ApprovalRequest> {
         let reader = self.db.reader().unwrap();
         let mut all = Vec::new();
         for task in oath_store::repository::task::list_for_session(&reader, session_id).unwrap() {
@@ -158,7 +158,7 @@ impl Lab {
         all
     }
 
-    fn desk(&self) -> ApprovalDesk {
+    pub(crate) fn desk(&self) -> ApprovalDesk {
         ApprovalDesk::new(
             Arc::clone(&self.db),
             Arc::clone(&self.writer),
@@ -167,7 +167,7 @@ impl Lab {
     }
 
     /// The operation of each call of `tool` in `session`, in order.
-    fn operations(&self, session: SessionId, tool: &str) -> Vec<OperationId> {
+    pub(crate) fn operations(&self, session: SessionId, tool: &str) -> Vec<OperationId> {
         self.events(session)
             .iter()
             .filter_map(|e| match &e.payload {
@@ -224,7 +224,7 @@ impl Lab {
 
 /// Run `words` in `session_id`, answering each question its turn waits on
 /// as `answer` says, until the turn no longer waits.
-async fn drive(
+pub(crate) async fn drive(
     lab: &Lab,
     rt: &InProcessSessionRuntime,
     session_id: SessionId,
@@ -254,7 +254,7 @@ async fn drive(
     outcome
 }
 
-fn count(seen: &Seen, method: &str) -> usize {
+pub(crate) fn count(seen: &Seen, method: &str) -> usize {
     seen.lock()
         .unwrap()
         .iter()
@@ -262,13 +262,13 @@ fn count(seen: &Seen, method: &str) -> usize {
         .count()
 }
 
-async fn servers() -> ((u16, Seen), (u16, Seen)) {
+pub(crate) async fn servers() -> ((u16, Seen), (u16, Seen)) {
     (server(Script::plain()).await, server(Script::plain()).await)
 }
 
 /// The turns that select and call `notes`' read tool: a search, the
 /// selection and the call.
-fn read_notes() -> Vec<Value> {
+pub(crate) fn read_notes() -> Vec<Value> {
     vec![
         call("integrations.search_tools", json!({"query": "issue"})),
         call("integrations.use", json!({"tool": "mcp.notes.get_issue"})),

@@ -645,6 +645,11 @@ impl TurnRunner<'_> {
                 .caused_by(progress.last_event),
                 vec![StateMutation::WaitTurn { turn_id }],
             )?;
+            if !progress.held_sign_ins.is_empty() {
+                // The wait on a sign-in is committed, its held calls still
+                // `REQUESTED` and nothing of them sent (item 10).
+                oath_core::failpoint!("sign_in.waiting");
+            }
         } else {
             self.withdraw_held(handle, turn_id, &mut progress)?;
             // A turn that ends without joining a child it delegated, cancelled,

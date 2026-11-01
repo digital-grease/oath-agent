@@ -686,7 +686,16 @@ pub fn foresee(
                  the publish, and settles it by which"
             )
         } else if settlement == Settlement::Leave {
-            format!("{described} waits for its turn, which resumes it")
+            match held_for_sign_in(db, &events, &operation, &found)? {
+                // Item 10: what doctor says of a call a sign-in holds is that
+                // it was never sent and what lets it go on.
+                Some(name) => format!(
+                    "{described} waits for its person to sign in to integration {name} and was \
+                     never sent; once they sign in (`oath extension login {name}`) its turn \
+                     resumes it and it is sent once"
+                ),
+                None => format!("{described} waits for its turn, which resumes it"),
+            }
         } else {
             why(&operation, target.as_deref(), settlement, evidence)
         };
@@ -699,6 +708,34 @@ pub fn foresee(
         });
     }
     Ok(out)
+}
+
+/// The name of the integration whose sign-in `operation`'s waiting turn
+/// holds it for, if it is one of the calls that turn holds for a sign-in;
+/// `None` for a call held for anything else.
+fn held_for_sign_in(
+    db: &Database,
+    events: &SqliteEventStore,
+    operation: &Operation,
+    found: &Found,
+) -> RuntimeResult<Option<String>> {
+    let (Some(turn_id), Some(session_id)) = (found.turn, found.session) else {
+        return Ok(None);
+    };
+    let Some(turn) = session_repo::get_turn(&db.reader()?, turn_id)? else {
+        return Ok(None);
+    };
+    let ledger = events.read(&EventQuery::for_session(session_id))?;
+    let Some(held) = crate::session::held_sign_in_calls(db, &turn, &ledger)?
+        .into_iter()
+        .find(|call| call.operation_id == operation.id)
+    else {
+        return Ok(None);
+    };
+    Ok(Some(
+        oath_store::repository::extension::get_integration(&db.reader()?, held.integration_id)?
+            .map_or_else(|| held.integration_id.to_string(), |i| i.name),
+    ))
 }
 
 /// What recovery reads to settle an operation, which `doctor` reads too

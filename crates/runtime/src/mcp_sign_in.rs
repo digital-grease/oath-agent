@@ -51,6 +51,43 @@ use crate::sign_in::{self as shared, RENEW_BEFORE_SECONDS, ReadAgain, SIGN_IN_WA
 #[cfg(feature = "test-issuer")]
 pub use oath_inference::oauth::testing;
 
+/// A keyring held in memory, for [`McpSessions::in_memory`].
+#[cfg(feature = "test-issuer")]
+#[derive(Debug, Default)]
+struct MemoryKeyring(std::sync::Mutex<std::collections::BTreeMap<(String, String), String>>);
+
+#[cfg(feature = "test-issuer")]
+impl oath_execution::credential::Keyring for MemoryKeyring {
+    fn get(&self, service: &str, account: &str) -> Result<Option<Secret>, String> {
+        Ok(self
+            .0
+            .lock()
+            .map_err(|e| e.to_string())?
+            .get(&(service.to_owned(), account.to_owned()))
+            .cloned()
+            .map(Secret::new))
+    }
+}
+
+#[cfg(feature = "test-issuer")]
+impl oath_execution::account::AccountKeyring for MemoryKeyring {
+    fn set(&self, service: &str, account: &str, material: &Secret) -> Result<(), String> {
+        self.0.lock().map_err(|e| e.to_string())?.insert(
+            (service.to_owned(), account.to_owned()),
+            material.expose_to_send().to_owned(),
+        );
+        Ok(())
+    }
+
+    fn delete(&self, service: &str, account: &str) -> Result<(), String> {
+        self.0
+            .lock()
+            .map_err(|e| e.to_string())?
+            .remove(&(service.to_owned(), account.to_owned()));
+        Ok(())
+    }
+}
+
 /// The path a browser comes back.
 pub const CALLBACK_PATH: &str = "/callback";
 
@@ -102,6 +139,24 @@ impl McpSessions {
     ) -> Result<Self, String> {
         let transport = oath_inference::http::HyperTransport::new().map_err(|e| e.to_string())?;
         Ok(Self::new(state, keyring, Arc::new(transport), clock))
+    }
+
+    /// Sessions kept under `state_root` with their tokens in a keyring held
+    /// in this process's memory, never the person's, over HTTPS and the
+    /// system clock: for another crate's tests of a host that signs in
+    /// (the extensions and MCP acceptance), and never in a build that serves a
+    /// person.
+    ///
+    /// # Errors
+    ///
+    /// Says why: no certificate store.
+    #[cfg(feature = "test-issuer")]
+    pub fn in_memory(state_root: std::path::PathBuf) -> Result<Self, String> {
+        Self::over_https(
+            oath_execution::account::StateDirectory::at(state_root),
+            Arc::new(MemoryKeyring::default()),
+            Arc::new(oath_core::time::SystemClock),
+        )
     }
 
     /// The host's own: its state directory, the Secret Service, its HTTPS
@@ -1077,6 +1132,11 @@ impl McpSession {
                 ));
             }
         };
+        // The issuer has rotated the refresh token; until the session is
+        // written, the one kept here is spent, and the next renewal is
+        // refused as a reused token and asks its person to sign in again
+        // (row).
+        oath_core::failpoint!("mcp_session.renewed");
         let now = self.sessions.clock.now();
         record.access_expires_at = renewed.expires_in.map(|seconds| {
             unix_seconds(now).saturating_add(i64::try_from(seconds).unwrap_or(i64::MAX))

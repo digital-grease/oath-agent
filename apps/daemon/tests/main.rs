@@ -21,6 +21,7 @@ mod interrupted_tasks;
 mod kernel_restart;
 mod mcp_sign_in_waits;
 mod memory_methods;
+mod extensions_acceptance;
 mod mining;
 mod operation_resolve;
 mod parity;

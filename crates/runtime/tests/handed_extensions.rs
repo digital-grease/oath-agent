@@ -43,13 +43,13 @@ use oath_store::{Database, DatabaseConfig, EventQuery, EventStore, EventWriter};
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
-const GET: &str = "mcp.tracker.get_issue";
-const CLOSE: &str = "mcp.tracker.close_issue";
+pub(crate) const GET: &str = "mcp.tracker.get_issue";
+pub(crate) const CLOSE: &str = "mcp.tracker.close_issue";
 const SKILL: &str = "release-review";
 
 /// The grants a root that hands every kind of item holds: the tools', the
 /// catalog, and the four item capabilities, each configured by its host.
-const ITEMS: &[&str] = &[
+pub(crate) const ITEMS: &[&str] = &[
     "integration.catalog.read",
     "integration.skill.read",
     "integration.skill.invoke",
@@ -68,11 +68,11 @@ impl CredentialResolver for Named {
 }
 
 /// The tools the tracker was asked to call, by name, in order.
-type Called = Arc<Mutex<Vec<String>>>;
+pub(crate) type Called = Arc<Mutex<Vec<String>>>;
 
 /// A remote MCP server on a loopback port: `get_issue` reads, `close_issue`
 /// writes; each `tools/call` is counted by its tool's name.
-async fn tracker() -> (u16, Called) {
+pub(crate) async fn tracker() -> (u16, Called) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let called: Called = Arc::default();
@@ -154,7 +154,7 @@ async fn tracker() -> (u16, Called) {
 
 /// A tools-only MCP server over stdio, run by the host's Python in its
 /// sandbox: `probe` says whether it sees a workspace.
-const PROBE: &str = r#"
+pub(crate) const PROBE: &str = r#"
 import json, os, sys
 for line in sys.stdin:
     message = json.loads(line)
@@ -177,13 +177,13 @@ for line in sys.stdin:
     sys.stdout.flush()
 "#;
 
-struct Lab {
+pub(crate) struct Lab {
     _dir: tempfile::TempDir,
-    root: PathBuf,
-    db: Arc<Database>,
-    writer: Arc<EventWriter>,
-    artifacts: Arc<dyn ArtifactStore>,
-    clock: Arc<FixedClock>,
+    pub(crate) root: PathBuf,
+    pub(crate) db: Arc<Database>,
+    pub(crate) writer: Arc<EventWriter>,
+    pub(crate) artifacts: Arc<dyn ArtifactStore>,
+    pub(crate) clock: Arc<FixedClock>,
     called: Called,
 }
 
@@ -191,7 +191,7 @@ impl Lab {
     /// A person's folder, the tracker, two declarative skills, and two
     /// local probe servers: `probe` asking for no workspace, `mounted`
     /// asking to read it.
-    async fn new() -> Self {
+    pub(crate) async fn new() -> Self {
         let (port, called) = tracker().await;
         let dir = tempfile::tempdir().unwrap();
         let root = std::fs::canonicalize(dir.path()).unwrap();
@@ -266,7 +266,7 @@ impl Lab {
 
     /// A runtime over the scripted `turns`, its root granted the tools'
     /// capabilities and `extra`.
-    fn runtime(&self, turns: &[Value], extra: &[&str]) -> InProcessSessionRuntime {
+    pub(crate) fn runtime(&self, turns: &[Value], extra: &[&str]) -> InProcessSessionRuntime {
         let mut grants = tool_capabilities();
         grants.extend_from_slice(extra);
         let config = RuntimeConfig::new(
@@ -306,7 +306,7 @@ impl Lab {
             .unwrap()
     }
 
-    fn root_agent(&self, session_id: SessionId) -> AgentId {
+    pub(crate) fn root_agent(&self, session_id: SessionId) -> AgentId {
         session::get(&self.db.reader().unwrap(), session_id)
             .unwrap()
             .unwrap()
@@ -314,7 +314,7 @@ impl Lab {
             .unwrap()
     }
 
-    fn children(&self, session_id: SessionId) -> Vec<oath_core::agent::AgentInstance> {
+    pub(crate) fn children(&self, session_id: SessionId) -> Vec<oath_core::agent::AgentInstance> {
         agent::list_children(&self.db.reader().unwrap(), self.root_agent(session_id)).unwrap()
     }
 
@@ -325,7 +325,7 @@ impl Lab {
     }
 
     /// What each call of `tool` by `agent` returned, or why it failed.
-    fn observed(&self, agent: AgentId, tool: &str) -> Vec<(bool, String)> {
+    pub(crate) fn observed(&self, agent: AgentId, tool: &str) -> Vec<(bool, String)> {
         let events = self.events();
         events
             .iter()
@@ -352,11 +352,18 @@ impl Lab {
     }
 
     /// The person's pending questions in the session, oldest first.
-    fn pending(&self, session_id: SessionId) -> Vec<oath_core::capability::ApprovalRequest> {
+    pub(crate) fn pending(
+        &self,
+        session_id: SessionId,
+    ) -> Vec<oath_core::capability::ApprovalRequest> {
         approval::list_pending_for_session(&self.db.reader().unwrap(), session_id).unwrap()
     }
 
-    fn answer(&self, id: oath_core::ids::ApprovalRequestId, resolution: ApprovalResolution) {
+    pub(crate) fn answer(
+        &self,
+        id: oath_core::ids::ApprovalRequestId,
+        resolution: ApprovalResolution,
+    ) {
         ApprovalDesk::new(
             Arc::clone(&self.db),
             Arc::clone(&self.writer),
@@ -422,7 +429,7 @@ impl Lab {
             .unwrap()
     }
 
-    fn called(&self) -> Vec<String> {
+    pub(crate) fn called(&self) -> Vec<String> {
         self.called.lock().unwrap().clone()
     }
 
@@ -471,7 +478,7 @@ fn call(name: &str, arguments: Value) -> Value {
     })
 }
 
-fn delegate(profile: &str, extra: Value) -> Value {
+pub(crate) fn delegate(profile: &str, extra: Value) -> Value {
     let mut arguments = json!({
         "profile": profile,
         "objective": "look into issue 7",
@@ -483,7 +490,7 @@ fn delegate(profile: &str, extra: Value) -> Value {
     call("agents.delegate", arguments)
 }
 
-fn search() -> Value {
+pub(crate) fn search() -> Value {
     call("integrations.search_tools", json!({"query": "issue"}))
 }
 

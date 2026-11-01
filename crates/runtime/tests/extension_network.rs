@@ -57,15 +57,15 @@ use serde_json::{Value, json};
 
 /// The credential a stand-in stands for: never in a sandbox, a record or a
 /// file of the host's.
-const CREDENTIAL: &str = "cred-9d2e71c4-the-api-credential";
+pub(crate) const CREDENTIAL: &str = "cred-9d2e71c4-the-api-credential";
 
 /// A value a person reveals to one launch: in that process's environment,
 /// and in no record, observation or artifact.
-const REVEALED: &str = "sig-4b8a02f7-the-revealed-value";
+pub(crate) const REVEALED: &str = "sig-4b8a02f7-the-revealed-value";
 
 /// The grants a root that uses MCP tools and skills holds, each configured
 /// by its host: a call is still asked of the person by the built-in rule.
-const ITEMS: &[&str] = &[
+pub(crate) const ITEMS: &[&str] = &[
     "integration.catalog.read",
     "integration.mcp.read",
     "integration.mcp.write",
@@ -77,7 +77,7 @@ const ITEMS: &[&str] = &[
 
 /// The forwarder each sandbox with network starts: this test binary, re-run
 /// as the helper below.
-fn test_forwarder() -> Forwarder {
+pub(crate) fn test_forwarder() -> Forwarder {
     Forwarder::new(
         std::env::current_exe().unwrap(),
         [
@@ -114,7 +114,7 @@ fn forwarder() {
 /// environment holds the credential without the credential being on any
 /// command line. `report` says what its environment holds, `fetch` asks
 /// its proxy for destinations, and `crash` ends it.
-const SERVER: &str = r#"
+pub(crate) const SERVER: &str = r#"
 import json, os, socket, sys
 credential = sys.argv[1][::-1]
 sys.stderr.write("server starting\n")
@@ -206,12 +206,12 @@ impl CredentialResolver for Fixed {
     }
 }
 
-fn reversed(text: &str) -> String {
+pub(crate) fn reversed(text: &str) -> String {
     text.chars().rev().collect()
 }
 
 /// `value` in standard base64, padded, as `base64(1)` prints it.
-fn base64(value: &str) -> String {
+pub(crate) fn base64(value: &str) -> String {
     const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::new();
     for chunk in value.as_bytes().chunks(3) {
@@ -234,7 +234,7 @@ fn base64(value: &str) -> String {
 
 /// The configuration of a probe server run from `server`, with `extra`
 /// keys: a local server declaring nothing unless they declare.
-fn configuration(server: &Path, extra: &str) -> String {
+pub(crate) fn configuration(server: &Path, extra: &str) -> String {
     format!(
         "schema_version = 1\ntransport = \"stdio\"\n\
          command = [\"/usr/bin/python3\", \"{script}\", \"{credential}\"]\n\
@@ -247,17 +247,17 @@ fn configuration(server: &Path, extra: &str) -> String {
 
 // ── The lab ────────────────────────────────────────────────────────────────
 
-struct Lab {
+pub(crate) struct Lab {
     _dir: tempfile::TempDir,
-    root: PathBuf,
-    db: Arc<Database>,
-    writer: Arc<EventWriter>,
-    artifacts: Arc<dyn ArtifactStore>,
-    clock: Arc<FixedClock>,
+    pub(crate) root: PathBuf,
+    pub(crate) db: Arc<Database>,
+    pub(crate) writer: Arc<EventWriter>,
+    pub(crate) artifacts: Arc<dyn ArtifactStore>,
+    pub(crate) clock: Arc<FixedClock>,
     /// A port on the host's loopback that counts what reaches it, which a
     /// server declaring it by name never reaches.
-    port: u16,
-    hits: Arc<AtomicUsize>,
+    pub(crate) port: u16,
+    pub(crate) hits: Arc<AtomicUsize>,
 }
 
 impl Lab {
@@ -265,7 +265,7 @@ impl Lab {
     /// swapped at `api.example.com:443` and a value for revealing, and
     /// whose user configuration holds `integrations`, each a name and its
     /// extra keys, run from one probe server's directory.
-    fn new(integrations: &[(&str, &str)]) -> Self {
+    pub(crate) fn new(integrations: &[(&str, &str)]) -> Self {
         assert!(
             Path::new("/usr/bin/python3").exists(),
             "these tests run their server with /usr/bin/python3"
@@ -327,11 +327,11 @@ impl Lab {
         }
     }
 
-    fn folder(&self) -> PathBuf {
+    pub(crate) fn folder(&self) -> PathBuf {
         self.root.join("workspace")
     }
 
-    fn config(&self, turns: &[Value], project: bool) -> RuntimeConfig {
+    pub(crate) fn config(&self, turns: &[Value], project: bool) -> RuntimeConfig {
         let mut grants = tool_capabilities();
         grants.extend_from_slice(ITEMS);
         RuntimeConfig::new(
@@ -353,7 +353,7 @@ impl Lab {
         })
     }
 
-    fn runtime_with(&self, config: RuntimeConfig) -> InProcessSessionRuntime {
+    pub(crate) fn runtime_with(&self, config: RuntimeConfig) -> InProcessSessionRuntime {
         InProcessSessionRuntime::with_credential_resolver(
             Arc::clone(&self.db),
             Arc::clone(&self.writer),
@@ -365,7 +365,7 @@ impl Lab {
         .unwrap()
     }
 
-    fn runtime(&self, turns: &[Value]) -> InProcessSessionRuntime {
+    pub(crate) fn runtime(&self, turns: &[Value]) -> InProcessSessionRuntime {
         let rt = self.runtime_with(self.config(turns, false));
         assert!(
             rt.extension_notices().is_empty(),
@@ -375,13 +375,13 @@ impl Lab {
         rt
     }
 
-    fn events(&self) -> Vec<EventEnvelope> {
+    pub(crate) fn events(&self) -> Vec<EventEnvelope> {
         oath_store::SqliteEventStore::from_writer(&self.writer)
             .read(&EventQuery::default())
             .unwrap()
     }
 
-    fn root_agent(&self, session_id: SessionId) -> AgentId {
+    pub(crate) fn root_agent(&self, session_id: SessionId) -> AgentId {
         session::get(&self.db.reader().unwrap(), session_id)
             .unwrap()
             .unwrap()
@@ -390,7 +390,7 @@ impl Lab {
     }
 
     /// What each call of `tool` by `agent` returned, or why it failed.
-    fn observed(&self, agent: AgentId, tool: &str) -> Vec<(bool, String)> {
+    pub(crate) fn observed(&self, agent: AgentId, tool: &str) -> Vec<(bool, String)> {
         let events = self.events();
         events
             .iter()
@@ -417,7 +417,7 @@ impl Lab {
     }
 
     /// The report the last call of `tool` by the session's root returned.
-    fn reported(&self, session_id: SessionId, tool: &str) -> Value {
+    pub(crate) fn reported(&self, session_id: SessionId, tool: &str) -> Value {
         let (ok, text) = self
             .observed(self.root_agent(session_id), tool)
             .pop()
@@ -428,11 +428,11 @@ impl Lab {
         serde_json::from_str(&text[start..=end]).unwrap()
     }
 
-    fn pending(&self, session_id: SessionId) -> Vec<ApprovalRequest> {
+    pub(crate) fn pending(&self, session_id: SessionId) -> Vec<ApprovalRequest> {
         approval::list_pending_for_session(&self.db.reader().unwrap(), session_id).unwrap()
     }
 
-    fn desk(&self) -> ApprovalDesk {
+    pub(crate) fn desk(&self) -> ApprovalDesk {
         ApprovalDesk::new(
             Arc::clone(&self.db),
             Arc::clone(&self.writer),
@@ -443,7 +443,7 @@ impl Lab {
     /// Prompt `session_id`, then answer each question as `answer` says and
     /// resume, until the turn stops for something else. Returns every
     /// question asked, in order.
-    async fn drive(
+    pub(crate) async fn drive(
         &self,
         rt: &InProcessSessionRuntime,
         session_id: SessionId,
@@ -474,7 +474,7 @@ impl Lab {
     }
 
     /// The grants issued to a process of its own, as stored now.
-    fn process_grants(&self) -> Vec<oath_core::capability::CapabilityGrant> {
+    pub(crate) fn process_grants(&self) -> Vec<oath_core::capability::CapabilityGrant> {
         self.events()
             .into_iter()
             .filter_map(|e| match e.payload {
@@ -488,7 +488,7 @@ impl Lab {
             .collect()
     }
 
-    fn denied(&self) -> Vec<oath_core::event::EgressDenied> {
+    pub(crate) fn denied(&self) -> Vec<oath_core::event::EgressDenied> {
         self.events()
             .into_iter()
             .filter_map(|e| match e.payload {
@@ -499,7 +499,7 @@ impl Lab {
     }
 
     /// Every form of `secret` that no record may hold.
-    fn holds_anywhere(&self, secret: &str) -> Vec<String> {
+    pub(crate) fn holds_anywhere(&self, secret: &str) -> Vec<String> {
         let forms = [secret.to_owned(), base64(secret)];
         let mut found = Vec::new();
         for event in self.events() {
@@ -519,7 +519,7 @@ impl Lab {
     }
 
     /// The local servers' processes, which no operation owns, in order.
-    fn servers(&self) -> Vec<oath_core::process::Process> {
+    pub(crate) fn servers(&self) -> Vec<oath_core::process::Process> {
         let reader = self.db.reader().unwrap();
         let mut out: Vec<_> = self
             .events()
@@ -535,7 +535,7 @@ impl Lab {
         out
     }
 
-    fn extension(&self, name: &str) -> oath_core::ids::ExtensionId {
+    pub(crate) fn extension(&self, name: &str) -> oath_core::ids::ExtensionId {
         oath_store::repository::extension::find_integration(&self.db.reader().unwrap(), name)
             .unwrap()
             .map(|i| i.extension_id)
@@ -543,7 +543,7 @@ impl Lab {
     }
 }
 
-fn files_under(dir: &Path) -> Vec<PathBuf> {
+pub(crate) fn files_under(dir: &Path) -> Vec<PathBuf> {
     let mut out = Vec::new();
     let Ok(entries) = std::fs::read_dir(dir) else {
         return out;
@@ -559,14 +559,14 @@ fn files_under(dir: &Path) -> Vec<PathBuf> {
     out
 }
 
-fn inline(content: &ContentRef) -> String {
+pub(crate) fn inline(content: &ContentRef) -> String {
     match content {
         ContentRef::Inline { text, .. } => text.clone(),
         ContentRef::Artifact { digest_text, .. } => digest_text.clone(),
     }
 }
 
-fn text(message: &str) -> Value {
+pub(crate) fn text(message: &str) -> Value {
     json!({
         "kind": "RESPOND",
         "finish_reason": "STOP",
@@ -574,7 +574,7 @@ fn text(message: &str) -> Value {
     })
 }
 
-fn call(name: &str, arguments: Value) -> Value {
+pub(crate) fn call(name: &str, arguments: Value) -> Value {
     json!({
         "kind": "RESPOND",
         "finish_reason": "TOOL_CALL",
@@ -587,11 +587,11 @@ fn call(name: &str, arguments: Value) -> Value {
     })
 }
 
-fn search() -> Value {
+pub(crate) fn search() -> Value {
     call("integrations.search_tools", json!({"query": "tool"}))
 }
 
-fn select(tool: &str) -> Value {
+pub(crate) fn select(tool: &str) -> Value {
     call("integrations.use", json!({"tool": tool}))
 }
 
@@ -599,22 +599,27 @@ fn select(tool: &str) -> Value {
 /// resolves to loopback (RFC 6761's `.localhost`, which the host's resolver
 /// answers itself) and the metadata endpoint, declared, and `TOKEN`, the
 /// stand-in for `gh-token`, swapped at `api.example.com:443` alone.
-const NETWORKED: &str = "network = [\"probe.localhost:{port}\", \"169.254.169.254:80\"]\n\
+pub(crate) const NETWORKED: &str = "network = [\"probe.localhost:{port}\", \"169.254.169.254:80\"]\n\
                          [env]\nTOKEN = \"gh-token\"\n";
 
 /// A server whose launch reveals `signer` to it.
-const REVEALING: &str = "[env]\nSIGNER = \"signer\"\n";
+pub(crate) const REVEALING: &str = "[env]\nSIGNER = \"signer\"\n";
 
 /// Answer a launch's questions as `launch` says, and every other, an MCP
 /// call's, for the session.
-fn answering(launch: ApprovalResolution) -> impl Fn(&ApprovalRequest) -> ApprovalResolution {
+pub(crate) fn answering(
+    launch: ApprovalResolution,
+) -> impl Fn(&ApprovalRequest) -> ApprovalResolution {
     move |asked| match asked.capability.to_string().as_str() {
         "network.connect" | "secrets.use" | "secrets.reveal" => launch,
         _ => ApprovalResolution::AllowedSession,
     }
 }
 
-fn asked_for<'a>(asked: &'a [ApprovalRequest], capability: &str) -> Vec<&'a ApprovalRequest> {
+pub(crate) fn asked_for<'a>(
+    asked: &'a [ApprovalRequest],
+    capability: &str,
+) -> Vec<&'a ApprovalRequest> {
     asked
         .iter()
         .filter(|a| a.capability.to_string() == capability)
@@ -1316,7 +1321,7 @@ async fn a_persons_disable_stops_a_running_server_and_revokes_its_own_grants() {
 
 // ── An executable skill ───────────────────────────────────────────────────
 
-fn python_data() -> PathBuf {
+pub(crate) fn python_data() -> PathBuf {
     let data = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("oath-python");
     oath_runtime::python::install(&data)
         .expect("the managed Python runtime provisions (needs uv, and the network once)");
@@ -1326,7 +1331,7 @@ fn python_data() -> PathBuf {
 /// An executable skill `fetcher` in `dir` whose manifest declares a
 /// destination and `TOKEN`, the stand-in for `gh-token`; its one export
 /// says what its runner's environment holds.
-fn fetcher(dir: &Path) {
+pub(crate) fn fetcher(dir: &Path) {
     let write = |path: &str, content: &str| {
         let path = dir.join(path);
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();

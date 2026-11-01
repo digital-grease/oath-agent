@@ -49,6 +49,8 @@ mod memory_tools;
 mod message_wakeups;
 mod skills_and_mcp_acceptance;
 mod evaluation_acceptance;
+mod extensions_acceptance;
+mod extensions_seams;
 mod python_acceptance;
 mod memory_acceptance;
 mod context_compiler_acceptance;

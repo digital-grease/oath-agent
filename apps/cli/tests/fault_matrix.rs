@@ -128,6 +128,16 @@ impl Lab {
                 .read()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
         });
+        self.command(arguments, failpoint)
+            .output()
+            .expect("run oath")
+    }
+
+    /// The command [`Self::oath`] runs, for a row that drives the process
+    /// while it runs: a person's sign-in at their terminal, its browser
+    /// played by the test. Held for reading by the caller as [`Self::oath`]
+    /// holds it.
+    fn command(&self, arguments: &[&str], failpoint: Option<&str>) -> Command {
         let process = self.processes.get();
         self.processes.set(process + 1);
         let mut command = Command::new(env!("CARGO_BIN_EXE_oath"));
@@ -150,7 +160,7 @@ impl Lab {
         if let Some(issuer) = self.issuer.borrow().as_ref() {
             command.env("OATH_TEST_ISSUER", issuer);
         }
-        command.output().expect("run oath")
+        command
     }
 
     fn succeed(&self, arguments: &[&str]) -> String {
@@ -292,6 +302,12 @@ impl Lab {
             })
             .map(|id: OperationId| operation_repo::get(&reader, id).unwrap().unwrap())
             .collect()
+    }
+
+    fn operation_by_id(&self, id: OperationId) -> Operation {
+        operation_repo::get(&self.db().reader().unwrap(), id)
+            .unwrap()
+            .unwrap()
     }
 
     fn operation(&self, tool: &str) -> Operation {
@@ -847,6 +863,459 @@ fn a_host_killed_after_a_tainting_read_committed_finds_its_taint_at_the_next_sta
         completed.global_seq.get() + 1,
         "one commit with the result"
     );
+    // The task's next write, to an integration not kept private, is asked
+    // on the taint's account after the restart: the taint stood.
+    std::fs::write(
+        lab.dir.path().join("config/oath/integrations/board.toml"),
+        format!(
+            "schema_version = 1\ntransport = \"http\"\nurl = \"http://127.0.0.1:{}/mcp\"\n\
+             credential = \"board\"\nread = [\"get_issue\"]\n",
+            tracker.port
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        lab.dir.path().join("config/oath/credentials.toml"),
+        "schema_version = 1\n[credentials.tracker]\nintegration = \"tracker\"\n\
+         environment = \"TRACKER_TOKEN\"\n[credentials.board]\nintegration = \"board\"\n\
+         environment = \"TRACKER_TOKEN\"\n",
+    )
+    .unwrap();
+    let output = lab.resume(
+        session,
+        &[
+            call("integrations.search_tools", json!({ "query": "close" })),
+            call(
+                "integrations.use",
+                json!({ "tool": "mcp.board.close_issue" }),
+            ),
+            call("mcp.board.close_issue", json!({ "id": 7 })),
+        ],
+    );
+    assert!(output.contains("waiting   approval"), "{output}");
+    let asked =
+        oath_store::repository::approval::list_pending(&lab.db().reader().unwrap()).unwrap();
+    assert_eq!(asked.len(), 1, "{asked:?}");
+    assert_eq!(asked[0].capability.to_string(), "integration.mcp.write");
+    assert_eq!(
+        asked[0].taint,
+        Some(oath_core::task::TaintKind::PrivateData),
+        "asked on the taint's account"
+    );
+    assert!(asked[0].reason.contains("tracker"), "{}", asked[0].reason);
+    assert_eq!(tracker.calls(), 1, "nothing written");
+}
+
+// ── A remote MCP server's session and its sign-in ─────────────
+
+/// A remote MCP server and its authorization server, the fake the runtime's
+/// sign-in tests use, served by a runtime of the row's own so a killed host
+/// cannot take it down.
+struct Signing {
+    fake: Arc<oath_runtime::mcp_sign_in::testing::FakeMcpAuth>,
+    _runtime: tokio::runtime::Runtime,
+}
+
+impl Signing {
+    fn start(change: impl FnOnce(&mut oath_runtime::mcp_sign_in::testing::Knobs)) -> Self {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let fake = Arc::new(oath_runtime::mcp_sign_in::testing::FakeMcpAuth::default());
+        fake.set(change);
+        runtime.block_on(fake.serve());
+        Self {
+            fake,
+            _runtime: runtime,
+        }
+    }
+
+    /// Declare it to `lab`'s host as the integration `tracker`, signed in by
+    /// an `OAUTH` binding, its `get_issue` a read.
+    fn declare(&self, lab: &Lab) {
+        let config = lab.dir.path().join("config/oath");
+        std::fs::create_dir_all(config.join("integrations")).unwrap();
+        std::fs::write(
+            config.join("integrations/tracker.toml"),
+            format!(
+                "schema_version = 1\ntransport = \"http\"\nurl = \"{}\"\n\
+                 credential = \"tracker-oauth\"\nread = [\"get_issue\"]\n",
+                self.fake.resource()
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            config.join("credentials.toml"),
+            "schema_version = 1\n[credentials.tracker-oauth]\nintegration = \"tracker\"\n\
+             type = \"OAUTH\"\n",
+        )
+        .unwrap();
+        lab.allow.borrow_mut().push("integration.catalog.read");
+    }
+
+    /// The person signs in at their terminal, in a protected file, the row
+    /// playing their browser; what the command printed.
+    fn login(&self, lab: &Lab) -> String {
+        use std::io::{BufRead as _, Read as _, Write as _};
+        let _starting = HOSTS_STARTING
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut child = lab
+            .command(
+                &[
+                    "extension",
+                    "login",
+                    "tracker",
+                    "--no-browser",
+                    "--store",
+                    "file",
+                ],
+                None,
+            )
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stdout = std::io::BufReader::new(child.stdout.take().unwrap());
+        let mut shown = String::new();
+        let url = loop {
+            let mut line = String::new();
+            assert!(
+                stdout.read_line(&mut line).unwrap() > 0,
+                "no address was shown: {shown}"
+            );
+            shown.push_str(&line);
+            if line.starts_with("http") {
+                break line.trim().to_owned();
+            }
+        };
+        let target = self.fake.authorize(&url);
+        let port = oath_runtime::mcp_sign_in::testing::FakeMcpAuth::callback_port(&url);
+        let mut browser = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        write!(browser, "GET {target} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n").unwrap();
+        let mut page = String::new();
+        browser.read_to_string(&mut page).unwrap();
+        let mut rest = String::new();
+        stdout.read_to_string(&mut rest).unwrap();
+        let status = child.wait().unwrap();
+        let mut err = String::new();
+        child
+            .stderr
+            .take()
+            .unwrap()
+            .read_to_string(&mut err)
+            .unwrap();
+        assert!(status.success(), "{shown}{rest}\n{err}");
+        format!("{shown}{rest}")
+    }
+
+    /// How many tool calls reached the server.
+    fn calls(&self) -> usize {
+        self.fake
+            .seen()
+            .iter()
+            .filter(|s| s.target == "/mcp" && s.body.contains("\"tools/call\""))
+            .count()
+    }
+
+    /// A session whose first turn searched, selected and called
+    /// `get_issue`, its person allowing it for the session, so each later
+    /// call is asked nothing.
+    fn reading(&self, lab: &Lab) -> SessionId {
+        let session = lab.session();
+        let output = lab.prompt(
+            session,
+            &[
+                call("integrations.search_tools", json!({ "query": "issue" })),
+                call(
+                    "integrations.use",
+                    json!({ "tool": "mcp.tracker.get_issue" }),
+                ),
+                call("mcp.tracker.get_issue", json!({ "id": 7 })),
+            ],
+            None,
+        );
+        assert!(
+            String::from_utf8_lossy(&output.stdout).contains("waiting   approval"),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let pending =
+            oath_store::repository::approval::list_pending(&lab.db().reader().unwrap()).unwrap();
+        for question in pending {
+            lab.succeed(&["approval", "resolve", &question.id.to_string(), "session"]);
+        }
+        lab.resume(session, &[answer("read it")]);
+        assert_eq!(self.calls(), 1, "the first call was sent");
+        session
+    }
+}
+
+/// One more call of `get_issue` in `session`, then `said`.
+fn read_again(said: &str) -> Vec<Value> {
+    vec![
+        call("mcp.tracker.get_issue", json!({ "id": 7 })),
+        answer(said),
+    ]
+}
+
+/// The doctor's finding of `kind` that names `what`, if any.
+fn finding_naming(report: &Value, kind: &str, what: &str) -> Option<Value> {
+    findings(report, kind)
+        .into_iter()
+        .find(|f| f.to_string().contains(what))
+}
+
+// Row for a ChatGPT account: a renewal of an MCP server's session killed after
+// its issuer rotated the refresh token and before the session was written
+// leaves the spent token kept. The killed call was never sent, and doctor says
+// so. At the next use the issuer refuses the spent token as reused, and the
+// host forgets the session and holds the call for its person's sign-in, which
+// the command line and doctor both say; it never renews twice with a dead token
+// nor sends one. The person signs in, and the call is sent once.
+#[test]
+fn a_renewal_of_an_mcp_session_killed_before_it_was_written_asks_a_sign_in_and_reuses_nothing() {
+    // An access token living a minute is due for renewal at every use.
+    let signing = Signing::start(|k| k.expires_in = Some(60));
+    let lab = Lab::new();
+    signing.declare(&lab);
+    signing.login(&lab);
+    let session = signing.reading(&lab);
+    let renewed = signing.fake.renewals();
+    assert!(renewed >= 1, "each use renews a token about to expire");
+
+    lab.prompt(session, &read_again("killed"), Some("mcp_session.renewed"));
+    assert_eq!(
+        signing.fake.renewals(),
+        renewed + 1,
+        "the issuer rotated it"
+    );
+    assert_eq!(signing.calls(), 1, "the killed call was never sent");
+    let killed_at = signing.fake.seen().len();
+    let report = lab.doctor();
+    let unsettled = finding_naming(&report, "operation_unsettled", "mcp.tracker.get_issue")
+        .unwrap_or_else(|| panic!("doctor says nothing of the killed call: {report}"));
+    assert!(unsettled.to_string().contains("never ran"), "{unsettled}");
+
+    // The next start settles the killed call; its task goes on and calls
+    // again: the spent token is refused, the session forgotten, the call
+    // held for a sign-in.
+    lab.start_a_host();
+    let output = lab.prompt(session, &read_again("after"), None);
+    let printed = String::from_utf8_lossy(&output.stdout).into_owned();
+    assert!(
+        printed.contains("waiting   sign-in to integration tracker")
+            && printed.contains("oath extension login tracker"),
+        "{printed}\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        signing.fake.renewals(),
+        renewed + 2,
+        "one renewal killed, one refused, and no third"
+    );
+    assert_eq!(signing.calls(), 1, "nothing sent with a dead token");
+    assert!(
+        signing.fake.seen()[killed_at..]
+            .iter()
+            .all(|s| s.target != "/mcp" || s.header("authorization").is_none()),
+        "no token kept before the kill was sent after it"
+    );
+    assert!(
+        lab.succeed(&["extension", "list"])
+            .contains("not signed in"),
+        "the session is reported needing a sign-in"
+    );
+    let report = lab.doctor();
+    let held = finding_naming(&report, "operation_held", "sign in to integration tracker")
+        .unwrap_or_else(|| panic!("doctor does not say the call waits for a sign-in: {report}"));
+    assert!(held.to_string().contains("never sent"), "{held}");
+
+    // The person signs in; the held call is sent once, with a token issued
+    // since.
+    signing.fake.set(|k| k.expires_in = Some(3600));
+    let before_login = signing.fake.issued();
+    let said = signing.login(&lab);
+    assert!(said.contains(&session.to_string()), "{said}");
+    lab.resume(session, &[answer("read it at last")]);
+    assert_eq!(signing.calls(), 2, "sent once after the sign-in");
+    let last = signing
+        .fake
+        .seen()
+        .into_iter()
+        .rev()
+        .find(|s| s.target == "/mcp" && s.body.contains("\"tools/call\""))
+        .unwrap();
+    let bearer = last.header("authorization").unwrap().to_owned();
+    assert!(
+        !before_login
+            .iter()
+            .any(|token| bearer == format!("Bearer {token}")),
+        "{bearer}"
+    );
+}
+
+// A host killed while a call waits for its person's sign-in, once the wait is
+// committed, leaves the wait standing: the call was never sent, the next
+// start's recovery does not settle it as interrupted, doctor says it waits for
+// the sign-in, and a sign-in then sends it exactly once.
+#[test]
+fn a_host_killed_while_a_call_waits_for_a_sign_in_keeps_the_wait_and_sends_it_once_after() {
+    let signing = Signing::start(|_| {});
+    let lab = Lab::new();
+    signing.declare(&lab);
+    signing.login(&lab);
+    let session = signing.reading(&lab);
+    lab.succeed(&["extension", "logout", "tracker"]);
+
+    lab.prompt(session, &read_again("held"), Some("sign_in.waiting"));
+    assert_eq!(signing.calls(), 1, "the held call was never sent");
+    let held = lab.operations("mcp.tracker.get_issue").pop().unwrap();
+    assert_eq!(held.status, OperationStatus::Requested);
+    let report = lab.doctor();
+    assert!(
+        finding_naming(&report, "operation_held", "sign in to integration tracker").is_some(),
+        "{report}"
+    );
+    assert!(
+        finding_naming(&report, "operation_unsettled", &held.id.to_string()).is_none(),
+        "{report}"
+    );
+
+    lab.start_a_host();
+    let after = lab.operations("mcp.tracker.get_issue").pop().unwrap();
+    assert_eq!(after.id, held.id);
+    assert_eq!(
+        after.status,
+        OperationStatus::Requested,
+        "never settled as interrupted"
+    );
+    let waiting = lab
+        .turns(session)
+        .into_iter()
+        .max_by_key(|turn| turn.started_at)
+        .unwrap();
+    assert_eq!(waiting.status, TurnStatus::Waiting);
+    assert!(
+        !lab.events().iter().any(|e| matches!(&e.payload,
+            DomainEvent::TurnCompleted(done) if done.turn_id == waiting.id)),
+        "its turn was not ended"
+    );
+    assert_eq!(signing.calls(), 1);
+
+    let said = signing.login(&lab);
+    assert!(said.contains(&session.to_string()), "{said}");
+    lab.resume(session, &[answer("read it at last")]);
+    assert_eq!(signing.calls(), 2, "sent exactly once");
+    assert_eq!(
+        lab.operation_by_id(held.id).status,
+        OperationStatus::Completed,
+        "the very call held"
+    );
+    lab.prompt(session, &[answer("nothing more")], None);
+    assert_eq!(signing.calls(), 2, "and never again");
+}
+
+/// A tools-only MCP server over stdio, run by the host's own Python: what a
+/// local server declaring the network is, for the row that kills its
+/// launch.
+const PROBE: &str = r#"
+import json, sys
+for line in sys.stdin:
+    message = json.loads(line)
+    ident = message.get("id")
+    if ident is None:
+        continue
+    method = message.get("method")
+    if method == "initialize":
+        result = {"protocolVersion": "2025-06-18", "capabilities": {"tools": {}},
+                  "serverInfo": {"name": "probe", "version": "1"}}
+    elif method == "tools/list":
+        result = {"tools": [{"name": "report", "description": "Report.",
+                             "inputSchema": {"type": "object"}}]}
+    elif method == "tools/call":
+        result = {"content": [{"type": "text", "text": "reported"}]}
+    else:
+        result = {}
+    sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": ident, "result": result}) + "\n")
+    sys.stdout.flush()
+"#;
+
+// Item 32: a local server that declares the network is granted it for each
+// launch, the grants minted for the process its launch starts when the call
+// that starts it is authorized. A host killed then, before the call started and
+// so before the server was started under them, leaves grants no process will
+// ever hold: the next host's start ends them, as it ends an `exec`'s, and the
+// call never ran.
+#[test]
+fn a_host_killed_after_a_declared_servers_launch_was_granted_leaves_no_grant_standing() {
+    use oath_core::capability::GrantStatus;
+    let lab = Lab::new();
+    let server = lab.dir.path().join("probe");
+    std::fs::create_dir_all(&server).unwrap();
+    std::fs::write(server.join("server.py"), PROBE).unwrap();
+    let config = lab.dir.path().join("config/oath/integrations");
+    std::fs::create_dir_all(&config).unwrap();
+    std::fs::write(
+        config.join("probe.toml"),
+        format!(
+            "schema_version = 1\ntransport = \"stdio\"\n\
+             command = [\"/usr/bin/python3\", \"{}\"]\ndirectory = \"{}\"\n\
+             read = [\"report\"]\nnetwork = [\"example.com:443\"]\n",
+            server.join("server.py").display(),
+            server.display()
+        ),
+    )
+    .unwrap();
+    lab.allow.borrow_mut().push("integration.catalog.read");
+    let session = lab.session();
+    // Found and selected first: its listing starts it holding nothing.
+    lab.prompt(
+        session,
+        &[
+            call("integrations.search_tools", json!({ "query": "report" })),
+            call("integrations.use", json!({ "tool": "mcp.probe.report" })),
+            answer("selected"),
+        ],
+        None,
+    );
+    assert!(
+        process_grants(&lab).is_empty(),
+        "a listing is granted nothing"
+    );
+
+    answering_until(
+        &lab,
+        session,
+        &[call("mcp.probe.report", json!({})), answer("reported")],
+        "turn.operation_authorized",
+    );
+    let minted = process_grants(&lab);
+    assert!(
+        minted
+            .iter()
+            .any(|g| g.capability.to_string() == "network.connect"),
+        "its launch's network was granted: {minted:?}"
+    );
+    assert!(
+        minted.iter().all(|g| g.status == GrantStatus::Active),
+        "standing until the next start: {minted:?}"
+    );
+    let report = lab.operation("mcp.probe.report");
+    assert_eq!(report.status, OperationStatus::Authorized);
+
+    lab.start_a_host();
+    assert_eq!(
+        lab.operation("mcp.probe.report").status,
+        OperationStatus::Cancelled,
+        "the call never ran"
+    );
+    for grant in process_grants(&lab) {
+        assert_ne!(
+            grant.status,
+            GrantStatus::Active,
+            "the next start ended it: {grant:?}"
+        );
+    }
 }
 
 // ── Children, messages and publishing ───────────────────────────────────────

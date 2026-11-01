@@ -4501,7 +4501,32 @@ fn report_turn(
         }
         // It waits for a background process to end: a host that stays up
         // resumes it when one does; this one ends its processes as it stops, so
-        // the turn goes on at the next resume.
+        // the turn goes on at the next resume. A call waits for its person to
+        // sign in to a remote MCP server: which, and how to let it go on or
+        // fail it, never an approval that does not exist.
+        oath_core::session::TurnStatus::Waiting if outcome.waiting_on_sign_in.is_some() => {
+            let integration_id = outcome.waiting_on_sign_in.expect("guarded above");
+            let name = oath_store::repository::extension::get_integration(
+                &open_database(cli)?.reader().map_err(CliError::Store)?,
+                integration_id,
+            )
+            .map_err(CliError::Store)?
+            .map_or_else(
+                || integration_id.to_string(),
+                |integration| integration.name,
+            );
+            println!();
+            println!("waiting   sign-in to integration {name}");
+            for approval_id in &outcome.waiting_on {
+                println!("waiting   approval {approval_id}");
+            }
+            println!(
+                "a call waits for you to sign in, and nothing of it was sent: sign in with \
+                 `oath extension login {name}`, then run `oath session resume {session}`; \
+                 or decline with `oath extension login {name} --decline`, which fails it"
+            );
+            Ok(())
+        }
         oath_core::session::TurnStatus::Waiting if !outcome.waiting_on_processes.is_empty() => {
             println!();
             for process_id in &outcome.waiting_on_processes {

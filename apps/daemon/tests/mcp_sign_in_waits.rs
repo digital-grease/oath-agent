@@ -32,7 +32,7 @@ use oath_protocol::error::ProtocolErrorCode;
 use oath_runtime::mcp_sign_in::testing::FakeMcpAuth;
 use oath_runtime::mcp_sign_in::{McpSessions, SignInRequest};
 
-const TOOL: &str = "mcp.tracker.get_issue";
+pub(crate) const TOOL: &str = "mcp.tracker.get_issue";
 
 /// A keyring held in memory: the person's is never touched.
 #[derive(Debug, Default)]
@@ -68,7 +68,7 @@ impl AccountKeyring for MemoryKeyring {
     }
 }
 
-fn call(name: &str, arguments: serde_json::Value) -> serde_json::Value {
+pub(crate) fn call(name: &str, arguments: serde_json::Value) -> serde_json::Value {
     serde_json::json!({
         "kind": "RESPOND", "finish_reason": "TOOL_CALL",
         "items": [{ "kind": "TOOL_CALL", "call_id": "1", "name": name,
@@ -76,7 +76,7 @@ fn call(name: &str, arguments: serde_json::Value) -> serde_json::Value {
     })
 }
 
-fn text(message: &str) -> serde_json::Value {
+pub(crate) fn text(message: &str) -> serde_json::Value {
     serde_json::json!({
         "kind": "RESPOND", "finish_reason": "STOP",
         "items": [{ "kind": "ASSISTANT_TEXT", "text": message }]
@@ -85,19 +85,19 @@ fn text(message: &str) -> serde_json::Value {
 
 /// A daemon over the tracker's fake, with its configuration, its sessions
 /// and a temporary directory of its own.
-struct Lab {
+pub(crate) struct Lab {
     _dir: tempfile::TempDir,
-    config: std::path::PathBuf,
-    fake: Arc<FakeMcpAuth>,
-    sessions: McpSessions,
-    harness: Harness,
+    pub(crate) config: std::path::PathBuf,
+    pub(crate) fake: Arc<FakeMcpAuth>,
+    pub(crate) sessions: McpSessions,
+    pub(crate) harness: Harness,
 }
 
 impl Lab {
     /// A daemon whose first prompt searches, selects and calls the
     /// tracker's tool, its person allowing it for the session, and whose
     /// next prompts each call it once more.
-    async fn new() -> Self {
+    pub(crate) async fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();
         let fake = Arc::new(FakeMcpAuth::default());
         fake.serve().await;
@@ -146,7 +146,7 @@ impl Lab {
         }
     }
 
-    fn host(&self) -> &oath_runtime::extensions::ExtensionHost {
+    pub(crate) fn host(&self) -> &oath_runtime::extensions::ExtensionHost {
         self.harness
             .daemon
             .runtime()
@@ -154,12 +154,12 @@ impl Lab {
             .expect("the daemon reads integrations")
     }
 
-    fn integration_id(&self) -> ExtensionId {
+    pub(crate) fn integration_id(&self) -> ExtensionId {
         self.host().oauth_target("tracker").unwrap().0.id
     }
 
     /// Sign in as at the terminal, the test playing the browser.
-    async fn sign_in_at_the_terminal(&self) {
+    pub(crate) async fn sign_in_at_the_terminal(&self) {
         let fake = Arc::clone(&self.fake);
         let open = move |url: &Secret| {
             let url = url.expose_to_send().to_owned();
@@ -178,7 +178,7 @@ impl Lab {
             .unwrap();
     }
 
-    fn tool_calls(&self) -> usize {
+    pub(crate) fn tool_calls(&self) -> usize {
         self.fake
             .seen()
             .iter()
@@ -189,7 +189,7 @@ impl Lab {
 
 /// The person's browser: the authorization server sends it back to the
 /// host's loopback listener, which it then asks.
-fn browse(fake: &FakeMcpAuth, url: &str) {
+pub(crate) fn browse(fake: &FakeMcpAuth, url: &str) {
     let target = fake.authorize(url);
     let port = FakeMcpAuth::callback_port(url);
     let mut browser = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
@@ -198,7 +198,7 @@ fn browse(fake: &FakeMcpAuth, url: &str) {
     let _ = browser.read_to_string(&mut page);
 }
 
-async fn session(client: &Client) -> SessionId {
+pub(crate) async fn session(client: &Client) -> SessionId {
     match client
         .call(Request::SessionCreate(SessionCreateParams {
             principal_id: None,
@@ -213,7 +213,7 @@ async fn session(client: &Client) -> SessionId {
     }
 }
 
-async fn prompt(client: &Client, session_id: SessionId, text: &str) {
+pub(crate) async fn prompt(client: &Client, session_id: SessionId, text: &str) {
     client
         .call(Request::SessionPrompt(SessionPromptParams {
             session_id,
@@ -225,7 +225,7 @@ async fn prompt(client: &Client, session_id: SessionId, text: &str) {
         .expect("prompt");
 }
 
-async fn snapshot(client: &Client, session_id: SessionId) -> SessionSnapshot {
+pub(crate) async fn snapshot(client: &Client, session_id: SessionId) -> SessionSnapshot {
     let attached = client
         .call(Request::SessionAttach(SessionAttachParams {
             session_id,
@@ -244,7 +244,7 @@ async fn snapshot(client: &Client, session_id: SessionId) -> SessionSnapshot {
 }
 
 /// Answer every approval the session waits on, for the session.
-async fn allow(client: &Client, reader: &Client, session_id: SessionId) {
+pub(crate) async fn allow(client: &Client, reader: &Client, session_id: SessionId) {
     for approval in snapshot(reader, session_id).await.pending_approvals {
         client
             .call(Request::ApprovalResolve(ApprovalResolveParams {
@@ -257,7 +257,7 @@ async fn allow(client: &Client, reader: &Client, session_id: SessionId) {
 }
 
 /// The frame of the session's turn ending `outcome`.
-async fn ended(events: &mut EventStream, session_id: SessionId, outcome: &str) {
+pub(crate) async fn ended(events: &mut EventStream, session_id: SessionId, outcome: &str) {
     common::wait_for(events, |frame| {
         frame.session_id == Some(session_id)
             && frame.event.as_str() == "turn.completed"
