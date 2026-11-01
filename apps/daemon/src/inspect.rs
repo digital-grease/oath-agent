@@ -120,6 +120,9 @@ fn agent(
         success_criteria: found.task.success_criteria.clone(),
         constraints: found.task.initial_constraints.clone(),
         files_offered: found.task.context_spec.files.clone(),
+        // What its delegation handed it, so its reach is visible.
+        skills_handed: found.task.context_spec.skills.clone(),
+        tools_handed: found.task.context_spec.tools.clone(),
         structured_result: found.task.result_schema.is_some(),
         current: found.state.current.clone(),
         completed: found.state.completed.clone(),

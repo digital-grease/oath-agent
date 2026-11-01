@@ -273,7 +273,7 @@ async fn an_implementer_holds_its_write_authority_over_its_own_view_only() {
     let profile = agent::get_profile(&reader, child.profile_id)
         .unwrap()
         .unwrap();
-    assert_eq!(profile.qualified_name(), "implementer@1");
+    assert_eq!(profile.qualified_name(), "implementer@2");
     let contract = task::get(&reader, child.task_id).unwrap().unwrap();
     assert_eq!(contract.workspace_spec.mode, WorkspaceMode::OverlayRw);
     let view = workspace::get(&reader, child.workspace_id.unwrap())
@@ -2198,7 +2198,7 @@ async fn an_implementer_asked_before_writing_runs_in_a_read_only_view() {
 }
 
 // Sweep: a verifier's turn is routed as the `VERIFICATION` workload, by
-// `verifier@2`, which prefers a model family other than its implementer's. With
+// `verifier@3`, which prefers a model family other than its implementer's. With
 // one deployment, of the implementer's family, the verifier is still routed to
 // it: the preference is scored and never excludes, and its decision records the
 // score it kept.
@@ -2211,7 +2211,7 @@ async fn a_verifier_routes_as_verification_preferring_another_family() {
     let profile = agent::get_profile(&reader, verifier.profile_id)
         .unwrap()
         .unwrap();
-    assert_eq!(profile.version, 2);
+    assert_eq!(profile.version, 3);
     assert!(profile.inference_requirements.prefer_different_model_family);
 
     let leases =
@@ -2521,9 +2521,11 @@ async fn a_childs_write_instructs_no_one_and_a_published_change_set_holds_the_fi
         "The person's rules.\n",
         "the child wrote its own view"
     );
-    // The child compiled none of its view's files.
+    // The child compiled the person's file, never its view's, before its
+    // write and after it.
     let child = the_child(&lab, session_id, "implementer");
     let reader = lab.db.reader().unwrap();
+    let mut compiled = 0;
     for turn in session::list_turns(&reader, session_id)
         .unwrap()
         .into_iter()
@@ -2532,15 +2534,31 @@ async fn a_childs_write_instructs_no_one_and_a_published_change_set_holds_the_fi
         for manifest in
             oath_store::repository::inference::list_manifests_for_turn(&reader, turn.id).unwrap()
         {
-            assert!(
-                !manifest
-                    .selected_fragments
-                    .iter()
-                    .any(|f| f.kind == oath_core::context::FragmentKind::ProjectInstruction),
-                "a child's own write never instructs it"
-            );
+            for fragment in manifest
+                .selected_fragments
+                .iter()
+                .filter(|f| f.kind == oath_core::context::FragmentKind::ProjectInstruction)
+            {
+                compiled += 1;
+                assert_eq!(fragment.source_ref, "instruction:AGENTS.md");
+                assert_eq!(
+                    fragment.context_authority,
+                    oath_core::context::ContextAuthority::TrustedProjectPolicy
+                );
+                assert_eq!(
+                    fragment.freshness,
+                    oath_core::context::Freshness::SourceHash {
+                        hash: person.clone()
+                    },
+                    "a child's own write never instructs it"
+                );
+            }
         }
     }
+    assert!(
+        compiled > 1,
+        "the person's file, in each of the child's calls"
+    );
     drop(reader);
 
     // The root's next turn reads the person's folder, as it is.

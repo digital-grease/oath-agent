@@ -2911,6 +2911,20 @@
             "type": "string"
           }
         },
+        "skills_handed": {
+          "description": "The declarative skills its delegation handed it, by name, active in it from\nits first call. Absent when none, as for every root.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "tools_handed": {
+          "description": "The MCP tools and executable skill exports its delegation handed it, by\nlocal name, offered to it as if selected. Absent when none.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
         "structured_result": {
           "description": "Whether it must return a structured result.",
           "type": "boolean"

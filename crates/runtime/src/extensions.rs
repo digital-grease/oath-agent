@@ -6,8 +6,10 @@
 //! catalog fragment naming the integrations and declarative skills it may
 //! use, searches the integrations' tools and the skills with
 //! `integrations.search_tools`, and takes up a skill with `skills.activate`,
-//! whose body is compiled into its context from its next call. Children get
-//! none of this in this milestone.
+//! whose body is compiled into its context from its next call. A child has
+//! no catalog and no discovery tool: it uses the skills, MCP tools and
+//! executable skill exports its delegation handed it, each over that item alone
+//! ([`crate::handed`]).
 //!
 //! A skill's text is its author's words, compiled with the authority of a
 //! skill's contribution, below the task's records and every trusted
@@ -700,6 +702,22 @@ impl ExtensionHost {
             })
     }
 
+    /// The declarative skill named `name` that takes part now, if one does.
+    #[must_use]
+    pub fn declarative_skill(&self, name: &str) -> Option<oath_core::ids::ExtensionId> {
+        self.taking_part()
+            .ok()?
+            .into_iter()
+            .find_map(|(found, record)| match &found.kind {
+                FoundKind::Skill(skill)
+                    if skill.manifest.is_none() && skill.identity.name == name =>
+                {
+                    Some(record.id)
+                }
+                _ => None,
+            })
+    }
+
     /// What was found and takes part now, with its record. A record read
     /// again from the store, so a person's enable or disable since the host
     /// found it decides.
@@ -1027,7 +1045,7 @@ impl ExtensionHost {
 
     /// The integration that takes part and offers `local_name`, available,
     /// with its configuration.
-    fn offering(
+    pub(crate) fn offering(
         &self,
         local_name: &str,
     ) -> CapabilityResult<(

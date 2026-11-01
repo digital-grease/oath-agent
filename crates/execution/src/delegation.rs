@@ -62,6 +62,50 @@ pub fn view_only(capability: &Capability) -> bool {
     VIEW_ONLY.contains(&capability.to_string().as_str())
 }
 
+/// The capabilities a child may be delegated only over the items its
+/// delegation hands it, never its parent's whole workspace: a declarative
+/// skill, an MCP tool or an executable skill's export, each its own
+/// [`ResourceScope::Integration`]. The parent's grant is over the session's
+/// workspace, which every integration taking part in the session lies within,
+/// so a grant over one of its items is an attenuation of it (narrower-scope
+/// term); whether the integration takes part is the runtime's to check, against
+/// what the session found. A tool or an export is named by its item; a skill is
+/// the whole of its own scope. `integration.catalog.read` is not among them,
+/// and is never delegated.
+pub const ITEM_ONLY: &[&str] = &[
+    "integration.skill.read",
+    "integration.skill.invoke",
+    "integration.mcp.read",
+    "integration.mcp.write",
+];
+
+/// Whether `capability` is delegable only over a handed item
+/// ([`ITEM_ONLY`]).
+#[must_use]
+pub fn item_only(capability: &Capability) -> bool {
+    ITEM_ONLY.contains(&capability.to_string().as_str())
+}
+
+/// Whether `requested` is a scope a child's grant of the item-only
+/// `capability` may have, narrowed from a parent's `granted`: an
+/// integration's scope, naming its item where the capability calls one
+/// (a tool's or an export's), and within the parent's, which is the session's
+/// workspace or that integration itself.
+fn narrows_to_item(
+    capability: &Capability,
+    granted: &ResourceScope,
+    requested: &ResourceScope,
+) -> bool {
+    let ResourceScope::Integration { item, .. } = requested else {
+        return false;
+    };
+    let names_an_item = capability.to_string() != "integration.skill.read";
+    if names_an_item != item.is_some() {
+        return false;
+    }
+    matches!(granted, ResourceScope::Workspace { .. }) || scope_covers(granted, requested)
+}
+
 /// What a child is asked to receive.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChildGrantRequest {
@@ -125,6 +169,7 @@ pub fn derive_child_grant(
     match &request.view {
         // Scoped to the child's view: the view is a view of the parent's
         // workspace, owned by the child, and is exactly what was asked for.
+        Some(_) if item_only(&request.capability) => return Err(DenialReason::NotDelegable),
         Some(view) => {
             let asked_for_view = request.resource_scope
                 == ResourceScope::Workspace {
@@ -141,6 +186,17 @@ pub fn derive_child_grant(
                 && !view.status.is_terminal();
             if !(asked_for_view && of_parent && childs) {
                 return Err(DenialReason::NoMatchingGrant);
+            }
+        }
+        // An integration's item: narrowed from the parent's grant to exactly
+        // the item handed, and never delegated whole.
+        None if item_only(&request.capability) => {
+            if !narrows_to_item(
+                &request.capability,
+                &parent.resource_scope,
+                &request.resource_scope,
+            ) {
+                return Err(DenialReason::NotDelegable);
             }
         }
         None => {

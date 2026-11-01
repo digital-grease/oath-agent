@@ -101,10 +101,12 @@ pub struct AgentProfile {
     // Domain model also gives a profile `skill_refs`, `delegation_policy`,
     // `memory_policy`, and `context_policy`. Skills for a profile are not: it
     // offers skills to the root agent from the host's catalog, never through a
-    // profile. Delegation is already expressed, inside `capability_ceiling`,
-    // because delegability is an authority question rather than a behavioural
-    // one. Memory and context policy are the host's, and `HarnessPolicy`'s where
-    // a person adopted one, not a profile's.
+    // profile; and a child's come from its delegation's `ContextSpec`, never its
+    // profile (item 6), so `skill_refs` stays unbuilt. Delegation is already
+    // expressed, inside `capability_ceiling`, because delegability is an
+    // authority question rather than a behavioural one. Memory and context
+    // policy are the host's, and `HarnessPolicy`'s where a person adopted one,
+    // not a profile's.
     //
     // All are absent rather than stubbed, so no code can start depending on a
     // guess about their shape.

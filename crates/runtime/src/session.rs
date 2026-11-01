@@ -1375,6 +1375,11 @@ impl InProcessSessionRuntime {
         if let Some(view) = view {
             filesystem = filesystem.in_view(view.id);
             process = process.in_view(view.id, ephemeral);
+            if let Some(extensions) = extensions {
+                // A child's processes see the skills its delegation handed
+                // it, activated for its task.
+                process = process.with_mounts(Arc::new(extensions.clone()));
+            }
         } else {
             // A root's processes alone name secret references, resolved from
             // the bindings a person declared for processes through the
@@ -1438,7 +1443,14 @@ impl InProcessSessionRuntime {
             ),
             None => catalog,
         };
-        let host = self.agent_host().filter(|_| delegates);
+        // Its delegations hand children items of the session's extensions.
+        let host = self
+            .agent_host()
+            .filter(|_| delegates)
+            .map(|host| match extensions {
+                Some(extensions) => host.with_extensions(extensions.clone()),
+                None => host,
+            });
         // A child messages its parent; a root that may have children
         // messages them. A root with no children to have is offered nothing to
         // send.
@@ -1476,9 +1488,29 @@ impl InProcessSessionRuntime {
         &self,
         root: WorkspaceRoot,
         view: &oath_core::workspace::Workspace,
+        extensions: Option<&crate::extensions::ExtensionHost>,
         classified: oath_execution::protected::ClassifiedPaths,
     ) -> ToolCatalog {
-        self.catalog_with(root, false, Some(view), None, classified)
+        let catalog = self.catalog_with(root, false, Some(view), extensions, classified);
+        // The session's extensions, of which a child uses only what its
+        // delegation handed it: no catalog and no discovery tool.
+        match extensions {
+            Some(extensions) => catalog.with_extensions(
+                Arc::new(
+                    oath_execution::capability::integration::BrokeredIntegration::new(Arc::new(
+                        PolicyBroker::new(
+                            Arc::clone(&self.db),
+                            Arc::clone(&self.writer),
+                            Arc::clone(&self.clock),
+                            Vec::new(),
+                            SupportedCapabilities::this_build(),
+                        ),
+                    )),
+                ),
+                extensions.clone(),
+            ),
+            None => catalog,
+        }
     }
 
     /// Native memory, unless a lab switched it off. Working memory is not
@@ -1566,6 +1598,14 @@ impl InProcessSessionRuntime {
                 RuntimeError::Configuration(format!("child {} has no view", child.id))
             })?;
         let root = WorkspaceRoot::open(workspaces.directory(&view))?;
+        // The session's extensions, as its root meets them, of which the child
+        // uses what it was handed.
+        let extensions = self
+            .roots
+            .get(identity.workspace_id)?
+            .extensions
+            .as_ref()
+            .map(|extensions| extensions.for_session(identity.session_id));
         Ok(ChildScope {
             handle: SessionHandle {
                 session_id: identity.session_id,
@@ -1582,6 +1622,7 @@ impl InProcessSessionRuntime {
                     .catalog_in_view(
                         root,
                         &view,
+                        extensions.as_ref(),
                         self.roots.directories().classified(identity.workspace_id),
                     )
                     .for_child(view.mode);
@@ -4218,7 +4259,8 @@ impl InProcessSessionRuntime {
             extensions.as_ref(),
             root.classified.clone(),
         );
-        // The root agent alone meets the host's extensions in this milestone.
+        // The root agent meets the host's extensions whole; a child, only what
+        // its delegation hands it.
         Ok(match &extensions {
             Some(extensions) => catalog.with_extensions(
                 Arc::new(

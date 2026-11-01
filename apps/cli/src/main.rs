@@ -4305,6 +4305,13 @@ fn print_inspection(response: &Response, view: Option<ContextView<'_>>) {
             for constraint in &result.constraints {
                 println!("bound by  {constraint}");
             }
+            // What its delegation handed it.
+            for skill in &result.skills_handed {
+                println!("skill     {skill}");
+            }
+            for tool in &result.tools_handed {
+                println!("tool      {tool}");
+            }
             for (label, items) in [
                 ("doing    ", &result.current),
                 ("done     ", &result.completed),

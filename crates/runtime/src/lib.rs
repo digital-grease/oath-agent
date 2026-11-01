@@ -82,7 +82,7 @@
 //! [`gateway`] reaches each integration's server, starting a local one in a sandbox
 //! of its own with the session's grants narrowed to what it was configured for, and
 //! [`skills`] runs an executable skill's export with its caller's grants within the
-//! skill's ceiling. Children meet no extensions yet.
+//! skill's ceiling. Children met no extensions.
 //!
 //! [`models`] reads the deployments `models.toml` declares, records each model and
 //! deployment by its name with what it declares it can do, and builds the one
@@ -192,6 +192,13 @@
 //! of the task's sends outward, under the built-in taint rule, whatever a standing
 //! answer or a policy file allows.
 //!
+//! A child is handed what its delegation names: [`handed`] resolves its skills and
+//! tools against what takes part now, refusing a local server that mounts a
+//! workspace; [`agents`] derives a grant for each item from its parent's, within its
+//! profile's ceiling, and commits its skills active and its tools selected with its
+//! admission. It has no catalog and no discovery tool, and reads its instruction
+//! files from the person's folder at its parent's standing, as a root turn does.
+//!
 //! # The session lifecycle
 //!
 //! A person pauses a session, and it starts no model call: a turn finishes what it
@@ -255,6 +262,7 @@ pub mod extensions;
 pub mod gateway;
 pub mod grant_sweep;
 pub mod grants;
+pub mod handed;
 pub mod harness;
 pub mod history_tools;
 pub mod host_commands;

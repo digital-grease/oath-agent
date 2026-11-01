@@ -53,11 +53,14 @@ use crate::budget::{ROOT_MAX_CHILDREN, ROOT_MAX_RUNNING_CHILDREN, TurnSpend};
 
 /// The built-in explorer's name.
 pub const EXPLORER: &str = "explorer";
-/// Its version.
-pub const EXPLORER_VERSION: u32 = 1;
+/// Its version: 2, whose `explorer@2` may be handed read items. A version is
+/// never changed once recorded, so the wider ceiling is a new one.
+pub const EXPLORER_VERSION: u32 = 2;
 
-/// The capabilities `explorer@1` may hold: the delegable read capabilities,
-/// proposing memory and noting its own working memory messaging its parent.
+/// The capabilities `explorer@2` may hold: the delegable read capabilities,
+/// proposing memory and noting its own working memory messaging its parent the
+/// read items a delegation hands it: declarative skills and MCP tools
+/// classified read, each over that item alone.
 pub const EXPLORER_CEILING: &[&str] = &[
     "filesystem.read",
     "artifact.read",
@@ -66,17 +69,22 @@ pub const EXPLORER_CEILING: &[&str] = &[
     "memory.propose",
     "memory.note",
     "agents.message",
+    "integration.skill.read",
+    "integration.mcp.read",
 ];
 
 /// The built-in implementer's name.
 pub const IMPLEMENTER: &str = "implementer";
-/// Its version.
-pub const IMPLEMENTER_VERSION: u32 = 1;
+/// Its version: 2, whose `implementer@2` may be handed write tools and
+/// executable exports.
+pub const IMPLEMENTER_VERSION: u32 = 2;
 
-/// The capabilities `implementer@1` may hold: the explorer's, and every
+/// The capabilities `implementer@2` may hold: the explorer's, and every
 /// filesystem mutation and `exec`, each delegated only over its own
 /// `OVERLAY_RW` view. No background process and no signal; Python is refused to
-/// every delegated agent, whatever it holds.
+/// every delegated agent, whatever it holds. Every item a delegation may hand:
+/// skills, MCP tools read or write, and executable skills' exports, each over
+/// that item alone.
 pub const IMPLEMENTER_CEILING: &[&str] = &[
     "filesystem.read",
     "artifact.read",
@@ -90,18 +98,23 @@ pub const IMPLEMENTER_CEILING: &[&str] = &[
     "filesystem.rename",
     "process.exec",
     "agents.message",
+    "integration.skill.read",
+    "integration.mcp.read",
+    "integration.mcp.write",
+    "integration.skill.invoke",
 ];
 
 /// The built-in verifier's name.
 pub const VERIFIER: &str = "verifier";
 /// Its version: 2, whose `verifier@2` prefers a model family other than its
-/// implementer's. A version is never changed once recorded, so the preference
-/// is a new one.
-pub const VERIFIER_VERSION: u32 = 2;
+/// implementer's, and 3, whose `verifier@3` may be handed read items. A version
+/// is never changed once recorded, so each is a new one.
+pub const VERIFIER_VERSION: u32 = 3;
 
-/// The capabilities `verifier@2` may hold: the explorer's, and `exec` over its
+/// The capabilities `verifier@3` may hold: the explorer's, and `exec` over its
 /// own `EPHEMERAL` view, which is mounted read-write so it can build and test
-/// what it judges without being able to change it with its tools.
+/// what it judges without being able to change it with its tools; and, as the
+/// explorer, the read items a delegation hands it.
 pub const VERIFIER_CEILING: &[&str] = &[
     "filesystem.read",
     "artifact.read",
@@ -111,6 +124,8 @@ pub const VERIFIER_CEILING: &[&str] = &[
     "memory.note",
     "process.exec",
     "agents.message",
+    "integration.skill.read",
+    "integration.mcp.read",
 ];
 
 /// Every built-in profile a child may be made from, by name.
@@ -243,6 +258,14 @@ pub struct DelegateRequest {
     /// profile's default when unset, and only `HIDDEN` for a verifier.
     #[serde(default)]
     pub sibling_reasoning: Option<oath_core::task::SiblingReasoning>,
+    /// The declarative skills handed to the child, by name, each active in
+    /// it from its first call.
+    #[serde(default)]
+    pub skills: Vec<String>,
+    /// The MCP tools and executable skill exports handed to the child, by
+    /// local name, each offered to it as if it had selected it.
+    #[serde(default)]
+    pub tools: Vec<String>,
 }
 
 /// The `details` a verifier's result carries, set by the host whatever the
@@ -381,6 +404,9 @@ pub struct AgentHost {
     default_limits: ResourceLimits,
     /// The profiles in effect for a root, the built-ins' alone when none.
     profiles: Option<ProfileSource>,
+    /// The session's extensions, which a delegation hands a child items; none
+    /// hands nothing.
+    extensions: Option<crate::extensions::ExtensionHost>,
 }
 
 /// The profiles in effect for the root a workspace identity names.
@@ -422,7 +448,15 @@ impl AgentHost {
             adapters,
             default_limits,
             profiles: None,
+            extensions: None,
         }
+    }
+
+    /// The same host, handing a child items of `extensions`, its session's.
+    #[must_use]
+    pub(crate) fn with_extensions(mut self, extensions: crate::extensions::ExtensionHost) -> Self {
+        self.extensions = Some(extensions);
+        self
     }
 
     /// The same host, making children from the profiles `source` says are
@@ -540,12 +574,22 @@ impl AgentHost {
         drop(reader);
         // Asked for by name only if it named them: a delegation that asked for
         // its profile's ceiling asked for what its parent could give.
+        // An item's grant is handed again by its item, never asked for by
+        // name.
         let asked: Vec<Capability> = lost_task
             .capability_request
             .iter()
+            .filter(|requested| !oath_execution::delegation::item_only(&requested.capability))
             .map(|requested| requested.capability.clone())
             .collect();
-        let capabilities = if asked == profile.capability_ceiling.allowed {
+        let ceiling: Vec<Capability> = profile
+            .capability_ceiling
+            .allowed
+            .iter()
+            .filter(|capability| !oath_execution::delegation::item_only(capability))
+            .cloned()
+            .collect();
+        let capabilities = if asked == ceiling {
             Vec::new()
         } else {
             asked.iter().map(ToString::to_string).collect()
@@ -563,6 +607,8 @@ impl AgentHost {
             result_schema: None,
             inputs: lost_task.context_spec.inputs.clone(),
             sibling_reasoning: Some(lost_task.context_spec.sibling_reasoning),
+            skills: lost_task.context_spec.skills.clone(),
+            tools: lost_task.context_spec.tools.clone(),
         };
         self.admit(
             authorization,
@@ -783,18 +829,43 @@ impl AgentHost {
                 .max(1),
         );
 
+        // What it is handed of the session's extensions: each skill and tool
+        // taking part now, resolved before any grant is derived for it, a local
+        // server that mounts a workspace refused.
+        let handed_spec = ContextSpec {
+            skills: request.skills.clone(),
+            tools: request.tools.clone(),
+            ..ContextSpec::default()
+        };
+        let handed = crate::handed::resolve(self.extensions.as_ref(), &handed_spec)?;
+
         // Capabilities: each derived from a grant the caller holds and may
-        // delegate, within the profile's ceiling.
+        // delegate, within the profile's ceiling. An item's is derived for the
+        // item handed, never asked for by name.
         let child_id: AgentId = self.writer.ids().next();
         let asked: Vec<Capability> = if request.capabilities.is_empty() {
-            profile.capability_ceiling.allowed.clone()
+            profile
+                .capability_ceiling
+                .allowed
+                .iter()
+                .filter(|capability| !oath_execution::delegation::item_only(capability))
+                .cloned()
+                .collect()
         } else {
             request
                 .capabilities
                 .iter()
                 .map(|name| {
-                    name.parse()
-                        .map_err(|_| refused(format!("`{name}` is not a capability")))
+                    let capability: Capability = name
+                        .parse()
+                        .map_err(|_| refused(format!("`{name}` is not a capability")))?;
+                    if oath_execution::delegation::item_only(&capability) {
+                        return Err(refused(format!(
+                            "`{name}` is delegated only with the items a delegation hands: name \
+                             the skills in `skills` and the tools in `tools`"
+                        )));
+                    }
+                    Ok(capability)
                 })
                 .collect::<Result<_, _>>()?
         };
@@ -816,7 +887,10 @@ impl AgentHost {
             ended_at: None,
         };
         let derive_all = |view: &oath_core::workspace::Workspace| {
-            self.derive_grants(request, &asked, &held, &profile, child_id, view, now)
+            let mut grants =
+                self.derive_grants(request, &asked, &held, &profile, child_id, view, now)?;
+            grants.extend(self.derive_handed(&handed, &held, &profile, child_id, now)?);
+            Ok::<_, CapabilityError>(grants)
         };
         derive_all(&provisional)?;
 
@@ -909,17 +983,22 @@ impl AgentHost {
                 inherited_constraint_ids: inherited_ids,
                 inputs: request.inputs.clone(),
                 sibling_reasoning,
-                // What a delegation hands a child of its parent's skills and
-                // tools is 's.
-                skills: Vec::new(),
-                tools: Vec::new(),
+                // What it is handed of its parent's skills and tools, in the
+                // record its reach is read from.
+                skills: request.skills.clone(),
+                tools: request.tools.clone(),
             },
+            // What it asked for, and each item it was handed by its scope.
             capability_request: asked
                 .iter()
                 .map(|capability| RequestedCapability {
                     capability: capability.clone(),
                     resource_scope: None,
                 })
+                .chain(handed.iter().map(|item| RequestedCapability {
+                    capability: item.capability.clone(),
+                    resource_scope: Some(item.scope.clone()),
+                }))
                 .collect(),
             workspace_spec: WorkspaceSpec { mode },
             budget_id: Some(budget.id),
@@ -985,7 +1064,13 @@ impl AgentHost {
             }
             builder.build()
         };
+        // Its handed skills active from its first call and its handed tools
+        // offered as if selected, committed with its admission; the selections
+        // follow its own record.
+        let (activations, selections) =
+            crate::handed::admission(&handed, child_id, child_task_id, now, event);
         let mut admit = vec![StateMutation::InsertAgent(Box::new(child.clone()))];
+        admit.extend(selections);
         if new_profile {
             admit.insert(
                 0,
@@ -1053,6 +1138,7 @@ impl AgentHost {
                 ))],
             ));
         }
+        batch.extend(activations);
         // What it receives at admission taints it in the same commit: a
         // delegation from a tainted task, a tainted maker's change set or a
         // tainted source's result handed to it, and the lost task a restart
@@ -1181,6 +1267,76 @@ impl AgentHost {
                 Err(reason) => {
                     return Err(refused(format!(
                         "`{capability}` cannot be delegated: {reason:?}"
+                    )));
+                }
+            }
+        }
+        Ok(grants)
+    }
+
+    /// The grants a child of `profile` is given for what its delegation
+    /// hands it: each derived from a grant its parent holds of the item's
+    /// capability and may delegate, narrowed to exactly that item, within the
+    /// profile's ceiling. Every item named must be derivable: one that is not
+    /// refuses the delegation, saying which and why.
+    fn derive_handed(
+        &self,
+        handed: &[crate::handed::HandedItem],
+        held: &[CapabilityGrant],
+        profile: &AgentProfile,
+        child_id: AgentId,
+        now: oath_core::Timestamp,
+    ) -> Result<Vec<CapabilityGrant>, CapabilityError> {
+        let mut grants = Vec::new();
+        for item in handed {
+            let parents: Vec<&CapabilityGrant> = held
+                .iter()
+                .filter(|g| g.capability == item.capability)
+                .collect();
+            let Some(parent) = parents
+                .iter()
+                .find(|g| g.delegation_policy.allowed)
+                .or_else(|| parents.first())
+            else {
+                return Err(refused(format!(
+                    "`{}` cannot be handed: it is used under `{}`, which this agent does not \
+                     hold, so it cannot be delegated",
+                    item.name, item.capability
+                )));
+            };
+            let child_request = ChildGrantRequest {
+                child_agent_id: child_id,
+                capability: item.capability.clone(),
+                resource_scope: item.scope.clone(),
+                view: None,
+                lifetime: GrantLifetime::Task,
+                constraints: GrantConstraints::default(),
+                expires_at: None,
+                delegation: DelegationPolicy::default(),
+                reason: format!("handed to child {child_id}: {}", item.name),
+            };
+            match derive_child_grant(
+                parent,
+                &child_request,
+                &profile.capability_ceiling,
+                self.writer.ids().next(),
+                now,
+            ) {
+                Ok(grant) => grants.push(grant),
+                Err(oath_core::capability::DenialReason::AboveProfileCeiling) => {
+                    return Err(refused(format!(
+                        "`{}` cannot be handed to `{}`: it is used under `{}`, which its \
+                         ceiling does not hold; an explorer and a verifier are handed read \
+                         tools and skills alone",
+                        item.name,
+                        profile.qualified_name(),
+                        item.capability
+                    )));
+                }
+                Err(reason) => {
+                    return Err(refused(format!(
+                        "`{}` cannot be handed: `{}` cannot be delegated: {reason:?}",
+                        item.name, item.capability
                     )));
                 }
             }
@@ -3170,5 +3326,45 @@ mod tests {
         .unwrap();
         assert_eq!(read.verdict, Verdict::Pass);
         assert_eq!(read.checks.len(), 2);
+    }
+
+    // An explorer and a verifier may be handed read items alone, skills and
+    // tools classified read; an implementer every item, write tools and
+    // executable exports included; no profile holds the catalog. Each is a new
+    // version, since a recorded version never changes.
+    #[test]
+    fn explorers_and_verifiers_hold_read_items_alone_and_no_profile_the_catalog() {
+        let has = |ceiling: &[&str], name: &str| ceiling.contains(&name);
+        for ceiling in [EXPLORER_CEILING, VERIFIER_CEILING] {
+            assert!(has(ceiling, "integration.skill.read"));
+            assert!(has(ceiling, "integration.mcp.read"));
+            assert!(!has(ceiling, "integration.mcp.write"));
+            assert!(!has(ceiling, "integration.skill.invoke"));
+        }
+        for item in oath_execution::delegation::ITEM_ONLY {
+            assert!(has(IMPLEMENTER_CEILING, item), "{item}");
+        }
+        for ceiling in [EXPLORER_CEILING, VERIFIER_CEILING, IMPLEMENTER_CEILING] {
+            assert!(!has(ceiling, "integration.catalog.read"));
+            assert!(!has(ceiling, "integration.a2a.delegate"));
+        }
+        assert_eq!(
+            (EXPLORER_VERSION, IMPLEMENTER_VERSION, VERIFIER_VERSION),
+            (2, 2, 3)
+        );
+    }
+
+    // (`grants.rs`): the four item capabilities are delegable one level down
+    // from the root's grants; the catalog and a remote agent's delegation are
+    // not.
+    #[test]
+    fn the_item_capabilities_are_delegable_and_the_catalog_is_not() {
+        let capability = |name: &str| name.parse::<Capability>().unwrap();
+        for item in oath_execution::delegation::ITEM_ONLY {
+            assert!(crate::grants::delegable(&capability(item)), "{item}");
+        }
+        for never in ["integration.catalog.read", "integration.a2a.delegate"] {
+            assert!(!crate::grants::delegable(&capability(never)), "{never}");
+        }
     }
 }

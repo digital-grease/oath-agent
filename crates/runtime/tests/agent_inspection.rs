@@ -399,7 +399,7 @@ async fn an_unjoined_childs_result_is_unread_and_an_agent_is_inspected_with_its_
         .unwrap()
         .expect("the session's child");
     assert_eq!(inspected.instance.lineage.depth, 1);
-    assert_eq!(inspected.profile, "explorer@1");
+    assert_eq!(inspected.profile, "explorer@2");
     assert_eq!(inspected.task.objective, "find where add is defined");
     assert_eq!(
         inspected.budget.expect("its own budget").limits.max_calls,

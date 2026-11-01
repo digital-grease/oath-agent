@@ -485,6 +485,18 @@ impl McpGateway {
         name: &str,
         config: &IntegrationConfig,
     ) -> Result<Arc<Connection>, CapabilityError> {
+        // A local server that mounts the session's workspace sees the
+        // person's folder, never a child's view, so no child reaches it,
+        // whatever was handed (invariant 11).
+        if config.transport == IntegrationTransport::Stdio
+            && config.workspace != WorkspaceRequest::None
+            && self.delegators_root(context)?.is_some()
+        {
+            return Err(unsupported(format!(
+                "the local server `{name}` mounts the session's workspace, so a child agent never \
+                 reaches it"
+            )));
+        }
         let slot = self.slot(context.session_id, extension.id);
         let mut held = slot.lock().await;
         if let Some(entry) = held.as_ref() {
@@ -563,10 +575,21 @@ impl McpGateway {
         let plan = self.plan(context, extension.id, config)?;
         let grants = self.mint(context, extension.id, &plan)?;
         // The server's process belongs to the session's root agent and task,
-        // and to no operation: it outlives the call that needed it.
-        let owner = CapabilityContext {
-            operation: None,
-            ..*context
+        // and to no operation: it outlives the call that needed it. Started
+        // by a child's call, it is still the root's, for the task that
+        // delegated the child: a child's calls reach the session's connection,
+        // which outlives the child.
+        let owner = match self.delegators_root(context)? {
+            Some((agent_id, task_id)) => CapabilityContext {
+                agent_id,
+                task_id,
+                operation: None,
+                ..*context
+            },
+            None => CapabilityContext {
+                operation: None,
+                ..*context
+            },
         };
         let directory_text = directory.as_ref().map(|d| d.to_string_lossy().into_owned());
         // Mounted at its own path, so the server's argv needs no rewriting;
@@ -639,6 +662,27 @@ impl McpGateway {
                 Err(error)
             }
         }
+    }
+
+    /// The root agent and the task that delegated `context`'s agent's task,
+    /// when that agent is a child; `None` for a root. An agent or a task the
+    /// store does not hold is a child's, failing closed.
+    fn delegators_root(
+        &self,
+        context: &CapabilityContext,
+    ) -> Result<Option<(oath_core::ids::AgentId, oath_core::ids::TaskId)>, CapabilityError> {
+        let reader = self.db.reader()?;
+        let agent = oath_store::repository::agent::get_agent(&reader, context.agent_id)?;
+        let Some(agent) = agent else {
+            return Ok(Some((context.agent_id, context.task_id)));
+        };
+        if agent.lineage.parent_agent_id.is_none() {
+            return Ok(None);
+        }
+        let task = oath_store::repository::task::get(&reader, context.task_id)?
+            .and_then(|task| task.parent_task_id)
+            .unwrap_or(context.task_id);
+        Ok(Some((agent.lineage.root_agent_id, task)))
     }
 
     /// The program and directory a local server is started with, each

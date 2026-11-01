@@ -106,8 +106,8 @@ pub struct TurnSpend {
     /// Consecutive iterations that changed no task state.
     pub no_progress_iterations: u32,
     /// Sends to remote agents started: a delegation, or an answer to a
-    /// remote task's question. A child makes none, since children have no
-    /// extensions.
+    /// remote task's question. A child makes none, since no remote agent is
+    /// ever handed to a child.
     pub external_calls: u64,
 }
 

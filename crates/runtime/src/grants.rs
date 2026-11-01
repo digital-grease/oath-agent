@@ -17,7 +17,11 @@
 //! The read capabilities, with `memory.propose` and `memory.note`, are
 //! delegable one level down so are every filesystem mutation and `process.exec`,
 //! but only over a child's own view, which the derivation itself enforces
-//! (`oath_execution::delegation::VIEW_ONLY`). Nothing else is.
+//! (`oath_execution::delegation::VIEW_ONLY`). So are `integration.skill.read`,
+//! `integration.skill.invoke`, `integration.mcp.read` and
+//! `integration.mcp.write`, but only over the items a delegation hands, each a
+//! grant of its own (`oath_execution::delegation::ITEM_ONLY`).
+//! `integration.catalog.read` is not. Nothing else is.
 //!
 //! # An answer held for its call
 //!
@@ -64,6 +68,11 @@ pub const DELEGABLE: &[&str] = &[
     "filesystem.delete",
     "filesystem.rename",
     "process.exec",
+    // Delegable only over the items a delegation hands.
+    "integration.skill.read",
+    "integration.skill.invoke",
+    "integration.mcp.read",
+    "integration.mcp.write",
 ];
 
 /// Whether the stored grant `grant_id` is usable at `now`: itself `ACTIVE`

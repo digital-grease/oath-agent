@@ -205,8 +205,9 @@ pub struct ToolCatalog {
         Arc<dyn oath_execution::capability::agents::AgentsCapability>,
         crate::agents::AgentHost,
     )>,
-    /// The catalog's and skills' authority, and the host's extensions, for
-    /// the root agent.
+    /// The catalog's and skills' authority, and the host's extensions: the
+    /// root agent's whole catalog, or of a child's, what its delegation handed
+    /// it.
     extensions: Option<(
         Arc<dyn oath_execution::capability::integration::IntegrationCapability>,
         crate::extensions::ExtensionHost,
@@ -632,7 +633,12 @@ impl ToolCatalog {
                                                "properties": { "kind": { "type": "string", "enum": ["RESULT", "CHANGESET"] },
                                                                "id": { "type": "string" } } } },
                         "sibling_reasoning": { "type": "string", "enum": ["HIDDEN", "SUMMARY", "FULL"],
-                                               "description": "How much of a handed-on result's reasoning the child sees: HIDDEN shows only what its commands printed and the change sets it made, SUMMARY adds its summary, FULL its whole result. The default is SUMMARY; a verifier sees only HIDDEN." }
+                                               "description": "How much of a handed-on result's reasoning the child sees: HIDDEN shows only what its commands printed and the change sets it made, SUMMARY adds its summary, FULL its whole result. The default is SUMMARY; a verifier sees only HIDDEN." },
+                        "skills": { "type": "array", "items": { "type": "string" },
+                                    "maxItems": oath_core::task::MAX_HANDED_SKILLS,
+                                    "description": "Declarative skills from your catalog to hand the child, by name: each is active in it from its first call. It has no catalog of its own." },
+                        "tools": { "type": "array", "items": { "type": "string" },
+                                   "description": "MCP tools and executable skill exports to hand the child, by local name (mcp.<integration>.<tool>, skill.<skill>.<export>): each is offered to it as if selected, and its calls are asked about as yours are. An explorer or a verifier is handed read tools alone; a local server that mounts your workspace is never handed." }
                     }
                 }),
             },
@@ -1582,16 +1588,41 @@ impl ToolCatalog {
                     }),
                 }
             }
+            // A child has no catalog and no discovery tool: what its
+            // delegation handed it is all it uses.
+            "integrations.search_tools" | "integrations.use" | crate::resources::TOOL
+                if self.child.is_some() =>
+            {
+                Err(CapabilityError::UnsupportedOperation {
+                    detail: format!(
+                        "`{}` is not offered to a child agent: it uses the skills and tools its \
+                         delegation handed it, and asks its parent for anything else",
+                        call.name
+                    ),
+                })
+            }
             "integrations.search_tools" | "integrations.use" | "skills.activate" => {
                 match (
                     &self.extensions,
                     crate::extensions::ExtensionToolRequest::parse(&call.name, &call.arguments),
                 ) {
-                    (Some((capability, _)), Some(parsed)) => parsed.and_then(|request| {
-                        let authorization = match request {
+                    (Some((capability, host)), Some(parsed)) => parsed.and_then(|request| {
+                        let authorization = match &request {
                             crate::extensions::ExtensionToolRequest::Search { .. }
                             | crate::extensions::ExtensionToolRequest::Use { .. } => {
                                 capability.authorize_catalog_read(context)?
+                            }
+                            // A child's, over the skill its delegation
+                            // handed it alone.
+                            crate::extensions::ExtensionToolRequest::Activate { skill, .. }
+                                if self.child.is_some() =>
+                            {
+                                let skill_id = host.declarative_skill(skill).ok_or_else(|| {
+                                    CapabilityError::NotFound {
+                                        detail: format!("no skill named {skill} was handed to you"),
+                                    }
+                                })?;
+                                capability.authorize_skill_read_item(context, skill_id)?
                             }
                             crate::extensions::ExtensionToolRequest::Activate { .. } => {
                                 capability.authorize_skill_read(context)?
@@ -1659,7 +1690,13 @@ impl ToolCatalog {
             // A selected export of an installed executable skill.
             name if name.starts_with("skill.") => match &self.extensions {
                 Some((capability, host)) => host
-                    .prepare_skill(capability.as_ref(), context, name, &call.arguments)
+                    .prepare_skill(
+                        capability.as_ref(),
+                        context,
+                        name,
+                        &call.arguments,
+                        self.child.is_some(),
+                    )
                     .map(|(authorization, skill)| {
                         (authorization, PreparedRequest::Skill(Box::new(skill)))
                     }),

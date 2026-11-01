@@ -294,6 +294,15 @@ impl PolicyBroker {
                 reason: DenialReason::AboveProfileCeiling,
             });
         }
+        // A child reaches an integration's item only where its delegation
+        // handed it, by a grant derived for that item, before any rule or
+        // question: a policy that allows, or a person's answer, never gives
+        // a child a tool, a skill or an export its parent did not hand it.
+        if self.beyond_reach(request)? {
+            return Ok(AuthorizationDecision::Denied {
+                reason: DenialReason::NoMatchingGrant,
+            });
+        }
 
         // A denial does not look at grants: none survives it.
         if let PolicyVerdict::Deny { rule_id } = evaluation.verdict {
@@ -477,6 +486,41 @@ impl PolicyBroker {
                     .contains(&request.capability)
             }),
         )
+    }
+
+    /// Whether `request`, a delegated agent's for an integration's item
+    /// ([`crate::delegation::ITEM_ONLY`]), reaches past what its delegation
+    /// handed it: no live grant of the capability derived for it by
+    /// delegation covers the item asked for. A root's reach is its host's to
+    /// configure, and is never held to this, as [`Self::above_ceiling`] reads
+    /// an agent with no record as one with no parent.
+    fn beyond_reach(&self, request: &CapabilityRequest) -> Result<bool, StoreError> {
+        if !crate::delegation::item_only(&request.capability) {
+            return Ok(false);
+        }
+        let reader = self.db.reader()?;
+        let Some(agent) = agent::get_agent(&reader, request.agent_id)? else {
+            return Ok(false);
+        };
+        if agent.lineage.parent_agent_id.is_none() {
+            return Ok(false);
+        }
+        let now = self.clock.now();
+        let held =
+            grant_repo::list_active_for_subject(&reader, GrantSubject::Agent(request.agent_id))?;
+        for grant in &held {
+            let handed = matches!(grant.issued_by, GrantIssuer::Delegation { .. })
+                && grant.capability == request.capability
+                && grant.expires_at.is_none_or(|at| at > now)
+                && grant.resource_scope.contains(&request.resource_scope);
+            if handed
+                && authority_chain_is_live(grant, now, |id| grant_repo::get(&reader, id))
+                    .unwrap_or(false)
+            {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     /// Whether every ancestor of `grant` is still `ACTIVE` and unexpired, by
@@ -1028,6 +1072,11 @@ impl PolicyBroker {
     /// with every effect removed: no spending, no minting, no event. A store
     /// that cannot be read holds nothing.
     fn standing(&self, request: &CapabilityRequest) -> Result<bool, StoreError> {
+        // A delegated agent holds nothing past its ceiling or its reach,
+        // whatever it was minted.
+        if self.above_ceiling(request)? || self.beyond_reach(request)? {
+            return Ok(false);
+        }
         let mut evaluation = self.policy_for(request)?;
         let tainted = crate::taint::constraining(&self.db, request)?.is_some();
         if tainted {
@@ -1077,6 +1126,11 @@ impl PolicyBroker {
     /// would be spent, and an allow as it would mint, but nothing is spent,
     /// minted, asked or recorded.
     fn would_authorize(&self, request: &CapabilityRequest) -> Result<bool, StoreError> {
+        // As [`Self::decide`]: refused past a delegated agent's ceiling or
+        // reach before anything else is asked.
+        if self.above_ceiling(request)? || self.beyond_reach(request)? {
+            return Ok(false);
+        }
         let mut evaluation = self.policy_for(request)?;
         let tainted = crate::taint::constraining(&self.db, request)?.is_some();
         if is_reveal(&request.capability) {

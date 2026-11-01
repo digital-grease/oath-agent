@@ -688,3 +688,68 @@ async fn a_kernel_reaches_an_export_through_its_proxy_and_the_same_manager() {
             .any(|(ok, _)| *ok)
     );
 }
+
+// Invariant 11: an implementer is handed an export, and invokes it under a
+// grant over that export alone; the invocation holds no more than the child
+// does, so it is shown none of the person's folder, which the child's own
+// grants, over its view, never cover. An explorer is never handed an export.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_childs_invocation_of_a_handed_export_never_sees_the_persons_folder() {
+    let lab = Lab::new();
+    let secret = lab.root.join("secret.txt");
+    write(&secret, "HOST-SECRET");
+    let tool = "skill.release_audit.probe";
+    let delegate = |profile: &str| {
+        call(
+            "agents.delegate",
+            json!({ "profile": profile, "objective": "audit the release",
+                    "budget": { "max_calls": 4 }, "tools": [tool] }),
+        )
+    };
+    let turns = [
+        delegate("explorer"),
+        delegate("implementer"),
+        call("agents.join", json!({})),
+        call(tool, json!({"path": secret.to_string_lossy()})),
+        text("the child is done"),
+        text("done"),
+    ];
+    let mut grants = oath_runtime::tool_capabilities();
+    grants.extend(["integration.catalog.read", "integration.skill.invoke"]);
+    let config = RuntimeConfig::new(
+        lab.root.join("workspace"),
+        ModelSource::Scripted {
+            script: json!({ "turns": turns, "structured_output": true }).to_string(),
+        },
+    )
+    .granting(grants)
+    .unwrap()
+    .with_python(python_data())
+    .with_state_dir(lab.root.join("state"))
+    .with_extension_directories(lab.directories());
+    let rt = InProcessSessionRuntime::new(
+        Arc::clone(&lab.db),
+        Arc::clone(&lab.writer),
+        Arc::clone(&lab.artifacts),
+        lab.clock.clone(),
+        config,
+    )
+    .unwrap();
+    let session_id = rt.create_session("audit").await.unwrap();
+    let outcome = rt
+        .prompt(session_id, "audit", Cancellation::new())
+        .await
+        .unwrap();
+    assert_eq!(outcome.outcome, LoopOutcome::TurnComplete, "{outcome:?}");
+    let delegated = lab.observed(session_id, "agents.delegate");
+    let [(explorer, why), (implementer, _)] = &delegated[..] else {
+        panic!("{delegated:?}");
+    };
+    assert!(!explorer && why.contains("ceiling"), "{why}");
+    assert!(implementer);
+    let (ok, result) = lab.observed(session_id, tool).pop().unwrap();
+    assert!(ok, "{result}");
+    assert!(result.contains("\"workspace_readable\":false"), "{result}");
+    assert!(!result.contains("HOST-SECRET"), "{result}");
+    rt.shutdown().await;
+}

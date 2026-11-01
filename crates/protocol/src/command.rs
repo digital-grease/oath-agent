@@ -947,6 +947,14 @@ pub struct AgentInspectResult {
     pub constraints: Vec<String>,
     /// The workspace paths its contract offered it.
     pub files_offered: Vec<String>,
+    /// The declarative skills its delegation handed it, by name, active in
+    /// it from its first call. Absent when none, as for every root.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skills_handed: Vec<String>,
+    /// The MCP tools and executable skill exports its delegation handed it,
+    /// by local name, offered to it as if selected. Absent when none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tools_handed: Vec<String>,
     /// Whether it must return a structured result.
     pub structured_result: bool,
     /// Its execution state: what it is doing, has done, is blocked on, and
@@ -3005,5 +3013,76 @@ mod tests {
             byte_range: None,
         };
         assert_eq!(params.line_range, Some((800, 900)));
+    }
+
+    #[test]
+    fn what_a_child_was_handed_is_additive_in_its_inspection() {
+        // An agent's inspection names the skills and tools its delegation
+        // handed it, absent when none, so an inspection written before reads
+        // back as it was.
+        use crate::dto::{AgentState, AgentSummary, SpendSummary, TaskState, TaskSummary};
+        let agent: oath_core::ids::AgentId = oath_core::ids::AgentId::generate();
+        let task = oath_core::ids::TaskId::generate();
+        let inspected = AgentInspectResult {
+            agent: AgentSummary {
+                agent_id: agent,
+                task_id: task,
+                status: AgentState::Admitted,
+                parent_agent_id: Some(oath_core::ids::AgentId::generate()),
+                depth: 1,
+            },
+            profile: "explorer@2".into(),
+            task: TaskSummary {
+                task_id: task,
+                parent_task_id: None,
+                objective: "look".into(),
+                status: TaskState::Created,
+                assigned_agent_id: Some(agent),
+                updated_at: oath_core::time::Timestamp::UNIX_EPOCH,
+                taints: Vec::new(),
+            },
+            deliverable: None,
+            success_criteria: Vec::new(),
+            constraints: Vec::new(),
+            files_offered: Vec::new(),
+            skills_handed: Vec::new(),
+            tools_handed: Vec::new(),
+            structured_result: true,
+            current: Vec::new(),
+            completed: Vec::new(),
+            blocked: Vec::new(),
+            unresolved: Vec::new(),
+            budget: None,
+            spent: SpendSummary {
+                model_calls: 0,
+                tool_calls: 0,
+                input_tokens: 0,
+                output_tokens: 0,
+                cost_micros: 0,
+            },
+            result: None,
+        };
+        let plain = serde_json::to_value(&inspected).unwrap();
+        assert!(plain.get("skills_handed").is_none());
+        assert!(plain.get("tools_handed").is_none());
+        assert_eq!(
+            serde_json::from_value::<AgentInspectResult>(plain).unwrap(),
+            inspected
+        );
+        let handed = AgentInspectResult {
+            skills_handed: vec!["release-review".into()],
+            tools_handed: vec!["mcp.tracker.get_issue".into()],
+            ..inspected
+        };
+        let wire = serde_json::to_value(&handed).unwrap();
+        assert_eq!(wire["skills_handed"], serde_json::json!(["release-review"]));
+        assert_eq!(
+            wire["tools_handed"],
+            serde_json::json!(["mcp.tracker.get_issue"])
+        );
+        assert_eq!(
+            serde_json::from_value::<AgentInspectResult>(wire).unwrap(),
+            handed
+        );
     }
 }

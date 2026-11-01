@@ -1,7 +1,7 @@
 //! Agent profiles a host loads from configuration.
 //!
 //! ```text
-//! compiled in                          BUILTIN    root@1, explorer@1, implementer@1, verifier@2
+//! compiled in                          BUILTIN    root@1, explorer@2, implementer@2, verifier@3
 //! /etc/oath/profiles/<name>.toml       SYSTEM
 //! $XDG_CONFIG_HOME/oath/profiles/      USER       where `oath profile adopt` writes
 //! <root>/.oath/profiles/               PROJECT    only for a trusted root, only a variant
@@ -948,7 +948,7 @@ mod tests {
             "implementer",
             file(
                 "implementer",
-                2,
+                crate::agents::IMPLEMENTER_VERSION + 1,
                 "capability_ceiling = [\"filesystem.read\", \"network.connect\"]\n",
             )
             .replace("REVIEWER", "IMPLEMENTER"),
@@ -957,7 +957,7 @@ mod tests {
         write(
             &user,
             "explorer",
-            file("explorer", 1, "").replace("REVIEWER", "EXPLORER"),
+            file("explorer", crate::agents::EXPLORER_VERSION, "").replace("REVIEWER", "EXPLORER"),
         );
         write(
             &ProfileDirectories::project_dir(&project),
@@ -984,7 +984,10 @@ mod tests {
         );
         let implementer = profiles.get("implementer").unwrap();
         assert_eq!(implementer.layer, ProfileLayer::User);
-        assert_eq!(implementer.definition.version, 2);
+        assert_eq!(
+            implementer.definition.version,
+            crate::agents::IMPLEMENTER_VERSION + 1
+        );
         assert_eq!(
             implementer.definition.capability_ceiling,
             ["filesystem.read".parse::<Capability>().unwrap()],
@@ -1057,9 +1060,10 @@ mod tests {
             )
             .replace("REVIEWER", "EXPLORER")
         };
+        let own = crate::agents::EXPLORER_VERSION + 1;
         std::fs::write(
             user.join("explorer.toml"),
-            explorer(2, "\"filesystem.read\""),
+            explorer(own, "\"filesystem.read\""),
         )
         .unwrap();
         let directories = ProfileDirectories {
@@ -1073,7 +1077,7 @@ mod tests {
             .unwrap();
         let wider = parse(
             &explorer(
-                3,
+                own + 1,
                 &builtin
                     .capability_ceiling
                     .iter()
@@ -1087,7 +1091,7 @@ mod tests {
         assert_eq!(check_adoption(&directories, &wider), Ok(()));
         // Not above the person's own version: refused.
         let mut same = wider.clone();
-        same.version = 2;
+        same.version = own;
         assert!(check_adoption(&directories, &same).is_err());
     }
 
@@ -1098,7 +1102,7 @@ mod tests {
         let mut proposed = parse(
             &file(
                 "implementer",
-                2,
+                crate::agents::IMPLEMENTER_VERSION + 1,
                 "capability_ceiling = [\"filesystem.read\", \"secrets.read\"]\n\
                  instructions = \"Run the tests first.\"\n",
             )
@@ -1119,7 +1123,7 @@ mod tests {
                 .iter()
                 .any(|c| c.to_string() == "secrets.read")
         );
-        proposed.version = 1;
+        proposed.version = crate::agents::IMPLEMENTER_VERSION;
         assert!(Profiles::builtins().with_overrides(&[proposed]).is_err());
     }
 }

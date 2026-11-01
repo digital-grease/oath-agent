@@ -59,6 +59,24 @@ impl World {
     /// receiver must be: a grant passes only to its holder's own children.
     #[allow(dead_code)]
     pub fn child_of(&self, parent: AgentId) -> AgentId {
+        self.child_with_ceiling(
+            parent,
+            &[
+                "filesystem.read",
+                "filesystem.write",
+                "filesystem.create",
+                "filesystem.delete",
+                "process.exec",
+                "artifact.read",
+                "memory.read",
+                "history.read",
+            ],
+        )
+    }
+
+    /// As [`Self::child_of`], its profile's ceiling `ceiling`.
+    #[allow(dead_code)]
+    pub fn child_with_ceiling(&self, parent: AgentId, ceiling: &[&str]) -> AgentId {
         let reader = self.db.reader().expect("open a reader");
         let parent = oath_store::repository::agent::get_agent(&reader, parent)
             .expect("read the parent")
@@ -73,19 +91,7 @@ impl World {
             epistemic_role: EpistemicRole::Implementer,
             inference_requirements: InferenceRequirements::default(),
             capability_ceiling: CapabilityCeiling {
-                allowed: [
-                    "filesystem.read",
-                    "filesystem.write",
-                    "filesystem.create",
-                    "filesystem.delete",
-                    "process.exec",
-                    "artifact.read",
-                    "memory.read",
-                    "history.read",
-                ]
-                .iter()
-                .map(|c| c.parse().unwrap())
-                .collect(),
+                allowed: ceiling.iter().map(|c| c.parse().unwrap()).collect(),
                 delegation: DelegationPolicy::default(),
             },
             status: ProfileStatus::Active,

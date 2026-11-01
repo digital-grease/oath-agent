@@ -40,7 +40,7 @@ fn a_person_adopts_a_profile_version_into_their_own_configuration() {
     let config = tempfile::tempdir().unwrap();
     let listed = ok(&oath(data.path(), config.path(), &["profile", "list"]));
     assert!(
-        listed.contains("explorer@1  Explorer  built in"),
+        listed.contains("explorer@2  Explorer  built in"),
         "{listed}"
     );
     assert!(listed.contains("root@1"), "{listed}");
@@ -76,7 +76,7 @@ fn a_person_adopts_a_profile_version_into_their_own_configuration() {
     let implementer = data.path().join("implementer.toml");
     std::fs::write(
         &implementer,
-        "schema_version = 1\nname = \"implementer\"\nversion = 1\nrole = \"Changes files\"\n\
+        "schema_version = 1\nname = \"implementer\"\nversion = 2\nrole = \"Changes files\"\n\
          epistemic_role = \"IMPLEMENTER\"\n",
     )
     .unwrap();
@@ -91,7 +91,7 @@ fn a_person_adopts_a_profile_version_into_their_own_configuration() {
     );
     std::fs::write(
         &implementer,
-        "schema_version = 1\nname = \"implementer\"\nversion = 2\nrole = \"Changes files\"\n\
+        "schema_version = 1\nname = \"implementer\"\nversion = 3\nrole = \"Changes files\"\n\
          epistemic_role = \"IMPLEMENTER\"\ncapability_ceiling = [\"filesystem.read\", \
          \"network.connect\"]\n",
     )

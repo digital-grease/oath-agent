@@ -3475,7 +3475,16 @@ impl TurnRunner<'_> {
             tools.push(crate::questions::descriptor());
         }
         if let Some(extensions) = self.catalog.extensions() {
-            tools.extend(crate::extensions::descriptors(extensions.tool_policy()));
+            if !self.catalog.is_childs() {
+                tools.extend(crate::extensions::descriptors(extensions.tool_policy()));
+            } else if self.writer.database().reader().is_ok_and(|reader| {
+                oath_store::repository::extension::activations(&reader, agent, task)
+                    .is_ok_and(|active| !active.is_empty())
+            }) {
+                // A child has no catalog and no discovery tool; one handed
+                // a skill loads its files.
+                tools.push(crate::handed::activate_descriptor());
+            }
             // The tools this agent selected for its task, by their local
             // names. A store that cannot be read costs the turn its selections,
             // never the turn.
@@ -4871,20 +4880,20 @@ impl TurnRunner<'_> {
         }
     }
 
-    /// The folder's instruction files a root turn begins with, for the root
-    /// and the directories its task's work had reached. None for a child's
-    /// turn, whose instructions are what its delegation hands it ('s). A store
-    /// or a ledger that cannot be read costs the turn its instruction files,
-    /// never the turn, as it costs the profile's instructions: no file is then
+    /// The folder's instruction files a turn begins with, for the root and
+    /// the directories its task's work had reached. A child's are read the same
+    /// way, from the person's folder and never its own view, at its parent's
+    /// standing: the root's, those for the paths its delegation offered it, and
+    /// those its own work reaches, so a child's own write never instructs it,
+    /// and an untrusted folder's give it nothing but their notice. A store or a
+    /// ledger that cannot be read costs the turn its instruction files, never
+    /// the turn, as it costs the profile's instructions: no file is then
     /// followed.
     fn begin_instructions(
         &self,
         handle: &SessionHandle,
         task: &Task,
     ) -> Option<crate::instructions::Held> {
-        if handle.agent_id != handle.root_agent_id {
-            return None;
-        }
         let read = (|| -> RuntimeResult<crate::instructions::Held> {
             let reader = self.writer.database().reader()?;
             let Some(root) = oath_store::repository::workspace::get(&reader, handle.workspace_id)?
@@ -4892,13 +4901,22 @@ impl TurnRunner<'_> {
                 return Ok(crate::instructions::Held::nothing());
             };
             drop(reader);
-            let reached = crate::instructions::reached_in_task(
+            let mut reached = crate::instructions::reached_in_task(
                 self.events,
                 self.artifacts.as_ref(),
                 handle.session_id,
                 task.id,
                 handle.agent_id,
             )?;
+            // A child's delegation offered it these paths: their directories
+            // apply from its first call. The session's workspace is its
+            // handle's, the person's folder, never its view.
+            if handle.agent_id != handle.root_agent_id {
+                reached.extend(oath_cognition::context::instructions::reached_by(
+                    "agents.delegate",
+                    &serde_json::json!({ "files": task.context_spec.files }),
+                ));
+            }
             crate::instructions::Held::begin(
                 &self.instruction_reader(),
                 &root,
@@ -5539,14 +5557,19 @@ impl TurnRunner<'_> {
             }
         }
         // The extensions the root agent may use, named in one bounded
-        // fragment, and the skills it took up for this task. As with working
-        // memory, a store that cannot be read costs the turn these, never the
-        // turn.
+        // fragment, and the skills it took up for this task, or a child was
+        // handed. As with working memory, a store that cannot be read costs the turn these, never the turn.
         if let Some(extensions) = self.catalog.extensions() {
-            match extensions.catalog_fragment() {
-                Ok(Some(catalog)) => fragments.push(catalog),
-                Ok(None) => {}
-                Err(error) => tracing::warn!(%error, "the extension catalog could not be read"),
+            // A child has no catalog: it is shown the skills its delegation
+            // handed it, active from its first call.
+            if !self.catalog.is_childs() {
+                match extensions.catalog_fragment() {
+                    Ok(Some(catalog)) => fragments.push(catalog),
+                    Ok(None) => {}
+                    Err(error) => {
+                        tracing::warn!(%error, "the extension catalog could not be read");
+                    }
+                }
             }
             match extensions.skill_fragments(handle.agent_id, task.id) {
                 Ok(skills) => fragments.extend(skills),

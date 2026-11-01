@@ -691,3 +691,197 @@ async fn a_call_after_its_person_signs_out_mid_session_is_held_before_it_starts(
     assert_eq!(tool_calls(&lab), before, "nothing sent");
     rt.shutdown().await;
 }
+
+/// A runtime whose root may delegate and hand its child the tracker's tool:
+/// the tools' grants with the catalog's and `integration.mcp.read`, views
+/// kept in a directory of their own, and the lab's MCP sessions.
+fn delegating_runtime(lab: &Lab, turns: &[serde_json::Value]) -> InProcessSessionRuntime {
+    let mut grants = oath_runtime::tool_capabilities();
+    grants.extend(["integration.catalog.read", "integration.mcp.read"]);
+    let config = oath_runtime::RuntimeConfig::new(
+        lab.dir.path().join("workspace"),
+        oath_runtime::ModelSource::Scripted {
+            script: json!({ "turns": turns, "structured_output": true }).to_string(),
+        },
+    )
+    .granting(grants)
+    .unwrap()
+    .with_state_dir(lab.dir.path().join("views"))
+    .with_extension_directories(lab.directories())
+    .with_mcp_sessions(lab.sessions());
+    InProcessSessionRuntime::with_credential_resolver(
+        Arc::clone(&lab.db),
+        Arc::clone(&lab.writer),
+        Arc::clone(&lab.artifacts),
+        lab.clock.clone(),
+        config,
+        Arc::new(oath_execution::credential::HostCredentialResolver::new(
+            Arc::new(crate::mcp_sign_in::MemoryKeyring::default()),
+            Arc::new(crate::mcp_sign_in::NoEnvironment),
+        )),
+    )
+    .unwrap()
+}
+
+/// The root delegates the tracker's tool to an explorer and joins it; the
+/// child calls it, then answers; the root answers once joined.
+fn delegating_script() -> Vec<serde_json::Value> {
+    vec![
+        call(
+            "agents.delegate",
+            json!({ "profile": "explorer", "objective": "check issue 7",
+                    "budget": { "max_calls": 4 }, "tools": [TOOL] }),
+        ),
+        call("agents.join", json!({})),
+        call(TOOL, json!({"id": 7})),
+        text("the child is done"),
+        text("done"),
+    ]
+}
+
+/// Prompt a new session of `rt` to delegate, answering each question its
+/// person is asked, a child's included, until it stops on something else.
+async fn delegated(lab: &Lab, rt: &InProcessSessionRuntime) -> (SessionId, TurnOutcome) {
+    let session_id = rt.create_session("issues").await.unwrap();
+    let mut outcome = rt
+        .prompt(session_id, "check issue 7", Cancellation::new())
+        .await
+        .unwrap();
+    loop {
+        let pending = oath_store::repository::approval::list_pending_for_session(
+            &lab.db.reader().unwrap(),
+            session_id,
+        )
+        .unwrap();
+        let Some(question) = pending.first() else {
+            break;
+        };
+        oath_execution::ApprovalDesk::new(
+            Arc::clone(&lab.db),
+            Arc::clone(&lab.writer),
+            lab.clock.clone() as Arc<dyn oath_core::time::Clock>,
+        )
+        .resolve(
+            question.id,
+            oath_core::capability::ApprovalResolution::AllowedOnce,
+            LOCAL_USER,
+        )
+        .unwrap();
+        // A child that goes on to wait for a sign-in leaves its parent
+        // joined, so the resume moved no root turn and says what still
+        // waits.
+        match rt.resume(session_id, Cancellation::new()).await {
+            Ok(moved) => outcome = moved,
+            Err(oath_runtime::RuntimeError::Refused(why)) => {
+                assert!(why.contains("sign in"), "{why}");
+            }
+            Err(error) => panic!("{error}"),
+        }
+    }
+    (session_id, outcome)
+}
+
+/// The session's one child.
+fn the_child(lab: &Lab, session_id: SessionId) -> oath_core::agent::AgentInstance {
+    let reader = lab.db.reader().unwrap();
+    let root = session::get(&reader, session_id)
+        .unwrap()
+        .unwrap()
+        .root_agent_id
+        .unwrap();
+    let children = oath_store::repository::agent::list_children(&reader, root).unwrap();
+    assert_eq!(children.len(), 1, "one child");
+    children.into_iter().next().unwrap()
+}
+
+// C, ('s carried case): a child handed a remote server's tool calls it while
+// its person is signed out; the call is held unsent, the child's turn waiting
+// durably on the integration and its parent joined on it, listed as the
+// person's pending sign-in naming the child; the person's sign-in wakes it, and
+// it is sent exactly once, the child ends, and its parent goes on.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_childs_call_needing_a_sign_in_waits_with_its_parent_joined_and_is_woken_by_it() {
+    let lab = Lab::new(&["tracker"]).await;
+    listed_then_signed_out(&lab).await;
+    let before = tool_calls(&lab);
+    let rt = delegating_runtime(&lab, &delegating_script());
+    let (session_id, outcome) = delegated(&lab, &rt).await;
+    let id = lab.extension_id("tracker");
+    assert_eq!(outcome.outcome, LoopOutcome::Waiting);
+    let child = the_child(&lab, session_id);
+    let [held] = operations_of(&lab, session_id, TOOL)[..] else {
+        panic!("one call, the child's");
+    };
+    assert_eq!(status_of(&lab, held), OperationStatus::Requested);
+    assert_eq!(tool_calls(&lab), before, "nothing of the call was sent");
+    // The child's turn waits on the integration; its parent's on the join.
+    let turns = session::list_turns(&lab.db.reader().unwrap(), session_id).unwrap();
+    assert!(
+        turns
+            .iter()
+            .any(|t| t.agent_id == Some(child.id) && t.status == TurnStatus::Waiting)
+    );
+    assert!(lab.events().iter().any(|e| e.agent_id == Some(child.id)
+        && matches!(&e.payload, DomainEvent::TurnWaiting(w) if w.integration_id == Some(id))));
+    assert!(
+        turns
+            .iter()
+            .any(|t| t.agent_id != Some(child.id) && t.status == TurnStatus::Waiting),
+        "its parent is joined on it"
+    );
+    let pending = rt.pending_sign_ins(session_id).unwrap();
+    assert_eq!(pending.len(), 1, "{pending:?}");
+    assert_eq!(pending[0].agent_id, child.id, "the person sees whose call");
+    assert_eq!(pending[0].operation_id, held);
+    assert!(rt.resume(session_id, Cancellation::new()).await.is_err());
+
+    lab.sign_in("tracker").await;
+    assert_eq!(rt.signed_in_sessions(Some(id)).unwrap(), [session_id]);
+    let resumed = rt.resume(session_id, Cancellation::new()).await.unwrap();
+    assert_eq!(resumed.outcome, LoopOutcome::TurnComplete);
+    assert_eq!(status_of(&lab, held), OperationStatus::Completed);
+    assert_eq!(tool_calls(&lab), before + 1, "sent once, never twice");
+    assert!(rt.pending_sign_ins(session_id).unwrap().is_empty());
+    rt.shutdown().await;
+}
+
+// A child's held call is declined like the root's, failing definitely with
+// nothing sent while the child and its parent go on; and withdrawn, ended
+// unsent, when its session's waiting turns are cancelled.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_childs_held_call_is_declined_or_withdrawn_as_a_roots_is() {
+    let lab = Lab::new(&["tracker"]).await;
+    listed_then_signed_out(&lab).await;
+    let before = tool_calls(&lab);
+    let id = lab.extension_id("tracker");
+
+    let rt = delegating_runtime(&lab, &delegating_script());
+    let (session_id, _) = delegated(&lab, &rt).await;
+    let [held] = operations_of(&lab, session_id, TOOL)[..] else {
+        panic!("one call");
+    };
+    let declined = rt
+        .decline_sign_in(LOCAL_USER, id, Some(session_id))
+        .unwrap();
+    assert_eq!(declined.operations, [held]);
+    assert_eq!(status_of(&lab, held), OperationStatus::Failed);
+    let resumed = rt.resume(session_id, Cancellation::new()).await.unwrap();
+    assert_eq!(
+        resumed.outcome,
+        LoopOutcome::TurnComplete,
+        "the child and its parent go on"
+    );
+    rt.shutdown().await;
+
+    let rt = delegating_runtime(&lab, &delegating_script());
+    let (session_id, _) = delegated(&lab, &rt).await;
+    let [held] = operations_of(&lab, session_id, TOOL)[..] else {
+        panic!("one call");
+    };
+    assert_eq!(status_of(&lab, held), OperationStatus::Requested);
+    rt.cancel_waiting(session_id).await.unwrap();
+    assert_eq!(status_of(&lab, held), OperationStatus::Cancelled);
+    assert!(rt.pending_sign_ins(session_id).unwrap().is_empty());
+    assert_eq!(tool_calls(&lab), before, "nothing was ever sent");
+    rt.shutdown().await;
+}

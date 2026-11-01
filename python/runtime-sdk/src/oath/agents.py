@@ -172,13 +172,18 @@ async def delegate(
     result_schema=None,
     inputs=None,
     sibling_reasoning=None,
+    skills=None,
+    tools=None,
 ):
     """Hand a typed task to a child agent, as `agents.delegate` does:
     `profile` "explorer" reads a snapshot of the workspace, "implementer"
     changes files in its own overlay and hands back a change set, and
     "verifier" checks the one change set it is handed in `inputs` (an
     `AgentResult` or a `ChangeSetRef`). `capabilities` default to the
-    profile's ceiling and never exceed this agent's.
+    profile's ceiling and never exceed this agent's. `skills` names the
+    declarative skills and `tools` the MCP tools and executable skill
+    exports (by local name) the child is handed: it has no catalog, uses
+    those alone, and an explorer or a verifier is handed read tools alone.
 
     Needs `agents.spawn`; never asks the person. Returns an `AgentHandle` at
     once; the child runs when this agent waits for it. Raises
@@ -201,6 +206,8 @@ async def delegate(
             "result_schema": result_schema,
             "inputs": _inputs(inputs),
             "sibling_reasoning": sibling_reasoning,
+            "skills": skills,
+            "tools": tools,
         },
     )
     return _agent(fields)

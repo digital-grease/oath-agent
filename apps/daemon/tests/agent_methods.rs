@@ -174,7 +174,7 @@ async fn an_agent_is_inspected_and_an_ended_child_or_the_root_is_not_cancelled()
         Response::AgentInspect(result) => result,
         other => panic!("{other:?}"),
     };
-    assert_eq!(inspected.profile, "explorer@1");
+    assert_eq!(inspected.profile, "explorer@2");
     assert_eq!(inspected.task.objective, "find add");
     assert_eq!(inspected.budget.as_ref().unwrap().max_calls, Some(4));
     assert_eq!(inspected.spent.model_calls, 1);
@@ -275,5 +275,67 @@ async fn cancelling_a_waiting_child_over_the_socket_resumes_its_parent() {
             .iter()
             .any(|a| a.agent_id == child && a.status == oath_protocol::dto::AgentState::Cancelled)
     );
+    harness.stop().await;
+}
+
+// A child's inspection names what its delegation handed it, the skills by name,
+// so its reach is visible to its person; the root's names none.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_inspected_child_shows_what_its_delegation_handed_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("config");
+    let skill = config.join("skills/notes");
+    std::fs::create_dir_all(&skill).unwrap();
+    std::fs::write(
+        skill.join("SKILL.md"),
+        "---\nname: notes\ndescription: Notes.\n---\nWrite notes.\n",
+    )
+    .unwrap();
+    let sessions = oath_runtime::mcp_sign_in::McpSessions::over_https(
+        oath_execution::account::StateDirectory::at(dir.path().join("state/oath")),
+        Arc::new(crate::mcp_sign_in_waits::MemoryKeyring::default()),
+        Arc::new(SystemClock),
+    )
+    .unwrap();
+    let harness = Harness::start_with_integrations_granting(
+        &script(&[
+            call(
+                "agents.delegate",
+                serde_json::json!({ "profile": "explorer", "objective": "find add",
+                                    "budget": { "max_calls": 4 }, "skills": ["notes"] }),
+            ),
+            answer("I asked a child"),
+            answer("the child could not finish"),
+        ]),
+        config,
+        sessions,
+        &["integration.skill.read"],
+    )
+    .await;
+    let (client, _events) = harness.client().await;
+    let session_id = session(&client).await;
+    prompt(&client, session_id).await;
+    let shown = until(&client, session_id, |s| s.current_turn_id.is_none()).await;
+    let inspect = |agent_id| {
+        let client = &client;
+        async move {
+            match client
+                .call(Request::AgentInspect(AgentInspectParams {
+                    session_id,
+                    agent_id,
+                }))
+                .await
+                .unwrap()
+            {
+                Response::AgentInspect(result) => result,
+                other => panic!("{other:?}"),
+            }
+        }
+    };
+    let child = inspect(child_of(&shown)).await;
+    assert_eq!(child.skills_handed, ["notes"]);
+    assert!(child.tools_handed.is_empty());
+    let root = inspect(root_of(&shown)).await;
+    assert!(root.skills_handed.is_empty() && root.tools_handed.is_empty());
     harness.stop().await;
 }

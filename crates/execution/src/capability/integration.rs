@@ -79,6 +79,34 @@ pub trait IntegrationCapability: Send + Sync + std::fmt::Debug {
         context: &CapabilityContext,
     ) -> CapabilityResult<Authorization>;
 
+    /// Authorize a delegated agent's taking up, or loading a file of, the
+    /// declarative skill `skill_id` its delegation handed it: under
+    /// `integration.skill.read` over that skill alone, where a root's is
+    /// over its session's workspace.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::CapabilityError::Denied`] if authority refuses.
+    fn authorize_skill_read_item(
+        &self,
+        context: &CapabilityContext,
+        skill_id: oath_core::ids::ExtensionId,
+    ) -> CapabilityResult<Authorization>;
+
+    /// Authorize a delegated agent's invocation of `export` of the
+    /// executable skill `skill_id` its delegation handed it: under
+    /// `integration.skill.invoke` over that export alone.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::CapabilityError::Denied`] if authority refuses.
+    fn authorize_skill_invoke_item(
+        &self,
+        context: &CapabilityContext,
+        skill_id: oath_core::ids::ExtensionId,
+        export: &str,
+    ) -> CapabilityResult<Authorization>;
+
     /// Authorize calling `tool` of `integration_id`: `integration.mcp.read`
     /// for a tool a person classified read, `integration.mcp.write`
     /// otherwise, over that integration and tool.
@@ -218,6 +246,34 @@ impl IntegrationCapability for BrokeredIntegration {
         context: &CapabilityContext,
     ) -> CapabilityResult<Authorization> {
         context.authorize_all(self.broker.as_ref(), &[skill_invoke_capability()])
+    }
+
+    fn authorize_skill_read_item(
+        &self,
+        context: &CapabilityContext,
+        skill_id: oath_core::ids::ExtensionId,
+    ) -> CapabilityResult<Authorization> {
+        context.authorize_scoped(
+            self.broker.as_ref(),
+            &skill_read_capability(),
+            oath_core::capability::ResourceScope::integration(skill_id),
+        )
+    }
+
+    fn authorize_skill_invoke_item(
+        &self,
+        context: &CapabilityContext,
+        skill_id: oath_core::ids::ExtensionId,
+        export: &str,
+    ) -> CapabilityResult<Authorization> {
+        context.authorize_scoped(
+            self.broker.as_ref(),
+            &skill_invoke_capability(),
+            oath_core::capability::ResourceScope::integration_item(
+                skill_id,
+                oath_core::capability::IntegrationItem::Tool(export.to_owned()),
+            ),
+        )
     }
 
     fn authorize_mcp(

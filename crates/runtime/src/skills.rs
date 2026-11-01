@@ -307,6 +307,7 @@ impl ExtensionHost {
         context: &CapabilityContext,
         local_name: &str,
         arguments: &str,
+        child: bool,
     ) -> CapabilityResult<(Authorization, SkillCall)> {
         let selected =
             extension_repo::selections(&self.db.reader()?, context.agent_id, context.task_id)?
@@ -331,7 +332,13 @@ impl ExtensionHost {
                     "the arguments do not match the export's schema: {e}"
                 ))
             })?;
-        let authorization = capability.authorize_skill_invoke(context)?;
+        // A child's, over the export its delegation handed it alone; a root's,
+        // over its session's workspace.
+        let authorization = if child {
+            capability.authorize_skill_invoke_item(context, installed.extension.id, &export.name)?
+        } else {
+            capability.authorize_skill_invoke(context)?
+        };
         Ok((
             authorization,
             SkillCall {

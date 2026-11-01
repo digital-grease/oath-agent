@@ -148,6 +148,18 @@ impl Harness {
         config: PathBuf,
         sessions: oath_runtime::mcp_sign_in::McpSessions,
     ) -> Self {
+        Self::start_with_integrations_granting(script, config, sessions, &[]).await
+    }
+
+    /// As [`Self::start_with_integrations`], its root also granted `extra`
+    /// (the items a delegation hands a child).
+    #[allow(dead_code)]
+    pub async fn start_with_integrations_granting(
+        script: &str,
+        config: PathBuf,
+        sessions: oath_runtime::mcp_sign_in::McpSessions,
+        extra: &[&str],
+    ) -> Self {
         let dir = tempfile::tempdir().expect("temp dir");
         let data_dir = dir.path().join("data");
         let workspace = dir.path().join("workspace");
@@ -164,6 +176,7 @@ impl Harness {
             tool_capabilities()
                 .into_iter()
                 .chain(["integration.catalog.read"])
+                .chain(extra.iter().copied())
                 .map(str::to_owned)
                 .collect::<Vec<_>>(),
         )

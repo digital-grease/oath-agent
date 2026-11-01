@@ -27,6 +27,7 @@ mod eval_mining;
 mod eval_proposals;
 mod execution_waits;
 mod extension_tools;
+mod handed_extensions;
 mod harness_experiments;
 mod harness_policy;
 mod history_tools;

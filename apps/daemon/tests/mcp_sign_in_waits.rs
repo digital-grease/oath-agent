@@ -36,7 +36,7 @@ const TOOL: &str = "mcp.tracker.get_issue";
 
 /// A keyring held in memory: the person's is never touched.
 #[derive(Debug, Default)]
-struct MemoryKeyring(Mutex<BTreeMap<(String, String), String>>);
+pub(crate) struct MemoryKeyring(Mutex<BTreeMap<(String, String), String>>);
 
 impl Keyring for MemoryKeyring {
     fn get(&self, service: &str, account: &str) -> Result<Option<Secret>, String> {
