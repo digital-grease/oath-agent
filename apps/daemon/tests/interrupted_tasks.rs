@@ -37,6 +37,7 @@ async fn a_daemon_continues_a_task_its_predecessors_death_interrupted() {
             session_id,
             text: "start the work".into(),
             attachments: Vec::new(),
+            integration_prompt: None,
         }))
         .await
         .unwrap();

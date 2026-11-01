@@ -141,6 +141,11 @@ pub const SDK_METHODS: &[SdkMethod] = &[
     SdkMethod::tool("integrations", "use", "integrations.use"),
     SdkMethod::tool("integrations", "activate_skill", "skills.activate"),
     SdkMethod::integration("integrations", "call"),
+    SdkMethod::tool(
+        "integrations",
+        "read_resource",
+        "integrations.read_resource",
+    ),
     SdkMethod::tool("workspace", "publish", "changeset.publish"),
     SdkMethod::turn("task", "current"),
     SdkMethod::tool("task", "update", "task.update"),
@@ -391,7 +396,7 @@ pub fn result_authority(
         return EvidenceAuthority::ToolDirectObservation;
     }
     match tool {
-        mcp if mcp.starts_with("mcp.") => EvidenceAuthority::ExternalSource,
+        mcp if crate::resources::answers_from_a_server(mcp) => EvidenceAuthority::ExternalSource,
         crate::remote_tasks::TOOL => EvidenceAuthority::ExternalAgentAssertion,
         "agents.message"
             if crate::messages::addresses_remote_task(arguments)

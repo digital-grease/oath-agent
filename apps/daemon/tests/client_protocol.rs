@@ -74,6 +74,7 @@ async fn prompt(
             session_id,
             text: text.to_owned(),
             attachments: Vec::new(),
+            integration_prompt: None,
         }))
         .await
         .expect("prompt")
@@ -306,6 +307,7 @@ async fn a_host_that_is_winding_down_starts_no_new_work() {
                 session_id,
                 text: "one more thing".to_owned(),
                 attachments: Vec::new(),
+                integration_prompt: None,
             },
         ))
         .await
@@ -968,6 +970,7 @@ async fn a_session_that_does_not_exist_starts_no_worker() {
                 session_id: oath_core::ids::SessionId::generate(),
                 text: "who am I talking to".to_owned(),
                 attachments: Vec::new(),
+                integration_prompt: None,
             },
         ))
         .await

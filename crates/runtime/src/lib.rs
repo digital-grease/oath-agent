@@ -176,6 +176,13 @@
 //! declines them; [`client_sign_in`] runs a sign-in a client starts through the
 //! daemon, one per integration, giving back the address its person opens.
 //!
+//! An MCP server's resources are read by [`resources`]'s
+//! `integrations.read_resource`, only a URI its server offered or linked to
+//! the task, each item kept as an artifact and shown as external evidence;
+//! and a prompt is its person's to invoke, [`integration_prompts`] getting
+//! it before their message is recorded and compiling its answer as the
+//! server's words at P1 for the turn it starts.
+//!
 //! # The session lifecycle
 //!
 //! A person pauses a session, and it starts no model call: a turn finishes what it
@@ -243,6 +250,7 @@ pub mod harness;
 pub mod history_tools;
 pub mod host_commands;
 pub mod inspect;
+pub mod integration_prompts;
 pub mod interruption;
 pub mod kernel_environments;
 pub mod kernels;
@@ -265,6 +273,7 @@ pub mod recall;
 pub mod recovery;
 pub mod remote_agents;
 pub mod remote_tasks;
+pub mod resources;
 pub mod roots;
 pub mod sdk;
 pub mod session;

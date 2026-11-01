@@ -196,6 +196,7 @@ impl Harness {
             self.now(),
             DomainEvent::UserMessageReceived(oath_core::event::UserMessageReceived {
                 integration_prompt: None,
+                integration_prompt_answer: None,
                 content: oath_core::event::ContentRef::inline(text).expect("small enough"),
                 attachments: Vec::new(),
             }),

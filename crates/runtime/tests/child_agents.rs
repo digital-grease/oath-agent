@@ -643,6 +643,7 @@ impl Lab {
                     self.clock.now(),
                     DomainEvent::UserMessageReceived(oath_core::event::UserMessageReceived {
                         integration_prompt: None,
+                        integration_prompt_answer: None,
                         content: ContentRef::inline("here is a plot").unwrap(),
                         attachments: Vec::new(),
                     }),

@@ -56,7 +56,22 @@ impl Host {
         Self::start_configured(tempfile::tempdir().unwrap(), script, true).await
     }
 
+    /// A host reading the person's extensions from `user`, as their
+    /// configuration directory holds them.
+    pub(crate) async fn start_with_extensions(script: &str, user: PathBuf) -> Self {
+        Self::start_options(tempfile::tempdir().unwrap(), script, false, Some(user)).await
+    }
+
     async fn start_configured(dir: tempfile::TempDir, script: &str, python: bool) -> Self {
+        Self::start_options(dir, script, python, None).await
+    }
+
+    async fn start_options(
+        dir: tempfile::TempDir,
+        script: &str,
+        python: bool,
+        user: Option<PathBuf>,
+    ) -> Self {
         let data = dir.path().join("data");
         let own = dir.path().join("host");
         std::fs::create_dir_all(&data).unwrap();
@@ -83,7 +98,7 @@ impl Host {
         };
         runtime.extension_directories = oath_runtime::extensions::ExtensionDirectories {
             system: None,
-            user: None,
+            user,
             project: true,
         };
         if python {

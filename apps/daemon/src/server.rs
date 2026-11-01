@@ -1168,6 +1168,7 @@ impl Daemon {
                 session_id,
                 text,
                 attachments,
+                integration_prompt,
             }) => {
                 // Checked before a worker exists. `worker_for` starts one on
                 // demand, so without this a client could grow the registry by
@@ -1198,9 +1199,40 @@ impl Daemon {
                 let (before, outcome) = worker
                     .run_turn(Cancellation::new(), |cancellation| async move {
                         let before = events.head();
-                        let outcome = runtime
-                            .prompt_from(session_id, &text, attachments, cancellation, principal)
-                            .await;
+                        // An MCP prompt the person invokes, which carries
+                        // no attachment.
+                        let outcome = match integration_prompt {
+                            Some(invoked) if attachments.is_empty() => {
+                                runtime
+                                    .prompt_invoking(
+                                        session_id,
+                                        &text,
+                                        oath_runtime::integration_prompts::PromptRequest {
+                                            integration: invoked.integration,
+                                            prompt: invoked.prompt,
+                                            arguments: invoked.arguments,
+                                        },
+                                        cancellation,
+                                        principal,
+                                    )
+                                    .await
+                            }
+                            Some(_) => Err(oath_runtime::RuntimeError::Refused(
+                                "a prompt that invokes an MCP prompt carries no attachment"
+                                    .to_owned(),
+                            )),
+                            None => {
+                                runtime
+                                    .prompt_from(
+                                        session_id,
+                                        &text,
+                                        attachments,
+                                        cancellation,
+                                        principal,
+                                    )
+                                    .await
+                            }
+                        };
                         (before, outcome)
                     })
                     .await;
@@ -3441,6 +3473,27 @@ fn extension_entry(
                         .map(|t| t.to_rfc3339())
                 }),
             }),
+        prompts: listed
+            .prompts
+            .into_iter()
+            .map(|prompt| oath_protocol::command::IntegrationPromptEntry {
+                name: prompt.name,
+                title: prompt.title,
+                description: prompt.description,
+                arguments: prompt
+                    .arguments
+                    .into_iter()
+                    .map(
+                        |argument| oath_protocol::command::IntegrationPromptArgumentEntry {
+                            name: argument.name,
+                            description: argument.description,
+                            required: argument.required,
+                        },
+                    )
+                    .collect(),
+            })
+            .collect(),
+        resources: u32::try_from(listed.resources).unwrap_or(u32::MAX),
         remote_agent: listed
             .remote_agent
             .map(|agent| oath_protocol::command::RemoteAgentEntry {

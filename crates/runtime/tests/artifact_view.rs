@@ -128,6 +128,7 @@ impl Lab {
                     self.clock.now(),
                     DomainEvent::UserMessageReceived(UserMessageReceived {
                         integration_prompt: None,
+                        integration_prompt_answer: None,
                         content: ContentRef::inline("here is a plot").unwrap(),
                         attachments: Vec::new(),
                     }),

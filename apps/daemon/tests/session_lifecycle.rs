@@ -73,6 +73,7 @@ async fn prompt(client: &Client, session_id: SessionId) -> Result<Response, Clie
             session_id,
             text: "hello".into(),
             attachments: Vec::new(),
+            integration_prompt: None,
         }))
         .await
 }

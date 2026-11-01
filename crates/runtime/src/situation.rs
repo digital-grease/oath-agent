@@ -266,6 +266,13 @@ fn render_message(message: &oath_core::event::UserMessageReceived) -> String {
             named.join(", ")
         ));
     }
+    // An MCP prompt the person invoked with it: the server's answer is
+    // compiled whole only for the turn it started, and later turns are
+    // shown it as the server's words.
+    if let Some(note) = crate::integration_prompts::transcript_note(message) {
+        text.push('\n');
+        text.push_str(&note);
+    }
     text
 }
 
@@ -698,6 +705,7 @@ mod tests {
         let artifact_id = ArtifactId::generate();
         let message = oath_core::event::UserMessageReceived {
             integration_prompt: None,
+            integration_prompt_answer: None,
             content: ContentRef::inline("what does this do?").unwrap(),
             attachments: vec![oath_core::event::EditorAttachment {
                 artifact_id,

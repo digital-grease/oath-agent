@@ -5390,6 +5390,19 @@
               "type": "null"
             }
           ]
+        },
+        "prompts": {
+          "description": "An MCP integration's prompts as its server last listed them, each a person\nmay invoke with a prompt's `integration_prompt`; none while its\nconfiguration hides them. A server's words, shown to the person.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/IntegrationPromptEntry"
+          }
+        },
+        "resources": {
+          "description": "How many resources and resource templates its server last listed, which an\nagent may read; absent when none.",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
         }
       },
       "required": [
@@ -5647,6 +5660,65 @@
       "required": [
         "signed_in",
         "current"
+      ]
+    },
+    "IntegrationPromptEntry": {
+      "description": "One MCP prompt, as a person is shown it.",
+      "type": "object",
+      "properties": {
+        "name": {
+          "description": "The server's name for it, which the person invokes it by.",
+          "type": "string"
+        },
+        "title": {
+          "description": "A title for a person.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "description": {
+          "description": "What the server says it does.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "arguments": {
+          "description": "The arguments it takes, in the server's order.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/IntegrationPromptArgumentEntry"
+          }
+        }
+      },
+      "required": [
+        "name"
+      ]
+    },
+    "IntegrationPromptArgumentEntry": {
+      "description": "One argument a prompt takes.",
+      "type": "object",
+      "properties": {
+        "name": {
+          "description": "Its name.",
+          "type": "string"
+        },
+        "description": {
+          "description": "What the server says it is.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "required": {
+          "description": "Whether the prompt needs it.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "name",
+        "required"
       ]
     },
     "ExtensionEnablementResult": {

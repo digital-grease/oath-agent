@@ -473,6 +473,7 @@ mod tests {
             Timestamp::UNIX_EPOCH,
             DomainEvent::UserMessageReceived(UserMessageReceived {
                 integration_prompt: None,
+                integration_prompt_answer: None,
                 content: ContentRef::inline("hello").unwrap(),
                 attachments: Vec::new(),
             }),

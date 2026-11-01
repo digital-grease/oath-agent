@@ -69,6 +69,7 @@ fn samples() -> Vec<DomainEvent> {
         }),
         DomainEvent::UserMessageReceived(UserMessageReceived {
             integration_prompt: None,
+            integration_prompt_answer: None,
             content: ContentRef::inline("a question").expect("short enough to inline"),
             attachments: Vec::new(),
         }),

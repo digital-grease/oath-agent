@@ -137,6 +137,8 @@ fn config() -> IntegrationConfig {
         read: vec!["get_issue".into()],
         include: vec!["*".into()],
         exclude: Vec::new(),
+        resources: true,
+        prompts: true,
     }
 }
 

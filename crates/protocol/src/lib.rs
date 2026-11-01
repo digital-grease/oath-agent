@@ -54,6 +54,7 @@ pub mod envelope;
 pub mod error;
 pub mod event_body;
 pub mod event_name;
+pub mod prompt_command;
 pub mod schema;
 pub mod transport;
 

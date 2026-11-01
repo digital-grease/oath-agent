@@ -5372,8 +5372,9 @@ impl TurnRunner<'_> {
             situation::state_fragment(state),
         ];
         // What the person's editor attached to the message this turn
-        // answers, below their instruction. As with working memory below, a
-        // ledger that cannot be read costs the turn these, never the turn.
+        // answers, below their instruction, and the MCP prompt they invoked
+        // with it. As with working memory below, a ledger that cannot be read
+        // costs the turn these, never the turn.
         if handle.agent_id == handle.root_agent_id {
             match self.events.read_one(handle.trigger_event) {
                 Ok(trigger) => {
@@ -5385,6 +5386,17 @@ impl TurnRunner<'_> {
                             &|attachment| {
                                 self.artifacts
                                     .get(attachment.artifact_id)
+                                    .ok()
+                                    .and_then(|bytes| String::from_utf8(bytes).ok())
+                            },
+                        ));
+                        // The answer to the MCP prompt the person invoked
+                        // with it, the server's words at P1 for this turn.
+                        fragments.extend(crate::integration_prompts::fragment(
+                            message,
+                            &|artifact| {
+                                self.artifacts
+                                    .get(artifact)
                                     .ok()
                                     .and_then(|bytes| String::from_utf8(bytes).ok())
                             },

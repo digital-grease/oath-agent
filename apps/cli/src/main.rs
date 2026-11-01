@@ -1088,12 +1088,27 @@ enum SessionCommand {
         run: NewArgs,
     },
     /// Run one continuation.
+    ///
+    /// With `--mcp-prompt <integration>.<prompt>`, invoke an MCP prompt as
+    /// you, with `--arg name=value` for each of its arguments: the host
+    /// gets it before your message is recorded, and the agent is shown its
+    /// server's answer as the server's words, not instructions. What you
+    /// say is then optional.
     Prompt {
         /// The session.
         session: SessionId,
 
         /// What to say to the agent.
-        instruction: String,
+        #[arg(required_unless_present = "mcp_prompt")]
+        instruction: Option<String>,
+
+        /// An MCP prompt to invoke, `<integration>.<prompt>`.
+        #[arg(long)]
+        mcp_prompt: Option<String>,
+
+        /// An argument of the MCP prompt, `name=value`; repeat for each.
+        #[arg(long = "arg", requires = "mcp_prompt")]
+        args: Vec<String>,
 
         #[command(flatten)]
         run: RunArgs,
@@ -2541,6 +2556,8 @@ fn run(cli: &Cli) -> Result<(), CliError> {
         Command::Session(SessionCommand::Prompt {
             session,
             instruction,
+            mcp_prompt,
+            args,
             run,
         }) if remote.is_some() => {
             let endpoint = remote.clone().expect("guarded above");
@@ -2548,12 +2565,14 @@ fn run(cli: &Cli) -> Result<(), CliError> {
             // process that will hold the grants. `--allow` and `--workspace`
             // configure a daemon at `daemon run`, not one command at a time.
             let _ = run;
+            let invoked = invoked_prompt(mcp_prompt.as_deref(), args)?;
             let prompted = block_on_client(&endpoint, |client| async move {
                 client
                     .call(Request::SessionPrompt(SessionPromptParams {
                         session_id: *session,
-                        text: instruction.clone(),
+                        text: instruction.clone().unwrap_or_default(),
                         attachments: Vec::new(),
+                        integration_prompt: invoked,
                     }))
                     .await
             })?;
@@ -2595,8 +2614,11 @@ fn run(cli: &Cli) -> Result<(), CliError> {
         Command::Session(SessionCommand::Prompt {
             session,
             instruction,
+            mcp_prompt,
+            args,
             run,
         }) => {
+            let invoked = invoked_prompt(mcp_prompt.as_deref(), args)?;
             // This process is about to host the runtime, so it needs a model,
             // and it must not be the second host writing the same state.
             required_model(run)?;
@@ -2616,8 +2638,28 @@ fn run(cli: &Cli) -> Result<(), CliError> {
             // This host ends with the command: what it started ends with it.
             // A call from Python that asks its person waits inside its
             // execution, and so does this command, saying so.
-            let outcome = run_turn_telling(&runtime, |cancellation| {
-                runtime.prompt(*session, instruction, cancellation)
+            let instruction = instruction.clone().unwrap_or_default();
+            let outcome = run_turn_telling(&runtime, |cancellation| async {
+                match invoked {
+                    // The person at their terminal invokes it, as the
+                    // session's person.
+                    Some(invoked) => {
+                        runtime
+                            .prompt_invoking(
+                                *session,
+                                &instruction,
+                                oath_runtime::integration_prompts::PromptRequest {
+                                    integration: invoked.integration,
+                                    prompt: invoked.prompt,
+                                    arguments: invoked.arguments,
+                                },
+                                cancellation,
+                                Some(oath_core::principal::LOCAL_USER),
+                            )
+                            .await
+                    }
+                    None => runtime.prompt(*session, &instruction, cancellation).await,
+                }
             });
             report_turn(&outcome?, *session, cli)
         }
@@ -3530,6 +3572,39 @@ fn model_source(run: &RunArgs) -> Result<Option<ModelSource>, CliError> {
 /// deployment, or those `models.toml` declares.
 fn host_model(run: &RunArgs) -> Result<ModelSource, CliError> {
     Ok(model_source(run)?.unwrap_or(ModelSource::Configured))
+}
+
+/// The MCP prompt `--mcp-prompt` and `--arg` name, the person's to invoke:
+/// `<integration>.<prompt>`, and each argument `name=value`, once.
+fn invoked_prompt(
+    named: Option<&str>,
+    args: &[String],
+) -> Result<Option<oath_protocol::command::IntegrationPromptRequest>, CliError> {
+    let Some(named) = named else {
+        return Ok(None);
+    };
+    let (integration, prompt) = named
+        .split_once('.')
+        .filter(|(integration, prompt)| !integration.is_empty() && !prompt.is_empty())
+        .ok_or_else(|| CliError::Usage("--mcp-prompt names <integration>.<prompt>".to_owned()))?;
+    let mut arguments = std::collections::BTreeMap::new();
+    for arg in args {
+        let (name, value) = arg
+            .split_once('=')
+            .filter(|(name, _)| !name.is_empty())
+            .ok_or_else(|| CliError::Usage(format!("--arg {arg} is not name=value")))?;
+        if arguments
+            .insert(name.to_owned(), value.to_owned())
+            .is_some()
+        {
+            return Err(CliError::Usage(format!("--arg {name} is given twice")));
+        }
+    }
+    Ok(Some(oath_protocol::command::IntegrationPromptRequest {
+        integration: integration.to_owned(),
+        prompt: prompt.to_owned(),
+        arguments,
+    }))
 }
 
 /// The model a command that runs a turn must have: the flags' deployment, or
@@ -5186,6 +5261,10 @@ enum CliError {
 
     #[error("the host answered {method} to a different request")]
     UnexpectedResponse { method: &'static str },
+
+    /// A command's arguments that do not say what it needs.
+    #[error("{0}")]
+    Usage(String),
 
     #[error(transparent)]
     Client(#[from] oath_protocol::ClientError),

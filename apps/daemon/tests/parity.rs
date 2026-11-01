@@ -284,6 +284,7 @@ async fn run_over_a_socket() -> Record {
                 session_id,
                 text: prompt.to_owned(),
                 attachments: Vec::new(),
+                integration_prompt: None,
             }))
             .await
             .expect("prompt");

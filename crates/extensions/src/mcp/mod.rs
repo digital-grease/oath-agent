@@ -3,7 +3,8 @@
 //! A boundary adapter, never the internal architecture: what a server says is
 //! converted at this edge into the domain's own records,
 //! [`oath_core::extension::IntegrationTool`] and the rest, and nothing inward
-//! speaks MCP. Tools only: resources, prompts and sampling are not used.
+//! speaks MCP. Tools, resources and prompts; sampling, roots and elicitation are
+//! not answered, and no resource is subscribed.
 
 pub mod auth;
 pub mod catalog;
@@ -11,8 +12,12 @@ pub mod client;
 pub mod http;
 pub mod jsonrpc;
 pub mod stdio;
+pub mod template;
 pub mod transport;
 
-pub use client::{CallResult, ContentItem, ListedTool, McpClient, ServerInfo};
+pub use client::{
+    CallResult, ContentItem, ListedPrompt, ListedResource, ListedTool, McpClient, Offered,
+    PromptAnswer, PromptRole, ResourceItem, ServerInfo,
+};
 pub use jsonrpc::McpError;
 pub use transport::{Exchange, Transport};

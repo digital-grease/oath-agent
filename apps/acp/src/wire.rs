@@ -357,6 +357,33 @@ pub(crate) enum SessionUpdate {
         #[serde(skip_serializing_if = "Option::is_none")]
         description: Option<String>,
     },
+    /// The commands the person may run in the session: the MCP prompts the
+    /// host's integrations offer, each `/mcp.<integration>.<prompt>`.
+    AvailableCommandsUpdate {
+        /// Every command, in place of those offered before.
+        #[serde(rename = "availableCommands")]
+        available_commands: Vec<AvailableCommand>,
+    },
+}
+
+/// A command the person may run, as ACP offers one: the editor shows it as
+/// `/<name>`, and sends what the person writes after it with it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub(crate) struct AvailableCommand {
+    /// Its name, without the slash.
+    pub(crate) name: String,
+    /// What it does: the server's words, on one line.
+    pub(crate) description: String,
+    /// What the person writes after it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) input: Option<CommandInput>,
+}
+
+/// What a command takes after its name.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub(crate) struct CommandInput {
+    /// A hint, shown where the person writes it.
+    pub(crate) hint: String,
 }
 
 /// Content, as ACP carries it.

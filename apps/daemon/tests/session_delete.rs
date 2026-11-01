@@ -74,6 +74,7 @@ async fn a_deleted_session_is_gone_from_the_daemon_and_its_follower_is_told() {
             session_id,
             text: "hello".into(),
             attachments: Vec::new(),
+            integration_prompt: None,
         }))
         .await
         .expect("prompt");

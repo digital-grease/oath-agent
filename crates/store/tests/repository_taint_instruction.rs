@@ -100,6 +100,8 @@ fn integration(h: &Harness, name: &str, session: Option<&Bootstrap>) -> Extensio
                     read: Vec::new(),
                     include: vec!["*".into()],
                     exclude: Vec::new(),
+                    resources: true,
+                    prompts: true,
                 },
                 catalog_version: 0,
                 protocol_version: None,

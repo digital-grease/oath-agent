@@ -38,6 +38,7 @@ fn measure(mode: SynchronousMode) -> Vec<Duration> {
                     oath_core::time::Clock::now(clock.as_ref()),
                     DomainEvent::UserMessageReceived(UserMessageReceived {
                         integration_prompt: None,
+                        integration_prompt_answer: None,
                         content: ContentRef::inline("a message of ordinary length").unwrap(),
                         attachments: Vec::new(),
                     }),

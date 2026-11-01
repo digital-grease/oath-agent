@@ -96,6 +96,21 @@ pub trait IntegrationCapability: Send + Sync + std::fmt::Debug {
         tool: &str,
     ) -> CapabilityResult<Authorization>;
 
+    /// Authorize reading `item` of `integration_id`, a resource by its URI,
+    /// under `integration.mcp.read` over that item: asked about by the built-in
+    /// rule as a read tool's call is, and waived by a person's standing answer
+    /// for it.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::authorize_mcp`].
+    fn authorize_mcp_read_item(
+        &self,
+        context: &CapabilityContext,
+        integration_id: oath_core::ids::ExtensionId,
+        item: oath_core::capability::IntegrationItem,
+    ) -> CapabilityResult<Authorization>;
+
     /// Authorize sending to the remote agent `integration_id`: a task it is
     /// delegated, or an answer to one of its questions, under
     /// `integration.a2a.delegate` over that integration.
@@ -219,6 +234,19 @@ impl IntegrationCapability for BrokeredIntegration {
                 integration_id,
                 oath_core::capability::IntegrationItem::Tool(tool.to_owned()),
             ),
+        )
+    }
+
+    fn authorize_mcp_read_item(
+        &self,
+        context: &CapabilityContext,
+        integration_id: oath_core::ids::ExtensionId,
+        item: oath_core::capability::IntegrationItem,
+    ) -> CapabilityResult<Authorization> {
+        context.authorize_scoped(
+            self.broker.as_ref(),
+            &mcp_capability(oath_core::extension::ToolClassification::Read),
+            oath_core::capability::ResourceScope::integration_item(integration_id, item),
         )
     }
 

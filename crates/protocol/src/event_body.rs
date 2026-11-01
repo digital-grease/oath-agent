@@ -118,6 +118,24 @@ pub fn body(event: &DomainEvent) -> Option<Value> {
                     })
                     .collect();
             }
+            // The MCP prompt the person invoked, their words, and the
+            // artifacts its server's answer is in, never the answer's text;
+            // absent when none was.
+            if let Some(invocation) = &received.integration_prompt {
+                let mut invoked = json!({
+                    "integration_id": invocation.integration_id,
+                    "prompt": invocation.prompt,
+                    "arguments": invocation.arguments,
+                });
+                if let Some(answer) = &received.integration_prompt_answer {
+                    invoked["answer"] = json!({
+                        "artifact_id": answer.content.artifact_id(),
+                        "media": answer.media,
+                        "messages": answer.messages,
+                    });
+                }
+                body["integration_prompt"] = invoked;
+            }
             Some(body)
         }
         DomainEvent::TurnStarted(started) => Some(json!({
@@ -466,6 +484,43 @@ mod tests {
     use oath_core::ids::{TaskId, TurnId};
     use oath_core::session::{LoopOutcome, TurnStatus};
     use oath_core::task::{TaskStateField, TaskStatus};
+
+    // A person's message names the MCP prompt they invoked, their words, and
+    // the artifacts its server's answer is kept in, never the answer's text.
+    #[test]
+    fn a_messages_prompt_is_named_with_its_answers_artifacts_and_never_its_text() {
+        let artifact = oath_core::ids::ArtifactId::generate();
+        let image = oath_core::ids::ArtifactId::generate();
+        let integration = oath_core::ids::ExtensionId::generate();
+        let event = DomainEvent::UserMessageReceived(oath_core::event::UserMessageReceived {
+            content: oath_core::event::ContentRef::inline("").unwrap(),
+            attachments: Vec::new(),
+            integration_prompt: Some(oath_core::extension::IntegrationPromptInvocation {
+                integration_id: integration,
+                prompt: "triage".into(),
+                arguments: [("issue".to_owned(), "42".to_owned())].into(),
+            }),
+            integration_prompt_answer: Some(oath_core::event::IntegrationPromptAnswer {
+                content: oath_core::event::ContentRef::artifact(
+                    artifact,
+                    "the server's secret words",
+                )
+                .unwrap(),
+                media: vec![image],
+                messages: 2,
+            }),
+        });
+        let body = body(&event).unwrap();
+        assert_eq!(
+            body["integration_prompt"],
+            json!({
+                "integration_id": integration, "prompt": "triage",
+                "arguments": {"issue": "42"},
+                "answer": {"artifact_id": artifact, "media": [image], "messages": 2},
+            })
+        );
+        assert!(!body.to_string().contains("secret words"));
+    }
 
     #[test]
     fn the_optimistic_version_does_not_reach_a_client() {

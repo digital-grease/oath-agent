@@ -121,6 +121,7 @@ async fn a_pin_set_over_the_socket_is_the_persons_and_the_snapshot_shows_it_and_
             session_id,
             text: "hello".into(),
             attachments: Vec::new(),
+            integration_prompt: None,
         }))
         .await
         .expect("prompt");

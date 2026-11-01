@@ -1041,6 +1041,17 @@
           "items": {
             "$ref": "#/$defs/PromptAttachment"
           }
+        },
+        "integration_prompt": {
+          "description": "The MCP prompt the person invokes with it, their words in `text` being none\nor a few of their own: the person's act, refused for a connection that is\nnot the session's person. The host gets the prompt before it records the\nmessage, and a refused one records nothing.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/IntegrationPromptRequest"
+            },
+            {
+              "type": "null"
+            }
+          ]
         }
       },
       "required": [
@@ -1071,6 +1082,31 @@
       "required": [
         "uri",
         "text"
+      ]
+    },
+    "IntegrationPromptRequest": {
+      "description": "An MCP prompt a person invokes: the integration by its configured name, the\nprompt by its server's name for it, and the arguments the person gave, each\na string, at most sixteen of 4,000 characters.",
+      "type": "object",
+      "properties": {
+        "integration": {
+          "description": "The integration's configured name.",
+          "type": "string"
+        },
+        "prompt": {
+          "description": "The prompt.",
+          "type": "string"
+        },
+        "arguments": {
+          "description": "Each argument's value, by its name.",
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          }
+        }
+      },
+      "required": [
+        "integration",
+        "prompt"
       ]
     },
     "SessionCancelParams": {

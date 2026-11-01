@@ -16,6 +16,7 @@ mod harness_commands;
 mod home_folder;
 mod inherited_descriptors;
 mod kernel_restart_commands;
+mod mcp_prompts;
 mod mcp_sign_in_commands;
 mod memory_commands;
 mod plugins_and_interop_acceptance;

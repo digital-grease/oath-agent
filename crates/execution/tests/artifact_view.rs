@@ -101,6 +101,7 @@ impl Lab {
                     self.world.now(),
                     DomainEvent::UserMessageReceived(UserMessageReceived {
                         integration_prompt: None,
+                        integration_prompt_answer: None,
                         content: oath_core::event::ContentRef::inline("a plot").unwrap(),
                         attachments: Vec::new(),
                     }),

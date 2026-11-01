@@ -16,6 +16,11 @@
 //! person opens in their browser, the shell opening nothing; `:decline
 //! [integration]` declines it for this session. Without an integration each
 //! names the one the session last showed waiting.
+//!
+//! An MCP prompt is the person's to invoke, offered as a command:
+//! `/mcp.<integration>.<prompt> [name=value ...] [-- words]` sends the
+//! invocation with their words, which the host gets before it records the
+//! message, and `:prompts` lists the prompts the host's integrations offer.
 
 use std::sync::Arc;
 
@@ -257,6 +262,27 @@ impl Shell {
                             });
                             continue;
                         }
+                        // The prompts the host's integrations offer.
+                        if line == ":prompts" {
+                            let client = Arc::clone(&self.client);
+                            let said = said_tx.clone();
+                            tokio::spawn(async move {
+                                let _ = said.send(offered_prompts(&client).await).await;
+                            });
+                            continue;
+                        }
+                        // An MCP prompt the person invokes, with their words
+                        // after `--`; a command that cannot be read is not
+                        // sent at all.
+                        let (text, integration_prompt) =
+                            match oath_protocol::prompt_command::parse(&line) {
+                                Some(Ok((invoked, words))) => (words, Some(invoked)),
+                                Some(Err(why)) => {
+                                    renderer.line(&format!("(not sent: {why})"));
+                                    continue;
+                                }
+                                None => (line, None),
+                            };
                         outcome.prompts_sent += 1;
                         awaiting += 1;
                         // Sent from its own task so the session keeps rendering
@@ -268,8 +294,9 @@ impl Shell {
                             let call = client
                                 .call(Request::SessionPrompt(SessionPromptParams {
                                     session_id,
-                                    text: line,
+                                    text,
                                     attachments: Vec::new(),
+                                    integration_prompt,
                                 }))
                                 .await;
                             let _ = sent
@@ -300,6 +327,65 @@ impl Shell {
             .await;
         Ok(outcome)
     }
+}
+
+/// The prompts the host's integrations that take part offer, as lines of
+/// the commands that invoke them. A server's titles and descriptions are its
+/// words, each on one line.
+async fn offered_prompts(client: &Client) -> Vec<String> {
+    let listed = client
+        .call(Request::ExtensionList(
+            oath_protocol::command::ExtensionListParams {},
+        ))
+        .await;
+    let entries = match listed {
+        Ok(Response::ExtensionList(result)) => result.extensions,
+        Ok(_) => return vec!["(the host answered something else)".to_owned()],
+        Err(error) => return vec![format!("(refused: {error})")],
+    };
+    let one_line = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut lines = Vec::new();
+    for entry in entries.iter().filter(|entry| entry.takes_part) {
+        for prompt in &entry.prompts {
+            let arguments: Vec<String> = prompt
+                .arguments
+                .iter()
+                .map(|argument| {
+                    if argument.required {
+                        format!("{}=...", argument.name)
+                    } else {
+                        format!("[{}=...]", argument.name)
+                    }
+                })
+                .collect();
+            let about = prompt
+                .description
+                .as_deref()
+                .or(prompt.title.as_deref())
+                .map(|d| format!(": {}", one_line(d)))
+                .unwrap_or_default();
+            lines.push(format!(
+                "/mcp.{}.{} {}{about}",
+                entry.name,
+                prompt.name,
+                arguments.join(" ")
+            ));
+        }
+    }
+    if lines.is_empty() {
+        lines.push(
+            "(no integration offers a prompt; one is listed once a session reaches its server)"
+                .to_owned(),
+        );
+    } else {
+        lines.insert(
+            0,
+            "Prompts the integrations offer, their servers' words; invoke one as written, with \
+             your own words after --:"
+                .to_owned(),
+        );
+    }
+    lines
 }
 
 /// A person's `:signin` or `:decline`.

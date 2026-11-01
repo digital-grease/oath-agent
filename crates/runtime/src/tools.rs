@@ -1628,6 +1628,18 @@ impl ToolCatalog {
                     detail: "this agent delegates to no remote agent".to_owned(),
                 }),
             },
+            // A resource of an MCP integration, by its URI, its reach
+            // decided before anything is asked.
+            crate::resources::TOOL => match &self.extensions {
+                Some((capability, host)) => host
+                    .prepare_resource(capability.as_ref(), context, &call.arguments)
+                    .map(|(authorization, mcp)| {
+                        (authorization, PreparedRequest::Mcp(Box::new(mcp)))
+                    }),
+                None => Err(CapabilityError::UnsupportedOperation {
+                    detail: format!("`{}` is not a tool this host offers", call.name),
+                }),
+            },
             // A selected MCP tool, by its local name.
             name if name.starts_with("mcp.") => match &self.extensions {
                 Some((capability, host)) => host
@@ -2883,7 +2895,8 @@ pub(crate) fn recovery_for(tool: &str) -> RecoveryStrategy {
         | "history.read"
         | "history.event"
         | "history.mine"
-        | "integrations.search_tools" => RecoveryStrategy::SafeRetry,
+        | "integrations.search_tools"
+        | crate::resources::TOOL => RecoveryStrategy::SafeRetry,
         // Taking up a skill records its activation once: done again, it
         // finds the activation and records nothing. Selecting an integration's
         // tool records the selection with the call's outcome, in one commit, so

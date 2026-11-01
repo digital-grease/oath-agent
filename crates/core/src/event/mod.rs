@@ -39,7 +39,7 @@ pub use payload::{
     WorkingMemoryItemExpired, WorkspaceCreated, WorkspaceEnded, WorkspaceTrustGranted,
     WorkspaceTrustRevoked,
 };
-pub use payload::{ApprovalPresented, EditorAttachment};
+pub use payload::{ApprovalPresented, EditorAttachment, IntegrationPromptAnswer};
 pub use payload::{
     CapabilityGrantExpired, CapabilityGrantHeld, CapabilityGrantInvalidated,
     CapabilityGrantReleased, DispatchedFile, OperationCancelled, OperationDispatched,

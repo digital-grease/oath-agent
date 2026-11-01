@@ -73,6 +73,7 @@ async fn prompt(client: &Client, session_id: SessionId) {
             session_id,
             text: "find add".into(),
             attachments: Vec::new(),
+            integration_prompt: None,
         }))
         .await
         .unwrap();

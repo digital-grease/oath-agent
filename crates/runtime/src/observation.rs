@@ -378,7 +378,7 @@ impl Observation {
                 SemanticRole::AgentResult,
                 EvidenceAuthority::SubagentInference,
             )
-        } else if self.tool.starts_with("mcp.") {
+        } else if crate::resources::answers_from_a_server(&self.tool) {
             // A third party's answer, not something the host observed: an
             // MCP tool's result is external evidence from an external source.
             (

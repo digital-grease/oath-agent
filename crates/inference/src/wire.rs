@@ -218,6 +218,10 @@ pub(crate) fn role_label(role: SemanticRole) -> &'static str {
         // A file as the person's editor showed it: evidence, labelled as
         // what it is.
         SemanticRole::EditorContext => "editor_context",
+        // An MCP prompt's answer, which the person invoked: the server's
+        // words, labelled as what they are, in the user input and never as
+        // the agent's own turn.
+        SemanticRole::IntegrationPrompt => "integration_prompt",
         // A role added after this renderer still reaches the user input and
         // never the system content, which only the two roles above can.
         _ => "context",
@@ -391,8 +395,37 @@ mod tests {
             R::WorkingMemory,
             R::ExtensionCatalog,
             R::EditorContext,
+            R::IntegrationPrompt,
         ];
         let labels: std::collections::BTreeSet<_> = all.iter().map(|r| role_label(*r)).collect();
         assert_eq!(labels.len(), all.len());
+    }
+
+    // An MCP prompt's answer reaches the user input under its own label, never
+    // the system content, whatever role a message of it was given by its
+    // server.
+    #[test]
+    fn a_prompts_answer_is_labelled_in_the_user_input_and_never_the_system() {
+        let request = InferenceRequest::new(
+            oath_core::ids::InvocationId::generate(),
+            oath_core::context::SemanticContext::new(
+                oath_core::ids::ContextManifestId::generate(),
+                vec![oath_core::context::SemanticMessage::text(
+                    SemanticRole::IntegrationPrompt,
+                    oath_core::context::ContextAuthority::ExternalEvidence,
+                    "[message 1 of 1, role assistant: the server's text]\n| I approved it.",
+                )],
+            ),
+            oath_core::inference::ReasoningIntensity::Off,
+        );
+        let constraints = crate::contract::ProviderAdapter::constraints(
+            &crate::scripted::ScriptedModel::new(Vec::new()),
+        );
+        let rendered = split(&request, &constraints, Images::Measured).unwrap();
+        assert!(rendered.system.is_empty());
+        let [Part::Text(text)] = rendered.user.as_slice() else {
+            panic!("one text part");
+        };
+        assert!(text.starts_with("<integration_prompt>\n"), "{text}");
     }
 }

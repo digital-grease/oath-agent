@@ -92,6 +92,7 @@ async fn read_notes(
             session_id,
             text: "read notes.txt".into(),
             attachments: Vec::new(),
+            integration_prompt: None,
         }))
         .await
         .expect("prompt");
@@ -427,6 +428,7 @@ async fn a_folders_extensions_reach_its_own_sessions_and_its_trust_finds_them_ag
                     session_id,
                     text: "take up release-notes".into(),
                     attachments: Vec::new(),
+                    integration_prompt: None,
                 }))
                 .await
                 .expect("prompt");

@@ -1,12 +1,15 @@
-//! An MCP client of a tools-only server.
+//! An MCP client.
 //!
 //! Written in-house: `initialize` at the latest of the two revisions this host
-//! speaks, accepting either back; `tools/list`, a page at a time within bounds;
-//! `tools/call` within a timeout, and `notifications/cancelled` when the
-//! timeout passes. The client declares no capabilities, so a server has nothing
-//! to ask of it, and resources and prompts are not used. A
-//! `notifications/tools/list_changed` is remembered until the gateway asks,
-//! which then lists the catalog again.
+//! speaks, accepting either back, reading which of tools, resources and prompts
+//! the server offers; `tools/list`, `resources/list`,
+//! `resources/templates/list` and `prompts/list`, a page at a time within
+//! bounds; `tools/call`, `resources/read` and `prompts/get` within a timeout,
+//! and `notifications/cancelled` when the timeout passes. The client declares
+//! no capabilities, so a server has nothing to ask of it: roots, sampling and
+//! elicitation stay unanswered, and no resource is subscribed to and no
+//! argument completed. A `list_changed` notification of any of the three is
+//! remembered until the gateway asks, which then lists the catalog again.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
@@ -18,6 +21,11 @@ use super::transport::Transport;
 
 /// The protocol revisions this client speaks, the latest first.
 pub const REVISIONS: [&str; 2] = ["2025-06-18", "2025-03-26"];
+
+/// The most resources, the most resource templates and the most prompts one
+/// catalog lists, each. **Provisional**: the tools' bound, [`MAX_TOOLS`], for
+/// its reasons, a listing reading at most [`MAX_PAGES`] pages of each.
+pub const MAX_LISTED_ITEMS: usize = MAX_TOOLS;
 
 /// The most tools one catalog lists. **Provisional**: ten times the
 /// hundred-tool catalog, so a real server is never cut short while a runaway
@@ -43,11 +51,25 @@ pub const LIST_TIMEOUT: Duration = Duration::from_secs(10);
 /// call is `UNKNOWN` rather than a turn held indefinitely.
 pub const CALL_TIMEOUT: Duration = Duration::from_secs(60);
 
+/// Which of its features a server said it offers at initialization. What is not
+/// offered is never asked for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Offered {
+    /// Tools.
+    pub tools: bool,
+    /// Resources and resource templates.
+    pub resources: bool,
+    /// Prompts.
+    pub prompts: bool,
+}
+
 /// What a server said of itself at initialization.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ServerInfo {
     /// The revision agreed.
     pub protocol_version: String,
+    /// What it offers.
+    pub offered: Offered,
     /// Its name.
     pub name: String,
     /// Its version.
@@ -68,6 +90,68 @@ pub struct ListedTool {
     pub input_schema: Value,
     /// Its annotations: advisory, never a grant.
     pub annotations: Value,
+}
+
+/// One resource, or resource template, as its server listed it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ListedResource {
+    /// Its URI, or its template's RFC 6570 form.
+    pub uri: String,
+    /// Whether it is a template.
+    pub template: bool,
+    /// The server's name for it.
+    pub name: String,
+    /// A title for a person.
+    pub title: Option<String>,
+    /// What it says it is.
+    pub description: Option<String>,
+    /// Its media type.
+    pub mime_type: Option<String>,
+}
+
+/// One prompt, as its server listed it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ListedPrompt {
+    /// The server's name for it.
+    pub name: String,
+    /// A title for a person.
+    pub title: Option<String>,
+    /// What it says it is.
+    pub description: Option<String>,
+    /// Its arguments: each name, description and whether it is required.
+    pub arguments: Vec<(String, Option<String>, bool)>,
+}
+
+/// One item of a resource's contents: text or base64 bytes, with its URI.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResourceItem {
+    /// Its URI.
+    pub uri: String,
+    /// Its media type, if given.
+    pub mime_type: Option<String>,
+    /// Its text, for a text item.
+    pub text: Option<String>,
+    /// Its bytes, base64, for a binary item.
+    pub blob: Option<String>,
+}
+
+/// The role a server gave one message of a prompt: the speaker its template
+/// means, never a speaker in this host's conversation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PromptRole {
+    /// `user`.
+    User,
+    /// `assistant`.
+    Assistant,
+}
+
+/// What `prompts/get` answered.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PromptAnswer {
+    /// The server's description of what it answered, if it gave one.
+    pub description: Option<String>,
+    /// Its messages, in order, each with the role the server gave it.
+    pub messages: Vec<(PromptRole, ContentItem)>,
 }
 
 /// One item of a tool's result.
@@ -151,7 +235,8 @@ impl<T: Transport> McpClient<T> {
         &self.server
     }
 
-    /// Whether the server said its tools changed since this was last asked.
+    /// Whether the server said its tools, resources or prompts changed since
+    /// this was last asked.
     pub fn take_list_changed(&self) -> bool {
         self.list_changed.swap(false, Ordering::SeqCst)
     }
@@ -203,7 +288,12 @@ impl<T: Transport> McpClient<T> {
             }
         };
         for (method, _) in &exchange.notifications {
-            if method == "notifications/tools/list_changed" {
+            if matches!(
+                method.as_str(),
+                "notifications/tools/list_changed"
+                    | "notifications/resources/list_changed"
+                    | "notifications/prompts/list_changed"
+            ) {
                 self.list_changed.store(true, Ordering::SeqCst);
             }
         }
@@ -219,33 +309,149 @@ impl<T: Transport> McpClient<T> {
     /// Returns [`McpError`] for a listing that fails, breaks the protocol or
     /// exceeds a bound.
     pub async fn list_tools(&self) -> Result<Vec<ListedTool>, McpError> {
-        let mut tools = Vec::new();
+        if !self.server.offered.tools {
+            return Ok(Vec::new());
+        }
+        self.list_pages("tools/list", "tools", MAX_TOOLS, listed_tool)
+            .await
+    }
+
+    /// Every resource and every resource template the server lists, a page
+    /// at a time, at most [`MAX_LISTED_ITEMS`] of each in [`MAX_PAGES`]
+    /// pages; none from a server that offers no resources.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::list_tools`].
+    pub async fn list_resources(&self) -> Result<Vec<ListedResource>, McpError> {
+        if !self.server.offered.resources {
+            return Ok(Vec::new());
+        }
+        let mut listed = self
+            .list_pages("resources/list", "resources", MAX_LISTED_ITEMS, |item| {
+                listed_resource(item, false)
+            })
+            .await?;
+        listed.extend(
+            self.list_pages(
+                "resources/templates/list",
+                "resourceTemplates",
+                MAX_LISTED_ITEMS,
+                |item| listed_resource(item, true),
+            )
+            .await?,
+        );
+        Ok(listed)
+    }
+
+    /// Every prompt the server lists, a page at a time, at most
+    /// [`MAX_LISTED_ITEMS`] in [`MAX_PAGES`] pages; none from a server that
+    /// offers no prompts.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::list_tools`].
+    pub async fn list_prompts(&self) -> Result<Vec<ListedPrompt>, McpError> {
+        if !self.server.offered.prompts {
+            return Ok(Vec::new());
+        }
+        self.list_pages("prompts/list", "prompts", MAX_LISTED_ITEMS, listed_prompt)
+            .await
+    }
+
+    /// One listing, a page at a time: `key`'s items of each page of
+    /// `method`, each read by `read`, at most `most` in [`MAX_PAGES`] pages.
+    async fn list_pages<I>(
+        &self,
+        method: &str,
+        key: &'static str,
+        most: usize,
+        read: impl Fn(&Value) -> Result<I, McpError>,
+    ) -> Result<Vec<I>, McpError> {
+        let mut items = Vec::new();
         let mut cursor: Option<String> = None;
         for _ in 0..MAX_PAGES {
             let params = match &cursor {
                 Some(c) => json!({"cursor": c}),
                 None => json!({}),
             };
-            let page = self.call("tools/list", params, LIST_TIMEOUT).await?;
+            let page = self.call(method, params, LIST_TIMEOUT).await?;
             let listed = page
-                .get("tools")
+                .get(key)
                 .and_then(Value::as_array)
-                .ok_or_else(|| McpError::Protocol("a listing without `tools`".into()))?;
-            for tool in listed {
-                if tools.len() == MAX_TOOLS {
-                    return Err(McpError::TooLarge("tools"));
+                .ok_or_else(|| McpError::Protocol(format!("a listing without `{key}`")))?;
+            for item in listed {
+                if items.len() == most {
+                    return Err(McpError::TooLarge(key));
                 }
-                tools.push(listed_tool(tool)?);
+                items.push(read(item)?);
             }
             cursor = page
                 .get("nextCursor")
                 .and_then(Value::as_str)
                 .map(str::to_owned);
             if cursor.is_none() {
-                return Ok(tools);
+                return Ok(items);
             }
         }
         Err(McpError::TooLarge("pages"))
+    }
+
+    /// Read the resource at `uri`: its items, text and decoded bytes together
+    /// at most [`oath_core::extension::MAX_RESOURCE_READ_BYTES`]. Whether the
+    /// URI may be read is the gateway's to decide before this is called.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::call_tool`], and [`McpError::TooLarge`] for contents past
+    /// the bound, [`McpError::Protocol`] for an answer that is not a read's.
+    pub async fn read_resource(
+        &self,
+        uri: &str,
+        timeout: Duration,
+    ) -> Result<Vec<ResourceItem>, McpError> {
+        // Past a bound, whether the transport's on one message or this
+        // one's on the contents, the read is refused definitely: a read
+        // changes nothing at its server.
+        let bounded = |error: McpError| match error {
+            McpError::TooLarge(_) => McpError::TooLarge("resource"),
+            other => after_sending(other),
+        };
+        let result = self
+            .call("resources/read", json!({"uri": uri}), timeout)
+            .await
+            .map_err(bounded)?;
+        resource_items(&result).map_err(bounded)
+    }
+
+    /// Get the prompt the server names `name`, with `arguments`, each a
+    /// string. The bound on what it may answer is the caller's, which renders
+    /// it.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::call_tool`], and [`McpError::Protocol`] for an answer that
+    /// is not a prompt's, a message of a role other than `user` and
+    /// `assistant` among it.
+    pub async fn get_prompt(
+        &self,
+        name: &str,
+        arguments: &std::collections::BTreeMap<String, String>,
+        timeout: Duration,
+    ) -> Result<PromptAnswer, McpError> {
+        let bounded = |error: McpError| match error {
+            McpError::TooLarge(_) => McpError::TooLarge("prompt"),
+            other => after_sending(other),
+        };
+        let result = self
+            .call(
+                "prompts/get",
+                json!({"name": name, "arguments": arguments}),
+                timeout,
+            )
+            .await
+            .map_err(bounded)?;
+        prompt_answer(&result).map_err(bounded)
     }
 
     /// Call the tool the server names `name` with `arguments`.
@@ -270,16 +476,6 @@ impl<T: Transport> McpClient<T> {
         // not be used was never sent, and a `401` or a `403` asking more scope,
         // or the sign-in either needs, is the server's refusal before it acted,
         // definite, so its call is held for the sign-in and not left `UNKNOWN`.
-        let ambiguous = |error: McpError| match error {
-            McpError::Remote { .. }
-            | McpError::Timeout
-            | McpError::Credential(_)
-            | McpError::Unauthorized(_)
-            | McpError::Forbidden(_)
-            | McpError::SignInNeeded(_) => error,
-            McpError::Interrupted(_) => error,
-            other => McpError::Interrupted(other.to_string()),
-        };
         let result = self
             .call(
                 "tools/call",
@@ -287,8 +483,27 @@ impl<T: Transport> McpClient<T> {
                 timeout,
             )
             .await
-            .map_err(ambiguous)?;
-        call_result(&result).map_err(ambiguous)
+            .map_err(after_sending)?;
+        call_result(&result).map_err(after_sending)
+    }
+}
+
+/// A failure once a request was written: only the server's own refusal is
+/// a definite failure, and any other failure while the answer was awaited
+/// or read leaves what the server did unknown. A credential that could not be
+/// used was never sent, and a `401` or a `403` asking more scope, or the
+/// sign-in either needs, is the server's refusal before it acted, definite, so
+/// its call is held for the sign-in and not left `UNKNOWN`.
+fn after_sending(error: McpError) -> McpError {
+    match error {
+        McpError::Remote { .. }
+        | McpError::Timeout
+        | McpError::Credential(_)
+        | McpError::Unauthorized(_)
+        | McpError::Forbidden(_)
+        | McpError::SignInNeeded(_)
+        | McpError::Interrupted(_) => error,
+        other => McpError::Interrupted(other.to_string()),
     }
 }
 
@@ -326,17 +541,29 @@ async fn initialize_unbounded<T: Transport>(
     if !REVISIONS.contains(&revision) {
         return Err(McpError::Version(revision.chars().take(32).collect()));
     }
-    if result
-        .get("capabilities")
-        .and_then(|c| c.get("tools"))
-        .is_none()
-    {
-        return Err(McpError::Protocol("a server that offers no tools".into()));
+    // A server is read for what it offers of tools, resources and prompts, an
+    // object each; one offering none of the three has nothing this host uses.
+    let capabilities = result.get("capabilities");
+    let declares = |name: &str| {
+        capabilities
+            .and_then(|c| c.get(name))
+            .is_some_and(Value::is_object)
+    };
+    let offered = Offered {
+        tools: declares("tools"),
+        resources: declares("resources"),
+        prompts: declares("prompts"),
+    };
+    if !offered.tools && !offered.resources && !offered.prompts {
+        return Err(McpError::Protocol(
+            "a server that offers no tools, resources or prompts".into(),
+        ));
     }
     let info = result.get("serverInfo").cloned().unwrap_or(Value::Null);
     let text = |v: Option<&Value>| v.and_then(Value::as_str).map(str::to_owned);
     let server = ServerInfo {
         protocol_version: revision.to_owned(),
+        offered,
         name: text(info.get("name")).unwrap_or_default(),
         version: text(info.get("version")).unwrap_or_default(),
         description: text(result.get("instructions"))
@@ -377,44 +604,181 @@ fn listed_tool(tool: &Value) -> Result<ListedTool, McpError> {
     })
 }
 
+fn text_of(v: &Value, key: &str) -> Option<String> {
+    v.get(key).and_then(Value::as_str).map(str::to_owned)
+}
+
+fn listed_resource(item: &Value, template: bool) -> Result<ListedResource, McpError> {
+    let key = if template { "uriTemplate" } else { "uri" };
+    let uri = text_of(item, key)
+        .filter(|u| !u.is_empty())
+        .ok_or_else(|| McpError::Protocol(format!("a resource without a `{key}`")))?;
+    let name = text_of(item, "name")
+        .filter(|n| !n.is_empty())
+        .ok_or_else(|| McpError::Protocol("a resource without a name".into()))?;
+    Ok(ListedResource {
+        uri,
+        template,
+        name,
+        title: text_of(item, "title"),
+        description: text_of(item, "description"),
+        mime_type: text_of(item, "mimeType"),
+    })
+}
+
+fn listed_prompt(item: &Value) -> Result<ListedPrompt, McpError> {
+    let name = text_of(item, "name")
+        .filter(|n| !n.is_empty())
+        .ok_or_else(|| McpError::Protocol("a prompt without a name".into()))?;
+    let mut arguments = Vec::new();
+    for argument in item
+        .get("arguments")
+        .and_then(Value::as_array)
+        .map_or(&[][..], Vec::as_slice)
+    {
+        let argument_name = text_of(argument, "name")
+            .filter(|n| !n.is_empty())
+            .ok_or_else(|| McpError::Protocol("a prompt's argument without a name".into()))?;
+        arguments.push((
+            argument_name,
+            text_of(argument, "description"),
+            argument
+                .get("required")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+        ));
+    }
+    Ok(ListedPrompt {
+        name,
+        title: text_of(item, "title"),
+        description: text_of(item, "description"),
+        arguments,
+    })
+}
+
+/// The length `base64` decodes to, at most: what a bound is held against
+/// before anything is decoded.
+const fn decoded_len(base64: &str) -> usize {
+    base64.len() / 4 * 3 + 3
+}
+
+fn resource_items(result: &Value) -> Result<Vec<ResourceItem>, McpError> {
+    let contents = result
+        .get("contents")
+        .and_then(Value::as_array)
+        .ok_or_else(|| McpError::Protocol("a read without `contents`".into()))?;
+    let mut items = Vec::new();
+    let mut size = 0_usize;
+    for item in contents {
+        let uri = text_of(item, "uri")
+            .ok_or_else(|| McpError::Protocol("a resource's item without a URI".into()))?;
+        let text = text_of(item, "text");
+        let blob = text_of(item, "blob");
+        size = size.saturating_add(match (&text, &blob) {
+            (Some(text), None) => text.len(),
+            (None, Some(blob)) => decoded_len(blob),
+            _ => {
+                return Err(McpError::Protocol(
+                    "a resource's item is text or a blob, one of them".into(),
+                ));
+            }
+        });
+        if size > oath_core::extension::MAX_RESOURCE_READ_BYTES {
+            return Err(McpError::TooLarge("resource"));
+        }
+        items.push(ResourceItem {
+            uri,
+            mime_type: text_of(item, "mimeType"),
+            text,
+            blob,
+        });
+    }
+    Ok(items)
+}
+
+fn prompt_answer(result: &Value) -> Result<PromptAnswer, McpError> {
+    let messages = result
+        .get("messages")
+        .and_then(Value::as_array)
+        .ok_or_else(|| McpError::Protocol("a prompt without `messages`".into()))?;
+    let mut answer = Vec::with_capacity(messages.len());
+    let mut size = 0_usize;
+    for message in messages {
+        let role = match message.get("role").and_then(Value::as_str) {
+            Some("user") => PromptRole::User,
+            Some("assistant") => PromptRole::Assistant,
+            _ => {
+                return Err(McpError::Protocol(
+                    "a prompt's message whose role is not user or assistant".into(),
+                ));
+            }
+        };
+        let content = message
+            .get("content")
+            .ok_or_else(|| McpError::Protocol("a prompt's message without content".into()))?;
+        let item = content_item(content)?;
+        size = size.saturating_add(match &item {
+            ContentItem::Text(text) => text.len(),
+            ContentItem::Image { data, .. } | ContentItem::Audio { data, .. } => decoded_len(data),
+            ContentItem::Resource { text, blob, .. } => {
+                text.as_ref().map_or(0, String::len) + blob.as_deref().map_or(0, decoded_len)
+            }
+            ContentItem::ResourceLink { uri } => uri.len(),
+        });
+        if size > oath_core::extension::MAX_RESOURCE_READ_BYTES {
+            return Err(McpError::TooLarge("prompt"));
+        }
+        answer.push((role, item));
+    }
+    Ok(PromptAnswer {
+        description: text_of(result, "description"),
+        messages: answer,
+    })
+}
+
+/// One content item, as a tool's result and a prompt's message carry it.
+fn content_item(item: &Value) -> Result<ContentItem, McpError> {
+    let text = text_of;
+    let kind = item.get("type").and_then(Value::as_str).unwrap_or("");
+    let missing = || McpError::Protocol(format!("a `{kind}` item missing a field"));
+    Ok(match kind {
+        "text" => ContentItem::Text(text(item, "text").ok_or_else(missing)?),
+        "image" => ContentItem::Image {
+            data: text(item, "data").ok_or_else(missing)?,
+            mime_type: text(item, "mimeType").ok_or_else(missing)?,
+        },
+        "audio" => ContentItem::Audio {
+            data: text(item, "data").ok_or_else(missing)?,
+            mime_type: text(item, "mimeType").ok_or_else(missing)?,
+        },
+        "resource" => {
+            let resource = item.get("resource").ok_or_else(missing)?;
+            ContentItem::Resource {
+                uri: text(resource, "uri").ok_or_else(missing)?,
+                mime_type: text(resource, "mimeType"),
+                text: text(resource, "text"),
+                blob: text(resource, "blob"),
+            }
+        }
+        "resource_link" => ContentItem::ResourceLink {
+            uri: text(item, "uri").ok_or_else(missing)?,
+        },
+        _ => {
+            return Err(McpError::Protocol(
+                "a content item of an unknown type".into(),
+            ));
+        }
+    })
+}
+
 fn call_result(result: &Value) -> Result<CallResult, McpError> {
-    let text = |v: &Value, key: &str| v.get(key).and_then(Value::as_str).map(str::to_owned);
     let mut content = Vec::new();
     for item in result
         .get("content")
         .and_then(Value::as_array)
         .map_or(&[][..], Vec::as_slice)
     {
-        let kind = item.get("type").and_then(Value::as_str).unwrap_or("");
-        let missing = || McpError::Protocol(format!("a `{kind}` item missing a field"));
-        content.push(match kind {
-            "text" => ContentItem::Text(text(item, "text").ok_or_else(missing)?),
-            "image" => ContentItem::Image {
-                data: text(item, "data").ok_or_else(missing)?,
-                mime_type: text(item, "mimeType").ok_or_else(missing)?,
-            },
-            "audio" => ContentItem::Audio {
-                data: text(item, "data").ok_or_else(missing)?,
-                mime_type: text(item, "mimeType").ok_or_else(missing)?,
-            },
-            "resource" => {
-                let resource = item.get("resource").ok_or_else(missing)?;
-                ContentItem::Resource {
-                    uri: text(resource, "uri").ok_or_else(missing)?,
-                    mime_type: text(resource, "mimeType"),
-                    text: text(resource, "text"),
-                    blob: text(resource, "blob"),
-                }
-            }
-            "resource_link" => ContentItem::ResourceLink {
-                uri: text(item, "uri").ok_or_else(missing)?,
-            },
-            _ => {
-                return Err(McpError::Protocol(
-                    "a content item of an unknown type".into(),
-                ));
-            }
-        });
+        content.push(content_item(item)?);
     }
     Ok(CallResult {
         content,

@@ -288,6 +288,32 @@ pub trait SessionRuntime: Send + Sync + std::fmt::Debug {
         self.prompt(session_id, instruction, cancellation).await
     }
 
+    /// As [`SessionRuntime::prompt_from`], with the MCP prompt `invoked`
+    /// that its sender invokes with their words, which may be none: the
+    /// person's act, so only the session's person invokes one. The host gets
+    /// the prompt before the message is recorded, and a prompt that may not be
+    /// invoked, or whose server refuses, records nothing of the message.
+    ///
+    /// # Errors
+    ///
+    /// As [`SessionRuntime::prompt_from`], and [`RuntimeError::Refused`]
+    /// for a sender who is not the session's person and for each refusal of
+    /// [`crate::extensions::ExtensionHost::invoke_prompt`]. A runtime that
+    /// reaches no MCP server refuses every invocation.
+    async fn prompt_invoking(
+        &self,
+        session_id: SessionId,
+        instruction: &str,
+        invoked: crate::integration_prompts::PromptRequest,
+        cancellation: Cancellation,
+        sender: Option<PrincipalId>,
+    ) -> RuntimeResult<TurnOutcome> {
+        let _ = (session_id, instruction, invoked, cancellation, sender);
+        Err(RuntimeError::Refused(
+            "this runtime invokes no MCP prompt".to_owned(),
+        ))
+    }
+
     /// Take the MCP servers `session_id`'s editor offers, as `by`, the
     /// session's person, in place of any it offered before: each recorded for
     /// the session, taking part once a person enables it at its digest, its
@@ -868,7 +894,15 @@ impl InProcessSessionRuntime {
         attachments: Vec<crate::editor::Attachment>,
         cancellation: Cancellation,
         from_person: bool,
+        invoked: Option<crate::integration_prompts::PromptRequest>,
     ) -> RuntimeResult<TurnOutcome> {
+        // An MCP prompt is the person's to invoke, refused before anything is
+        // read or recorded for anyone else.
+        if invoked.is_some() && !from_person {
+            return Err(RuntimeError::Refused(
+                "an MCP prompt is invoked by the session's person alone".to_owned(),
+            ));
+        }
         // Loaded from the store, never carried between calls. A restarted
         // process reaches exactly this code path.
         let identity = self.identity(session_id)?;
@@ -885,11 +919,11 @@ impl InProcessSessionRuntime {
                     question.id
                 )));
             }
-            if !attachments.is_empty() {
+            if !attachments.is_empty() || invoked.is_some() {
                 return Err(RuntimeError::Refused(format!(
                     "the session's turn waits on its person to answer question {}, and an \
-                     answer is words alone; answer it, then attach what you want in the next \
-                     prompt",
+                     answer is words alone; answer it, then attach what you want or invoke a \
+                     prompt in the next prompt",
                     question.id
                 )));
             }
@@ -990,6 +1024,13 @@ impl InProcessSessionRuntime {
         // Checked and stored before the message is recorded, so a refused
         // one records nothing of it.
         let attachments = self.attach(&identity, task.id, attachments)?;
+        // The MCP prompt the person invoked with it, got and its answer
+        // stored before the message is recorded, so a refused one records
+        // nothing of it.
+        let invoked = match invoked {
+            Some(request) => Some(self.invoke_prompt(&identity, task.id, &request).await?),
+            None => None,
+        };
 
         // A continuation is triggered by a durable event. The user's message is
         // committed before the turn starts, so a crash between the two leaves a
@@ -999,8 +1040,14 @@ impl InProcessSessionRuntime {
                 StreamRef::session(session_id),
                 self.clock.now(),
                 DomainEvent::UserMessageReceived(oath_core::event::UserMessageReceived {
-                    // A prompt a person invokes is 's.
-                    integration_prompt: None,
+                    // The person's invocation, their words, and the server's
+                    // answer apart from them.
+                    integration_prompt: invoked
+                        .as_ref()
+                        .map(|(_, invoked)| invoked.invocation.clone()),
+                    integration_prompt_answer: invoked
+                        .as_ref()
+                        .map(|(_, invoked)| invoked.answer.clone()),
                     content: crate::turn::externalize(
                         &self.artifacts,
                         instruction,
@@ -1016,6 +1063,11 @@ impl InProcessSessionRuntime {
             .build(),
             Vec::new(),
         )?;
+        // The links its answer gave reach the task from its server, once the
+        // message that brought them is recorded.
+        if let Some((host, invoked)) = &invoked {
+            host.reached(task.id, invoked.invocation.integration_id, &invoked.links);
+        }
 
         // A message the person sent is read for "remember", and goes to the
         // model as any other does. What it asks is the person's proposal, cited
@@ -1034,11 +1086,18 @@ impl InProcessSessionRuntime {
             )?;
         }
 
+        // What the turn is asked: the person's words, or, for a prompt
+        // invoked with none, the host's line naming what they invoked, as a
+        // resumed turn reads it again.
+        let instruction = crate::integration_prompts::instruction(
+            instruction,
+            invoked.as_ref().map(|(_, invoked)| &invoked.invocation),
+        );
         self.run_root_turn(
             &identity,
             task,
             state,
-            instruction,
+            &instruction,
             trigger.id,
             cancellation,
         )
@@ -3583,6 +3642,38 @@ impl InProcessSessionRuntime {
         self.root_grants(&identity)
     }
 
+    /// Get the MCP prompt `request` names for `identity`'s session, as its
+    /// person's act for the root agent's `task`, and the session's extensions
+    /// it was got through.
+    async fn invoke_prompt(
+        &self,
+        identity: &SessionIdentity,
+        task: TaskId,
+        request: &crate::integration_prompts::PromptRequest,
+    ) -> RuntimeResult<(
+        crate::extensions::ExtensionHost,
+        crate::integration_prompts::Invoked,
+    )> {
+        let root = self.roots.get(identity.workspace_id)?;
+        let host = root
+            .extensions
+            .as_ref()
+            .map(|extensions| extensions.for_session(identity.session_id))
+            .ok_or_else(|| RuntimeError::Refused("this host reads no extensions".to_owned()))?;
+        let context = oath_execution::CapabilityContext {
+            principal_id: identity.principal_id,
+            agent_id: identity.agent_id,
+            task_id: task,
+            session_id: identity.session_id,
+            workspace_id: identity.workspace_id,
+            operation: None,
+        };
+        let invoked = host
+            .invoke_prompt(&context, request, &self.artifacts)
+            .await?;
+        Ok((host, invoked))
+    }
+
     /// What a person's editor attached to a prompt to `identity`'s session,
     /// checked and stored: each a file inside the session's folder, its
     /// contents free of credentials, read under the root agent's grants as its
@@ -4179,8 +4270,15 @@ impl SessionRuntime for InProcessSessionRuntime {
         cancellation: Cancellation,
     ) -> RuntimeResult<TurnOutcome> {
         // In process, the message is the person's: the host is their process.
-        self.prompt_reading(session_id, instruction, Vec::new(), cancellation, true)
-            .await
+        self.prompt_reading(
+            session_id,
+            instruction,
+            Vec::new(),
+            cancellation,
+            true,
+            None,
+        )
+        .await
     }
 
     async fn prompt_from(
@@ -4201,6 +4299,30 @@ impl SessionRuntime for InProcessSessionRuntime {
             attachments,
             cancellation,
             from_person,
+            None,
+        )
+        .await
+    }
+
+    async fn prompt_invoking(
+        &self,
+        session_id: SessionId,
+        instruction: &str,
+        invoked: crate::integration_prompts::PromptRequest,
+        cancellation: Cancellation,
+        sender: Option<PrincipalId>,
+    ) -> RuntimeResult<TurnOutcome> {
+        let from_person = sender.is_some_and(|by| {
+            self.identity(session_id)
+                .is_ok_and(|i| i.principal_id == by)
+        });
+        self.prompt_reading(
+            session_id,
+            instruction,
+            Vec::new(),
+            cancellation,
+            from_person,
+            Some(invoked),
         )
         .await
     }
@@ -5511,7 +5633,10 @@ impl InProcessSessionRuntime {
 
         let trigger = self.events.read_one(turn.trigger_event_id)?;
         let instruction = match trigger.map(|event| event.payload) {
-            Some(E::UserMessageReceived(message)) => self.content_text(&message.content)?,
+            Some(E::UserMessageReceived(message)) => crate::integration_prompts::instruction(
+                &self.content_text(&message.content)?,
+                message.integration_prompt.as_ref(),
+            ),
             // A child's intent is its contract.
             _ if turn
                 .agent_id

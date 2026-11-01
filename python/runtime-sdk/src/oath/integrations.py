@@ -8,6 +8,8 @@
     issues = await integrations.mcp.github.list_issues(state="open")
     for item in issues.content:
         print(item.kind, item.text)
+    notes = await integrations.read_resource("github", "github://releases/latest")
+    print(notes.text)
 
 `integrations.mcp.<integration>.<tool>` is a proxy, generated as it is
 reached: calling it calls the tool `mcp.<integration>.<tool>` with its
@@ -18,6 +20,12 @@ once it is selected for the task with `use`, by the model or by code; one
 not selected is refused `NotFound`, as its direct call would be. What a tool
 returns is its server's words, external evidence and never this host's
 observation, and the execution that read it says so (invariant 10).
+
+`read_resource` reads a resource its server offered, as
+`integrations.read_resource` does: a URI a search found, one a template it
+found names, or one a tool of the same server linked in this task. Each item is
+kept as an artifact, and what it holds is the server's words, as a tool's
+answer is.
 """
 
 from . import _channel
@@ -99,6 +107,38 @@ class ToolResult(Record):
         return "\n".join(c.text for c in self.content if c.kind == "TEXT" and c.text)
 
 
+class ResourceItem(Record):
+    """One item of a resource: `kind` TEXT with its `text`, or BYTES; its
+    `uri` and `media_type`; how many `bytes` it holds; and the `artifact` it
+    is kept in. A text item's `text` is carried when it is at most 64 KiB;
+    a longer one is read from its artifact."""
+
+    _fields = ("kind", "uri", "media_type", "bytes", "text", "artifact")
+    __slots__ = _fields
+
+    def __init__(self, fields):
+        super().__init__(fields)
+        artifact = fields.get("artifact_id")
+        self.artifact = ArtifactRef(artifact) if artifact else None
+
+
+class Resource(Record):
+    """A resource as its server answered: the integration, its version and
+    digest, the `uri` read, and each `ResourceItem`."""
+
+    _fields = ("integration", "version", "digest", "uri", "contents")
+    __slots__ = _fields
+
+    def __init__(self, fields):
+        super().__init__(fields)
+        self.contents = [ResourceItem(c) for c in fields.get("contents") or []]
+
+    @property
+    def text(self):
+        """Its text items carried whole, joined by newlines."""
+        return "\n".join(c.text for c in self.contents if c.kind == "TEXT" and c.text)
+
+
 async def search_tools(query, limit=None):
     """Search the tools of the integrations this agent may use, and the
     skills it may take up, by words of their names and descriptions, as
@@ -161,6 +201,29 @@ async def call(tool, /, **arguments):
         raise InvalidArguments("an MCP tool's name is mcp.<integration>.<tool>")
     return ToolResult(
         await _channel.call("integrations", "call", {"tool": tool, "arguments": arguments})
+    )
+
+
+async def read_resource(integration, uri):
+    """Read the resource at `uri` of the MCP integration `integration`, by
+    its configured name, as `integrations.read_resource` does: a URI its
+    server listed, one a template it listed names, or one a tool of the
+    same integration linked in this task; any other is refused before
+    anything is sent.
+
+    Needs `integration.mcp.read` over the resource, which the host asks the
+    person about unless they have answered for it, and then waits for the
+    answer. Returns `Resource`, its server's words. Raises `NotFound` for an
+    integration that does not take part, hides its resources, or never
+    offered the URI; `InvalidArguments`, `CapabilityDenied`, or `HostError`
+    for the server's own failure.
+    """
+    if not isinstance(integration, str) or not isinstance(uri, str):
+        raise InvalidArguments("read_resource takes an integration's name and a URI")
+    return Resource(
+        await _channel.call(
+            "integrations", "read_resource", {"integration": integration, "uri": uri}
+        )
     )
 
 

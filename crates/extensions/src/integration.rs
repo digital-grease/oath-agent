@@ -13,6 +13,8 @@
 //! read = ["search_issues"]            # every other tool is write
 //! include = ["*"]
 //! exclude = []
+//! resources = true                    # false hides its resources
+//! prompts = true                      # false hides its prompts
 //! ```
 //!
 //! A remote agent names its card, and nothing it would run:
@@ -71,6 +73,8 @@ const KNOWN: &[&str] = &[
     "read",
     "include",
     "exclude",
+    "resources",
+    "prompts",
 ];
 
 /// Headers a credential may never be sent in: those the transport itself
@@ -98,6 +102,8 @@ const MCP_ONLY: &[&str] = &[
     "read",
     "include",
     "exclude",
+    "resources",
+    "prompts",
 ];
 
 /// What a configuration configures.
@@ -206,6 +212,14 @@ pub fn read(text: &str) -> Result<Read, Refusal> {
         Some("http") => IntegrationTransport::Http,
         _ => return Err(refuse("`transport` is \"stdio\" or \"http\"")),
     };
+    // A server's resources and prompts are shown unless a person hides them.
+    let shown = |key: &str| -> Result<bool, Refusal> {
+        match table.get(key) {
+            None => Ok(true),
+            Some(toml::Value::Boolean(shown)) => Ok(*shown),
+            Some(_) => Err(refuse(format!("`{key}` is true or false"))),
+        }
+    };
     let workspace = match string("workspace")?.as_deref() {
         None | Some("none") => WorkspaceRequest::None,
         Some("read") => WorkspaceRequest::Read,
@@ -226,6 +240,8 @@ pub fn read(text: &str) -> Result<Read, Refusal> {
         read: strings("read")?.unwrap_or_default(),
         include: strings("include")?.unwrap_or_else(|| vec!["*".to_owned()]),
         exclude: strings("exclude")?.unwrap_or_default(),
+        resources: shown("resources")?,
+        prompts: shown("prompts")?,
     };
     check(&config)?;
     Ok(Read {
@@ -438,6 +454,28 @@ mod tests {
         assert!(read(&format!("{STDIO}url = \"https://x\"\n")).is_err());
         assert!(read(&format!("{STDIO}directory = \"relative\"\n")).is_err());
         assert!(read(&STDIO.replace("schema_version = 1", "schema_version = 2")).is_err());
+    }
+
+    // A server's resources and prompts are shown unless a person hides them,
+    // and a remote agent has neither.
+    #[test]
+    fn resources_and_prompts_are_shown_unless_hidden() {
+        let mcp = |text: &str| match read(text).unwrap().config {
+            Configured::Mcp(config) => config,
+            Configured::A2a(_) => panic!("an MCP server"),
+        };
+        let shown = mcp(STDIO);
+        assert!(shown.resources && shown.prompts);
+        let hidden = mcp(&format!("{STDIO}resources = false\nprompts = false\n"));
+        assert!(!hidden.resources && !hidden.prompts);
+        assert!(read(&format!("{STDIO}resources = \"no\"\n")).is_err());
+        assert!(read(&format!("{A2A}prompts = false\n")).is_err());
+        assert!(
+            read(&format!("{STDIO}resources = true\n"))
+                .unwrap()
+                .unknown_keys
+                .is_empty()
+        );
     }
 
     #[test]

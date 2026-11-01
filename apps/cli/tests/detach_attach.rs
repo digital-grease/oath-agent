@@ -155,6 +155,7 @@ async fn closing_the_shell_leaves_the_session_running_and_reopening_it_catches_u
             session_id,
             text: "keep working".to_owned(),
             attachments: Vec::new(),
+            integration_prompt: None,
         }))
         .await
         .expect("prompt with no shell attached");

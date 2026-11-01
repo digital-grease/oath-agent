@@ -150,9 +150,10 @@ fn each_methods_parameters_are_its_tools_argument_names() {
             json!({"props": props, "rename": rename, "rest": rest}),
         );
     }
+    // Adds `integrations.read_resource`.
     assert_eq!(
         expected.len(),
-        27,
+        28,
         "the six modules' rows, and oath.proc's run and start"
     );
     let expected = serde_json::to_string(&serde_json::to_string(&expected).unwrap()).unwrap();
@@ -364,6 +365,44 @@ print("i=" + json.dumps({"entry": [[type(f).__name__, f.name] for f in found if 
         json!({"id": 9}),
         "the proxy's keywords are the tool's"
     );
+    assert!(
+        observation.contains("evidence: EXTERNAL_SOURCE"),
+        "{observation}"
+    );
+}
+
+// Code reads a resource over the same host call as the model's
+// `integrations.read_resource`, under the person's standing answer for it; a
+// URI its server never offered is refused as the direct call is, before
+// anything is sent; and what is read comes back as a typed `Resource`, external
+// evidence.
+#[test]
+fn a_resource_is_read_from_code_as_a_typed_record_over_the_direct_tools_path() {
+    let servers = Servers::start();
+    let lab = Lab::on(servers.host(Kind::Extensions));
+    let seeded = lab.seed();
+    let body = r#"read = await integrations.read_resource("tracker", "tracker://changelog")
+try:
+    await integrations.read_resource("tracker", "file:///etc/passwd")
+    refused = None
+except oath.OathError as e:
+    refused = [e.kind, "never offered" in str(e)]
+print("r=" + json.dumps({"kind": type(read).__name__, "uri": read.uri, "text": read.text,
+    "items": [[type(c).__name__, c.kind, c.media_type, c.artifact is not None] for c in read.contents],
+    "refused": refused}))
+"#;
+    let (started, observation) = run_code(&lab, &seeded, &code(body), lab.grants());
+    let r = printed(&observation, "r=");
+    assert_eq!(r["kind"], "Resource", "{observation}");
+    assert_eq!(r["uri"], "tracker://changelog");
+    assert_eq!(r["text"], "1.0: the first");
+    assert_eq!(
+        r["items"],
+        json!([["ResourceItem", "TEXT", "text/plain", true]])
+    );
+    assert_eq!(r["refused"], json!(["not_found", true]));
+    let called = calls_of(&lab, &seeded, "integrations.read_resource", started.id);
+    assert_eq!(called.len(), 2, "both reads are the direct tool's calls");
     assert!(
         observation.contains("evidence: EXTERNAL_SOURCE"),
         "{observation}"

@@ -198,8 +198,32 @@ impl Adapter {
             self.tell(session_id, notice).await;
         }
         if let Ok(client) = self.host(None).await {
+            self.offer_commands(&client, session_id).await;
             self.present_waiting(&client, session_id).await;
         }
+    }
+
+    /// Tell the editor which commands the person may run in `session_id`:
+    /// each MCP prompt an integration that takes part offers, as its server
+    /// last listed it. A host that cannot list them leaves the editor's
+    /// commands as they were.
+    async fn offer_commands(&self, client: &Client, session_id: SessionId) {
+        let Ok(Response::ExtensionList(listed)) = client
+            .call(Request::ExtensionList(
+                oath_protocol::command::ExtensionListParams {},
+            ))
+            .await
+        else {
+            return;
+        };
+        let commands = commands(&listed.extensions, session_id);
+        self.update(
+            session_id,
+            SessionUpdate::AvailableCommandsUpdate {
+                available_commands: commands,
+            },
+        )
+        .await;
     }
 
     /// The editor has gone: close the connection, and leave every session
@@ -666,6 +690,13 @@ impl Adapter {
         if text.trim().is_empty() && attachments.is_empty() {
             return Err(RpcError::invalid_params("a prompt says something"));
         }
+        // One of the commands offered, an MCP prompt the person invokes
+        // with their words after `--`.
+        let (text, integration_prompt) = match oath_protocol::prompt_command::parse(&text) {
+            Some(Ok((invoked, words))) => (words, Some(invoked)),
+            Some(Err(why)) => return Err(RpcError::invalid_params(why)),
+            None => (text, None),
+        };
         let client = self.host(None).await?;
         let (done, ended) = oneshot::channel();
         let serial;
@@ -692,6 +723,7 @@ impl Adapter {
                     session_id,
                     text,
                     attachments,
+                    integration_prompt,
                 }))
                 .await;
             let mut state = me.state();
@@ -711,6 +743,10 @@ impl Adapter {
         let ending = ended
             .await
             .map_err(|_| RpcError::internal("the prompt was abandoned"))?;
+        // A turn may have reached a server and listed its prompts.
+        if let Ok(client) = self.host(None).await {
+            self.offer_commands(&client, session_id).await;
+        }
         ending.map(|stop_reason| PromptResponse { stop_reason })
     }
 
@@ -1437,6 +1473,56 @@ async fn read_text(client: &Client, artifact: ArtifactId, max: usize) -> Option<
     }
 }
 
+/// The commands `session_id`'s person may run, from the host's listing:
+/// each prompt of an MCP integration that takes part, the session's own
+/// editor's servers' among them and no other session's. A server's descriptions
+/// are its words, each on one line.
+fn commands(
+    extensions: &[oath_protocol::command::ExtensionEntry],
+    session_id: SessionId,
+) -> Vec<crate::wire::AvailableCommand> {
+    let one_line = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut commands = Vec::new();
+    for entry in extensions
+        .iter()
+        .filter(|entry| entry.takes_part && entry.session_id.is_none_or(|s| s == session_id))
+    {
+        for prompt in &entry.prompts {
+            let hint: Vec<String> = prompt
+                .arguments
+                .iter()
+                .map(|argument| {
+                    if argument.required {
+                        format!("{}=...", argument.name)
+                    } else {
+                        format!("[{}=...]", argument.name)
+                    }
+                })
+                .chain(std::iter::once("[-- your words]".to_owned()))
+                .collect();
+            commands.push(crate::wire::AvailableCommand {
+                name: format!("mcp.{}.{}", entry.name, prompt.name),
+                description: format!(
+                    "MCP prompt of {}, its server's words: {}",
+                    entry.name,
+                    one_line(
+                        prompt
+                            .description
+                            .as_deref()
+                            .or(prompt.title.as_deref())
+                            .unwrap_or("no description")
+                    )
+                ),
+                input: Some(crate::wire::CommandInput {
+                    hint: hint.join(" "),
+                }),
+            });
+        }
+    }
+    commands.sort_by(|a, b| a.name.cmp(&b.name));
+    commands
+}
+
 /// What a prompt's blocks say: the person's words, and what they attached.
 fn prompt_content(blocks: &[Value]) -> Result<(String, Vec<PromptAttachment>), RpcError> {
     #[derive(Deserialize)]
@@ -1666,6 +1752,45 @@ mod tests {
         let name = client_name(Some(&long));
         assert!(name.len() <= MAX_CLIENT_NAME_BYTES, "{}", name.len());
         assert!(name.ends_with(')'));
+    }
+
+    // Each prompt of an integration that takes part is offered as a command,
+    // `mcp.<integration>.<prompt>`, hinting its arguments; an editor's server
+    // only to its own session, and nothing of one that does not take part.
+    #[test]
+    fn prompts_are_offered_as_commands_to_their_session_alone() {
+        let mine = SessionId::generate();
+        let entry = |name: &str, takes_part: bool, session_id: Option<SessionId>| {
+            serde_json::from_value::<oath_protocol::command::ExtensionEntry>(json!({
+                "extension_id": oath_core::ids::ExtensionId::generate(),
+                "class": "EXTERNAL_INTEGRATION", "publisher": "user", "name": name,
+                "version": "0.0.0", "digest": "blake3:00", "source": "USER",
+                "status": "AVAILABLE", "shown_as": name, "workspace_id": null,
+                "enabled_digest": null, "installed_version": null, "found": true,
+                "takes_part": takes_part, "transport": null, "launch": null, "tools": [],
+                "session_id": session_id,
+                "prompts": [{"name": "triage", "description": "Triage\nan issue.",
+                             "arguments": [{"name": "issue", "required": true},
+                                           {"name": "tone", "required": false}]}],
+            }))
+            .unwrap()
+        };
+        let offered = commands(
+            &[
+                entry("tracker", true, None),
+                entry("off", false, None),
+                entry("theirs", true, Some(SessionId::generate())),
+                entry("ours", true, Some(mine)),
+            ],
+            mine,
+        );
+        let names: Vec<&str> = offered.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(names, ["mcp.ours.triage", "mcp.tracker.triage"]);
+        assert_eq!(
+            offered[1].input.as_ref().unwrap().hint,
+            "issue=... [tone=...] [-- your words]"
+        );
+        assert!(offered[1].description.ends_with("Triage an issue."));
     }
 
     #[test]

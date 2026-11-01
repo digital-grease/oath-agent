@@ -89,6 +89,52 @@ pub struct CallOutcome {
     /// Its content items as the observation shows them, in order: what an
     /// SDK call returns to code.
     pub content: Vec<ContentValue>,
+    /// The URIs of the resource links it gave, which reach the task from
+    /// this server.
+    pub links: Vec<String>,
+}
+
+/// What a resource's read produced: each item, stored as an artifact.
+#[derive(Debug, Default)]
+pub struct ReadOutcome {
+    /// Its items, in the server's order.
+    pub items: Vec<ReadItem>,
+    /// The artifacts they were stored in, in order.
+    pub artifacts: Vec<ArtifactId>,
+}
+
+/// One item of a resource's contents, as stored.
+#[derive(Debug, Clone)]
+pub struct ReadItem {
+    /// Its URI, as the server gave it.
+    pub uri: String,
+    /// Its media type: the server's, cleaned, else `text/plain` for text and
+    /// `application/octet-stream` for bytes.
+    pub media_type: String,
+    /// Where it is stored.
+    pub artifact_id: ArtifactId,
+    /// How many bytes it holds.
+    pub bytes: usize,
+    /// Its text, for a text item.
+    pub text: Option<String>,
+}
+
+/// A server's media type as an artifact is labelled with: its visible
+/// characters, at most 127, else the default for text or bytes.
+fn media_type(given: Option<&str>, text: bool) -> String {
+    let cleaned: String = given
+        .unwrap_or("")
+        .chars()
+        .filter(|c| c.is_ascii_graphic() || *c == ' ')
+        .take(127)
+        .collect();
+    if !cleaned.trim().is_empty() {
+        cleaned
+    } else if text {
+        "text/plain".to_owned()
+    } else {
+        "application/octet-stream".to_owned()
+    }
 }
 
 /// One content item of a call's result, for code.
@@ -825,22 +871,181 @@ impl McpGateway {
             }
         }
     }
-    /// List `client`'s catalog and record it.
+    /// List `client`'s catalog and record it: its tools, and its resources,
+    /// resource templates and prompts.
+    ///
+    /// A listing of resources or of prompts that fails, or passes its bound,
+    /// records none of that kind and leaves the tools standing: a URI is
+    /// then read only through a link, and no prompt is offered, until the
+    /// next listing (a **judgment**: a server's broken resources must not
+    /// cost the person its tools).
     async fn list(
         &self,
         extension: &Extension,
         client: &Connection,
     ) -> Result<(), CapabilityError> {
         let listed = client.list_tools().await.map_err(|e| failed(&e))?;
-        oath_extensions::mcp::catalog::record(
+        let resources = client.list_resources().await.unwrap_or_else(|error| {
+            tracing::warn!(%error, "an integration's resources could not be listed; none is recorded");
+            Vec::new()
+        });
+        let prompts = client.list_prompts().await.unwrap_or_else(|error| {
+            tracing::warn!(%error, "an integration's prompts could not be listed; none is recorded");
+            Vec::new()
+        });
+        let recorded = oath_extensions::mcp::catalog::record_listing(
             &self.db,
             &self.writer,
             self.clock.as_ref(),
             extension,
             client.server(),
-            &listed,
+            oath_extensions::mcp::catalog::Listing {
+                tools: &listed,
+                resources: &resources,
+                prompts: &prompts,
+            },
         )?;
+        if !recorded.left_out.is_empty() {
+            tracing::warn!(
+                left_out = recorded.left_out.len(),
+                "an integration listed resources or prompts its catalog cannot hold"
+            );
+        }
         Ok(())
+    }
+
+    /// Read `uri` on `connection`, within the call timeout, and store each of
+    /// its items as an artifact: text as its bytes, a blob decoded. Whether
+    /// `uri` may be read is the caller's to have decided, before this sends
+    /// anything. Relists the catalog if the server said it changed.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::call`], and [`CapabilityError::ProcessFailed`] for
+    /// contents past [`oath_core::extension::MAX_RESOURCE_READ_BYTES`] or a
+    /// blob that is not base64, nothing of it kept.
+    pub async fn read_resource(
+        &self,
+        session_id: SessionId,
+        connection: &Arc<Connection>,
+        extension: &Extension,
+        uri: &str,
+    ) -> Result<ReadOutcome, CapabilityError> {
+        let result = connection
+            .read_resource(uri, oath_extensions::mcp::client::CALL_TIMEOUT)
+            .await;
+        self.after(session_id, connection, extension, &result).await;
+        let items = result.map_err(|error| match error {
+            McpError::TooLarge("resource") => CapabilityError::ProcessFailed {
+                detail: format!(
+                    "the resource is larger than {} MiB, the most one read takes; nothing of it \
+                     was kept",
+                    oath_core::extension::MAX_RESOURCE_READ_BYTES / (1024 * 1024)
+                ),
+            },
+            other => failed(&other),
+        })?;
+        // Decoded and checked whole before anything is stored, so a read
+        // that fails keeps nothing.
+        let mut decoded = Vec::with_capacity(items.len());
+        for item in items {
+            let (bytes, text) = match (item.text, item.blob) {
+                (Some(text), _) => (text.clone().into_bytes(), Some(text)),
+                (None, Some(blob)) => (
+                    decode_base64(&blob).ok_or_else(|| CapabilityError::ProcessFailed {
+                        detail: "the server answered with an item that is not base64; nothing of \
+                                 it was kept"
+                            .into(),
+                    })?,
+                    None,
+                ),
+                (None, None) => (Vec::new(), Some(String::new())),
+            };
+            let media_type = media_type(item.mime_type.as_deref(), text.is_some());
+            decoded.push((item.uri, media_type, bytes, text));
+        }
+        let mut outcome = ReadOutcome::default();
+        for (uri, media_type, bytes, text) in decoded {
+            let artifact_id = self
+                .artifacts
+                .put(
+                    &bytes,
+                    PutRequest::new(oath_core::artifact::ArtifactKind::Blob, media_type.clone()),
+                )?
+                .id;
+            outcome.artifacts.push(artifact_id);
+            outcome.items.push(ReadItem {
+                uri,
+                media_type,
+                artifact_id,
+                bytes: bytes.len(),
+                text,
+            });
+        }
+        Ok(outcome)
+    }
+
+    /// Get `prompt` of `extension` on `connection` with `arguments`, within the
+    /// call timeout. Relists the catalog if the server said it changed.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::call`].
+    pub async fn get_prompt(
+        &self,
+        session_id: SessionId,
+        connection: &Arc<Connection>,
+        extension: &Extension,
+        prompt: &str,
+        arguments: &std::collections::BTreeMap<String, String>,
+    ) -> Result<oath_extensions::mcp::PromptAnswer, CapabilityError> {
+        let result = connection
+            .get_prompt(
+                prompt,
+                arguments,
+                oath_extensions::mcp::client::CALL_TIMEOUT,
+            )
+            .await;
+        self.after(session_id, connection, extension, &result).await;
+        result.map_err(|error| match error {
+            McpError::TooLarge("prompt") => CapabilityError::ProcessFailed {
+                detail: format!(
+                    "the prompt's answer is larger than {} MiB, the most one message brings; \
+                     nothing of it was kept",
+                    oath_core::extension::MAX_RESOURCE_READ_BYTES / (1024 * 1024)
+                ),
+            },
+            other => failed(&other),
+        })
+    }
+
+    /// What follows any request on a connection: one given up on, cut off,
+    /// or answered past a bound, which may leave the rest of the answer
+    /// unread in its stream, is not used again; the scopes a sign-in was
+    /// asked for are kept; and a catalog the server said changed is listed
+    /// again.
+    async fn after<T>(
+        &self,
+        session_id: SessionId,
+        connection: &Arc<Connection>,
+        extension: &Extension,
+        result: &Result<T, McpError>,
+    ) {
+        if matches!(
+            result,
+            Err(McpError::Timeout | McpError::Interrupted(_) | McpError::TooLarge(_))
+        ) {
+            self.forget(session_id, extension.id, connection).await;
+        }
+        if let Err(error) = result {
+            self.keep_asked_for(extension, error).await;
+        }
+        if connection.take_list_changed()
+            && let Err(error) = self.list(extension, connection).await
+        {
+            tracing::warn!(%error, "an integration's changed catalog could not be listed");
+            self.forget(session_id, extension.id, connection).await;
+        }
     }
 
     /// The transport to a remote server, with its credential, if its
@@ -1120,18 +1325,7 @@ impl McpGateway {
         // place in its stream, part of an answer perhaps still to come, so it
         // is not used again: the next need connects afresh, starting a local
         // server again.
-        if matches!(result, Err(McpError::Timeout | McpError::Interrupted(_))) {
-            self.forget(session_id, extension.id, connection).await;
-        }
-        if let Err(error) = &result {
-            self.keep_asked_for(extension, error).await;
-        }
-        if connection.take_list_changed()
-            && let Err(error) = self.list(extension, connection).await
-        {
-            tracing::warn!(%error, "an integration's changed catalog could not be listed");
-            self.forget(session_id, extension.id, connection).await;
-        }
+        self.after(session_id, connection, extension, &result).await;
         let result = result.map_err(|e| failed(&e))?;
         self.outcome(result)
     }
@@ -1281,6 +1475,7 @@ impl McpGateway {
         let mut lines = Vec::new();
         let mut artifacts = Vec::new();
         let mut content = Vec::new();
+        let mut links = Vec::new();
         for item in result.content {
             match item {
                 ContentItem::Text(text) => {
@@ -1289,6 +1484,7 @@ impl McpGateway {
                 }
                 ContentItem::ResourceLink { uri } => {
                     lines.push(format!("[resource {uri}]"));
+                    links.push(uri.clone());
                     content.push(ContentValue::Resource { uri, text: None });
                 }
                 ContentItem::Image { data, mime_type } | ContentItem::Audio { data, mime_type } => {
@@ -1346,6 +1542,7 @@ impl McpGateway {
             structured: result.structured,
             artifacts,
             content,
+            links,
         })
     }
 

@@ -84,6 +84,7 @@ async fn prompt(
             session_id,
             text: "what does this file do?".into(),
             attachments,
+            integration_prompt: None,
         }))
         .await
 }

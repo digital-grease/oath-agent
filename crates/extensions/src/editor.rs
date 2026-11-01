@@ -120,6 +120,8 @@ pub fn offered(session_id: SessionId, server: Server) -> Result<Offered, Refusal
                     read: Vec::new(),
                     include: vec!["*".to_owned()],
                     exclude: Vec::new(),
+                    resources: true,
+                    prompts: true,
                 },
                 Vec::new(),
             )
@@ -162,6 +164,8 @@ pub fn offered(session_id: SessionId, server: Server) -> Result<Offered, Refusal
                     read: Vec::new(),
                     include: vec!["*".to_owned()],
                     exclude: Vec::new(),
+                    resources: true,
+                    prompts: true,
                 },
                 headers,
             )

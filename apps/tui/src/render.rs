@@ -124,7 +124,31 @@ pub trait Renderer: Send {
 pub fn describe(frame: &EventFrame) -> String {
     let detail = match frame.event.as_str() {
         "session.user_message.received" => {
-            text_of(frame, "content").map(|text| format!("> {text}"))
+            let said = text_of(frame, "content").map(|text| format!("> {text}"));
+            // The MCP prompt the person invoked with it: its name and where its
+            // server's answer is kept, never the answer, which is the server's
+            // words.
+            match frame.data.get("integration_prompt") {
+                Some(invoked) => {
+                    let field = |name: &str| invoked.get(name).and_then(|v| v.as_str());
+                    let note = format!(
+                        "  invoked the MCP prompt {} of integration {}; its server's answer is \
+                         artifact {}",
+                        field("prompt").unwrap_or("?"),
+                        field("integration_id").unwrap_or("?"),
+                        invoked
+                            .get("answer")
+                            .and_then(|a| a.get("artifact_id"))
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("?")
+                    );
+                    Some(match said {
+                        Some(said) if said != "> " => format!("{said}\n{note}"),
+                        _ => format!(">{note}"),
+                    })
+                }
+                None => said,
+            }
         }
         "session.assistant_message.completed" => {
             text_of(frame, "content").map(|text| format!("< {text}"))
@@ -373,6 +397,38 @@ mod tests {
         fn line(&mut self, text: &str) {
             self.0.push(text.to_owned());
         }
+    }
+
+    // A person's message that invoked an MCP prompt says which and where its
+    // server's answer is kept, never the answer.
+    #[test]
+    fn an_invoked_prompt_is_named_with_its_answers_artifact() {
+        let shown = describe(&frame(
+            PublicEvent::UserMessageReceived,
+            serde_json::json!({
+                "content": {"text": "please"},
+                "integration_prompt": {"integration_id": "extension_1", "prompt": "triage",
+                    "arguments": {"issue": "42"},
+                    "answer": {"artifact_id": "artifact_a", "media": [], "messages": 2}}
+            }),
+        ));
+        assert_eq!(
+            shown,
+            "> please\n  invoked the MCP prompt triage of integration extension_1; its server's \
+             answer is artifact artifact_a"
+        );
+        let wordless = describe(&frame(
+            PublicEvent::UserMessageReceived,
+            serde_json::json!({
+                "content": {"text": ""},
+                "integration_prompt": {"integration_id": "extension_1", "prompt": "triage",
+                    "arguments": {}, "answer": {"artifact_id": "artifact_a"}}
+            }),
+        ));
+        assert!(
+            wordless.starts_with(">  invoked the MCP prompt triage"),
+            "{wordless}"
+        );
     }
 
     // A display reads as a line naming each representation and its artifact,

@@ -248,9 +248,17 @@ fn mcp_answer(_port: u16, _path: &str, message: &Value) -> Option<Value> {
     match message["method"].as_str().unwrap_or("") {
         "initialize" => answer(json!({
             "protocolVersion": "2025-06-18",
-            "capabilities": {"tools": {}},
+            "capabilities": {"tools": {}, "resources": {}},
             "serverInfo": {"name": "tracker", "version": "1", "title": "Issue tracker"},
         })),
+        // One resource, read by the model and by code alike.
+        "resources/list" => answer(json!({"resources": [
+            {"uri": "tracker://changelog", "name": "changelog", "mimeType": "text/plain"}
+        ]})),
+        "resources/templates/list" => answer(json!({"resourceTemplates": []})),
+        "resources/read" => answer(json!({"contents": [
+            {"uri": "tracker://changelog", "mimeType": "text/plain", "text": "1.0: the first"}
+        ]})),
         "tools/list" => answer(json!({"tools": [
             {"name": "get_issue", "description": "Read an issue by id.",
              "inputSchema": {"type": "object", "required": ["id"],
@@ -623,6 +631,20 @@ impl Lab {
                 self.answer_for_the_session(session_id);
                 assert_eq!(
                     self.resume(session_id, &[text("done")]),
+                    LoopOutcome::TurnComplete
+                );
+                // Its resource read, the person answering for the session.
+                let waited = self.go_on(
+                    session_id,
+                    &[call(
+                        "integrations.read_resource",
+                        &json!({"integration": "tracker", "uri": "tracker://changelog"}),
+                    )],
+                );
+                assert_eq!(waited, LoopOutcome::Waiting);
+                self.answer_for_the_session(session_id);
+                assert_eq!(
+                    self.resume(session_id, &[text("read")]),
                     LoopOutcome::TurnComplete
                 );
             }
@@ -1461,6 +1483,10 @@ parity_on! {
         "integrations"."call" is "mcp.tracker.get_issue" on Extensions,
         |_| json!({"tool": "mcp.tracker.get_issue", "arguments": {"id": 8}}),
         Expect::Completed, Some("EXTERNAL_SOURCE");
+    integrations_read_resource_reads_as_its_tool_does_under_the_persons_answer:
+        "integrations"."read_resource" is "integrations.read_resource" on Extensions,
+        |_| json!({"integration": "tracker", "uri": "tracker://changelog"}),
+        Expect::Completed, Some("EXTERNAL_SOURCE");
     workspace_publish_of_a_verified_change_set_publishes_as_changeset_publish_does:
         "workspace"."publish" is "changeset.publish" on Publishing,
         |s| json!({"changeset_id": s.changeset}), Expect::Completed, None;
@@ -1597,6 +1623,10 @@ parity! {
     integrations_call_without_extensions_is_refused_as_the_mcp_tool_is:
         "integrations"."call" is "mcp.tracker.get_issue",
         |_| json!({"tool": "mcp.tracker.get_issue", "arguments": {"id": 7}}),
+        Expect::Fails("unsupported"), Shown::Same;
+    integrations_read_resource_without_extensions_is_refused_as_its_tool_is:
+        "integrations"."read_resource" is "integrations.read_resource",
+        |_| json!({"integration": "tracker", "uri": "tracker://changelog"}),
         Expect::Fails("unsupported"), Shown::Same;
     workspace_publish_where_no_child_can_be_had_is_refused_as_changeset_publish_is:
         "workspace"."publish" is "changeset.publish",

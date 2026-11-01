@@ -150,6 +150,20 @@ pub enum Searchable {
         /// Its description.
         description: String,
     },
+    /// A resource or resource template of an integration that takes part,
+    /// which `integrations.read_resource` reads by its URI.
+    Resource {
+        /// Its integration's configured name.
+        integration: String,
+        /// Its URI, or its template's form.
+        uri: String,
+        /// Whether it is a template.
+        template: bool,
+        /// The server's name for it.
+        name: String,
+        /// Its description, else its title.
+        description: String,
+    },
 }
 
 impl Searchable {
@@ -159,6 +173,7 @@ impl Searchable {
         match self {
             Self::Tool { local_name, .. } | Self::Export { local_name, .. } => local_name,
             Self::Skill { name, .. } => name,
+            Self::Resource { uri, .. } => uri,
         }
     }
 
@@ -174,6 +189,12 @@ impl Searchable {
                 local_name, skill, ..
             } => vec![local_name, skill],
             Self::Skill { name, .. } => vec![name],
+            Self::Resource {
+                integration,
+                uri,
+                name,
+                ..
+            } => vec![uri, integration, name],
         }
     }
 
@@ -181,7 +202,8 @@ impl Searchable {
         match self {
             Self::Tool { description, .. }
             | Self::Export { description, .. }
-            | Self::Skill { description, .. } => description,
+            | Self::Skill { description, .. }
+            | Self::Resource { description, .. } => description,
         }
     }
 }
@@ -321,5 +343,37 @@ mod tests {
             .map(|i| tool(&format!("mcp.x.t{i}"), "issue"))
             .collect();
         assert_eq!(search("issue", 100, &many).len(), MAX_SEARCH_RESULTS);
+    }
+
+    // A resource and a template are found by the same search and ranked as
+    // tools are, by their names over their descriptions.
+    #[test]
+    fn resources_are_found_and_ranked_as_tools_are() {
+        let resource = |uri: &str, template: bool, description: &str| Searchable::Resource {
+            integration: "tracker".into(),
+            uri: uri.into(),
+            template,
+            name: uri.rsplit('/').next().unwrap().into(),
+            description: description.into(),
+        };
+        let items = vec![
+            tool("mcp.tracker.list", "Lists tickets."),
+            resource("tracker://changelog", false, "Every release's notes."),
+            resource("tracker://releases/{version}", true, "One release."),
+        ];
+        let found: Vec<&str> = search("releases", 8, &items)
+            .iter()
+            .map(|s| s.name())
+            .collect();
+        assert_eq!(found, ["tracker://releases/{version}"]);
+        let found: Vec<&str> = search("release", 8, &items)
+            .iter()
+            .map(|s| s.name())
+            .collect();
+        assert_eq!(
+            found,
+            ["tracker://releases/{version}", "tracker://changelog"],
+            "a name holding the word ranks above a description"
+        );
     }
 }

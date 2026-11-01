@@ -52,6 +52,8 @@ fn config(read: &[&str], exclude: &[&str]) -> IntegrationConfig {
         read: read.iter().map(|s| (*s).to_owned()).collect(),
         include: vec!["*".into()],
         exclude: exclude.iter().map(|s| (*s).to_owned()).collect(),
+        resources: true,
+        prompts: true,
     }
 }
 
@@ -133,6 +135,11 @@ fn listed(name: &str) -> ListedTool {
 fn server() -> ServerInfo {
     ServerInfo {
         protocol_version: "2025-06-18".into(),
+        offered: oath_extensions::mcp::Offered {
+            tools: true,
+            resources: true,
+            prompts: true,
+        },
         name: "fake".into(),
         version: "1".into(),
         description: Some("d".repeat(300)),
@@ -348,4 +355,134 @@ fn a_moved_integration_records_again_and_takes_its_tools_over() {
             .is_empty(),
         "the old record gave its tools up"
     );
+}
+
+fn resource(uri: &str, template: bool) -> oath_extensions::mcp::ListedResource {
+    oath_extensions::mcp::ListedResource {
+        uri: uri.into(),
+        template,
+        name: uri.rsplit('/').next().unwrap_or("r").into(),
+        title: Some("A title".into()),
+        description: Some(format!("{}\nsecond line", "d".repeat(300))),
+        mime_type: Some("text/plain".into()),
+    }
+}
+
+fn prompt(name: &str, arguments: usize) -> oath_extensions::mcp::ListedPrompt {
+    oath_extensions::mcp::ListedPrompt {
+        name: name.into(),
+        title: None,
+        description: Some("Triage an issue.".into()),
+        arguments: (0..arguments)
+            .map(|i| (format!("a{i}"), None, i == 0))
+            .collect(),
+    }
+}
+
+// A listing's resources, templates and prompts are recorded with its tools,
+// replaced whole with each listing and counted in
+// `integration.catalog.updated`; one the catalog cannot hold, a URI past 2 KiB,
+// a prompt with more than sixteen arguments, or one listed twice, is left out
+// and said so; descriptions are cut as a tool's are.
+#[test]
+fn resources_and_prompts_are_recorded_whole_and_what_cannot_be_held_is_left_out() {
+    let lab = lab();
+    let github = integration(&lab, "github", config(&[], &[]));
+    let long = format!(
+        "file:///{}",
+        "a".repeat(oath_core::extension::MAX_RESOURCE_URI_BYTES)
+    );
+    let resources = [
+        resource("file:///notes/a", false),
+        resource("file:///notes/a", false),
+        resource("file:///notes/{name}", true),
+        resource(&long, false),
+    ];
+    let prompts = [prompt("triage", 2), prompt("triage", 1), prompt("wide", 17)];
+    let recorded = catalog::record_listing(
+        &lab.db,
+        &lab.writer,
+        lab.clock.as_ref(),
+        &github,
+        &server(),
+        catalog::Listing {
+            tools: &[listed("a")],
+            resources: &resources,
+            prompts: &prompts,
+        },
+    )
+    .unwrap();
+    assert_eq!((recorded.resources, recorded.prompts), (2, 1));
+    assert_eq!(recorded.left_out.len(), 4, "{:?}", recorded.left_out);
+    let reader = lab.db.reader().unwrap();
+    let kept = extension::resources(&reader, github.id).unwrap();
+    assert_eq!(kept.len(), 2);
+    assert!(
+        kept.iter()
+            .all(|r| r.description.as_ref().unwrap().chars().count() <= 200)
+    );
+    assert_eq!(
+        extension::prompts(&reader, github.id).unwrap()[0]
+            .arguments
+            .len(),
+        2
+    );
+    let updated = SqliteEventStore::from_writer(&lab.writer)
+        .read(&EventQuery::for_stream(StreamRef::extension(github.id)))
+        .unwrap()
+        .into_iter()
+        .find_map(|e| match e.payload {
+            DomainEvent::IntegrationCatalogUpdated(u) => Some(u),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!((updated.resources, updated.prompts), (2, 1));
+
+    // Replaced whole: the next listing's alone.
+    catalog::record_listing(
+        &lab.db,
+        &lab.writer,
+        lab.clock.as_ref(),
+        &github,
+        &server(),
+        catalog::Listing {
+            tools: &[listed("a")],
+            resources: &[resource("file:///notes/b", false)],
+            prompts: &[],
+        },
+    )
+    .unwrap();
+    let reader = lab.db.reader().unwrap();
+    let kept = extension::resources(&reader, github.id).unwrap();
+    assert_eq!(kept.len(), 1);
+    assert_eq!(kept[0].uri, "file:///notes/b");
+    assert!(extension::prompts(&reader, github.id).unwrap().is_empty());
+}
+
+// `resources = false` and `prompts = false` record none of each, whatever the
+// server lists.
+#[test]
+fn a_configuration_that_hides_resources_and_prompts_records_none() {
+    let lab = lab();
+    let mut hidden = config(&[], &[]);
+    hidden.resources = false;
+    hidden.prompts = false;
+    let github = integration(&lab, "github", hidden);
+    let recorded = catalog::record_listing(
+        &lab.db,
+        &lab.writer,
+        lab.clock.as_ref(),
+        &github,
+        &server(),
+        catalog::Listing {
+            tools: &[listed("a")],
+            resources: &[resource("file:///notes/a", false)],
+            prompts: &[prompt("triage", 0)],
+        },
+    )
+    .unwrap();
+    assert_eq!((recorded.resources, recorded.prompts), (0, 0));
+    let reader = lab.db.reader().unwrap();
+    assert!(extension::resources(&reader, github.id).unwrap().is_empty());
+    assert!(extension::prompts(&reader, github.id).unwrap().is_empty());
 }

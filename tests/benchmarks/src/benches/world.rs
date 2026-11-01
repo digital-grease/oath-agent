@@ -197,6 +197,7 @@ pub(super) async fn prompt(client: &Client, session: oath_core::ids::SessionId) 
             session_id: session,
             text: "go on".to_owned(),
             attachments: Vec::new(),
+            integration_prompt: None,
         }))
         .await
         .map_err(|e| BenchError::from_cause("prompting", e))?

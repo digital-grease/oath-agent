@@ -628,6 +628,7 @@ async fn an_answered_approval_resumes_the_waiting_turn_on_its_own() {
                 session_id,
                 text: "read notes.txt".into(),
                 attachments: Vec::new(),
+                integration_prompt: None,
             },
         ))
         .await
@@ -752,6 +753,7 @@ async fn prompt_to_read(client: &Client, session_id: SessionId) {
                 session_id,
                 text: "read notes.txt".into(),
                 attachments: Vec::new(),
+                integration_prompt: None,
             },
         ))
         .await

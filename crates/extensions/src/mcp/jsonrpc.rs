@@ -1,6 +1,6 @@
 //! JSON-RPC 2.0, as MCP frames it.
 //!
-//! Only what a client of a tools-only server needs: requests it sends,
+//! Only what this client needs: requests it sends,
 //! notifications both ways, responses it waits for, and the server's own
 //! requests, which it answers "method not found" because it declares no
 //! capability a server could ask it to use.

@@ -402,6 +402,7 @@ fn every_stream_kind_survives_a_storage_round_trip() {
                     h.now(),
                     DomainEvent::UserMessageReceived(UserMessageReceived {
                         integration_prompt: None,
+                        integration_prompt_answer: None,
                         content: oath_core::event::ContentRef::inline("probe").unwrap(),
                         attachments: Vec::new(),
                     }),

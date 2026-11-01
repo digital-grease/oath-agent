@@ -187,6 +187,30 @@ pub struct UserMessageReceived {
     /// written.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub integration_prompt: Option<crate::extension::IntegrationPromptInvocation>,
+    /// What the server answered to [`Self::integration_prompt`], stored as
+    /// artifacts this event names, so the server's words are kept apart
+    /// from the person's and a deletion finds them. Present exactly with an
+    /// invocation; absent otherwise, and from every record written.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub integration_prompt_answer: Option<IntegrationPromptAnswer>,
+}
+
+/// What an MCP server answered to a person's invocation of one of its
+/// prompts: its messages, rendered with the role the server gave each and
+/// stored whole as an artifact, with a bounded excerpt; and each image, audio
+/// clip or binary resource among them, stored as an artifact of its own. The
+/// server's words, compiled as external evidence for the turn the message
+/// starts and never as the person's or the agent's.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct IntegrationPromptAnswer {
+    /// The rendered messages, always an artifact.
+    pub content: ContentRef,
+    /// The media and binary resources among them, in order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub media: Vec<ArtifactId>,
+    /// How many messages the server sent.
+    pub messages: u32,
 }
 
 /// Content a person's editor attached to a message, as the editor showed it
@@ -3655,11 +3679,20 @@ impl DomainEvent {
         let content = match self {
             // The message's own content, and each attachment's.
             Self::UserMessageReceived(e) => {
+                // A prompt's answer, and each medium in it.
+                let answer = e.integration_prompt_answer.iter().flat_map(|answer| {
+                    answer
+                        .content
+                        .artifact_id()
+                        .into_iter()
+                        .chain(answer.media.iter().copied())
+                });
                 return e
                     .content
                     .artifact_id()
                     .into_iter()
                     .chain(e.attachments.iter().map(|a| a.artifact_id))
+                    .chain(answer)
                     .collect();
             }
             Self::AssistantMessageCompleted(e) => Some(&e.content),
@@ -3743,6 +3776,12 @@ mod tests {
                     integration_id: crate::ids::ExtensionId::generate(),
                     prompt: "triage".into(),
                     arguments: [("issue".to_owned(), "42".to_owned())].into(),
+                }),
+                integration_prompt_answer: Some(IntegrationPromptAnswer {
+                    content: ContentRef::artifact(ArtifactId::generate(), "[message 1, user]")
+                        .unwrap(),
+                    media: vec![ArtifactId::generate()],
+                    messages: 1,
                 }),
                 content: ContentRef::inline("hi").unwrap(),
                 attachments: Vec::new(),

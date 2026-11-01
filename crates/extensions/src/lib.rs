@@ -30,14 +30,15 @@
 //!   directories, read through no-follow handles, with a project's paths
 //!   kept within it and names shared across sources refused;
 //! - [`mod@sync`]: what was found, recorded with its events;
-//! - [`catalog`]: the catalog fragment, its search over integrations' tools,
-//!   skills and executable skills' exports, and their bounds;
+//! - [`catalog`]: the catalog fragment, its search over integrations' tools
+//!   and resources, skills and executable skills' exports, and their bounds;
 //! - [`enablement`]: a person's enable and disable at a digest, and a
 //!   project's `.oath/extensions.lock`;
 //! - [`install`]: copying an executable skill's package into the data
 //!   directory, where its environment is built from;
 //! - [`mcp`]: the MCP client, over stdio and streamable HTTP, and an
-//!   integration's catalog, listed and recorded.
+//!   integration's catalog, its tools, resources and prompts listed and
+//!   recorded, with the URIs a resource template names.
 //!
 //! # What adds
 //!

@@ -267,6 +267,28 @@ pub struct IntegrationConfig {
     pub include: Vec<String>,
     /// Remote tool names never offered.
     pub exclude: Vec<String>,
+    /// Whether its server's resources and resource templates are listed,
+    /// found and read; `resources = false` hides them. Shown by default, and
+    /// absent from a stored configuration that shows them, so one recorded
+    /// reads back with its own bytes.
+    #[serde(default = "shown", skip_serializing_if = "is_shown")]
+    pub resources: bool,
+    /// Whether its server's prompts are listed and offered to the person;
+    /// `prompts = false` hides them. As [`Self::resources`].
+    #[serde(default = "shown", skip_serializing_if = "is_shown")]
+    pub prompts: bool,
+}
+
+/// A server's resources and prompts are shown unless a person hid them.
+/// **Provisional**: every read still asks under the built-in rule, and a prompt
+/// is the person's own act.
+const fn shown() -> bool {
+    true
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)] // serde's `skip_serializing_if` passes a reference.
+const fn is_shown(value: &bool) -> bool {
+    *value
 }
 
 impl IntegrationConfig {
@@ -422,6 +444,23 @@ pub const MAX_PROMPT_ARGUMENTS: usize = 16;
 ///
 /// **Provisional**: question bound, 4,000.
 pub const MAX_PROMPT_ARGUMENT_CHARS: usize = 4_000;
+
+/// The most a resource's read may bring, its items' text and decoded bytes
+/// together.
+///
+/// **Provisional**: the stdio transport's line bound, so a read over either
+/// transport is held to what one message may carry; past it the read is refused
+/// and nothing of it is kept.
+pub const MAX_RESOURCE_READ_BYTES: usize = 4 * 1024 * 1024;
+
+/// The most text a prompt's answer may hold, its messages rendered.
+///
+/// **Provisional**: a prompt is a page or a few of template, compiled whole at
+/// P1 for its turn, so a server cannot fill a context with one; past it the
+/// invocation is refused and nothing is recorded. Its media are stored as
+/// artifacts and named, never compiled, so they are held to
+/// [`MAX_RESOURCE_READ_BYTES`] with the text instead.
+pub const MAX_PROMPT_ANSWER_BYTES: usize = 256 * 1024;
 
 /// Whether `text` is a name a server's item can be recorded by: not empty,
 /// no longer than [`MAX_RESOURCE_URI_BYTES`], with no control character.
@@ -777,6 +816,8 @@ mod tests {
             read: vec!["get_issue".into()],
             include: vec!["*".into()],
             exclude: vec!["delete_repo".into()],
+            resources: true,
+            prompts: true,
         };
         assert_eq!(config.classify("get_issue"), ToolClassification::Read);
         assert_eq!(config.classify("create_issue"), ToolClassification::Write);

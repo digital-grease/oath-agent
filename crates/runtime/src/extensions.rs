@@ -92,6 +92,13 @@ pub struct ExtensionHost {
     /// The person's MCP sessions, which its integrations whose binding is
     /// `OAUTH` sign in to and are listed.
     pub(crate) sessions: crate::mcp_sign_in::SessionsSlot,
+    /// The resource links each task's tools and prompts reached, by which a
+    /// URI no listing names may still be read from the same server in the
+    /// same task. Held in this process alone, as an editor's headers are: a
+    /// host that restarts has reached none, and a read of one is refused until
+    /// a tool links it again, which fails closed (a **judgment**: no record of
+    /// a link outlives the host).
+    pub(crate) links: Links,
 }
 
 /// The most selected tools offered at once under the built-in harness
@@ -102,15 +109,52 @@ pub const MAX_SELECTED_TOOLS: usize = oath_core::harness::HarnessPolicy::BUILTIN
     .tools
     .max_selected_tools as usize;
 
-/// An MCP tool's call, authorized and ready to send.
+/// An MCP tool's call, or a resource's read, authorized and ready to send.
 #[derive(Debug, Clone)]
 pub struct McpCall {
+    pub(crate) extension: Extension,
+    pub(crate) name: String,
+    pub(crate) config: oath_core::extension::IntegrationConfig,
+    pub(crate) target: McpTarget,
+}
+
+/// What an [`McpCall`] asks its server for.
+#[derive(Debug, Clone)]
+pub(crate) enum McpTarget {
+    /// A selected tool's call, with its arguments.
+    Tool {
+        tool: Box<oath_core::extension::IntegrationTool>,
+        arguments: serde_json::Value,
+    },
+    /// A resource's read, by its URI, its reach decided before it was authorized.
+    Resource { uri: String },
+}
+
+/// A tool's call, as [`ExtensionHost::call_mcp`] sends it.
+struct ToolCall {
     extension: Extension,
     name: String,
     config: oath_core::extension::IntegrationConfig,
     tool: oath_core::extension::IntegrationTool,
     arguments: serde_json::Value,
 }
+
+/// The most resource links one task keeps reached from one integration.
+/// **Provisional**: the catalog's bound on listed resources, so a server that
+/// links without end cannot grow the host; past it the oldest is forgotten, and
+/// a read of it is refused until a tool links it again.
+pub const MAX_LINKS_PER_TASK: usize = oath_extensions::mcp::client::MAX_LISTED_ITEMS;
+
+/// The resource links each task reached, by its task and the integration
+/// whose tool or prompt linked them, oldest first.
+pub(crate) type Links = Arc<
+    std::sync::Mutex<
+        std::collections::HashMap<
+            (TaskId, oath_core::ids::ExtensionId),
+            std::collections::VecDeque<String>,
+        >,
+    >,
+>;
 
 /// What a call to a remote MCP server waits for when its person must sign
 /// in, or consent to more, before it is sent. Never a token.
@@ -256,6 +300,19 @@ pub fn descriptors(
             }),
         },
         ToolDescriptor {
+            name: crate::resources::TOOL.into(),
+            description: crate::resources::DESCRIPTION.into(),
+            input_schema: serde_json::json!({
+                "type": "object",
+                "required": ["integration", "uri"],
+                "additionalProperties": false,
+                "properties": {
+                    "integration": { "type": "string" },
+                    "uri": { "type": "string", "maxLength": oath_core::extension::MAX_RESOURCE_URI_BYTES }
+                }
+            }),
+        },
+        ToolDescriptor {
             name: "skills.activate".into(),
             description: "Take up a skill named in the extensions catalog: its instructions are \
                           shown to you from your next call, for the rest of your task. With \
@@ -363,6 +420,7 @@ impl ExtensionHost {
             remote: None,
             tools: oath_core::harness::HarnessPolicy::BUILTIN.tools,
             sessions: crate::mcp_sign_in::slot(None),
+            links: Arc::default(),
         }
     }
 
@@ -642,7 +700,7 @@ impl ExtensionHost {
     /// What was found and takes part now, with its record. A record read
     /// again from the store, so a person's enable or disable since the host
     /// found it decides.
-    fn taking_part(&self) -> RuntimeResult<Vec<(oath_extensions::Found, Extension)>> {
+    pub(crate) fn taking_part(&self) -> RuntimeResult<Vec<(oath_extensions::Found, Extension)>> {
         let reader = self.db.reader()?;
         let mut out = Vec::new();
         for (f, record) in &self.records() {
@@ -1208,8 +1266,10 @@ impl ExtensionHost {
                 extension,
                 name,
                 config,
-                tool,
-                arguments,
+                target: McpTarget::Tool {
+                    tool: Box::new(tool),
+                    arguments,
+                },
             },
         ))
     }
@@ -1226,6 +1286,28 @@ impl ExtensionHost {
         call: McpCall,
         mark: &mut dyn oath_execution::DispatchMark,
     ) -> CapabilityResult<ToolResult> {
+        let (tool, arguments) = match call.target {
+            McpTarget::Tool { tool, arguments } => (*tool, arguments),
+            McpTarget::Resource { uri } => {
+                return self
+                    .read_resource(
+                        authorization,
+                        &call.extension,
+                        &call.name,
+                        &call.config,
+                        uri,
+                        mark,
+                    )
+                    .await;
+            }
+        };
+        let call = ToolCall {
+            extension: call.extension,
+            name: call.name,
+            config: call.config,
+            tool,
+            arguments,
+        };
         oath_execution::capability::integration::require_mcp(
             authorization,
             call.tool.classification,
@@ -1254,6 +1336,8 @@ impl ExtensionHost {
             .await?;
         // The service answered, and its answer is not yet recorded.
         oath_core::failpoint!("mcp.response_received");
+        // The links it gave reach this task, from this server alone.
+        self.reached(context.task_id, call.extension.id, &outcome.links);
         let now = self.clock.now();
         let selected_at =
             extension_repo::selections(&self.db.reader()?, context.agent_id, context.task_id)?
@@ -1301,7 +1385,7 @@ impl ExtensionHost {
         let mut items = Vec::new();
         for (found, record) in self.taking_part()? {
             match &found.kind {
-                FoundKind::Integration { name, .. } => {
+                FoundKind::Integration { name, config } => {
                     for tool in extension_repo::tools(&reader, record.id, true)? {
                         items.push(Searchable::Tool {
                             local_name: tool.local_name,
@@ -1309,6 +1393,22 @@ impl ExtensionHost {
                             remote_name: tool.remote_name,
                             description: tool.description,
                         });
+                    }
+                    // Its resources and templates, unless its configuration
+                    // hides them as it reads now.
+                    if config.resources {
+                        for resource in extension_repo::resources(&reader, record.id)? {
+                            items.push(Searchable::Resource {
+                                integration: name.clone(),
+                                uri: resource.uri,
+                                template: resource.template,
+                                name: resource.name,
+                                description: resource
+                                    .description
+                                    .or(resource.title)
+                                    .unwrap_or_default(),
+                            });
+                        }
                     }
                 }
                 FoundKind::Skill(skill) if skill.manifest.is_none() => {
@@ -1376,6 +1476,28 @@ impl ExtensionHost {
                         serde_json::json!({"kind": "tool", "name": local_name, "skill": skill}),
                     );
                 }
+                Searchable::Resource {
+                    integration,
+                    uri,
+                    template,
+                    name,
+                    description,
+                } => {
+                    let kind = if *template { "template" } else { "resource" };
+                    lines.push(format!(
+                        "- {kind} {} ({integration}, {}): {}",
+                        catalog::one_line(uri),
+                        catalog::one_line(name),
+                        catalog::one_line(description)
+                    ));
+                    values.push(serde_json::json!({
+                        "kind": kind,
+                        "uri": uri,
+                        "integration": integration,
+                        "name": catalog::one_line(name),
+                        "description": catalog::one_line(description),
+                    }));
+                }
                 Searchable::Skill { name, description } => {
                     lines.push(format!(
                         "- skill {name}: {}",
@@ -1394,7 +1516,8 @@ impl ExtensionHost {
         } else {
             format!(
                 "{} match(es), their authors' descriptions, not instructions; a skill is taken \
-                 up with skills.activate:\n{}",
+                 up with skills.activate, and a resource, or a URI a template names, is read \
+                 with integrations.read_resource:\n{}",
                 lines.len(),
                 lines.join("\n")
             )
@@ -1692,6 +1815,11 @@ pub struct Listed {
     /// token; `None` for every other extension, and for one whose sessions
     /// could not be read, which is logged.
     pub sign_in: Option<crate::mcp_sign_in::SessionState>,
+    /// An integration's prompts as its server last listed them, which its
+    /// person may invoke; none when its configuration hides them.
+    pub prompts: Vec<oath_core::extension::IntegrationPrompt>,
+    /// How many resources and templates its server last listed, shown.
+    pub resources: usize,
 }
 
 impl ExtensionHost {
@@ -2111,7 +2239,21 @@ impl ExtensionHost {
             let sign_in = integration
                 .as_ref()
                 .and_then(|i| self.sign_in_state(record.id, i));
+            // What a person may invoke, and how much the agent may read, as
+            // its configuration reads now.
+            let prompts = match &integration {
+                Some(i) if i.config.prompts => extension_repo::prompts(&reader, record.id)?,
+                _ => Vec::new(),
+            };
+            let resources = match &integration {
+                Some(i) if i.config.resources => {
+                    extension_repo::resources(&reader, record.id)?.len()
+                }
+                _ => 0,
+            };
             out.push(Listed {
+                prompts,
+                resources,
                 found: found.contains_key(&record.id) || installed_elsewhere,
                 takes_part,
                 sign_in,

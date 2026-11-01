@@ -529,6 +529,26 @@ pub struct SessionPromptParams {
     /// message's event.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub attachments: Vec<PromptAttachment>,
+    /// The MCP prompt the person invokes with it, their words in `text`
+    /// being none or a few of their own: the person's act, refused for a
+    /// connection that is not the session's person. The host gets the prompt
+    /// before it records the message, and a refused one records nothing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub integration_prompt: Option<IntegrationPromptRequest>,
+}
+
+/// An MCP prompt a person invokes: the integration by its configured name, the
+/// prompt by its server's name for it, and the arguments the person gave, each a
+/// string, at most sixteen of 4,000 characters.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct IntegrationPromptRequest {
+    /// The integration's configured name.
+    pub integration: String,
+    /// The prompt.
+    pub prompt: String,
+    /// Each argument's value, by its name.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub arguments: std::collections::BTreeMap<String, String>,
 }
 
 /// A file's contents as a person's editor showed them, attached to a prompt.
@@ -1408,6 +1428,48 @@ pub struct ExtensionEntry {
     /// sign-in, never a token.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sign_in: Option<IntegrationSignInEntry>,
+    /// An MCP integration's prompts as its server last listed them, each a
+    /// person may invoke with a prompt's `integration_prompt`; none while
+    /// its configuration hides them. A server's words, shown to the person.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub prompts: Vec<IntegrationPromptEntry>,
+    /// How many resources and resource templates its server last listed,
+    /// which an agent may read; absent when none.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub resources: u32,
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)] // serde's `skip_serializing_if` passes a reference.
+const fn is_zero(count: &u32) -> bool {
+    *count == 0
+}
+
+/// One MCP prompt, as a person is shown it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct IntegrationPromptEntry {
+    /// The server's name for it, which the person invokes it by.
+    pub name: String,
+    /// A title for a person.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    /// What the server says it does.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    /// The arguments it takes, in the server's order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub arguments: Vec<IntegrationPromptArgumentEntry>,
+}
+
+/// One argument a prompt takes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct IntegrationPromptArgumentEntry {
+    /// Its name.
+    pub name: String,
+    /// What the server says it is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    /// Whether the prompt needs it.
+    pub required: bool,
 }
 
 /// A remote MCP server's sign-in, as a person is shown it: whether it is

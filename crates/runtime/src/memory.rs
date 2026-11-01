@@ -2417,7 +2417,7 @@ fn classify_source(
         let authority = if source
             .operation_kind
             .as_deref()
-            .is_some_and(|kind| kind.starts_with("mcp."))
+            .is_some_and(crate::resources::answers_from_a_server)
         {
             EvidenceAuthority::ExternalSource
         } else {
