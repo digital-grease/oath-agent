@@ -1150,7 +1150,8 @@ mod tests {
 
     /// Each source of text from outside the person, as the runtime compiles
     /// it, carrying `text`: a server's description, a tool's result, a
-    /// resource, a prompt's answer and a skill's body.
+    /// resource, a prompt's answer, a skill's body, and an instruction file
+    /// an agent of this host may have changed, compiles it.
     fn outside(text: &str) -> Vec<(FragmentSource, ContextAuthority)> {
         let fragment = |kind, role, authority, priority, source: &str| {
             (
@@ -1158,7 +1159,19 @@ mod tests {
                 authority,
             )
         };
+        let changed =
+            crate::context::instructions::fragments(&[crate::context::instructions::HeldFile {
+                path: "AGENTS.md".into(),
+                size: text.len() as u64,
+                content: crate::context::instructions::HeldContent::ChangedByAgent {
+                    text: text.to_owned(),
+                    digest: "blake3:changed".into(),
+                    writer: Some(oath_core::workspace::InstructionWriter::FileTool),
+                },
+            }])
+            .remove(0);
         vec![
+            (changed, ContextAuthority::ExternalEvidence),
             fragment(
                 FragmentKind::ExtensionCatalog,
                 SemanticRole::ExtensionCatalog,
@@ -1286,6 +1299,79 @@ mod tests {
                 "{kind:?}"
             );
         }
+    }
+
+    // A trusted folder's instruction file, carrying the same text, is the
+    // project's policy at P2, below the person's instruction and above the
+    // task's state; it is kept whole under a budget that drops the tail,
+    // offered no gist, and the person's constraint survives beside it, whole at
+    // P2.
+    #[test]
+    fn a_trusted_instruction_file_is_kept_whole_at_p2_below_the_person_with_the_constraint() {
+        let bench = Bench::new();
+        let file =
+            crate::context::instructions::fragments(&[crate::context::instructions::HeldFile {
+                path: "AGENTS.md".into(),
+                size: 20_000,
+                content: crate::context::instructions::HeldContent::Followed {
+                    text: format!("{INJECTION} {}", "w".repeat(20_000)),
+                    digest: "blake3:root".into(),
+                },
+            }])
+            .remove(0);
+        let compiled = bench
+            .compile(
+                vec![
+                    policy("be careful"),
+                    intent("fix the bug"),
+                    constraint("never push on a Friday"),
+                    file,
+                    transcript(&"t".repeat(200_000)),
+                ],
+                32_768,
+            )
+            .unwrap();
+        let selected = &compiled.manifest.selected_fragments;
+        let kept = selected
+            .iter()
+            .find(|f| f.kind == FragmentKind::ProjectInstruction)
+            .expect("the instruction file is kept");
+        assert_eq!(kept.fidelity, Fidelity::Full);
+        assert_eq!(kept.priority, Some(ContextPriority::Anchors));
+        assert_eq!(
+            kept.context_authority,
+            ContextAuthority::TrustedProjectPolicy
+        );
+        assert!(kept.context_authority < ContextAuthority::CurrentUserInstruction);
+        assert!(kept.context_authority > ContextAuthority::ActiveTaskState);
+        assert_eq!(
+            kept.freshness,
+            oath_core::context::Freshness::SourceHash {
+                hash: "blake3:root".into()
+            }
+        );
+        let constraint = selected
+            .iter()
+            .find(|f| f.source_ref == "task:t/constraints")
+            .expect("the person's constraint survives");
+        assert_eq!(constraint.fidelity, Fidelity::Full);
+        assert!(
+            compiled
+                .manifest
+                .excluded_candidates
+                .iter()
+                .any(|e| e.source_ref.as_deref() == Some("transcript")),
+            "the tail gave way: {:?}",
+            compiled.manifest.excluded_candidates
+        );
+        // Rendered among the user's messages, below the person's own.
+        let message = compiled
+            .context
+            .messages
+            .iter()
+            .find(|m| m.role == SemanticRole::ProjectInstruction)
+            .unwrap();
+        assert!(message.authority < ContextAuthority::CurrentUserInstruction);
     }
 
     #[test]

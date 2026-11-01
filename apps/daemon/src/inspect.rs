@@ -174,6 +174,12 @@ fn context(
                 fidelity: ContextFidelity::try_from(fragment.fidelity).map_err(unmapped)?,
                 token_cost: fragment.token_cost,
                 reason: fragment.reason.clone(),
+                // Its source's hash, a project instruction file's digest
+                // among them.
+                digest: match &fragment.freshness {
+                    oath_core::context::Freshness::SourceHash { hash } => Some(hash.clone()),
+                    _ => None,
+                },
                 recall: explained
                     .recalls
                     .get(&fragment.source_ref)

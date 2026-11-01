@@ -176,6 +176,11 @@ enum Command {
     #[command(subcommand)]
     Workspace(WorkspaceCommand),
 
+    /// Accept a folder's project instruction files an agent may have
+    /// changed, so they are followed again.
+    #[command(subcommand)]
+    Instructions(InstructionsCommand),
+
     /// Revoke a grant.
     #[command(subcommand)]
     Grant(GrantCommand),
@@ -866,6 +871,25 @@ enum WorkspaceCommand {
 }
 
 #[derive(Debug, Subcommand)]
+enum InstructionsCommand {
+    /// Accept an instruction file of a folder at the digest the host
+    /// recorded, or at `--digest`, once you have read it: refused unless
+    /// the file's content now is that digest. With no path, every file of
+    /// the folder not accepted, each at its recorded digest.
+    Accept {
+        /// The file, relative to the folder; every file not accepted when
+        /// absent.
+        path: Option<String>,
+        /// The digest accepted, as `oath session show` gives it.
+        #[arg(long, requires = "path")]
+        digest: Option<String>,
+        /// The folder.
+        #[arg(long, default_value = ".")]
+        folder: PathBuf,
+    },
+}
+
+#[derive(Debug, Subcommand)]
 enum GrantCommand {
     /// Revoke a grant held with the local user's authority.
     Revoke {
@@ -1536,6 +1560,7 @@ fn run(cli: &Cli) -> Result<(), CliError> {
         Command::Approval(_)
         | Command::Policy(_)
         | Command::Workspace(_)
+        | Command::Instructions(_)
         | Command::Grant(_)
         | Command::Operation(OperationCommand::Resolve { .. })
         | Command::Session(SessionCommand::Pin { .. } | SessionCommand::Unpin { .. }) => {
@@ -2903,6 +2928,13 @@ fn run(cli: &Cli) -> Result<(), CliError> {
                 print_process(&process);
             }
             drop(reader);
+            // Its folder's instruction files an agent may have changed.
+            for unaccepted in
+                oath_daemon::snapshot::unaccepted_instructions(&db, &SystemClock, *session)
+                    .map_err(CliError::Daemon)?
+            {
+                print_unaccepted(&unaccepted);
+            }
             // Its children, and what they returned that no turn has read.
             let reader = db.reader().map_err(CliError::Store)?;
             for agent in oath_store::repository::agent::list_for_session(&reader, *session)
@@ -3224,6 +3256,16 @@ fn describe_taint(taint: &oath_protocol::dto::TaskTaintSummary) -> String {
     format!("private data from integration {integration} ({how})")
 }
 
+/// An instruction file an agent may have changed, as the CLI shows it: its
+/// path and digest, never its text, and how to accept it.
+fn print_unaccepted(unaccepted: &oath_protocol::dto::UnacceptedInstruction) {
+    println!(
+        "changed   {} ({}), not followed: changed while an agent could have written it; \
+         accept it with `oath instructions accept {} --folder {}`",
+        unaccepted.path, unaccepted.digest, unaccepted.path, unaccepted.folder
+    );
+}
+
 /// A pin, as the CLI shows it: what it holds the session to, and who set
 /// it when.
 fn print_pin(label: &str, pin: &oath_protocol::dto::RoutePinSummary) {
@@ -3296,6 +3338,11 @@ fn print_snapshot(snapshot: &oath_protocol::dto::SessionSnapshot) {
     }
     for asked in &snapshot.pending_questions {
         print_question(asked);
+    }
+    // Its folder's instruction files an agent may have changed, each not
+    // followed until the person accepts it.
+    for unaccepted in &snapshot.unaccepted_instructions {
+        print_unaccepted(unaccepted);
     }
     for process in &snapshot.processes {
         print_process(process);
@@ -3455,6 +3502,7 @@ fn runtime_config(
         .with_extension_directories(oath_runtime::extensions::ExtensionDirectories::host())
         .with_profile_directories(oath_runtime::profiles::ProfileDirectories::host())
         .with_harness(harness_in_effect())
+        .with_instruction_names(instruction_names_in_effect())
         .with_plan_issuer(accounts::plan_issuer());
     // The accounts a plan is used through are the host's, and no session
     // works where they are kept. The egress gateway's authority is kept there
@@ -3481,6 +3529,17 @@ fn harness_in_effect() -> oath_core::harness::HarnessPolicy {
         tracing::warn!(%notice, "a harness file was set aside");
     }
     in_effect.policy
+}
+
+/// The project instruction files the person's and the system's
+/// `config.toml` name beside `AGENTS.md`, each file or key set aside
+/// reported.
+fn instruction_names_in_effect() -> oath_runtime::instructions::InstructionNames {
+    let loaded = oath_runtime::instructions::load(&oath_runtime::instructions::ConfigFiles::host());
+    for notice in &loaded.notices {
+        tracing::warn!(%notice, "a configuration file was set aside or partly read");
+    }
+    loaded.names
 }
 
 /// The curator model `run` names, if any.
@@ -4064,6 +4123,9 @@ fn print_inspection(response: &Response, view: Option<ContextView<'_>>) {
                             fragment.source_ref
                         );
                         println!("          {}", fragment.reason);
+                        if let Some(digest) = &fragment.digest {
+                            println!("          from {digest}");
+                        }
                     }
                     for excluded in &result.excluded {
                         println!(
@@ -4503,6 +4565,22 @@ fn authority_request(command: &Command) -> Result<(Request, Option<PathBuf>), Cl
                 Some(dir),
             )
         }
+        // A person's acceptance at their terminal.
+        Command::Instructions(InstructionsCommand::Accept {
+            path,
+            digest,
+            folder,
+        }) => {
+            let (root, _) = canonical(folder)?;
+            (
+                Request::InstructionsAccept(oath_protocol::command::InstructionsAcceptParams {
+                    root,
+                    path: path.clone(),
+                    digest: digest.clone(),
+                }),
+                None,
+            )
+        }
         Command::Grant(GrantCommand::Revoke { grant, reason }) => (
             Request::GrantRevoke(GrantRevokeParams {
                 grant_id: *grant,
@@ -4585,6 +4663,23 @@ fn print_authority_response(response: &Response) {
             None => println!("not trusted"),
         },
         Response::GrantRevoke => println!("revoked"),
+        Response::InstructionsAccept(result) => {
+            if result.accepted.is_empty() {
+                println!("nothing to accept: every instruction file of the folder is followed");
+            }
+            for accepted in &result.accepted {
+                println!(
+                    "{} {} {}",
+                    if accepted.recorded {
+                        "accepted "
+                    } else {
+                        "unchanged"
+                    },
+                    accepted.path,
+                    accepted.digest
+                );
+            }
+        }
         Response::SessionPinRoute(result) => {
             print_pin("pinned   ", &result.pin);
             if !result.changed {

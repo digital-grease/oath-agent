@@ -52,6 +52,23 @@ pub(crate) enum Found {
     Other,
 }
 
+/// What a bounded read through handles found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Bounded {
+    /// Nothing, or a directory on the way is missing or is a file.
+    Absent,
+    /// A link at the path or on the way, or something that is not a
+    /// regular file: never read.
+    Other,
+    /// A regular file.
+    File {
+        /// Its size in bytes.
+        size: u64,
+        /// Its content, when it is within the bound read.
+        content: Option<Vec<u8>>,
+    },
+}
+
 /// A workspace's directory, opened once.
 #[derive(Debug)]
 pub(crate) struct Tree {
@@ -151,6 +168,62 @@ impl Tree {
         let mut bytes = Vec::new();
         std::fs::File::from(file).read_to_end(&mut bytes)?;
         Ok(Some((bytes, stat.st_mode & 0o7777)))
+    }
+
+    /// The regular file at `relative`, read through handles, at most
+    /// `limit` bytes of it: its size, and its content when it is no larger
+    /// than `limit`. Nothing is followed: a link at the path, or anything
+    /// there that is not a regular file, is [`Bounded::Other`]; a directory
+    /// on the way that is missing, a link or not a directory, finds nothing,
+    /// [`Bounded::Absent`], since no file is reached through it.
+    pub(crate) fn read_bounded(&self, relative: &str, limit: u64) -> std::io::Result<Bounded> {
+        let (dir, leaf) = match self.parent(relative, false) {
+            Ok(Some(parent)) => parent,
+            Ok(None) => return Ok(Bounded::Absent),
+            Err(error) if refused_on_the_way(&error) => return Ok(Bounded::Absent),
+            Err(error) => return Err(error),
+        };
+        let file = match rustix::fs::openat(
+            &dir,
+            leaf,
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+            Mode::empty(),
+        ) {
+            Ok(file) => file,
+            Err(rustix::io::Errno::NOENT | rustix::io::Errno::NOTDIR) => {
+                return Ok(Bounded::Absent);
+            }
+            Err(rustix::io::Errno::LOOP) => return Ok(Bounded::Other),
+            Err(errno) => return Err(errno.into()),
+        };
+        let stat = rustix::fs::fstat(&file)?;
+        if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile {
+            return Ok(Bounded::Other);
+        }
+        let size = u64::try_from(stat.st_size).unwrap_or(0);
+        if size > limit {
+            return Ok(Bounded::File {
+                size,
+                content: None,
+            });
+        }
+        // Read at most one byte past the bound, so a file that grew since
+        // its size was taken is never read whole past it.
+        let mut bytes = Vec::new();
+        std::fs::File::from(file)
+            .take(limit.saturating_add(1))
+            .read_to_end(&mut bytes)?;
+        let read = bytes.len() as u64;
+        if read > limit {
+            return Ok(Bounded::File {
+                size: read,
+                content: None,
+            });
+        }
+        Ok(Bounded::File {
+            size: read,
+            content: Some(bytes),
+        })
     }
 
     /// Replace the file at `relative` with `content`, written to a temporary
@@ -369,6 +442,59 @@ pub(crate) fn changed(relative: &str) -> std::io::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // An instruction file is read through no-follow handles, never through a
+    // link at the path or on the way, and never past its bound.
+    #[test]
+    fn a_bounded_read_follows_no_link_and_reads_nothing_past_its_bound() {
+        let root = tempfile::tempdir().unwrap();
+        let elsewhere = tempfile::tempdir().unwrap();
+        std::fs::write(elsewhere.path().join("AGENTS.md"), b"elsewhere").unwrap();
+        std::fs::write(root.path().join("AGENTS.md"), b"rules").unwrap();
+        std::fs::create_dir(root.path().join("docs")).unwrap();
+        std::fs::write(root.path().join("docs/AGENTS.md"), vec![b'x'; 100]).unwrap();
+        std::os::unix::fs::symlink(elsewhere.path(), root.path().join("linked")).unwrap();
+        std::os::unix::fs::symlink(
+            elsewhere.path().join("AGENTS.md"),
+            root.path().join("docs/CLAUDE.md"),
+        )
+        .unwrap();
+        std::fs::write(root.path().join("file"), b"f").unwrap();
+        let tree = Tree::open(root.path()).unwrap();
+        assert_eq!(
+            tree.read_bounded("AGENTS.md", 10).unwrap(),
+            Bounded::File {
+                size: 5,
+                content: Some(b"rules".to_vec())
+            }
+        );
+        assert_eq!(
+            tree.read_bounded("docs/AGENTS.md", 10).unwrap(),
+            Bounded::File {
+                size: 100,
+                content: None
+            }
+        );
+        assert_eq!(
+            tree.read_bounded("linked/AGENTS.md", 100).unwrap(),
+            Bounded::Absent,
+            "a link on the way reaches nothing"
+        );
+        assert_eq!(
+            tree.read_bounded("docs/CLAUDE.md", 100).unwrap(),
+            Bounded::Other,
+            "a link at the path is never read"
+        );
+        assert_eq!(
+            tree.read_bounded("file/AGENTS.md", 100).unwrap(),
+            Bounded::Absent
+        );
+        assert_eq!(
+            tree.read_bounded("missing/AGENTS.md", 100).unwrap(),
+            Bounded::Absent
+        );
+        assert_eq!(tree.read_bounded("docs", 100).unwrap(), Bounded::Other);
+    }
 
     // A link swapped in for a directory on the way is refused, never followed:
     // nothing is written where it points.

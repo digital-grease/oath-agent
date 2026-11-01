@@ -786,6 +786,23 @@
         "method",
         "result"
       ]
+    },
+    {
+      "description": "See [`InstructionsAcceptResult`].",
+      "type": "object",
+      "properties": {
+        "method": {
+          "type": "string",
+          "const": "instructions.accept"
+        },
+        "result": {
+          "$ref": "#/$defs/InstructionsAcceptResult"
+        }
+      },
+      "required": [
+        "method",
+        "result"
+      ]
     }
   ],
   "$defs": {
@@ -1348,6 +1365,13 @@
           "type": "array",
           "items": {
             "$ref": "#/$defs/PendingSignIn"
+          }
+        },
+        "unaccepted_instructions": {
+          "description": "The project instruction files of the session's folder that changed while an\nagent of this host could have written them, and are not followed until a\nperson accepts each at its digest, by path: what a client accepts with\n`instructions.accept`. Only while the folder is trusted, since an untrusted\nfolder's files are not followed at all. Additive, and absent when none.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/UnacceptedInstruction"
           }
         },
         "cursor": {
@@ -2254,6 +2278,34 @@
         "tool",
         "agent_id",
         "requested_at"
+      ]
+    },
+    "UnacceptedInstruction": {
+      "description": "A project instruction file of the session's folder that changed while an\nagent of this host could have written it, and is compiled as evidence and\nnot followed until a person accepts it: what `instructions.accept` names.\nNever its text, which the person reads in their folder.",
+      "type": "object",
+      "properties": {
+        "folder": {
+          "description": "The folder, an absolute path: what `instructions.accept` names as\nits root.",
+          "type": "string"
+        },
+        "path": {
+          "description": "The file, relative to the folder.",
+          "type": "string"
+        },
+        "digest": {
+          "description": "The digest of its content as last read, which an acceptance names.",
+          "type": "string"
+        },
+        "read_at": {
+          "description": "When it was last read.",
+          "$ref": "#/$defs/Timestamp"
+        }
+      },
+      "required": [
+        "folder",
+        "path",
+        "digest",
+        "read_at"
       ]
     },
     "SessionPromptResult": {
@@ -4147,6 +4199,13 @@
             {
               "type": "null"
             }
+          ]
+        },
+        "digest": {
+          "description": "The content hash it was compiled from, for a fragment that carries one: a\nfile's, a skill's, or a project instruction file's, which `context.inspect`\nshows beside its path. Additive, and absent for one that cannot go stale.",
+          "type": [
+            "string",
+            "null"
           ]
         }
       },
@@ -6059,6 +6118,45 @@
       "required": [
         "operations",
         "sessions"
+      ]
+    },
+    "InstructionsAcceptResult": {
+      "description": "Result of [`Method::InstructionsAccept`]: each file accepted.",
+      "type": "object",
+      "properties": {
+        "accepted": {
+          "description": "The files, by path.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/AcceptedInstruction"
+          }
+        }
+      },
+      "required": [
+        "accepted"
+      ]
+    },
+    "AcceptedInstruction": {
+      "description": "One instruction file an acceptance names.",
+      "type": "object",
+      "properties": {
+        "path": {
+          "description": "The file, relative to the folder.",
+          "type": "string"
+        },
+        "digest": {
+          "description": "The digest accepted.",
+          "type": "string"
+        },
+        "recorded": {
+          "description": "Whether this acceptance recorded it; false when it was accepted at\nthat digest already.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "path",
+        "digest",
+        "recorded"
       ]
     }
   }

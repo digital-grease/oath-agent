@@ -850,6 +850,46 @@ pub struct InstructionFile {
     pub read_at: Timestamp,
 }
 
+/// What of this host could have written a folder's instruction file since it
+/// was last accepted, when a read finds it changed (item 12): the first found,
+/// in this order.
+///
+/// Instruction writers, a closed list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum InstructionWriter {
+    /// A change set holding the path was published into the folder, a
+    /// child's work or a person's publish of it.
+    ChangeSet,
+    /// A process ran with the folder mounted writable: an `exec`, a
+    /// background process, a kernel, a local server or a skill. Coarse, and
+    /// failing closed: the host cannot tell whether it wrote this file.
+    Process,
+    /// A root agent's file tool named the path: `patch`, from the model or
+    /// from code, writing it or renaming a file onto it.
+    FileTool,
+    /// A session of this host was deleted, and with it the record of what
+    /// its agents did, so whether one wrote the file can no longer be told.
+    /// Failing closed, as for a process: the tombstone names no folder.
+    DeletedSession,
+}
+
+impl InstructionWriter {
+    /// How a person is told what could have written the file.
+    #[must_use]
+    pub const fn describe(self) -> &'static str {
+        match self {
+            Self::ChangeSet => "a change set holding it was published",
+            Self::Process => "a process ran with the folder writable",
+            Self::FileTool => "an agent's file tool wrote it",
+            Self::DeletedSession => {
+                "a session was deleted, and what its agents wrote can no longer be told"
+            }
+        }
+    }
+}
+
 impl InstructionFile {
     /// Refuse a record that does not hold together: a path the folder could
     /// not hold an instruction file at, an acceptance with no time or a time

@@ -112,6 +112,15 @@ pub trait Renderer: Send {
                 pending.integration_id,
             ));
         }
+        // Its folder's instruction files an agent may have changed, each
+        // compiled as evidence and not followed until the person accepts it.
+        for unaccepted in &snapshot.unaccepted_instructions {
+            self.line(&format!(
+                "changed   {} changed while an agent could have written it, and is not \
+                 followed: read it, then `:accept {}` accepts it at {}",
+                unaccepted.path, unaccepted.path, unaccepted.digest
+            ));
+        }
         for process in &snapshot.processes {
             self.line(&format!(
                 "process   {} started by {} at {}",
@@ -567,6 +576,7 @@ mod tests {
             processes: Vec::new(),
             pending_questions: Vec::new(),
             pending_sign_ins: Vec::new(),
+            unaccepted_instructions: Vec::new(),
             cursor: oath_protocol::cursor::EventCursor::BEGINNING,
         };
         let mut lines = Lines(Vec::new());
@@ -621,6 +631,33 @@ mod tests {
         ));
         assert!(waiting.contains(":signin"), "{waiting}");
         assert!(waiting.contains(&integration.to_string()), "{waiting}");
+
+        // An instruction file an agent may have changed is shown, never its
+        // text, with the command that accepts it at the digest shown.
+        let snapshot = SessionSnapshot {
+            unaccepted_instructions: vec![oath_protocol::dto::UnacceptedInstruction {
+                folder: "/home/user/project".to_owned(),
+                path: "docs/AGENTS.md".to_owned(),
+                digest: "blake3:abc".to_owned(),
+                read_at: now,
+            }],
+            ..snapshot
+        };
+        let mut lines = Lines(Vec::new());
+        lines.snapshot(&snapshot, false);
+        let shown = lines
+            .0
+            .iter()
+            .find(|line| line.starts_with("changed"))
+            .expect("the changed instruction file is shown");
+        for part in [
+            "docs/AGENTS.md",
+            "not followed",
+            ":accept docs/AGENTS.md",
+            "blake3:abc",
+        ] {
+            assert!(shown.contains(part), "{shown}");
+        }
     }
 
     // The shell shows a task's taint, a question asked for one with its source
@@ -686,6 +723,7 @@ mod tests {
             processes: Vec::new(),
             pending_questions: Vec::new(),
             pending_sign_ins: Vec::new(),
+            unaccepted_instructions: Vec::new(),
             cursor: oath_protocol::cursor::EventCursor::BEGINNING,
         };
         let mut lines = Lines(Vec::new());

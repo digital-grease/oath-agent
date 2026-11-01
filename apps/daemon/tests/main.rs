@@ -25,6 +25,7 @@ mod mining;
 mod operation_resolve;
 mod parity;
 mod private_data_taint;
+mod project_instructions;
 mod remote_agents;
 mod route_pins;
 mod sdk_acceptance;

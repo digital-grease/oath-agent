@@ -21,7 +21,7 @@ use oath_core::ids::{
 use oath_protocol::cursor::EventCursor;
 use oath_protocol::dto::{
     ApprovalRiskLevel, OperationResolution, OperationState, PendingApproval, PendingSignIn,
-    TurnOutcome,
+    TurnOutcome, UnacceptedInstruction,
 };
 use oath_protocol::envelope::EventFrame;
 use oath_protocol::event_name::PublicEvent;
@@ -72,6 +72,9 @@ pub(crate) struct Session {
     pub(crate) asked: HashMap<ApprovalRequestId, Asked>,
     /// The sign-ins waiting calls need, by integration.
     pub(crate) sign_ins: HashMap<ExtensionId, AskedSignIn>,
+    /// The instruction files of the session's folder an agent may have
+    /// changed, by path, each to be put to the editor once to accept.
+    pub(crate) instructions: HashMap<String, AskedInstruction>,
     /// The tool calls the editor has been shown.
     calls: HashSet<OperationId>,
     /// The text streamed for each of the root's calls not yet complete.
@@ -199,6 +202,46 @@ impl SignInAsk {
             self.name()
         )
     }
+}
+
+/// An instruction file an agent may have changed, as the editor is asked
+/// to accept it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct InstructionAsk {
+    /// The folder, as `instructions.accept` names it.
+    pub(crate) folder: String,
+    /// The file, relative to the folder.
+    pub(crate) path: String,
+    /// The digest the snapshot gave, which an acceptance names.
+    pub(crate) digest: String,
+}
+
+impl InstructionAsk {
+    /// The tool call it is shown against: its own.
+    pub(crate) fn tool_call_id(&self) -> String {
+        format!("instruction-{}", self.path)
+    }
+
+    /// What the person is asked, in words.
+    pub(crate) fn text(&self) -> String {
+        format!(
+            "{} changed while an agent of this host could have written it, so it is shown to \
+             the agent as evidence and not followed. Read it in your folder first: accepting \
+             makes it the project's instructions again, as it is now ({}). Not now leaves it \
+             unfollowed until you accept it here, in the shell or with `oath instructions \
+             accept`.",
+            self.path, self.digest
+        )
+    }
+}
+
+/// An instruction file the editor is asked to accept, or is to be.
+#[derive(Debug)]
+pub(crate) struct AskedInstruction {
+    /// What is asked.
+    pub(crate) ask: InstructionAsk,
+    /// Whether it has been put to the editor, or is being.
+    pub(crate) presenting: bool,
 }
 
 /// A sign-in the editor is asked, or is to be.
@@ -338,6 +381,7 @@ impl Session {
             prompt: None,
             asked: HashMap::new(),
             sign_ins: HashMap::new(),
+            instructions: HashMap::new(),
             calls: HashSet::new(),
             streamed: HashMap::new(),
             finished: VecDeque::new(),
@@ -387,6 +431,47 @@ impl Session {
             asked.ask.integration = Some(pending.integration.clone());
             asked.ask.tool = Some(pending.tool.clone());
         }
+    }
+
+    /// Take in the instruction files a snapshot shows an agent may have
+    /// changed, as asked but not yet put to the editor; one already asked at
+    /// the same digest is asked once.
+    pub(crate) fn seed_instructions(&mut self, unaccepted: &[UnacceptedInstruction]) {
+        for file in unaccepted {
+            let ask = InstructionAsk {
+                folder: file.folder.clone(),
+                path: file.path.clone(),
+                digest: file.digest.clone(),
+            };
+            match self.instructions.get(&file.path) {
+                Some(asked) if asked.ask == ask => {}
+                _ => {
+                    self.instructions.insert(
+                        file.path.clone(),
+                        AskedInstruction {
+                            ask,
+                            presenting: false,
+                        },
+                    );
+                }
+            }
+        }
+    }
+
+    /// The instruction files not yet put to the editor, now marked as
+    /// being put.
+    pub(crate) fn unpresented_instructions(&mut self) -> Vec<InstructionAsk> {
+        let mut asks: Vec<InstructionAsk> = self
+            .instructions
+            .values_mut()
+            .filter(|asked| !asked.presenting)
+            .map(|asked| {
+                asked.presenting = true;
+                asked.ask.clone()
+            })
+            .collect();
+        asks.sort_by(|a, b| a.path.cmp(&b.path));
+        asks
     }
 
     /// The sign-ins waiting that have not been put to the editor, now
@@ -1236,6 +1321,18 @@ pub(crate) fn sign_in_call(ask: &SignInAsk) -> SessionUpdate {
     })
 }
 
+/// The tool call an instruction file's acceptance is asked against, its own.
+pub(crate) fn instruction_call(ask: &InstructionAsk) -> SessionUpdate {
+    SessionUpdate::ToolCall(ToolCall {
+        tool_call_id: ask.tool_call_id(),
+        title: format!("{} changed by an agent", ask.path),
+        kind: ToolKind::Other,
+        status: ToolCallStatus::Pending,
+        locations: Vec::new(),
+        raw_input: None,
+    })
+}
+
 /// A tool call for a question no tool call the editor was shown is behind:
 /// the question's own, so the editor can show it.
 pub(crate) fn question_call(question: &Question) -> SessionUpdate {
@@ -1489,6 +1586,43 @@ mod tests {
             json!({ "agent_id": child, "invocation_id": InvocationId::generate(), "text": "x" }),
         ));
         assert!(theirs.is_empty());
+    }
+
+    // An instruction file a snapshot shows an agent may have changed is put to
+    // the editor once, to accept or leave, naming its folder, path and digest;
+    // the same file at a new digest is asked again, and the question's words
+    // never carry the file's text.
+    #[test]
+    fn a_changed_instruction_file_is_put_to_the_editor_once_at_its_digest() {
+        let (mut session, _root) = session();
+        let file = |digest: &str| UnacceptedInstruction {
+            folder: "/home/user/project".to_owned(),
+            path: "AGENTS.md".to_owned(),
+            digest: digest.to_owned(),
+            read_at: oath_core::time::Timestamp::UNIX_EPOCH,
+        };
+        session.seed_instructions(&[file("blake3:one")]);
+        let asks = session.unpresented_instructions();
+        assert_eq!(asks.len(), 1);
+        assert_eq!(asks[0].folder, "/home/user/project");
+        assert_eq!(asks[0].digest, "blake3:one");
+        assert!(
+            asks[0].text().contains("not followed"),
+            "{}",
+            asks[0].text()
+        );
+        assert_eq!(asks[0].tool_call_id(), "instruction-AGENTS.md");
+        assert!(session.unpresented_instructions().is_empty(), "put once");
+        session.seed_instructions(&[file("blake3:one")]);
+        assert!(session.unpresented_instructions().is_empty(), "never twice");
+        session.seed_instructions(&[file("blake3:two")]);
+        let again = session.unpresented_instructions();
+        assert_eq!(again.len(), 1, "a new digest is asked again");
+        assert_eq!(again[0].digest, "blake3:two");
+        assert_eq!(crate::translate::instruction_answer("accept"), Some(true));
+        assert_eq!(crate::translate::instruction_answer("not_now"), Some(false));
+        assert_eq!(crate::translate::instruction_answer("allow-always"), None);
+        assert_eq!(crate::translate::instruction_options().len(), 2);
     }
 
     // A question is put to the editor when it is raised, and withdrawn there

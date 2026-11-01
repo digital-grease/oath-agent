@@ -420,6 +420,33 @@ pub(crate) fn sign_in_answer(option_id: &str) -> Option<SignInAnswer> {
     }
 }
 
+/// The options an instruction file's acceptance is asked with: accept it
+/// as it is now, or leave it unfollowed for now.
+pub(crate) fn instruction_options() -> Vec<PermissionOption> {
+    vec![
+        PermissionOption {
+            option_id: "accept".to_owned(),
+            name: "Accept".to_owned(),
+            kind: PermissionOptionKind::AllowOnce,
+        },
+        PermissionOption {
+            option_id: "not_now".to_owned(),
+            name: "Not now".to_owned(),
+            kind: PermissionOptionKind::RejectOnce,
+        },
+    ]
+}
+
+/// Whether the option chosen accepts the file: `Some(true)` for accept,
+/// `Some(false)` for not now, `None` for an option it was not offered.
+pub(crate) fn instruction_answer(option_id: &str) -> Option<bool> {
+    match option_id {
+        "accept" => Some(true),
+        "not_now" => Some(false),
+        _ => None,
+    }
+}
+
 pub(crate) fn options(capability: &str, tainted: bool) -> Vec<PermissionOption> {
     OPTIONS
         .into_iter()

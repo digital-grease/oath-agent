@@ -3024,6 +3024,33 @@ pub struct WorkspaceInstructionAccepted {
     pub accepted_by: Option<PrincipalId>,
 }
 
+/// A project instruction file was read changed while an agent of this host
+/// could have written it, and is not followed until a person accepts its
+/// digest (item 12).
+///
+/// On the folder's root workspace's stream, as an acceptance is, and
+/// attributed to no one: the host read it. Inserts or updates the
+/// `InstructionFile` in the same commit, not accepted at `digest`. Recorded
+/// when a read finds content that is not the record's, never for a read
+/// that finds the same: an unchanged file needs no record. Withheld from
+/// clients: a client reads unaccepted files from the snapshot.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct WorkspaceInstructionChanged {
+    /// The folder, by its root workspace.
+    pub workspace_id: WorkspaceId,
+    /// The file, relative to the folder.
+    pub path: String,
+    /// The digest of the content read.
+    pub digest: ContentDigest,
+    /// What of this host could have written it since it was last accepted,
+    /// the first found; absent when a file already not accepted changed
+    /// again and nothing new was found, which stays not accepted until a
+    /// person accepts it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub could_have_written: Option<crate::workspace::InstructionWriter>,
+}
+
 /// A name as a kernel listing keeps it: at most
 /// [`KernelSnapshotCreated::NAME_CHARS`] characters.
 fn listed_name(name: &str) -> String {
@@ -3271,6 +3298,9 @@ pub enum DomainEvent {
     /// See [`WorkspaceInstructionAccepted`].
     #[serde(rename = "workspace.instruction.accepted")]
     WorkspaceInstructionAccepted(WorkspaceInstructionAccepted),
+    /// See [`WorkspaceInstructionChanged`].
+    #[serde(rename = "workspace.instruction.changed")]
+    WorkspaceInstructionChanged(WorkspaceInstructionChanged),
     /// See [`MemoryProposalCreated`].
     #[serde(rename = "memory.proposal.created")]
     MemoryProposalCreated(MemoryProposalCreated),
@@ -3598,6 +3628,7 @@ impl DomainEvent {
             Self::IntegrationSignedOut(_) => "integration.signed_out",
             Self::TaskTainted(_) => "task.tainted",
             Self::WorkspaceInstructionAccepted(_) => "workspace.instruction.accepted",
+            Self::WorkspaceInstructionChanged(_) => "workspace.instruction.changed",
             Self::MemoryProposalCreated(_) => "memory.proposal.created",
             Self::MemoryProposalRefused(_) => "memory.proposal.refused",
             Self::MemoryCurated(_) => "memory.curated",
@@ -4681,6 +4712,12 @@ mod tests {
                 digest: digest(),
                 accepted_by: Some(crate::principal::LOCAL_USER),
             }),
+            DomainEvent::WorkspaceInstructionChanged(WorkspaceInstructionChanged {
+                workspace_id: WorkspaceId::generate(),
+                path: "AGENTS.md".into(),
+                digest: digest(),
+                could_have_written: Some(crate::workspace::InstructionWriter::Process),
+            }),
             DomainEvent::ProtectedPathAttempt(
                 ProtectedPathAttempt::new(
                     ProcessId::generate(),
@@ -4944,11 +4981,12 @@ mod tests {
                 DomainEvent::IntegrationSignedOut(_) => 138,
                 DomainEvent::TaskTainted(_) => 139,
                 DomainEvent::WorkspaceInstructionAccepted(_) => 140,
+                DomainEvent::WorkspaceInstructionChanged(_) => 141,
             }
         }
         let listed: std::collections::BTreeSet<usize> =
             all_variants().iter().map(ordinal).collect();
-        assert_eq!(listed.len(), 141);
+        assert_eq!(listed.len(), 142);
     }
 
     #[test]
@@ -5006,8 +5044,9 @@ mod tests {
         // a runtime checkpoint and three person-question rows; namespace
         // discard and display rows; protected path, two egress rows and a
         // secret's reveal; kernel environment; sign-in and sign-out, a task's
-        // taint and an instruction file's acceptance.
-        assert_eq!(all_variants().len(), 141);
+        // taint and an instruction file's acceptance, 's instruction file read
+        // changed.
+        assert_eq!(all_variants().len(), 142);
     }
 
     #[test]
@@ -5177,6 +5216,7 @@ mod tests {
                 "workspace.created",
                 "workspace.ended",
                 "workspace.instruction.accepted",
+                "workspace.instruction.changed",
                 "workspace.protected_path.attempted",
                 "workspace.trust.granted",
                 "workspace.trust.revoked",

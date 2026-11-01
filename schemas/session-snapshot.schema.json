@@ -135,6 +135,13 @@
         "$ref": "#/$defs/PendingSignIn"
       }
     },
+    "unaccepted_instructions": {
+      "description": "The project instruction files of the session's folder that changed while an\nagent of this host could have written them, and are not followed until a\nperson accepts each at its digest, by path: what a client accepts with\n`instructions.accept`. Only while the folder is trusted, since an untrusted\nfolder's files are not followed at all. Additive, and absent when none.",
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/UnacceptedInstruction"
+      }
+    },
     "cursor": {
       "description": "The position the client should replay from.\n\nA client that already had a cursor gets replay up to here; one attaching\nfresh simply starts here.",
       "$ref": "#/$defs/EventCursor"
@@ -1350,6 +1357,34 @@
         "tool",
         "agent_id",
         "requested_at"
+      ]
+    },
+    "UnacceptedInstruction": {
+      "description": "A project instruction file of the session's folder that changed while an\nagent of this host could have written it, and is compiled as evidence and\nnot followed until a person accepts it: what `instructions.accept` names.\nNever its text, which the person reads in their folder.",
+      "type": "object",
+      "properties": {
+        "folder": {
+          "description": "The folder, an absolute path: what `instructions.accept` names as\nits root.",
+          "type": "string"
+        },
+        "path": {
+          "description": "The file, relative to the folder.",
+          "type": "string"
+        },
+        "digest": {
+          "description": "The digest of its content as last read, which an acceptance names.",
+          "type": "string"
+        },
+        "read_at": {
+          "description": "When it was last read.",
+          "$ref": "#/$defs/Timestamp"
+        }
+      },
+      "required": [
+        "folder",
+        "path",
+        "digest",
+        "read_at"
       ]
     }
   }

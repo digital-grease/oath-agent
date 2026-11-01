@@ -910,6 +910,14 @@ pub struct SessionSnapshot {
     /// when none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pending_sign_ins: Vec<PendingSignIn>,
+    /// The project instruction files of the session's folder that changed
+    /// while an agent of this host could have written them, and are not
+    /// followed until a person accepts each at its digest, by path: what a
+    /// client accepts with `instructions.accept`. Only while the folder is
+    /// trusted, since an untrusted folder's files are not followed at all.
+    /// Additive, and absent when none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unaccepted_instructions: Vec<UnacceptedInstruction>,
     /// The position the client should replay from.
     ///
     /// A client that already had a cursor gets replay up to here; one attaching
@@ -2330,6 +2338,7 @@ mod tests {
             processes: Vec::new(),
             pending_questions: Vec::new(),
             pending_sign_ins: Vec::new(),
+            unaccepted_instructions: Vec::new(),
             cursor: EventCursor::BEGINNING,
         };
         let json = serde_json::to_value(&snapshot).unwrap();
@@ -2360,6 +2369,7 @@ mod tests {
             processes: Vec::new(),
             pending_questions: Vec::new(),
             pending_sign_ins: Vec::new(),
+            unaccepted_instructions: Vec::new(),
             cursor: EventCursor::BEGINNING,
         };
         let mut json = serde_json::to_value(&snapshot).unwrap();
@@ -2369,6 +2379,49 @@ mod tests {
         assert_eq!(
             serde_json::from_value::<SessionSnapshot>(json).unwrap(),
             snapshot
+        );
+    }
+
+    #[test]
+    fn an_unaccepted_instruction_file_is_additive_and_names_no_text() {
+        // The list is absent when empty and from an older host's snapshot; an
+        // entry names the folder, the path, the digest and the read alone,
+        // never the file's text.
+        let snapshot = SessionSnapshot {
+            session: SessionSummary::from_domain(&domain_session()),
+            root_task: None,
+            active_tasks: Vec::new(),
+            agents: Vec::new(),
+            current_turn_id: None,
+            usage: UsageSummary::default(),
+            pending_approvals: Vec::new(),
+            pending_memory_questions: Vec::new(),
+            unread_results: Vec::new(),
+            changesets: Vec::new(),
+            route: None,
+            route_pin: None,
+            unknown_operations: Vec::new(),
+            processes: Vec::new(),
+            pending_questions: Vec::new(),
+            pending_sign_ins: Vec::new(),
+            unaccepted_instructions: Vec::new(),
+            cursor: EventCursor::BEGINNING,
+        };
+        let json = serde_json::to_value(&snapshot).unwrap();
+        assert!(json.get("unaccepted_instructions").is_none());
+        let file = UnacceptedInstruction {
+            folder: "/home/user/project".into(),
+            path: "docs/AGENTS.md".into(),
+            digest: "blake3:abc".into(),
+            read_at: Timestamp::UNIX_EPOCH,
+        };
+        let json = serde_json::to_value(&file).unwrap();
+        let mut fields: Vec<&String> = json.as_object().unwrap().keys().collect();
+        fields.sort();
+        assert_eq!(fields, ["digest", "folder", "path", "read_at"]);
+        assert_eq!(
+            serde_json::from_value::<UnacceptedInstruction>(json).unwrap(),
+            file
         );
     }
 
@@ -2919,6 +2972,23 @@ pub struct PendingSignIn {
     pub agent_id: AgentId,
     /// When the call was asked for.
     pub requested_at: Timestamp,
+}
+
+/// A project instruction file of the session's folder that changed while
+/// an agent of this host could have written it, and is compiled as evidence
+/// and not followed until a person accepts it: what `instructions.accept`
+/// names. Never its text, which the person reads in their folder.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct UnacceptedInstruction {
+    /// The folder, an absolute path: what `instructions.accept` names as
+    /// its root.
+    pub folder: String,
+    /// The file, relative to the folder.
+    pub path: String,
+    /// The digest of its content as last read, which an acceptance names.
+    pub digest: String,
+    /// When it was last read.
+    pub read_at: Timestamp,
 }
 
 /// A scope question waiting for the person: what they asked to be remembered,

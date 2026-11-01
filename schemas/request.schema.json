@@ -818,6 +818,23 @@
         "method",
         "params"
       ]
+    },
+    {
+      "description": "See [`InstructionsAcceptParams`].",
+      "type": "object",
+      "properties": {
+        "method": {
+          "type": "string",
+          "const": "instructions.accept"
+        },
+        "params": {
+          "$ref": "#/$defs/InstructionsAcceptParams"
+        }
+      },
+      "required": [
+        "method",
+        "params"
+      ]
     }
   ],
   "$defs": {
@@ -2370,6 +2387,33 @@
       },
       "required": [
         "integration_id"
+      ]
+    },
+    "InstructionsAcceptParams": {
+      "description": "Parameters for [`Method::InstructionsAccept`].\n\nThe person's act on authority: the instruction file at `path` in the folder\n`root`, at `digest`, or at the digest the host recorded as changed when none\nis given; with no `path`, every file of the folder not accepted, each at its\nrecorded digest. Each is read again through no-follow handles, and one whose\ncontent now is not the digest accepted is refused, nothing of the request\nrecorded past it.",
+      "type": "object",
+      "properties": {
+        "root": {
+          "description": "The folder, an absolute path, as `workspace.trust` names one.",
+          "type": "string"
+        },
+        "path": {
+          "description": "The file, relative to the folder; every file not accepted when\nabsent.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "digest": {
+          "description": "The digest accepted, as the snapshot gives it; the one recorded when\nabsent. Only with a `path`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "root"
       ]
     }
   }

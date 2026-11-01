@@ -58,6 +58,7 @@ mod plugin_host;
 mod policy_files;
 mod private_data_taint;
 mod process_secrets;
+mod project_instructions;
 mod python_execution;
 mod remote_delegation;
 mod root_grants;

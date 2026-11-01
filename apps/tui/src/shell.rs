@@ -17,6 +17,12 @@
 //! [integration]` declines it for this session. Without an integration each
 //! names the one the session last showed waiting.
 //!
+//! A project instruction file an agent of this host may have changed is
+//! shown with the snapshot, and the person accepts it with a command: `:accept
+//! [path]` accepts the file at the digest the snapshot showed, or every file the
+//! host recorded as changed, each at its recorded digest; the host refuses one
+//! whose content is not that digest now.
+//!
 //! An MCP prompt is the person's to invoke, offered as a command:
 //! `/mcp.<integration>.<prompt> [name=value ...] [-- words]` sends the
 //! invocation with their words, which the host gets before it records the
@@ -116,7 +122,13 @@ impl Shell {
         // The integration whose sign-in the session last showed waiting,
         // which `:signin` and `:decline` name when the person names none.
         let mut waiting_sign_in: Option<ExtensionId> = None;
+        // The folder and its instruction files the snapshot showed changed,
+        // which `:accept` names.
+        let mut folder: Option<String> = None;
+        let mut unaccepted: Vec<oath_protocol::dto::UnacceptedInstruction> = Vec::new();
         if let Response::SessionAttach(result) = attached {
+            folder.clone_from(&result.snapshot.session.workspace);
+            unaccepted.clone_from(&result.snapshot.unaccepted_instructions);
             waiting_sign_in = result
                 .snapshot
                 .pending_sign_ins
@@ -262,6 +274,26 @@ impl Shell {
                             });
                             continue;
                         }
+                        // An instruction file accepted, never a prompt.
+                        if let Some(named) = accept_command(&line) {
+                            let Some(root) = folder.clone() else {
+                                renderer.line("(this session works in no folder of this host)");
+                                continue;
+                            };
+                            let digest = named.as_ref().and_then(|path| {
+                                unaccepted
+                                    .iter()
+                                    .find(|u| &u.path == path)
+                                    .map(|u| u.digest.clone())
+                            });
+                            let client = Arc::clone(&self.client);
+                            let said = said_tx.clone();
+                            tokio::spawn(async move {
+                                let lines = accept(&client, root, named, digest).await;
+                                let _ = said.send(lines).await;
+                            });
+                            continue;
+                        }
                         // The prompts the host's integrations offer.
                         if line == ":prompts" {
                             let client = Arc::clone(&self.client);
@@ -388,6 +420,49 @@ async fn offered_prompts(client: &Client) -> Vec<String> {
     lines
 }
 
+/// A person's `:accept [path]`: the path named, if any. `None` for a line that
+/// is not the command.
+fn accept_command(line: &str) -> Option<Option<String>> {
+    let rest = line.strip_prefix(":accept")?;
+    if !rest.is_empty() && !rest.starts_with(char::is_whitespace) {
+        return None;
+    }
+    let rest = rest.trim();
+    Some((!rest.is_empty()).then(|| rest.to_owned()))
+}
+
+/// Ask the host to accept `path` of `root` at `digest`, or every file it
+/// recorded as changed, and say what came of it.
+async fn accept(
+    client: &Client,
+    root: String,
+    path: Option<String>,
+    digest: Option<String>,
+) -> Vec<String> {
+    let request = Request::InstructionsAccept(oath_protocol::command::InstructionsAcceptParams {
+        root,
+        path,
+        digest,
+    });
+    match client.call(request).await {
+        Ok(Response::InstructionsAccept(result)) if result.accepted.is_empty() => {
+            vec!["(nothing to accept: every instruction file of the folder is followed)".to_owned()]
+        }
+        Ok(Response::InstructionsAccept(result)) => result
+            .accepted
+            .iter()
+            .map(|a| {
+                format!(
+                    "(accepted {} at {}: it is followed from the next turn)",
+                    a.path, a.digest
+                )
+            })
+            .collect(),
+        Ok(_) => vec!["(the host answered something else)".to_owned()],
+        Err(error) => vec![format!("(refused: {error})")],
+    }
+}
+
 /// A person's `:signin` or `:decline`.
 struct SignInAct {
     decline: bool,
@@ -462,7 +537,20 @@ mod tests {
 
     // `:signin` and `:decline` are commands, never prompts, each naming the
     // integration or the one last shown waiting; words that name none are not
-    // taken for one.
+    // taken for one. Accepting an instruction file is a command, never a
+    // prompt, naming the file or every one recorded.
+    #[test]
+    fn accepting_an_instruction_file_is_a_command_and_never_a_prompt() {
+        assert_eq!(accept_command(":accept"), Some(None));
+        assert_eq!(
+            accept_command(":accept docs/AGENTS.md"),
+            Some(Some("docs/AGENTS.md".to_owned()))
+        );
+        assert_eq!(accept_command(":acceptance"), None);
+        assert_eq!(accept_command("please :accept"), None);
+        assert_eq!(accept_command("accept the file"), None);
+    }
+
     #[test]
     fn signing_in_and_declining_are_commands_and_never_prompts() {
         let id = ExtensionId::generate();

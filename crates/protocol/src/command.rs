@@ -246,6 +246,12 @@ pub enum Method {
     /// fails definitely, and its turn goes on. The person's act.
     #[serde(rename = "integration.sign_in.decline")]
     IntegrationSignInDecline,
+    /// Accept a project instruction file an agent of this host may have
+    /// changed, at the digest the person saw, so it is followed again; or
+    /// every such file of a folder, each at the digest recorded. A digest that
+    /// is not the file's content now is refused. The person's act on authority.
+    #[serde(rename = "instructions.accept")]
+    InstructionsAccept,
 }
 
 impl Method {
@@ -304,6 +310,7 @@ impl Method {
             Self::KernelRestart => "kernel.restart",
             Self::IntegrationSignIn => "integration.sign_in",
             Self::IntegrationSignInDecline => "integration.sign_in.decline",
+            Self::InstructionsAccept => "instructions.accept",
         }
     }
 
@@ -362,6 +369,7 @@ impl Method {
             Self::KernelRestart,
             Self::IntegrationSignIn,
             Self::IntegrationSignInDecline,
+            Self::InstructionsAccept,
         ]
     }
 
@@ -422,6 +430,7 @@ impl Method {
                 | Self::KernelRestart
                 | Self::IntegrationSignIn
                 | Self::IntegrationSignInDecline
+                | Self::InstructionsAccept
         )
     }
 }
@@ -1830,6 +1839,12 @@ pub struct ContextFragmentView {
     pub reason: String,
     /// Why recall chose it, for a memory or a shadow item.
     pub recall: Option<RecallExplanation>,
+    /// The content hash it was compiled from, for a fragment that carries
+    /// one: a file's, a skill's, or a project instruction file's, which
+    /// `context.inspect` shows beside its path. Additive, and absent for one
+    /// that cannot go stale.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub digest: Option<String>,
 }
 
 /// One left-out candidate.
@@ -2120,6 +2135,47 @@ pub struct IntegrationSignInDeclineResult {
     pub sessions: Vec<SessionId>,
 }
 
+/// Parameters for [`Method::InstructionsAccept`].
+///
+/// The person's act on authority: the instruction file at `path` in the folder
+/// `root`, at `digest`, or at the digest the host recorded as changed when none
+/// is given; with no `path`, every file of the folder not accepted, each at its
+/// recorded digest. Each is read again through no-follow handles, and one whose
+/// content now is not the digest accepted is refused, nothing of the request
+/// recorded past it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct InstructionsAcceptParams {
+    /// The folder, an absolute path, as `workspace.trust` names one.
+    pub root: String,
+    /// The file, relative to the folder; every file not accepted when
+    /// absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    /// The digest accepted, as the snapshot gives it; the one recorded when
+    /// absent. Only with a `path`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub digest: Option<String>,
+}
+
+/// One instruction file an acceptance names.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct AcceptedInstruction {
+    /// The file, relative to the folder.
+    pub path: String,
+    /// The digest accepted.
+    pub digest: String,
+    /// Whether this acceptance recorded it; false when it was accepted at
+    /// that digest already.
+    pub recorded: bool,
+}
+
+/// Result of [`Method::InstructionsAccept`]: each file accepted.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct InstructionsAcceptResult {
+    /// The files, by path.
+    pub accepted: Vec<AcceptedInstruction>,
+}
+
 /// Result of [`Method::KernelRestart`]: what the restart did.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct KernelRestartResult {
@@ -2300,6 +2356,9 @@ pub enum Request {
     /// See [`IntegrationSignInDeclineParams`].
     #[serde(rename = "integration.sign_in.decline")]
     IntegrationSignInDecline(IntegrationSignInDeclineParams),
+    /// See [`InstructionsAcceptParams`].
+    #[serde(rename = "instructions.accept")]
+    InstructionsAccept(InstructionsAcceptParams),
 }
 
 impl Request {
@@ -2355,6 +2414,7 @@ impl Request {
             Self::KernelRestart(_) => Method::KernelRestart,
             Self::IntegrationSignIn(_) => Method::IntegrationSignIn,
             Self::IntegrationSignInDecline(_) => Method::IntegrationSignInDecline,
+            Self::InstructionsAccept(_) => Method::InstructionsAccept,
         }
     }
 
@@ -2414,6 +2474,9 @@ impl Request {
                 // their waiting calls.
                 | Self::IntegrationSignIn(_)
                 | Self::IntegrationSignInDecline(_)
+                // Accepting an instruction file makes its words direct the
+                // agents of its folder.
+                | Self::InstructionsAccept(_)
         )
     }
 }
@@ -2569,6 +2632,9 @@ pub enum Response {
     /// See [`IntegrationSignInDeclineResult`].
     #[serde(rename = "integration.sign_in.decline")]
     IntegrationSignInDecline(IntegrationSignInDeclineResult),
+    /// See [`InstructionsAcceptResult`].
+    #[serde(rename = "instructions.accept")]
+    InstructionsAccept(InstructionsAcceptResult),
 }
 
 impl Response {
@@ -2624,6 +2690,7 @@ impl Response {
             Self::KernelRestart(_) => Method::KernelRestart,
             Self::IntegrationSignIn(_) => Method::IntegrationSignIn,
             Self::IntegrationSignInDecline(_) => Method::IntegrationSignInDecline,
+            Self::InstructionsAccept(_) => Method::InstructionsAccept,
         }
     }
 }
@@ -2785,6 +2852,11 @@ mod tests {
                 integration_id: oath_core::ids::ExtensionId::generate(),
                 session_id: None,
             }),
+            Request::InstructionsAccept(InstructionsAcceptParams {
+                root: "/home/user/project".into(),
+                path: Some("AGENTS.md".into()),
+                digest: None,
+            }),
         ] {
             assert!(
                 request.method().has_typed_shape(),
@@ -2839,6 +2911,27 @@ mod tests {
         assert_eq!(serde_json::from_value::<Request>(json).unwrap(), decline);
         assert!(Method::all().contains(&Method::IntegrationSignIn));
         assert!(Method::all().contains(&Method::IntegrationSignInDecline));
+    }
+
+    // Accepting an instruction file is the person's act on authority, under its
+    // wire name, naming a folder, and optionally a file and the digest they
+    // saw, each absent from the wire when not given.
+    #[test]
+    fn accepting_instruction_files_is_the_persons_act_with_its_wire_name() {
+        let request = Request::InstructionsAccept(InstructionsAcceptParams {
+            root: "/home/user/project".into(),
+            path: None,
+            digest: None,
+        });
+        assert_eq!(request.method().as_str(), "instructions.accept");
+        assert!(request.acts_on_authority());
+        let json = serde_json::to_value(&request).unwrap();
+        assert_eq!(json["method"], "instructions.accept");
+        assert!(json["params"].get("path").is_none());
+        assert!(json["params"].get("digest").is_none());
+        assert_eq!(serde_json::from_value::<Request>(json).unwrap(), request);
+        assert!(Method::all().contains(&Method::InstructionsAccept));
+        assert!(Method::InstructionsAccept.has_typed_shape());
     }
 
     #[test]

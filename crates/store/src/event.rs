@@ -312,7 +312,8 @@ pub enum StateMutation {
     InsertTaskTaint(oath_core::task::TaskTaint),
     /// Record a folder's instruction file as last read, or what changed in
     /// it. Commits with `workspace.instruction.accepted` when its content is
-    /// accepted.
+    /// accepted, and with `workspace.instruction.changed` when a read found
+    /// it changed while an agent of this host could have written it (item 12).
     RecordInstructionFile(oath_core::workspace::InstructionFile),
     /// Record a tool's selection, or its use again. Commits with the
     /// operation that selected or called it.

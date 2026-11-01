@@ -67,6 +67,7 @@ pub use payload::{
 };
 pub use payload::{
     IntegrationSignedIn, IntegrationSignedOut, TaskTainted, WorkspaceInstructionAccepted,
+    WorkspaceInstructionChanged,
 };
 pub use payload::{KernelDisplayProduced, KernelEnvironmentRecorded, KernelNamespaceDiscarded};
 pub use payload::{

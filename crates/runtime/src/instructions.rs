@@ -1,0 +1,878 @@
+//! Project instructions on the host's side: which files are read, reading
+//! them where a root turn's work reaches, whether each is followed, and a
+//! person's acceptance (A).
+//!
+//! # Which files
+//!
+//! `AGENTS.md`, and the compatible names the system's or the person's
+//! `config.toml` lists under `[instructions] compatible`, never a
+//! project's: a repository cannot name the files that direct an agent in
+//! it. In a directory holding both, both are read, `AGENTS.md` first, each
+//! its own fragment, never merged.
+//!
+//! # When they are read
+//!
+//! At the start of each root turn, for the folder's root and the
+//! directories its task's work had reached, and once more for a directory
+//! its work reaches during the turn, from the call after; each file is held
+//! for the rest of the turn, so a change shows from the next turn. Read
+//! from the person's folder through no-follow directory handles, never from
+//! a view, so a child's own write never instructs anyone until a published
+//! change set carries it, and then as changed by an agent.
+//!
+//! # Whether each is followed
+//!
+//! An untrusted folder's are not compiled and nothing is recorded; the
+//! turn's notice names them. A trusted folder's are recorded as
+//! `InstructionFile`s: a file whose content is the record's is as the
+//! record says; one whose content changed is accepted on reading, the
+//! host's acceptance, when no agent of this host could have written it
+//! since its last acceptance, and otherwise recorded as changed and not
+//! followed until a person accepts its digest
+//! (`workspace.instruction.changed`). "Could have written" is a root agent's
+//! `patch` naming the path, a published change set holding it, a process that
+//! ran with the folder writable, or a session deleted since, whose records are
+//! gone with it.
+//!
+//! Nothing here grants anything: a file decides only whose words a fragment
+//! carries, and no fragment reaches the broker.
+
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+
+use oath_cognition::context::FragmentSource;
+use oath_cognition::context::instructions::{
+    self as rules, AGENTS_FILE, HeldContent, HeldFile, MAX_INSTRUCTION_FILE_BYTES,
+};
+use oath_core::Timestamp;
+use oath_core::artifact::ContentDigest;
+use oath_core::event::{
+    ContentRef, DomainEvent, NewEvent, StreamRef, WorkspaceInstructionAccepted,
+    WorkspaceInstructionChanged,
+};
+use oath_core::ids::{PrincipalId, WorkspaceId};
+use oath_core::time::Clock;
+use oath_core::workspace::{InstructionFile, InstructionWriter, Workspace};
+use oath_store::artifact::ArtifactStore;
+use oath_store::repository::instruction as instruction_repo;
+use oath_store::{Database, EventWriter, StateMutation};
+
+use crate::error::{RuntimeError, RuntimeResult};
+
+/// The configuration file `[instructions]` is read.
+pub const CONFIG_FILE: &str = "config.toml";
+
+/// The version a `config.toml` names.
+pub const CONFIG_FILE_VERSION: u32 = 1;
+
+/// The most compatible names a configuration lists.
+///
+/// **Provisional**: each name is looked for in every directory a task's
+/// work reaches, so the list bounds how many files a turn looks for; eight
+/// covers every assistant's convention a person might want honoured.
+pub const MAX_COMPATIBLE_NAMES: usize = 8;
+
+/// The most of a `config.toml` read.
+///
+/// **Provisional**: a configuration file is a few hundred bytes; 64 KiB is
+/// the harness file's bound, and keeps a stray large file from being read.
+pub const MAX_CONFIG_FILE_BYTES: u64 = 64 * 1024;
+
+/// The instruction file names a host reads: `AGENTS.md`, then the
+/// compatible names configured, in their order.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct InstructionNames {
+    compatible: Vec<String>,
+}
+
+impl InstructionNames {
+    /// `AGENTS.md` alone.
+    #[must_use]
+    pub const fn agents_only() -> Self {
+        Self {
+            compatible: Vec::new(),
+        }
+    }
+
+    /// `AGENTS.md` and `compatible`, each a plain file name, at most
+    /// [`MAX_COMPATIBLE_NAMES`]; `AGENTS.md` itself and a name given twice
+    /// are kept once.
+    ///
+    /// # Errors
+    ///
+    /// Says which name is not a plain file name, or that there are too
+    /// many.
+    pub fn with_compatible(compatible: impl IntoIterator<Item = String>) -> Result<Self, String> {
+        let mut out = Vec::new();
+        for name in compatible {
+            let plain = !name.is_empty()
+                && name.len() <= 255
+                && name != "."
+                && name != ".."
+                && name != ".git"
+                && name != ".oath"
+                && !name.contains(['/', '\\', '\0']);
+            if !plain {
+                return Err(format!("`{name}` is not a plain file name"));
+            }
+            if name != AGENTS_FILE && !out.contains(&name) {
+                out.push(name);
+            }
+        }
+        if out.len() > MAX_COMPATIBLE_NAMES {
+            return Err(format!(
+                "{} compatible names, more than the {MAX_COMPATIBLE_NAMES} read",
+                out.len()
+            ));
+        }
+        Ok(Self { compatible: out })
+    }
+
+    /// Every name read, `AGENTS.md` first.
+    pub fn names(&self) -> impl Iterator<Item = &str> {
+        std::iter::once(AGENTS_FILE).chain(self.compatible.iter().map(String::as_str))
+    }
+
+    /// The compatible names configured, in order.
+    #[must_use]
+    pub fn compatible(&self) -> &[String] {
+        &self.compatible
+    }
+
+    /// Whether `name` is one read.
+    #[must_use]
+    pub fn reads(&self, name: &str) -> bool {
+        self.names().any(|n| n == name)
+    }
+}
+
+/// Where the system's and the person's `config.toml` are.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ConfigFiles {
+    /// The system's, `/etc/oath/config.toml`.
+    pub system: Option<PathBuf>,
+    /// The person's, `$XDG_CONFIG_HOME/oath/config.toml`.
+    pub user: Option<PathBuf>,
+}
+
+impl ConfigFiles {
+    /// Read neither: `AGENTS.md` alone.
+    #[must_use]
+    pub fn none() -> Self {
+        Self::default()
+    }
+
+    /// The host's files.
+    #[must_use]
+    pub fn host() -> Self {
+        let config = std::env::var_os("XDG_CONFIG_HOME")
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")));
+        Self {
+            system: Some(PathBuf::from("/etc/oath").join(CONFIG_FILE)),
+            user: config.map(|dir| dir.join("oath").join(CONFIG_FILE)),
+        }
+    }
+}
+
+/// The names in effect, and what was set aside on the way.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Loaded {
+    /// The names.
+    pub names: InstructionNames,
+    /// Each file set aside or key not read, and why, for the caller to
+    /// report (unknown keys warn).
+    pub notices: Vec<String>,
+}
+
+/// The names `files` give: the person's list when their file gives one,
+/// else the system's, else `AGENTS.md` alone (an ordinary value the more
+/// specific layer gives). A project's `config.toml` is never read for them.
+#[must_use]
+pub fn load(files: &ConfigFiles) -> Loaded {
+    let mut out = Loaded::default();
+    for path in [&files.system, &files.user].into_iter().flatten() {
+        if !path.exists() {
+            continue;
+        }
+        match read_config(path) {
+            Ok((Some(names), notices)) => {
+                out.names = names;
+                out.notices.extend(
+                    notices
+                        .into_iter()
+                        .map(|n| format!("{}: {n}", path.display())),
+                );
+            }
+            Ok((None, notices)) => out.notices.extend(
+                notices
+                    .into_iter()
+                    .map(|n| format!("{}: {n}", path.display())),
+            ),
+            Err(why) => out.notices.push(format!("{}: {why}", path.display())),
+        }
+    }
+    out
+}
+
+/// Read one `config.toml`: its `[instructions] compatible`, if it gives
+/// one, and a notice for each key this build does not read.
+///
+/// # Errors
+///
+/// Says why the file is set aside whole: unreadable, too large, not UTF-8
+/// or TOML, a `schema_version` that is not [`CONFIG_FILE_VERSION`], or a
+/// compatible name that is not a plain file name.
+pub fn read_config(path: &Path) -> Result<(Option<InstructionNames>, Vec<String>), String> {
+    use std::io::Read as _;
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)
+        .and_then(|f| f.take(MAX_CONFIG_FILE_BYTES + 1).read_to_end(&mut bytes))
+        .map_err(|e| format!("cannot be read: {e}"))?;
+    if bytes.len() as u64 > MAX_CONFIG_FILE_BYTES {
+        return Err(format!("larger than {MAX_CONFIG_FILE_BYTES} bytes"));
+    }
+    let text = String::from_utf8(bytes).map_err(|_| "not UTF-8".to_owned())?;
+    parse_config(&text)
+}
+
+/// Read a `config.toml`'s text, as [`read_config`] does.
+///
+/// # Errors
+///
+/// As [`read_config`].
+pub fn parse_config(text: &str) -> Result<(Option<InstructionNames>, Vec<String>), String> {
+    let table: toml::Table =
+        toml::from_str(text).map_err(|e| format!("not a configuration file: {}", e.message()))?;
+    match table
+        .get("schema_version")
+        .and_then(toml::Value::as_integer)
+    {
+        Some(v) if v == i64::from(CONFIG_FILE_VERSION) => {}
+        Some(v) => return Err(format!("schema_version {v} is not {CONFIG_FILE_VERSION}")),
+        None => return Err("names no schema_version".to_owned()),
+    }
+    let mut notices = Vec::new();
+    for key in table.keys() {
+        if key != "schema_version" && key != "instructions" {
+            notices.push(format!("`{key}` is not read by this build"));
+        }
+    }
+    let Some(instructions) = table.get("instructions") else {
+        return Ok((None, notices));
+    };
+    let instructions = instructions
+        .as_table()
+        .ok_or_else(|| "`instructions` is not a table".to_owned())?;
+    for key in instructions.keys() {
+        if key != "compatible" {
+            notices.push(format!("`instructions.{key}` is not read by this build"));
+        }
+    }
+    let Some(compatible) = instructions.get("compatible") else {
+        return Ok((None, notices));
+    };
+    let names = compatible
+        .as_array()
+        .ok_or_else(|| "`instructions.compatible` is not a list".to_owned())?
+        .iter()
+        .map(|v| {
+            v.as_str()
+                .map(str::to_owned)
+                .ok_or_else(|| "`instructions.compatible` lists something not a name".to_owned())
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok((Some(InstructionNames::with_compatible(names)?), notices))
+}
+
+/// What the host reads instruction files and records their standing with.
+#[derive(Clone, Copy)]
+pub struct Reader<'a> {
+    /// The store.
+    pub db: &'a Database,
+    /// The ledger's writer, for the records a read changes.
+    pub writer: &'a EventWriter,
+    /// Where a call's arguments past the inline bound are kept.
+    pub artifacts: &'a dyn ArtifactStore,
+    /// The host's clock.
+    pub clock: &'a dyn Clock,
+}
+
+impl std::fmt::Debug for Reader<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Reader").finish_non_exhaustive()
+    }
+}
+
+/// The folder a turn's instruction files are read from: its root
+/// workspace and where it is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Folder {
+    workspace_id: WorkspaceId,
+    host_path: PathBuf,
+}
+
+/// What one root turn holds of its folder's instruction files: read at its
+/// start for the root and the directories its task's work had reached, then for
+/// each directory its work reaches, each file held for the rest of the turn.
+#[derive(Debug, Clone)]
+pub struct Held {
+    folder: Option<Folder>,
+    trusted: bool,
+    names: InstructionNames,
+    /// The paths the task's work reached, normalized.
+    reached: BTreeSet<String>,
+    /// The directories already looked in.
+    looked: BTreeSet<String>,
+    /// A trusted folder's files, as found.
+    files: Vec<HeldFile>,
+    /// An untrusted folder's files, by path, as found.
+    untrusted: Vec<String>,
+}
+
+impl Held {
+    /// Nothing held: a session with no folder on the host.
+    #[must_use]
+    pub fn nothing() -> Self {
+        Self {
+            folder: None,
+            trusted: false,
+            names: InstructionNames::agents_only(),
+            reached: BTreeSet::new(),
+            looked: BTreeSet::new(),
+            files: Vec::new(),
+            untrusted: Vec::new(),
+        }
+    }
+
+    /// Begin a root turn in `root`, its task's work having reached
+    /// `reached`: whether a person trusts the folder now, read once for the
+    /// turn so a change of trust applies from the next, and each file of the
+    /// directories that apply.
+    ///
+    /// # Errors
+    ///
+    /// Returns the store's error if trust or a record cannot be read, or a
+    /// record a read changes cannot be committed.
+    pub fn begin(
+        reader: &Reader<'_>,
+        root: &Workspace,
+        names: &InstructionNames,
+        reached: impl IntoIterator<Item = String>,
+    ) -> RuntimeResult<Self> {
+        let mut held = Self::nothing();
+        held.names = names.clone();
+        let Some(host_path) = root
+            .host_path
+            .as_ref()
+            .filter(|_| root.parent_workspace_id.is_none())
+        else {
+            return Ok(held);
+        };
+        held.trusted = trusted(reader.db, reader.clock, host_path)?;
+        held.folder = Some(Folder {
+            workspace_id: root.id,
+            host_path: PathBuf::from(host_path),
+        });
+        held.reached.extend(reached);
+        held.look(reader)?;
+        Ok(held)
+    }
+
+    /// Note the paths a call reached; the directories they add are looked
+    /// in at [`Self::look`], before the next call's compilation.
+    pub fn note(&mut self, tool: &str, arguments: &serde_json::Value) {
+        self.reached.extend(rules::reached_by(tool, arguments));
+    }
+
+    /// Look in each directory that applies and has not been looked in yet
+    /// this turn: the root's at once, a nested one from the call after its
+    /// directory was reached.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::begin`].
+    pub fn look(&mut self, reader: &Reader<'_>) -> RuntimeResult<()> {
+        let Some(folder) = self.folder.clone() else {
+            return Ok(());
+        };
+        for directory in rules::applicable(self.reached.iter().map(String::as_str)) {
+            if !self.looked.insert(directory.clone()) {
+                continue;
+            }
+            let names: Vec<String> = self.names.names().map(str::to_owned).collect();
+            for name in names {
+                let path = rules::file_in(&directory, &name);
+                self.read(reader, &folder, path)?;
+            }
+        }
+        // Shallower first, then by directory, `AGENTS.md` first in each.
+        let order = |path: &str| {
+            let directory = rules::directory_of(path).to_owned();
+            let name = path.rsplit('/').next().unwrap_or(path).to_owned();
+            let rank = self
+                .names
+                .names()
+                .position(|n| n == name)
+                .unwrap_or(usize::MAX);
+            (rules::depth(&directory), directory, rank)
+        };
+        self.files.sort_by_cached_key(|f| order(&f.path));
+        self.untrusted.sort_by_cached_key(|p| order(p));
+        Ok(())
+    }
+
+    /// Read the file at `path`, and hold what it is.
+    fn read(&mut self, reader: &Reader<'_>, folder: &Folder, path: String) -> RuntimeResult<()> {
+        // An untrusted folder's file is only named, so none of it is read.
+        let limit = if self.trusted {
+            MAX_INSTRUCTION_FILE_BYTES
+        } else {
+            0
+        };
+        let found =
+            match oath_execution::isolation::read_project_file(&folder.host_path, &path, limit) {
+                Ok(found) => found,
+                Err(error) => {
+                    tracing::warn!(%error, %path, "an instruction file could not be read");
+                    return Ok(());
+                }
+            };
+        let (size, content) = match found {
+            oath_execution::isolation::Bounded::File { size, content } => (size, content),
+            // Nothing, or a link or something not a regular file at the
+            // path, which is never read.
+            oath_execution::isolation::Bounded::Absent
+            | oath_execution::isolation::Bounded::Other => return Ok(()),
+        };
+        if !self.trusted {
+            // Named in the notice; nothing read, nothing recorded.
+            self.untrusted.push(path);
+            return Ok(());
+        }
+        let content = match content.map(String::from_utf8) {
+            None => HeldContent::NotShown {
+                why: "more than the 32768 bytes one file is shown whole",
+            },
+            Some(Err(_)) => HeldContent::NotShown {
+                why: "not UTF-8 text",
+            },
+            Some(Ok(text)) => {
+                let digest = oath_store::artifact::content_digest(text.as_bytes());
+                match settle(reader, folder.workspace_id, &path, &digest)? {
+                    Standing::Followed => HeldContent::Followed {
+                        text,
+                        digest: digest.to_string(),
+                    },
+                    Standing::Changed(writer) => HeldContent::ChangedByAgent {
+                        text,
+                        digest: digest.to_string(),
+                        writer,
+                    },
+                }
+            }
+        };
+        self.files.push(HeldFile {
+            path,
+            size,
+            content,
+        });
+        Ok(())
+    }
+
+    /// The fragments the files held become in a call: a trusted folder's,
+    /// each its own; an untrusted folder's none.
+    #[must_use]
+    pub fn fragments(&self) -> Vec<FragmentSource> {
+        if self.trusted {
+            rules::fragments(&self.files)
+        } else {
+            Vec::new()
+        }
+    }
+
+    /// The turn's notice for an untrusted folder that has instruction
+    /// files.
+    #[must_use]
+    pub fn notice(&self) -> Option<FragmentSource> {
+        rules::untrusted_notice(&self.untrusted)
+    }
+
+    /// Whether the folder was trusted when the turn began.
+    #[must_use]
+    pub const fn trusted(&self) -> bool {
+        self.trusted
+    }
+
+    /// The files held, a trusted folder's.
+    #[must_use]
+    pub fn files(&self) -> &[HeldFile] {
+        &self.files
+    }
+
+    /// The paths of an untrusted folder's files found.
+    #[must_use]
+    pub fn untrusted(&self) -> &[String] {
+        &self.untrusted
+    }
+}
+
+/// Whether a person's trust in the folder at `host_path` is in force now,
+/// matched by its path as policy files' trust is.
+fn trusted(db: &Database, clock: &dyn Clock, host_path: &str) -> RuntimeResult<bool> {
+    let subject = oath_core::workspace::WorkspaceTrustSubject::repository_path(host_path)?;
+    Ok(
+        oath_store::repository::trust::find_in_force(&db.reader()?, &subject)?
+            .is_some_and(|record| record.is_in_force(clock.now())),
+    )
+}
+
+/// Whether a trusted folder's file read now is followed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Standing {
+    Followed,
+    Changed(Option<InstructionWriter>),
+}
+
+/// Decide whether the file at `path`, read now with `digest`, is followed,
+/// recording what changed: content the record holds is as the record says;
+/// changed content is accepted by the host when no agent of it could have
+/// written it since the file's last acceptance, and otherwise recorded as
+/// changed, not followed until a person accepts it; a file already not accepted
+/// stays so until a person accepts it.
+fn settle(
+    reader: &Reader<'_>,
+    workspace_id: WorkspaceId,
+    path: &str,
+    digest: &ContentDigest,
+) -> RuntimeResult<Standing> {
+    let connection = reader.db.reader()?;
+    let record = instruction_repo::get(&connection, workspace_id, path)?;
+    if let Some(record) = &record
+        && &record.digest == digest
+    {
+        return Ok(if record.accepted {
+            Standing::Followed
+        } else {
+            Standing::Changed(None)
+        });
+    }
+    let since = instruction_repo::last_accepted(&connection, workspace_id, path)?;
+    drop(connection);
+    let writer = could_have_written(reader, workspace_id, path, since)?;
+    let now = reader.clock.now();
+    let held_back = writer.is_some() || record.as_ref().is_some_and(|r| !r.accepted);
+    if held_back {
+        let file = InstructionFile {
+            workspace_id,
+            path: path.to_owned(),
+            digest: digest.clone(),
+            accepted: false,
+            accepted_by: None,
+            accepted_at: None,
+            read_at: now,
+        };
+        reader.writer.commit(
+            NewEvent::builder(
+                StreamRef::workspace(workspace_id),
+                now,
+                DomainEvent::WorkspaceInstructionChanged(WorkspaceInstructionChanged {
+                    workspace_id,
+                    path: path.to_owned(),
+                    digest: digest.clone(),
+                    could_have_written: writer,
+                }),
+            )
+            .workspace(workspace_id)
+            .build(),
+            vec![StateMutation::RecordInstructionFile(file)],
+        )?;
+        return Ok(Standing::Changed(writer));
+    }
+    record_accepted(reader.writer, workspace_id, path, digest, None, now)?;
+    Ok(Standing::Followed)
+}
+
+/// Commit `digest` of the folder's file at `path` as accepted, by `by` or
+/// by the host on reading it.
+fn record_accepted(
+    writer: &EventWriter,
+    workspace_id: WorkspaceId,
+    path: &str,
+    digest: &ContentDigest,
+    by: Option<PrincipalId>,
+    now: Timestamp,
+) -> RuntimeResult<()> {
+    let file = InstructionFile {
+        workspace_id,
+        path: path.to_owned(),
+        digest: digest.clone(),
+        accepted: true,
+        accepted_by: by,
+        accepted_at: Some(now),
+        read_at: now,
+    };
+    let mut event = NewEvent::builder(
+        StreamRef::workspace(workspace_id),
+        now,
+        DomainEvent::WorkspaceInstructionAccepted(WorkspaceInstructionAccepted {
+            workspace_id,
+            path: path.to_owned(),
+            digest: digest.clone(),
+            accepted_by: by,
+        }),
+    )
+    .workspace(workspace_id);
+    if let Some(by) = by {
+        event = event.principal(by);
+    }
+    writer.commit(
+        event.build(),
+        vec![StateMutation::RecordInstructionFile(file)],
+    )?;
+    Ok(())
+}
+
+/// What of this host could have written the folder's file at `path` after
+/// `since`, the first found: the store's answer, or a root agent's patch whose
+/// arguments name the path, one whose arguments cannot be read failing closed.
+fn could_have_written(
+    reader: &Reader<'_>,
+    workspace_id: WorkspaceId,
+    path: &str,
+    since: Option<oath_core::event::GlobalSeq>,
+) -> RuntimeResult<Option<InstructionWriter>> {
+    let writers = instruction_repo::writers_since(&reader.db.reader()?, workspace_id, path, since)?;
+    if writers.found.is_some() {
+        return Ok(writers.found);
+    }
+    for arguments in &writers.patches {
+        let text = match arguments {
+            ContentRef::Inline { text, .. } => Some(text.clone()),
+            ContentRef::Artifact { artifact_id, .. } => reader
+                .artifacts
+                .get(*artifact_id)
+                .ok()
+                .and_then(|bytes| String::from_utf8(bytes).ok()),
+        };
+        let written = text
+            .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+            .and_then(|arguments| rules::written_by_patch(&arguments));
+        match written {
+            Some(paths) if !paths.iter().any(|p| p == path) => {}
+            // It names the path, or cannot be read to tell.
+            _ => return Ok(Some(InstructionWriter::FileTool)),
+        }
+    }
+    Ok(None)
+}
+
+/// One instruction file a person accepted, or found accepted already.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Accepted {
+    /// The file, relative to the folder.
+    pub path: String,
+    /// The digest accepted.
+    pub digest: ContentDigest,
+    /// Whether this acceptance recorded it; false when it was accepted at
+    /// that digest already.
+    pub recorded: bool,
+}
+
+/// A person's acceptance of the instruction file at `path` in the folder
+/// whose root workspace is `workspace_id`, at `digest`, or at the digest
+/// the host recorded as changed when none is given: the person's act on
+/// authority, recorded as `workspace.instruction.accepted` naming them. Each
+/// path absent: every file of the folder not accepted, each at its recorded
+/// digest.
+///
+/// # Errors
+///
+/// Returns [`RuntimeError::Refused`] for a folder that is not a trusted
+/// root, a path the host never read as an instruction file of it, a file
+/// not shown whole, or a digest that is not the file's content now, and
+/// [`RuntimeError::NotFound`] for a folder not recorded.
+pub fn accept(
+    db: &Database,
+    writer: &EventWriter,
+    clock: &dyn Clock,
+    by: PrincipalId,
+    workspace_id: WorkspaceId,
+    path: Option<&str>,
+    digest: Option<&ContentDigest>,
+) -> RuntimeResult<Vec<Accepted>> {
+    let connection = db.reader()?;
+    let root = oath_store::repository::workspace::get(&connection, workspace_id)?
+        .ok_or_else(|| RuntimeError::NotFound(format!("folder {workspace_id}")))?;
+    let Some(host_path) = root
+        .host_path
+        .clone()
+        .filter(|_| root.parent_workspace_id.is_none())
+    else {
+        return Err(RuntimeError::Refused(
+            "instruction files are a folder's, and this workspace is not one".to_owned(),
+        ));
+    };
+    if !trusted(db, clock, &host_path)? {
+        return Err(RuntimeError::Refused(
+            "this folder is not trusted, so its instruction files are not followed; trust it \
+             first"
+                .to_owned(),
+        ));
+    }
+    let records = match path {
+        Some(path) => {
+            let path = rules::normalize(path)
+                .filter(|p| !p.is_empty() && !rules::within_protected(p))
+                .ok_or_else(|| {
+                    RuntimeError::Refused(format!("`{path}` is not a path in the folder"))
+                })?;
+            vec![
+                instruction_repo::get(&connection, workspace_id, &path)?.ok_or_else(|| {
+                    RuntimeError::Refused(format!(
+                        "the host has not read {path} as an instruction file of this folder"
+                    ))
+                })?,
+            ]
+        }
+        None => {
+            if digest.is_some() {
+                return Err(RuntimeError::Refused(
+                    "a digest is accepted for one file, named by its path".to_owned(),
+                ));
+            }
+            instruction_repo::unaccepted(&connection, workspace_id)?
+        }
+    };
+    drop(connection);
+    let mut out = Vec::new();
+    for record in records {
+        let wanted = digest.unwrap_or(&record.digest);
+        let now = match oath_execution::isolation::read_project_file(
+            Path::new(&host_path),
+            &record.path,
+            MAX_INSTRUCTION_FILE_BYTES,
+        ) {
+            Ok(oath_execution::isolation::Bounded::File {
+                content: Some(bytes),
+                ..
+            }) => oath_store::artifact::content_digest(&bytes),
+            Ok(oath_execution::isolation::Bounded::File { content: None, .. }) => {
+                return Err(RuntimeError::Refused(format!(
+                    "{} is larger than an instruction file is shown whole, so there is nothing \
+                     of it to accept",
+                    record.path
+                )));
+            }
+            Ok(_) => {
+                return Err(RuntimeError::Refused(format!(
+                    "{} is not a regular file in the folder now",
+                    record.path
+                )));
+            }
+            Err(error) => {
+                return Err(RuntimeError::Refused(format!(
+                    "{} cannot be read: {error}",
+                    record.path
+                )));
+            }
+        };
+        if &now != wanted {
+            return Err(RuntimeError::Refused(format!(
+                "{} is not {wanted} now but {now}: look at it again and accept what it says now",
+                record.path
+            )));
+        }
+        if record.accepted && &record.digest == wanted {
+            out.push(Accepted {
+                path: record.path,
+                digest: now,
+                recorded: false,
+            });
+            continue;
+        }
+        record_accepted(
+            writer,
+            workspace_id,
+            &record.path,
+            &now,
+            Some(by),
+            clock.now(),
+        )?;
+        out.push(Accepted {
+            path: record.path,
+            digest: now,
+            recorded: true,
+        });
+    }
+    Ok(out)
+}
+
+/// The instruction files of the folder `root` not accepted, by path, while
+/// a person's trust in it is in force: what the snapshot lists. None for a
+/// folder not trusted, whose files are not followed at all, and for a workspace
+/// that is not a folder.
+///
+/// # Errors
+///
+/// Returns the store's error if trust or the records cannot be read.
+pub fn unaccepted(
+    db: &Database,
+    clock: &dyn Clock,
+    root: &Workspace,
+) -> RuntimeResult<Vec<InstructionFile>> {
+    let Some(host_path) = root
+        .host_path
+        .as_ref()
+        .filter(|_| root.parent_workspace_id.is_none())
+    else {
+        return Ok(Vec::new());
+    };
+    if !trusted(db, clock, host_path)? {
+        return Ok(Vec::new());
+    }
+    Ok(instruction_repo::unaccepted(&db.reader()?, root.id)?)
+}
+
+/// The paths `agent`'s calls for `task` reached, read from the ledger: each
+/// call it requested, from the model or from code, as its arguments name
+/// them. What a turn begins with, so a nested directory applies for the rest of
+/// the task whichever turn reached it.
+///
+/// # Errors
+///
+/// Returns the store's error if the ledger cannot be read.
+pub fn reached_in_task(
+    events: &dyn oath_store::EventStore,
+    artifacts: &dyn ArtifactStore,
+    session_id: oath_core::ids::SessionId,
+    task_id: oath_core::ids::TaskId,
+    agent_id: oath_core::ids::AgentId,
+) -> RuntimeResult<Vec<String>> {
+    let mut out = Vec::new();
+    let mut query = oath_store::EventQuery::for_session(session_id);
+    query.task_id = Some(task_id);
+    for event in events.read(&query)? {
+        if event.agent_id != Some(agent_id) {
+            continue;
+        }
+        let DomainEvent::ToolCallRequested(requested) = &event.payload else {
+            continue;
+        };
+        let text = match &requested.arguments {
+            ContentRef::Inline { text, .. } => Some(text.clone()),
+            ContentRef::Artifact { artifact_id, .. } => artifacts
+                .get(*artifact_id)
+                .ok()
+                .and_then(|bytes| String::from_utf8(bytes).ok()),
+        };
+        if let Some(arguments) = text.and_then(|t| serde_json::from_str(&t).ok()) {
+            out.extend(rules::reached_by(&requested.tool_name, &arguments));
+        }
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests;

@@ -208,6 +208,7 @@ pub fn build(
         // The runtime's to read, its waits being its own: filled by the
         // caller.
         pending_sign_ins: Vec::new(),
+        unaccepted_instructions: Vec::new(),
         cursor,
     })
 }
@@ -232,6 +233,34 @@ fn pending_memory_questions(
         });
     }
     Ok(out)
+}
+
+/// The project instruction files of `session_id`'s folder that changed
+/// while an agent of this host could have written them, not accepted since,
+/// while the folder is trusted: never their text.
+///
+/// # Errors
+///
+/// Returns the store's error if the records cannot be read.
+pub fn unaccepted_instructions(
+    db: &Database,
+    clock: &dyn oath_core::time::Clock,
+    session_id: SessionId,
+) -> DaemonResult<Vec<oath_protocol::dto::UnacceptedInstruction>> {
+    let Some(root) = oath_store::repository::workspace::of_session(&db.reader()?, session_id)?
+    else {
+        return Ok(Vec::new());
+    };
+    let folder = root.host_path.clone().unwrap_or_default();
+    Ok(oath_runtime::instructions::unaccepted(db, clock, &root)?
+        .into_iter()
+        .map(|file| oath_protocol::dto::UnacceptedInstruction {
+            folder: folder.clone(),
+            path: file.path,
+            digest: file.digest.to_string(),
+            read_at: file.read_at,
+        })
+        .collect())
 }
 
 /// A call waiting for its person's sign-in, as a client is shown it: never a

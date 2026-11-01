@@ -286,6 +286,11 @@
           "description": "Decline to sign in to a remote MCP server: each call waiting on it fails\ndefinitely, and its turn goes on. The person's act.",
           "type": "string",
           "const": "integration.sign_in.decline"
+        },
+        {
+          "description": "Accept a project instruction file an agent of this host may have changed, at\nthe digest the person saw, so it is followed again; or every such file of a\nfolder, each at the digest recorded. A digest that is not the file's content\nnow is refused. The person's act on authority.",
+          "type": "string",
+          "const": "instructions.accept"
         }
       ]
     }

@@ -1184,6 +1184,7 @@ impl InProcessSessionRuntime {
             pause: None,
             waits: &self.waits,
             children: Some(&children),
+            instruction_names: &self.config.instruction_names,
         };
         let outcome = runner
             .run(&handle, task, state, instruction, trigger)
@@ -2142,6 +2143,7 @@ impl InProcessSessionRuntime {
             pause: Some(pause),
             waits: &self.waits,
             children: None,
+            instruction_names: &self.config.instruction_names,
         };
         let outcome = within_grace(
             runner.run(
@@ -2524,6 +2526,7 @@ impl InProcessSessionRuntime {
                 pause: None,
                 waits: &self.waits,
                 children: Some(&children),
+                instruction_names: &self.config.instruction_names,
             };
             return runner.resume(&handle, resumption).await;
         }
@@ -2570,6 +2573,7 @@ impl InProcessSessionRuntime {
             pause,
             waits: &self.waits,
             children: None,
+            instruction_names: &self.config.instruction_names,
         };
         let outcome = within_grace(
             runner.resume(&scope.handle, resumption),

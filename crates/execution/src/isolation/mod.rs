@@ -78,6 +78,7 @@ mod copy;
 pub mod diff;
 pub mod git;
 mod handles;
+pub use handles::Bounded;
 pub mod manifest;
 
 use std::collections::BTreeSet;
@@ -1825,6 +1826,25 @@ pub fn publish_temporaries<'p>(
 /// that could not be made or written.
 pub fn write_project_file(root: &Path, relative: &str, content: &[u8]) -> std::io::Result<()> {
     handles::Tree::open(root)?.write_replacing(relative, content, |_| 0o644, |_| Ok(()))
+}
+
+/// The regular file at `relative` in the folder at `root`, read through
+/// no-follow directory handles, at most `limit` bytes of it: what a
+/// project's instruction file is read. Each directory on the way is opened
+/// without following a link, from the handle of the one before, and the file
+/// itself is opened without following one, so a link anywhere is refused, never
+/// followed, as a publish's paths are.
+///
+/// # Errors
+///
+/// Returns the I/O error that stopped it other than one of those, such as
+/// a folder that cannot be opened or a file that cannot be read.
+pub fn read_project_file(
+    root: &Path,
+    relative: &str,
+    limit: u64,
+) -> std::io::Result<handles::Bounded> {
+    handles::Tree::open(root)?.read_bounded(relative, limit)
 }
 
 /// The root for the directory at `dir`, recorded the first time any session

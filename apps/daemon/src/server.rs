@@ -1132,6 +1132,10 @@ impl Daemon {
                     .into_iter()
                     .map(snapshot::pending_sign_in)
                     .collect();
+                // Its folder's instruction files an agent may have changed,
+                // while the folder is trusted.
+                snapshot.unaccepted_instructions =
+                    snapshot::unaccepted_instructions(&self.db, self.clock.as_ref(), session_id)?;
                 // Replay is the conditional half, and the client must be able
                 // to read whether it was satisfiable rather than infer it from
                 // an empty replay, which is what a caught-up client sees.
@@ -2003,7 +2007,8 @@ impl Daemon {
             | Request::GrantRevoke(_)
             | Request::SessionPinRoute(_)
             | Request::SessionUnpinRoute(_)
-            | Request::OperationResolve(_)) => {
+            | Request::OperationResolve(_)
+            | Request::InstructionsAccept(_)) => {
                 let answered = match &authority {
                     Request::ApprovalResolve(params) => Some(params.approval_id),
                     _ => None,
@@ -3153,6 +3158,35 @@ pub fn answer_authority_request(
             Ok(Response::SessionUnpinRoute(SessionUnpinRouteResult {
                 unpinned: unpinned.as_ref().map(shown_pin).transpose()?,
             }))
+        }
+
+        // The person's acceptance of instruction files an agent of this host
+        // may have changed, each read again and refused unless its content
+        // is the digest accepted.
+        Request::InstructionsAccept(oath_protocol::command::InstructionsAcceptParams {
+            root,
+            path,
+            digest,
+        }) => {
+            let by = identified(principal)?;
+            let accepted = authority.accept_instructions(
+                by,
+                &absolute(&root)?,
+                path.as_deref(),
+                digest.as_deref(),
+            )?;
+            Ok(Response::InstructionsAccept(
+                oath_protocol::command::InstructionsAcceptResult {
+                    accepted: accepted
+                        .into_iter()
+                        .map(|a| oath_protocol::command::AcceptedInstruction {
+                            path: a.path,
+                            digest: a.digest.to_string(),
+                            recorded: a.recorded,
+                        })
+                        .collect(),
+                },
+            ))
         }
 
         other => Err(DaemonError::MethodNotServed {

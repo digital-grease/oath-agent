@@ -9,8 +9,9 @@
 use rusqlite::{Connection, OptionalExtension as _, Transaction, params};
 
 use oath_core::artifact::ContentDigest;
+use oath_core::event::{ContentRef, GlobalSeq};
 use oath_core::ids::{PrincipalId, WorkspaceId};
-use oath_core::workspace::InstructionFile;
+use oath_core::workspace::{InstructionFile, InstructionWriter};
 
 use super::{
     classify_insert_error, column, id_from_sql, opt_id_from_sql, opt_text, opt_timestamp_from_sql,
@@ -25,7 +26,8 @@ const COLUMNS: &str = "workspace_id, path, digest, accepted, accepted_by, accept
 
 /// Record a folder's instruction file as last read, or what changed in it.
 /// Commits with `workspace.instruction.accepted` when the content is
-/// accepted.
+/// accepted, and with `workspace.instruction.changed` when a read found it
+/// changed while an agent of this host could have written it.
 ///
 /// # Errors
 ///
@@ -120,6 +122,160 @@ pub fn for_workspace(
         out.push(from_row(row)?);
     }
     Ok(out)
+}
+
+/// Every instruction file of a folder whose content is not accepted, by
+/// path: what the snapshot lists for a person to accept.
+///
+/// # Errors
+///
+/// Returns [`StoreError::CorruptRow`] if a stored value cannot be decoded.
+pub fn unaccepted(
+    connection: &Connection,
+    workspace_id: WorkspaceId,
+) -> StoreResult<Vec<InstructionFile>> {
+    Ok(for_workspace(connection, workspace_id)?
+        .into_iter()
+        .filter(|file| !file.accepted)
+        .collect())
+}
+
+/// Where the latest acceptance of a folder's file at `path` was committed,
+/// a person's or the host's: the position from which an agent's write
+/// makes a changed file not accepted. `None` when none was ever recorded.
+///
+/// # Errors
+///
+/// Returns the store's error if the ledger cannot be read.
+pub fn last_accepted(
+    connection: &Connection,
+    workspace_id: WorkspaceId,
+    path: &str,
+) -> StoreResult<Option<GlobalSeq>> {
+    let seq: Option<i64> = connection.query_row(
+        "SELECT MAX(global_seq) FROM events
+         WHERE type = 'workspace.instruction.accepted'
+           AND stream_kind = 'WORKSPACE' AND stream_id = ?1
+           AND json_extract(payload, '$.path') = ?2",
+        params![workspace_id.to_string(), path],
+        |row| row.get(0),
+    )?;
+    Ok(seq
+        .and_then(|seq| u64::try_from(seq).ok())
+        .map(GlobalSeq::new))
+}
+
+/// What of this host could have written a folder's file after a position
+/// in the ledger: each route the store can answer whole, and the arguments of
+/// each root agent's patch to judge.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Writers {
+    /// The first route found that could have written it without looking at
+    /// any call's arguments: a published change set holding the path, a
+    /// process that ran with the folder writable, or a deleted session.
+    pub found: Option<InstructionWriter>,
+    /// The arguments of each `patch` a root agent of a session in the
+    /// folder started since, from the model or from code, for the caller to
+    /// judge whether it named the path.
+    pub patches: Vec<ContentRef>,
+}
+
+/// What of this host could have written `path` in the folder whose root
+/// workspace is `workspace_id`, after the ledger position `after`, or ever
+/// when `None`. "Could have written" is: a change set holding the path whose
+/// publish began after it, into the folder; a process of the folder, mounting
+/// it writable, not ended by then; a session of this host deleted after it,
+/// whose records are gone with it; or a root agent's `patch` started after it,
+/// whose arguments the caller judges. A child's own writes are to its view, and
+/// reach the folder only in a published change set.
+///
+/// # Errors
+///
+/// Returns the store's error if the records cannot be read, and
+/// [`StoreError::CorruptRow`] for a sandbox's spec or a call's payload that
+/// cannot be decoded.
+pub fn writers_since(
+    connection: &Connection,
+    workspace_id: WorkspaceId,
+    path: &str,
+    after: Option<GlobalSeq>,
+) -> StoreResult<Writers> {
+    let after = after.map_or(0, |seq| i64::try_from(seq.get()).unwrap_or(i64::MAX));
+    let folder = workspace_id.to_string();
+    let any = |sql: &str, values: &[&dyn rusqlite::ToSql]| -> StoreResult<bool> {
+        Ok(connection
+            .query_row(sql, values, |_| Ok(()))
+            .optional()?
+            .is_some())
+    };
+    let mut writers = Writers::default();
+    // A change set holding the path, published into the folder: its
+    // publish's start is enough, a publish interrupted after writing some
+    // files being recovered, not undone.
+    if any(
+        "SELECT 1 FROM events e
+         JOIN workspace_changesets c ON c.id = json_extract(e.payload, '$.changeset_id')
+         JOIN workspace_file_changes f ON f.changeset_id = c.id
+         WHERE e.type IN ('changeset.publish.started', 'changeset.published')
+           AND e.global_seq > ?1 AND c.target_workspace_id = ?2 AND f.path = ?3
+         LIMIT 1",
+        &[&after, &folder, &path],
+    )? {
+        writers.found = Some(InstructionWriter::ChangeSet);
+        return Ok(writers);
+    }
+    // A process of the folder, mounting it writable, not ended by `after`:
+    // one still running, or one whose end is recorded after it. Every end
+    // is recorded, a process lost with its host's included, so these are
+    // all that ran after it; the ends after `after` are found through the
+    // ledger's type index, never by a lookup per process.
+    let mut statement = connection.prepare(
+        "SELECT s.spec FROM processes p JOIN sandboxes s ON s.id = p.sandbox_id
+         WHERE s.workspace_id = ?1
+           AND (p.ended_at IS NULL OR p.id IN (
+               SELECT json_extract(e.payload, '$.process_id') FROM events e
+               WHERE e.type = 'process.ended' AND e.global_seq > ?2))",
+    )?;
+    let mut rows = statement.query(params![folder, after])?;
+    while let Some(row) = rows.next()? {
+        let spec: oath_core::sandbox::SandboxSpec = serde_json::from_str(&row.get::<_, String>(0)?)
+            .map_err(|e| StoreError::corrupt("sandboxes", "spec", e))?;
+        if spec.mounts.iter().any(|mount| {
+            mount.source == oath_core::sandbox::MountSource::Workspace
+                && mount.access == oath_core::sandbox::MountAccess::ReadWrite
+        }) {
+            writers.found = Some(InstructionWriter::Process);
+            return Ok(writers);
+        }
+    }
+    // A session deleted since: what its agents did went with it.
+    if any(
+        "SELECT 1 FROM events WHERE type = 'session.deleted' AND global_seq > ?1 LIMIT 1",
+        &[&after],
+    )? {
+        writers.found = Some(InstructionWriter::DeletedSession);
+        return Ok(writers);
+    }
+    // Each root agent's `patch` in the folder that started: a call refused
+    // before it started wrote nothing.
+    let mut statement = connection.prepare(
+        "SELECT e.payload FROM events e
+         JOIN sessions s ON s.id = e.session_id AND s.root_agent_id = e.agent_id
+         JOIN operations o ON o.id = json_extract(e.payload, '$.operation_id')
+         WHERE e.type = 'tool.call.requested' AND e.global_seq > ?1
+           AND e.workspace_id = ?2
+           AND json_extract(e.payload, '$.tool_name') = 'patch'
+           AND o.started_at IS NOT NULL
+         ORDER BY e.global_seq",
+    )?;
+    let mut rows = statement.query(params![after, folder])?;
+    while let Some(row) = rows.next()? {
+        let requested: oath_core::event::ToolCallRequested =
+            serde_json::from_str(&row.get::<_, String>(0)?)
+                .map_err(|e| StoreError::corrupt("events", "payload", e))?;
+        writers.patches.push(requested.arguments);
+    }
+    Ok(writers)
 }
 
 fn from_row(row: &rusqlite::Row<'_>) -> StoreResult<InstructionFile> {

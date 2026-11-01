@@ -261,6 +261,9 @@ pub(crate) struct TurnRunner<'a> {
     /// an execution's join waits for them: a root's turn has it; a child's,
     /// which runs no Python, has none.
     pub(crate) children: Option<&'a dyn SessionChildren>,
+    /// The project instruction files a root turn reads: `AGENTS.md` and
+    /// the compatible names the host was configured.
+    pub(crate) instruction_names: &'a crate::instructions::InstructionNames,
 }
 
 /// Runs a session's children, and follows its remote tasks, while its
@@ -360,6 +363,10 @@ struct TurnProgress {
     /// takes an image: what `artifact.view` is refused by when it does not.
     /// None until a call is routed, and a resumed turn reads its last one's.
     route_takes_images: Option<bool>,
+    /// The folder's project instruction files this root turn holds, read at
+    /// its start and for each directory its work reaches, each held for the
+    /// rest of the turn. None for a child's turn: what a child is handed is 's.
+    instructions: Option<crate::instructions::Held>,
 }
 
 /// A task's `result_schema`, stored once per turn so every invocation can
@@ -537,9 +544,13 @@ impl TurnRunner<'_> {
             asked: None,
             held_sign_ins: Vec::new(),
             route_takes_images: None,
+            instructions: None,
         };
         progress.output_contract = self.output_contract(&progress.task)?;
         progress.notice = self.notices(handle, turn_id, &progress.task)?;
+        // The folder's instruction files, read once as the root turn begins
+        // and held for it.
+        progress.instructions = self.begin_instructions(handle, &progress.task);
 
         // "The runtime should prefer deterministic updates where semantics are
         // obvious." A turn beginning work on a task is that case, and leaving the
@@ -1331,8 +1342,12 @@ impl TurnRunner<'_> {
             asked: None,
             held_sign_ins: Vec::new(),
             route_takes_images: None,
+            instructions: None,
         };
         progress.output_contract = self.output_contract(&progress.task)?;
+        // A resumed turn reads its folder's instruction files again: what it
+        // held was never recorded, and a wait may outlast its host.
+        progress.instructions = self.begin_instructions(handle, &progress.task);
         // The route a held `artifact.view` is judged by is the one whose
         // answer called it, the turn's last.
         progress.route_takes_images = Some(self.last_route_takes_images(turn_id)?);
@@ -1716,6 +1731,12 @@ impl TurnRunner<'_> {
             // task record.
             if let Some(instructions) = self.profile_instructions(handle, progress) {
                 observations.insert(0, instructions);
+            }
+            // The folder's instruction files, among the anchors, a nested
+            // one from the call after its directory was reached; or, for an
+            // untrusted folder, the notice that they exist.
+            for fragment in self.instruction_fragments(progress).into_iter().rev() {
+                observations.insert(0, fragment);
             }
             if let Some(constraints) = situation::constraints_fragment(&progress.constraints) {
                 observations.insert(0, constraints);
@@ -2925,6 +2946,13 @@ impl TurnRunner<'_> {
                 }))],
             )?
             .id;
+        // The paths it names are reached, for the instruction files of
+        // their directories from the next call.
+        if let Some(held) = progress.instructions.as_mut()
+            && let Ok(arguments) = serde_json::from_str::<serde_json::Value>(&call.arguments)
+        {
+            held.note(&call.name, &arguments);
+        }
         // The model's call is recorded and nothing of it has run.
         oath_core::failpoint!("turn.tool_requested");
         Ok(operation_id)
@@ -4831,6 +4859,75 @@ impl TurnRunner<'_> {
             })
             .collect();
         format!("{error}; {}", named.join("; "))
+    }
+
+    /// What reads the folder's instruction files for this turn.
+    fn instruction_reader(&self) -> crate::instructions::Reader<'_> {
+        crate::instructions::Reader {
+            db: self.writer.database(),
+            writer: self.writer,
+            artifacts: self.artifacts.as_ref(),
+            clock: self.clock,
+        }
+    }
+
+    /// The folder's instruction files a root turn begins with, for the root
+    /// and the directories its task's work had reached. None for a child's
+    /// turn, whose instructions are what its delegation hands it ('s). A store
+    /// or a ledger that cannot be read costs the turn its instruction files,
+    /// never the turn, as it costs the profile's instructions: no file is then
+    /// followed.
+    fn begin_instructions(
+        &self,
+        handle: &SessionHandle,
+        task: &Task,
+    ) -> Option<crate::instructions::Held> {
+        if handle.agent_id != handle.root_agent_id {
+            return None;
+        }
+        let read = (|| -> RuntimeResult<crate::instructions::Held> {
+            let reader = self.writer.database().reader()?;
+            let Some(root) = oath_store::repository::workspace::get(&reader, handle.workspace_id)?
+            else {
+                return Ok(crate::instructions::Held::nothing());
+            };
+            drop(reader);
+            let reached = crate::instructions::reached_in_task(
+                self.events,
+                self.artifacts.as_ref(),
+                handle.session_id,
+                task.id,
+                handle.agent_id,
+            )?;
+            crate::instructions::Held::begin(
+                &self.instruction_reader(),
+                &root,
+                self.instruction_names,
+                reached,
+            )
+        })();
+        match read {
+            Ok(held) => Some(held),
+            Err(error) => {
+                tracing::warn!(%error, "the folder's instruction files could not be read");
+                Some(crate::instructions::Held::nothing())
+            }
+        }
+    }
+
+    /// The fragments the turn's instruction files are in this call: each
+    /// directory its work reached since the last call looked in first, its
+    /// files held from now on; and an untrusted folder's notice.
+    fn instruction_fragments(&self, progress: &mut TurnProgress) -> Vec<FragmentSource> {
+        let Some(held) = progress.instructions.as_mut() else {
+            return Vec::new();
+        };
+        if let Err(error) = held.look(&self.instruction_reader()) {
+            tracing::warn!(%error, "a reached directory's instruction files could not be read");
+        }
+        let mut out = held.fragments();
+        out.extend(held.notice());
+        out
     }
 
     /// The instructions of the profile this agent runs as, as its own

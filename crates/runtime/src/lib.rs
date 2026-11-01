@@ -259,6 +259,7 @@ pub mod harness;
 pub mod history_tools;
 pub mod host_commands;
 pub mod inspect;
+pub mod instructions;
 pub mod integration_prompts;
 pub mod interruption;
 pub mod kernel_environments;

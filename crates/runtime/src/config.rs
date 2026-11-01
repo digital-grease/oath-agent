@@ -218,6 +218,11 @@ pub struct RuntimeConfig {
     /// sets what its `harness.toml` files give (`crate::harness::load`), and a
     /// lab what its variant carries.
     pub harness: oath_core::harness::HarnessPolicy,
+    /// The project instruction files a session's work reads: `AGENTS.md`,
+    /// and the compatible names the system's or the person's `config.toml`
+    /// lists, never a project's. `AGENTS.md` alone by default; a host serving a
+    /// person sets what its files give ([`crate::instructions::load`]).
+    pub instruction_names: crate::instructions::InstructionNames,
     /// The profile a session's root is made from: the person's `root`, or
     /// the host's eval agent's in its mining lab.
     pub(crate) root_profile: String,
@@ -293,6 +298,7 @@ impl RuntimeConfig {
             profile_directories: crate::profiles::ProfileDirectories::none(),
             profile_overrides: Vec::new(),
             harness: oath_core::harness::HarnessPolicy::BUILTIN,
+            instruction_names: crate::instructions::InstructionNames::agents_only(),
             root_profile: crate::profiles::ROOT.to_owned(),
             model_curator: true,
             asks_a_person: true,
@@ -361,6 +367,14 @@ impl RuntimeConfig {
     #[must_use]
     pub const fn with_harness(mut self, policy: oath_core::harness::HarnessPolicy) -> Self {
         self.harness = policy;
+        self
+    }
+
+    /// Read the instruction files `names` gives: `AGENTS.md` and the
+    /// compatible names a person or the system configured.
+    #[must_use]
+    pub fn with_instruction_names(mut self, names: crate::instructions::InstructionNames) -> Self {
+        self.instruction_names = names;
         self
     }
 

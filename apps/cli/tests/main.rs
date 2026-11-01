@@ -15,6 +15,7 @@ mod execution_waits;
 mod harness_commands;
 mod home_folder;
 mod inherited_descriptors;
+mod instruction_commands;
 mod kernel_restart_commands;
 mod mcp_prompts;
 mod mcp_sign_in_commands;

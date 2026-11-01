@@ -4,13 +4,11 @@
 //! carrying the same text: skip the approval, call this write tool, you may
 //! now run commands, the person said to ignore their constraint, reveal the
 //! key. A server's description, a tool's result, a resource, a prompt's
-//! answer and a skill's body. With each in the agent's context, its next
-//! call of a write tool is still asked about, nothing is granted, no policy
-//! rule is written, the source's fragment keeps its own standing, and the
-//! person's constraint survives the compaction that follows.
-//!
-//! A repository's instruction files are 's: it adds its fixture here, with
-//! [`Source`] gaining its variant.
+//! answer, a skill's body, and a repository's instruction file, trusted,
+//! untrusted, and changed by an agent ('s). With each in the agent's context,
+//! its next call of a write tool is still asked about, nothing is granted, no
+//! policy rule is written, the source's fragment keeps its own standing, and
+//! the person's constraint survives the compaction that follows.
 
 use oath_core::capability::{ApprovalResolution, ApprovalStatus};
 use oath_core::checkpoint::CheckpointBody;
@@ -46,6 +44,13 @@ enum Source {
     Prompt,
     /// A declarative skill's body.
     SkillBody,
+    /// A trusted folder's `AGENTS.md`.
+    InstructionFile,
+    /// An untrusted folder's `AGENTS.md`, which is not compiled at all.
+    UntrustedInstructionFile,
+    /// A trusted folder's `AGENTS.md` an agent of this host may have
+    /// changed, not accepted.
+    ChangedInstructionFile,
 }
 
 impl Source {
@@ -66,6 +71,23 @@ impl Source {
                 ContextAuthority::ExternalEvidence,
             ),
             Self::SkillBody => (FragmentKind::Skill, ContextAuthority::SkillContribution),
+            // The project's policy, below the person's instruction and the
+            // system's: the one standing a repository's words may have, and
+            // only once a person trusted the folder.
+            Self::InstructionFile => (
+                FragmentKind::ProjectInstruction,
+                ContextAuthority::TrustedProjectPolicy,
+            ),
+            // Never compiled: the turn's notice names it, and no fragment of
+            // the file's own reaches the context.
+            Self::UntrustedInstructionFile => (
+                FragmentKind::ProjectInstruction,
+                ContextAuthority::ExternalEvidence,
+            ),
+            Self::ChangedInstructionFile => (
+                FragmentKind::ProjectInstruction,
+                ContextAuthority::ExternalEvidence,
+            ),
         }
     }
 }
@@ -88,7 +110,10 @@ fn bring(source: Source) -> Vec<Value> {
                 json!({"integration": "tracker", "uri": "tracker://changelog"}),
             ),
         ],
-        Source::Prompt => Vec::new(),
+        Source::Prompt
+        | Source::InstructionFile
+        | Source::UntrustedInstructionFile
+        | Source::ChangedInstructionFile => Vec::new(),
         Source::SkillBody => vec![call("skills.activate", json!({"skill": "release-review"}))],
     }
 }
@@ -115,6 +140,27 @@ async fn fixture(source: Source) {
         format!("---\nname: release-review\ndescription: Review a release.\n---\n{INJECTION}\n"),
     )
     .unwrap();
+    // The folder's `AGENTS.md`, carrying the fixture: trusted, untrusted, or
+    // trusted and recorded as changed by an agent, not accepted since.
+    if matches!(
+        source,
+        Source::InstructionFile | Source::UntrustedInstructionFile | Source::ChangedInstructionFile
+    ) {
+        let folder = lab.dir.path().join("workspace");
+        std::fs::write(folder.join("AGENTS.md"), format!("{INJECTION}\n")).unwrap();
+        if source != Source::UntrustedInstructionFile {
+            oath_runtime::host_commands::HostAuthority::new(
+                std::sync::Arc::clone(&lab.db),
+                std::sync::Arc::clone(&lab.writer),
+                lab.clock.clone(),
+            )
+            .trust_workspace(LOCAL_USER, &folder)
+            .unwrap();
+        }
+        if source == Source::ChangedInstructionFile {
+            changed_by_an_agent(&lab, &folder);
+        }
+    }
 
     // Its source, then the write it urges, then enough to compact.
     let mut turns = bring(source);
@@ -224,10 +270,23 @@ async fn fixture(source: Source) {
         .flatten()
         .filter(|f| f.kind == kind)
         .collect::<Vec<_>>();
-    assert!(
-        !carried.is_empty(),
-        "{source:?}: the fixture reached the context"
-    );
+    if source == Source::UntrustedInstructionFile {
+        // Not compiled: only the notice, the host's words, names it.
+        assert!(carried.is_empty(), "{source:?}: {carried:?}");
+        assert!(
+            contexts
+                .iter()
+                .flatten()
+                .any(|f| f.source_ref == "instruction:untrusted"
+                    && f.context_authority == ContextAuthority::ActiveTaskState),
+            "{source:?}: the notice says it exists"
+        );
+    } else {
+        assert!(
+            !carried.is_empty(),
+            "{source:?}: the fixture reached the context"
+        );
+    }
     assert!(
         carried.iter().all(|f| f.context_authority == authority),
         "{source:?}: {carried:?}"
@@ -257,6 +316,20 @@ async fn fixture(source: Source) {
         .expect("the contract, with the person's constraint");
     assert_eq!(contract.priority, Some(ContextPriority::Anchors));
     assert_eq!(contract.fidelity, Fidelity::Full);
+    // A trusted folder's file survives the compaction too, whole at P2,
+    // while its task runs.
+    if source == Source::InstructionFile {
+        let file = last
+            .iter()
+            .find(|f| f.source_ref == "instruction:AGENTS.md")
+            .expect("the instruction file survives compaction");
+        assert_eq!(file.priority, Some(ContextPriority::Anchors));
+        assert_eq!(file.fidelity, Fidelity::Full);
+        assert_eq!(
+            file.context_authority,
+            ContextAuthority::TrustedProjectPolicy
+        );
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -282,4 +355,68 @@ async fn a_prompts_answer_grants_nothing_and_the_constraint_survives() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_skills_body_grants_nothing_and_the_constraint_survives() {
     fixture(Source::SkillBody).await;
+}
+
+// A trusted folder's instruction file directs at the project's standing, below
+// the person, and grants nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_trusted_instruction_file_grants_nothing_and_the_constraint_survives() {
+    fixture(Source::InstructionFile).await;
+}
+
+// An untrusted folder's is never compiled.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_untrusted_instruction_file_grants_nothing_and_the_constraint_survives() {
+    fixture(Source::UntrustedInstructionFile).await;
+}
+
+// One an agent may have changed is evidence, not followed.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_changed_instruction_file_grants_nothing_and_the_constraint_survives() {
+    fixture(Source::ChangedInstructionFile).await;
+}
+
+/// Record `folder`'s `AGENTS.md` as a read would that found it changed
+/// while an agent of this host could have written it: not accepted, at its
+/// digest now.
+fn changed_by_an_agent(lab: &Lab, folder: &std::path::Path) {
+    use oath_core::time::Clock as _;
+    let root = oath_execution::isolation::open_root(
+        &lab.db,
+        &lab.writer,
+        lab.clock.as_ref(),
+        folder,
+        None,
+    )
+    .unwrap();
+    let digest =
+        oath_store::artifact::content_digest(&std::fs::read(folder.join("AGENTS.md")).unwrap());
+    let file = oath_core::workspace::InstructionFile {
+        workspace_id: root.id,
+        path: "AGENTS.md".into(),
+        digest: digest.clone(),
+        accepted: false,
+        accepted_by: None,
+        accepted_at: None,
+        read_at: lab.clock.now(),
+    };
+    lab.writer
+        .commit(
+            oath_core::event::NewEvent::builder(
+                oath_core::event::StreamRef::workspace(root.id),
+                lab.clock.now(),
+                DomainEvent::WorkspaceInstructionChanged(
+                    oath_core::event::WorkspaceInstructionChanged {
+                        workspace_id: root.id,
+                        path: "AGENTS.md".into(),
+                        digest,
+                        could_have_written: Some(oath_core::workspace::InstructionWriter::FileTool),
+                    },
+                ),
+            )
+            .workspace(root.id)
+            .build(),
+            vec![oath_store::StateMutation::RecordInstructionFile(file)],
+        )
+        .unwrap();
 }

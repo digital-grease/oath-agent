@@ -315,6 +315,48 @@ impl HostAuthority {
         Ok(trust_repo::get(&self.db.reader()?, record.id)?)
     }
 
+    /// Accept the instruction file at `path` of the folder at `dir`, at
+    /// `digest` or at the digest the host recorded as changed, or every
+    /// file of the folder not accepted when `path` is absent: `by`'s act,
+    /// recorded as `workspace.instruction.accepted` naming them.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError::Refused`] for a path that is not a recorded
+    /// folder, one not trusted, a file the host never read as an instruction
+    /// file, a digest not well formed, or one that is not the file's
+    /// content now.
+    pub fn accept_instructions(
+        &self,
+        by: PrincipalId,
+        dir: &Path,
+        path: Option<&str>,
+        digest: Option<&str>,
+    ) -> RuntimeResult<Vec<crate::instructions::Accepted>> {
+        let canonical = canonical_dir(dir)?;
+        let root = workspace_repo::find_root(&self.db.reader()?, &canonical)?.ok_or_else(|| {
+            RuntimeError::Refused(
+                "no session of this host has worked in that folder, so none of its instruction                  files was read"
+                    .to_owned(),
+            )
+        })?;
+        let digest = digest
+            .map(|d| {
+                d.parse::<oath_core::artifact::ContentDigest>()
+                    .map_err(|_| RuntimeError::Refused(format!("`{d}` is not a digest")))
+            })
+            .transpose()?;
+        crate::instructions::accept(
+            &self.db,
+            &self.writer,
+            self.clock.as_ref(),
+            by,
+            root.id,
+            path,
+            digest.as_ref(),
+        )
+    }
+
     /// Revoke a grant held with `by`'s authority. Its descendants stop
     /// authorizing at their next use, by the broker's chain check.
     ///

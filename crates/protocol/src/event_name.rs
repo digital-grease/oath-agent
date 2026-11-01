@@ -607,10 +607,13 @@ pub const WITHHELD: &[&str] = &[
     // client receives, so they are withheld and their state reaches a client
     // through the snapshot: the sign-ins a held call waits for and the
     // instruction files not accepted. An issuer and its scopes, and a folder's
-    // paths, are the host's.
+    // paths, are the host's. 's read of an instruction file found changed while
+    // an agent could have written it is withheld for the same reasons, its
+    // state the snapshot's unaccepted instruction files.
     "integration.signed_in",
     "integration.signed_out",
     "workspace.instruction.accepted",
+    "workspace.instruction.changed",
 ];
 
 /// The wire name for a durable event, or `None` if it has none.

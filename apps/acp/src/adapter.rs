@@ -412,6 +412,7 @@ impl Adapter {
                 );
                 session.seed(&snapshot.pending_approvals);
                 session.seed_sign_ins(&snapshot.pending_sign_ins);
+                session.seed_instructions(&snapshot.unaccepted_instructions);
             }
         }
         replayed
@@ -1061,6 +1062,110 @@ impl Adapter {
         for ask in sign_ins {
             self.present_sign_in(client, session_id, ask).await;
         }
+        let instructions = self
+            .state()
+            .sessions
+            .get_mut(&session_id)
+            .map(Session::unpresented_instructions)
+            .unwrap_or_default();
+        for ask in instructions {
+            self.present_instruction(client, session_id, ask).await;
+        }
+    }
+
+    /// Ask the editor whether to accept an instruction file of the session's
+    /// folder that an agent may have changed, as it is asked an approval,
+    /// against a tool call of its own. Accepting asks the host to accept it at
+    /// the digest the snapshot gave, which the host refuses if the file has
+    /// changed since.
+    async fn present_instruction(
+        self: &Arc<Self>,
+        client: &Arc<Client>,
+        session_id: SessionId,
+        ask: session::InstructionAsk,
+    ) {
+        self.update(session_id, session::instruction_call(&ask))
+            .await;
+        let (_request, answer) = self
+            .peer
+            .request(
+                "session/request_permission",
+                to_value(&RequestPermission {
+                    session_id: session_id.to_string(),
+                    tool_call: PermissionToolCall {
+                        tool_call_id: ask.tool_call_id(),
+                        title: format!("Accept {}?", ask.path),
+                        status: ToolCallStatus::Pending,
+                        content: vec![ToolCallContent::text(ask.text())],
+                    },
+                    options: translate::instruction_options(),
+                }),
+            )
+            .await;
+        let client = Arc::clone(client);
+        let me = Arc::clone(self);
+        tokio::spawn(async move {
+            let answered = answer.await.ok().and_then(Result::ok);
+            me.instruction_answered(&client, session_id, ask, answered)
+                .await;
+        });
+    }
+
+    /// The editor accepted an instruction file, left it for now, or
+    /// cancelled the request, which leaves it as not now.
+    async fn instruction_answered(
+        &self,
+        client: &Client,
+        session_id: SessionId,
+        ask: session::InstructionAsk,
+        answer: Option<Value>,
+    ) {
+        let chosen = answer
+            .and_then(|value| serde_json::from_value::<PermissionResponse>(value).ok())
+            .and_then(|response| match response.outcome {
+                crate::wire::PermissionOutcome::Selected { option_id } => {
+                    translate::instruction_answer(&option_id)
+                }
+                _ => None,
+            });
+        let (status, text) = match chosen {
+            Some(true) => match client
+                .call(Request::InstructionsAccept(
+                    oath_protocol::command::InstructionsAcceptParams {
+                        root: ask.folder.clone(),
+                        path: Some(ask.path.clone()),
+                        digest: Some(ask.digest.clone()),
+                    },
+                ))
+                .await
+            {
+                Ok(Response::InstructionsAccept(_)) => (
+                    ToolCallStatus::Completed,
+                    format!(
+                        "Accepted: {} is followed again from the agent's next turn.",
+                        ask.path
+                    ),
+                ),
+                Ok(_) => return,
+                Err(error) => (
+                    ToolCallStatus::Failed,
+                    format!("The acceptance was not taken: {error}"),
+                ),
+            },
+            _ => (
+                ToolCallStatus::Failed,
+                format!("{} stays unfollowed until you accept it.", ask.path),
+            ),
+        };
+        self.update(
+            session_id,
+            SessionUpdate::ToolCallUpdate(ToolCallUpdate {
+                tool_call_id: ask.tool_call_id(),
+                status: Some(status),
+                content: Some(vec![ToolCallContent::text(text)]),
+            }),
+        )
+        .await;
     }
 
     /// Ask the editor whether to start a waiting call's sign-in or decline
