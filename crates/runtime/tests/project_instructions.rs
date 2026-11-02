@@ -800,6 +800,17 @@ async fn this_repositorys_agents_md_directs_a_session_and_docs_agents_md_one_rea
         root.len(),
         oath_cognition::context::instructions::MAX_INSTRUCTION_FILE_BYTES
     );
+    // The file is held well under that bound, so do not reach it again.
+    // **Provisional**: 8 KiB of headroom below the 32 KiB bound.
+    const AGENTS_MD_HEADROOM_BOUND: usize = 24 * 1024;
+    assert!(
+        root.len() <= AGENTS_MD_HEADROOM_BOUND,
+        "this repository's AGENTS.md is {} bytes, past its {} byte bound: move the \
+         detail into the crate's `lib.rs` (`apps/cli`'s `main.rs`, `python/README.md`, \
+         `tests/README.md`) and leave a line pointing at it",
+        root.len(),
+        AGENTS_MD_HEADROOM_BOUND
+    );
     lab.write("AGENTS.md", &root);
     // The design suite is kept out of git, so a checkout may not have it.
     let docs = std::fs::read_to_string(repository.join("docs/AGENTS.md")).ok();

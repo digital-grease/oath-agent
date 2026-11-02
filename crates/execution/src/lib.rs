@@ -33,22 +33,27 @@
 //! * [`sandbox`] — the second enforcement plane: a spec derived from the grants held, and [`BubblewrapBackend`], which enforces
 //!   it or refuses to launch; every sandbox is launched through a fixed trampoline into a cgroup of its own, in a subtree
 //!   delegated to the host, with the spec's memory, task and CPU limits, and under the syscall filter its spec names, held in a
-//!   sealed memfd;
+//!   sealed memfd, and a dead host's sandboxes are ended at the next start ([`sandbox::orphans`]);
+//! * [`protected`] and [`reserved`]: the walks that bind a workspace's protected paths read-only and quarantine one a process
+//!   made, and the directories no sandbox's root may hold;
 //! * [`setting`] — policy settings, questions only policy answers, evaluated under the same merge and trust rule as capability
 //!   rules;
 //! * [`supervisor`] — the process supervisor, which registers every process
 //!   and its sandbox before launching it and records how it ended commits a call's [`DispatchMark`] as the last thing before
 //!   the spawn, so nothing leaves the host unmarked;
 //! * [`background`] — the long-running processes the supervisor holds for the
-//!   agent that started them, read from cursors and ended with their host;
+//!   agent that started them, read from cursors and ended with their host,
+//!   each end told to the runtime once it is recorded;
 //! * [`python`] — the managed Python runtime, provisioned by `uv`, and the host's end of a kernel: the protocol, framing and
 //!   client an executable skill's own environment and the runner its invocation speaks a display's assembly from its frames,
-//!   bounded and checked, since the kernel is untrusted. It knows nothing of sessions or events: what a kernel's or a skill's
-//!   host call may do is the caller's to decide and record;
+//!   bounded and checked, since the kernel is untrusted, and a folder's kernel environment, made by the same `uv` and found on
+//!   the host ([`python::kernel_env`]). It knows nothing of sessions or events: what a kernel's or a skill's host call may do
+//!   is the caller's to decide and record;
 //! * [`isolation`] — workspace roots and views, change sets, the all-or-nothing
-//!   publish journal and the recovery a host runs before it serves;
+//!   publish journal and the recovery a host runs before it serves, a change set's verification views, and publishing through
+//!   directory handles under a lock per target;
 //! * [`package`] — an extension's package, read through the same no-follow
-//!   directory handles, so a link in it is refused rather than followed;
+//!   directory handles, so a link in it is refused rather than followed, as a project's instruction file is too;
 //! * [`credential`] — the host's credential resolver, over the Secret Service
 //!   keyring and the environment, which the provider adapter and the MCP
 //!   gateway share;
@@ -61,18 +66,21 @@
 //! * [`oauth_session`]: a remote MCP server's session, one kind of that store, its record under `oauth/` and its tokens under
 //!   `mcp:<extension id>`;
 //! * [`taint`]: which requests are a tainted task's open-world sends, which the broker asks about under the built-in taint
-//!   rule, whatever a standing answer or a policy file's `ALLOW` says, and how a question names the taint.
+//!   rule, whatever a standing answer or a policy file's `ALLOW` says, answered once or for the task, and how a question names
+//!   the taint.
 //!
 //! # What is still deliberately absent
 //!
 //! Workspace views, change sets and publishing are built ([`isolation`]); a
 //! child's view is mounted into its sandbox, and a change set a verifier
 //! passed is published for a parent or a person. There is no presenter that puts an approval in front of a person; it is later
-//! work. The egress gateway is built ([`egress`]): a process's network goes through it alone, and a stand-in for a secret is
-//! swapped by it alone, over TLS it terminates for the stand-in's destinations. A local MCP server's or an executable skill's
-//! runner's launch holds what its declaration was granted the same way ([`capability::process::authorize_launch`],
-//! [`ProcessSupervisor::start_extension`]). Nothing is stubbed permissively: warns against "an unsandboxed shortcut", and a
-//! host that cannot build a sandbox, or the gateway or the authority a process needs, runs no process at all.
+//! work. The egress gateway is built ([`egress`]): a process's network goes through it alone, to its destinations and never to
+//! the addresses it refuses, reached from inside the sandbox by the forwarder's body, and a stand-in for a secret is swapped by
+//! it alone, over TLS it terminates for the stand-in's destinations, signed by the host's certificate authority. A local MCP
+//! server's or an executable skill's runner's launch holds what its declaration was granted the same way
+//! ([`capability::process::authorize_launch`], [`ProcessSupervisor::start_extension`]). Nothing is stubbed permissively: warns
+//! against "an unsandboxed shortcut", and a host that cannot build a sandbox, or the gateway or the authority a process needs,
+//! runs no process at all.
 
 #![forbid(unsafe_code)]
 

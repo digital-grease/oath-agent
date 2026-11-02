@@ -14,7 +14,10 @@
 //! the attach projection ([`snapshot`]). The rest are named and arrive with the
 //! milestones that create what they would govern. The daemon also mines the
 //! person's sessions on a schedule ([`MiningSchedule`]) and tells its clients
-//! when drafts wait.
+//! when drafts wait. A client attaches by the snapshot and replays what it
+//! missed from its cursor. The daemon serves a client's sign-in and decline, and
+//! resumes the turns a sign-in lets go on, whether it heard of the sign-in or
+//! found it by its poll.
 //!
 //! # Why this is a library with no binary
 //!

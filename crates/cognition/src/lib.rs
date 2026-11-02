@@ -41,13 +41,23 @@
 //! * [`context`] — the compiler v2: mandatory fragments priced at their
 //!   cheapest rendering, optional ones spent from a recorded cap, reasons that
 //!   name the class, the rank and the limit, and a stable-prefix fingerprint
-//!   over the fragments marked stable.
+//!   over the fragments marked stable; and the gist extractor every tool's output
+//!   goes through.
 //!
 //! # Scope
 //!
 //! * [`context`]: the baseline compiler an evaluation lab compiles with when
 //!   it switches the context compiler off: the task record and the recent tail,
 //!   each at its fullest rendering or not at all.
+//!
+//! # Scope
+//!
+//! * [`context`]: an image's place in the budgets and the route it asks for.
+//!
+//! # Scope
+//!
+//! * [`context`]: which instruction files apply to an agent's work and what
+//!   each is to the compiler.
 //!
 //! # What is deliberately absent
 //!

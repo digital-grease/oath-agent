@@ -20,9 +20,14 @@
 //!   given as the person, recording this adapter as the client that gave it.
 //! - The editor's MCP servers are offered to the host, which takes each
 //!   only once a person enables it.
+//! - An image display is shown in its tool call, and any other as a link.
+//! - A pending sign-in is asked of the editor, to start or decline, its
+//!   address given as a link; each MCP prompt is offered as an available
+//!   command and run as the person's.
 //!
 //! It never calls the editor's file or terminal methods: the agent keeps its
-//! own tools, under the host's one privilege system.
+//! own tools, under the host's one privilege system, and it has no more reach
+//! into the host than the shell has.
 //!
 //! # What it is not
 //!

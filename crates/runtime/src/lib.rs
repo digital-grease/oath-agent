@@ -25,15 +25,23 @@
 //! [`kernels`] holds each session's kernel: started at its first `python.execute`,
 //! restored from the session's latest save, saved after every execution and at
 //! shutdown, replaced when the workspace view its session's grants give changes or
-//! its folder's packages do, and recorded at each step. [`turn`] runs an execution
-//! in it, and journals each host call the code makes as an operation of its own,
-//! decided by the same capability a direct tool uses. [`python`] provisions the
-//! managed runtime. [`sdk`] is the host's side of the SDK: the closed table of
-//! `(service, method)` to the direct tool each method is, the one method with no
-//! tool, and the evidence authority an execution's result carries. What an execution
-//! displays is kept by `displays`: each representation a `DISPLAY` artifact, each
-//! display recorded as `kernel.display.produced` as it arrives, and a line per
-//! display in the execution's observation.
+//! its folder's packages do, and recorded at each step it restarts one when its
+//! person asks, clean or not, and a restore validates the handles a save names.
+//! [`turn`] runs an execution in it, and journals each host call the code makes as
+//! an operation of its own, decided by the same capability a direct tool uses.
+//! [`python`] provisions the managed runtime. [`sdk`] is the host's side of the SDK:
+//! the closed table of `(service, method)` to the direct tool each method is, the
+//! one method with no tool, a method's call on the model's path and its typed value,
+//! the bound on proposals from code and what a join from code read, and the evidence
+//! authority an execution's result carries; [`waits`] holds a call from code inside
+//! its execution for its person's answer, its children or a process. What an
+//! execution displays is kept by `displays`: each representation a `DISPLAY`
+//! artifact, each display recorded as `kernel.display.produced` as it arrives, and a
+//! line per display in the execution's observation. An image of the session that
+//! `artifact.view` reads is shown to the model once, beside its result, in the call
+//! after the view, and withheld where no route takes one ([`observation`]).
+//! [`kernel_environments`] records the packages a person adds for a folder, mounted
+//! into each of its kernels.
 //!
 //! # Native memory
 //!
@@ -56,7 +64,8 @@
 //! history that leaves the transcript tail, from records and never by a model.
 //! [`history_tools`] lets the agent page its own session's history back in under
 //! `history.read`, and [`inspect`] is what a person reads to learn why a context
-//! held what it did, and to list and read their memory.
+//! held what it did, and to list and read their memory: the reads behind
+//! `context.inspect`, `memory.inspect` and `agent.inspect`.
 //!
 //! # Child agents
 //!
@@ -67,12 +76,13 @@
 //! delegated over that view alone, and its task's completion makes the overlay into
 //! a change set, committed with it; a `verifier@1` checks one change set in an
 //! ephemeral copy of its target, and its pass reviews it, pinned to the revision it
-//! verified. [`grants`] stores the root's grants, which a child's derive from.
-//! [`session`] runs a child while its parent waits on `agents.join`, resumes a
-//! child's approval waits, cancels the tree, and ends as `LOST` at host start a
-//! child its host stopped running. [`situation`] narrows every input a compilation
-//! reads to the agent compiled for, and [`working_memory`] is each agent's own
-//! disposable notes, written by `memory.note`.
+//! verified, before it is published. [`session`] holds the host's model slots, which
+//! every agent's model calls share. [`grants`] stores the root's grants, which a
+//! child's derive from. [`session`] runs a child while its parent waits on
+//! `agents.join`, resumes a child's approval waits, cancels the tree, and ends as
+//! `LOST` at host start a child its host stopped running. [`situation`] narrows
+//! every input a compilation reads to the agent compiled for, and [`working_memory`]
+//! is each agent's own disposable notes, written by `memory.note`.
 //!
 //! The root agent meets the host's extensions. [`extensions`] keeps what the host
 //! found and takes part now: the catalog fragment, `integrations.search_tools`,
@@ -90,7 +100,8 @@
 //! curator's alike, a provider's key bound to its deployment in `credentials.toml`.
 //! The command line's flags remain a shorthand for one of each. [`leases`] records
 //! the lease that holds an agent's route for its task and the curator's for a pass,
-//! kept until a reason ends it.
+//! kept until a reason ends it. [`host_commands`] records a person's pin, and
+//! [`probe`] a probe's findings on its deployment.
 //!
 //! # Recovery
 //!
@@ -106,6 +117,16 @@
 //! continues the lost one; [`inspect`] lists the operations whose outcome is
 //! unknown, which only a person settles; and [`doctor`] is the host's half of `oath
 //! doctor`, what recovery and the sweep would do, foreseen without doing it.
+//! Recovery ends a stopped host's sandboxes and walks its processes' folders,
+//! removes a half-made kernel environment; [`grants`] holds an answer for the call
+//! it was given for.
+//!
+//! What a person does about authority is [`host_commands`]: an approval's
+//! answer, why policy decided, a workspace's trust and a grant's revocation;
+//! [`policy_files`] reads the policy files a person and a project write.
+//!
+//! A process holds grants and secret references of its own, which `exec` and
+//! `process.start` ask for it alone ([`tools`]).
 //!
 //! # Runtime plugins
 //!
@@ -118,15 +139,15 @@
 //! watermark over the ledger, at the visibility its grant allows before each batch,
 //! and sends what it renders to the destination `plugins.toml` names, at least once.
 //!
-//! For editors, [`roots`] holds the folders a host's sessions work in: the
-//! host's own, and each an editor opened a session on, each with its
-//! project's extensions and policy files read when this host first opens it.
-//! [`editor`] takes what an editor attaches to a prompt: a file inside the session's
-//! folder, checked as the agent's read, screened for credentials, stored and named
-//! by the message, and compiled as editor context below the person's instruction.
-//! [`extensions`] takes the MCP servers an editor offers for a session, met by that
-//! session alone once a person enables each at its digest, their headers held by the
-//! gateway and never recorded.
+//! For editors, [`roots`] holds the folders a host's sessions work in, none
+//! that is or holds the home or the host's directories: the host's own, and each an
+//! editor opened a session on, each with its project's extensions and policy files
+//! read when this host first opens it. [`editor`] takes what an editor attaches to a
+//! prompt: a file inside the session's folder, checked as the agent's read, screened
+//! for credentials, stored and named by the message, and compiled as editor context
+//! below the person's instruction. [`extensions`] takes the MCP servers an editor
+//! offers for a session, met by that session alone once a person enables each at its
+//! digest, their headers held by the gateway and never recorded.
 //!
 //! For remote agents, [`remote_agents`] reads a remote agent's card on a
 //! person's word and keeps it, and [`remote_tasks`] is
@@ -145,11 +166,11 @@
 //! conclude each phase once; regret reruns a routed run on each other eligible route
 //! within a ceiling; a judge decides a rubric in a store of its own; mining reads
 //! the person's sessions over metadata, and its eval agent drafts cases within a
-//! monthly budget; the proposer proposes one bounded change; and only a person's
-//! promotion writes what passed into their own files. [`profiles`] reads the
-//! profiles in effect from their layers and adopts a version, and [`harness`] reads
-//! `harness.toml`. [`budget`] decides each model call before it is made, so a turn's
-//! ceilings bound what it spends.
+//! monthly budget; an experiment's gates decide it; the proposer proposes one
+//! bounded change; and only a person's promotion writes what passed into their own
+//! files. [`profiles`] reads the profiles in effect from their layers and adopts a
+//! version, and [`harness`] reads `harness.toml`. [`budget`] decides each model call
+//! before it is made, so a turn's ceilings bound what it spends.
 //!
 //! # ChatGPT plans
 //!
@@ -164,8 +185,9 @@
 //! lock. [`accounts`] is a ChatGPT account's use of it, over OpenAI's profile of the
 //! shared OAuth client, and [`mcp_sign_in`] a remote MCP server's: discovery,
 //! registration, the request with its resource indicator, the session's token source
-//! the gateway sends its access token from, renewal, signing out, and the state
-//! `oath extension list` shows.
+//! the gateway sends its access token from, renewal, signing out, the scopes its
+//! server asked kept for the next sign-in, and the state `oath extension list`
+//! shows.
 //!
 //! A call whose server needs its person to sign in, or to consent to more,
 //! is held unsent: its operation stays `REQUESTED` and its turn waits durably,
@@ -191,6 +213,10 @@
 //! child at its admission, and to a fork at its cut. The broker then asks about each
 //! of the task's sends outward, under the built-in taint rule, whatever a standing
 //! answer or a policy file allows.
+//!
+//! [`instructions`] reads a turn's project instruction files where its work
+//! reaches, says whether each is followed, and records a person's
+//! acceptance (A).
 //!
 //! A child is handed what its delegation names: [`handed`] resolves its skills and
 //! tools against what takes part now, refusing a local server that mounts a

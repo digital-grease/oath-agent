@@ -28,6 +28,9 @@ image. `handles.py` holds the handles a saved namespace keeps by identity,
 `ArtifactRef`, `ProcessHandle`, `MemoryRef`, `AgentHandle`, `TaskRef` and
 `ChangeSetRef`, which the host validates before a restore.
 
+`runtime-sdk/` also holds the skill runner (`oath/skill_runner.py`), which an
+executable skill's invocation runs.
+
 `runtime-sdk/` also holds `oath.plugin`, the protocol a runtime plugin
 written in Python serves: a telemetry exporter subclasses `TelemetryExporter`,
 implements `export`, and calls `serve`. It runs on the plugin's own
@@ -36,9 +39,9 @@ what it renders.
 
 Nothing here is installed from this directory. The host embeds these sources
 in its binary and writes them out when it provisions the managed runtime with
-`uv`, beside a pinned CPython and the packages `kernel/requirements.lock`
-names, every one pinned and hashed. So the Python a kernel runs is the Python
-its host was built with.
+`uv` (and for an executable skill's environment), beside a pinned CPython and
+the packages `kernel/requirements.lock` names, every one pinned and hashed. So
+the Python a kernel runs is the Python its host was built with.
 
 The kernel's display publisher (`kernel/src/oath_kernel/display.py`) replaces
 IPython's, so `display()`, an object's rich representations and a final value's

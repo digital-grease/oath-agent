@@ -3,13 +3,19 @@
 //! # Ownership
 //!
 //! This crate owns SQLite, the event ledger, current-state repositories, the
-//! artifact catalog and store, and migrations, and the checks `oath doctor`
-//! makes of them ([`doctor`]). It depends on `oath-core` and nothing else in the
-//! workspace.
+//! artifact catalog and store, and migrations, and the store's half of `oath
+//! doctor` ([`doctor`]): its checks, which look and change nothing, and
+//! `--repair`'s rebuild of a derived index. It depends on `oath-core` and
+//! nothing else in the workspace.
 //!
 //! It also owns the evaluation store, `eval.db` ([`eval`]): another database
 //! beside `state.db`, with migrations of its own, holding no operational
-//! history.
+//! history, its held-out audit, and its forgetting of a deleted session.
+//!
+//! And it owns a session's lineage ([`lineage`]), the history a fork reads
+//! through its ancestors' cuts; a task's taint ([`repository::taint`]), once per
+//! kind and never cleared, and the taint a question was asked for; and what
+//! could have written a folder's instruction file ([`repository::instruction`]).
 //!
 //! # The shape of the thing
 //!
@@ -37,7 +43,8 @@
 //!
 //! It is also the only way to remove from it, once: a person's deletion of a
 //! session ([`EventWriter::delete_session`], [`deletion`]), which removes the
-//! session's history with every record naming it and leaves a tombstone.
+//! session's history with every record naming it and leaves a tombstone, in
+//! one transaction, the tombstone read by `oath doctor`.
 //!
 //! # Logical stores stay distinct
 //!

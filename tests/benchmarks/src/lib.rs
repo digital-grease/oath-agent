@@ -23,7 +23,9 @@
 //! evaluation store, `eval.db`, and to JSON ([`result`]).
 //!
 //! This crate is a workspace member beside the provider contract suite and
-//! never part of the installed binary; nothing depends on it.
+//! never part of the installed binary; it measures the host from outside,
+//! through its crates as a host's caller would, and nothing depends on it.
+//! Its binary is `oath-bench`.
 
 #![forbid(unsafe_code)]
 

@@ -40,7 +40,10 @@
 //!   directory, where its environment is built from;
 //! - [`mcp`]: the MCP client, over stdio and streamable HTTP, and an
 //!   integration's catalog, its tools, resources and prompts listed and
-//!   recorded, with the URIs a resource template names.
+//!   recorded, with the URIs a resource template names; a resource read and a
+//!   prompt got as a tool is called, and a remote server's `401` and `403` read
+//!   as the refusals they are, definite even to a call, its credential supplied
+//!   at each request and renewed once ([`mcp::auth`]).
 //!
 //! # What adds
 //!

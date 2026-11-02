@@ -51,6 +51,19 @@
 //! and its key read from the keyring or an environment variable by the host's
 //! resolver, and `--model-script` drives the deterministic scripted model
 //! instead, for development and tests.
+//!
+//! # What a person does at their terminal
+//!
+//! The account commands a person signs in and out with, a ChatGPT
+//! account's and a remote MCP server's, and the decline of a call waiting for
+//! one, through a daemon serving or the store. The note it prints when started
+//! in a folder no session may use. `oath python add`, `remove` and `packages`, a
+//! person's packages for a folder's kernels, run at their terminal alone. `oath
+//! session prompt --mcp-prompt`, a person's MCP prompt and its arguments, and
+//! `oath instructions accept`, a person's acceptance of an instruction file.
+//!
+//! `__egress-forwarder` is the hidden subcommand an egress forwarder runs as
+//! inside a sandbox (one installed executable).
 
 // A command-line program's output *is* stdout and stderr. The workspace lint
 // exists to keep library and daemon code from printing; here it would only

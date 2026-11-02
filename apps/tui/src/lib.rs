@@ -28,6 +28,12 @@
 //! interface: close the client, reopen it, and the session is where it was. The
 //! shell hands its cursor back on reattach, so the second run replays what the
 //! first one missed instead of starting blank.
+//!
+//! # What it shows
+//!
+//! A display printed as text. A pending sign-in started or declined with a
+//! command, its address printed and nothing opened; a person's MCP prompt
+//! invoked as `/mcp.<integration>.<prompt>` and listed by `:prompts`.
 
 #![forbid(unsafe_code)]
 

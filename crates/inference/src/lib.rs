@@ -48,10 +48,11 @@
 //! Recording them and building their adapters is the runtime's.
 //!
 //! Probing, health tracking, stickiness, and the fallback chain likewise
-//! arrive; quota waits, with credential pools. With them come [`openai`], the
-//! second live adapter, speaking OpenAI's Responses API, and [`compatible`], the
-//! third, for any server speaking the Chat Completions wire format and assuming
-//! nothing from its name.
+//! arrive: [`routing`]'s router, [`health`], the attempt chain in [`chain`] and
+//! its fallback steps in [`fallback`]; quota waits, with credential pools. With
+//! them come [`openai`], the second live adapter, speaking OpenAI's Responses
+//! API, and [`compatible`], the third, for any server speaking the Chat
+//! Completions wire format and assuming nothing from its name.
 //!
 //! # Streaming
 //!
@@ -71,12 +72,24 @@
 //! [`chatgpt`] holds OpenAI's Sign in with ChatGPT protocol: an authorization
 //! attempt under PKCE, its callback checked, the code exchanged, access renewed
 //! and revoked, an ID token checked against the issuer's published keys, and an
-//! account's models. Keeping an account is the host's, not this crate's.
+//! account's models: its registration, fixed endpoints and a plan's models.
+//! [`openai`] speaks the Responses API on a key or on a ChatGPT plan through a
+//! [`credential::TokenSource`]. Keeping an account is the host's, not this
+//! crate's.
 //!
 //! The protocol any authorization server speaks is [`oauth`], the
 //! provider-neutral OAuth client, and [`chatgpt`] is OpenAI's profile of it: a
-//! remote MCP server's sign-in uses the same client. Nothing in [`oauth`] is
-//! MCP's; this placement leaves open.
+//! remote MCP server's sign-in uses the same client. It is general over a
+//! server's endpoints, scopes, resource and callback path, and authenticates its
+//! client as the server asks. Its discovery finds a protected resource's
+//! authorization server, checks that server's metadata and registers a client,
+//! each fetch held to public addresses and the integration's own. Nothing in
+//! [`oauth`] is MCP's; this placement leaves open.
+//!
+//! # An image beside its result
+//!
+//! The [`contract`] carries an image's bytes beside the result that showed it,
+//! among the call's messages.
 
 #![forbid(unsafe_code)]
 

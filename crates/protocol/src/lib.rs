@@ -43,6 +43,11 @@
 //! leaves the host. The *server* half is `oath-daemon`, because serving requires the
 //! runtime this crate no edge to it. That split is deliberate: a frontend links the
 //! client and cannot reach canonical state at all.
+//!
+//! Added a session's pending sign-ins to its snapshot, with the methods that start
+//! and decline one; the instruction files held back, and their acceptance; and
+//! [`prompt_command`], how a person writes an MCP prompt's command, read alike by
+//! the shell and the editor adapter.
 
 #![forbid(unsafe_code)]
 

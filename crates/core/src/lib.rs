@@ -22,37 +22,34 @@
 //!
 //! # Milestone status
 //!
-//! Defined the types listed ("Initial Schema Priority"); later milestones added
-//! their own records beside them. Added native memory's records in [`memory`]:
-//! memories and their evidence and relations, proposals and curation decisions,
-//! scope questions, episodes and embedding spaces. Added a delegated task's
-//! contract ([`task::ContextSpec`], [`task::WorkspaceSpec`],
-//! [`task::RequestedCapability`]), stored budgets, a child's [`agent::AgentResult`]
-//! and its findings, and the working-memory item. Added
-//! [`operation::settle_at_start`] and the grant sweep's rule beside the records
-//! they judge, and [`mod@failpoint`], the named points the fault injection matrix
-//! kills the host at, compiled in only under the `fault-injection` feature. Added
-//! [`plugin`]: the interfaces a runtime plugin implements, its runs, and what a
-//! telemetry exporter may; and [`remote_agent`]: an agent another host runs, its
-//! card, and the states a task it was given reports. Added [`eval`]: what the
-//! evaluation store indexes cases, runs and comparisons by, and its held-out audit,
-//! [`harness`]: the typed policy a measured experiment may tune and a person
-//! promotes; and [`mining`]: what the daemon's mining queries find in the person's
-//! sessions, and the drafts made from it. Added [`egress`]: where a sandboxed
-//! process may connect, and what the egress gateway records of it, with the
-//! sandbox's cgroup limits, secret references and new mount sources in [`sandbox`],
-//! a process's limit reached and applied syscall filter in [`process`], and the
-//! `Network` and `Credential` scopes in [`capability`]. Added [`mod@image`]: which
-//! images a model may be shown by `artifact.view`, read from their bytes, and what
-//! one is estimated to cost in its context. Added its records beside the ones they
-//! extend: a task's taint and a delegation's handed skills and tools in [`task`], a
-//! folder's instruction file in [`workspace`], an integration's resources and
-//! prompts and a person's prompt invocation in [`extension`], the integration
-//! scope's item in [`capability`], and the `OAUTH_SESSION` credential source in
-//! [`inference`]. Moved address classes here, to [`address`], so the host's own
-//! fetches of an MCP server's metadata refuse what the egress gateway refuses.
-//! Added a contract term's origin, [`task::ContractConstraint`], and the person's
-//! own standing and role, `USER_CONSTRAINT`, in [`context`].
+//! Defined the types listed ("Initial Schema Priority"); later milestones added their own records beside
+//! them. Added native memory's records in [`memory`]: memories and their evidence and relations,
+//! proposals and curation decisions, scope questions, episodes and embedding spaces. Added a delegated
+//! task's contract ([`task::ContextSpec`], [`task::WorkspaceSpec`], [`task::RequestedCapability`]),
+//! stored budgets, a child's [`agent::AgentResult`] and its findings, and the working-memory item. Added
+//! pure rules over them, [`operation::settle_at_start`] and the grant sweep's rule, beside the records
+//! they judge, and [`mod@failpoint`], the named points the fault injection matrix kills the host at,
+//! compiled in only under the `fault-injection` feature. Added [`plugin`]: the interfaces a runtime
+//! plugin implements, its runs, and what a telemetry exporter may; and [`remote_agent`]: an agent
+//! another host runs, its card, and the states a task it was given reports. Added [`eval`], evaluation's
+//! vocabularies and records: what the evaluation store indexes cases, runs and comparisons by, and its
+//! held-out audit, [`harness`]: the typed policy a measured experiment may tune and a person promotes,
+//! its tables and their bounds; and [`mining`]: what the daemon's mining queries find in the person's
+//! sessions, and the drafts made from it. Added [`egress`]: where a sandboxed process may connect, and
+//! what the egress gateway records of it, with the sandbox's cgroup limits, secret references and new
+//! mount sources in [`sandbox`], a process's limit reached and applied syscall filter in [`process`],
+//! and the `Network` and `Credential` scopes in [`capability`]. Added [`mod@image`]: which images a
+//! model may be shown by `artifact.view`, read from their bytes, and what one is estimated to cost in
+//! its context; and [`kernel_environment`]: what a requirement a person adds for a folder's kernels may
+//! be, and how their list changes. Added its records beside the ones they extend: a task's taint and a
+//! delegation's handed skills and tools in [`task`], a folder's instruction file in [`workspace`], an
+//! integration's resources and prompts and a person's prompt invocation in [`extension`], the
+//! integration scope's item in [`capability`], and the `OAUTH_SESSION` credential source in
+//! [`inference`]; and in [`extension`] too, an integration's data class and whose marking taints or
+//! exempts, and what a local server's or a skill's launch declares it may reach and hold. Moved address
+//! classes here, to [`address`], so the host's own fetches of an MCP server's metadata refuse what the
+//! egress gateway refuses. Added a contract term's origin, [`task::ContractConstraint`], and the
+//! person's own standing and role, `USER_CONSTRAINT`, in [`context`].
 
 #![forbid(unsafe_code)]
 
