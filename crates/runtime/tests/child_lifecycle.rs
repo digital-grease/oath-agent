@@ -990,8 +990,16 @@ async fn a_child_waiting_for_an_answer_survives_its_host_and_resumes_when_answer
 /// child admitted and never run, and a host started over it, which lost the
 /// child. Returns the session and the lost child.
 async fn a_lost_child(lab: &Lab) -> (SessionId, oath_core::agent::AgentInstance) {
+    a_lost_child_under(lab, oath_runtime::InitialTask::new("understand add")).await
+}
+
+/// As [`a_lost_child`], its session's task `task`.
+async fn a_lost_child_under(
+    lab: &Lab,
+    task: oath_runtime::InitialTask,
+) -> (SessionId, oath_core::agent::AgentInstance) {
     let host = lab.host(&[explore(), read()]);
-    let session_id = host.create_session("understand add").await.unwrap();
+    let session_id = host.create_session_with(None, task).await.unwrap();
     let outcome = host
         .prompt(session_id, "find add", Cancellation::new())
         .await
@@ -1018,6 +1026,52 @@ fn answer_the_roots_question(lab: &Lab, session_id: SessionId) {
     lab.desk()
         .resolve(question.id, ApprovalResolution::AllowedOnce, LOCAL_USER)
         .unwrap();
+}
+
+// A restarted child's contract is the lost task's terms as they were, the
+// person's term carried with its origin, so it stands at the restarted child's
+// `USER_CONSTRAINT` as it stood at the lost one's.
+#[tokio::test]
+async fn a_restarted_childs_terms_keep_the_origins_the_lost_task_held() {
+    use oath_core::task::{ConstraintOrigin, ContractConstraint};
+    let lab = Lab::new();
+    let (session_id, lost) = a_lost_child_under(
+        &lab,
+        oath_runtime::InitialTask::new("understand add")
+            .with_constraints(vec!["never push on a Friday".to_owned()]),
+    )
+    .await;
+    answer_the_roots_question(&lab, session_id);
+    let restart = call(
+        "agents.restart",
+        serde_json::json!({ "agent_id": lost.id.to_string() }),
+    );
+    let host = lab.host(&[
+        restart,
+        answer("restarted it"),
+        answer("the restarted child gives up"),
+        answer("done"),
+        answer("done"),
+    ]);
+    host.resume(session_id, Cancellation::new()).await.unwrap();
+
+    let reader = lab.db.reader().unwrap();
+    let children = agent::list_children(&reader, lab.root(session_id)).unwrap();
+    let new = children.iter().find(|c| c.id != lost.id).unwrap();
+    let old_task = task::get(&reader, lost.task_id).unwrap().unwrap();
+    let new_task = task::get(&reader, new.task_id).unwrap().unwrap();
+    assert_eq!(
+        old_task.initial_constraints,
+        [ContractConstraint::new(
+            "never push on a Friday",
+            ConstraintOrigin::Person
+        )]
+    );
+    assert_eq!(new_task.initial_constraints, old_task.initial_constraints);
+    assert!(
+        oath_runtime::situation::user_constraints_fragment(&new_task, &[]).is_some(),
+        "the restarted child compiles the person's term at their standing"
+    );
 }
 
 // The design items 11 and 12: a parent restarts a child its host's death lost,

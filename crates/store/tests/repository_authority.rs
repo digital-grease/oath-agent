@@ -1190,6 +1190,120 @@ fn a_task_constraint_survives_a_storage_round_trip_and_needs_its_task() {
     ));
 }
 
+// A `USER_EXPLICIT` constraint stands at the person's own standing, so the
+// repository refuses one whose source is not a person's `approval.denied` on
+// its own task's stream: a grant, another task's denial, or an event the ledger
+// does not hold. A policy's refusal, `TOOL_DIRECT_OBSERVATION`, is recorded
+// from any source, as the broker records one.
+#[test]
+fn a_persons_refusal_is_recorded_only_from_the_persons_answer_on_its_own_task() {
+    use oath_core::authority::EvidenceAuthority;
+    use oath_core::task::{TaskConstraint, TaskConstraintKind, TaskConstraintStatus};
+    use oath_store::repository::constraint;
+
+    let h = Harness::new();
+    let b = h.bootstrap();
+    let record = |authority, source_event_id| TaskConstraint {
+        id: h.world.next_id(),
+        task_id: b.task_id,
+        kind: TaskConstraintKind::Prohibition,
+        content: "filesystem.write on the workspace was refused.".into(),
+        source_event_id,
+        authority,
+        status: TaskConstraintStatus::Active,
+        created_at: h.now(),
+        expires_at: None,
+    };
+    // `c`, committed with `answer` on `stream` as its source, named `id`.
+    let commit = |c: &TaskConstraint,
+                  stream: StreamRef,
+                  answer: DomainEvent,
+                  id: oath_core::ids::EventId| {
+        h.writer.commit(
+            NewEvent::builder(stream, h.now(), answer).id(id).build(),
+            vec![StateMutation::InsertTaskConstraint(Box::new(c.clone()))],
+        )
+    };
+    let denied = || {
+        DomainEvent::ApprovalDenied(ApprovalDenied {
+            approval_id: h.world.next_id(),
+            resolved_by: None,
+            resolved_via: None,
+        })
+    };
+    let granted = || {
+        DomainEvent::ApprovalGranted(ApprovalGranted {
+            approval_id: h.world.next_id(),
+            resolution: ApprovalResolution::AllowedOnce,
+            resolved_by: None,
+            resolved_via: None,
+        })
+    };
+    let refused = |result: Result<_, StoreError>| {
+        assert!(
+            matches!(
+                result,
+                Err(StoreError::Domain(
+                    oath_core::error::DomainError::Malformed { .. }
+                ))
+            ),
+            "{result:?}"
+        );
+    };
+
+    // A grant on its own task's stream.
+    let source: oath_core::ids::EventId = h.world.next_id();
+    refused(commit(
+        &record(EvidenceAuthority::UserExplicit, source),
+        StreamRef::task(b.task_id),
+        granted(),
+        source,
+    ));
+    // Another task's denial.
+    let source: oath_core::ids::EventId = h.world.next_id();
+    let other: TaskId = h.world.next_id();
+    refused(commit(
+        &record(EvidenceAuthority::UserExplicit, source),
+        StreamRef::task(other),
+        denied(),
+        source,
+    ));
+    // A source the ledger does not hold, beside a denial of its own task.
+    refused(commit(
+        &record(EvidenceAuthority::UserExplicit, h.world.next_id()),
+        StreamRef::task(b.task_id),
+        denied(),
+        h.world.next_id(),
+    ));
+    let reader = h.db.reader().unwrap();
+    assert!(
+        constraint::list_for_task(&reader, b.task_id)
+            .unwrap()
+            .is_empty(),
+        "nothing refused was recorded"
+    );
+    drop(reader);
+
+    // The person's answer on its own task's stream is recorded.
+    let source: oath_core::ids::EventId = h.world.next_id();
+    let persons = record(EvidenceAuthority::UserExplicit, source);
+    commit(&persons, StreamRef::task(b.task_id), denied(), source).unwrap();
+    // A policy's refusal, from whatever event the broker named.
+    let policys = record(EvidenceAuthority::ToolDirectObservation, h.world.next_id());
+    commit(
+        &policys,
+        StreamRef::task(b.task_id),
+        granted(),
+        h.world.next_id(),
+    )
+    .unwrap();
+    let reader = h.db.reader().unwrap();
+    assert_eq!(
+        constraint::list_for_task(&reader, b.task_id).unwrap(),
+        vec![persons, policys]
+    );
+}
+
 // ── Policy settings (migration 0009) ───────────────────────────
 
 fn a_setting_rule(h: &Harness) -> PolicyRule {

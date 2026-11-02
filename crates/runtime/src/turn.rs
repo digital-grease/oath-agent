@@ -1757,6 +1757,14 @@ impl TurnRunner<'_> {
             if let Some(constraints) = situation::constraints_fragment(&progress.constraints) {
                 observations.insert(0, constraints);
             }
+            // The person's constraints, the task's terms they gave and what
+            // they refused, at their own standing above the project's, in
+            // every call of the task.
+            if let Some(persons) =
+                situation::user_constraints_fragment(&progress.task, &progress.constraints)
+            {
+                observations.insert(0, persons);
+            }
             for notice in progress.notice.iter().rev() {
                 observations.insert(0, notice.clone());
             }

@@ -231,6 +231,17 @@
 //! own egress gateway, and stop a disabled integration's servers with their grants
 //! revoked; a child reaches a running one and never starts one.
 //!
+//! # A person's constraints
+//!
+//! The host sets each contract term's origin at the act that writes it, never from
+//! its words: a root's terms given at its creation, the person's; a child's at
+//! admission, its parent's with their origins and each inherited refusal's by who
+//! refused ([`agents`]); a restart's, the lost task's as they were; a fork's, its
+//! parent's and each refusal active at the cut by who refused ([`session`]).
+//! [`situation`] compiles the person's terms and refusals in every turn of the task,
+//! a root's and a child's, as one fragment at `USER_CONSTRAINT`, and leaves the rest
+//! in the contract and recorded-constraint fragments at `ACTIVE_TASK_STATE`.
+//!
 //! # The session lifecycle
 //!
 //! A person pauses a session, and it starts no model call: a turn finishes what it

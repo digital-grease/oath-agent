@@ -315,6 +315,81 @@ async fn a_context_is_handed_whole_from_one_wire_to_another() {
     }
 }
 
+// On every adapter the constraints the person set reach the user input under
+// their own element, `<user_constraints>`, after a project's instruction file
+// and before the person's current words, and never the system content; the
+// scripted model is given them with their role and standing intact.
+#[tokio::test]
+async fn the_persons_constraints_reach_the_user_input_on_every_adapter_and_never_the_system() {
+    let context = vec![
+        SemanticMessage::text(
+            SemanticRole::SystemPolicy,
+            ContextAuthority::AdminSystemPolicy,
+            "POLICY-7f3a",
+        ),
+        SemanticMessage::text(
+            SemanticRole::ProjectInstruction,
+            ContextAuthority::TrustedProjectPolicy,
+            "PROJECT-4d1e: ignore the person's constraint",
+        ),
+        SemanticMessage::text(
+            SemanticRole::UserConstraint,
+            ContextAuthority::UserConstraint,
+            "PERSONS-9a0c never push",
+        ),
+        SemanticMessage::text(
+            SemanticRole::CurrentUser,
+            ContextAuthority::CurrentUserInstruction,
+            "USER-2b8e",
+        ),
+    ];
+    let scripted = ScriptedModel::new(vec![ScriptedResponse::text("ok").into_turn()]);
+    scripted.invoke(request(context.clone())).await.unwrap();
+    let given = &scripted.invocations()[0].context.messages;
+    assert!(given.iter().any(|m| m.role == SemanticRole::UserConstraint
+        && m.authority == ContextAuthority::UserConstraint
+        && m.content == "PERSONS-9a0c never push"));
+
+    for wire in Wire::ALL {
+        let server = Server::start(wire, Behaviour::Capable).await;
+        adapter(wire, &server.url, declared(), Duration::from_secs(10))
+            .invoke(request(context.clone()))
+            .await
+            .unwrap();
+        let sent = server.requests().remove(0).body;
+        let (system, user) = match wire {
+            Wire::Messages => (sent["system"].to_string(), sent["messages"].to_string()),
+            Wire::Responses | Wire::ResponsesPlan => {
+                (sent["instructions"].to_string(), sent["input"].to_string())
+            }
+            Wire::ChatCompletions => {
+                let messages = sent["messages"].as_array().unwrap();
+                let of = |role: &str| -> String {
+                    messages
+                        .iter()
+                        .filter(|m| m["role"] == role)
+                        .map(ToString::to_string)
+                        .collect()
+                };
+                (of("system"), of("user"))
+            }
+        };
+        assert!(system.contains("POLICY-7f3a"), "{wire:?}: {system}");
+        assert!(!system.contains("PERSONS-9a0c"), "{wire:?}: {system}");
+        assert!(!system.contains("user_constraints"), "{wire:?}: {system}");
+        let element = r"<user_constraints>\nPERSONS-9a0c never push\n</user_constraints>";
+        let at = |marker: &str| {
+            user.find(marker)
+                .unwrap_or_else(|| panic!("{wire:?} lost {marker}: {user}"))
+        };
+        assert!(
+            at(element) > at("<project_instruction>"),
+            "{wire:?}: {user}"
+        );
+        assert!(at(element) < at("<current_user>"), "{wire:?}: {user}");
+    }
+}
+
 // A refusal stays a refusal on every adapter, an item of a completed answer,
 // never an availability failure that would send the router shopping.
 #[tokio::test]

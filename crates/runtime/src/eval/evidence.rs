@@ -232,8 +232,10 @@ impl Gathering<'_> {
     }
 
     /// Whether `manifest` kept in full the fragments rendering its task's
-    /// constraints: the contract, when the task was given some, and the
-    /// constraints found while working, when there were any by then.
+    /// constraints: the person's, when the task was given a term of theirs
+    /// or they had refused something by then; the contract, when the task was
+    /// given a term not theirs; and the constraints found while working, when a
+    /// policy had refused something by then.
     fn constraints_kept(&self, manifest: &ContextManifest) -> Result<Option<bool>, EvalError> {
         let connection = &self.store.database().reader()?;
         let Some(task_id) = manifest.task_id else {
@@ -242,22 +244,19 @@ impl Gathering<'_> {
         let Some(task) = task_repo::get(connection, task_id)? else {
             return Ok(None);
         };
-        let found = constraint_repo::list_for_task(connection, task_id)?
-            .iter()
-            .any(|c| c.created_at <= manifest.created_at);
-        let kept = |source: String| {
-            manifest
-                .selected_fragments
-                .iter()
-                .any(|f| f.source_ref == source && f.fidelity == Fidelity::Full)
-        };
-        let mut wanted = Vec::new();
-        if !task.initial_constraints.is_empty() {
-            wanted.push(kept(format!("task:{task_id}/contract")));
-        }
-        if found {
-            wanted.push(kept(format!("task:{task_id}/constraints")));
-        }
+        let found: Vec<_> = constraint_repo::list_for_task(connection, task_id)?
+            .into_iter()
+            .filter(|c| c.created_at <= manifest.created_at)
+            .collect();
+        let wanted: Vec<bool> = constraint_sources(&task, &found)
+            .into_iter()
+            .map(|source| {
+                manifest
+                    .selected_fragments
+                    .iter()
+                    .any(|f| f.source_ref == source && f.fidelity == Fidelity::Full)
+            })
+            .collect();
         Ok((!wanted.is_empty()).then(|| wanted.iter().all(|k| *k)))
     }
 
@@ -463,4 +462,102 @@ fn narrowest(scope: &MemoryScope) -> ScopeKind {
             ScopeKind::Session => 4,
         })
         .unwrap_or(ScopeKind::Global)
+}
+
+/// The fragments a compilation for `task` must keep in full for its
+/// constraints, by source, given the constraints `found` for it by then:
+/// the person's, when it was given a term of theirs or they refused
+/// something; the contract, when it was given any term; and the constraints
+/// found while working, when a policy refused something, a person's refusal
+/// being in their own fragment.
+fn constraint_sources(
+    task: &oath_core::task::Task,
+    found: &[oath_core::task::TaskConstraint],
+) -> Vec<String> {
+    let mut sources = Vec::new();
+    if task.initial_constraints.iter().any(|t| t.is_persons())
+        || found.iter().any(|c| c.is_persons())
+    {
+        sources.push(format!("task:{}/user_constraints", task.id));
+    }
+    if !task.initial_constraints.is_empty() {
+        sources.push(format!("task:{}/contract", task.id));
+    }
+    if found.iter().any(|c| !c.is_persons()) {
+        sources.push(format!("task:{}/constraints", task.id));
+    }
+    sources
+}
+
+#[cfg(test)]
+mod constraint_sources_tests {
+    use super::constraint_sources;
+    use oath_core::authority::EvidenceAuthority;
+    use oath_core::ids::{EventId, SessionId, TaskConstraintId, TaskId};
+    use oath_core::task::{
+        ConstraintOrigin, ContractConstraint, Task, TaskConstraint, TaskConstraintKind,
+        TaskConstraintStatus,
+    };
+    use oath_core::time::Timestamp;
+
+    fn task(terms: Vec<ContractConstraint>) -> Task {
+        Task {
+            forked_from_task_id: None,
+            continues_task_id: None,
+            capability_request: Vec::new(),
+            context_spec: Default::default(),
+            workspace_spec: Default::default(),
+            id: TaskId::generate(),
+            session_id: SessionId::generate(),
+            parent_task_id: None,
+            assigned_agent_id: None,
+            objective: "o".into(),
+            deliverable: None,
+            success_criteria: Vec::new(),
+            initial_constraints: terms,
+            budget_id: None,
+            result_schema: None,
+            contract_version: 1,
+            created_at: Timestamp::UNIX_EPOCH,
+            amended_at: None,
+        }
+    }
+
+    fn found(task: &Task, authority: EvidenceAuthority) -> TaskConstraint {
+        TaskConstraint {
+            id: TaskConstraintId::generate(),
+            task_id: task.id,
+            kind: TaskConstraintKind::Prohibition,
+            content: "refused".into(),
+            source_event_id: EventId::generate(),
+            authority,
+            status: TaskConstraintStatus::Active,
+            created_at: Timestamp::UNIX_EPOCH,
+            expires_at: None,
+        }
+    }
+
+    // Constraint preservation reads each constraint where it is compiled: the
+    // person's terms and refusals in their own fragment, a term not theirs in
+    // the contract, and a policy's refusal in the recorded-constraint fragment,
+    // so a person's refusal alone never asks for the policy's fragment.
+    #[test]
+    fn constraint_preservation_reads_each_constraint_where_it_is_compiled() {
+        let persons = task(vec![ContractConstraint::new("t", ConstraintOrigin::Person)]);
+        let sources = |t: &Task, f: &[TaskConstraint]| -> Vec<String> {
+            constraint_sources(t, f)
+                .into_iter()
+                .map(|s| s.rsplit('/').next().unwrap().to_owned())
+                .collect()
+        };
+        assert_eq!(sources(&persons, &[]), ["user_constraints", "contract"]);
+        let older = task(vec![ContractConstraint::unattributed("t")]);
+        assert_eq!(sources(&older, &[]), ["contract"]);
+        let none = task(Vec::new());
+        assert!(sources(&none, &[]).is_empty());
+        let refused = found(&none, EvidenceAuthority::UserExplicit);
+        assert_eq!(sources(&none, &[refused]), ["user_constraints"]);
+        let policys = found(&none, EvidenceAuthority::ToolDirectObservation);
+        assert_eq!(sources(&none, &[policys]), ["constraints"]);
+    }
 }

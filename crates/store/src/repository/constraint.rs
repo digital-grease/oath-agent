@@ -25,16 +25,50 @@ use crate::error::StoreResult;
 const TABLE: &str = "task_constraints";
 const ENTITY: &str = "task constraint";
 
+/// The event a person's refusal is answered by, as the ledger names it.
+const APPROVAL_DENIED: &str = "approval.denied";
+
 const COLUMNS: &str =
     "id, task_id, kind, content, source_event_id, authority, status, created_at, expires_at";
 
 /// Record a constraint.
 ///
+/// A constraint of authority `USER_EXPLICIT` is a person's refusal, which
+/// stands at the person's own standing: it is refused unless its source is an
+/// `approval.denied` already recorded on its own task's stream, the person's
+/// answer, which the approval desk appends in the same commit before the
+/// constraint it names. So no later writer can mint one from anything but a
+/// person's no.
+///
 /// # Errors
 ///
-/// Returns [`crate::StoreError::AlreadyExists`] if it is already recorded, and
-/// [`crate::StoreError::MissingReference`] if its task is not.
+/// Returns [`crate::StoreError::AlreadyExists`] if it is already recorded,
+/// [`crate::StoreError::MissingReference`] if its task is not, and
+/// [`crate::StoreError::Domain`] for a `USER_EXPLICIT` constraint whose
+/// source is not its task's person's answer.
 pub(crate) fn insert(tx: &Transaction<'_>, constraint: &TaskConstraint) -> StoreResult<()> {
+    if constraint.is_persons() {
+        // A stream's identity is its subject's, prefixed by its kind, so a
+        // stream named by the task's identity is the task's own.
+        let answered: bool = tx.query_row(
+            "SELECT EXISTS (SELECT 1 FROM events WHERE id = ?1 AND type = ?2 \
+             AND stream_id = ?3)",
+            params![
+                constraint.source_event_id.to_string(),
+                APPROVAL_DENIED,
+                constraint.task_id.to_string(),
+            ],
+            |row| row.get(0),
+        )?;
+        if !answered {
+            return Err(oath_core::error::DomainError::Malformed {
+                field: "task constraint source_event_id",
+                reason: "a USER_EXPLICIT constraint's source must be a person's approval.denied \
+                         on its own task's stream",
+            }
+            .into());
+        }
+    }
     let result = tx.execute(
         &format!(
             "INSERT INTO task_constraints ({COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)"

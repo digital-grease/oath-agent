@@ -353,10 +353,19 @@ pub fn contract_fragment(task: &Task) -> FragmentSource {
             text.push_str(&format!("  - {criterion}\n"));
         }
     }
-    if !task.initial_constraints.is_empty() {
+    // The terms the person did not set, a policy's refusal carried in and a
+    // term whose origin is not known: the person's stand in their own
+    // fragment, above the project's.
+    let agreed: Vec<&str> = task
+        .initial_constraints
+        .iter()
+        .filter(|term| !term.is_persons())
+        .map(|term| term.text.as_str())
+        .collect();
+    if !agreed.is_empty() {
         text.push_str("constraints agreed at assignment:\n");
-        for constraint in &task.initial_constraints {
-            text.push_str(&format!("  - {}\n", constraint.text));
+        for constraint in agreed {
+            text.push_str(&format!("  - {constraint}\n"));
         }
     }
     // The model is told the schema whichever route answers. A native route also
@@ -419,21 +428,25 @@ pub fn state_fragment(state: &TaskState) -> FragmentSource {
     )
 }
 
-/// The runtime constraints in force (P2), or nothing if none are.
+/// The runtime constraints in force that are not the person's (P2), or
+/// nothing if none are: a policy rule's refusals.
 ///
 /// The active runtime constraints must be rendered into compiled context and
 /// survive compaction intact, because a constraint that exists only in a
 /// summarized transcript has been lost. Rendered at the same priority as the
 /// task state, and never folded into the contract fragment: these were
-/// discovered while working, not agreed at assignment.
+/// discovered while working, not agreed at assignment. A person's refusal,
+/// `USER_EXPLICIT`, is in [`user_constraints_fragment`] instead, at their own
+/// standing.
 #[must_use]
 pub fn constraints_fragment(constraints: &[TaskConstraint]) -> Option<FragmentSource> {
-    let first = constraints.first()?;
+    let others: Vec<&TaskConstraint> = constraints.iter().filter(|c| !c.is_persons()).collect();
+    let first = others.first()?;
     let mut text = String::from(
         "constraints discovered while working (binding; do not pursue the same effect \
          by another route):\n",
     );
-    for constraint in constraints {
+    for constraint in &others {
         text.push_str(&format!("  - {}\n", constraint.content));
     }
     Some(FragmentSource::full(
@@ -444,6 +457,16 @@ pub fn constraints_fragment(constraints: &[TaskConstraint]) -> Option<FragmentSo
         format!("task:{}/constraints", first.task_id),
         text,
     ))
+}
+
+/// The constraints the person set for `task` (P2, `USER_CONSTRAINT`), or
+/// nothing if they set none: its contract's terms whose origin is the
+/// person's, and the person's refusals among `active`, its active recorded
+/// constraints. Compiled in every turn of the task, a root's and a child's,
+/// from the records, so it survives compaction and a change of route.
+#[must_use]
+pub fn user_constraints_fragment(task: &Task, active: &[TaskConstraint]) -> Option<FragmentSource> {
+    oath_cognition::context::user_constraints::fragment(task.id, &task.initial_constraints, active)
 }
 
 /// A bounded observation from a tool (P3).
@@ -600,7 +623,7 @@ mod tests {
             kind: TaskConstraintKind::Prohibition,
             content: "do not touch production".into(),
             source_event_id: oath_core::ids::EventId::generate(),
-            authority: EvidenceAuthority::UserExplicit,
+            authority: EvidenceAuthority::ToolDirectObservation,
             status: TaskConstraintStatus::Active,
             created_at: Timestamp::UNIX_EPOCH,
             expires_at: None,
@@ -615,6 +638,79 @@ mod tests {
                 .iter()
                 .any(|r| r.text.contains("do not touch production"))
         );
+    }
+
+    // The person's terms and refusals are compiled in their own fragment at
+    // `USER_CONSTRAINT` and nowhere else; the contract keeps the terms the
+    // person did not set and the recorded-constraint fragment a policy's
+    // refusals, both at `ACTIVE_TASK_STATE` as before; and a term written, with
+    // no origin, stays in the contract.
+    #[test]
+    fn the_persons_constraints_leave_the_contract_and_the_rest_stay_at_task_state() {
+        use oath_core::authority::EvidenceAuthority;
+        use oath_core::task::{
+            ConstraintOrigin, ContractConstraint, TaskConstraintKind, TaskConstraintStatus,
+        };
+        let mut t = task();
+        t.initial_constraints = vec![
+            ContractConstraint::new("PERSON-TERM", ConstraintOrigin::Person),
+            ContractConstraint::new("PERSON-CARRIED", ConstraintOrigin::PersonRefusal),
+            ContractConstraint::new("POLICY-CARRIED", ConstraintOrigin::PolicyRefusal),
+            ContractConstraint::unattributed("OLDER-TERM"),
+        ];
+        let recorded = |authority, content: &str| TaskConstraint {
+            id: oath_core::ids::TaskConstraintId::generate(),
+            task_id: t.id,
+            kind: TaskConstraintKind::Prohibition,
+            content: content.into(),
+            source_event_id: oath_core::ids::EventId::generate(),
+            authority,
+            status: TaskConstraintStatus::Active,
+            created_at: Timestamp::UNIX_EPOCH,
+            expires_at: None,
+        };
+        let active = [
+            recorded(EvidenceAuthority::UserExplicit, "PERSON-REFUSED"),
+            recorded(EvidenceAuthority::ToolDirectObservation, "POLICY-REFUSED"),
+        ];
+        let text = |f: &FragmentSource| f.renderings[0].text.clone();
+
+        let persons = user_constraints_fragment(&t, &active).expect("the person set some");
+        assert_eq!(persons.context_authority, ContextAuthority::UserConstraint);
+        assert_eq!(persons.semantic_role, SemanticRole::UserConstraint);
+        assert_eq!(
+            persons.source_ref,
+            format!("task:{}/user_constraints", t.id)
+        );
+        let contract = contract_fragment(&t);
+        assert_eq!(
+            contract.context_authority,
+            ContextAuthority::ActiveTaskState
+        );
+        let others = constraints_fragment(&active).expect("a policy's refusal");
+        assert_eq!(others.context_authority, ContextAuthority::ActiveTaskState);
+        for (words, home) in [
+            ("PERSON-TERM", &persons),
+            ("PERSON-CARRIED", &persons),
+            ("PERSON-REFUSED", &persons),
+            ("POLICY-CARRIED", &contract),
+            ("OLDER-TERM", &contract),
+            ("POLICY-REFUSED", &others),
+        ] {
+            for fragment in [&persons, &contract, &others] {
+                assert_eq!(
+                    text(fragment).contains(words),
+                    std::ptr::eq(fragment, home),
+                    "{words} in {}: {}",
+                    fragment.source_ref,
+                    text(fragment)
+                );
+            }
+        }
+        // None when the person set nothing, and the policy's alone have no
+        // fragment of the person's.
+        assert!(user_constraints_fragment(&task(), &active[1..]).is_none());
+        assert!(constraints_fragment(&active[..1]).is_none());
     }
 
     #[test]

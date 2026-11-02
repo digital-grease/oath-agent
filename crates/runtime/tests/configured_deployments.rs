@@ -1271,6 +1271,78 @@ async fn a_route_that_keeps_failing_falls_back_to_its_model_elsewhere() {
     assert_eq!(leases[1].deployment_id, second.id);
 }
 
+// The constraint the person set is compiled at their own standing, whole at P2,
+// in every call of a chain that changes route, on the deployment it fell back
+// to as on the one it began on.
+#[tokio::test]
+async fn a_persons_constraint_is_compiled_on_every_route_of_a_chain_that_falls_back() {
+    let lab = Lab::new();
+    first_and_second(
+        &lab,
+        &[
+            fail("OVERLOADED"),
+            fail("PROVIDER_INTERNAL"),
+            fail("TIMEOUT"),
+        ],
+        &[respond("from the second")],
+    );
+    let rt = lab.runtime();
+    let session = rt
+        .create_session_with(
+            None,
+            oath_runtime::InitialTask::new("work")
+                .with_constraints(vec!["never push on a Friday".to_owned()]),
+        )
+        .await
+        .unwrap();
+    let outcome = rt
+        .prompt(session, "hello", Cancellation::new())
+        .await
+        .unwrap();
+    assert_eq!(
+        outcome.assistant_message.as_deref(),
+        Some("from the second"),
+        "{:?}",
+        outcome.failure
+    );
+    let reader = lab.db.reader().unwrap();
+    let manifests: Vec<_> = lab
+        .events()
+        .iter()
+        .filter_map(|e| match &e.payload {
+            DomainEvent::ContextCompiled(c) => Some(c.context_manifest_id),
+            _ => None,
+        })
+        .map(|id| inference::get_manifest(&reader, id).unwrap().unwrap())
+        .collect();
+    let routes: std::collections::BTreeSet<_> = manifests
+        .iter()
+        .map(|m| {
+            inference::get_route(&reader, m.route_decision_id)
+                .unwrap()
+                .unwrap()
+                .selected_deployment_id
+        })
+        .collect();
+    assert_eq!(routes.len(), 2, "compiled on both deployments");
+    for manifest in &manifests {
+        let persons = manifest
+            .selected_fragments
+            .iter()
+            .find(|f| f.source_ref.ends_with("/user_constraints"))
+            .expect("the person's constraint on every route");
+        assert_eq!(
+            persons.context_authority,
+            oath_core::context::ContextAuthority::UserConstraint
+        );
+        assert_eq!(persons.fidelity, oath_core::context::Fidelity::Full);
+        assert_eq!(
+            persons.priority,
+            Some(oath_core::context::ContextPriority::Anchors)
+        );
+    }
+}
+
 // A refusal returned as an error is the model's answer: the turn ends refused,
 // the invocation completed with a refusal, and no other route is asked.
 #[tokio::test]

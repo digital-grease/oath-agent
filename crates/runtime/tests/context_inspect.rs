@@ -563,3 +563,57 @@ async fn a_listing_holds_a_memory_bound_to_no_one_and_each_filter_keeps_its_own(
         "and shown"
     );
 }
+
+// `context.inspect` shows the person's constraints as the fragment they were
+// compiled into, its standing and role `USER_CONSTRAINT`, as the wire spells
+// it, and the demand it was planned from requires the role.
+#[tokio::test]
+async fn a_context_shows_the_persons_constraints_at_their_own_standing() {
+    let lab = Lab::new(1);
+    let session = lab
+        .runtime
+        .create_session_with(
+            None,
+            oath_runtime::InitialTask::new("plan deploys")
+                .with_constraints(vec!["never deploy on a Friday".to_owned()]),
+        )
+        .await
+        .unwrap();
+    lab.runtime
+        .prompt(session, "when do deploys go out?", Cancellation::new())
+        .await
+        .unwrap();
+
+    let explained = lab.explain(session, ManifestChoice::Latest).unwrap();
+    let persons = explained
+        .manifest
+        .selected_fragments
+        .iter()
+        .find(|f| f.source_ref.ends_with("/user_constraints"))
+        .expect("the person's constraints were compiled");
+    assert_eq!(
+        persons.context_authority,
+        oath_core::context::ContextAuthority::UserConstraint
+    );
+    assert_eq!(
+        persons.semantic_role,
+        oath_core::context::SemanticRole::UserConstraint
+    );
+    // As the wire spells it: `ContextStanding` is the domain's spelling
+    // (`oath-protocol`'s `each_standing_and_role_crosses_the_wire_as_the_domain_spells_it`).
+    assert_eq!(
+        serde_json::to_value(persons.context_authority).unwrap(),
+        "USER_CONSTRAINT"
+    );
+    let demand = oath_store::repository::inference::get_demand(
+        &lab.db.reader().unwrap(),
+        explained.manifest.context_demand_id,
+    )
+    .unwrap()
+    .unwrap();
+    assert!(
+        demand
+            .mandatory_semantic_roles
+            .contains(&oath_core::context::SemanticRole::UserConstraint)
+    );
+}

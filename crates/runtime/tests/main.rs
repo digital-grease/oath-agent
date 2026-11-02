@@ -81,5 +81,6 @@ mod session_waits;
 mod skill_invocations;
 mod startup_recovery;
 mod structured_output;
+mod user_constraints;
 mod working_memory;
 mod write_isolated_children;

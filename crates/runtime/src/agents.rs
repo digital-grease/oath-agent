@@ -34,8 +34,7 @@ use oath_core::event::{
 use oath_core::ids::{AgentId, ArtifactId, TaskConstraintId, TaskId};
 use oath_core::inference::InferenceRequirements;
 use oath_core::task::{
-    ContextSpec, ContractConstraint, RequestedCapability, Task, TaskConstraintKind, TaskState,
-    WorkspaceSpec,
+    ContextSpec, RequestedCapability, Task, TaskConstraintKind, TaskState, WorkspaceSpec,
 };
 use oath_core::time::Clock;
 use oath_core::workspace::WorkspaceMode;
@@ -945,7 +944,10 @@ impl AgentHost {
             let refusal = constraint.kind == TaskConstraintKind::Prohibition;
             if active.contains(&constraint.id) && (named || refusal) {
                 inherited_ids.push(constraint.id);
-                inherited_words.push(ContractConstraint::unattributed(constraint.content.clone()));
+                // Its words with where they came from: a person's refusal
+                // keeps the person's standing in the child, a policy's does
+                // not.
+                inherited_words.push(constraint.carried());
             }
         }
         for named in &request.constraints {
@@ -3154,10 +3156,18 @@ pub fn render_contract(task: &Task) -> String {
             text.push_str(&format!("  - {criterion}\n"));
         }
     }
-    if !task.initial_constraints.is_empty() {
+    // The terms the person did not set: the person's stand in their own
+    // fragment, at their own standing and not the parent model's.
+    let binding: Vec<&str> = task
+        .initial_constraints
+        .iter()
+        .filter(|term| !term.is_persons())
+        .map(|term| term.text.as_str())
+        .collect();
+    if !binding.is_empty() {
         text.push_str("constraints that bind you:\n");
-        for constraint in &task.initial_constraints {
-            text.push_str(&format!("  - {}\n", constraint.text));
+        for constraint in binding {
+            text.push_str(&format!("  - {constraint}\n"));
         }
     }
     if !task.context_spec.files.is_empty() {

@@ -908,10 +908,10 @@ fn a_refused_operation_never_starts_and_its_denial_names_it() {
 }
 
 #[test]
-fn a_session_can_start_with_an_initial_task_whose_constraints_reach_its_contract() {
+fn a_session_can_start_with_an_initial_task_whose_constraints_are_the_persons() {
     // 02: the terms agreed at assignment are part of the task contract, fixed
-    // before the first turn, and rendered with it. Not on the session, and not
-    // runtime `TaskConstraint` records.
+    // before the first turn, and rendered at the person's standing. Not on the
+    // session, and not runtime `TaskConstraint` records.
     let h = Harness::with(&script(&[text("noted")]));
     let session = runtime()
         .block_on(
@@ -926,13 +926,29 @@ fn a_session_can_start_with_an_initial_task_whose_constraints_reach_its_contract
     let task = records.task.expect("the session has its initial task");
     assert_eq!(task.constraint_words(), ["do not touch the tests"]);
     assert_eq!(records.session.current_task_id, Some(task.id));
-    let fragment = oath_runtime::situation::contract_fragment(&task);
+    // The person's term, at their own standing above the project's, and not
+    // repeated in the contract at the task's.
+    assert_eq!(
+        task.initial_constraints[0].origin,
+        Some(oath_core::task::ConstraintOrigin::Person)
+    );
+    let fragment = oath_runtime::situation::user_constraints_fragment(&task, &[])
+        .expect("the person set a term");
+    assert_eq!(
+        fragment.context_authority,
+        oath_core::context::ContextAuthority::UserConstraint
+    );
     assert!(
         fragment
             .renderings
             .iter()
             .any(|r| r.text.contains("do not touch the tests")),
-        "the contract the model is given carries the term"
+        "the model is given the person's term"
+    );
+    assert!(
+        !oath_runtime::situation::contract_fragment(&task).renderings[0]
+            .text
+            .contains("do not touch the tests")
     );
     let reader = h.db.reader().unwrap();
     assert!(

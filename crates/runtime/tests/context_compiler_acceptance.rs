@@ -393,8 +393,11 @@ async fn task_constraints_survive_compaction() {
     let state = session_repo::get(&reader, session).unwrap().unwrap();
     let task_id = state.current_task_id.unwrap();
     let task = task_repo::get(&reader, task_id).unwrap().unwrap();
+    // The person's term, in their own fragment, compiled at P2 whole as the
+    // contract is.
     assert!(
-        oath_runtime::situation::contract_fragment(&task)
+        oath_runtime::situation::user_constraints_fragment(&task, &[])
+            .unwrap()
             .renderings
             .iter()
             .find(|r| r.fidelity == Fidelity::Full)
@@ -402,6 +405,13 @@ async fn task_constraints_survive_compaction() {
             .text
             .contains("never push on a Friday")
     );
+    let persons = compacting
+        .selected_fragments
+        .iter()
+        .find(|f| f.source_ref.ends_with("/user_constraints"))
+        .expect("the person's constraint");
+    assert_eq!(persons.priority, Some(ContextPriority::Anchors));
+    assert_eq!(persons.fidelity, Fidelity::Full);
     let discovered = constraint_repo::list_for_task(&reader, task_id).unwrap();
     let rendered = oath_runtime::situation::constraints_fragment(&discovered).unwrap();
     assert_eq!(

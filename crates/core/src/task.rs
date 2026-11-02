@@ -770,6 +770,37 @@ pub struct TaskConstraint {
     pub expires_at: Option<Timestamp>,
 }
 
+impl TaskConstraint {
+    /// Whether it is a refusal the person gave when asked: authority
+    /// `USER_EXPLICIT`, which the approval desk records for a person's no
+    /// alone and the repository refuses for any source but a person's
+    /// `approval.denied` of the same task. Every other recorded constraint, a
+    /// policy rule's refusal among them, is not.
+    #[must_use]
+    pub fn is_persons(&self) -> bool {
+        self.authority == EvidenceAuthority::UserExplicit
+    }
+
+    /// The origin its words carry when the host copies them into another
+    /// contract, a child's at admission or a fork's at its cut: a person's
+    /// refusal's, `PERSON_REFUSAL`; any other's, `POLICY_REFUSAL`, as migration
+    /// 0040 attributes a stored copy.
+    #[must_use]
+    pub fn carried_origin(&self) -> ConstraintOrigin {
+        if self.is_persons() {
+            ConstraintOrigin::PersonRefusal
+        } else {
+            ConstraintOrigin::PolicyRefusal
+        }
+    }
+
+    /// Its words as a term of another contract, with the origin they carry.
+    #[must_use]
+    pub fn carried(&self) -> ContractConstraint {
+        ContractConstraint::new(self.content.clone(), self.carried_origin())
+    }
+}
+
 /// Lifecycle of one plan step.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
@@ -1144,6 +1175,52 @@ mod tests {
             serde_json::to_value(ConstraintOrigin::PersonRefusal).unwrap(),
             "PERSON_REFUSAL"
         );
+    }
+
+    // A person's refusal's words carried into another contract keep the
+    // person's standing as `PERSON_REFUSAL`; a policy rule's refusal's, and any
+    // recorded constraint's not the person's, are `POLICY_REFUSAL`, whatever
+    // their words say.
+    #[test]
+    fn a_carried_refusal_keeps_the_persons_standing_only_when_the_person_gave_it() {
+        let refusal = |authority| TaskConstraint {
+            id: TaskConstraintId::generate(),
+            task_id: TaskId::generate(),
+            kind: TaskConstraintKind::Prohibition,
+            content: "the person said no".into(),
+            source_event_id: EventId::generate(),
+            authority,
+            status: TaskConstraintStatus::Active,
+            created_at: Timestamp::UNIX_EPOCH,
+            expires_at: None,
+        };
+        let persons = refusal(EvidenceAuthority::UserExplicit);
+        assert!(persons.is_persons());
+        assert_eq!(
+            persons.carried(),
+            ContractConstraint::new("the person said no", ConstraintOrigin::PersonRefusal)
+        );
+        assert_eq!(
+            persons.carried().standing(),
+            ContextAuthority::UserConstraint
+        );
+        for authority in [
+            EvidenceAuthority::ToolDirectObservation,
+            EvidenceAuthority::UserConfirmed,
+            EvidenceAuthority::AgentInference,
+        ] {
+            let other = refusal(authority);
+            assert!(!other.is_persons(), "{authority:?}");
+            assert_eq!(
+                other.carried().origin,
+                Some(ConstraintOrigin::PolicyRefusal),
+                "{authority:?}"
+            );
+            assert_eq!(
+                other.carried().standing(),
+                ContextAuthority::ActiveTaskState
+            );
+        }
     }
 
     // `Task::is_contract_change` compares the words and the origins, so moving

@@ -167,12 +167,15 @@ impl InProcessSessionRuntime {
         // The constraints binding the task at the cut, each the parent
         // task's record: a fork's task is another, whose records hold none,
         // so their words are carried into its contract as agreed terms, as a
-        // child's inherited constraints are.
-        let carried: Vec<String> = constraint_repo::list_for_task(&reader, parent_task.id)?
-            .into_iter()
-            .filter(|constraint| cut_state.active_constraint_ids.contains(&constraint.id))
-            .map(|constraint| constraint.content)
-            .collect();
+        // child's inherited constraints are. Each with where it came from: a
+        // person's refusal keeps the person's standing in the fork, a policy's
+        // does not.
+        let carried: Vec<ContractConstraint> =
+            constraint_repo::list_for_task(&reader, parent_task.id)?
+                .into_iter()
+                .filter(|constraint| cut_state.active_constraint_ids.contains(&constraint.id))
+                .map(|constraint| constraint.carried())
+                .collect();
         drop(reader);
 
         // The folder the parent works in, as it is now, opened in this process
@@ -228,9 +231,12 @@ impl InProcessSessionRuntime {
             created_at: now,
         };
         let mut initial_constraints = parent_task.initial_constraints.clone();
-        for words in carried {
-            if !initial_constraints.iter().any(|term| term.text == words) {
-                initial_constraints.push(ContractConstraint::unattributed(words));
+        for term in carried {
+            if !initial_constraints
+                .iter()
+                .any(|kept| kept.text == term.text)
+            {
+                initial_constraints.push(term);
             }
         }
         // The parent's contract with a new identity, as agreed now: a new

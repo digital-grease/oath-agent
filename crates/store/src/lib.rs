@@ -16,6 +16,9 @@
 //! through its ancestors' cuts; a task's taint ([`repository::taint`]), once per
 //! kind and never cleared, and the taint a question was asked for; and what
 //! could have written a folder's instruction file ([`repository::instruction`]).
+//! Its constraint repository ([`repository::constraint`]) records a
+//! `USER_EXPLICIT` constraint, a person's refusal, only from a person's
+//! `approval.denied` on its own task's stream.
 //!
 //! # The shape of the thing
 //!

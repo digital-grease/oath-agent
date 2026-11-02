@@ -112,7 +112,11 @@ fn a_trusted_file_is_a_full_p2_anchor_that_grants_nothing_and_gives_way_to_the_p
         let text = &fragment.renderings[0].text;
         assert!(text.contains("grants nothing"), "{text}");
         assert!(text.contains("gives way to the person"), "{text}");
-        assert!(text.contains("theirs wins"), "{text}");
+        // The sentence states the order, which the standings carry.
+        assert!(
+            text.contains("their instructions and the constraints they set stand above it"),
+            "{text}"
+        );
     }
     assert_eq!(fragments[0].source_ref, "instruction:AGENTS.md");
     assert!(

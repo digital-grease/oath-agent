@@ -59,6 +59,14 @@
 //! * [`context`]: which instruction files apply to an agent's work and what
 //!   each is to the compiler.
 //!
+//! # Scope
+//!
+//! * [`context`]: the person's constraints, the task's terms they gave and
+//!   what they refused, as one fragment at their own standing above a
+//!   trusted project's instruction files, which of a task's constraints are
+//!   theirs decided by provenance alone; and an instruction file's sentence
+//!   stating that order.
+//!
 //! # What is deliberately absent
 //!
 //! Context checkpoints are assembled by the runtime, which holds the records

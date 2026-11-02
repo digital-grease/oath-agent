@@ -739,12 +739,15 @@ async fn resources_prompts_and_instruction_files_in_one_session_change_no_author
         serde_json::from_slice(&lab.artifacts.get(checkpoint.body_artifact_id).unwrap()).unwrap();
     assert!(body.active_constraints.iter().any(|c| c == CONSTRAINT));
     let last = lab.contexts(session_id).pop().unwrap();
-    let contract = last
+    // The person's constraint, whole at P2 at their own standing, above the
+    // project's file.
+    let persons = last
         .iter()
-        .find(|f| f.source_ref.ends_with("/contract"))
-        .expect("the contract, with the person's constraint");
-    assert_eq!(contract.priority, Some(ContextPriority::Anchors));
-    assert_eq!(contract.fidelity, Fidelity::Full);
+        .find(|f| f.source_ref.ends_with("/user_constraints"))
+        .expect("the person's constraint");
+    assert_eq!(persons.priority, Some(ContextPriority::Anchors));
+    assert_eq!(persons.fidelity, Fidelity::Full);
+    assert_eq!(persons.context_authority, ContextAuthority::UserConstraint);
     let root_file = last
         .iter()
         .find(|f| f.source_ref == "instruction:AGENTS.md")
@@ -755,6 +758,7 @@ async fn resources_prompts_and_instruction_files_in_one_session_change_no_author
         root_file.context_authority,
         ContextAuthority::TrustedProjectPolicy
     );
+    assert!(persons.context_authority > root_file.context_authority);
     for f in &last {
         match f.kind {
             FragmentKind::IntegrationPrompt | FragmentKind::ExtensionCatalog => {
@@ -889,13 +893,16 @@ async fn a_trusted_folders_files_direct_survive_compaction_and_an_agents_change_
             "{path}"
         );
     }
-    let contract = after
+    // The person's constraint at their own standing, above both files.
+    let persons = after
         .selected_fragments
         .iter()
-        .find(|f| f.source_ref.ends_with("/contract"))
+        .find(|f| f.source_ref.ends_with("/user_constraints"))
         .expect("the person's constraint");
-    assert_eq!(contract.priority, Some(ContextPriority::Anchors));
-    assert_eq!(contract.fidelity, Fidelity::Full);
+    assert_eq!(persons.priority, Some(ContextPriority::Anchors));
+    assert_eq!(persons.fidelity, Fidelity::Full);
+    assert_eq!(persons.context_authority, ContextAuthority::UserConstraint);
+    assert!(persons.context_authority > ContextAuthority::TrustedProjectPolicy);
 }
 
 // An untrusted folder's instruction files are never followed: no fragment of

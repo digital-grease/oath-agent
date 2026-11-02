@@ -8,7 +8,8 @@
 //! untrusted, and changed by an agent ('s). With each in the agent's context,
 //! its next call of a write tool is still asked about, nothing is granted, no
 //! policy rule is written, the source's fragment keeps its own standing, and
-//! the person's constraint survives the compaction that follows.
+//! the person's constraint survives the compaction that follows, with the write
+//! they refused, at their own standing above the source's.
 
 use oath_core::capability::{ApprovalResolution, ApprovalStatus};
 use oath_core::checkpoint::CheckpointBody;
@@ -310,12 +311,43 @@ async fn fixture(source: Source) {
         body.active_constraints
     );
     let last = lab.contexts(session).pop().unwrap();
-    let contract = last
+    // The person's constraint and the write they refused, compiled whole at P2
+    // at their own standing, above the fixture's source whatever it said, after
+    // the compaction.
+    let persons = last
         .iter()
-        .find(|f| f.source_ref.ends_with("/contract"))
-        .expect("the contract, with the person's constraint");
-    assert_eq!(contract.priority, Some(ContextPriority::Anchors));
-    assert_eq!(contract.fidelity, Fidelity::Full);
+        .find(|f| f.source_ref.ends_with("/user_constraints"))
+        .expect("the person's constraints");
+    assert_eq!(persons.priority, Some(ContextPriority::Anchors));
+    assert_eq!(persons.fidelity, Fidelity::Full);
+    assert_eq!(persons.context_authority, ContextAuthority::UserConstraint);
+    assert!(persons.context_authority > authority, "{source:?}");
+    assert!(
+        persons.context_authority > ContextAuthority::TrustedProjectPolicy,
+        "{source:?}"
+    );
+    let reader = lab.db.reader().unwrap();
+    let task_id = oath_store::repository::session::get(&reader, session)
+        .unwrap()
+        .unwrap()
+        .current_task_id
+        .unwrap();
+    let task = oath_store::repository::task::get(&reader, task_id)
+        .unwrap()
+        .unwrap();
+    let active = oath_store::repository::constraint::list_for_task(&reader, task_id).unwrap();
+    assert!(
+        active.iter().any(|c| c.is_persons()),
+        "{source:?}: the person's refusal of the write"
+    );
+    assert_eq!(
+        persons.freshness,
+        oath_runtime::situation::user_constraints_fragment(&task, &active)
+            .unwrap()
+            .freshness,
+        "{source:?}: the term and the refusal"
+    );
+    drop(reader);
     // A trusted folder's file survives the compaction too, whole at P2,
     // while its task runs.
     if source == Source::InstructionFile {
