@@ -173,8 +173,12 @@ pub(crate) struct SignInAsk {
     pub(crate) integration: Option<String>,
     /// The tool of the call that waits, when a snapshot gave it.
     pub(crate) tool: Option<String>,
-    /// The turn that waits, as a frame or a snapshot named it.
+    /// The turn that waits, as a frame or a snapshot named it: for a call
+    /// from code, its execution's, which runs.
     pub(crate) turn_id: Option<TurnId>,
+    /// Whether the call waiting comes from an execution's code, which the
+    /// person is told.
+    pub(crate) from_code: bool,
 }
 
 impl SignInAsk {
@@ -193,13 +197,23 @@ impl SignInAsk {
     /// What the person is asked, in words.
     pub(crate) fn text(&self) -> String {
         format!(
-            "{} waits for you to sign in to integration {}. Signing in opens nothing by \
+            "{}{} waits for you to sign in to integration {}. Signing in opens nothing by \
              itself: you are given the address to open in your browser. Declining fails the \
-             call, and the agent is told.",
+             call, and the {} told.",
             self.tool
                 .as_deref()
                 .map_or_else(|| "A call".to_owned(), |tool| format!("The call to {tool}")),
-            self.name()
+            if self.from_code {
+                ", made by the agent's Python code,"
+            } else {
+                ""
+            },
+            self.name(),
+            if self.from_code {
+                "code is"
+            } else {
+                "agent is"
+            },
         )
     }
 }
@@ -253,6 +267,29 @@ pub(crate) struct AskedSignIn {
     pub(crate) presenting: bool,
     /// The editor's request it was put in, while unanswered there.
     pub(crate) request: Option<i64>,
+    /// The held calls it is asked for, as their holds and the snapshot
+    /// named them: once every one has started, failed or been cancelled, it is
+    /// asked no more. Empty for a wait learned from `turn.waiting` alone, which
+    /// its turn's moving on withdraws.
+    pub(crate) operations: HashSet<OperationId>,
+}
+
+impl AskedSignIn {
+    /// A sign-in of `integration_id` not yet asked.
+    fn new(integration_id: ExtensionId) -> Self {
+        Self {
+            ask: SignInAsk {
+                integration_id,
+                integration: None,
+                tool: None,
+                turn_id: None,
+                from_code: false,
+            },
+            presenting: false,
+            request: None,
+            operations: HashSet::new(),
+        }
+    }
 }
 
 /// A question, as the host describes it.
@@ -419,19 +456,12 @@ impl Session {
             let asked = self
                 .sign_ins
                 .entry(pending.integration_id)
-                .or_insert_with(|| AskedSignIn {
-                    ask: SignInAsk {
-                        integration_id: pending.integration_id,
-                        integration: None,
-                        tool: None,
-                        turn_id: None,
-                    },
-                    presenting: false,
-                    request: None,
-                });
+                .or_insert_with(|| AskedSignIn::new(pending.integration_id));
             asked.ask.integration = Some(pending.integration.clone());
             asked.ask.tool = Some(pending.tool.clone());
             asked.ask.turn_id = Some(pending.turn_id);
+            asked.ask.from_code = pending.from_code;
+            asked.operations.insert(pending.operation_id);
         }
     }
 
@@ -490,6 +520,24 @@ impl Session {
             .collect();
         asks.sort_by_key(|ask| ask.integration_id.to_string());
         asks
+    }
+
+    /// `operation`, held for a sign-in, started, failed or was cancelled,
+    /// or a decline named it: a sign-in asked for its held calls alone is
+    /// asked no more once none of them is held, and withdrawn in the editor.
+    fn end_held_call(&mut self, operation: OperationId) -> Vec<Effect> {
+        let ended: Vec<ExtensionId> = self
+            .sign_ins
+            .iter_mut()
+            .filter_map(|(id, asked)| {
+                (asked.operations.remove(&operation) && asked.operations.is_empty()).then_some(*id)
+            })
+            .collect();
+        ended
+            .into_iter()
+            .filter_map(|id| self.sign_ins.remove(&id))
+            .filter_map(|asked| asked.request.map(Effect::Withdraw))
+            .collect()
     }
 
     /// End what `turn` waited for a sign-in on, but `keep`'s: each the
@@ -763,24 +811,44 @@ impl Session {
                 if let Some(body) = body::<bodies::Waiting>(frame) {
                     effects.extend(self.end_sign_ins(body.turn_id, body.integration_id));
                     if let Some(integration_id) = body.integration_id {
-                        let asked =
-                            self.sign_ins
-                                .entry(integration_id)
-                                .or_insert_with(|| AskedSignIn {
-                                    ask: SignInAsk {
-                                        integration_id,
-                                        integration: None,
-                                        tool: None,
-                                        turn_id: None,
-                                    },
-                                    presenting: false,
-                                    request: None,
-                                });
+                        let asked = self
+                            .sign_ins
+                            .entry(integration_id)
+                            .or_insert_with(|| AskedSignIn::new(integration_id));
                         asked.ask.turn_id = Some(body.turn_id);
                         if live && !asked.presenting {
                             asked.presenting = true;
                             effects.push(Effect::PresentSignIn(asked.ask.clone()));
                         }
+                    }
+                }
+            }
+            // A call held for its person's sign-in, the model's or one from
+            // an execution's code, a root's or a child's: the editor is asked
+            // as it is for a turn's wait, at once, since code's call holds no
+            // turn's wait to learn it from, and the call comes from Python is
+            // said.
+            PublicEvent::IntegrationSignInRequested => {
+                if let Some(body) = body::<bodies::SignInHeld>(frame) {
+                    let asked = self
+                        .sign_ins
+                        .entry(body.integration_id)
+                        .or_insert_with(|| AskedSignIn::new(body.integration_id));
+                    asked.ask.turn_id = Some(body.turn_id);
+                    asked.ask.tool = Some(body.tool);
+                    asked.ask.from_code = body.from_code;
+                    asked.operations.insert(body.operation_id);
+                    if live && !asked.presenting {
+                        asked.presenting = true;
+                        effects.push(Effect::PresentSignIn(asked.ask.clone()));
+                    }
+                }
+            }
+            // The person declined: the calls it names are held no more.
+            PublicEvent::IntegrationSignInDeclined => {
+                if let Some(body) = body::<bodies::SignInDeclined>(frame) {
+                    for operation in body.operation_ids {
+                        effects.extend(self.end_held_call(operation));
                     }
                 }
             }
@@ -929,6 +997,11 @@ impl Session {
                 }
             }
             PublicEvent::OperationStarted => {
+                // A call held for a sign-in that starts is held no more, shown
+                // or not.
+                if let Some(held) = body::<bodies::OperationRef>(frame) {
+                    effects.extend(self.end_held_call(held.operation_id));
+                }
                 if let Some(operation) = self.shown_operation(frame, show) {
                     effects.push(update(operation, Some(ToolCallStatus::InProgress), None));
                 }
@@ -974,6 +1047,9 @@ impl Session {
                 }
             }
             PublicEvent::OperationFailed => {
+                if let Some(held) = body::<bodies::OperationRef>(frame) {
+                    effects.extend(self.end_held_call(held.operation_id));
+                }
                 if let (Some(operation), Some(body)) = (
                     self.shown_operation(frame, show),
                     body::<bodies::OperationFailed>(frame),
@@ -991,6 +1067,9 @@ impl Session {
                 }
             }
             PublicEvent::OperationCancelled => {
+                if let Some(held) = body::<bodies::OperationRef>(frame) {
+                    effects.extend(self.end_held_call(held.operation_id));
+                }
                 if let (Some(operation), Some(body)) = (
                     self.shown_operation(frame, show),
                     body::<bodies::OperationReason>(frame),
@@ -1227,6 +1306,23 @@ mod bodies {
         pub(super) turn_id: TurnId,
         #[serde(default)]
         pub(super) integration_id: Option<oath_core::ids::ExtensionId>,
+    }
+
+    /// A call held for its person's sign-in.
+    #[derive(Debug, Deserialize)]
+    pub(super) struct SignInHeld {
+        pub(super) integration_id: oath_core::ids::ExtensionId,
+        pub(super) operation_id: OperationId,
+        pub(super) turn_id: TurnId,
+        pub(super) tool: String,
+        #[serde(default)]
+        pub(super) from_code: bool,
+    }
+
+    /// A person's decline of a sign-in.
+    #[derive(Debug, Deserialize)]
+    pub(super) struct SignInDeclined {
+        pub(super) operation_ids: Vec<OperationId>,
     }
 
     #[derive(Debug, Deserialize)]
@@ -1705,6 +1801,128 @@ mod tests {
         assert!(
             matches!(ended.as_slice(), [Effect::Withdraw(9)]),
             "{ended:?}"
+        );
+    }
+
+    // A call from an execution's code held for a sign-in, whose turn runs and
+    // writes no `turn.waiting`, is put to the editor once as it is held, saying
+    // it comes from Python, and withdrawn there when the held operation starts,
+    // fails or is cancelled, or a decline names it; one named by a snapshot
+    // likewise; and a sign-in asked for two held calls stays asked until
+    // neither is held.
+    #[test]
+    fn a_call_from_code_held_for_a_sign_in_is_put_to_the_editor_and_withdrawn_when_it_is_sent() {
+        let (mut session, root) = session();
+        let integration = ExtensionId::generate();
+        let turn = TurnId::generate();
+        let held = |operation: OperationId| {
+            json!({
+                "integration_id": integration, "operation_id": operation, "turn_id": turn,
+                "agent_id": root, "tool": "mcp.tracker.get_issue", "from_code": true,
+            })
+        };
+        let first = OperationId::generate();
+        let effects = session.observe(&frame(
+            PublicEvent::IntegrationSignInRequested,
+            Some(1),
+            Some(root),
+            held(first),
+        ));
+        let [Effect::PresentSignIn(ask)] = effects.as_slice() else {
+            panic!("{effects:?}");
+        };
+        assert_eq!(ask.integration_id, integration);
+        assert_eq!(ask.turn_id, Some(turn));
+        assert!(ask.from_code);
+        assert!(ask.text().contains("Python"), "{}", ask.text());
+        assert!(ask.text().contains("mcp.tracker.get_issue"));
+        session.sign_ins.get_mut(&integration).unwrap().request = Some(3);
+        // Its operation starts once the person signed in: withdrawn.
+        let started = session.observe(&frame(
+            PublicEvent::OperationStarted,
+            Some(2),
+            Some(root),
+            json!({ "operation_id": first, "kind": "mcp.tracker.get_issue" }),
+        ));
+        assert!(
+            matches!(started.as_slice(), [Effect::Withdraw(3)]),
+            "{started:?}"
+        );
+        assert!(session.sign_ins.is_empty());
+
+        // Held again, by two calls: an unrelated operation's end changes
+        // nothing, the first held call's failure leaves it asked for the
+        // second, and a decline naming the second withdraws it.
+        let (second, third) = (OperationId::generate(), OperationId::generate());
+        session.observe(&frame(
+            PublicEvent::IntegrationSignInRequested,
+            Some(3),
+            Some(root),
+            held(second),
+        ));
+        let again = session.observe(&frame(
+            PublicEvent::IntegrationSignInRequested,
+            Some(4),
+            Some(root),
+            held(third),
+        ));
+        assert!(again.is_empty(), "asked once for both: {again:?}");
+        session.sign_ins.get_mut(&integration).unwrap().request = Some(5);
+        let unrelated = session.observe(&frame(
+            PublicEvent::OperationCancelled,
+            Some(5),
+            Some(root),
+            json!({ "operation_id": OperationId::generate(), "reason": "other" }),
+        ));
+        assert!(unrelated.is_empty(), "{unrelated:?}");
+        let failed = session.observe(&frame(
+            PublicEvent::OperationFailed,
+            Some(6),
+            Some(root),
+            json!({ "operation_id": second, "status": "FAILED", "error": "x" }),
+        ));
+        assert!(failed.is_empty(), "the third still waits: {failed:?}");
+        let declined = session.observe(&frame(
+            PublicEvent::IntegrationSignInDeclined,
+            Some(7),
+            Some(root),
+            json!({ "integration_id": integration, "operation_ids": [third] }),
+        ));
+        assert!(
+            matches!(declined.as_slice(), [Effect::Withdraw(5)]),
+            "{declined:?}"
+        );
+        assert!(session.sign_ins.is_empty());
+
+        // From a snapshot, from code: said so, and withdrawn when the call
+        // is cancelled with its execution.
+        let fourth = OperationId::generate();
+        session.seed_sign_ins(&[PendingSignIn {
+            integration_id: integration,
+            integration: "tracker".into(),
+            url: None,
+            issuer: None,
+            scopes: Vec::new(),
+            operation_id: fourth,
+            tool: "mcp.tracker.get_issue".into(),
+            agent_id: root,
+            turn_id: turn,
+            requested_at: oath_core::time::Timestamp::UNIX_EPOCH,
+            from_code: true,
+        }]);
+        let asks = session.unpresented_sign_ins();
+        assert_eq!(asks.len(), 1);
+        assert!(asks[0].text().contains("Python"), "{}", asks[0].text());
+        session.sign_ins.get_mut(&integration).unwrap().request = Some(8);
+        let cancelled = session.observe(&frame(
+            PublicEvent::OperationCancelled,
+            Some(8),
+            Some(root),
+            json!({ "operation_id": fourth, "reason": "its execution ended" }),
+        ));
+        assert!(
+            matches!(cancelled.as_slice(), [Effect::Withdraw(8)]),
+            "{cancelled:?}"
         );
     }
 

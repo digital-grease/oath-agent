@@ -23,7 +23,9 @@
 //! - An image display is shown in its tool call, and any other as a link.
 //! - A pending sign-in is asked of the editor, to start or decline, its
 //!   address given as a link; each MCP prompt is offered as an available
-//!   command and run as the person's.
+//!   command and run as the person's. A call from the agent's Python code held
+//!   for one is asked as it is held, saying so, and withdrawn once its held
+//!   calls start, fail or are cancelled.
 //!
 //! It never calls the editor's file or terminal methods: the agent keeps its
 //! own tools, under the host's one privilege system, and it has no more reach

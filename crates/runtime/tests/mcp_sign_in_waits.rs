@@ -540,6 +540,16 @@ async fn a_call_refused_for_more_scope_is_held_again_and_sent_once_after_consent
     let pending = rt.pending_sign_ins(session_id).unwrap();
     assert_eq!(pending[0].scopes, ["issues:read", "issues:write"]);
     assert_eq!(pending[0].operation_id, held);
+    // The replacement is recorded as held, the model's.
+    let holds = holds_of(&lab, held);
+    assert!(
+        !holds.is_empty() && holds.iter().all(|h| !h.from_code),
+        "{holds:?}"
+    );
+    assert!(
+        holds_of(&lab, refused).is_empty(),
+        "the refused call was sent"
+    );
 
     // The person consents to more. (The fake's revocation of the session
     // the sign-in replaces would end every access token it issued, the new
@@ -1187,5 +1197,673 @@ async fn a_sign_in_committed_between_a_calls_hold_and_its_wait_wakes_the_wait() 
     assert_eq!(status_of(&lab, held), OperationStatus::Completed);
     assert_eq!(tool_calls(&lab), before + 1, "sent once");
     assert!(!waiting(&lab, session_id));
+    rt.shutdown().await;
+}
+
+// ── A call from Python that needs a sign-in ────────────────────────────────
+//
+// A call from an execution's code to a server that needs its person's sign-in
+// waits inside its execution, its turn `RUNNING` and never waiting, is listed
+// as a pending sign-in `from_code`, and is sent once after the person signs in,
+// or raises when they decline or no sign-in comes; the wait is not counted
+// against the execution's timeout; an execution that ends first ends the call
+// unsent.
+
+/// Two prompts' turns: the first searches and selects the tracker's tool
+/// and calls it directly; the second runs `code`, with `timeout_ms` when
+/// given; each then answers.
+fn from_code(code: &str, timeout_ms: Option<u64>) -> Vec<serde_json::Value> {
+    let mut arguments = json!({ "code": code });
+    if let Some(ms) = timeout_ms {
+        arguments["timeout_ms"] = json!(ms);
+    }
+    vec![
+        call("integrations.search_tools", json!({"query": "issue"})),
+        call("integrations.use", json!({"tool": TOOL})),
+        call(TOOL, json!({"id": 7})),
+        text("first"),
+        call("python.execute", arguments),
+        text("done"),
+    ]
+}
+
+/// A session of `rt` whose first turn called the tracker's tool while its
+/// person was signed in, they allowing it for the session, so a later call
+/// from code is asked nothing but their sign-in; then they sign out, unless
+/// `stay`.
+async fn allowed_for_the_session(lab: &Lab, rt: &InProcessSessionRuntime, stay: bool) -> SessionId {
+    lab.sign_in("tracker").await;
+    let session_id = rt.create_session("issues").await.unwrap();
+    let first = rt
+        .prompt(session_id, "check issue 7", Cancellation::new())
+        .await
+        .unwrap();
+    let first = answered_for_the_session(lab, rt, session_id, first).await;
+    assert_eq!(first.outcome, LoopOutcome::TurnComplete, "{first:?}");
+    if !stay {
+        lab.host()
+            .sign_out_integration("tracker", LOCAL_USER)
+            .await
+            .unwrap();
+    }
+    session_id
+}
+
+/// The tracker's calls from code in `session_id`: every call of its tool
+/// but the first turn's.
+fn code_calls(lab: &Lab, session_id: SessionId) -> Vec<OperationId> {
+    operations_of(lab, session_id, TOOL)[1..].to_vec()
+}
+
+/// Code that calls the tracker's tool and prints how it went: `got=` and
+/// the issue's text, or the error's class and whether it is a denial; and
+/// then that it went on.
+const CALLS: &str = "import oath\n\
+    try:\n    \
+        r = await oath.integrations.call('mcp.tracker.get_issue', id=7)\n    \
+        print('got=' + r.text)\n\
+    except oath.OathError as e:\n    \
+        print('raised=' + type(e).__name__, isinstance(e, oath.CapabilityDenied), str(e))\n\
+    print('went on')\n";
+
+/// `turn`, which a person beside it lets go on, within four minutes: a turn
+/// that never ends fails the test rather than holding it.
+async fn within<T>(turn: impl std::future::Future<Output = T>) -> T {
+    tokio::time::timeout(std::time::Duration::from_secs(240), turn)
+        .await
+        .expect("the turn ended")
+}
+
+/// Wait, three minutes at most, since a kernel's first start provisions
+/// its runtime, until `ready` holds.
+async fn eventually(what: &str, ready: impl Fn() -> bool) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(180);
+    while !ready() {
+        assert!(std::time::Instant::now() < deadline, "{what} did not come");
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+}
+
+/// The one call from code `session_id` holds for a sign-in, once it does.
+async fn held_from_code(
+    rt: &InProcessSessionRuntime,
+    session_id: SessionId,
+) -> oath_runtime::session::PendingSignIn {
+    eventually("a call from code held for a sign-in", || {
+        rt.pending_sign_ins(session_id)
+            .unwrap()
+            .iter()
+            .any(|p| p.from_code)
+    })
+    .await;
+    let pending = rt.pending_sign_ins(session_id).unwrap();
+    let [held] = &pending[..] else {
+        panic!("one call held: {pending:?}");
+    };
+    held.clone()
+}
+
+/// What the session's execution said, as its operation's ending records it.
+fn executed(lab: &Lab, session_id: SessionId) -> String {
+    lab.observed(session_id, "python.execute")
+        .into_iter()
+        .map(|(_, said)| said)
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// The `integration.sign_in.requested` events of `operation_id`.
+fn holds_of(
+    lab: &Lab,
+    operation_id: OperationId,
+) -> Vec<oath_core::event::IntegrationSignInRequested> {
+    lab.events()
+        .into_iter()
+        .filter_map(|e| match e.payload {
+            DomainEvent::IntegrationSignInRequested(held) if held.operation_id == operation_id => {
+                Some(held)
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+// A call from Python whose person is not signed in is held unsent inside its
+// execution, its operation `REQUESTED` and its turn running, never waiting; the
+// hold is recorded `from_code` and listed as a pending sign-in naming the call,
+// the turn and the integration; it waits past the execution's own timeout,
+// which the time waited is not counted against; once the person signs in at the
+// terminal it is sent exactly once, under its own operation, and its value
+// returned to the code; and no token reaches an event, the snapshot or what the
+// code was told.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_call_from_code_needing_a_sign_in_waits_in_its_execution_and_is_sent_once_after_it() {
+    let lab = Lab::new(&["tracker"]).await;
+    let rt = lab.runtime_with_python(&from_code(CALLS, Some(3000)), true);
+    let session_id = allowed_for_the_session(&lab, &rt, false).await;
+    let before = tool_calls(&lab);
+    let id = lab.extension_id("tracker");
+    let drive = rt.prompt(session_id, "check issue 7 from code", Cancellation::new());
+    let person = async {
+        let held = held_from_code(&rt, session_id).await;
+        assert_eq!(held.integration_id, id);
+        assert_eq!(held.integration, "tracker");
+        assert_eq!(held.tool, TOOL);
+        assert_eq!(
+            status_of(&lab, held.operation_id),
+            OperationStatus::Requested
+        );
+        let turn = session::get_turn(&lab.db.reader().unwrap(), held.turn_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(turn.status, TurnStatus::Running, "the turn never waits");
+        assert!(!waiting(&lab, session_id));
+        let [recorded] = &holds_of(&lab, held.operation_id)[..] else {
+            panic!("held once");
+        };
+        assert!(recorded.from_code);
+        assert_eq!(
+            (recorded.integration_id, recorded.turn_id),
+            (id, held.turn_id)
+        );
+        assert_eq!(tool_calls(&lab), before, "nothing of the call was sent");
+        // Past the execution's own timeout: the wait is the person's.
+        tokio::time::sleep(std::time::Duration::from_millis(4000)).await;
+        assert_eq!(
+            status_of(&lab, held.operation_id),
+            OperationStatus::Requested
+        );
+        let shown = format!("{:?}", rt.pending_sign_ins(session_id).unwrap());
+        lab.sign_in("tracker").await;
+        (held, shown)
+    };
+    let (outcome, (held, shown)) = within(async { tokio::join!(drive, person) }).await;
+    let outcome = outcome.unwrap();
+    assert_eq!(outcome.outcome, LoopOutcome::TurnComplete, "{outcome:?}");
+    assert_eq!(
+        status_of(&lab, held.operation_id),
+        OperationStatus::Completed
+    );
+    assert_eq!(
+        code_calls(&lab, session_id),
+        [held.operation_id],
+        "the very call held"
+    );
+    assert_eq!(tool_calls(&lab), before + 1, "sent once, never twice");
+    let said = executed(&lab, session_id);
+    assert!(said.contains("got=issue 7 is open"), "{said}");
+    assert!(said.contains("went on"), "{said}");
+    assert!(!said.contains("timeout"), "{said}");
+    assert!(rt.pending_sign_ins(session_id).unwrap().is_empty());
+    assert!(
+        !lab.events().iter().any(|e| matches!(&e.payload,
+            DomainEvent::TurnWaiting(w) if w.turn_id == held.turn_id)),
+        "the code's turn never waited"
+    );
+    let issued = lab.fake("tracker").issued();
+    assert!(!issued.is_empty());
+    for (what, text) in [
+        ("an event", format!("{:?}", lab.events())),
+        ("the snapshot", shown),
+        ("the code", said),
+    ] {
+        assert_eq!(holds_any(&text, &issued), None, "a token in {what}");
+    }
+    rt.shutdown().await;
+}
+
+// The person declines; the decline is recorded for the session, naming the
+// call, and the execution reads it and ends the call `FAILED`, never sent,
+// raising `oath.SignInDeclined`, a kind of `CapabilityDenied`; the code goes
+// on, and the turn with it, which never waited and is not among the sessions a
+// decline resumes.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_decline_raises_sign_in_declined_in_the_code_which_goes_on() {
+    let lab = Lab::new(&["tracker"]).await;
+    let rt = lab.runtime_with_python(&from_code(CALLS, None), true);
+    let session_id = allowed_for_the_session(&lab, &rt, false).await;
+    let before = tool_calls(&lab);
+    let id = lab.extension_id("tracker");
+    let drive = rt.prompt(session_id, "check issue 7 from code", Cancellation::new());
+    let person = async {
+        let held = held_from_code(&rt, session_id).await;
+        let declined = rt.decline_sign_in(LOCAL_USER, id, None).unwrap();
+        assert_eq!(declined.operations, [held.operation_id]);
+        assert!(
+            declined.sessions.is_empty(),
+            "its turn runs; nothing to resume"
+        );
+        // Before its execution, which runs beside this, has read the
+        // decline: the call is still `REQUESTED`, but no longer pending, and
+        // a second decline finds nothing.
+        assert_eq!(
+            status_of(&lab, held.operation_id),
+            OperationStatus::Requested
+        );
+        assert!(rt.pending_sign_ins(session_id).unwrap().is_empty());
+        assert!(rt.decline_sign_in(LOCAL_USER, id, None).is_err());
+        held
+    };
+    let (outcome, held) = within(async { tokio::join!(drive, person) }).await;
+    assert_eq!(outcome.unwrap().outcome, LoopOutcome::TurnComplete);
+    let declined: Vec<_> = lab
+        .events()
+        .into_iter()
+        .filter_map(|e| match e.payload {
+            DomainEvent::IntegrationSignInDeclined(d) => Some((e.principal_id, e.session_id, d)),
+            _ => None,
+        })
+        .collect();
+    let [(principal, session, decline)] = &declined[..] else {
+        panic!("one decline: {declined:?}");
+    };
+    assert_eq!((*principal, *session), (Some(LOCAL_USER), Some(session_id)));
+    assert_eq!(decline.operation_ids, [held.operation_id]);
+    assert_eq!(decline.declined_by, LOCAL_USER);
+    assert_eq!(status_of(&lab, held.operation_id), OperationStatus::Failed);
+    let said = executed(&lab, session_id);
+    assert!(said.contains("raised=SignInDeclined True"), "{said}");
+    assert!(said.contains("went on"), "{said}");
+    assert_eq!(tool_calls(&lab), before, "never sent");
+    assert!(rt.pending_sign_ins(session_id).unwrap().is_empty());
+    // Nothing waits now, so a second decline is refused.
+    assert!(rt.decline_sign_in(LOCAL_USER, id, None).is_err());
+    rt.shutdown().await;
+}
+
+// ("Provisional, an approval's lapse"): a wait no sign-in ends lapses after a
+// day by the host's clock, the call ending `FAILED`, never sent, and the code
+// raising `oath.SignInRequired`, saying no sign-in came.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sign_in_wait_from_code_lapses_after_a_day_raising_sign_in_required() {
+    let lab = Lab::new(&["tracker"]).await;
+    // The code goes on for a while after its call raises, so its turn is
+    // still running when the call has ended.
+    let code = format!("{CALLS}import time\ntime.sleep(3)\n");
+    let rt = lab.runtime_with_python(&from_code(&code, None), true);
+    let session_id = allowed_for_the_session(&lab, &rt, false).await;
+    let before = tool_calls(&lab);
+    let drive = rt.prompt(session_id, "check issue 7 from code", Cancellation::new());
+    let person = async {
+        let held = held_from_code(&rt, session_id).await;
+        // Short of a day, still held.
+        lab.clock
+            .advance(oath_runtime::waits::SIGN_IN_LIFETIME - std::time::Duration::from_secs(60));
+        tokio::time::sleep(oath_runtime::waits::ANSWER_POLL * 3).await;
+        assert_eq!(
+            status_of(&lab, held.operation_id),
+            OperationStatus::Requested
+        );
+        lab.clock.advance(std::time::Duration::from_secs(61));
+        // Lapsed: no longer pending, though its turn still runs and nothing
+        // signed in or declined.
+        eventually("the lapse", || {
+            status_of(&lab, held.operation_id) == OperationStatus::Failed
+        })
+        .await;
+        let turn = session::get_turn(&lab.db.reader().unwrap(), held.turn_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(turn.status, TurnStatus::Running);
+        assert!(rt.pending_sign_ins(session_id).unwrap().is_empty());
+        held
+    };
+    let (outcome, held) = within(async { tokio::join!(drive, person) }).await;
+    assert_eq!(outcome.unwrap().outcome, LoopOutcome::TurnComplete);
+    assert_eq!(status_of(&lab, held.operation_id), OperationStatus::Failed);
+    let said = executed(&lab, session_id);
+    assert!(said.contains("raised=SignInRequired False"), "{said}");
+    assert!(said.contains("no sign-in"), "{said}");
+    assert_eq!(tool_calls(&lab), before, "never sent");
+    assert!(rt.pending_sign_ins(session_id).unwrap().is_empty());
+    rt.shutdown().await;
+}
+
+// ("Ending first"): the turn cancelled while its code waits for a sign-in ends
+// the call `CANCELLED`, never sent, and the pending sign-in leaves the
+// snapshot; a sign-in after it sends nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_turn_cancelled_while_its_code_waits_for_a_sign_in_ends_the_call_unsent() {
+    let lab = Lab::new(&["tracker"]).await;
+    let rt = lab.runtime_with_python(&from_code(CALLS, None), true);
+    let session_id = allowed_for_the_session(&lab, &rt, false).await;
+    let before = tool_calls(&lab);
+    let cancellation = Cancellation::new();
+    let drive = rt.prompt(session_id, "check issue 7 from code", cancellation.clone());
+    let person = async {
+        let held = held_from_code(&rt, session_id).await;
+        cancellation.cancel();
+        held
+    };
+    let (outcome, held) = within(async { tokio::join!(drive, person) }).await;
+    assert_eq!(outcome.unwrap().outcome, LoopOutcome::Cancelled);
+    assert_eq!(
+        status_of(&lab, held.operation_id),
+        OperationStatus::Cancelled
+    );
+    assert!(rt.pending_sign_ins(session_id).unwrap().is_empty());
+    lab.sign_in("tracker").await;
+    tokio::time::sleep(oath_runtime::waits::ANSWER_POLL * 2).await;
+    assert_eq!(tool_calls(&lab), before, "never sent");
+    assert_eq!(
+        status_of(&lab, held.operation_id),
+        OperationStatus::Cancelled
+    );
+    rt.shutdown().await;
+}
+
+// A server that refuses the code's call itself, for more scope, refused it
+// before acting, so that operation ends `FAILED`, never `UNKNOWN`; the code's
+// call goes on waiting inside its execution, held again as a new `REQUESTED`
+// operation recorded `from_code`; the person consents to more, and the call is
+// sent once more under the new operation, its value returned to the code.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_call_from_code_refused_for_more_scope_is_held_again_and_sent_once_after_consent() {
+    let lab = Lab::new(&["tracker"]).await;
+    let fake = Arc::clone(lab.fake("tracker"));
+    let rt = lab.runtime_with_python(&from_code(CALLS, None), true);
+    let session_id = allowed_for_the_session(&lab, &rt, true).await;
+    fake.set(|k| k.call_insufficient_scope = Some("issues:write".into()));
+    let before = tool_calls(&lab);
+    let drive = rt.prompt(session_id, "check issue 7 from code", Cancellation::new());
+    let person = async {
+        let held = held_from_code(&rt, session_id).await;
+        assert_eq!(held.scopes, ["issues:read", "issues:write"]);
+        fake.set(|k| {
+            k.call_insufficient_scope = None;
+            k.revocation = false;
+        });
+        lab.sign_in("tracker").await;
+        held
+    };
+    let (outcome, held) = within(async { tokio::join!(drive, person) }).await;
+    assert_eq!(outcome.unwrap().outcome, LoopOutcome::TurnComplete);
+    let [refused, again] = code_calls(&lab, session_id)[..] else {
+        panic!("the refused call and the one held in its place");
+    };
+    assert_eq!(again, held.operation_id);
+    assert_eq!(
+        status_of(&lab, refused),
+        OperationStatus::Failed,
+        "never UNKNOWN"
+    );
+    assert_eq!(status_of(&lab, again), OperationStatus::Completed);
+    assert!(
+        holds_of(&lab, refused).is_empty(),
+        "the refused call was sent, never held"
+    );
+    assert!(holds_of(&lab, again).iter().all(|h| h.from_code));
+    assert_eq!(tool_calls(&lab), before + 2, "refused once, then sent once");
+    let said = executed(&lab, session_id);
+    assert!(said.contains("got=issue 7 is open"), "{said}");
+    rt.shutdown().await;
+}
+
+// ("No person to ask"): on a host with no person to ask, an evaluation lab's, a
+// call from code that needs a sign-in raises `oath.SignInRequired` at once, as
+// one needing an approval raises `ApprovalRequired`: nothing is held, recorded
+// as held or listed, and nothing sent.
+#[tokio::test(flavor = "multi_thread")]
+async fn on_a_host_with_no_person_a_call_from_code_needing_a_sign_in_raises_at_once() {
+    let lab = Lab::new(&["tracker"]).await;
+    let rt = lab.runtime_with_python(&from_code(CALLS, None), false);
+    let session_id = allowed_for_the_session(&lab, &rt, false).await;
+    let before = tool_calls(&lab);
+    let outcome = tokio::time::timeout(
+        std::time::Duration::from_secs(180),
+        rt.prompt(session_id, "check issue 7 from code", Cancellation::new()),
+    )
+    .await
+    .expect("it never waits for a person")
+    .unwrap();
+    assert_eq!(outcome.outcome, LoopOutcome::TurnComplete);
+    let said = executed(&lab, session_id);
+    assert!(said.contains("raised=SignInRequired False"), "{said}");
+    assert!(said.contains("went on"), "{said}");
+    let [call] = code_calls(&lab, session_id)[..] else {
+        panic!("one call from code");
+    };
+    assert_eq!(status_of(&lab, call), OperationStatus::Failed);
+    assert!(holds_of(&lab, call).is_empty(), "never held");
+    assert_eq!(tool_calls(&lab), before);
+    rt.shutdown().await;
+}
+
+// ("A need the server reveals only in its answer to the call's own request, a
+// second `401`"): a server that refuses the code's call's token, again after
+// the session renews it once, refused it before acting, so that operation ends
+// `FAILED`; the code's call goes on waiting inside its execution as a new
+// `REQUESTED` operation, held from code, and once the person signs in again it
+// is sent once under it and its value returned to the code.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_call_from_code_refused_by_a_second_401_is_held_again_and_sent_once_after_a_sign_in() {
+    let lab = Lab::new(&["tracker"]).await;
+    let fake = Arc::clone(lab.fake("tracker"));
+    let rt = lab.runtime_with_python(&from_code(CALLS, None), true);
+    let session_id = allowed_for_the_session(&lab, &rt, true).await;
+    fake.set(|k| k.always_unauthorized = true);
+    let before = tool_calls(&lab);
+    let drive = rt.prompt(session_id, "check issue 7 from code", Cancellation::new());
+    let person = async {
+        let held = held_from_code(&rt, session_id).await;
+        assert_eq!(
+            tool_calls(&lab),
+            before + 2,
+            "refused, renewed once and refused again"
+        );
+        fake.set(|k| k.always_unauthorized = false);
+        lab.sign_in("tracker").await;
+        held
+    };
+    let (outcome, held) = within(async { tokio::join!(drive, person) }).await;
+    assert_eq!(outcome.unwrap().outcome, LoopOutcome::TurnComplete);
+    let [refused, again] = code_calls(&lab, session_id)[..] else {
+        panic!("the refused call and the one held in its place");
+    };
+    assert_eq!(again, held.operation_id);
+    assert_eq!(
+        status_of(&lab, refused),
+        OperationStatus::Failed,
+        "never UNKNOWN"
+    );
+    assert_eq!(status_of(&lab, again), OperationStatus::Completed);
+    assert!(holds_of(&lab, again).iter().all(|h| h.from_code));
+    assert_eq!(tool_calls(&lab), before + 3, "the replacement sent once");
+    let said = executed(&lab, session_id);
+    assert!(said.contains("got=issue 7 is open"), "{said}");
+    rt.shutdown().await;
+}
+
+// The model's call held for a sign-in is recorded as it is held,
+// `integration.sign_in.requested` naming it, not from code, its turn and agent,
+// before its turn's wait; and a person's decline commits
+// `integration.sign_in.declined` once for the session, attributed to them and
+// naming the held call, which fails in the decline's own commit, its failure
+// caused by it, nothing of it ever sent.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_models_held_call_is_recorded_as_held_and_fails_in_the_commit_of_the_decline() {
+    let lab = Lab::new(&["tracker"]).await;
+    listed_then_signed_out(&lab).await;
+    let before = tool_calls(&lab);
+    let rt = lab.runtime(&script());
+    let (session_id, outcome) = prompted(&lab, &rt).await;
+    let id = lab.extension_id("tracker");
+    let [held] = operations_of(&lab, session_id, TOOL)[..] else {
+        panic!("one call");
+    };
+    let events = lab.events();
+    let recorded: Vec<_> = events
+        .iter()
+        .filter_map(|e| match &e.payload {
+            DomainEvent::IntegrationSignInRequested(h) => Some((e, h)),
+            _ => None,
+        })
+        .collect();
+    let [(event, hold)] = &recorded[..] else {
+        panic!("held once: {recorded:?}");
+    };
+    assert_eq!(
+        (hold.integration_id, hold.operation_id, hold.tool.as_str()),
+        (id, held, TOOL)
+    );
+    assert!(!hold.from_code);
+    assert_eq!(Some(hold.turn_id), event.turn_id);
+    assert_eq!(event.session_id, Some(session_id));
+    assert_eq!(
+        event.stream,
+        oath_core::event::StreamRef::session(session_id)
+    );
+    let waited = events
+        .iter()
+        .find(|e| matches!(&e.payload, DomainEvent::TurnWaiting(w) if w.integration_id == Some(id)))
+        .unwrap();
+    assert!(
+        event.global_seq < waited.global_seq,
+        "held before the turn waits"
+    );
+    assert_eq!(outcome.waiting_on_sign_in, Some(id));
+    let held_answers = || {
+        oath_store::repository::grant::list_held_for(&lab.db.reader().unwrap(), held)
+            .unwrap()
+            .len()
+    };
+    assert_eq!(
+        held_answers(),
+        1,
+        "the person's answer is held for the call"
+    );
+
+    let declined = rt.decline_sign_in(LOCAL_USER, id, None).unwrap();
+    assert_eq!(declined.operations, [held]);
+    assert_eq!(declined.sessions, [session_id]);
+    let events = lab.events();
+    let decline = events
+        .iter()
+        .find(|e| matches!(&e.payload, DomainEvent::IntegrationSignInDeclined(_)))
+        .unwrap();
+    let DomainEvent::IntegrationSignInDeclined(said) = &decline.payload else {
+        unreachable!()
+    };
+    assert_eq!(said.operation_ids, [held]);
+    assert_eq!(said.declined_by, LOCAL_USER);
+    assert_eq!(decline.principal_id, Some(LOCAL_USER));
+    assert_eq!(
+        decline.stream,
+        oath_core::event::StreamRef::session(session_id)
+    );
+    let failed = events
+        .iter()
+        .find(|e| matches!(&e.payload, DomainEvent::OperationFailed(f) if f.operation_id == held))
+        .unwrap();
+    assert_eq!(
+        failed.causation_id,
+        Some(decline.id),
+        "failed by the decline"
+    );
+    assert_eq!(
+        failed.global_seq.get(),
+        decline.global_seq.get() + 1,
+        "in the decline's own commit"
+    );
+    assert_eq!(status_of(&lab, held), OperationStatus::Failed);
+    assert_eq!(held_answers(), 0, "and ends, unsent, with it");
+    let resumed = rt.resume(session_id, Cancellation::new()).await.unwrap();
+    assert_eq!(resumed.outcome, LoopOutcome::TurnComplete);
+    assert_eq!(tool_calls(&lab), before, "nothing was ever sent");
+    rt.shutdown().await;
+}
+
+/// An executable skill whose one export calls the tracker's tool from its
+/// runner, returning which error it raised, if any.
+fn asking_skill(lab: &Lab) {
+    let dir = lab.dir.path().join("config/skills/sign-in-probe");
+    let write = |path: &str, content: &str| {
+        let path = dir.join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, content).unwrap();
+    };
+    write(
+        "SKILL.md",
+        "---\nname: sign-in-probe\ndescription: Read an issue through the tracker.\n---\nUse it.\n",
+    );
+    write(
+        "skill.toml",
+        "schema_version = 1\nname = \"sign-in-probe\"\nversion = \"1.0.0\"\npublisher = \"acme\"\n\
+         [runtime]\nlanguage = \"python\"\n[[exports]]\nname = \"ask\"\n\
+         entrypoint = \"probe:ask\"\ndescription = \"Ask the tracker for an issue.\"\n\
+         input_schema = \"schemas/in.json\"\noutput_schema = \"schemas/out.json\"\n\
+         capability_ceiling = [\"integration.mcp.read\"]\n",
+    );
+    write("requirements.txt", "# the standard library only\n");
+    write(
+        "probe.py",
+        "import oath\n\nasync def ask():\n    try:\n        \
+         await oath.integrations.call('mcp.tracker.get_issue', id=7)\n        \
+         return {'lines': 1, 'raised': ''}\n    except oath.OathError as e:\n        \
+         return {'lines': 0, 'raised': type(e).__name__ + ': ' + str(e)}\n",
+    );
+    write("schemas/in.json", r#"{"type": "object"}"#);
+    write(
+        "schemas/out.json",
+        r#"{"type": "object", "required": ["lines"], "properties": {"lines": {"type": "integer"}}}"#,
+    );
+    oath_runtime::extensions::install_extension(
+        &lab.db,
+        &lab.writer,
+        lab.clock.as_ref(),
+        &crate::sdk_host::python_data(),
+        &lab.directories(),
+        &dir,
+        LOCAL_USER,
+    )
+    .unwrap();
+}
+
+// ("No person to ask"), record item 3, and this unit's judgment: an executable
+// skill's runner, which runs outside any execution and never waits, is never
+// held for a sign-in. A skill reaches the host's files and artifacts alone, so
+// its call of an integration's tool is refused `unsupported` before anything is
+// prepared: nothing is recorded, held or listed, and nothing sent, whether or
+// not its person is signed in. Were a skill ever to reach one, its call would
+// raise `oath.SignInRequired` at once, as a lab's does, since it has no
+// execution to wait in.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_skills_runner_never_reaches_an_integration_so_nothing_is_held_for_its_sign_in() {
+    let lab = Lab::new(&["tracker"]).await;
+    asking_skill(&lab);
+    let export = "skill.sign_in_probe.ask";
+    let mut turns = from_code(CALLS, None)[..4].to_vec();
+    turns.extend([
+        call("integrations.search_tools", json!({"query": "issue"})),
+        call("integrations.use", json!({"tool": export})),
+        call(export, json!({})),
+        text("done"),
+    ]);
+    let rt = lab.runtime_with_python_granting(&turns, true, &["integration.skill.invoke"]);
+    let session_id = allowed_for_the_session(&lab, &rt, false).await;
+    let before = tool_calls(&lab);
+    let outcome = rt
+        .prompt(session_id, "ask through the skill", Cancellation::new())
+        .await
+        .unwrap();
+    let outcome = answered_for_the_session(&lab, &rt, session_id, outcome).await;
+    assert_eq!(outcome.outcome, LoopOutcome::TurnComplete, "{outcome:?}");
+    let said = lab.observed(session_id, export);
+    let [(true, returned)] = &said[..] else {
+        panic!("the export returned: {said:?}");
+    };
+    assert!(
+        returned.contains("Unsupported") && returned.contains("not `integrations.call`"),
+        "{returned}"
+    );
+    assert!(code_calls(&lab, session_id).is_empty(), "nothing recorded");
+    assert!(
+        !lab.events()
+            .iter()
+            .any(|e| matches!(e.payload, DomainEvent::IntegrationSignInRequested(_))),
+        "never held"
+    );
+    assert!(rt.pending_sign_ins(session_id).unwrap().is_empty());
+    assert_eq!(tool_calls(&lab), before, "never sent");
     rt.shutdown().await;
 }

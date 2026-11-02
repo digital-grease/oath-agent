@@ -168,13 +168,7 @@ impl Shell {
                 frame = events.next() => match frame {
                     Some(frame) => {
                         let mine = frame.session_id.is_none_or(|id| id == self.session_id);
-                        if mine
-                            && frame.event == oath_protocol::event_name::PublicEvent::TurnWaiting
-                            && let Some(integration) = frame
-                                .data
-                                .get("integration_id")
-                                .and_then(|value| serde_json::from_value(value.clone()).ok())
-                        {
+                        if mine && let Some(integration) = sign_in_waited_on(&frame) {
                             waiting_sign_in = Some(integration);
                         }
                         // The position advances only for *this* session's
@@ -531,9 +525,57 @@ impl SignInAct {
     }
 }
 
+/// The integration a frame says a call waits to have signed in to: a
+/// turn's wait on one, or a call held for one, the model's or one from code;
+/// what a bare `:signin` or `:decline` is then for.
+fn sign_in_waited_on(frame: &oath_protocol::envelope::EventFrame) -> Option<ExtensionId> {
+    use oath_protocol::event_name::PublicEvent;
+    if !matches!(
+        frame.event,
+        PublicEvent::TurnWaiting | PublicEvent::IntegrationSignInRequested
+    ) {
+        return None;
+    }
+    frame
+        .data
+        .get("integration_id")
+        .and_then(|value| serde_json::from_value(value.clone()).ok())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // A call held for a sign-in, from code whose turn never waits, names the
+    // integration a bare `:signin` or `:decline` is for, as a turn's wait on
+    // one does; another frame naming an integration does not.
+    #[test]
+    fn a_call_held_for_a_sign_in_names_what_a_bare_signin_is_for() {
+        use oath_protocol::event_name::PublicEvent;
+        let id = ExtensionId::generate();
+        let frame = |event: PublicEvent| oath_protocol::envelope::EventFrame {
+            protocol: 1,
+            cursor: None,
+            event,
+            session_id: None,
+            turn_id: None,
+            agent_id: None,
+            recorded_at: None,
+            data: serde_json::json!({ "integration_id": id.to_string(), "from_code": true }),
+        };
+        assert_eq!(
+            sign_in_waited_on(&frame(PublicEvent::IntegrationSignInRequested)),
+            Some(id)
+        );
+        assert_eq!(
+            sign_in_waited_on(&frame(PublicEvent::TurnWaiting)),
+            Some(id)
+        );
+        assert_eq!(
+            sign_in_waited_on(&frame(PublicEvent::IntegrationSignInDeclined)),
+            None
+        );
+    }
 
     // `:signin` and `:decline` are commands, never prompts, each naming the
     // integration or the one last shown waiting; words that name none are not

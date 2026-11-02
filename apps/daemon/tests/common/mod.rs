@@ -161,7 +161,20 @@ impl Harness {
         extra: &[&str],
     ) -> Self {
         let dir = tempfile::tempdir().expect("temp dir");
-        Self::build_with_integrations(dir, script, config, sessions, extra).await
+        Self::build_with_integrations(dir, script, config, sessions, extra, false).await
+    }
+
+    /// As [`Self::start_with_integrations`], running Python too, in the
+    /// managed runtime every test shares (a call from code that needs a
+    /// sign-in).
+    #[allow(dead_code)]
+    pub async fn start_with_integrations_and_python(
+        script: &str,
+        config: PathBuf,
+        sessions: oath_runtime::mcp_sign_in::McpSessions,
+    ) -> Self {
+        let dir = tempfile::tempdir().expect("temp dir");
+        Self::build_with_integrations(dir, script, config, sessions, &[], true).await
     }
 
     /// Stop this daemon and start another over the same data directory and
@@ -182,7 +195,8 @@ impl Harness {
             .expect("the daemon wound down when it was asked to")
             .expect("the server task did not panic");
         drop(self.daemon);
-        Self::build_with_integrations(self.dir, script, config, sessions, extra).await
+        let python = self.python;
+        Self::build_with_integrations(self.dir, script, config, sessions, extra, python).await
     }
 
     async fn build_with_integrations(
@@ -191,6 +205,7 @@ impl Harness {
         config: PathBuf,
         sessions: oath_runtime::mcp_sign_in::McpSessions,
         extra: &[&str],
+        python: bool,
     ) -> Self {
         let data_dir = dir.path().join("data");
         let workspace = dir.path().join("workspace");
@@ -214,6 +229,12 @@ impl Harness {
         .expect("runtime config")
         .with_state_dir(&data_dir)
         .with_mcp_sessions(sessions);
+        if python {
+            let data = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("oath-python");
+            oath_runtime::python::install(&data)
+                .expect("the managed Python runtime provisions (needs uv, and the network once)");
+            runtime = runtime.with_python(data);
+        }
         runtime.extension_directories = oath_runtime::extensions::ExtensionDirectories {
             system: None,
             user: Some(config),
@@ -240,7 +261,7 @@ impl Harness {
             daemon,
             server,
             projects: false,
-            python: false,
+            python,
         }
     }
 

@@ -3178,15 +3178,49 @@ impl TurnRunner<'_> {
             // the integration's `integration.signed_in` commits or the person
             // declines. It is held after its authorization and any approval, so
             // a call the person would refuse never asks them to sign in.
+            //
+            // Code's call is held inside its execution instead, where there
+            // is a person to ask, and prepared again once they sign. Either
+            // hold is recorded by `integration.sign_in.requested`.
             if let Some(need) = self.catalog.sign_in_need(&prepared).await {
                 if origin.can_wait() {
+                    self.record_sign_in_hold(
+                        handle,
+                        turn_id,
+                        progress,
+                        operation_id,
+                        call,
+                        need.integration_id,
+                        false,
+                    )?;
                     progress
                         .held_sign_ins
                         .push((operation_id, need.integration_id));
                     return Ok(None);
                 }
-                // Code is not held: it is told, definitely, and its model's
-                // own call of the tool waits (the fourth unit's judgment).
+                if let Some(inside) = origin.inside()
+                    && self.waits.asks_a_person()
+                {
+                    match self
+                        .wait_for_sign_in(
+                            handle,
+                            turn_id,
+                            progress,
+                            operation_id,
+                            call,
+                            (need.integration_id, &need.integration),
+                            origin,
+                            inside,
+                        )
+                        .await?
+                    {
+                        None => continue,
+                        Some(ended) => return Ok(Some(ended)),
+                    }
+                }
+                // With no person to ask, an evaluation lab's host and a
+                // skill's runner, code is told at once, definitely, as it
+                // is told `approval_required`.
                 let refused = ToolCatalog::failed(
                     operation_id,
                     call,
@@ -3304,6 +3338,7 @@ impl TurnRunner<'_> {
         {
             let again =
                 self.request_operation(handle, turn_id, progress, call, progress.last_event)?;
+            self.record_sign_in_hold(handle, turn_id, progress, again, call, integration, false)?;
             progress.held_sign_ins.push((again, integration));
             return Ok(None);
         }
@@ -3849,24 +3884,66 @@ impl TurnRunner<'_> {
         shown: Vec<oath_core::ids::AgentMessageId>,
         inside: Option<Inside>,
     ) -> Result<ToolOutcome, StopReason> {
-        let operation_id =
+        let mut operation_id =
             self.request_operation(handle, turn_id, progress, call, execution_started)?;
-        let outcome = self
-            .authorize_and_run(
-                handle,
-                turn_id,
-                progress,
-                budget,
-                operation_id,
-                call,
-                &CallOrigin::Sdk {
-                    stop,
-                    shown,
-                    inside,
-                },
-            )
-            .await?;
-        Ok(outcome.expect("a call from code is answered, never held"))
+        let origin = CallOrigin::Sdk {
+            stop,
+            shown,
+            inside,
+        };
+        loop {
+            let outcome = self
+                .authorize_and_run(
+                    handle,
+                    turn_id,
+                    progress,
+                    budget,
+                    operation_id,
+                    call,
+                    &origin,
+                )
+                .await?
+                .expect("a call from code is answered, never held");
+            // A need its server revealed only in its answer to the call's own
+            // request, a second `401` or a `403` asking more scope, ended
+            // that operation `FAILED`, never back to `REQUESTED`; the code's
+            // call goes on waiting inside its execution, held again as a new
+            // `REQUESTED` operation, and is prepared again under it once the
+            // person signs.
+            if outcome.needs_sign_in
+                && self.waits.asks_a_person()
+                && let Some(inside) = origin.inside()
+                && let Some(integration_id) = self
+                    .catalog
+                    .extensions()
+                    .and_then(|host| host.extension_of(&call.name))
+            {
+                operation_id =
+                    self.request_operation(handle, turn_id, progress, call, progress.last_event)?;
+                let name = self
+                    .catalog
+                    .extensions()
+                    .and_then(|host| host.integration_name(integration_id))
+                    .unwrap_or_else(|| integration_id.to_string());
+                match self
+                    .wait_for_sign_in(
+                        handle,
+                        turn_id,
+                        progress,
+                        operation_id,
+                        call,
+                        (integration_id, &name),
+                        &origin,
+                        inside,
+                    )
+                    .await?
+                {
+                    None => continue,
+                    Some(ended) => return Ok(ended),
+                }
+            }
+            return Ok(outcome);
+        }
     }
 
     /// Record a call's outcome: the model's as a result of the turn's, which
@@ -4224,6 +4301,151 @@ impl TurnRunner<'_> {
             .await;
         }
         Ok(None)
+    }
+
+    /// Record that a call to a remote MCP server is held unsent for its
+    /// person's sign-in, the model's or a call from an execution's code:
+    /// `integration.sign_in.requested`, on the session's stream, naming the
+    /// integration, the held operation, still `REQUESTED`, its turn and agent,
+    /// the tool and `from_code`, so every client presents the held call as it
+    /// is held. Nothing of a token, an address or a scope's consent text.
+    #[allow(clippy::too_many_arguments)]
+    fn record_sign_in_hold(
+        &self,
+        handle: &SessionHandle,
+        turn_id: TurnId,
+        progress: &mut TurnProgress,
+        operation_id: OperationId,
+        call: &oath_inference::contract::ToolCall,
+        integration_id: oath_core::ids::ExtensionId,
+        from_code: bool,
+    ) -> Result<EventEnvelope, StopReason> {
+        let held = self.commit(
+            NewEvent::builder(
+                StreamRef::session(handle.session_id),
+                self.clock.now(),
+                DomainEvent::IntegrationSignInRequested(
+                    oath_core::event::IntegrationSignInRequested {
+                        integration_id,
+                        operation_id,
+                        turn_id,
+                        agent_id: handle.agent_id,
+                        tool: call.name.clone(),
+                        from_code,
+                    },
+                ),
+            )
+            .principal(handle.principal_id)
+            .session(handle.session_id)
+            .turn(turn_id)
+            .task(progress.task.id)
+            .agent(handle.agent_id)
+            .caused_by(progress.last_event),
+            Vec::new(),
+        )?;
+        progress.last_event = held.id;
+        Ok(held)
+    }
+
+    /// Wait inside an execution for the person's sign-in a call from its
+    /// code needs, as [`Self::wait_for_answer`] waits for an answer: the call
+    /// held unsent, its operation `REQUESTED`, the hold recorded and told to
+    /// the session's clients by `integration.sign_in.requested` and to a host
+    /// whose person reads its terminal
+    /// ([`crate::waits::ExecutionWaits::subscribe_sign_ins`]); the time waited
+    /// added to the execution's deadline.
+    ///
+    /// `None` when the integration was signed in to since the hold: the call
+    /// is prepared again under its own operation, authorized again as a held
+    /// call is, and sent once, or held again if it still needs a sign-in.
+    /// Otherwise the outcome it ended with, recorded, nothing of it sent: the
+    /// person declined, read here from the decline's record so the writer
+    /// of an operation in flight stays this process, `FAILED` and raised as
+    /// `oath.SignInDeclined`; no sign-in came within
+    /// [`crate::waits::SIGN_IN_LIFETIME`], `FAILED` and raised as
+    /// `oath.SignInRequired`; or the execution ended first, `CANCELLED`.
+    #[allow(clippy::too_many_arguments)]
+    async fn wait_for_sign_in(
+        &self,
+        handle: &SessionHandle,
+        turn_id: TurnId,
+        progress: &mut TurnProgress,
+        operation_id: OperationId,
+        call: &oath_inference::contract::ToolCall,
+        (integration_id, integration): (oath_core::ids::ExtensionId, &str),
+        origin: &CallOrigin,
+        inside: &Inside,
+    ) -> Result<Option<ToolOutcome>, StopReason> {
+        use crate::waits::SignInSettled;
+        let held = self.record_sign_in_hold(
+            handle,
+            turn_id,
+            progress,
+            operation_id,
+            call,
+            integration_id,
+            true,
+        )?;
+        self.waits.tell_sign_in(crate::waits::WaitingSignIn {
+            session_id: handle.session_id,
+            operation_id,
+            tool: call.name.clone(),
+            integration_id,
+            integration: integration.to_owned(),
+        });
+        // Held, and nothing of the call sent: a host that ends here leaves
+        // the execution `UNKNOWN` and the call, never marked dispatched,
+        // settled `CANCELLED` at the next start (row).
+        oath_core::failpoint!("sdk.waiting_for_sign_in");
+        let mut stop = origin.stop(self);
+        inside.person.begin();
+        let settled = crate::waits::sign_in(
+            self.writer,
+            self.clock,
+            crate::waits::HeldSignIn {
+                session_id: handle.session_id,
+                operation_id,
+                integration_id,
+                held_seq: held.global_seq,
+                held_at: held.occurred_at,
+            },
+            &mut stop,
+        )
+        .await;
+        inside.person.end();
+        let mut ended = match settled.map_err(StopReason::Host)? {
+            SignInSettled::SignedIn => return Ok(None),
+            SignInSettled::Declined => ToolCatalog::failed(
+                operation_id,
+                call,
+                &oath_execution::CapabilityError::SignInDeclined {
+                    integration: integration.to_owned(),
+                },
+            ),
+            SignInSettled::Lapsed => ToolCatalog::failed(
+                operation_id,
+                call,
+                &oath_execution::CapabilityError::SignInNeeded {
+                    integration: integration.to_owned(),
+                    scopes: Vec::new(),
+                    detail: format!(
+                        "no sign-in to integration {integration} came within a day of the call \
+                         waiting for it, so the call was not sent; sign in with `oath extension \
+                         login {integration}` and call it again"
+                    ),
+                },
+            ),
+            SignInSettled::Stopped => self.unrun(
+                operation_id,
+                call,
+                "its execution ended before its person signed in, and nothing of it was sent",
+                OperationStatus::Cancelled,
+            ),
+        };
+        // Ended here, never sent: nothing of it is held again.
+        ended.needs_sign_in = false;
+        self.record_call_outcome(handle, turn_id, progress, call, &ended, origin)?;
+        Ok(Some(ended))
     }
 
     /// The outcome of a call that was never run, saying `why`: `CANCELLED`

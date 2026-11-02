@@ -33,7 +33,9 @@
 //!
 //! A display printed as text. A pending sign-in started or declined with a
 //! command, its address printed and nothing opened; a person's MCP prompt
-//! invoked as `/mcp.<integration>.<prompt>` and listed by `:prompts`.
+//! invoked as `/mcp.<integration>.<prompt>` and listed by `:prompts`. A call
+//! held for a sign-in shown as it is held, one from Python saying so, and a
+//! decline as what it ended.
 
 #![forbid(unsafe_code)]
 

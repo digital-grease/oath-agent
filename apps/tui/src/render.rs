@@ -96,12 +96,18 @@ pub trait Renderer: Send {
             ));
         }
         // Its calls waiting for their person to sign in to a remote MCP
-        // server: the person starts the sign-in, or declines it, from here.
+        // server: the person starts the sign-in, or declines it, from here. One
+        // from an execution's code says so.
         for pending in &snapshot.pending_sign_ins {
             self.line(&format!(
-                "sign-in   {} waits for you to sign in to integration {}{}: `:signin {}` \
+                "sign-in   {}{} waits for you to sign in to integration {}{}: `:signin {}` \
                  starts it, `:decline {}` declines it",
                 pending.tool,
+                if pending.from_code {
+                    ", called from Python,"
+                } else {
+                    ""
+                },
                 pending.integration,
                 pending
                     .issuer
@@ -321,6 +327,44 @@ pub fn describe(frame: &EventFrame) -> String {
         // nothing else, so HTML and SVG, which can carry script, are named,
         // never rendered.
         "kernel.display.produced" => Some(display(frame)),
+        // A call held for its person's sign-in: one from an execution's code,
+        // whose turn goes on running, is shown with the commands that start and
+        // decline it, saying it comes from Python; the model's is, once its
+        // turn waits, by `turn.waiting` below.
+        "integration.sign_in.requested" => {
+            let field = |name: &str| frame.data.get(name).and_then(|value| value.as_str());
+            field("integration_id").map(|integration| {
+                let tool = field("tool").unwrap_or("a call");
+                if frame
+                    .data
+                    .get("from_code")
+                    .and_then(serde_json::Value::as_bool)
+                    == Some(true)
+                {
+                    format!(
+                        "  {tool}, called from Python, waits for you to sign in to integration \
+                         {integration}, nothing of it sent: `:signin` starts it, `:decline` \
+                         declines it"
+                    )
+                } else {
+                    format!(
+                        "  {tool} is held, nothing of it sent, until you sign in to integration \
+                         {integration}"
+                    )
+                }
+            })
+        }
+        // The person declined: the held calls it names are not sent.
+        "integration.sign_in.declined" => frame
+            .data
+            .get("operation_ids")
+            .and_then(serde_json::Value::as_array)
+            .map(|operations| {
+                format!(
+                    "  declined: {} held call(s) will not be sent",
+                    operations.len()
+                )
+            }),
         // A call held for its person's sign-in: the shell starts it or declines
         // it.
         "turn.waiting" => frame
@@ -633,6 +677,70 @@ mod tests {
         ));
         assert!(waiting.contains(":signin"), "{waiting}");
         assert!(waiting.contains(&integration.to_string()), "{waiting}");
+
+        // A call from Python waiting for a sign-in is shown as the model's is,
+        // with the commands that start and decline it, saying it comes from
+        // Python, in the snapshot and as it is held; the model's held call says
+        // only that it is held, its turn's wait giving the commands; and a
+        // decline says what it ended.
+        let snapshot = SessionSnapshot {
+            pending_sign_ins: vec![oath_protocol::dto::PendingSignIn {
+                from_code: true,
+                ..snapshot.pending_sign_ins[0].clone()
+            }],
+            ..snapshot
+        };
+        let mut lines = Lines(Vec::new());
+        lines.snapshot(&snapshot, false);
+        let shown = lines
+            .0
+            .iter()
+            .find(|line| line.starts_with("sign-in"))
+            .expect("the pending sign-in from code is shown");
+        for part in [
+            "called from Python",
+            &format!(":signin {integration}"),
+            &format!(":decline {integration}"),
+        ] {
+            assert!(shown.contains(part), "{shown}");
+        }
+        let held = |from_code: bool| {
+            describe(&frame(
+                PublicEvent::IntegrationSignInRequested,
+                serde_json::json!({
+                    "integration_id": integration.to_string(),
+                    "operation_id": operation_id.to_string(),
+                    "turn_id": "t",
+                    "agent_id": "a",
+                    "tool": "mcp.tracker.get_issue",
+                    "from_code": from_code,
+                }),
+            ))
+        };
+        let from_code = held(true);
+        for part in [
+            "mcp.tracker.get_issue",
+            "called from Python",
+            ":signin",
+            ":decline",
+            &integration.to_string(),
+        ] {
+            assert!(from_code.contains(part), "{from_code}");
+        }
+        let models = held(false);
+        assert!(models.contains("is held"), "{models}");
+        assert!(!models.contains("Python"), "{models}");
+        let declined = describe(&frame(
+            PublicEvent::IntegrationSignInDeclined,
+            serde_json::json!({
+                "integration_id": integration.to_string(),
+                "operation_ids": [operation_id.to_string()],
+            }),
+        ));
+        assert!(
+            declined.contains("1 held call(s) will not be sent"),
+            "{declined}"
+        );
 
         // An instruction file an agent may have changed is shown, never its
         // text, with the command that accepts it at the digest shown.

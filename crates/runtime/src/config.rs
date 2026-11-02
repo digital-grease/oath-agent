@@ -313,9 +313,12 @@ impl RuntimeConfig {
 
     /// A host with no person to ask, an evaluation lab's: a call from an
     /// execution's code that needs an approval raises `approval_required` at
-    /// once rather than waiting for an answer no one would give.
+    /// once rather than waiting for an answer no one would give, and one that
+    /// needs its person's sign-in raises `sign_in_required`. Public so that a
+    /// host embedding the runtime with no person behind it says so, as the lab
+    /// does.
     #[must_use]
-    pub(crate) const fn without_a_person(mut self) -> Self {
+    pub const fn without_a_person(mut self) -> Self {
         self.asks_a_person = false;
         self
     }

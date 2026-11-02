@@ -643,10 +643,11 @@ enum ExtensionCommand {
     ///
     /// While it is signed in, the host acts as you at that server whenever
     /// an agent's call to it is authorized. Run at your own terminal. A call
-    /// that waited for the sign-in then goes on.
+    /// that waited for the sign-in then goes on, one from an agent's Python
+    /// code inside the command or daemon running it.
     ///
     /// With `--decline`, signs in to nothing: each call that waits for this
-    /// integration's sign-in fails, and its agent is told.
+    /// integration's sign-in fails, and its agent, or its code, is told.
     Login {
         /// The integration, by its configured name.
         integration: String,
@@ -2681,8 +2682,9 @@ fn run(cli: &Cli) -> Result<(), CliError> {
             }
 
             // This host ends with the command: what it started ends with it.
-            // A call from Python that asks its person waits inside its
-            // execution, and so does this command, saying so.
+            // A call from Python that asks its person, or needs their
+            // sign-in, waits inside its execution, and so does this command,
+            // saying so.
             let instruction = instruction.clone().unwrap_or_default();
             let outcome = run_turn_telling(&runtime, |cancellation| async {
                 match invoked {
@@ -3902,8 +3904,11 @@ fn run_then_shut_down<T>(
 /// Run a turn of this command's own host as [`run_then_shut_down`] does,
 /// saying at the terminal each question a call from an execution's code
 /// waits on, and how to answer it from another terminal, since the command
-/// waits with it. A Ctrl-C cancels the turn, which withdraws a question it
-/// waits on; a second ends the command at once, as an interrupted process ends.
+/// waits with it; and each sign-in such a call waits on, with the commands that
+/// sign in and decline, which the execution finds in the store when another
+/// terminal runs them. A Ctrl-C cancels the turn, which withdraws a question it
+/// waits on and ends a call held for a sign-in unsent; a second ends the
+/// command at once, as an interrupted process ends.
 fn run_turn_telling<T, Fut>(
     runtime: &InProcessSessionRuntime,
     turn: impl FnOnce(Cancellation) -> Fut,
@@ -3913,10 +3918,12 @@ where
 {
     let cancellation = Cancellation::new();
     let mut heard = runtime.execution_waits().subscribe();
+    let mut sign_ins = runtime.execution_waits().subscribe_sign_ins();
     block_on(async {
         let turn = turn(cancellation.clone());
         tokio::pin!(turn);
         let mut listening = true;
+        let mut listening_for_sign_ins = true;
         let mut interrupted = false;
         let outcome = loop {
             tokio::select! {
@@ -3926,14 +3933,21 @@ where
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => listening = false,
                 },
+                sign_in = sign_ins.recv(), if listening_for_sign_ins => match sign_in {
+                    Ok(sign_in) => print_waiting_sign_in(&sign_in),
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                        listening_for_sign_ins = false;
+                    }
+                },
                 stop = tokio::signal::ctrl_c() => {
                     if stop.is_err() || interrupted {
                         std::process::exit(130);
                     }
                     interrupted = true;
                     eprintln!(
-                        "oath: cancelling the turn; a question it waits on is withdrawn (Ctrl-C \
-                         again ends the command now)"
+                        "oath: cancelling the turn; a question it waits on is withdrawn, and a \
+                         call held for a sign-in is not sent (Ctrl-C again ends the command now)"
                     );
                     cancellation.cancel();
                 }
@@ -3974,6 +3988,25 @@ fn print_waiting(question: &oath_runtime::waits::WaitingQuestion) {
          `oath approval resolve {} <{}>`, or press Ctrl-C to cancel the turn",
         question.approval_id,
         offered.join("|")
+    );
+}
+
+/// Say a sign-in an execution's call waits on: the integration, that
+/// nothing of the call was sent, and the commands another terminal runs to
+/// sign in or decline, which name no address. The command goes on by itself
+/// once either is given; nothing need be resumed.
+fn print_waiting_sign_in(sign_in: &oath_runtime::waits::WaitingSignIn) {
+    let name = &sign_in.integration;
+    println!();
+    println!("waiting   sign-in to integration {name}");
+    println!(
+        "the code's call to {} waits for you to sign in, and nothing of it was sent",
+        sign_in.tool
+    );
+    println!(
+        "sign in from another terminal with `oath extension login {name}`, or decline with \
+         `oath extension login {name} --decline`, which fails the call; the code goes on \
+         either way. Or press Ctrl-C to cancel the turn"
     );
 }
 

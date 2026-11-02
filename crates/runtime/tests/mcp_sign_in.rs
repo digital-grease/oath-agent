@@ -251,6 +251,52 @@ impl Lab {
         .unwrap()
         .with_extension_directories(self.directories())
         .with_mcp_sessions(self.sessions());
+        self.runtime_with(config)
+    }
+
+    /// A runtime that runs Python, in the managed runtime every test
+    /// shares, driven by `turns`, granted the direct tools' capabilities
+    /// and reading the catalog; with no person to ask, as a lab's host,
+    /// when `person` is false (a call from code that needs a sign-in).
+    pub(crate) fn runtime_with_python(
+        &self,
+        turns: &[Value],
+        person: bool,
+    ) -> InProcessSessionRuntime {
+        self.runtime_with_python_granting(turns, person, &[])
+    }
+
+    /// As [`Self::runtime_with_python`], granted `extra` too.
+    pub(crate) fn runtime_with_python_granting(
+        &self,
+        turns: &[Value],
+        person: bool,
+        extra: &[&'static str],
+    ) -> InProcessSessionRuntime {
+        let mut config = RuntimeConfig::new(
+            self.dir.path().join("workspace"),
+            ModelSource::Scripted {
+                script: json!({ "turns": turns }).to_string(),
+            },
+        )
+        .granting(
+            oath_runtime::tool_capabilities()
+                .into_iter()
+                .chain(["integration.catalog.read"])
+                .chain(extra.iter().copied())
+                .collect::<Vec<_>>(),
+        )
+        .unwrap()
+        .with_extension_directories(self.directories())
+        .with_mcp_sessions(self.sessions())
+        .with_python(crate::sdk_host::python_data());
+        if !person {
+            config = config.without_a_person();
+        }
+        self.runtime_with(config)
+    }
+
+    fn runtime_with(&self, config: RuntimeConfig) -> InProcessSessionRuntime {
         InProcessSessionRuntime::with_credential_resolver(
             Arc::clone(&self.db),
             Arc::clone(&self.writer),

@@ -173,6 +173,10 @@ pub const POINTS: &[(&str, &str)] = &[
         "a call from an execution's code asked its person and waits inside the execution, nothing of it run",
     ),
     (
+        "sdk.waiting_for_sign_in",
+        "a call from an execution's code held for its person's sign-in, the hold committed, nothing of it sent",
+    ),
+    (
         "drafts.case_saved",
         "an accepted draft's case kept, its acceptance not recorded",
     ),

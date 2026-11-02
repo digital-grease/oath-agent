@@ -98,6 +98,36 @@ impl Lab {
     /// tracker's tool, its person allowing it for the session, and whose
     /// next prompts each call it once more.
     pub(crate) async fn new() -> Self {
+        let script = serde_json::json!({ "turns": [
+            call("integrations.search_tools", serde_json::json!({"query": "issue"})),
+            call("integrations.use", serde_json::json!({"tool": TOOL})),
+            call(TOOL, serde_json::json!({"id": 7})),
+            text("first"),
+            call(TOOL, serde_json::json!({"id": 7})),
+            text("second"),
+            call(TOOL, serde_json::json!({"id": 7})),
+            text("third"),
+        ]})
+        .to_string();
+        Self::scripted(&script, false).await
+    }
+
+    /// A daemon running Python whose first prompt searches, selects and
+    /// calls the tracker's tool, and whose second runs code that calls it.
+    pub(crate) async fn running_python() -> Self {
+        let script = serde_json::json!({ "turns": [
+            call("integrations.search_tools", serde_json::json!({"query": "issue"})),
+            call("integrations.use", serde_json::json!({"tool": TOOL})),
+            call(TOOL, serde_json::json!({"id": 7})),
+            text("first"),
+            call("python.execute", serde_json::json!({"code": CALLS_FROM_CODE})),
+            text("the code went on"),
+        ]})
+        .to_string();
+        Self::scripted(&script, true).await
+    }
+
+    async fn scripted(script: &str, python: bool) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let fake = Arc::new(FakeMcpAuth::default());
         fake.serve().await;
@@ -124,19 +154,12 @@ impl Lab {
             Arc::new(oath_core::time::SystemClock),
         )
         .unwrap();
-        let script = serde_json::json!({ "turns": [
-            call("integrations.search_tools", serde_json::json!({"query": "issue"})),
-            call("integrations.use", serde_json::json!({"tool": TOOL})),
-            call(TOOL, serde_json::json!({"id": 7})),
-            text("first"),
-            call(TOOL, serde_json::json!({"id": 7})),
-            text("second"),
-            call(TOOL, serde_json::json!({"id": 7})),
-            text("third"),
-        ]})
-        .to_string();
-        let harness =
-            Harness::start_with_integrations(&script, config.clone(), sessions.clone()).await;
+        let harness = if python {
+            Harness::start_with_integrations_and_python(script, config.clone(), sessions.clone())
+                .await
+        } else {
+            Harness::start_with_integrations(script, config.clone(), sessions.clone()).await
+        };
         Self {
             _dir: dir,
             config,
@@ -502,5 +525,122 @@ fn signing_in_and_declining_are_acts_a_person_takes() {
             session_id: None,
         })
         .acts_on_authority()
+    );
+}
+
+/// Code that calls the tracker's tool, saying how it went.
+const CALLS_FROM_CODE: &str = "import oath\n\
+    try:\n    \
+        r = await oath.integrations.call('mcp.tracker.get_issue', id=7)\n    \
+        print('got=' + r.text)\n\
+    except oath.OathError as e:\n    \
+        print('raised=' + type(e).__name__)\n";
+
+// Over the socket, a call from Python whose person signed out is held inside
+// its execution, its hold reaching the session's clients as
+// `integration.sign_in.requested` naming it `from_code`, and the snapshot
+// listing it `from_code`, its turn running and never waiting; a client's
+// `integration.sign_in` wakes it once the browser comes back, the daemon
+// hearing its own sign-in, and it is sent once, in the same execution, the
+// pending sign-in then gone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_clients_sign_in_wakes_a_call_from_code_waiting_in_its_execution() {
+    let lab = Lab::running_python().await;
+    lab.sign_in_at_the_terminal().await;
+    let (client, mut events) = lab.harness.client().await;
+    let (reader, _reader_events) = lab.harness.client().await;
+    let session_id = session(&client).await;
+    client
+        .call(Request::SessionAttach(SessionAttachParams {
+            session_id,
+            cursor: None,
+        }))
+        .await
+        .expect("attach");
+    prompt(&client, session_id, "check issue 7").await;
+    common::wait_for(&mut events, |frame| {
+        frame.session_id == Some(session_id) && frame.event.as_str() == "approval.requested"
+    })
+    .await;
+    allow(&client, &reader, session_id).await;
+    ended(&mut events, session_id, "TURN_COMPLETE").await;
+    lab.host()
+        .sign_out_integration("tracker", LOCAL_USER)
+        .await
+        .unwrap();
+    let before = lab.tool_calls();
+
+    // The prompt is answered once its turn ends, which runs while the code
+    // waits: sent from a client of its own, as an editor's would be.
+    let (prompter, _prompter_events) = lab.harness.client().await;
+    let prompting = tokio::spawn(async move {
+        prompt(&prompter, session_id, "check it from code").await;
+    });
+    let held = common::wait_for(&mut events, |frame| {
+        frame.session_id == Some(session_id)
+            && frame.event.as_str() == "integration.sign_in.requested"
+    })
+    .await;
+    assert_eq!(held.data["from_code"], true);
+    assert_eq!(held.data["tool"], TOOL);
+    assert_eq!(
+        held.data["integration_id"],
+        lab.integration_id().to_string()
+    );
+    let waiting = snapshot(&reader, session_id).await;
+    let [pending] = &waiting.pending_sign_ins[..] else {
+        panic!("one pending sign-in: {waiting:?}");
+    };
+    assert!(pending.from_code);
+    assert_eq!(pending.tool, TOOL);
+    assert_eq!(pending.operation_id.to_string(), held.data["operation_id"]);
+    assert_eq!(pending.turn_id.to_string(), held.data["turn_id"]);
+    assert_eq!(lab.tool_calls(), before, "nothing of the call was sent");
+
+    let Response::IntegrationSignIn(started) = client
+        .call(Request::IntegrationSignIn(IntegrationSignInParams {
+            integration_id: lab.integration_id(),
+        }))
+        .await
+        .expect("a sign-in starts")
+    else {
+        panic!("not a sign-in's result");
+    };
+    let fake = Arc::clone(&lab.fake);
+    let address = started.address.clone();
+    tokio::task::spawn_blocking(move || browse(&fake, &address))
+        .await
+        .unwrap();
+    ended(&mut events, session_id, "TURN_COMPLETE").await;
+    prompting.await.unwrap();
+    assert_eq!(lab.tool_calls(), before + 1, "sent once");
+    assert!(
+        snapshot(&reader, session_id)
+            .await
+            .pending_sign_ins
+            .is_empty()
+    );
+    let store = oath_store::SqliteEventStore::new(
+        Arc::new(
+            oath_store::Database::open(oath_store::DatabaseConfig::new(
+                lab.harness.data_dir().join("state.db"),
+            ))
+            .unwrap(),
+        ),
+        Arc::new(oath_core::event::UpcasterRegistry::builtin()),
+    );
+    let recorded =
+        oath_store::EventStore::read(&store, &oath_store::EventQuery::for_session(session_id))
+            .unwrap();
+    assert!(
+        recorded.iter().any(|e| matches!(&e.payload,
+            oath_core::event::DomainEvent::OperationCompleted(c)
+                if format!("{:?}", c.observation).contains("got=issue 7 is open"))),
+        "the code was given the value"
+    );
+    assert!(
+        !recorded.iter().any(|e| matches!(&e.payload,
+            oath_core::event::DomainEvent::TurnWaiting(w) if w.integration_id.is_some())),
+        "no turn waited for the sign-in"
     );
 }

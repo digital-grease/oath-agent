@@ -1233,6 +1233,81 @@ fn a_host_killed_while_a_call_waits_for_a_sign_in_keeps_the_wait_and_sends_it_on
     assert_eq!(signing.calls(), 2, "and never again");
 }
 
+// ("Ending first"), row: a host killed while a call from an execution's code
+// waits for its person's sign-in, the hold committed and nothing of the call
+// sent. Unlike a turn's held call, which waits durably, this one was in a
+// running turn: a sign-in the person gives before any host starts is no one's
+// to wake, finds nothing to send and leaves nothing to decline; the next host
+// finds the execution `UNKNOWN`, as a lost kernel's is, and the call
+// `CANCELLED`, never authorized nor sent (invariant 12).
+#[test]
+fn a_host_killed_while_a_call_from_python_waits_for_a_sign_in_leaves_it_cancelled_and_unsent() {
+    let signing = Signing::start(|_| {});
+    let lab = Lab::new();
+    with_python(&lab);
+    signing.declare(&lab);
+    signing.login(&lab);
+    let session = signing.reading(&lab);
+    lab.succeed(&["extension", "logout", "tracker"]);
+
+    lab.prompt(
+        session,
+        &[
+            python(
+                "import oath\nr = await oath.integrations.call('mcp.tracker.get_issue', id=7)\nprint(r.text)",
+            ),
+            answer("read it"),
+        ],
+        Some("sdk.waiting_for_sign_in"),
+    );
+    assert_eq!(signing.calls(), 1, "the held call was never sent");
+    let held = lab.operations("mcp.tracker.get_issue").pop().unwrap();
+    assert_eq!(held.status, OperationStatus::Requested);
+    assert!(
+        lab.events().iter().any(|e| matches!(&e.payload,
+            DomainEvent::IntegrationSignInRequested(h)
+                if h.operation_id == held.id && h.from_code)),
+        "the hold was committed"
+    );
+    let turn = lab
+        .turns(session)
+        .into_iter()
+        .max_by_key(|turn| turn.started_at)
+        .unwrap();
+    assert_eq!(turn.status, TurnStatus::Running, "the turn never waited");
+    // The person signs in before any host starts: no host's execution
+    // waits for it, and the call is no longer held, so there is nothing
+    // left to decline.
+    signing.login(&lab);
+    let declined = lab.oath(&["extension", "login", "tracker", "--decline"], None);
+    assert!(!declined.status.success(), "nothing was left to decline");
+    assert!(
+        String::from_utf8_lossy(&declined.stderr).contains("no call waits"),
+        "{}",
+        String::from_utf8_lossy(&declined.stderr)
+    );
+    assert_eq!(signing.calls(), 1, "nor sent by the sign-in");
+
+    lab.start_a_host();
+    assert_eq!(
+        lab.operation("python.execute").status,
+        OperationStatus::Unknown
+    );
+    let after = lab.operation_by_id(held.id);
+    assert_eq!(after.status, OperationStatus::Cancelled, "never UNKNOWN");
+    assert!(
+        !lab.events().iter().any(|e| matches!(&e.payload,
+            DomainEvent::OperationAuthorized(a) if a.operation_id == held.id)),
+        "never authorized"
+    );
+    assert_eq!(lab.outcome(turn.id), LoopOutcome::Interrupted);
+    assert_eq!(signing.calls(), 1, "never sent");
+    assert_eq!(
+        lab.operation_by_id(held.id).status,
+        OperationStatus::Cancelled
+    );
+}
+
 /// A tools-only MCP server over stdio, run by the host's own Python: what a
 /// local server declaring the network is, for the row that kills its
 /// launch.

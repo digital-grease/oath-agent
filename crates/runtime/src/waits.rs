@@ -16,13 +16,22 @@
 //! - **Children and remote tasks** a join names, which run while their
 //!   parent's code waits for them, as they run while its turn waits.
 //! - **Processes** a `ProcessHandle.wait()` names.
+//! - **A person's sign-in** to a remote MCP server a call needs. The call is
+//!   held unsent, its operation `REQUESTED`, the hold recorded by
+//!   `integration.sign_in.requested` naming it `from_code`, and it waits until
+//!   the integration's `integration.signed_in` commits, the person declines
+//!   (`integration.sign_in.declined` naming it), the wait lapses
+//!   ([`SIGN_IN_LIFETIME`]) or its execution ends first. The time waited is not
+//!   counted against the execution's timeout, as an answer's is not.
 //!
 //! The second and third count against the execution's timeout, since no
 //! person is being waited for. Each wakes from what moves it: an answer,
-//! a child's or a remote task's change, or a process's end, committed by
-//! this host and heard on its ledger's bus; and, for what another process
-//! commits, an answer given by `oath approval resolve` beside an embedded
-//! command, by looking at the store every [`ANSWER_POLL`].
+//! a sign-in or a decline, a child's or a remote task's change, or a
+//! process's end, committed by this host and heard on its ledger's bus;
+//! and, for what another process commits, an answer given by `oath
+//! approval resolve` or a sign-in or decline by `oath extension login`
+//! beside an embedded command, by looking at the store every
+//! [`ANSWER_POLL`].
 
 use std::time::Duration;
 
@@ -42,6 +51,12 @@ use crate::error::{RuntimeError, RuntimeResult};
 /// call hears an answer at once, from its commit on the ledger's bus; this is
 /// how an embedded command hears one another process committed, and how any
 /// wait notices a question's time has passed.
+///
+/// A call waiting for its person's sign-in looks as often, for the same
+/// reasons (**Provisional**, poll): a sign-in or decline another process
+/// commits, `oath extension login` at the person's terminal or a daemon's
+/// client, is found within it, sooner than a daemon's `SIGN_IN_POLL` finds one
+/// for a waiting turn, and its lapse is noticed.
 pub const ANSWER_POLL: Duration = Duration::from_millis(250);
 
 /// A question a call inside an execution waits on, told to a host whose
@@ -67,14 +82,36 @@ pub struct WaitingQuestion {
     pub taint: Option<oath_core::task::TaintKind>,
 }
 
+/// A sign-in a call inside an execution waits on, told to a host whose
+/// person reads its terminal (a command-line host "prints the integration, the
+/// address-free command that signs in and the one that declines"). A daemon's
+/// clients are told by `integration.sign_in.requested`, as for a turn's held
+/// call. Never a token, an address or a scope's consent text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WaitingSignIn {
+    /// The session whose execution waits.
+    pub session_id: SessionId,
+    /// The held call.
+    pub operation_id: OperationId,
+    /// The tool the call is of, by its local name.
+    pub tool: String,
+    /// The integration whose sign-in it waits for.
+    pub integration_id: oath_core::ids::ExtensionId,
+    /// The integration's configured name, which `oath extension login`
+    /// takes.
+    pub integration: String,
+}
+
 /// How a host's executions wait.
 #[derive(Debug)]
 pub struct ExecutionWaits {
     /// Whether a person may be asked: false on a host with none, an
     /// evaluation lab's, where a call that needs an approval raises
-    /// `approval_required` at once, as it did before the fifth unit.
+    /// `approval_required` at once, as it did, and one that needs a sign-in
+    /// raises `sign_in_required`.
     asks_a_person: bool,
     told: tokio::sync::broadcast::Sender<WaitingQuestion>,
+    told_sign_ins: tokio::sync::broadcast::Sender<WaitingSignIn>,
 }
 
 impl ExecutionWaits {
@@ -87,13 +124,27 @@ impl ExecutionWaits {
         Self {
             asks_a_person,
             told: tokio::sync::broadcast::Sender::new(Self::TOLD_BUFFER),
+            told_sign_ins: tokio::sync::broadcast::Sender::new(Self::TOLD_BUFFER),
         }
     }
 
-    /// Whether a call that needs an approval may wait for a person here.
+    /// Whether a call that needs an approval, or a sign-in, may wait for a
+    /// person here.
     #[must_use]
     pub const fn asks_a_person(&self) -> bool {
         self.asks_a_person
+    }
+
+    /// Hear each sign-in a call inside an execution starts to wait on.
+    #[must_use]
+    pub fn subscribe_sign_ins(&self) -> tokio::sync::broadcast::Receiver<WaitingSignIn> {
+        self.told_sign_ins.subscribe()
+    }
+
+    /// Tell whoever listens of a sign-in waited on; no one listening is no
+    /// failure.
+    pub(crate) fn tell_sign_in(&self, sign_in: WaitingSignIn) {
+        let _ = self.told_sign_ins.send(sign_in);
     }
 
     /// Hear each question a call inside an execution starts to wait on.
@@ -178,6 +229,136 @@ pub(crate) async fn answer(
     }
 }
 
+/// How long a call from code waits for its person to sign in before the
+/// wait lapses.
+///
+/// **Provisional**, number: an approval's lapse
+/// ([`oath_execution::APPROVAL_LIFETIME`]), so a person is given as long to
+/// sign in as to answer a question, a day covering one who steps away
+/// overnight. The time is not counted against the execution's timeout, so it is
+/// the only bound on how long the execution waits. Held to the approval's by a
+/// test rather than defined from it, so a change to either is a decision about
+/// both.
+pub const SIGN_IN_LIFETIME: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// How a sign-in a call from code waited on was settled.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SignInSettled {
+    /// The integration's `integration.signed_in` committed after the hold:
+    /// the call is prepared again.
+    SignedIn,
+    /// The person declined: an `integration.sign_in.declined` naming the
+    /// call committed after the hold.
+    Declined,
+    /// [`SIGN_IN_LIFETIME`] passed with neither.
+    Lapsed,
+    /// The execution ended first: its time, its turn's cancellation or
+    /// interrupt, a person's restart of its kernel, or its kernel's end.
+    Stopped,
+}
+
+/// A call held for its person's sign-in, as [`sign_in`] waits on it.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct HeldSignIn {
+    /// The session whose stream a decline is recorded on.
+    pub(crate) session_id: SessionId,
+    /// The held call.
+    pub(crate) operation_id: OperationId,
+    /// The integration it waits for.
+    pub(crate) integration_id: oath_core::ids::ExtensionId,
+    /// Its hold's place in the ledger: a sign-in or a decline counts only
+    /// after it.
+    pub(crate) held_seq: oath_core::event::GlobalSeq,
+    /// When it was held, from which it lapses.
+    pub(crate) held_at: oath_core::time::Timestamp,
+}
+
+/// Wait until the sign-in `held` waits on is settled, or `stop`, reading the
+/// store each time something may have moved it: a sign-in or decline this host
+/// commits, heard on its ledger's bus, or one another process commits, found
+/// within [`ANSWER_POLL`]. A sign-in and a decline both after the hold settle
+/// it by whichever came first, so a decline a person gave once signed in, or
+/// the reverse, is read as they gave them.
+///
+/// # Errors
+///
+/// Returns the store's error.
+pub(crate) async fn sign_in(
+    writer: &EventWriter,
+    clock: &dyn Clock,
+    held: HeldSignIn,
+    stop: &mut tokio::sync::watch::Receiver<bool>,
+) -> RuntimeResult<SignInSettled> {
+    let mut bus = writer.subscribe();
+    loop {
+        if let Some(settled) = sign_in_settled(writer, held)? {
+            return Ok(settled);
+        }
+        if clock.now() >= held.held_at.saturating_add(SIGN_IN_LIFETIME) {
+            return Ok(SignInSettled::Lapsed);
+        }
+        if *stop.borrow() {
+            return Ok(SignInSettled::Stopped);
+        }
+        something_changes(&mut bus, stop, |event| about_sign_in(event, held)).await;
+    }
+}
+
+/// Whether `held`'s integration was signed in to, or its call declined,
+/// after its hold, read from the store: whichever came first.
+fn sign_in_settled(writer: &EventWriter, held: HeldSignIn) -> RuntimeResult<Option<SignInSettled>> {
+    use oath_core::event::{EventType, StreamRef};
+    use oath_store::EventStore as _;
+    let store = oath_store::SqliteEventStore::from_writer(writer);
+    let signed_in = store
+        .read(&oath_store::EventQuery {
+            stream: Some(StreamRef::extension(held.integration_id)),
+            after_global_seq: Some(held.held_seq),
+            event_type: Some(
+                EventType::new("integration.signed_in")
+                    .expect("a built-in event type name is valid"),
+            ),
+            limit: Some(1),
+            ..oath_store::EventQuery::default()
+        })?
+        .first()
+        .map(|event| event.global_seq);
+    let declined = store
+        .read(&oath_store::EventQuery {
+            stream: Some(StreamRef::session(held.session_id)),
+            after_global_seq: Some(held.held_seq),
+            event_type: Some(
+                EventType::new("integration.sign_in.declined")
+                    .expect("a built-in event type name is valid"),
+            ),
+            ..oath_store::EventQuery::default()
+        })?
+        .into_iter()
+        .find(|event| {
+            matches!(&event.payload, DomainEvent::IntegrationSignInDeclined(declined)
+                if declined.operation_ids.contains(&held.operation_id))
+        })
+        .map(|event| event.global_seq);
+    Ok(match (signed_in, declined) {
+        (Some(signed), Some(declined)) if declined < signed => Some(SignInSettled::Declined),
+        (Some(_), _) => Some(SignInSettled::SignedIn),
+        (None, Some(_)) => Some(SignInSettled::Declined),
+        (None, None) => None,
+    })
+}
+
+/// Whether `event` may settle `held`: its integration's sign-in, or a
+/// decline naming its call.
+fn about_sign_in(event: &EventEnvelope, held: HeldSignIn) -> bool {
+    match &event.payload {
+        DomainEvent::IntegrationSignedIn(signed) => signed.extension_id == held.integration_id,
+        DomainEvent::IntegrationSignInDeclined(declined) => {
+            declined.operation_ids.contains(&held.operation_id)
+        }
+        _ => false,
+    }
+}
+
 /// Whether `event` settles `approval_id`.
 fn about_question(event: &EventEnvelope, approval_id: ApprovalRequestId) -> bool {
     match &event.payload {
@@ -231,6 +412,213 @@ mod tests {
     #[test]
     fn an_embedded_command_looks_for_its_answer_every_quarter_second() {
         assert_eq!(ANSWER_POLL, Duration::from_millis(250));
+    }
+
+    // ("Provisional, an approval's lapse"): a person is given as long to sign
+    // in as to answer a question, and a change to either is a decision about
+    // both.
+    #[test]
+    fn a_sign_in_from_code_lapses_after_an_approvals_lifetime_a_day() {
+        assert_eq!(SIGN_IN_LIFETIME, Duration::from_secs(24 * 60 * 60));
+        assert_eq!(SIGN_IN_LIFETIME, oath_execution::APPROVAL_LIFETIME);
+    }
+
+    // A host whose person reads its terminal is told of each sign-in a call
+    // inside an execution waits on, naming the integration and the call and
+    // never a token.
+    #[tokio::test]
+    async fn a_host_is_told_each_sign_in_an_execution_waits_on() {
+        let waits = ExecutionWaits::new(true);
+        let mut heard = waits.subscribe_sign_ins();
+        let ids = oath_core::ids::SeededIds::new(6);
+        let ids: &dyn oath_core::ids::IdSource = &ids;
+        let sign_in = WaitingSignIn {
+            session_id: ids.next(),
+            operation_id: ids.next(),
+            tool: "mcp.tracker.get_issue".to_owned(),
+            integration_id: ids.next(),
+            integration: "tracker".to_owned(),
+        };
+        waits.tell_sign_in(sign_in.clone());
+        assert_eq!(heard.recv().await.unwrap(), sign_in);
+    }
+
+    /// The next identity `ids` mints.
+    fn next<T: oath_core::ids::TypedId>(ids: &oath_core::ids::SeededIds) -> T {
+        let ids: &dyn oath_core::ids::IdSource = ids;
+        ids.next()
+    }
+
+    /// A store, its writer and a clock, and a call held in it: what
+    /// [`sign_in`] reads.
+    struct Held {
+        _dir: tempfile::TempDir,
+        writer: oath_store::EventWriter,
+        clock: std::sync::Arc<oath_core::time::FixedClock>,
+        held: HeldSignIn,
+        ids: oath_core::ids::SeededIds,
+    }
+
+    impl Held {
+        fn new() -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let db = std::sync::Arc::new(
+                oath_store::Database::open(oath_store::DatabaseConfig::new(
+                    dir.path().join("state.db"),
+                ))
+                .unwrap(),
+            );
+            let clock = std::sync::Arc::new(oath_core::time::FixedClock::new(
+                oath_core::time::Timestamp::UNIX_EPOCH,
+                1_000_000,
+            ));
+            let writer = oath_store::EventWriter::new(db, clock.clone(), 16);
+            let ids = oath_core::ids::SeededIds::new(20);
+            let session_id: SessionId = next(&ids);
+            let operation_id: OperationId = next(&ids);
+            let integration_id: oath_core::ids::ExtensionId = next(&ids);
+            let mut lab = Self {
+                _dir: dir,
+                writer,
+                clock,
+                held: HeldSignIn {
+                    session_id,
+                    operation_id,
+                    integration_id,
+                    held_seq: oath_core::event::GlobalSeq::new(0),
+                    held_at: oath_core::time::Timestamp::UNIX_EPOCH,
+                },
+                ids,
+            };
+            // A sign-in and a decline before the hold, which never count.
+            lab.signed_in(integration_id);
+            lab.declined(&[operation_id]);
+            let hold = lab.commit(
+                oath_core::event::StreamRef::session(session_id),
+                DomainEvent::IntegrationSignInRequested(
+                    oath_core::event::IntegrationSignInRequested {
+                        integration_id,
+                        operation_id,
+                        turn_id: next(&lab.ids),
+                        agent_id: next(&lab.ids),
+                        tool: "mcp.tracker.get_issue".to_owned(),
+                        from_code: true,
+                    },
+                ),
+            );
+            lab.held.held_seq = hold.global_seq;
+            lab.held.held_at = hold.occurred_at;
+            lab
+        }
+
+        fn commit(
+            &self,
+            stream: oath_core::event::StreamRef,
+            payload: DomainEvent,
+        ) -> oath_core::event::EventEnvelope {
+            use oath_core::time::Clock as _;
+            self.writer
+                .commit(
+                    oath_core::event::NewEvent::builder(stream, self.clock.now(), payload).build(),
+                    Vec::new(),
+                )
+                .unwrap()
+        }
+
+        fn signed_in(&self, extension_id: oath_core::ids::ExtensionId) {
+            self.commit(
+                oath_core::event::StreamRef::extension(extension_id),
+                DomainEvent::IntegrationSignedIn(oath_core::event::IntegrationSignedIn {
+                    extension_id,
+                    issuer: "https://auth.example.com".to_owned(),
+                    scopes: Vec::new(),
+                    expires_at: None,
+                    signed_in_by: oath_core::principal::LOCAL_USER,
+                }),
+            );
+        }
+
+        fn declined(&self, operation_ids: &[OperationId]) {
+            self.commit(
+                oath_core::event::StreamRef::session(self.held.session_id),
+                DomainEvent::IntegrationSignInDeclined(
+                    oath_core::event::IntegrationSignInDeclined {
+                        integration_id: self.held.integration_id,
+                        operation_ids: operation_ids.to_vec(),
+                        declined_by: oath_core::principal::LOCAL_USER,
+                    },
+                ),
+            );
+        }
+
+        fn settled(&self) -> Option<SignInSettled> {
+            sign_in_settled(&self.writer, self.held).unwrap()
+        }
+    }
+
+    // A call held for a sign-in is settled only by what comes after its hold:
+    // its own integration's sign-in, or a decline naming it; another
+    // integration's sign-in and a decline naming other calls leave it held.
+    #[test]
+    fn a_held_call_is_settled_only_by_its_integrations_sign_in_or_a_decline_naming_it_after_its_hold()
+     {
+        let lab = Held::new();
+        assert_eq!(
+            lab.settled(),
+            None,
+            "what came before the hold never counts"
+        );
+        lab.signed_in(next(&lab.ids));
+        lab.declined(&[next(&lab.ids)]);
+        assert_eq!(lab.settled(), None);
+        lab.signed_in(lab.held.integration_id);
+        assert_eq!(lab.settled(), Some(SignInSettled::SignedIn));
+        let lab = Held::new();
+        lab.declined(&[next(&lab.ids), lab.held.operation_id]);
+        assert_eq!(lab.settled(), Some(SignInSettled::Declined));
+    }
+
+    // ("Declined", "Woken"): a sign-in and a decline both after the hold settle
+    // it by whichever came first, as the person gave them.
+    #[test]
+    fn a_sign_in_and_a_decline_after_a_hold_settle_it_by_whichever_came_first() {
+        let lab = Held::new();
+        lab.declined(&[lab.held.operation_id]);
+        lab.signed_in(lab.held.integration_id);
+        assert_eq!(lab.settled(), Some(SignInSettled::Declined));
+        let lab = Held::new();
+        lab.signed_in(lab.held.integration_id);
+        lab.declined(&[lab.held.operation_id]);
+        assert_eq!(lab.settled(), Some(SignInSettled::SignedIn));
+    }
+
+    // ("The clock", "Ending first"): a wait lapses by the host's clock a day
+    // after its hold, and not before; an execution that ends first stops it.
+    #[tokio::test]
+    async fn a_sign_in_wait_lapses_a_day_after_its_hold_by_the_hosts_clock_or_stops_first() {
+        let lab = Held::new();
+        let (stopping, mut stop) = tokio::sync::watch::channel(false);
+        lab.clock.advance(SIGN_IN_LIFETIME - Duration::from_secs(1));
+        let waiting = sign_in(&lab.writer, lab.clock.as_ref(), lab.held, &mut stop);
+        tokio::pin!(waiting);
+        assert!(
+            tokio::time::timeout(ANSWER_POLL * 2, &mut waiting)
+                .await
+                .is_err(),
+            "not yet a day"
+        );
+        lab.clock.advance(Duration::from_secs(2));
+        assert_eq!(waiting.await.unwrap(), SignInSettled::Lapsed);
+
+        let lab = Held::new();
+        let mut stop = stopping.subscribe();
+        stopping.send(true).unwrap();
+        assert_eq!(
+            sign_in(&lab.writer, lab.clock.as_ref(), lab.held, &mut stop)
+                .await
+                .unwrap(),
+            SignInSettled::Stopped
+        );
     }
 
     // A host with no person never asks one, and one with a person is told of

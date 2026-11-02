@@ -5,6 +5,12 @@
 //! over a daemon, the daemon wakes the call from the answer its approval desk
 //! is given. Either way the call runs once, in the same execution, and the turn
 //! never waits.
+//!
+//! A call from Python that needs its person's sign-in to a remote MCP
+//! server waits the same way on a command-line host: the command says which
+//! integration, that nothing of the call was sent, and the address-free
+//! commands that sign in and decline, and finds the sign-in or decline another
+//! terminal gives in the store.
 
 use std::io::BufRead as _;
 use std::path::PathBuf;
@@ -14,6 +20,7 @@ use std::sync::Arc;
 use oath_core::event::{DomainEvent, EventEnvelope};
 use oath_core::ids::{ApprovalRequestId, SessionId};
 use oath_core::operation::OperationStatus;
+use oath_runtime::mcp_sign_in::testing::FakeMcpAuth;
 use oath_store::{Database, DatabaseConfig, EventQuery, EventStore as _, SqliteEventStore};
 
 /// A data directory, a project, the managed Python runtime, and the
@@ -413,4 +420,362 @@ fn an_interrupt_of_the_waiting_command_cancels_its_turn_and_withdraws_the_questi
         "withdrawn"
     );
     assert_eq!(lab.read_and_waited(), (OperationStatus::Cancelled, false));
+}
+
+/// A remote MCP server and its authorization server on loopback, the
+/// fake the runtime's tests use, declared to a lab's host as the
+/// integration `tracker`, signed in by an `OAUTH` binding, its `get_issue`
+/// a read.
+struct Tracker {
+    fake: Arc<FakeMcpAuth>,
+    _runtime: tokio::runtime::Runtime,
+}
+
+impl Tracker {
+    fn declare(lab: &Lab) -> Self {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let fake = Arc::new(FakeMcpAuth::default());
+        runtime.block_on(fake.serve());
+        std::fs::create_dir_all(lab.path("config/oath/integrations")).unwrap();
+        std::fs::write(
+            lab.path("config/oath/integrations/tracker.toml"),
+            format!(
+                "schema_version = 1\ntransport = \"http\"\nurl = \"{}\"\n\
+                 credential = \"tracker-oauth\"\nread = [\"get_issue\"]\n",
+                fake.resource()
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            lab.path("config/oath/credentials.toml"),
+            "schema_version = 1\n[credentials.tracker-oauth]\nintegration = \"tracker\"\n\
+             type = \"OAUTH\"\n",
+        )
+        .unwrap();
+        Self {
+            fake,
+            _runtime: runtime,
+        }
+    }
+
+    /// The person signs in at another terminal, in a protected file, the
+    /// test playing their browser.
+    fn login(&self, lab: &Lab) {
+        use std::io::{Read as _, Write as _};
+        let mut child = lab
+            .command(&[
+                "extension",
+                "login",
+                "tracker",
+                "--no-browser",
+                "--store",
+                "file",
+            ])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stdout = std::io::BufReader::new(child.stdout.take().unwrap());
+        let mut shown = String::new();
+        let url = loop {
+            let mut line = String::new();
+            assert!(
+                stdout.read_line(&mut line).unwrap() > 0,
+                "no address was shown: {shown}"
+            );
+            shown.push_str(&line);
+            if line.starts_with("http") {
+                break line.trim().to_owned();
+            }
+        };
+        let target = self.fake.authorize(&url);
+        let port = FakeMcpAuth::callback_port(&url);
+        let mut browser = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        write!(browser, "GET {target} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n").unwrap();
+        let mut page = String::new();
+        browser.read_to_string(&mut page).unwrap();
+        let ended = child.wait_with_output().unwrap();
+        assert!(ended.status.success(), "{shown}");
+    }
+
+    /// How many tool calls reached the server.
+    fn calls(&self) -> usize {
+        self.fake
+            .seen()
+            .iter()
+            .filter(|s| s.target == "/mcp" && s.body.contains("\"tools/call\""))
+            .count()
+    }
+}
+
+/// A turn's command over `turns`, granted the direct tools and the
+/// catalog.
+fn turn(lab: &Lab, verb: &str, session: SessionId, turns: &[serde_json::Value]) -> Command {
+    let script = lab.path(&format!("{verb}-{}.json", turns.len()));
+    std::fs::write(&script, serde_json::json!({ "turns": turns }).to_string()).unwrap();
+    let allow = oath_runtime::tool_capabilities()
+        .into_iter()
+        .chain(["integration.catalog.read"])
+        .collect::<Vec<_>>()
+        .join(",");
+    let session = session.to_string();
+    let repo = lab.repo();
+    let script = script.display().to_string();
+    let mut arguments = vec!["session", verb, &session];
+    if verb == "prompt" {
+        arguments.push("go on");
+    }
+    arguments.extend([
+        "--workspace",
+        &repo,
+        "--model-script",
+        &script,
+        "--allow",
+        &allow,
+    ]);
+    lab.command(&arguments)
+}
+
+fn tool_call(name: &str, arguments: &serde_json::Value) -> serde_json::Value {
+    serde_json::json!({
+        "kind": "RESPOND", "finish_reason": "TOOL_CALL",
+        "items": [{ "kind": "TOOL_CALL", "call_id": "1", "name": name,
+                    "arguments": arguments.to_string() }]
+    })
+}
+
+fn answer(text: &str) -> serde_json::Value {
+    serde_json::json!({
+        "kind": "RESPOND", "finish_reason": "STOP",
+        "items": [{ "kind": "ASSISTANT_TEXT", "text": text }]
+    })
+}
+
+/// A session whose first turn called the tracker's tool while its person
+/// was signed in, they allowing it for the session, after which they
+/// signed out: a later call from code is asked nothing but their sign-in.
+fn signed_out_after_allowing(lab: &Lab, tracker: &Tracker) -> SessionId {
+    tracker.login(lab);
+    let session = lab.session();
+    let first = turn(
+        lab,
+        "prompt",
+        session,
+        &[
+            tool_call(
+                "integrations.search_tools",
+                &serde_json::json!({ "query": "issue" }),
+            ),
+            tool_call(
+                "integrations.use",
+                &serde_json::json!({ "tool": "mcp.tracker.get_issue" }),
+            ),
+            tool_call("mcp.tracker.get_issue", &serde_json::json!({ "id": 7 })),
+        ],
+    )
+    .output()
+    .unwrap();
+    succeed(first, "the first prompt");
+    let pending = oath_store::repository::approval::list_pending(
+        &Database::open(DatabaseConfig::new(lab.path("data/state.db")))
+            .unwrap()
+            .reader()
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(!pending.is_empty(), "the first call is asked about");
+    for question in pending {
+        succeed(
+            lab.oath(&["approval", "resolve", &question.id.to_string(), "session"]),
+            "resolve",
+        );
+    }
+    succeed(
+        turn(lab, "resume", session, &[answer("read it")])
+            .output()
+            .unwrap(),
+        "resume",
+    );
+    assert_eq!(tracker.calls(), 1, "the first call was sent");
+    succeed(lab.oath(&["extension", "logout", "tracker"]), "logout");
+    session
+}
+
+/// Code that calls the tracker's tool, saying how it went.
+const CALLS_THE_TRACKER: &str = "import oath\n\
+    try:\n    \
+        r = await oath.integrations.call('mcp.tracker.get_issue', id=7)\n    \
+        print('got=' + r.text)\n\
+    except oath.OathError as e:\n    \
+        print('raised=' + type(e).__name__)\n";
+
+/// Start the prompt whose code calls the tracker, and read what it says
+/// until it says how to sign in: the command and the lines it said.
+fn waiting_for_a_sign_in(
+    lab: &Lab,
+    session: SessionId,
+) -> (
+    Child,
+    Arc<std::sync::Mutex<Vec<String>>>,
+    std::thread::JoinHandle<()>,
+) {
+    let mut prompting = turn(
+        lab,
+        "prompt",
+        session,
+        &[
+            tool_call(
+                "python.execute",
+                &serde_json::json!({ "code": CALLS_THE_TRACKER }),
+            ),
+            answer("the code went on"),
+        ],
+    )
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped())
+    .spawn()
+    .unwrap();
+    let said = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let reading = {
+        let said = Arc::clone(&said);
+        let stdout = prompting.stdout.take().unwrap();
+        std::thread::spawn(move || {
+            for line in std::io::BufReader::new(stdout).lines() {
+                said.lock().unwrap().push(line.unwrap());
+            }
+        })
+    };
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(180);
+    while !said
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|line| line.contains("--decline"))
+    {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "it never said how to sign in: {:?}",
+            said.lock().unwrap()
+        );
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    (prompting, said, reading)
+}
+
+/// What the session's execution said, as its ending records it.
+fn executed(lab: &Lab) -> String {
+    lab.events()
+        .iter()
+        .filter_map(|e| match &e.payload {
+            DomainEvent::OperationCompleted(done) => Some(format!("{:?}", done.observation)),
+            _ => None,
+        })
+        .filter(|said| said.contains("host call(s)"))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// How the code's call of the tracker ended: the last call of its tool.
+fn code_call(lab: &Lab) -> OperationStatus {
+    let events = lab.events();
+    let id = events
+        .iter()
+        .rev()
+        .find_map(|e| match &e.payload {
+            DomainEvent::ToolCallRequested(r) if r.tool_name == "mcp.tracker.get_issue" => {
+                Some(r.operation_id)
+            }
+            _ => None,
+        })
+        .unwrap();
+    oath_store::repository::operation::get(
+        &Database::open(DatabaseConfig::new(lab.path("data/state.db")))
+            .unwrap()
+            .reader()
+            .unwrap(),
+        id,
+    )
+    .unwrap()
+    .unwrap()
+    .status
+}
+
+// ("Woken"): a command-line host's command waits with its execution while the
+// code's call waits for its person's sign-in, saying which integration, that
+// nothing was sent, and the address-free commands that sign in and decline; a
+// sign-in at another terminal is found in the store, and the call is sent once
+// in the same execution, its value returned to the code, the turn never
+// waiting.
+#[test]
+fn a_command_line_host_says_its_code_waits_for_a_sign_in_and_takes_one_from_another_terminal() {
+    let lab = Lab::new();
+    let tracker = Tracker::declare(&lab);
+    let session = signed_out_after_allowing(&lab, &tracker);
+    let (prompting, said, reading) = waiting_for_a_sign_in(&lab, session);
+    {
+        let lines = said.lock().unwrap();
+        for part in [
+            "waiting   sign-in to integration tracker",
+            "the code's call to mcp.tracker.get_issue waits for you to sign in, and nothing of it \
+             was sent",
+            "`oath extension login tracker`",
+            "`oath extension login tracker --decline`",
+        ] {
+            assert!(
+                lines.iter().any(|line| line.contains(part)),
+                "{part}: {lines:?}"
+            );
+        }
+        assert!(
+            lines.iter().all(|line| !line.contains("http")),
+            "no address is printed: {lines:?}"
+        );
+    }
+    assert_eq!(tracker.calls(), 1, "nothing of the code's call was sent");
+    tracker.login(&lab);
+    let ended = prompting.wait_with_output().unwrap();
+    reading.join().unwrap();
+    assert!(
+        ended.status.success(),
+        "{}",
+        String::from_utf8_lossy(&ended.stderr)
+    );
+    assert_eq!(tracker.calls(), 2, "sent once");
+    assert_eq!(code_call(&lab), OperationStatus::Completed);
+    let executed = executed(&lab);
+    assert!(executed.contains("got=issue 7 is open"), "{executed}");
+    assert!(
+        !lab.events().iter().any(|e| matches!(&e.payload,
+            DomainEvent::TurnWaiting(w) if w.integration_id.is_some())),
+        "no turn waited for the sign-in"
+    );
+}
+
+// ("Declined"): the person declines at another terminal, through the store with
+// no daemon serving; the waiting command's execution reads the decline, ends
+// the call `FAILED`, never sent, and its code raises `SignInDeclined` and goes
+// on.
+#[test]
+fn a_command_line_hosts_code_raises_sign_in_declined_when_another_terminal_declines() {
+    let lab = Lab::new();
+    let tracker = Tracker::declare(&lab);
+    let session = signed_out_after_allowing(&lab, &tracker);
+    let (prompting, _said, reading) = waiting_for_a_sign_in(&lab, session);
+    let declined = succeed(
+        lab.oath(&["extension", "login", "tracker", "--decline"]),
+        "decline",
+    );
+    assert!(declined.contains("Declined: 1 call(s)"), "{declined}");
+    assert!(!declined.contains("session resume"), "{declined}");
+    let ended = prompting.wait_with_output().unwrap();
+    reading.join().unwrap();
+    assert!(
+        ended.status.success(),
+        "{}",
+        String::from_utf8_lossy(&ended.stderr)
+    );
+    assert_eq!(code_call(&lab), OperationStatus::Failed);
+    assert_eq!(tracker.calls(), 1, "never sent");
+    let executed = executed(&lab);
+    assert!(executed.contains("raised=SignInDeclined"), "{executed}");
 }

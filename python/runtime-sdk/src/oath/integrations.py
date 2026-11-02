@@ -190,11 +190,16 @@ async def call(tool, /, **arguments):
 
     Needs `integration.mcp.read`, or `.write` for a tool its integration
     classes as writing, which the host asks the person about unless they
-    have answered for it, and then waits for the answer. Returns
-    `ToolResult`, its server's words. Raises
+    have answered for it, and then waits for the answer. A remote server
+    whose person must sign in first, or consent to more, is not sent
+    anything until they do: the call waits for their sign-in inside the
+    execution, the time not counted against its timeout, and is then sent
+    once. Returns `ToolResult`, its server's words. Raises
     `NotFound` for a tool not selected for the task (select it with `use`),
     `InvalidArguments` for arguments its schema refuses, `CapabilityDenied`,
-    or `HostError` for the tool's own failure.
+    `SignInDeclined`, a kind of it, when the person declines to sign in,
+    `SignInRequired` when no sign-in came within a day or none can come
+    here, or `HostError` for the tool's own failure.
     """
     tool = _tool_name(tool)
     if not isinstance(tool, str) or not tool.startswith("mcp."):

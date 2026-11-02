@@ -22,6 +22,14 @@
 //! root's does, its parent joined on it, and is resumed as any child's
 //! waiting turn is, once its wait is over.
 //!
+//! A call from an execution's code waits inside its execution instead,
+//! its turn `RUNNING`: the execution itself wakes it, prepares it again and sends it once
+//! ([`crate::waits::sign_in`]). Here it is read from its hold's record,
+//! `integration.sign_in.requested` naming it `from_code` ([`code_held_calls`]), so that the snapshot
+//! lists it and a person's decline names it; the execution reads the decline and ends the call itself.
+//! Every hold, the model's and code's, is recorded so, and every decline by
+//! `integration.sign_in.declined`, once for each session it reaches.
+//!
 //! Nothing here reads or holds a token: what a pending sign-in shows is the
 //! integration, its authorization server where it is known, the scopes a
 //! sign-in would ask for, and the waiting call's tool.
@@ -103,10 +111,116 @@ pub struct PendingSignIn {
 /// What a person's decline ended.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeclinedSignIn {
-    /// The calls that failed for it, by operation.
+    /// The calls that failed for it, by operation: a waiting turn's, failed
+    /// with the decline, and a call from code, which its execution fails on
+    /// reading the decline.
     pub operations: Vec<OperationId>,
-    /// The sessions whose turns may now go on, to be resumed.
+    /// The sessions whose waiting turns may now go on, to be resumed. A
+    /// session whose only held call was from code is not among them: its
+    /// turn is running, and its execution goes on by itself.
     pub sessions: Vec<SessionId>,
+}
+
+/// A call from an execution's code held for its person's sign-in, its turn
+/// `RUNNING`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CodeHeldCall {
+    /// Its operation, still `REQUESTED`.
+    pub(crate) operation_id: OperationId,
+    /// The tool, by its local name.
+    pub(crate) tool: String,
+    /// The integration it is to.
+    pub(crate) integration_id: ExtensionId,
+    /// The agent whose code made it.
+    pub(crate) agent_id: AgentId,
+    /// When its code asked for it.
+    pub(crate) requested_at: Timestamp,
+}
+
+/// The calls `turn`'s execution holds for a sign-in, read from `events`: for a
+/// `RUNNING` turn, each call whose latest `integration.sign_in.requested` names
+/// it `from_code` and whose operation is still `REQUESTED`, unless a decline
+/// has named it or its integration has been signed in to since that hold,
+/// either of which its execution is about to act on. None for a turn not
+/// running: an execution's wait never outlives its turn's running, and recovery
+/// ends a call a stopped host's execution held.
+pub(crate) fn code_held_calls(
+    db: &Database,
+    store: &SqliteEventStore,
+    turn: &Turn,
+    events: &[EventEnvelope],
+) -> RuntimeResult<Vec<CodeHeldCall>> {
+    use oath_store::EventStore as _;
+    if turn.status != TurnStatus::Running {
+        return Ok(Vec::new());
+    }
+    // The latest hold of each call, in the order first held.
+    let mut holds: Vec<(
+        &EventEnvelope,
+        &oath_core::event::IntegrationSignInRequested,
+    )> = Vec::new();
+    for event in events {
+        if let DomainEvent::IntegrationSignInRequested(requested) = &event.payload
+            && requested.from_code
+            && requested.turn_id == turn.id
+        {
+            match holds
+                .iter_mut()
+                .find(|(_, held)| held.operation_id == requested.operation_id)
+            {
+                Some(latest) => *latest = (event, requested),
+                None => holds.push((event, requested)),
+            }
+        }
+    }
+    let reader = db.reader()?;
+    let mut out = Vec::new();
+    for (event, held) in holds {
+        let still_requested = operation_repo::get(&reader, held.operation_id)?
+            .is_some_and(|op| op.status == OperationStatus::Requested);
+        let declined = events.iter().any(|later| {
+            later.global_seq > event.global_seq
+                && matches!(&later.payload, DomainEvent::IntegrationSignInDeclined(declined)
+                    if declined.operation_ids.contains(&held.operation_id))
+        });
+        if !still_requested || declined {
+            continue;
+        }
+        let signed_in = !store
+            .read(&oath_store::EventQuery {
+                stream: Some(StreamRef::extension(held.integration_id)),
+                after_global_seq: Some(event.global_seq),
+                event_type: Some(
+                    EventType::new("integration.signed_in")
+                        .expect("a built-in event type name is valid"),
+                ),
+                limit: Some(1),
+                ..oath_store::EventQuery::default()
+            })?
+            .is_empty();
+        if signed_in {
+            continue;
+        }
+        let requested_at = events
+            .iter()
+            .find_map(|asked| match &asked.payload {
+                DomainEvent::ToolCallRequested(requested)
+                    if requested.operation_id == held.operation_id =>
+                {
+                    Some(asked.occurred_at)
+                }
+                _ => None,
+            })
+            .unwrap_or(event.occurred_at);
+        out.push(CodeHeldCall {
+            operation_id: held.operation_id,
+            tool: held.tool.clone(),
+            integration_id: held.integration_id,
+            agent_id: held.agent_id,
+            requested_at,
+        });
+    }
+    Ok(out)
 }
 
 /// How a turn's events are read: since its latest checkpoint, for a
@@ -272,6 +386,14 @@ fn waiting_turns(db: &Database) -> RuntimeResult<Vec<Turn>> {
     )?)
 }
 
+/// Every turn running now, whose execution's code may hold a call.
+fn running_turns(db: &Database) -> RuntimeResult<Vec<Turn>> {
+    Ok(session_repo::list_turns_with_status(
+        &db.reader()?,
+        TurnStatus::Running,
+    )?)
+}
+
 /// The active sessions with a turn waiting on `integration_id`'s sign-in
 /// whose wait is over, or, with `None`, on any sign-in whose wait is over.
 fn over(
@@ -334,13 +456,17 @@ fn whole(store: &SqliteEventStore, turn: &Turn) -> RuntimeResult<Vec<EventEnvelo
     Ok(store.read(&oath_store::EventQuery::for_session(turn.session_id))?)
 }
 
-/// `by` declines to sign in to `integration_id`, called `name`: each call their
-/// waiting turns hold for it, in `session_id` alone when it is given, ends
-/// `FAILED`, definitely, since nothing of it was sent, with any answer held for
-/// it, and the turn may go on, the agent told by the call's result. A paused
+/// `by` declines to sign in to `integration_id`, called `name`: for each
+/// session of theirs it reaches, `session_id` alone when it is given,
+/// `integration.sign_in.declined` is recorded, naming the session's calls held
+/// for the integration. A waiting turn's held call ends `FAILED` in that
+/// commit, definitely, since nothing of it was sent, with any answer held for
+/// it, and its turn may go on, the agent told by the call's result; a paused
 /// session's call is failed now, and its turn goes on when the person resumes
-/// it. Read and written through the store alone, so a person's terminal
-/// declines as a daemon does.
+/// it. A call from an execution's code is ended `FAILED` by its execution,
+/// which reads the decline, so the writer of an operation in flight stays the
+/// process that holds it. Read and written through the store alone, so a
+/// person's terminal declines as a daemon does.
 ///
 /// # Errors
 ///
@@ -360,6 +486,7 @@ pub fn decline_in(
 ) -> RuntimeResult<DeclinedSignIn> {
     decline(
         db,
+        store,
         writer,
         clock,
         &|turn| whole(store, turn),
@@ -370,9 +497,17 @@ pub fn decline_in(
     )
 }
 
+/// How many times a decline reads a session's held calls again when one of
+/// them was sent or ended by another between its read and its commit,
+/// which refuses the commit whole. **Provisional**: each read again drops
+/// the call that moved, so a second attempt is the usual most; a few more
+/// cover a session whose several calls move one after another.
+const DECLINE_ATTEMPTS: usize = 4;
+
 #[allow(clippy::too_many_arguments)]
 fn decline(
     db: &Database,
+    store: &SqliteEventStore,
     writer: &EventWriter,
     clock: &dyn Clock,
     events_of: EventsOf<'_>,
@@ -396,70 +531,38 @@ fn decline(
         operations: Vec::new(),
         sessions: Vec::new(),
     };
-    for turn in waiting_turns(db)? {
-        if session_id.is_some_and(|id| id != turn.session_id) {
+    // Every session of `by`'s with a turn that may hold a call: waiting,
+    // or running an execution whose code may.
+    let mut reached: Vec<SessionId> = Vec::new();
+    for turn in waiting_turns(db)?.into_iter().chain(running_turns(db)?) {
+        if session_id.is_some_and(|id| id != turn.session_id) || reached.contains(&turn.session_id)
+        {
             continue;
         }
-        let Some(session) = session_repo::get(&db.reader()?, turn.session_id)? else {
-            continue;
-        };
-        if session.principal_id != by {
-            continue;
+        if session_repo::get(&db.reader()?, turn.session_id)?
+            .is_some_and(|session| session.principal_id == by)
+        {
+            reached.push(turn.session_id);
         }
-        let events = events_of(&turn)?;
-        let held = held_calls(db, &turn, &events)?;
-        let agent_id = turn.agent_id.unwrap_or(turn.root_agent_id);
-        let mut last = events
-            .iter()
-            .rfind(|event| event.turn_id == Some(turn.id))
-            .map(|event| event.id);
-        for call in held.iter().filter(|c| c.integration_id == integration_id) {
-            let attribute = |builder: oath_core::event::NewEventBuilder| {
-                let builder = builder
-                    .principal(by)
-                    .session(turn.session_id)
-                    .turn(turn.id)
-                    .agent(agent_id);
-                match turn.task_id {
-                    Some(task_id) => builder.task(task_id),
-                    None => builder,
-                }
-            };
-            let mut event = attribute(NewEvent::builder(
-                StreamRef::operation(call.operation_id),
-                clock.now(),
-                DomainEvent::OperationFailed(oath_core::event::OperationFailed {
-                    operation_id: call.operation_id,
-                    status: OperationStatus::Failed,
-                    error: why.clone(),
-                }),
-            ));
-            if let Some(cause) = last {
-                event = event.caused_by(cause);
+    }
+    for session in reached {
+        for attempt in 1..=DECLINE_ATTEMPTS {
+            let held = held_in_session(db, store, events_of, session, integration_id)?;
+            if held.is_empty() {
+                break;
             }
-            // An answer held for it ends with it, unsent.
-            match crate::grants::commit_with_held(
-                writer,
-                event.build(),
-                vec![StateMutation::SetOperationStatus {
-                    operation_id: call.operation_id,
-                    status: OperationStatus::Failed,
-                    error: Some(why.clone()),
-                }],
-                call.operation_id,
-                crate::grants::Held::EndedUnsent,
-                clock.now(),
-                attribute,
-            ) {
-                Ok(failed) => {
-                    last = Some(failed.id);
-                    declined.operations.push(call.operation_id);
-                    if !declined.sessions.contains(&turn.session_id) {
-                        declined.sessions.push(turn.session_id);
+            match commit_decline(writer, clock, by, integration_id, session, &held, &why) {
+                Ok(()) => {
+                    declined.operations.extend(held.operation_ids());
+                    if !held.from_turns.is_empty() && !declined.sessions.contains(&session) {
+                        declined.sessions.push(session);
                     }
+                    break;
                 }
-                // Sent or ended by another meanwhile: not this decline's.
-                Err(RuntimeError::Store(oath_store::StoreError::InvalidTransition { .. })) => {}
+                // A call sent or ended by another meanwhile: read again,
+                // and decline what is still held.
+                Err(RuntimeError::Store(oath_store::StoreError::InvalidTransition { .. }))
+                    if attempt < DECLINE_ATTEMPTS => {}
                 Err(error) => return Err(error),
             }
         }
@@ -470,6 +573,153 @@ fn decline(
         )));
     }
     Ok(declined)
+}
+
+/// A session's calls held for one integration's sign-in, as a decline
+/// reads them.
+struct HeldInSession {
+    /// Each waiting turn's held calls, with the turn: failed by the
+    /// decline.
+    from_turns: Vec<(Turn, HeldSignInCall)>,
+    /// Calls from code: failed by their executions.
+    from_code: Vec<CodeHeldCall>,
+    /// The latest event of the session the decline read, its cause.
+    last: Option<EventId>,
+}
+
+impl HeldInSession {
+    fn is_empty(&self) -> bool {
+        self.from_turns.is_empty() && self.from_code.is_empty()
+    }
+
+    fn operation_ids(&self) -> Vec<OperationId> {
+        self.from_turns
+            .iter()
+            .map(|(_, call)| call.operation_id)
+            .chain(self.from_code.iter().map(|call| call.operation_id))
+            .collect()
+    }
+}
+
+/// `session_id`'s calls held for `integration_id`'s sign-in: its waiting
+/// turns' and its running turns' executions'.
+fn held_in_session(
+    db: &Database,
+    store: &SqliteEventStore,
+    events_of: EventsOf<'_>,
+    session_id: SessionId,
+    integration_id: ExtensionId,
+) -> RuntimeResult<HeldInSession> {
+    let mut held = HeldInSession {
+        from_turns: Vec::new(),
+        from_code: Vec::new(),
+        last: None,
+    };
+    let mut last_seq = None;
+    for turn in session_repo::list_turns(&db.reader()?, session_id)? {
+        if !matches!(turn.status, TurnStatus::Waiting | TurnStatus::Running) {
+            continue;
+        }
+        let events = events_of(&turn)?;
+        if let Some(event) = events
+            .iter()
+            .rfind(|event| event.session_id == Some(session_id))
+            && last_seq.is_none_or(|seq| event.global_seq > seq)
+        {
+            last_seq = Some(event.global_seq);
+            held.last = Some(event.id);
+        }
+        if turn.status == TurnStatus::Waiting {
+            for call in held_calls(db, &turn, &events)? {
+                if call.integration_id == integration_id {
+                    held.from_turns.push((turn.clone(), call));
+                }
+            }
+        } else {
+            held.from_code.extend(
+                code_held_calls(db, store, &turn, &events)?
+                    .into_iter()
+                    .filter(|call| call.integration_id == integration_id),
+            );
+        }
+    }
+    Ok(held)
+}
+
+/// Record `by`'s decline in `session_id` in one commit: the decline, naming
+/// every call `held` holds, and each waiting turn's held call failed, with
+/// any answer held for it ended unsent.
+fn commit_decline(
+    writer: &EventWriter,
+    clock: &dyn Clock,
+    by: PrincipalId,
+    integration_id: ExtensionId,
+    session_id: SessionId,
+    held: &HeldInSession,
+    why: &str,
+) -> RuntimeResult<()> {
+    let mut decline = NewEvent::builder(
+        StreamRef::session(session_id),
+        clock.now(),
+        DomainEvent::IntegrationSignInDeclined(oath_core::event::IntegrationSignInDeclined {
+            integration_id,
+            operation_ids: held.operation_ids(),
+            declined_by: by,
+        }),
+    )
+    .principal(by)
+    .session(session_id);
+    if let Some(cause) = held.last {
+        decline = decline.caused_by(cause);
+    }
+    let mut decline = decline.build();
+    decline.id = writer.ids().next();
+    let cause = decline.id;
+    let mut batch = vec![(decline, Vec::new())];
+    for (turn, call) in &held.from_turns {
+        let agent_id = turn.agent_id.unwrap_or(turn.root_agent_id);
+        let attribute = |builder: oath_core::event::NewEventBuilder| {
+            let builder = builder
+                .principal(by)
+                .session(turn.session_id)
+                .turn(turn.id)
+                .agent(agent_id);
+            match turn.task_id {
+                Some(task_id) => builder.task(task_id),
+                None => builder,
+            }
+        };
+        let mut failed = attribute(NewEvent::builder(
+            StreamRef::operation(call.operation_id),
+            clock.now(),
+            DomainEvent::OperationFailed(oath_core::event::OperationFailed {
+                operation_id: call.operation_id,
+                status: OperationStatus::Failed,
+                error: why.to_owned(),
+            }),
+        ))
+        .caused_by(cause)
+        .build();
+        failed.id = writer.ids().next();
+        let failed_id = failed.id;
+        batch.push((
+            failed,
+            vec![StateMutation::SetOperationStatus {
+                operation_id: call.operation_id,
+                status: OperationStatus::Failed,
+                error: Some(why.to_owned()),
+            }],
+        ));
+        batch.extend(crate::grants::held_changes(
+            writer.database(),
+            call.operation_id,
+            crate::grants::Held::EndedUnsent,
+            clock.now(),
+            |builder| attribute(builder).caused_by(failed_id),
+        )?);
+    }
+    writer.commit_all(batch)?;
+    Ok(())
 }
 
 impl InProcessSessionRuntime {
@@ -494,7 +744,8 @@ impl InProcessSessionRuntime {
     }
 
     /// The calls waiting for their person to sign in, in `session_id`'s
-    /// waiting turns, oldest first: what its snapshot lists.
+    /// waiting turns and its running turns' executions, oldest first: what its
+    /// snapshot lists.
     ///
     /// # Errors
     ///
@@ -502,20 +753,48 @@ impl InProcessSessionRuntime {
     pub fn pending_sign_ins(&self, session_id: SessionId) -> RuntimeResult<Vec<PendingSignIn>> {
         let turns: Vec<Turn> = session_repo::list_turns(&self.db.reader()?, session_id)?
             .into_iter()
-            .filter(|turn| turn.status == TurnStatus::Waiting)
+            .filter(|turn| matches!(turn.status, TurnStatus::Waiting | TurnStatus::Running))
             .collect();
         let mut out = Vec::new();
         for turn in turns {
             let events = self.events_for_turn(&turn)?;
-            for call in self.held_sign_in_calls(&turn, &events)? {
+            // A turn's held calls, the model's, then its execution's, code's.
+            let held = self
+                .held_sign_in_calls(&turn, &events)?
+                .into_iter()
+                .map(|call| {
+                    (
+                        call.integration_id,
+                        call.operation_id,
+                        call.tool,
+                        turn.agent_id.unwrap_or(turn.root_agent_id),
+                        call.requested_at,
+                        false,
+                    )
+                })
+                .chain(
+                    code_held_calls(&self.db, &self.events, &turn, &events)?
+                        .into_iter()
+                        .map(|call| {
+                            (
+                                call.integration_id,
+                                call.operation_id,
+                                call.tool,
+                                call.agent_id,
+                                call.requested_at,
+                                true,
+                            )
+                        }),
+                );
+            for (integration_id, operation_id, tool, agent_id, requested_at, from_code) in held {
                 let (integration, url, wanted) = self
                     .extensions
                     .as_ref()
-                    .and_then(|host| host.sign_in_wanted(call.integration_id))
+                    .and_then(|host| host.sign_in_wanted(integration_id))
                     .map_or_else(
                         || {
                             (
-                                call.tool.split('.').nth(1).unwrap_or_default().to_owned(),
+                                tool.split('.').nth(1).unwrap_or_default().to_owned(),
                                 None,
                                 crate::mcp_sign_in::Wanted {
                                     issuer: None,
@@ -526,18 +805,17 @@ impl InProcessSessionRuntime {
                         |(name, url, wanted)| (name, Some(url), wanted),
                     );
                 out.push(PendingSignIn {
-                    integration_id: call.integration_id,
+                    integration_id,
                     integration,
                     url,
                     issuer: wanted.issuer,
                     scopes: wanted.scopes,
-                    operation_id: call.operation_id,
-                    tool: call.tool,
-                    agent_id: turn.agent_id.unwrap_or(turn.root_agent_id),
+                    operation_id,
+                    tool,
+                    agent_id,
                     turn_id: turn.id,
-                    requested_at: call.requested_at,
-                    // A turn's held call: the model's.
-                    from_code: false,
+                    requested_at,
+                    from_code,
                 });
             }
         }
@@ -584,6 +862,7 @@ impl InProcessSessionRuntime {
             .unwrap_or_else(|| integration_id.to_string());
         decline(
             &self.db,
+            &self.events,
             &self.writer,
             self.clock.as_ref(),
             &|turn| self.events_for_turn(turn),

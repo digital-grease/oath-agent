@@ -190,7 +190,7 @@ impl Terminal {
     }
 }
 
-fn call(name: &str, arguments: Value) -> Value {
+pub(crate) fn call(name: &str, arguments: Value) -> Value {
     json!({
         "kind": "RESPOND", "finish_reason": "TOOL_CALL",
         "items": [{ "kind": "TOOL_CALL", "call_id": "1", "name": name,
@@ -198,7 +198,7 @@ fn call(name: &str, arguments: Value) -> Value {
     })
 }
 
-fn text(message: &str) -> Value {
+pub(crate) fn text(message: &str) -> Value {
     json!({
         "kind": "RESPOND", "finish_reason": "STOP",
         "items": [{ "kind": "ASSISTANT_TEXT", "text": message }]
@@ -396,7 +396,7 @@ fn oath_inference_percent(value: &str) -> String {
 
 /// The person's browser: the authorization server sends it back to the
 /// host's loopback listener, which it then asks.
-fn browse(fake: &FakeMcpAuth, url: &str) {
+pub(crate) fn browse(fake: &FakeMcpAuth, url: &str) {
     let target = fake.authorize(url);
     let port = FakeMcpAuth::callback_port(url);
     let mut browser = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
@@ -407,7 +407,7 @@ fn browse(fake: &FakeMcpAuth, url: &str) {
 
 /// The person revokes the host's access at the authorization server: the
 /// current refresh token and the access issued with it.
-fn revoked_at_the_server(fake: &FakeMcpAuth) {
+pub(crate) fn revoked_at_the_server(fake: &FakeMcpAuth) {
     let refresh = fake
         .issued()
         .into_iter()

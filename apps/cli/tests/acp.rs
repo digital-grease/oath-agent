@@ -87,6 +87,23 @@ impl Host {
         .await
     }
 
+    /// As [`Self::start_signing`], running Python too (a call from code that
+    /// needs a sign-in).
+    pub(crate) async fn start_signing_with_python(
+        script: &str,
+        user: PathBuf,
+        sessions: oath_runtime::mcp_sign_in::McpSessions,
+    ) -> Self {
+        Self::start_options(
+            tempfile::tempdir().unwrap(),
+            script,
+            true,
+            Some(user),
+            Some(sessions),
+        )
+        .await
+    }
+
     async fn start_configured(dir: tempfile::TempDir, script: &str, python: bool) -> Self {
         Self::start_options(dir, script, python, None, None).await
     }
@@ -755,6 +772,16 @@ async fn a_cancelled_prompt_ends_cancelled_and_its_question_is_withdrawn() {
         .find(|m| m["method"] == "$/cancel_request")
         .expect("the question is taken back from the editor");
     assert_eq!(withdrawn["params"]["requestId"], asked["id"]);
+    // Withdrawn as the call is sent, before it completes, the code goes on
+    // and its turn ends, which would withdraw it anyway.
+    assert!(
+        !editor.held.iter().any(|m| {
+            let update = &m["params"]["update"];
+            update["sessionUpdate"] == "agent_message_chunk" || update["status"] == "completed"
+        }),
+        "withdrawn only once the call completed: {:?}",
+        editor.held
+    );
     assert_eq!(
         std::fs::read_to_string(folder.join("notes.txt")).unwrap(),
         "hello\n",
@@ -1363,5 +1390,201 @@ async fn an_editor_is_asked_to_accept_an_instruction_file_an_agent_changed() {
     };
     assert!(attached.snapshot.unaccepted_instructions.is_empty());
     second.close().await;
+    host.stop().await;
+}
+
+// ("Shown"): a call from the agent's Python code held for its person's sign-in,
+// its turn running and never waiting, is put to the editor against a tool call
+// of its own as the model's is, saying the call comes from the agent's Python
+// code; the person signs in elsewhere, through another client, and once the
+// held call is sent the editor's request is withdrawn there, and its prompt
+// ends.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_editor_asked_to_sign_in_for_a_call_from_python_sees_it_withdrawn_once_the_call_is_sent()
+{
+    use crate::extensions_acceptance::{browse, call, revoked_at_the_server, text};
+    use oath_protocol::command::{ExtensionListParams, IntegrationSignInParams};
+    use oath_runtime::mcp_sign_in::testing::FakeMcpAuth;
+
+    let fake = Arc::new(FakeMcpAuth::default());
+    fake.serve().await;
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("config");
+    std::fs::create_dir_all(config.join("integrations")).unwrap();
+    std::fs::write(
+        config.join("integrations/tracker.toml"),
+        format!(
+            "schema_version = 1\ntransport = \"http\"\nurl = \"{}\"\n\
+             credential = \"tracker-oauth\"\nread = [\"get_issue\"]\n",
+            fake.resource()
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        config.join("credentials.toml"),
+        "schema_version = 1\n[credentials.tracker-oauth]\nintegration = \"tracker\"\n\
+         type = \"OAUTH\"\n",
+    )
+    .unwrap();
+    let sessions =
+        oath_runtime::mcp_sign_in::McpSessions::in_memory(dir.path().join("state/oath")).unwrap();
+    let tool = "mcp.tracker.get_issue";
+    let code = "import oath\nr = await oath.integrations.call('mcp.tracker.get_issue', id=7)\n\
+                print('got=' + r.text)";
+    let script = json!({ "turns": [
+        call("integrations.search_tools", json!({"query": "issue"})),
+        call("integrations.use", json!({"tool": tool})),
+        call(tool, json!({"id": 7})),
+        text("first"),
+        call("python.execute", json!({"code": code})),
+        text("the code went on"),
+    ]})
+    .to_string();
+    let host = Host::start_signing_with_python(&script, config, sessions).await;
+
+    // The person signs in, through a client of their own.
+    let (person, _) = host.person().await;
+    let Response::ExtensionList(listed) = person
+        .call(Request::ExtensionList(ExtensionListParams {}))
+        .await
+        .unwrap()
+    else {
+        panic!("not a listing");
+    };
+    let tracker = listed
+        .extensions
+        .iter()
+        .find(|e| e.name == "tracker")
+        .unwrap()
+        .extension_id;
+    async fn sign_in(
+        person: &Client,
+        fake: &Arc<FakeMcpAuth>,
+        tracker: oath_core::ids::ExtensionId,
+    ) {
+        let Response::IntegrationSignIn(started) = person
+            .call(Request::IntegrationSignIn(IntegrationSignInParams {
+                integration_id: tracker,
+            }))
+            .await
+            .unwrap()
+        else {
+            panic!("not a sign-in");
+        };
+        let fake = Arc::clone(fake);
+        tokio::task::spawn_blocking(move || browse(&fake, &started.address))
+            .await
+            .unwrap();
+    }
+    sign_in(&person, &fake, tracker).await;
+
+    let folder = host.folder("issues", false).await;
+    let mut editor = Editor::start(&host.endpoint);
+    editor.initialize().await;
+    let session = editor.open(&folder).await;
+    // The first call, the model's: asked as an approval, allowed once.
+    let first = editor
+        .ask(
+            "session/prompt",
+            json!({ "sessionId": session, "prompt": [{ "type": "text", "text": "check issue 7" }] }),
+        )
+        .await;
+    let asked = editor
+        .until(|m| m["method"] == "session/request_permission")
+        .await;
+    editor
+        .send(json!({ "jsonrpc": "2.0", "id": asked["id"],
+                      "result": { "outcome": { "outcome": "selected", "optionId": "allow-once" } } }))
+        .await;
+    editor.answer(first, &mut Vec::new()).await.expect("ended");
+
+    // Revoked at the server: the code's call is held for a sign-in.
+    revoked_at_the_server(&fake);
+    let calls = || {
+        fake.seen()
+            .iter()
+            .filter(|s| s.target == "/mcp" && s.body.contains("\"tools/call\""))
+            .count()
+    };
+    let before = calls();
+    let prompt = editor
+        .ask(
+            "session/prompt",
+            json!({ "sessionId": session, "prompt": [{ "type": "text", "text": "from code" }] }),
+        )
+        .await;
+    let asked = loop {
+        let asked = editor
+            .until(|m| m["method"] == "session/request_permission")
+            .await;
+        let title = asked["params"]["toolCall"]["title"]
+            .as_str()
+            .unwrap_or_default();
+        if title.starts_with("Sign in to") {
+            assert_eq!(title, "Sign in to tracker?");
+            break asked;
+        }
+        editor
+            .send(json!({ "jsonrpc": "2.0", "id": asked["id"],
+                          "result": { "outcome": { "outcome": "selected", "optionId": "allow-once" } } }))
+            .await;
+    };
+    let said = asked["params"]["toolCall"]["content"].to_string();
+    assert!(said.contains("Python"), "{said}");
+    assert!(said.contains(tool), "{said}");
+    // The revoked token was refused, before the server acted, and the call
+    // held in its place has sent nothing.
+    let held_at = calls();
+    assert!(held_at <= before + 1, "{held_at} after {before}");
+
+    // The person signs in elsewhere; the editor's question is withdrawn
+    // once the call is sent, and the prompt ends. The answer that allowed
+    // the call the server refused was spent on it, so the call held in its
+    // place is asked about again before it is sent.
+    sign_in(&person, &fake, tracker).await;
+    let withdrawn = loop {
+        let next = editor
+            .until(|m| {
+                m["method"] == "session/request_permission" || m["method"] == "$/cancel_request"
+            })
+            .await;
+        if next["method"] == "$/cancel_request" {
+            break next;
+        }
+        editor
+            .send(json!({ "jsonrpc": "2.0", "id": next["id"],
+                          "result": { "outcome": { "outcome": "selected", "optionId": "allow-once" } } }))
+            .await;
+    };
+    assert_eq!(withdrawn["params"]["requestId"], asked["id"]);
+    // Withdrawn as the call is sent, before it completes, the code goes on
+    // and its turn ends, which would withdraw it anyway.
+    assert!(
+        !editor.held.iter().any(|m| {
+            let update = &m["params"]["update"];
+            update["sessionUpdate"] == "agent_message_chunk" || update["status"] == "completed"
+        }),
+        "withdrawn only once the call completed: {:?}",
+        editor.held
+    );
+    let ended = loop {
+        let next = editor
+            .until(|m| {
+                m["method"] == "session/request_permission"
+                    || (m["id"] == json!(prompt) && m.get("method").is_none())
+            })
+            .await;
+        if next["method"] == "session/request_permission" {
+            editor
+                .send(json!({ "jsonrpc": "2.0", "id": next["id"],
+                              "result": { "outcome": { "outcome": "selected", "optionId": "allow-once" } } }))
+                .await;
+            continue;
+        }
+        break next["result"].clone();
+    };
+    assert_eq!(ended["stopReason"], "end_turn", "{ended}");
+    assert_eq!(calls(), held_at + 1, "the held call sent once");
+    editor.close().await;
     host.stop().await;
 }
