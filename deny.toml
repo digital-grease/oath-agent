@@ -18,7 +18,7 @@ ignore = [
     { id = "RUSTSEC-2024-0436", reason = "unmaintained compile-time macro via candle's gemm; no safe upgrade" },
 
     # `zip` 8.6.0 comes in only through candle-core 0.11.0, the newest candle,
-    # which asks for `zip ^8.6.0`; the fixes are in zip 9. All three advisories
+    # which asks for `zip ^8.6.0`; the fixes are in zip 9. All four advisories
     # are in extraction to the filesystem: `ZipArchive::extract`,
     # `extract_unwrapped_root_dir` and `ZipStreamReader::extract`. candle never
     # calls them. Its only zip reads (`npy.rs`, `pickle.rs`) open an archive and
@@ -30,6 +30,7 @@ ignore = [
     { id = "RUSTSEC-2026-0367", reason = "zip via candle-core only; SUID bits kept by ZipArchive::extract, which candle never calls; the workspace loads safetensors, no .npz or .pth" },
     { id = "RUSTSEC-2026-0368", reason = "zip via candle-core only; symlink targets in ZipArchive::extract, which candle never calls; the workspace loads safetensors, no .npz or .pth" },
     { id = "RUSTSEC-2026-0369", reason = "zip via candle-core only; permissions through symlinks in ZipArchive/ZipStreamReader::extract, which candle never calls; the workspace loads safetensors, no .npz or .pth" },
+    { id = "RUSTSEC-2026-0429", reason = "zip via candle-core only; a symlink entry's declared size aborting ZipArchive::extract, which candle never calls; the workspace loads safetensors, no .npz or .pth" },
 
     # `zvariant`, `zvariant_derive` and `zbus_names` are unmaintained, not
     # vulnerable: zbus 6 folded them into itself. They are zbus 5's D-Bus
