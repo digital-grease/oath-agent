@@ -11,7 +11,6 @@ use crate::common;
 
 use base64::Engine as _;
 use common::Harness;
-use oath_core::artifact::ArtifactKind;
 use oath_core::ids::{ArtifactId, SessionId};
 use oath_protocol::client::ClientError;
 use oath_protocol::command::{
@@ -19,32 +18,9 @@ use oath_protocol::command::{
     SessionAttachParams, SessionCreateParams, SessionPromptParams,
 };
 use oath_protocol::error::ProtocolErrorCode;
-use oath_store::artifact::{ArtifactStore as _, LocalCasArtifactStore, PutRequest};
 
 /// A one-pixel PNG, base64.
 const PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
-
-/// Put `bytes` into the daemon's own artifact store, as an execution's
-/// display would be.
-fn put(harness: &Harness, bytes: &[u8]) -> ArtifactId {
-    let data = harness.data_dir();
-    let db = std::sync::Arc::new(
-        oath_store::Database::open(oath_store::DatabaseConfig::new(
-            oath_store::paths::database_path(&data),
-        ))
-        .unwrap(),
-    );
-    let store = LocalCasArtifactStore::open(
-        oath_store::paths::artifact_root(&data),
-        db,
-        std::sync::Arc::new(oath_core::time::SystemClock),
-    )
-    .unwrap();
-    store
-        .put(bytes, PutRequest::new(ArtifactKind::Display, "image/png"))
-        .unwrap()
-        .id
-}
 
 async fn slice(
     client: &oath_protocol::Client,
@@ -81,13 +57,40 @@ fn refusal<T: std::fmt::Debug>(result: Result<T, ClientError>) -> ProtocolErrorC
 // A byte range is answered as base64, cut at the host's bound whatever was
 // asked and at the artifact's end, an offset at or past the end answering no
 // bytes; a request naming lines and bytes both is refused; and an artifact the
-// host does not hold is `NOT_FOUND`.
+// host does not hold is `NOT_FOUND`. Read by a connection attached to the
+// session whose display names it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_byte_range_is_bounded_by_the_host_and_by_the_artifact_s_end() {
     let harness = Harness::start().await;
     let (client, _events) = harness.client().await;
     let bytes: Vec<u8> = (0..1_200_000_u32).map(|n| (n % 251) as u8).collect();
-    let artifact_id = put(&harness, &bytes);
+    let artifact_id = common::put_artifact(&harness, &bytes, "image/png");
+    let session_id: SessionId = match client
+        .call(Request::SessionCreate(SessionCreateParams {
+            principal_id: None,
+            objective: "slice".into(),
+            workspace: None,
+        }))
+        .await
+        .unwrap()
+    {
+        Response::SessionCreate(created) => created.session.session_id,
+        other => panic!("{other:?}"),
+    };
+    common::display_in_session(
+        &harness,
+        session_id,
+        artifact_id,
+        oath_core::kernel::DisplayMediaType::ImagePng,
+        bytes.len() as u64,
+    );
+    client
+        .call(Request::SessionAttach(SessionAttachParams {
+            session_id,
+            cursor: None,
+        }))
+        .await
+        .unwrap();
 
     let first = slice(&client, artifact_id, 0, 10).await.unwrap();
     let got = first.bytes.expect("bytes asked for");

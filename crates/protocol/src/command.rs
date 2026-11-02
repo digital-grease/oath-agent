@@ -156,7 +156,9 @@ pub enum Method {
     #[serde(rename = "extension.fetch_card")]
     ExtensionFetchCard,
 
-    /// Fetch an artifact's metadata and a bounded view of its content.
+    /// Fetch an artifact's metadata and a bounded view of its content: one a
+    /// session the connection has attached names, any other answered as one
+    /// the host does not hold.
     #[serde(rename = "artifact.get")]
     ArtifactGet,
     /// Search within an artifact.
@@ -1060,6 +1062,12 @@ pub struct ChangesetRejectParams {
 }
 
 /// Parameters for [`Method::ArtifactGet`].
+///
+/// Named by its identity alone, and answered only while a session the
+/// connection has attached names it: an event of the session's, through
+/// its lineage to each ancestor's cut, or a change set its agents made.
+/// Any other, and a working-memory note's words, are `NOT_FOUND`, as an
+/// artifact the host does not hold is.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct ArtifactGetParams {
     /// Which artifact.

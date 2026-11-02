@@ -571,3 +571,98 @@ pub type RawHalves = (
     FrameReader<Box<dyn tokio::io::AsyncRead + Send + Unpin>>,
     FrameWriter<Box<dyn tokio::io::AsyncWrite + Send + Unpin>>,
 );
+
+/// The daemon's own store, opened beside it, for what a test seeds or reads
+/// that no client method reaches.
+pub fn database(harness: &Harness) -> Arc<oath_store::Database> {
+    Arc::new(
+        oath_store::Database::open(oath_store::DatabaseConfig::new(
+            oath_store::paths::database_path(&harness.data_dir()),
+        ))
+        .expect("the daemon's database opens beside it"),
+    )
+}
+
+/// Put `bytes` into the daemon's own artifact store as `media_type`, named
+/// by nothing yet.
+pub fn put_artifact(
+    harness: &Harness,
+    bytes: &[u8],
+    media_type: &str,
+) -> oath_core::ids::ArtifactId {
+    use oath_store::artifact::ArtifactStore as _;
+    oath_store::artifact::LocalCasArtifactStore::open(
+        oath_store::paths::artifact_root(&harness.data_dir()),
+        database(harness),
+        Arc::new(oath_core::time::SystemClock),
+    )
+    .expect("the daemon's artifact store opens beside it")
+    .put(
+        bytes,
+        oath_store::artifact::PutRequest::new(
+            oath_core::artifact::ArtifactKind::Display,
+            media_type,
+        ),
+    )
+    .expect("stored")
+    .id
+}
+
+/// Commit `payload` for `session_id`, as its person's, on a stream of its
+/// own, beside the running daemon: how a test names an artifact in a
+/// session's history without a kernel or a child to make it.
+pub fn record_in_session(
+    harness: &Harness,
+    session_id: oath_core::ids::SessionId,
+    payload: oath_core::event::DomainEvent,
+) {
+    use oath_core::time::Clock as _;
+    let db = database(harness);
+    let principal = oath_store::repository::session::get(&db.reader().unwrap(), session_id)
+        .unwrap()
+        .expect("the session is held")
+        .principal_id;
+    let writer = oath_store::EventWriter::new(db, Arc::new(oath_core::time::SystemClock), 16);
+    let operation: oath_core::ids::OperationId = writer.ids().next();
+    writer
+        .commit(
+            oath_core::event::NewEvent::builder(
+                oath_core::event::StreamRef::operation(operation),
+                oath_core::time::SystemClock.now(),
+                payload,
+            )
+            .principal(principal)
+            .session(session_id)
+            .build(),
+            Vec::new(),
+        )
+        .expect("recorded");
+}
+
+/// Name `artifact_id` in `session_id`'s history as an execution's display
+/// of it as `media_type` would.
+pub fn display_in_session(
+    harness: &Harness,
+    session_id: oath_core::ids::SessionId,
+    artifact_id: oath_core::ids::ArtifactId,
+    media_type: oath_core::kernel::DisplayMediaType,
+    size: u64,
+) {
+    record_in_session(
+        harness,
+        session_id,
+        oath_core::event::DomainEvent::KernelDisplayProduced(
+            oath_core::event::KernelDisplayProduced::new(
+                oath_core::ids::KernelId::generate(),
+                oath_core::ids::OperationId::generate(),
+                0,
+                vec![oath_core::kernel::DisplayRepresentation {
+                    media_type,
+                    size,
+                    artifact_id,
+                }],
+                None,
+            ),
+        ),
+    );
+}

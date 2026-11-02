@@ -783,3 +783,69 @@ fn only_a_waiting_turn_resumes() {
         "a turn ends once"
     );
 }
+
+// A change set an agent of a session made names its diff, each file's content
+// and its test output for a client attached to that session, whether or not an
+// event of the session names them; another session's client reads none of them,
+// nor anything the change set does not name, and a change set made in a view no
+// agent owns is no session's.
+#[test]
+fn a_change_set_names_its_diff_contents_and_tests_to_its_own_session_alone() {
+    let h = Harness::new();
+    let b = h.bootstrap();
+    let other = common::another(&h, &b);
+    let target = root(&h, "/repo");
+    create(&h, &target).unwrap();
+    let mut owned = view(&h, &target);
+    owned.owner_agent_id = Some(b.agent_id);
+    create(&h, &owned).unwrap();
+    let changeset = changeset_in(&h, &owned, &target);
+    commit(
+        &h,
+        StreamRef::workspace(owned.id),
+        DomainEvent::ChangeSetCreated(ChangeSetCreated::from(&changeset)),
+        vec![StateMutation::InsertChangeSet(Box::new(changeset.clone()))],
+    )
+    .unwrap();
+    let named = |artifact, session| {
+        oath_store::artifact::named_in_session(&h.db.reader().unwrap(), artifact, session).unwrap()
+    };
+    let contents: Vec<ArtifactId> = changeset
+        .file_changes
+        .iter()
+        .filter_map(|change| change.content_artifact_id)
+        .collect();
+    assert_eq!(contents.len(), 2);
+    let all: Vec<ArtifactId> = std::iter::once(changeset.diff_artifact_id)
+        .chain(contents.iter().copied())
+        .chain(changeset.test_artifact_ids.iter().copied())
+        .collect();
+    for artifact in &all {
+        assert!(
+            named(*artifact, b.session_id),
+            "{artifact} is its session's"
+        );
+        assert!(
+            !named(*artifact, other.session_id),
+            "{artifact} is not another's"
+        );
+    }
+    assert!(
+        !named(blob(&h, b"named by nothing"), b.session_id),
+        "an artifact the change set does not name"
+    );
+
+    // A view no agent owns: its change set is no session's.
+    let unowned = view(&h, &target);
+    create(&h, &unowned).unwrap();
+    let stray = changeset_in(&h, &unowned, &target);
+    commit(
+        &h,
+        StreamRef::workspace(unowned.id),
+        DomainEvent::ChangeSetCreated(ChangeSetCreated::from(&stray)),
+        vec![StateMutation::InsertChangeSet(Box::new(stray.clone()))],
+    )
+    .unwrap();
+    assert!(!named(stray.diff_artifact_id, b.session_id));
+    assert!(!named(stray.test_artifact_ids[0], b.session_id));
+}

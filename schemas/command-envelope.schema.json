@@ -173,7 +173,7 @@
           "const": "extension.fetch_card"
         },
         {
-          "description": "Fetch an artifact's metadata and a bounded view of its content.",
+          "description": "Fetch an artifact's metadata and a bounded view of its content: one a\nsession the connection has attached names, any other answered as one the\nhost does not hold.",
           "type": "string",
           "const": "artifact.get"
         },

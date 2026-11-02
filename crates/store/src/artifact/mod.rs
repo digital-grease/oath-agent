@@ -62,3 +62,46 @@ pub fn referenced_in_session(
     }
     Ok(false)
 }
+
+/// Whether a client attached to `session_id` may read `artifact_id` by its
+/// identity alone, through `artifact.get`: an artifact
+/// [`referenced_in_session`] finds, through the session's lineage to each
+/// ancestor's cut; or one a change set made by an agent of the session names,
+/// its diff, a file's content or its test output, which `changeset.inspect`
+/// gives a client to fetch and no event names whole.
+///
+/// A change set is the session's as `changeset.inspect` judges it: its
+/// source view's owner is an agent of this session, a child's included. A
+/// fork's own change sets are its own; its parent's reach it only as its
+/// parent's events up to the cut name them.
+///
+/// It says nothing of a working-memory note, which no client reads: the caller
+/// refuses one first.
+///
+/// # Errors
+///
+/// As [`referenced_in_session`].
+pub fn named_in_session(
+    connection: &rusqlite::Connection,
+    artifact_id: oath_core::ids::ArtifactId,
+    session_id: oath_core::ids::SessionId,
+) -> crate::StoreResult<bool> {
+    if referenced_in_session(connection, artifact_id, session_id)? {
+        return Ok(true);
+    }
+    Ok(connection.query_row(
+        "SELECT EXISTS (
+             SELECT 1 FROM workspace_changesets c
+             JOIN workspaces w ON w.id = c.source_workspace_id
+             JOIN agents a ON a.id = w.owner_agent_id
+             WHERE a.session_id = ?2
+               AND (c.diff_artifact_id = ?1
+                    OR EXISTS (SELECT 1 FROM workspace_file_changes f
+                               WHERE f.changeset_id = c.id AND f.content_artifact_id = ?1)
+                    OR EXISTS (SELECT 1 FROM workspace_changeset_tests t
+                               WHERE t.changeset_id = c.id AND t.artifact_id = ?1))
+         )",
+        rusqlite::params![artifact_id.to_string(), session_id.to_string()],
+        |row| row.get(0),
+    )?)
+}

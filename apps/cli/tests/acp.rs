@@ -1148,6 +1148,50 @@ async fn an_editor_goes_on_after_its_host_restarts() {
     host.stop().await;
 }
 
+// The adapter's connection reads only what a session it attached names, and
+// after its host restarts it attaches each session it holds again before the
+// request that connected goes on, so a patch made after the restart still shows
+// as a diff, fetched over the new connection.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_editor_sees_a_patch_as_a_diff_after_its_host_restarts() {
+    let host = Host::start(&answers(&["before"])).await;
+    let folder = host.folder("restarted", false).await;
+    let mut editor = Editor::start(&host.endpoint);
+    editor.initialize().await;
+    let session = editor.open(&folder).await;
+    let prompt =
+        |text: &str| json!({ "sessionId": session, "prompt": [{ "type": "text", "text": text }] });
+    editor
+        .call("session/prompt", prompt("one"), &mut Vec::new())
+        .await
+        .unwrap();
+    let host = host.restart(&patches_notes()).await;
+
+    let mut seen = Vec::new();
+    let ended = editor
+        .call("session/prompt", prompt("say goodbye"), &mut seen)
+        .await
+        .expect("the prompt after the restart ends");
+    assert_eq!(ended["stopReason"], "end_turn");
+    let held: Vec<Value> = editor.held.drain(..).collect();
+    seen.extend(held);
+    let diff = updates(&seen, "tool_call_update")
+        .filter(|u| u["params"]["update"]["status"] == "completed")
+        .flat_map(|u| {
+            u["params"]["update"]["content"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default()
+        })
+        .find(|c| c["type"] == "diff")
+        .expect("the patch shows as a diff after the restart");
+    assert_eq!(diff["path"], folder.join("notes.txt").to_str().unwrap());
+    assert_eq!(diff["oldText"], "hello\n");
+    assert_eq!(diff["newText"], "goodbye\n");
+    editor.close().await;
+    host.stop().await;
+}
+
 // The MCP servers an editor configured are offered for its session, and the
 // person is told, after the session is theirs, which waits to be enabled and
 // how, and which was not taken and why.

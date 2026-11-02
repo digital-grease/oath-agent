@@ -717,6 +717,7 @@ impl Daemon {
             client_name: std::sync::Mutex::new(None),
             disconnect: tokio::sync::Notify::new(),
             principal,
+            attached: std::sync::Mutex::new(std::collections::HashSet::new()),
         });
         self.live
             .lock()
@@ -1150,6 +1151,9 @@ impl Daemon {
                 } else {
                     snapshot.cursor
                 };
+                // Its artifacts are this connection's to fetch from now,
+                // before the answer is queued.
+                connection.attached_to(session_id);
                 Ok((
                     Response::SessionAttach(Box::new(SessionAttachResult {
                         snapshot,
@@ -1163,10 +1167,14 @@ impl Daemon {
                 ))
             }
 
-            Request::SessionDetach(SessionDetachParams { session_id }) => Ok((
-                Response::SessionDetach,
-                Some(PostResponse::Detach { session_id }),
-            )),
+            Request::SessionDetach(SessionDetachParams { session_id }) => {
+                // And no longer, before the answer is queued.
+                connection.detached_from(session_id);
+                Ok((
+                    Response::SessionDetach,
+                    Some(PostResponse::Detach { session_id }),
+                ))
+            }
 
             Request::SessionPrompt(SessionPromptParams {
                 session_id,
@@ -1710,12 +1718,15 @@ impl Daemon {
             // and not served here is capability information, not a defect.
             Request::ArtifactGet(params) => {
                 // A working-memory note's words are never a client's to read;
-                // asked for, it is as if there were none.
+                // asked for, it is as if there were none. Nor is an artifact no
+                // session this connection attached names: answered as one the
+                // host does not hold, before its record is read, so the answer
+                // says nothing of another session's.
                 let note = oath_store::repository::working_memory::holds_note(
                     &self.db.reader()?,
                     params.artifact_id,
                 )?;
-                let found = if note {
+                let found = if note || !connection.shown(&self.db, params.artifact_id)? {
                     None
                 } else {
                     self.catalog.get(params.artifact_id)?
@@ -2718,6 +2729,13 @@ struct Connection {
     /// credentials. `None` for a transport with no peer identity, which sends
     /// no command that acts on authority.
     principal: Option<PrincipalId>,
+    /// The sessions this connection has attached and not detached since:
+    /// whose artifacts `artifact.get` answers it. Held here, where a request
+    /// reads it, as well as in the fan-out's own positions, and changed by the
+    /// attach or the detach itself before its answer is queued, so a read sent
+    /// after either's answer sees it. It goes with the connection; a deleted
+    /// session stays named here and names nothing, its records gone with it.
+    attached: std::sync::Mutex<std::collections::HashSet<SessionId>>,
 }
 
 impl Connection {
@@ -2776,6 +2794,44 @@ impl Connection {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
+    }
+
+    /// Hold `session_id` as attached, as its attach is answered.
+    fn attached_to(&self, session_id: SessionId) {
+        self.attached
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(session_id);
+    }
+
+    /// Stop holding `session_id` as attached.
+    fn detached_from(&self, session_id: SessionId) {
+        self.attached
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&session_id);
+    }
+
+    /// The sessions attached now.
+    fn attached_sessions(&self) -> Vec<SessionId> {
+        self.attached
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .copied()
+            .collect()
+    }
+
+    /// Whether a session this connection has attached names `artifact_id`, as
+    /// [`oath_store::artifact::named_in_session`] judges it.
+    fn shown(&self, db: &Database, artifact_id: oath_core::ids::ArtifactId) -> DaemonResult<bool> {
+        let reader = db.reader()?;
+        for session_id in self.attached_sessions() {
+            if oath_store::artifact::named_in_session(&reader, artifact_id, session_id)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 }
 

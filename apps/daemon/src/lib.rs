@@ -17,7 +17,9 @@
 //! when drafts wait. A client attaches by the snapshot and replays what it
 //! missed from its cursor. The daemon serves a client's sign-in and decline, and
 //! resumes the turns a sign-in lets go on, whether it heard of the sign-in or
-//! found it by its poll.
+//! found it by its poll. Each connection holds the sessions it has attached
+//! where its requests read them, and `artifact.get` answers it only an artifact
+//! one of them names, any other as one the host does not hold.
 //!
 //! # Why this is a library with no binary
 //!
@@ -33,8 +35,9 @@
 //!
 //! A frontend does not own canonical state. Every command here reads or asks;
 //! none of them hands a client a writable handle on anything. A client that
-//! disconnects loses its subscription and nothing else, which is the property
-//! criterion checks by closing a client and reopening it.
+//! disconnects loses its subscription, and the attachments its reads were scoped
+//! by, and nothing else, which is the property criterion checks by closing a
+//! client and reopening it.
 
 #![forbid(unsafe_code)]
 

@@ -1247,7 +1247,7 @@
       "pattern": "^task_[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
     },
     "ArtifactGetParams": {
-      "description": "Parameters for [`Method::ArtifactGet`].",
+      "description": "Parameters for [`Method::ArtifactGet`].\n\nNamed by its identity alone, and answered only while a session the\nconnection has attached names it: an event of the session's, through its\nlineage to each ancestor's cut, or a change set its agents made. Any other,\nand a working-memory note's words, are `NOT_FOUND`, as an artifact the host\ndoes not hold is.",
       "type": "object",
       "properties": {
         "artifact_id": {

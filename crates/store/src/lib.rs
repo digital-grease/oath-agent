@@ -20,7 +20,10 @@
 //! `USER_EXPLICIT` constraint, a person's refusal, only from a person's
 //! `approval.denied` on its own task's stream, and an instruction file's writers
 //! count a root agent's patch only when its dispatch mark names that file as a
-//! target, or names none.
+//! target, or names none. What a client attached to a session may read of the
+//! artifacts by identity is judged here too ([`artifact::named_in_session`]):
+//! what the session's lineage names, and what a change set its agents made
+//! names.
 //!
 //! # The shape of the thing
 //!

@@ -422,7 +422,7 @@ async fn a_person_lists_and_shows_their_memory_over_the_socket() {
 
 // A working-memory note is never shown to a client. The artifact holding its
 // words is refused by `artifact.get` as if there were none, though the call
-// that stored it is in the session.
+// that stored it is in the session, and the client is attached to it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_client_cannot_read_a_working_memory_notes_words() {
     let script = serde_json::json!({ "turns": [
@@ -453,6 +453,15 @@ async fn a_client_cannot_read_a_working_memory_notes_words() {
             })
             .expect("the note was kept")
     };
+    // Even to a connection attached to the session whose event names it: what
+    // is refused is the note, not another session's.
+    client
+        .call(Request::SessionAttach(SessionAttachParams {
+            session_id,
+            cursor: None,
+        }))
+        .await
+        .unwrap();
     let asked = client
         .call(Request::ArtifactGet(
             oath_protocol::command::ArtifactGetParams {
