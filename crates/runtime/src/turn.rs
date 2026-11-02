@@ -7309,6 +7309,12 @@ fn python_outcome(
         let _ = writeln!(said, "… and {} more", catalog.total - shown);
     }
     stored.extend(displayed.artifacts);
+    // The output and traceback stored, the execution's outcome naming them
+    // not yet committed: a host killed here leaves them named by nothing,
+    // which a start past the collection's grace removes.
+    if !stored.is_empty() {
+        oath_core::failpoint!("execution.output_stored");
+    }
 
     Ok(ToolOutcome {
         operation_id,

@@ -73,13 +73,14 @@ pub trait ArtifactCatalog {
     /// Returns [`crate::StoreError::NotFound`] if there is no such artifact.
     fn forget(&self, artifact_id: ArtifactId) -> StoreResult<Artifact>;
 
-    /// Artifacts no event references and no policy pins.
+    /// Artifacts nothing references and no policy pins, oldest first.
     ///
-    /// Baseline and artifact store: collection is conservative. An artifact qualifies
-    /// only when nothing references it, including an operation in any state, and it
-    /// is not pinned. Collection deletes the record, and deleting a referenced record
-    /// would leave the reference pointing at nothing. `blob_shared` counts only
-    /// records that still hold content.
+    /// Baseline and artifact store: collection is conservative. An artifact qualifies only when
+    /// nothing the one walk reads references it ([`crate::artifact::references`]), an operation
+    /// in any state included, and it is not pinned. It judges no grace: the collection at a
+    /// host's start does ([`crate::artifact::collection`]). Collection deletes the record, and
+    /// deleting a referenced record would leave the reference pointing at nothing. `blob_shared`
+    /// counts only records that still hold content.
     ///
     /// # Errors
     ///
@@ -185,75 +186,73 @@ impl ArtifactCatalog for SqliteArtifactCatalog {
 
     fn collectable(&self, limit: u32) -> StoreResult<Vec<GcCandidate>> {
         let connection = self.db.reader()?;
-        // `PINNED` artifacts are never collected automatically; an artifact
-        // referenced by any event is retained because that event is evidence
-        // and would otherwise point at nothing.
-        //
-        // The third clause is the one: an output schema an invocation was
-        // validated against is retained for as long as that invocation is.
-        // Re-validating an old invocation is the reason the reference exists,
-        // and collecting the schema out from under it would leave a record
-        // claiming a validation nobody can reproduce. Stated against
-        // `inference_invocations` directly rather than relying on the
-        // completion event's reference, because the invariant is about the
-        // invocation being retained and this is what says so.
-        //
-        // Collection deletes the record, so it takes only what nothing
-        // references, including a settled operation. Retention of a referenced
-        // artifact is a content purge, never a collection.
-        let mut statement = connection.prepare(
-            "SELECT a.id, a.storage_key, a.retention_class,
-                    (SELECT COUNT(*) FROM artifacts b
-                     WHERE b.storage_key = a.storage_key
-                       AND b.content_state = 'AVAILABLE') AS shares
-             FROM artifacts a
-             WHERE a.retention_class != 'PINNED'
-               AND NOT EXISTS (
-                   SELECT 1 FROM event_artifact_refs r WHERE r.artifact_id = a.id
-               )
-               AND NOT EXISTS (
-                   SELECT 1 FROM operations o
-                   WHERE o.input_ref = a.id OR o.output_ref = a.id
-               )
-               AND NOT EXISTS (
-                   SELECT 1 FROM inference_invocations i
-                   WHERE i.output_schema_artifact_ref = a.id
-               )
-               AND NOT EXISTS (
-                   SELECT 1 FROM workspaces w WHERE w.base_manifest_artifact_id = a.id
-               )
-               AND NOT EXISTS (
-                   SELECT 1 FROM workspace_changesets c WHERE c.diff_artifact_id = a.id
-               )
-               AND NOT EXISTS (
-                   SELECT 1 FROM workspace_file_changes f WHERE f.content_artifact_id = a.id
-               )
-               AND NOT EXISTS (
-                   SELECT 1 FROM workspace_changeset_tests t WHERE t.artifact_id = a.id
-               )
-               AND NOT EXISTS (
-                   SELECT 1 FROM publish_journal_backups b WHERE b.backup_artifact_id = a.id
-               )
-             ORDER BY a.created_at
-             LIMIT ?1",
-        )?;
-        let mut rows = statement.query([limit])?;
+        // `PINNED` artifacts are never collected automatically; anything the
+        // walk finds referencing an artifact keeps it, an event because it
+        // is evidence, an operation in any state, and an output schema an
+        // invocation was validated against for as long as the invocation is:
+        // collection deletes the record, and deleting a referenced record would
+        // leave the reference pointing at nothing. Retention of a referenced
+        // artifact is a content purge, never a collection. One walk judges, as
+        // it judges a session's deletion and the collection at a host's start.
+        let limit = usize::try_from(limit).unwrap_or(usize::MAX);
         let mut out = Vec::new();
-        while let Some(row) = rows.next()? {
-            out.push(GcCandidate {
-                artifact_id: id_from_sql::<ArtifactId>(TABLE, "id", &column::<String>(row, 0)?)?,
-                storage_key: column(row, 1)?,
-                retention_class: enum_from_sql(
-                    TABLE,
-                    "retention_class",
-                    &column::<String>(row, 2)?,
-                )?,
-                blob_shared: column::<i64>(row, 3)? > 1,
-            });
+        let mut after: Option<(String, String)> = None;
+        while out.len() < limit {
+            let page: Vec<(String, String, String, String, i64)> = {
+                let mut statement = connection.prepare(
+                    "SELECT a.id, a.created_at, a.storage_key, a.retention_class,
+                            (SELECT COUNT(*) FROM artifacts b
+                             WHERE b.storage_key = a.storage_key
+                               AND b.content_state = 'AVAILABLE')
+                     FROM artifacts a
+                     WHERE a.retention_class != 'PINNED'
+                       AND (?1 IS NULL OR a.created_at > ?1 OR (a.created_at = ?1 AND a.id > ?2))
+                     ORDER BY a.created_at, a.id
+                     LIMIT ?3",
+                )?;
+                let rows = statement.query_map(
+                    params![
+                        after.as_ref().map(|(at, _)| at.clone()),
+                        after.as_ref().map(|(_, id)| id.clone()),
+                        i64::try_from(PAGE).unwrap_or(i64::MAX),
+                    ],
+                    |row| {
+                        Ok((
+                            row.get(0)?,
+                            row.get(1)?,
+                            row.get(2)?,
+                            row.get(3)?,
+                            row.get(4)?,
+                        ))
+                    },
+                )?;
+                rows.collect::<Result<_, _>>()?
+            };
+            let Some(last) = page.last() else {
+                break;
+            };
+            after = Some((last.1.clone(), last.0.clone()));
+            let ids: std::collections::BTreeSet<String> =
+                page.iter().map(|row| row.0.clone()).collect();
+            let referenced = super::walk::referenced_beside(&connection, &ids, &[])?;
+            for (id, _, storage_key, retention_class, shares) in page {
+                if referenced.contains(&id) || out.len() >= limit {
+                    continue;
+                }
+                out.push(GcCandidate {
+                    artifact_id: id_from_sql::<ArtifactId>(TABLE, "id", &id)?,
+                    storage_key,
+                    retention_class: enum_from_sql(TABLE, "retention_class", &retention_class)?,
+                    blob_shared: shares > 1,
+                });
+            }
         }
         Ok(out)
     }
 }
+
+/// How many artifacts [`ArtifactCatalog::collectable`] judges at once.
+const PAGE: usize = 1_000;
 
 /// Read one artifact's metadata from any connection or transaction.
 pub(crate) fn get_with(
@@ -313,39 +312,14 @@ fn from_row(row: &rusqlite::Row<'_>) -> StoreResult<Artifact> {
     })
 }
 
-/// Whether any retained record still references the artifact.
-///
-/// An event's reference, an operation's input or output in any state, an
-/// invocation's output schema, and what a workspace, a change set or a publish journal stores
-/// as an artifact: a view's base manifest, a change set's diff, file contents and test
-/// output, and a journal's backups. Collecting any of those would leave a change set that
-/// cannot be published or a publish that cannot be undone. A referenced artifact may have its
-/// content purged but never its record deleted, because the reference would then point at
-/// nothing.
-pub(crate) fn is_referenced(connection: &Connection, artifact_id: ArtifactId) -> StoreResult<bool> {
-    let id = artifact_id.to_string();
-    let referenced: i64 = connection.query_row(
-        "SELECT EXISTS (SELECT 1 FROM event_artifact_refs WHERE artifact_id = ?1)
-             OR EXISTS (SELECT 1 FROM operations WHERE input_ref = ?1 OR output_ref = ?1)
-             OR EXISTS (SELECT 1 FROM inference_invocations
-                        WHERE output_schema_artifact_ref = ?1)
-             OR EXISTS (SELECT 1 FROM workspaces WHERE base_manifest_artifact_id = ?1)
-             OR EXISTS (SELECT 1 FROM workspace_changesets WHERE diff_artifact_id = ?1)
-             OR EXISTS (SELECT 1 FROM workspace_file_changes WHERE content_artifact_id = ?1)
-             OR EXISTS (SELECT 1 FROM workspace_changeset_tests WHERE artifact_id = ?1)
-             OR EXISTS (SELECT 1 FROM publish_journal_backups WHERE backup_artifact_id = ?1)",
-        [&id],
-        |row| row.get(0),
-    )?;
-    Ok(referenced != 0)
-}
-
-/// Refuse to delete a referenced artifact's record.
+/// Refuse to delete a referenced artifact's record: anything the one walk
+/// finds keeps it (`super::walk`), since its reference would then point
+/// at nothing.
 pub(crate) fn refuse_if_referenced(
     connection: &Connection,
     artifact_id: ArtifactId,
 ) -> StoreResult<()> {
-    if is_referenced(connection, artifact_id)? {
+    if super::walk::is_referenced(connection, artifact_id)? {
         return Err(StoreError::InvalidTransition {
             entity: ENTITY,
             id: artifact_id.to_string(),

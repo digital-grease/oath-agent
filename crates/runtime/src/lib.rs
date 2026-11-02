@@ -95,7 +95,9 @@
 //! `agents.restart`, as a new task that continues the lost one; [`inspect`] lists the operations whose outcome is
 //! unknown, which only a person settles; and [`doctor`] is the host's half of `oath doctor`, what recovery and the
 //! sweep would do, foreseen without doing it. Recovery ends a stopped host's sandboxes and walks its processes'
-//! folders, removes a half-made kernel environment; [`grants`] holds an answer for the call it was given for.
+//! folders, removes a half-made kernel environment; [`grants`] holds an answer for the call it was given for. Its
+//! last step collects the artifacts nothing references, stored more than a day before, and the blobs no record names,
+//! and [`doctor`] reports what a start would collect.
 //!
 //! What a person does about authority is [`host_commands`]: an approval's
 //! answer, why policy decided, a workspace's trust and a grant's revocation;

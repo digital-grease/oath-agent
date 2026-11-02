@@ -23,7 +23,12 @@
 //! target, or names none. What a client attached to a session may read of the
 //! artifacts by identity is judged here too ([`artifact::named_in_session`]):
 //! what the session's lineage names, and what a change set its agents made
-//! names.
+//! names. What references an artifact at all is one walk,
+//! [`artifact::references`], by which the catalog's refusal to forget a record,
+//! a session's deletion and the collection at a host's start
+//! ([`artifact::collection`]) all judge; the collection removes, record and
+//! blob, what nothing references and nothing pins, past its grace, and keeps its
+//! cursor.
 //!
 //! # The shape of the thing
 //!

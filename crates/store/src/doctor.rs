@@ -145,6 +145,12 @@ pub enum FindingKind {
     /// an `OAUTH` binding of it. It is the person's to sign out of; doctor
     /// removes nothing.
     McpSessionOrphaned,
+    /// Artifact records nothing references and nothing pins, counted with
+    /// their bytes and the oldest: those a host's start would remove, past
+    /// the collection's grace; those within it, expected; and those the
+    /// collection examined while something referenced them, which no start
+    /// examines again. Doctor removes none.
+    ArtifactUnreferenced,
 }
 
 impl FindingKind {
@@ -186,6 +192,7 @@ impl FindingKind {
             Self::KernelEnvironmentOtherRuntime => "kernel_environment_other_runtime",
             Self::KernelEnvironmentTemporary => "kernel_environment_temporary",
             Self::McpSessionOrphaned => "mcp_session_orphaned",
+            Self::ArtifactUnreferenced => "artifact_unreferenced",
         }
     }
 
@@ -202,7 +209,9 @@ impl FindingKind {
     /// work. A kernel environment made for another runtime is information, the
     /// ordinary state after an upgrade, and so is a half-made one a killed
     /// `oath python add` left, the next start's work; one missing or altered is
-    /// a defect.
+    /// a defect. An artifact nothing references is information: a host stopped
+    /// between storing it and the record naming it, and the next start past the
+    /// grace removes it.
     #[must_use]
     pub const fn weight(self, strict: bool) -> Weight {
         match self {
@@ -218,7 +227,8 @@ impl FindingKind {
             | Self::SandboxOrphaned
             | Self::KernelEnvironmentOtherRuntime
             | Self::KernelEnvironmentTemporary
-            | Self::McpSessionOrphaned => Weight::Information,
+            | Self::McpSessionOrphaned
+            | Self::ArtifactUnreferenced => Weight::Information,
             _ => Weight::Defect,
         }
     }
@@ -728,12 +738,16 @@ fn artifacts(
     }
     // Content nothing available names.
     let blobs_dir = root.join("blobs");
-    for key in stored_keys(&blobs_dir)? {
+    for key in local_cas::stored_keys(&blobs_dir)? {
         if !named.contains(&key) {
             findings.push(Finding::new(
                 FindingKind::ArtifactOrphan,
                 format!("blob {key}"),
-                "no available artifact names this content",
+                format!(
+                    "no available artifact names this content; a host's start removes it once \
+                     its file is older than the collection's grace, {} hours",
+                    crate::artifact::collection::GRACE.as_secs() / 3600
+                ),
                 None,
             ));
         }
@@ -795,33 +809,6 @@ fn content_of(path: &Path, compression: Compression) -> Option<Content> {
     )
     .expect("blake3 output is the algorithm's declared length");
     Some(Content { size, blake3 })
-}
-
-/// Every blob's storage key under `blobs`: `<two hex digits>/<name>`.
-fn stored_keys(blobs: &Path) -> StoreResult<Vec<String>> {
-    let mut keys = Vec::new();
-    let shards = match std::fs::read_dir(blobs) {
-        Ok(shards) => shards,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(keys),
-        Err(error) => return Err(StoreError::io(blobs.display(), error)),
-    };
-    for shard in shards {
-        let shard = shard.map_err(|e| StoreError::io(blobs.display(), e))?;
-        if !shard.path().is_dir() {
-            continue;
-        }
-        let prefix = shard.file_name().to_string_lossy().into_owned();
-        for blob in std::fs::read_dir(shard.path())
-            .map_err(|e| StoreError::io(shard.path().display(), e))?
-        {
-            let blob = blob.map_err(|e| StoreError::io(shard.path().display(), e))?;
-            if blob.path().is_file() {
-                keys.push(format!("{prefix}/{}", blob.file_name().to_string_lossy()));
-            }
-        }
-    }
-    keys.sort();
-    Ok(keys)
 }
 
 fn journals(reader: &Connection, findings: &mut Findings) -> StoreResult<()> {

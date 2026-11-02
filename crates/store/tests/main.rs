@@ -4,6 +4,7 @@
 
 mod common;
 
+mod artifact_collection;
 mod artifact_store;
 mod commit_latency;
 mod doctor;

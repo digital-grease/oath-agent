@@ -1080,6 +1080,49 @@ impl EventWriter {
         Ok((answer, envelopes))
     }
 
+    /// Run `work` inside one write transaction, the writer held, append the
+    /// events it returns, and commit, whether it returns any or not: for a
+    /// removal of rows no [`StateMutation`] describes, made inside this
+    /// crate, as the collection of the artifacts nothing references is
+    /// ([`crate::artifact::collection`]). Its events are published after the
+    /// commit. Only a commit that appends an event passes the `store.commit`
+    /// failpoint, which counts the ledger's commits.
+    ///
+    /// # Errors
+    ///
+    /// Whatever `work` returns, and then nothing is committed; otherwise as
+    /// [`Self::commit_all`].
+    pub(crate) fn commit_within<T>(
+        &self,
+        work: impl FnOnce(&rusqlite::Transaction<'_>) -> StoreResult<(T, Vec<NewEvent>)>,
+    ) -> StoreResult<(T, Vec<EventEnvelope>)> {
+        let mut connection = self.db.writer();
+        let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let (answer, events) = work(&tx)?;
+        let recorded_at = self.clock.now();
+        let mut envelopes = Vec::with_capacity(events.len());
+        for event in events {
+            envelopes.push(self.append(&tx, event, &[], recorded_at)?);
+        }
+        // A ledger commit passes the point; a commit of current state alone,
+        // as a collection that removes nothing and only moves its cursor,
+        // does not, as the catalog's and a projection's do not.
+        if !envelopes.is_empty() {
+            oath_core::failpoint!(
+                "store.commit",
+                |injected: oath_core::failpoint::Injected| {
+                    StoreError::Sqlite(injected_sqlite(injected))
+                }
+            );
+        }
+        tx.commit()?;
+        drop(connection);
+        for envelope in &envelopes {
+            let _ = self.bus.send(Arc::new(envelope.clone()));
+        }
+        Ok((answer, envelopes))
+    }
+
     /// Delete a session and everything it holds, as `by`: the one removal
     /// of history this writer makes. See [`crate::deletion`] for what goes and
     /// what is kept.

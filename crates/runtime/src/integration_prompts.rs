@@ -369,6 +369,10 @@ fn store(
         PutRequest::new(oath_core::artifact::ArtifactKind::Blob, "text/plain")
             .sensitivity(sensitivity),
     )?;
+    // The answer and its media stored, the person's message naming them not
+    // yet committed: a host killed here leaves them named by nothing, which
+    // a start past the collection's grace removes.
+    oath_core::failpoint!("prompt.answer_stored");
     let excerpt = excerpt(&text, TRANSCRIPT_EXCERPT_BYTES);
     Ok((
         IntegrationPromptAnswer {

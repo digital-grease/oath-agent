@@ -12,15 +12,17 @@
 //! once to learn it, and again with the failpoint.
 
 use std::cell::Cell;
+use std::collections::BTreeSet;
 use std::os::unix::process::ExitStatusExt as _;
 use std::path::PathBuf;
 use std::process::{Command, Output};
 use std::sync::Arc;
+use std::time::Duration;
 
 use oath_core::agent::{EpistemicType, MessageType};
 use oath_core::authority::EvidenceAuthority;
 use oath_core::event::{DomainEvent, EventEnvelope};
-use oath_core::ids::{OperationId, SessionId, TurnId};
+use oath_core::ids::{ArtifactId, OperationId, SessionId, TurnId};
 use oath_core::inference::InvocationStatus;
 use oath_core::operation::{Operation, OperationStatus};
 use oath_core::plugin::PluginInstanceStatus;
@@ -449,9 +451,24 @@ fn serve_one(mut stream: std::net::TcpStream, calls: &std::sync::atomic::AtomicU
     let reply = match message["method"].as_str().unwrap_or("") {
         "initialize" => Some(answer(json!({
             "protocolVersion": "2025-06-18",
-            "capabilities": { "tools": {} },
+            "capabilities": { "tools": {}, "resources": {}, "prompts": {} },
             "serverInfo": { "name": "tracker", "version": "1" },
         }))),
+        // A resource and a prompt, for the rows that keep what a read or a
+        // person's prompt brings.
+        "resources/list" => Some(answer(json!({ "resources": [
+            { "uri": "tracker://changelog", "name": "changelog", "mimeType": "text/plain" } ] }))),
+        "resources/templates/list" => Some(answer(json!({ "resourceTemplates": [] }))),
+        "resources/read" => Some(answer(json!({ "contents": [
+            { "uri": message["params"]["uri"], "mimeType": "text/plain",
+              "text": "every release's notes" } ] }))),
+        "prompts/list" => Some(answer(json!({ "prompts": [
+            { "name": "triage", "description": "Asks for a triage of one issue.",
+              "arguments": [ { "name": "issue", "required": true } ] } ] }))),
+        "prompts/get" => Some(answer(json!({ "messages": [
+            { "role": "user", "content": { "type": "text", "text": "Triage issue 42." } },
+            { "role": "user",
+              "content": { "type": "image", "data": "aGk=", "mimeType": "image/png" } } ] }))),
         "tools/list" => Some(answer(json!({ "tools": [
             { "name": "get_issue", "description": "Read an issue by id.",
               "inputSchema": { "type": "object", "required": ["id"],
@@ -463,8 +480,15 @@ fn serve_one(mut stream: std::net::TcpStream, calls: &std::sync::atomic::AtomicU
         "tools/call" => {
             calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             let id = &message["params"]["arguments"]["id"];
-            Some(answer(json!({ "content": [
-                { "type": "text", "text": format!("issue {id} is closed") } ] })))
+            // Issue 99 has a screenshot, kept as an artifact.
+            Some(answer(if *id == json!(99) {
+                json!({ "content": [
+                    { "type": "text", "text": "issue 99 has a screenshot" },
+                    { "type": "image", "data": "aGk=", "mimeType": "image/png" } ] })
+            } else {
+                json!({ "content": [
+                    { "type": "text", "text": format!("issue {id} is closed") } ] })
+            }))
         }
         _ => None,
     };
@@ -2654,6 +2678,16 @@ fn an_add_killed_after_its_environment_is_in_place_records_nothing_and_the_next_
     ] {
         assert!(findings(&report, kind).is_empty(), "{kind}: {report}");
     }
+    // The lock stored without its record is named by nothing, and a start past
+    // the collection's grace removes it.
+    let locks = unnamed(&lab);
+    assert_eq!(locks.len(), 1, "the lock alone: {locks:?}");
+    age_past_the_grace(&lab);
+    lab.start_a_host();
+    assert!(
+        all_artifacts(&lab).is_disjoint(&locks),
+        "removed past the grace"
+    );
     let session = lab.session();
     let unmounted = lab.prompt(
         session,
@@ -2878,6 +2912,15 @@ fn a_display_killed_before_its_event_is_shown_to_no_one_and_goes_with_its_sessio
     ] {
         assert!(findings(&report, kind).is_empty(), "{kind}: {report}");
     }
+    // Attributed to the execution's start, they are kept by the collection
+    // while their session lives, however long after.
+    age_past_the_grace(&lab);
+    lab.start_a_host();
+    let kept = display_artifacts(&lab);
+    assert!(
+        stored.iter().all(|id| kept.contains(id)),
+        "kept while its session lives"
+    );
 
     let repo = lab.repo().display().to_string();
     lab.succeed(&[
@@ -3827,6 +3870,359 @@ fn killed_finalizing_an_artifact_leaves_no_row_without_its_content() {
     let report = lab.doctor();
     assert_eq!(findings(&report, "artifact_orphan").len(), 1, "{report}");
     assert!(findings(&report, "artifact_missing").is_empty(), "{report}");
+    // Within the collection's grace a start keeps it, and a start past it
+    // removes it.
+    let blobs = || blob_files(&lab);
+    let orphaned = blobs();
+    lab.start_a_host();
+    assert_eq!(blobs(), orphaned, "within the grace it stays");
+    age_past_the_grace(&lab);
+    lab.start_a_host();
+    let named: BTreeSet<String> = stored_keys(&lab);
+    assert!(
+        blobs().iter().all(|key| named.contains(key)),
+        "every blob no record names is gone: {:?}",
+        blobs()
+    );
+    assert!(findings(&lab.doctor(), "artifact_orphan").is_empty());
+}
+
+// ── The collection ───────────────────────────────────────────
+
+/// Every artifact the store holds.
+fn all_artifacts(lab: &Lab) -> BTreeSet<ArtifactId> {
+    let reader = lab.db().reader().unwrap();
+    let mut statement = reader.prepare("SELECT id FROM artifacts").unwrap();
+    statement
+        .query_map([], |row| row.get::<_, String>(0))
+        .unwrap()
+        .map(|id| id.unwrap().parse().unwrap())
+        .collect()
+}
+
+/// Of them, those nothing references, by the one walk.
+fn unnamed(lab: &Lab) -> BTreeSet<ArtifactId> {
+    let all: Vec<ArtifactId> = all_artifacts(lab).into_iter().collect();
+    let named = oath_store::artifact::references(&lab.db().reader().unwrap(), &all).unwrap();
+    all.into_iter().filter(|id| !named.contains(id)).collect()
+}
+
+/// The storage keys the store's records name.
+fn stored_keys(lab: &Lab) -> BTreeSet<String> {
+    let reader = lab.db().reader().unwrap();
+    let mut statement = reader
+        .prepare("SELECT storage_key FROM artifacts WHERE content_state = 'AVAILABLE'")
+        .unwrap();
+    statement
+        .query_map([], |row| row.get::<_, String>(0))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect()
+}
+
+/// Every blob in the content store, by its storage key.
+fn blob_files(lab: &Lab) -> BTreeSet<String> {
+    let blobs = lab.data().join("artifacts/blobs");
+    let mut out = BTreeSet::new();
+    for shard in std::fs::read_dir(&blobs).into_iter().flatten().flatten() {
+        for blob in std::fs::read_dir(shard.path())
+            .into_iter()
+            .flatten()
+            .flatten()
+        {
+            out.insert(format!(
+                "{}/{}",
+                shard.file_name().to_string_lossy(),
+                blob.file_name().to_string_lossy()
+            ));
+        }
+    }
+    out
+}
+
+/// Every artifact's record and every blob's file made two days older, as a
+/// host's start more than the collection's grace later finds them.
+fn age_past_the_grace(lab: &Lab) {
+    let two_days = Duration::from_secs(2 * 24 * 60 * 60);
+    let raw = rusqlite::Connection::open(lab.data().join("state.db")).unwrap();
+    raw.busy_timeout(Duration::from_secs(10)).unwrap();
+    let rows: Vec<(String, String)> = {
+        let mut statement = raw.prepare("SELECT id, created_at FROM artifacts").unwrap();
+        statement
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect()
+    };
+    for (id, at) in rows {
+        let at = oath_core::time::Timestamp::parse_rfc3339(&at).unwrap();
+        let older = oath_core::time::Timestamp::from_unix_nanos(
+            at.unix_nanos() - i128::try_from(two_days.as_nanos()).unwrap(),
+        )
+        .unwrap();
+        raw.execute(
+            "UPDATE artifacts SET created_at = ?1 WHERE id = ?2",
+            [older.to_rfc3339(), id],
+        )
+        .unwrap();
+    }
+    let blobs = lab.data().join("artifacts/blobs");
+    let then = std::time::SystemTime::now() - two_days;
+    for key in blob_files(lab) {
+        std::fs::File::options()
+            .write(true)
+            .open(blobs.join(key))
+            .unwrap()
+            .set_modified(then)
+            .unwrap();
+    }
+}
+
+/// What a host killed between storing artifacts and the record naming them
+/// left: `orphans`, which a start within the grace keeps and doctor reports
+/// as expected; a start past the grace removes them, records and blobs,
+/// and nothing anything names, and doctor then finds nothing of them.
+fn a_start_past_the_grace_removes_them_and_nothing_named(
+    lab: &Lab,
+    orphans: &BTreeSet<ArtifactId>,
+) {
+    assert!(
+        !orphans.is_empty(),
+        "the host stored something it never named"
+    );
+    lab.start_a_host();
+    assert!(
+        orphans.is_subset(&all_artifacts(lab)),
+        "within the grace a start keeps them"
+    );
+    let report = lab.doctor();
+    let within = findings(&report, "artifact_unreferenced");
+    assert!(
+        within
+            .iter()
+            .any(|f| f["subject"] == "artifacts within the grace"),
+        "{report}"
+    );
+    let keys_before = stored_keys(lab);
+    let named: BTreeSet<ArtifactId> = all_artifacts(lab)
+        .difference(&unnamed(lab))
+        .copied()
+        .collect();
+    let orphan_keys: BTreeSet<String> = {
+        let reader = lab.db().reader().unwrap();
+        orphans
+            .iter()
+            .map(|id| {
+                reader
+                    .query_row(
+                        "SELECT storage_key FROM artifacts WHERE id = ?1",
+                        [id.to_string()],
+                        |row| row.get::<_, String>(0),
+                    )
+                    .unwrap()
+            })
+            .collect()
+    };
+    age_past_the_grace(lab);
+    let past = lab.doctor();
+    assert!(
+        findings(&past, "artifact_unreferenced")
+            .iter()
+            .any(|f| f["subject"] == "artifacts past the grace"),
+        "{past}"
+    );
+    lab.start_a_host();
+    let left = all_artifacts(lab);
+    assert!(
+        left.is_disjoint(orphans),
+        "past the grace a start removes them"
+    );
+    assert!(named.is_subset(&left), "and nothing anything names");
+    let blobs = blob_files(lab);
+    let still_named = stored_keys(lab);
+    for key in orphan_keys.difference(&still_named) {
+        assert!(!blobs.contains(key), "{key}'s blob went with its record");
+    }
+    assert!(keys_before.is_superset(&still_named));
+    let report = lab.doctor();
+    for kind in [
+        "artifact_unreferenced",
+        "artifact_orphan",
+        "artifact_missing",
+        "foreign_key",
+    ] {
+        assert!(findings(&report, kind).is_empty(), "{kind}: {report}");
+    }
+    assert!(
+        lab.events()
+            .iter()
+            .any(|e| e.event_type.as_str() == "artifact.collected"),
+        "the collection is recorded"
+    );
+}
+
+// `execution.output_stored`: an execution's output and traceback stored as
+// artifacts, its outcome not committed. The next start settles the execution
+// `UNKNOWN`; past the grace a start removes what it stored, and nothing named.
+#[test]
+fn an_executions_output_stored_before_its_outcome_is_removed_past_the_grace() {
+    let lab = Lab::new();
+    with_python(&lab);
+    let session = lab.session();
+    let before = all_artifacts(&lab);
+    let code = "print('x' * 200000)
+def deep(n):
+    return deep(n + 1) if n < 200 else 1 / 0
+deep(0)";
+    lab.prompt(
+        session,
+        &[python(code), answer("done")],
+        Some("execution.output_stored"),
+    );
+    let orphans: BTreeSet<ArtifactId> = unnamed(&lab).difference(&before).copied().collect();
+    a_start_past_the_grace_removes_them_and_nothing_named(&lab, &orphans);
+    assert_eq!(
+        lab.operation("python.execute").status,
+        OperationStatus::Unknown
+    );
+}
+
+// `mcp.result_stored`: an MCP tool's result items stored, the call's outcome
+// not committed, and then a resource's items stored, the read's outcome not
+// committed. Past the grace a start removes them, and nothing named.
+#[test]
+fn an_mcp_results_items_stored_before_their_outcome_are_removed_past_the_grace() {
+    let tracker = Tracker::start();
+    let lab = Lab::new();
+    tracker.declare(&lab);
+    let session = lab.session();
+    let before = all_artifacts(&lab);
+    let output = lab.prompt(
+        session,
+        &[
+            call("integrations.search_tools", json!({ "query": "issue" })),
+            call(
+                "integrations.use",
+                json!({ "tool": "mcp.tracker.get_issue" }),
+            ),
+            call("mcp.tracker.get_issue", json!({ "id": 99 })),
+        ],
+        None,
+    );
+    assert!(
+        String::from_utf8_lossy(&output.stdout).contains("waiting   approval"),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    lab.allow_once();
+    lab.resume_crashing(session, &[answer("seen")], "mcp.result_stored");
+    let tool: BTreeSet<ArtifactId> = unnamed(&lab).difference(&before).copied().collect();
+    assert_eq!(tool.len(), 1, "the screenshot");
+
+    let output = lab.prompt(
+        session,
+        &[
+            call(
+                "integrations.read_resource",
+                json!({ "integration": "tracker", "uri": "tracker://changelog" }),
+            ),
+            answer("read"),
+        ],
+        None,
+    );
+    assert!(
+        String::from_utf8_lossy(&output.stdout).contains("waiting   approval"),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    lab.allow_once();
+    lab.resume_crashing(session, &[answer("read")], "mcp.result_stored");
+    let both: BTreeSet<ArtifactId> = unnamed(&lab).difference(&before).copied().collect();
+    assert_eq!(both.len(), 2, "and the changelog: {both:?}");
+    a_start_past_the_grace_removes_them_and_nothing_named(&lab, &both);
+}
+
+/// Invoke the tracker's prompt as the person at their terminal.
+fn invoke_triage(lab: &Lab, session: SessionId, failpoint: Option<&str>) -> Output {
+    let repo = lab.repo().display().to_string();
+    let script = lab.script(&[answer("triaged")]);
+    let arguments = [
+        "session",
+        "prompt",
+        &session.to_string(),
+        "--mcp-prompt",
+        "tracker.triage",
+        "--arg",
+        "issue=42",
+        "--workspace",
+        &repo,
+        "--model-script",
+        &script,
+    ]
+    .map(str::to_owned);
+    let arguments: Vec<&str> = arguments.iter().map(String::as_str).collect();
+    match failpoint {
+        Some(failpoint) => lab.crash(failpoint, &arguments),
+        None => lab.oath(&arguments, None),
+    }
+}
+
+// `prompt.answer_stored`: a person's MCP prompt's answer and its media stored,
+// their message not committed. Past the grace a start removes them, and nothing
+// named.
+#[test]
+fn a_prompts_answer_stored_before_the_persons_message_is_removed_past_the_grace() {
+    let tracker = Tracker::start();
+    let lab = Lab::new();
+    tracker.declare(&lab);
+    let session = lab.session();
+    let before = all_artifacts(&lab);
+    invoke_triage(&lab, session, Some("prompt.answer_stored"));
+    let orphans: BTreeSet<ArtifactId> = unnamed(&lab).difference(&before).copied().collect();
+    assert_eq!(orphans.len(), 2, "the answer and its image");
+    assert!(
+        !lab.events()
+            .iter()
+            .any(|e| e.event_type.as_str() == "session.user_message.received"),
+        "no message names them"
+    );
+    a_start_past_the_grace_removes_them_and_nothing_named(&lab, &orphans);
+}
+
+// `collection.committed`: a collection's deletion of records committed, their
+// blobs not yet unlinked. Doctor reports the blobs as `artifact_orphan`, no
+// record is left without its content, and a start past the grace removes them.
+#[test]
+fn a_collection_killed_after_its_commit_leaves_blobs_a_later_start_removes() {
+    let tracker = Tracker::start();
+    let lab = Lab::new();
+    tracker.declare(&lab);
+    let session = lab.session();
+    invoke_triage(&lab, session, Some("prompt.answer_stored"));
+    let orphans = unnamed(&lab);
+    assert!(!orphans.is_empty());
+    let blobs_before = blob_files(&lab);
+    age_past_the_grace(&lab);
+    lab.crash("collection.committed", &["doctor", "--repair"]);
+    let left = all_artifacts(&lab);
+    assert!(left.is_disjoint(&orphans), "the records went");
+    let report = lab.doctor();
+    let orphaned = findings(&report, "artifact_orphan");
+    assert!(!orphaned.is_empty(), "{report}");
+    assert!(findings(&report, "artifact_missing").is_empty(), "{report}");
+    assert!(findings(&report, "foreign_key").is_empty(), "{report}");
+    assert!(
+        lab.events()
+            .iter()
+            .any(|e| e.event_type.as_str() == "artifact.collected"),
+        "committed with its event"
+    );
+    assert_eq!(blob_files(&lab), blobs_before, "no blob was unlinked yet");
+    lab.start_a_host();
+    let report = lab.doctor();
+    assert!(findings(&report, "artifact_orphan").is_empty(), "{report}");
+    let named = stored_keys(&lab);
+    assert!(blob_files(&lab).iter().all(|key| named.contains(key)));
 }
 
 /// A turn's command meeting a store error at its `n`th commit: the command

@@ -177,6 +177,22 @@ pub const POINTS: &[(&str, &str)] = &[
         "a call from an execution's code held for its person's sign-in, the hold committed, nothing of it sent",
     ),
     (
+        "execution.output_stored",
+        "an execution's output and traceback stored as artifacts, its outcome not committed",
+    ),
+    (
+        "mcp.result_stored",
+        "an MCP tool's result items or a resource's items stored as artifacts, the operation's outcome not committed",
+    ),
+    (
+        "prompt.answer_stored",
+        "a person's MCP prompt's answer stored as artifacts, the person's message not committed",
+    ),
+    (
+        "collection.committed",
+        "a host's collection of artifacts nothing references committed, their blobs not yet unlinked",
+    ),
+    (
         "drafts.case_saved",
         "an accepted draft's case kept, its acceptance not recorded",
     ),

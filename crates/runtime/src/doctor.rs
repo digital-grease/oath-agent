@@ -18,7 +18,11 @@
 //!   information and the next start's work;
 //! - every remote MCP server's session kept in the host's state directory
 //!   for an integration whose configuration is gone, which is information:
-//!   signing out is the person's.
+//!   signing out is the person's;
+//! - the artifacts nothing references, which is information: those the
+//!   collection at the next starts would remove, past its grace; those
+//!   within it, expected; and those it examined while something referenced
+//!   them, which no start examines again.
 //!
 //! Nothing here writes, and no event is recorded.
 
@@ -52,8 +56,80 @@ pub fn examine(
     grants(db, now, findings)?;
     orphaned_sandboxes(findings);
     kernel_environments(db, artifacts, state_dir, findings)?;
+    unreferenced_artifacts(db, now, findings)?;
     if let Ok(state) = oath_execution::account::StateDirectory::host() {
         mcp_sessions(db, &state, findings)?;
+    }
+    Ok(())
+}
+
+/// The artifacts nothing references and nothing pins, at `now`, as the
+/// collection at a host's start would find them
+/// ([`oath_store::artifact::collection::foresee`]): one finding for those a
+/// start would remove, one for those within the grace, and one for those no
+/// start examines again, each with how many, their bytes and the oldest.
+/// Nothing is removed.
+///
+/// # Errors
+///
+/// Returns the store's error when the artifacts or what references them
+/// cannot be read.
+pub fn unreferenced_artifacts(
+    db: &Database,
+    now: Timestamp,
+    findings: &mut Findings,
+) -> RuntimeResult<()> {
+    use oath_store::artifact::collection::{BATCH, GRACE, Tally, foresee};
+    let foreseen = foresee(&db.reader()?, now)?;
+    let said = |tally: &Tally| {
+        format!(
+            "{} record(s), {} byte(s), the oldest stored at {}",
+            tally.count,
+            tally.bytes,
+            tally
+                .oldest
+                .map_or_else(|| "an unknown time".to_owned(), |t| t.to_rfc3339())
+        )
+    };
+    let hours = GRACE.as_secs() / 3600;
+    if foreseen.to_remove.count > 0 {
+        findings.push(Finding::new(
+            FindingKind::ArtifactUnreferenced,
+            "artifacts past the grace",
+            format!(
+                "{}: nothing references them and they were stored more than {hours} hours ago; \
+                 a host's start removes them, record and content, at most {BATCH} a start, \
+                 oldest first",
+                said(&foreseen.to_remove)
+            ),
+            Some(Repair::Recover),
+        ));
+    }
+    if foreseen.within_grace.count > 0 {
+        findings.push(Finding::new(
+            FindingKind::ArtifactUnreferenced,
+            "artifacts within the grace",
+            format!(
+                "{}: nothing references them yet, which is expected within {hours} hours of \
+                 their storing, a host having stopped before the record naming them or a \
+                 command still writing it; a start past the grace removes them if nothing \
+                 names them by then",
+                said(&foreseen.within_grace)
+            ),
+            None,
+        ));
+    }
+    if foreseen.passed_over.count > 0 {
+        findings.push(Finding::new(
+            FindingKind::ArtifactUnreferenced,
+            "artifacts the collection passed",
+            format!(
+                "{}: nothing references them now, and a start examined them while something \
+                 did, so no start examines them again",
+                said(&foreseen.passed_over)
+            ),
+            None,
+        ));
     }
     Ok(())
 }

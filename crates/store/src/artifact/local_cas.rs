@@ -33,7 +33,7 @@ use crate::error::{StoreError, StoreResult};
 ///
 /// A purged row keeps its key and no longer owns the bytes, so it does not keep
 /// a shared blob alive.
-fn available_sharers(tx: &rusqlite::Transaction<'_>, storage_key: &str) -> StoreResult<i64> {
+pub(crate) fn available_sharers(tx: &rusqlite::Connection, storage_key: &str) -> StoreResult<i64> {
     Ok(tx.query_row(
         "SELECT COUNT(*) FROM artifacts WHERE storage_key = ?1 AND content_state = 'AVAILABLE'",
         [storage_key],
@@ -364,6 +364,33 @@ pub(crate) fn blob_path(root: &Path, storage_key: &str) -> PathBuf {
     root.join("blobs").join(storage_key)
 }
 
+/// Every blob's storage key under `blobs`: `<two hex digits>/<name>`.
+pub(crate) fn stored_keys(blobs: &Path) -> StoreResult<Vec<String>> {
+    let mut keys = Vec::new();
+    let shards = match std::fs::read_dir(blobs) {
+        Ok(shards) => shards,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(keys),
+        Err(error) => return Err(StoreError::io(blobs.display(), error)),
+    };
+    for shard in shards {
+        let shard = shard.map_err(|e| StoreError::io(blobs.display(), e))?;
+        if !shard.path().is_dir() {
+            continue;
+        }
+        let prefix = shard.file_name().to_string_lossy().into_owned();
+        for blob in std::fs::read_dir(shard.path())
+            .map_err(|e| StoreError::io(shard.path().display(), e))?
+        {
+            let blob = blob.map_err(|e| StoreError::io(shard.path().display(), e))?;
+            if blob.path().is_file() {
+                keys.push(format!("{prefix}/{}", blob.file_name().to_string_lossy()));
+            }
+        }
+    }
+    keys.sort();
+    Ok(keys)
+}
+
 /// The directory a store rooted at `root` writes its temporaries in, which
 /// recovery empties.
 pub(crate) fn temporaries_dir(root: &Path) -> PathBuf {
@@ -463,6 +490,12 @@ impl ArtifactStore for LocalCasArtifactStore {
         // costs throughput on large artifacts and buys the invariant that a
         // catalog row always has content behind it.
         let mut connection = self.db.writer();
+        // And the write transaction, before the check too: a host's
+        // collection, which judges a blob no record names and unlinks it
+        // inside a write of its own, cannot take a blob this put has decided
+        // to reuse, even from another process, a person's `oath python add`
+        // holding no host lock.
+        let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
 
         if !target.exists() {
             let parent = target.parent().expect("blob paths always have a parent");
@@ -515,9 +548,9 @@ impl ArtifactStore for LocalCasArtifactStore {
             purged_at: None,
         };
 
-        let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         catalog::insert(&tx, &artifact)?;
         tx.commit()?;
+        drop(connection);
 
         Ok(artifact)
     }

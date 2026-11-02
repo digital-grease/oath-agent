@@ -1464,6 +1464,11 @@ impl McpGateway {
                 text,
             });
         }
+        // Every item stored, the read's outcome naming them not yet
+        // committed.
+        if !outcome.artifacts.is_empty() {
+            oath_core::failpoint!("mcp.result_stored");
+        }
         Ok(outcome)
     }
 
@@ -2023,6 +2028,12 @@ impl McpGateway {
         }
         if let Some(structured) = &result.structured {
             lines.push(structured.to_string());
+        }
+        // Every item stored, the call's outcome naming them not yet
+        // committed: a host killed here leaves them named by nothing, which a
+        // start past the collection's grace removes.
+        if !artifacts.is_empty() {
+            oath_core::failpoint!("mcp.result_stored");
         }
         let observation = lines.join("\n");
         // The tool's answer, marked an error: the call failed, and what the

@@ -13,14 +13,24 @@
 //! [`oath_core::ids::ArtifactId`] and [`oath_core::artifact::ContentDigest`]
 //! are separate types: resolving later changes how bytes are addressed without
 //! invalidating a single stored reference.
+//!
+//! What references an artifact is one walk, [`references`], which the
+//! catalog's refusal to forget a referenced record, a session's deletion
+//! and [`collection`], the collection at a host's start of what nothing
+//! references, all judge.
 
 pub(crate) mod catalog;
+pub mod collection;
 pub(crate) mod local_cas;
+pub(crate) mod walk;
 
 pub use catalog::{ArtifactCatalog, GcCandidate, SqliteArtifactCatalog};
 pub use local_cas::{
     ArtifactStore, DEDUP_SENSITIVITY_CEILING, LocalCasArtifactStore, PutRequest, SearchHit,
     content_digest,
+};
+pub use walk::{
+    KEYED, LISTED, MENTIONS, NAMES_NO_ARTIFACT, Place, UNKEYED, is_referenced, places, references,
 };
 
 /// Whether any event in `session_id`'s history references `artifact_id`: the

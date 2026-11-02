@@ -22,7 +22,11 @@
 //! 11. grants swept: past their time `EXPIRED`, past their bound `INVALID`
 //!     ([`crate::grant_sweep`]), after the turns, operations and tasks they
 //!     are bound to are settled;
-//! 12. approvals past their time expired;
+//! 12. approvals past their time expired; then, last of all, the artifacts
+//!     nothing references, stored more than a day before, collected, record
+//!     and content, with the blobs no record names
+//!     ([`oath_store::artifact::collection`]), once everything above has named what it
+//!     settled;
 //! 13. `recovery.completed`.
 //!
 //! Each step reads what the steps before it settled: an operation is settled
@@ -30,7 +34,9 @@
 //! turn that would have held it. A failure in any step stops the host, as a
 //! journal that can be neither completed nor undone always has, except step 4's ending of
 //! sandboxes no live host owns, which changes nothing canonical: what it cannot read or end
-//! is logged, and the host starts.
+//! is logged, and the host starts; and step 12's collection, which settles nothing a later
+//! step or a served request needs: one that fails removes nothing, its cursor where it was,
+//! and is logged, and the host starts.
 //!
 //! Every change is caused by `recovery.started`. A daemon writes it at every
 //! start, before the first step, and `recovery.completed` with what was done
@@ -109,6 +115,9 @@ pub struct HostRecovery {
     counts: RecoveryCounts,
     /// Where the host keeps its views, once step 3 has run.
     state_dir: Option<std::path::PathBuf>,
+    /// The artifact store's root, once step 3 has run: where step 12's
+    /// collection unlinks what it collects.
+    artifact_root: Option<std::path::PathBuf>,
 }
 
 impl HostRecovery {
@@ -151,6 +160,7 @@ impl HostRecovery {
             cause,
             counts: RecoveryCounts::default(),
             state_dir: None,
+            artifact_root: None,
         })
     }
 
@@ -181,6 +191,7 @@ impl HostRecovery {
         self.counts.journals_rolled_back = count(report.rolled_back.len());
         self.counts.views_ended = count(report.lost.len() + report.corrupt.len());
         self.state_dir = Some(state_dir.to_path_buf());
+        self.artifact_root = Some(artifact_store.root().to_path_buf());
         let temporaries = artifact_store.clean_temporaries()?;
         if temporaries > 0 {
             tracing::info!(
@@ -303,6 +314,10 @@ impl HostRecovery {
                 })?
                 .len(),
         );
+        // Then the artifacts nothing references, after every step above has
+        // named what it settled, so nothing recovery records is judged
+        // unreferenced.
+        self.collect_artifacts();
         // 13.
         let completed = match (self.kind, self.cause.committed_id()) {
             (HostKind::Daemon, started) | (HostKind::Embedded, started @ Some(_)) => {
@@ -327,6 +342,39 @@ impl HostRecovery {
             counts: self.counts,
             completed,
         })
+    }
+
+    /// Step 12's last: collect the artifacts nothing references, stored more than
+    /// the grace before, and the blobs no record names
+    /// ([`oath_store::artifact::collection::collect`]). Caused by
+    /// `recovery.started` when it removes a record. A collection that fails
+    /// is logged and removes nothing, and the host starts: it settles
+    /// nothing a later step or a served request reads, and a host refusing
+    /// to start would collect nothing either.
+    fn collect_artifacts(&self) {
+        let Some(root) = &self.artifact_root else {
+            return;
+        };
+        match oath_store::artifact::collection::collect(
+            &self.writer,
+            root,
+            self.clock.now(),
+            &self.cause,
+        ) {
+            Ok(collected) => {
+                if collected.removed > 0 || collected.blobs_unlinked > 0 {
+                    tracing::info!(
+                        removed = collected.removed,
+                        bytes = collected.bytes,
+                        blobs = collected.blobs_unlinked,
+                        "collected artifacts nothing references"
+                    );
+                }
+            }
+            Err(error) => {
+                tracing::warn!(%error, "the artifacts nothing references could not be collected");
+            }
+        }
     }
 
     /// Step 8: end every turn still `RUNNING` `INTERRUPTED`, beside `FAILED`

@@ -5302,6 +5302,63 @@ mod tests {
         }
     }
 
+    /// Every artifact identity anywhere in `value`.
+    fn artifact_ids_in(value: &serde_json::Value, out: &mut Vec<String>) {
+        match value {
+            serde_json::Value::String(text) if text.starts_with("artifact_") => {
+                out.push(text.clone());
+            }
+            serde_json::Value::Array(items) => {
+                for item in items {
+                    artifact_ids_in(item, out);
+                }
+            }
+            serde_json::Value::Object(map) => {
+                for item in map.values() {
+                    artifact_ids_in(item, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // The ledger records every artifact an event's payload names, so the one
+    // reference walk, which reads those records, keeps it. A payload naming one
+    // that `referenced_artifacts` leaves out would let the collection at a
+    // host's start remove what an event names. A memory's evidence is the one
+    // exception: its artifacts are read from `memory_evidence`, which only a
+    // session's deletion, removing them too, ever changes.
+    #[test]
+    fn every_artifact_a_payload_names_is_among_its_referenced_artifacts() {
+        for event in all_variants() {
+            let mut named = Vec::new();
+            artifact_ids_in(&serde_json::to_value(&event).unwrap(), &mut named);
+            let referenced: Vec<String> = event
+                .referenced_artifacts()
+                .iter()
+                .map(ToString::to_string)
+                .collect();
+            let evidence: Vec<String> = match &event {
+                DomainEvent::MemoryCreated(e) => e.evidence.iter().collect::<Vec<_>>(),
+                DomainEvent::MemoryEvidenceAdded(e) => e.evidence.iter().collect(),
+                _ => Vec::new(),
+            }
+            .into_iter()
+            .filter_map(|e| match e.evidence {
+                crate::memory::EvidenceRef::Artifact(id) => Some(id.to_string()),
+                _ => None,
+            })
+            .collect();
+            for id in named {
+                assert!(
+                    referenced.contains(&id) || evidence.contains(&id),
+                    "{} names {id} and does not reference it",
+                    event.type_name()
+                );
+            }
+        }
+    }
+
     #[test]
     fn the_catalog_matches_the_specification_exactly() {
         // Event model closes set and gives the security rows their identifiers.

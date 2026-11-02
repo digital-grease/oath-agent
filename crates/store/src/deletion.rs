@@ -352,20 +352,26 @@ pub(crate) fn remove(
          WHERE event_global_seq IN (SELECT value FROM json_each(?1))",
         [&seqs],
     )?;
-    // Each artifact the removed records referenced: kept when surviving
-    // history references it, content and all, and otherwise removed, its
-    // content once the commit is made.
+    // An artifact no longer names the event that made it, which goes: its
+    // attribution is a reference the walk reads, and it is the session's.
+    tx.execute(
+        "UPDATE artifacts SET created_by_event_id = NULL
+         WHERE created_by_event_id IN (SELECT value FROM json_each(?1))",
+        [json(&plan.event_ids)],
+    )?;
+    // Each artifact the removed records referenced: kept when anything
+    // surviving references it, content and all, by the one walk beside a
+    // memory's evidence, which is the session's evidence and goes with it; and
+    // otherwise removed, its content once the commit is made.
+    let surviving = crate::artifact::walk::referenced_beside(
+        tx,
+        &candidates,
+        &[crate::artifact::walk::Place::MemoryEvidence],
+    )?;
     let mut doomed: Vec<String> = Vec::new();
     for artifact in &candidates {
-        if referenced(tx, artifact)? {
+        if surviving.contains(artifact) {
             removal.report.kept.artifacts_still_referenced += 1;
-            // It no longer names the event that made it, which is gone.
-            tx.execute(
-                "UPDATE artifacts SET created_by_event_id = NULL
-                 WHERE id = ?1
-                   AND created_by_event_id IN (SELECT value FROM json_each(?2))",
-                params![artifact, json(&plan.event_ids)],
-            )?;
         } else {
             doomed.push(artifact.clone());
         }
@@ -927,41 +933,6 @@ fn artifact_candidates(tx: &Connection, plan: &Plan) -> StoreResult<BTreeSet<Str
         }
     }
     Ok(stored)
-}
-
-/// Whether anything surviving references `artifact`: a reference of any
-/// record that keeps one, by column or within a stored list. A memory's
-/// evidence is not among them: evidence naming an artifact that goes is the
-/// session's evidence, and goes with it.
-fn referenced(tx: &Connection, artifact: &str) -> StoreResult<bool> {
-    let found: bool = tx.query_row(
-        "SELECT EXISTS (SELECT 1 FROM event_artifact_refs WHERE artifact_id = ?1)
-             OR EXISTS (SELECT 1 FROM operations WHERE input_ref = ?1 OR output_ref = ?1)
-             OR EXISTS (SELECT 1 FROM inference_invocations
-                        WHERE output_schema_artifact_ref = ?1 OR provider_state_ref = ?1)
-             OR EXISTS (SELECT 1 FROM workspaces WHERE base_manifest_artifact_id = ?1)
-             OR EXISTS (SELECT 1 FROM workspace_changesets WHERE diff_artifact_id = ?1)
-             OR EXISTS (SELECT 1 FROM workspace_file_changes WHERE content_artifact_id = ?1)
-             OR EXISTS (SELECT 1 FROM workspace_changeset_tests WHERE artifact_id = ?1)
-             OR EXISTS (SELECT 1 FROM publish_journal_backups WHERE backup_artifact_id = ?1)
-             OR EXISTS (SELECT 1 FROM agent_results
-                        WHERE artifact_id = ?1 OR instr(artifacts, ?1) > 0)
-             OR EXISTS (SELECT 1 FROM context_checkpoints WHERE body_artifact_id = ?1)
-             OR EXISTS (SELECT 1 FROM integrations WHERE card_artifact_id = ?1)
-             OR EXISTS (SELECT 1 FROM kernel_snapshots WHERE artifact_id = ?1)
-             OR EXISTS (SELECT 1 FROM processes
-                        WHERE stdout_artifact_id = ?1 OR stderr_artifact_id = ?1)
-             OR EXISTS (SELECT 1 FROM runtime_checkpoints
-                        WHERE task_state_artifact = ?1 OR kernel_snapshot_artifact = ?1)
-             OR EXISTS (SELECT 1 FROM task_state
-                        WHERE deliverable_ref = ?1 OR instr(active_artifacts, ?1) > 0)
-             OR EXISTS (SELECT 1 FROM working_memory WHERE content_artifact_id = ?1)
-             OR EXISTS (SELECT 1 FROM episode_details WHERE instr(artifact_ids, ?1) > 0)
-             OR EXISTS (SELECT 1 FROM agent_profiles WHERE instr(instruction_refs, ?1) > 0)",
-        [artifact],
-        |row| row.get(0),
-    )?;
-    Ok(found)
 }
 
 /// Remove every record of the plan but its memories, artifacts and events,
