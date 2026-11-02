@@ -624,6 +624,15 @@ impl Lab {
     /// An image of `session_id`, as an execution's display is: stored, and
     /// referenced by the session's events.
     fn image_of(&self, session_id: SessionId) -> oath_core::ids::ArtifactId {
+        self.image_classed(session_id, oath_core::sensitivity::Sensitivity::Normal)
+    }
+
+    /// As [`Self::image_of`], classed `sensitivity`.
+    fn image_classed(
+        &self,
+        session_id: SessionId,
+        sensitivity: oath_core::sensitivity::Sensitivity,
+    ) -> oath_core::ids::ArtifactId {
         use oath_core::time::Clock as _;
         let id = self
             .artifacts
@@ -632,7 +641,8 @@ impl Lab {
                 oath_store::artifact::PutRequest::new(
                     oath_core::artifact::ArtifactKind::Display,
                     "image/png",
-                ),
+                )
+                .sensitivity(sensitivity),
             )
             .unwrap()
             .id;
@@ -771,4 +781,83 @@ async fn a_childs_view_is_decided_by_what_its_parent_delegated_it_never_by_its_p
     assert!(!carried(children[0].id), "shown nothing");
     assert!(carried(children[1].id), "its next call carried the image");
     assert!(!carried(lab.root(session_id)), "the parent viewed nothing");
+}
+
+// A child's turn is routed as its parent's is. A child that views an image
+// classed `SENSITIVE` on a route that stays on the host, the scripted model, is
+// shown it, and its call that carries it asks routing for a local route; its
+// parent, which viewed nothing, asks for none.
+#[tokio::test]
+async fn a_childs_call_carrying_a_sensitive_image_asks_for_a_local_route() {
+    let placeholder: TaskId = "task_00000000-0000-7000-8000-000000000000".parse().unwrap();
+    let turns = |child: TaskId, image: oath_core::ids::ArtifactId| {
+        let mut turns = vec![
+            call(
+                "agents.delegate",
+                serde_json::json!({
+                    "profile": "explorer", "objective": "look at the plot",
+                    "success_criteria": ["the plot is described"],
+                    "budget": { "max_calls": 6 }
+                }),
+            ),
+            call("agents.join", serde_json::json!({})),
+            call("artifact.view", serde_json::json!({ "artifact_id": image })),
+        ];
+        turns.extend(complete(child, found()));
+        turns.push(answer("it saw it"));
+        turns
+    };
+    let sensitive = oath_core::sensitivity::Sensitivity::Sensitive;
+    let probe = Lab::new();
+    let session_id = probe.seeing(&[]).create_session("plots").await.unwrap();
+    let image = probe.image_classed(session_id, sensitive);
+    let _ = probe
+        .seeing(&turns(placeholder, image))
+        .prompt(session_id, "look", Cancellation::new())
+        .await;
+    let learned = agent::list_children(&probe.db.reader().unwrap(), probe.root(session_id))
+        .unwrap()[0]
+        .task_id;
+
+    let lab = Lab::new();
+    let session_id = lab.seeing(&[]).create_session("plots").await.unwrap();
+    let image = lab.image_classed(session_id, sensitive);
+    let outcome = lab
+        .seeing(&turns(learned, image))
+        .prompt(session_id, "look", Cancellation::new())
+        .await
+        .unwrap();
+    assert_eq!(outcome.outcome, LoopOutcome::TurnComplete, "{outcome:?}");
+    let child =
+        agent::list_children(&lab.db.reader().unwrap(), lab.root(session_id)).unwrap()[0].id;
+    let asked = |agent: AgentId| -> Vec<(bool, bool)> {
+        let reader = lab.db.reader().unwrap();
+        lab.manifests_of(session_id, agent)
+            .iter()
+            .map(|m| {
+                let demand = inference::get_demand(&reader, m.context_demand_id)
+                    .unwrap()
+                    .unwrap();
+                (
+                    m.selected_fragments
+                        .iter()
+                        .any(|f| f.reason.contains(&format!("with its IMAGE {image}"))),
+                    demand.local_deployment_required,
+                )
+            })
+            .collect()
+    };
+    let childs = asked(child);
+    assert!(
+        childs.iter().any(|&(carried, local)| carried && local),
+        "its call that carried the image asked for a local route: {childs:?}"
+    );
+    assert!(
+        childs.iter().all(|&(carried, local)| carried == local),
+        "{childs:?}"
+    );
+    assert!(
+        asked(lab.root(session_id)).iter().all(|&(_, local)| !local),
+        "the parent asked for none"
+    );
 }

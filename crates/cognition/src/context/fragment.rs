@@ -134,6 +134,17 @@ impl FragmentSource {
             .any(|r| r.attachments.iter().any(|a| a.modality == modality))
     }
 
+    /// Whether any rendering of it carries an attachment that may go only
+    /// to a model this host reaches at a loopback or a private address: an
+    /// image classed `SENSITIVE` or `SECRET_ADJACENT`, which asks a demand for
+    /// a local route.
+    #[must_use]
+    pub fn attaches_what_stays_on_host(&self) -> bool {
+        self.renderings
+            .iter()
+            .any(|r| r.attachments.iter().any(Attachment::stays_on_host))
+    }
+
     /// Record where the fragment's claim gets its support.
     #[must_use]
     pub fn with_evidence(mut self, authority: EvidenceAuthority) -> Self {

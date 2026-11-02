@@ -265,7 +265,13 @@ impl ExtensionHost {
         // A JSON-RPC error is the server's answer, which a private
         // integration's taints with as its contents would.
         let outcome = gateway
-            .read_resource(context.session_id, &connection, extension, &uri)
+            .read_resource(
+                context.session_id,
+                &connection,
+                extension,
+                &uri,
+                oath_core::extension::stored_sensitivity(config.data),
+            )
             .await
             .map_err(|failed| {
                 crate::extensions::CallFailure::of(*failed, context, extension, config)

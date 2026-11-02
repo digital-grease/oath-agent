@@ -15,7 +15,7 @@ use oath_core::inference::Modality;
 use oath_core::time::Timestamp;
 
 use super::estimator::TokenEstimator;
-use super::fragment::Situation;
+use super::fragment::{FragmentSource, Situation};
 
 /// How many tokens the response is assumed to need when nothing says otherwise.
 ///
@@ -98,9 +98,15 @@ pub fn plan_demand(
         },
         tool_requirements: situation.tool_requirements.clone(),
         structured_output_required: situation.structured_output_required,
-        // Set only for an image classed `SENSITIVE` or `SECRET_ADJACENT`,
-        // which no compilation carries yet.
-        local_deployment_required: false,
+        // An image classed `SENSITIVE` or `SECRET_ADJACENT` a fragment
+        // would carry asks for a route this host reaches at a loopback or a
+        // private address, at every step routing takes: a narrowing, as an
+        // image's modality is, and one withheld is carried by no fragment, and
+        // asks for nothing.
+        local_deployment_required: situation
+            .fragments
+            .iter()
+            .any(FragmentSource::attaches_what_stays_on_host),
         // The design makes cache affinity a routing input. The stable
         // fragments, policy and the task contract, are what change least within
         // a session; absent when there are none.
@@ -317,6 +323,54 @@ mod tests {
             first
         );
         assert_eq!(fingerprint(vec![message("hello")]), None);
+    }
+
+    // A demand whose context would carry an image classed `SENSITIVE` or
+    // `SECRET_ADJACENT`, at any rendering, requires a local route; one carrying
+    // a `NORMAL` image, or the same result with its image left out, does not.
+    #[test]
+    fn a_demand_requires_a_local_route_only_for_an_image_classed_above_normal() {
+        use crate::context::fragment::Rendering;
+        use oath_core::sensitivity::Sensitivity;
+        let task = task();
+        let state = TaskState::initial(task.id, Timestamp::UNIX_EPOCH);
+        let viewed = |sensitivity: Option<Sensitivity>| {
+            let mut fragment = FragmentSource::full(
+                FragmentKind::ToolObservation,
+                SemanticRole::ToolObservation,
+                ContextAuthority::ExternalEvidence,
+                ContextPriority::WorkingSet,
+                "operation:view (artifact.view)",
+                "artifact a1: image/png, viewed",
+            );
+            fragment.renderings[0].fidelity = Fidelity::Compact;
+            match sensitivity {
+                None => fragment,
+                Some(sensitivity) => fragment.with_full_rendering(
+                    Rendering::new(Fidelity::Full, "artifact a1, the image follows")
+                        .with_attachment(oath_core::context::Attachment {
+                            artifact_id: oath_core::ids::ArtifactId::generate(),
+                            modality: Modality::Image,
+                            mime_type: "image/png".into(),
+                            sensitivity,
+                        }),
+                ),
+            }
+        };
+        let local = |sensitivity| {
+            plan_demand(
+                ContextDemandId::generate(),
+                &situation(&task, &state, vec![viewed(sensitivity)]),
+                &CharDivisorEstimator::new(4),
+                Timestamp::UNIX_EPOCH,
+            )
+            .local_deployment_required
+        };
+        assert!(local(Some(Sensitivity::Sensitive)));
+        assert!(local(Some(Sensitivity::SecretAdjacent)));
+        assert!(!local(Some(Sensitivity::Normal)));
+        assert!(!local(Some(Sensitivity::PublicMetadata)));
+        assert!(!local(None), "an image withheld asks for nothing");
     }
 
     #[test]

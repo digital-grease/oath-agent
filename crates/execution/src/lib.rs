@@ -27,7 +27,8 @@
 //!   is `UNSUPPORTED` (invariant 8);
 //! * [`capability`] — the SDK: filesystem, process and artifact families that authorize *inside* the shared implementation,
 //!   which is what means by a direct action and a Python action converging; a patch's dispatch mark names, for each file it
-//!   changes, the file its write reaches through the folder's links, resolved before it writes;
+//!   changes, the file its write reaches through the folder's links, resolved before it writes, and `artifact.view` refuses an
+//!   image classed `SENSITIVE` or `SECRET_ADJACENT` to a route that does not keep it on the host, before a byte of it is read;
 //! * [`workspace::WorkspaceRoot`] — path containment for one view: the
 //!   session's [`oath_core::workspace::WorkspaceMode::LiveRw`] workspace, or
 //!   a child's [`oath_core::workspace::WorkspaceMode::SnapshotRo`] snapshot;

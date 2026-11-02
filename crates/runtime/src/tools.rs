@@ -1380,15 +1380,16 @@ impl ToolCatalog {
                 ))
             }),
             // Under `artifact.read`, as `artifact.read` is, through the same
-            // broker (invariant 7). Whether the route takes an image is the
-            // loop's to say, before it runs ([`PreparedCall::on_route`]); until
-            // it says, none does.
+            // broker (invariant 7). Whether the route takes an image, and
+            // reaches its model on this host's network, is the loop's to say,
+            // before it runs ([`PreparedCall::on_route`]); until it says,
+            // neither.
             "artifact.view" => parse::<ViewRequest>(&call.arguments).and_then(|request| {
                 Ok((
                     self.artifacts.authorize_read(context)?,
                     PreparedRequest::ArtifactView {
                         artifact_id: request.artifact_id,
-                        route_takes_images: false,
+                        route: ViewRoute::default(),
                     },
                 ))
             }),
@@ -2357,12 +2358,10 @@ impl ToolCatalog {
             }
             // Refused, saying why, where the session's route takes no image,
             // before anything is read; then whatever is not an image of this
-            // session a model is shown.
-            PreparedRequest::ArtifactView {
-                artifact_id,
-                route_takes_images,
-            } => {
-                if !route_takes_images {
+            // session a model is shown, and one classed to stay on the host
+            // where the route does not reach its model on this host's network.
+            PreparedRequest::ArtifactView { artifact_id, route } => {
+                if !route.takes_images {
                     return Err(CapabilityError::UnsupportedOperation {
                         detail: format!(
                             "this session's current route does not accept IMAGE, so no image \
@@ -2370,9 +2369,9 @@ impl ToolCatalog {
                         ),
                     });
                 }
-                let viewed = self
-                    .artifacts
-                    .view_authorized(&authorization, artifact_id)?;
+                let viewed =
+                    self.artifacts
+                        .view_authorized(&authorization, artifact_id, route.on_host)?;
                 let facts = viewed.facts;
                 let value = serde_json::json!({
                     "artifact_id": artifact_id,
@@ -2387,6 +2386,20 @@ impl ToolCatalog {
             }
         }
     }
+}
+
+/// What the route whose answer called an `artifact.view` is to it, as the
+/// loop says before the view runs ([`PreparedCall::on_route`]). Neither,
+/// until it says, so a view never told is refused.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ViewRoute {
+    /// Whether its model takes an image.
+    pub takes_images: bool,
+    /// Whether it reaches its model on this host's network, at a loopback
+    /// or a private address, or is the scripted model in the host's own
+    /// process: what an image classed `SENSITIVE` or `SECRET_ADJACENT` is
+    /// shown only.
+    pub on_host: bool,
 }
 
 /// What an `artifact.view`'s result says, in every context that carries it:
@@ -2649,15 +2662,14 @@ impl PreparedCall {
         }
     }
 
-    /// Say whether the session's current route takes an image, for an
-    /// `artifact.view`, which is refused where it does not; nothing for any
-    /// other call. A view never told is refused.
-    pub fn on_route(&mut self, takes_images: bool) {
-        if let PreparedRequest::ArtifactView {
-            route_takes_images, ..
-        } = &mut self.request
-        {
-            *route_takes_images = takes_images;
+    /// Say what the session's current route is to an `artifact.view`:
+    /// whether it takes an image, which the view is refused where it does
+    /// not, and whether it reaches its model on this host's network, without
+    /// which an image classed `SENSITIVE` or `SECRET_ADJACENT` is refused;
+    /// nothing for any other call. A view never told is refused.
+    pub fn on_route(&mut self, view_route: ViewRoute) {
+        if let PreparedRequest::ArtifactView { route, .. } = &mut self.request {
+            *route = view_route;
         }
     }
 
@@ -2786,11 +2798,11 @@ enum PreparedRequest {
     Control(ProcessControl),
     ArtifactRead(ArtifactReadRequest),
     ArtifactSearch(ArtifactSearchRequest),
-    /// `artifact.view`, and whether the session's current route takes an
-    /// image, which the loop says.
+    /// `artifact.view`, and what the session's current route is to it,
+    /// which the loop says.
     ArtifactView {
         artifact_id: ArtifactId,
-        route_takes_images: bool,
+        route: ViewRoute,
     },
     Python(PythonRequest),
     Skill(Box<crate::skills::SkillCall>),

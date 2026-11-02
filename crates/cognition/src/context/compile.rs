@@ -977,6 +977,7 @@ mod tests {
                     artifact_id: oath_core::ids::ArtifactId::generate(),
                     modality: Modality::Image,
                     mime_type: "image/png".into(),
+                    sensitivity: oath_core::sensitivity::Sensitivity::Normal,
                 },
             ),
         )

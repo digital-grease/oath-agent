@@ -345,6 +345,20 @@ pub fn taints_on_read(data: Option<DataClass>) -> bool {
     data == Some(DataClass::Private)
 }
 
+/// How an artifact the host stores from the answer of a source of `data`
+/// is classed: what a source marked private holds is the person's own, "user or
+/// workspace content that should not leave the host by default", so
+/// `SENSITIVE`; anything else's `NORMAL`. Whichever configuration marked it, as
+/// for [`taints_on_read`]: a marking only restricts.
+#[must_use]
+pub fn stored_sensitivity(data: Option<DataClass>) -> crate::sensitivity::Sensitivity {
+    if data == Some(DataClass::Private) {
+        crate::sensitivity::Sensitivity::Sensitive
+    } else {
+        crate::sensitivity::Sensitivity::Normal
+    }
+}
+
 /// Whether a task tainted by private data may send to an integration of
 /// `data`, read from `source`, without its person being asked on the
 /// taint's account: only one the system's or the person's own configuration
@@ -937,6 +951,18 @@ mod tests {
         let config: IntegrationConfig = serde_json::from_value(older.clone()).unwrap();
         assert_eq!(config.data, None);
         assert_eq!(serde_json::to_value(&config).unwrap(), older);
+    }
+
+    // What the host stores from a private source's answer is classed
+    // `SENSITIVE`, and from any other source `NORMAL`.
+    #[test]
+    fn what_is_stored_from_a_private_source_is_sensitive_and_from_any_other_normal() {
+        use crate::sensitivity::Sensitivity;
+        assert_eq!(
+            stored_sensitivity(Some(DataClass::Private)),
+            Sensitivity::Sensitive
+        );
+        assert_eq!(stored_sensitivity(None), Sensitivity::Normal);
     }
 
     // A local server's declaration is stored with its configuration, its

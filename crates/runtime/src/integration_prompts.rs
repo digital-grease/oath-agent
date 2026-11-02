@@ -241,7 +241,15 @@ impl ExtensionHost {
                     "integration {name} did not answer the prompt: {error}"
                 )),
             })?;
-        let stored = store(&name, &invocation, &answer, artifacts)?;
+        // What a private integration's prompt answers is the person's own: its
+        // answer and its media classed so.
+        let stored = store(
+            &name,
+            &invocation,
+            &answer,
+            artifacts,
+            oath_core::extension::stored_sensitivity(config.data),
+        )?;
         let taints = crate::resources::taints_on_read(context, &extension, &config);
         Ok(Invoked {
             integration: name,
@@ -300,6 +308,7 @@ fn store(
     invocation: &IntegrationPromptInvocation,
     answer: &PromptAnswer,
     artifacts: &Arc<dyn ArtifactStore>,
+    sensitivity: oath_core::sensitivity::Sensitivity,
 ) -> RuntimeResult<(IntegrationPromptAnswer, Vec<String>)> {
     if text_bytes(answer) > MAX_PROMPT_ANSWER_BYTES {
         return Err(refused(format!(
@@ -344,7 +353,8 @@ fn store(
                 let id = artifacts
                     .put(
                         &bytes,
-                        PutRequest::new(oath_core::artifact::ArtifactKind::Blob, mime),
+                        PutRequest::new(oath_core::artifact::ArtifactKind::Blob, mime)
+                            .sensitivity(sensitivity),
                     )?
                     .id;
                 media.push(id);
@@ -356,7 +366,8 @@ fn store(
     let (text, links) = render(integration, invocation, answer, &stored);
     let artifact = artifacts.put(
         text.as_bytes(),
-        PutRequest::new(oath_core::artifact::ArtifactKind::Blob, "text/plain"),
+        PutRequest::new(oath_core::artifact::ArtifactKind::Blob, "text/plain")
+            .sensitivity(sensitivity),
     )?;
     let excerpt = excerpt(&text, TRANSCRIPT_EXCERPT_BYTES);
     Ok((

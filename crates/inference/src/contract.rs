@@ -139,6 +139,20 @@ impl InferenceRequest {
             .count()
     }
 
+    /// Whether its context carries an attachment that may go only to a
+    /// model this host reaches at a loopback or a private address: an
+    /// image classed `SENSITIVE` or `SECRET_ADJACENT`, which confines the
+    /// call to this host's network as a denied `inference.routing.cloud`
+    /// does.
+    #[must_use]
+    pub fn carries_what_stays_on_host(&self) -> bool {
+        self.context
+            .messages
+            .iter()
+            .flat_map(|message| &message.attachments)
+            .any(Attachment::stays_on_host)
+    }
+
     /// Offer `tools` to the model.
     #[must_use]
     pub fn with_tools(mut self, tools: Vec<ToolDescriptor>) -> Self {

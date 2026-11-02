@@ -51,7 +51,10 @@
 //! egress gateway refuses. Added a contract term's origin, [`task::ContractConstraint`], and the
 //! person's own standing and role, `USER_CONSTRAINT`, in [`context`], and a patch's target on its
 //! dispatch mark, with the rule for whether the patch may have written a file,
-//! [`event::DispatchedFile::may_have_written`].
+//! [`event::DispatchedFile::may_have_written`]; an attachment's class, read from its artifact's record,
+//! and whether it stays on the host, [`context::Attachment::stays_on_host`], with a demand's requirement
+//! of a local route; and what is stored from a private source's answer is classed `SENSITIVE`,
+//! [`extension::stored_sensitivity`].
 
 #![forbid(unsafe_code)]
 

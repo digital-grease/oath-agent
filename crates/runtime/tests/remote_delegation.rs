@@ -1716,3 +1716,58 @@ async fn a_private_remote_agents_result_taints_the_task_that_joins_it() {
     let asked = approval::list_for_task(&lab.db.reader().unwrap(), root_task).unwrap();
     assert_eq!(asked.len(), 1, "{asked:?}");
 }
+
+// What a remote agent its person marked `data = "private"` returns, a file it
+// sent, its artifact's words and the result holding them, is stored
+// `SENSITIVE`; an unmarked agent's, `NORMAL`. Each is so as it is stored.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_a_private_remote_agent_returns_is_stored_sensitive_and_an_unmarked_ones_normal() {
+    use oath_store::artifact::ArtifactCatalog as _;
+    for (marking, class) in [
+        (
+            "data = \"private\"\n",
+            oath_core::sensitivity::Sensitivity::Sensitive,
+        ),
+        ("", oath_core::sensitivity::Sensitivity::Normal),
+    ] {
+        let agent = Agent::start(Box::new(move |request: &Received| match request.method() {
+            "card" => card(port_of(request), false),
+            "SendMessage" => rpc(request, json!({"task": task_in("TASK_STATE_WORKING")})),
+            "GetTask" => rpc(
+                request,
+                json!({"id": "task-1", "contextId": "ctx-1",
+                "status": {"state": "TASK_STATE_COMPLETED"},
+                "artifacts": [{"artifactId": "a-1", "name": "review", "parts": [
+                    {"text": "line 12 skips the last element"},
+                    {"raw": "aGk=", "filename": "plot.png", "mediaType": "image/png"}
+                ]}]}),
+            ),
+            _ => Answer::Hang,
+        }))
+        .await;
+        let lab = Lab::new(&agent);
+        std::fs::write(
+            lab.dir.path().join("config/integrations/reviewer.toml"),
+            format!(
+                "schema_version = 1\nprotocol = \"a2a\"\ncard = \"{}\"\n{marking}",
+                agent.card_url()
+            ),
+        )
+        .unwrap();
+        let (_rt, session_id, outcome) =
+            run(&lab, &[delegate(&[]), join(), text("reviewed")], None).await;
+        assert_eq!(outcome.outcome, LoopOutcome::TurnComplete, "{outcome:?}");
+        let remote = lab.remote_tasks(session_id).pop().unwrap();
+        let result = lab.result_of(remote.id).unwrap();
+        assert_eq!(
+            result.artifacts.len(),
+            2,
+            "the file and the artifact's words"
+        );
+        let catalog = oath_store::artifact::SqliteArtifactCatalog::new(Arc::clone(&lab.db));
+        for id in result.artifacts.iter().chain([&result.artifact_id]) {
+            let record = catalog.get(*id).unwrap().unwrap();
+            assert_eq!(record.sensitivity, class, "{marking:?}: {id}");
+        }
+    }
+}

@@ -552,6 +552,8 @@ impl Run<'_> {
                 artifact_id,
                 modality: oath_core::inference::Modality::Image,
                 mime_type: "image/png".to_owned(),
+                // The probe's own image, stored nowhere: nothing classes it.
+                sensitivity: oath_core::sensitivity::Sensitivity::Normal,
             });
         messages.insert(1, observation);
         let request = self

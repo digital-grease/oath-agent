@@ -71,6 +71,7 @@ mod sandbox_reach;
 mod sdk_acceptance;
 mod sdk_host;
 mod sdk_modules;
+mod sensitive_images;
 mod session_checkpoints;
 mod session_delete;
 mod session_folders;

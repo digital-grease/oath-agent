@@ -58,6 +58,11 @@ pub struct Observation {
 pub struct PendingImage {
     /// The image, read and checked.
     pub viewed: std::sync::Arc<oath_execution::capability::artifact::ViewedImage>,
+    /// How its artifact's record classes it, read before each compilation
+    /// and never lowered: above `NORMAL`, it goes only to a model this host
+    /// reaches at a loopback or a private address. None until read, and an
+    /// image whose class is not known is never attached.
+    pub sensitivity: Option<oath_core::sensitivity::Sensitivity>,
     /// Why it is not sent after all, when it is not: no route that takes an
     /// image could be had for the call.
     pub withheld: Option<String>,
@@ -249,11 +254,18 @@ impl Observation {
         if let Some(why) = &pending.withheld {
             return fragment.with_note(format!("its image withheld: {why}"));
         }
+        // Fail closed: an image whose class was not read goes as its line
+        // alone.
+        let Some(sensitivity) = pending.sensitivity else {
+            return fragment.with_note("its image withheld: its class is not known");
+        };
         let facts = pending.viewed.facts;
         let attachment = oath_core::context::Attachment {
             artifact_id: pending.viewed.artifact_id,
             modality: oath_core::inference::Modality::Image,
             mime_type: facts.media_type.to_owned(),
+            // What the demand and the transport hold it.
+            sensitivity,
         };
         fragment = fragment.with_full_rendering(
             Rendering::new(
@@ -614,6 +626,7 @@ mod tests {
                 },
                 bytes: std::sync::Arc::from(&b"\x89PNG"[..]),
             }),
+            sensitivity: Some(oath_core::sensitivity::Sensitivity::Normal),
             withheld: withheld.map(str::to_owned),
         });
         result
@@ -653,6 +666,35 @@ mod tests {
                 .contains("no route that accepts IMAGE")
         );
         assert!(fragment.note().unwrap().contains("its image withheld"));
+    }
+
+    // The image's attachment carries the class its pending image holds, so that
+    // the demand asks for a local route and the call is confined to this host's
+    // network; a `NORMAL` one carries none; and one whose class was not read is
+    // never attached.
+    #[test]
+    fn a_views_image_carries_the_class_its_record_gave_it_and_none_unread() {
+        use oath_core::sensitivity::Sensitivity;
+        for sensitivity in [
+            Sensitivity::Normal,
+            Sensitivity::Sensitive,
+            Sensitivity::SecretAdjacent,
+        ] {
+            let mut result = viewed(None);
+            result.image.as_mut().unwrap().sensitivity = Some(sensitivity);
+            let fragment = result.fragment(Standing::CurrentTurn, None);
+            let full = fragment.renderings.last().unwrap();
+            assert_eq!(full.attachments[0].sensitivity, sensitivity);
+            assert_eq!(
+                fragment.attaches_what_stays_on_host(),
+                sensitivity > Sensitivity::Normal
+            );
+        }
+        let mut unread = viewed(None);
+        unread.image.as_mut().unwrap().sensitivity = None;
+        let fragment = unread.fragment(Standing::CurrentTurn, None);
+        assert!(fragment.renderings.iter().all(|r| r.attachments.is_empty()));
+        assert!(fragment.note().unwrap().contains("its class is not known"));
     }
 
     fn join_of(text: &str) -> Observation {

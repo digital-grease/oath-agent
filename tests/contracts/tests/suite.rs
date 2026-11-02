@@ -570,6 +570,7 @@ fn with_image(media_type: &str, bytes: Option<&[u8]>) -> InferenceRequest {
             artifact_id,
             modality: oath_core::inference::Modality::Image,
             mime_type: media_type.to_owned(),
+            sensitivity: oath_core::sensitivity::Sensitivity::Normal,
         });
     let mut request = request(vec![
         observation,
@@ -644,6 +645,68 @@ async fn every_adapter_shows_a_tool_results_image_beside_it_and_is_verified_for_
         let found = finding(&report.findings, capability::IMAGE_TOOL_RESULTS);
         assert_eq!(found.discovered, json!(true), "{wire:?}");
         assert_eq!(found.verified, Some(json!(true)), "{wire:?}");
+    }
+}
+
+// On every adapter, a call carrying an image classed `SENSITIVE` or
+// `SECRET_ADJACENT` is confined to this host's network, whatever its
+// deployment's own reach: sent to a deployment at a loopback address, its image
+// beside its result, and refused before a connection to one outside it, saying
+// so. The scripted model, in the host's own process, is given it.
+#[tokio::test]
+async fn every_adapter_sends_a_sensitive_image_only_on_this_hosts_network() {
+    use oath_core::sensitivity::Sensitivity;
+    let classed = |sensitivity| {
+        let mut request = with_image("image/png", Some(probe::CHECK_IMAGE));
+        for message in &mut request.context.messages {
+            for attachment in &mut message.attachments {
+                attachment.sensitivity = sensitivity;
+            }
+        }
+        request
+    };
+    for sensitivity in [Sensitivity::Sensitive, Sensitivity::SecretAdjacent] {
+        for wire in Wire::ALL {
+            let server = Server::start(wire, Behaviour::Capable).await;
+            let near = adapter(
+                wire,
+                &server.url,
+                seeing(Some(wire)),
+                Duration::from_secs(10),
+            );
+            near.invoke(classed(sensitivity))
+                .await
+                .unwrap_or_else(|e| panic!("{wire:?}: {e:?}"));
+            let sent = server.requests().pop().unwrap().body;
+            assert!(
+                oath_contracts::shown_beside_its_result(wire, &sent),
+                "{wire:?}: {sent}"
+            );
+            let (_, path) = server
+                .url
+                .split_once("://")
+                .and_then(|(_, rest)| rest.split_once('/'))
+                .unwrap();
+            let far = adapter(
+                wire,
+                &format!("https://192.0.2.1/{path}"),
+                seeing(Some(wire)),
+                Duration::from_secs(10),
+            );
+            let refused = far.invoke(classed(sensitivity)).await.unwrap_err();
+            assert!(
+                refused.message.contains("is not on this host's network"),
+                "{wire:?}: {refused:?}"
+            );
+        }
+        let scripted = ScriptedModel::new(vec![ScriptedResponse::text("red").into_turn()])
+            .with_constraints(seeing(None));
+        scripted.invoke(classed(sensitivity)).await.unwrap();
+        assert_eq!(
+            scripted.invocations().pop().unwrap().attachments.len(),
+            1,
+            "the scripted model is given it"
+        );
     }
 }
 

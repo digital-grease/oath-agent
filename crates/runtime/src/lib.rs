@@ -33,8 +33,10 @@
 //! process or, its person's sign-in. What an execution displays is kept by `displays`: each representation a
 //! `DISPLAY` artifact, each display recorded as `kernel.display.produced` as it arrives, and a line per display in
 //! the execution's observation. An image of the session that `artifact.view` reads is shown to the model once, beside
-//! its result, in the call after the view, and withheld where no route takes one ([`observation`]).
-//! [`kernel_environments`] records the packages a person adds for a folder, mounted into each of its kernels.
+//! its result, in the call after the view, and withheld where no route takes one ([`observation`]); one classed
+//! `SENSITIVE` or `SECRET_ADJACENT` is shown only where the route keeps it on the host, its call asks routing for
+//! such a route, and where none that takes an image can be had it is withheld, saying why. [`kernel_environments`]
+//! records the packages a person adds for a folder, mounted into each of its kernels.
 //!
 //! # Native memory
 //!
@@ -176,7 +178,9 @@
 //! prompt's answer, a private remote agent's task; and the taint passes to a
 //! parent receiving a tainted child's result, message or change set, to a
 //! child at its admission, and to a fork at its cut. The broker then asks about each of the task's sends outward,
-//! under the built-in taint rule, whatever a standing answer or a policy file allows.
+//! under the built-in taint rule, whatever a standing answer or a policy file allows. What the host stores from such
+//! a source's answer, a tool's media, a resource's items, a prompt's answer and its media and a remote agent's files,
+//! words and result, is classed `SENSITIVE` as it is stored ([`gateway`], [`integration_prompts`], [`remote_tasks`]).
 //!
 //! [`instructions`] reads a turn's project instruction files where its work
 //! reaches, says whether each is followed, and records a person's

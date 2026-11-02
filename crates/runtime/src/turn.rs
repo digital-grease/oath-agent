@@ -359,10 +359,13 @@ struct TurnProgress {
     /// `REQUESTED` and nothing of it sent. The first's integration is what
     /// `turn.waiting` names; each is cancelled if the turn ends instead.
     held_sign_ins: Vec<(OperationId, oath_core::ids::ExtensionId)>,
-    /// Whether the route of the model call whose answer is being acted on
-    /// takes an image: what `artifact.view` is refused by when it does not.
-    /// None until a call is routed, and a resumed turn reads its last one's.
-    route_takes_images: Option<bool>,
+    /// What the route of the model call whose answer is being acted on is
+    /// to an `artifact.view`: whether it takes an image, which the view is
+    /// refused by when it does not, and whether it reaches its model on this
+    /// host's network, without which an image classed to stay on the host is
+    /// refused. None until a call is routed, and a resumed turn reads its last
+    /// one's.
+    view_route: Option<crate::tools::ViewRoute>,
     /// The folder's project instruction files this turn holds, read at its
     /// start and for each directory its work reaches, each held for the rest
     /// of the turn. A child's turn reads its own the same way, from the
@@ -547,7 +550,7 @@ impl TurnRunner<'_> {
             held_waits: Vec::new(),
             asked: None,
             held_sign_ins: Vec::new(),
-            route_takes_images: None,
+            view_route: None,
             instructions: None,
         };
         progress.output_contract = self.output_contract(&progress.task)?;
@@ -1350,7 +1353,7 @@ impl TurnRunner<'_> {
             held_waits: Vec::new(),
             asked: None,
             held_sign_ins: Vec::new(),
-            route_takes_images: None,
+            view_route: None,
             instructions: None,
         };
         progress.output_contract = self.output_contract(&progress.task)?;
@@ -1358,8 +1361,8 @@ impl TurnRunner<'_> {
         // held was never recorded, and a wait may outlast its host.
         progress.instructions = self.begin_instructions(handle, &progress.task);
         // The route a held `artifact.view` is judged by is the one whose
-        // answer called it, the turn's last.
-        progress.route_takes_images = Some(self.last_route_takes_images(turn_id)?);
+        // answer called it, the turn's last, as it stands now.
+        progress.view_route = Some(self.last_view_route(turn_id)?);
         // The host's notices hold for the whole turn, a resumed one's too:
         // neither was ever an event, so the rebuild from the ledger cannot
         // bring them back, and each is computed again as the turn began
@@ -1772,6 +1775,9 @@ impl TurnRunner<'_> {
             // No call carries more image bytes than a provider takes in one
             // request: an image past the bound goes as its line, saying why.
             withhold_past_the_call_bound(progress);
+            // Each image waiting to go is classed as its record says now,
+            // never lower than at its view.
+            self.reclass_images(progress);
             observations.extend(
                 self.result_fragments(&progress.results, crate::observation::Standing::CurrentTurn),
             );
@@ -1913,7 +1919,7 @@ impl TurnRunner<'_> {
                     // is withheld, its result's line kept and saying why, and
                     // the call is planned and routed again without it, rather
                     // than the turn failing for content that was optional.
-                    Err(routing) if withhold_images(progress, &routing) => {
+                    Err(routing) if withhold_images(&mut progress.results, &routing) => {
                         continue 'attempt;
                     }
                     // After a failure, a turn with nowhere left to go failed,
@@ -2075,13 +2081,8 @@ impl TurnRunner<'_> {
             };
 
             // What `artifact.view` is judged by, for the calls this answer
-            // makes.
-            progress.route_takes_images = Some(
-                adapter
-                    .constraints()
-                    .supported_modalities
-                    .contains(&oath_core::inference::Modality::Image),
-            );
+            // makes: its route as routing judged it, before the call.
+            progress.view_route = Some(self.view_route(route.selected_deployment_id));
             progress.last_event = self
                 .commit(
                     NewEvent::builder(
@@ -3237,9 +3238,10 @@ impl TurnRunner<'_> {
         };
 
         // An `artifact.view` is judged by the route whose answer called it,
-        // and refused where that route takes no image.
+        // and refused where that route takes no image, or reaches its model off
+        // this host's network for an image classed to stay on it.
         let mut prepared = prepared;
-        prepared.on_route(progress.route_takes_images.unwrap_or(false));
+        prepared.on_route(progress.view_route.unwrap_or_default());
         // A send to a remote agent counts against the turn's external-call
         // budget once it is authorized, before it starts; one past the limit is
         // refused, and the turn stops.
@@ -4613,6 +4615,7 @@ impl TurnRunner<'_> {
                 .filter(|_| outcome.status == OperationStatus::Completed)
                 .map(|viewed| crate::observation::PendingImage {
                     viewed,
+                    sensitivity: None,
                     withheld: None,
                 }),
         });
@@ -5115,32 +5118,59 @@ impl TurnRunner<'_> {
     }
 
     /// What routing could not find, naming each deployment by its configured
-    /// name and why it was excluded. Whether the route of `turn_id`'s last
-    /// model call takes an image: the route whose answer a resumed turn's held
-    /// calls came. False where the turn made none, or its deployment is gone.
-    fn last_route_takes_images(&self, turn_id: TurnId) -> RuntimeResult<bool> {
+    /// name and why it was excluded. Class each image waiting to go as its
+    /// artifact's record says now, never lower than a compilation before read
+    /// it: the view refused it by its record's class, and this reads it again
+    /// for each compilation. One whose record cannot be read stays unclassed,
+    /// which no compilation attaches, and is withheld, saying why.
+    fn reclass_images(&self, progress: &mut TurnProgress) {
+        use oath_store::artifact::ArtifactCatalog as _;
+        let catalog =
+            oath_store::artifact::SqliteArtifactCatalog::new(Arc::clone(self.writer.database()));
+        reclass(&mut progress.results, |id| {
+            catalog
+                .get(id)
+                .ok()
+                .flatten()
+                .map(|record| record.sensitivity)
+        });
+    }
+
+    /// What the route of `turn_id`'s last model call is to an
+    /// `artifact.view`: the route whose answer a resumed turn's held calls
+    /// came, as it stands now. Neither where the turn made none, or its
+    /// deployment is gone.
+    fn last_view_route(&self, turn_id: TurnId) -> RuntimeResult<crate::tools::ViewRoute> {
         let reader = self.writer.database().reader()?;
         let Some(manifest) =
             oath_store::repository::inference::list_manifests_for_turn(&reader, turn_id)?.pop()
         else {
-            return Ok(false);
+            return Ok(crate::tools::ViewRoute::default());
         };
         let Some(route) =
             oath_store::repository::inference::get_route(&reader, manifest.route_decision_id)?
         else {
-            return Ok(false);
+            return Ok(crate::tools::ViewRoute::default());
         };
-        Ok(self
-            .router
-            .registry()
-            .get(route.selected_deployment_id)
-            .is_some_and(|entry| {
+        Ok(self.view_route(route.selected_deployment_id))
+    }
+
+    /// What a route to `deployment` is to an `artifact.view`: whether its
+    /// model takes an image, and whether the call stays on this host's network,
+    /// the scripted model or a deployment reached at a loopback or a private
+    /// address, as routing judges it. Neither for a deployment the router does
+    /// not hold.
+    fn view_route(&self, deployment: DeploymentId) -> crate::tools::ViewRoute {
+        crate::tools::ViewRoute {
+            takes_images: self.router.registry().get(deployment).is_some_and(|entry| {
                 entry
                     .adapter
                     .constraints()
                     .supported_modalities
                     .contains(&oath_core::inference::Modality::Image)
-            }))
+            }),
+            on_host: self.router.keeps_on_host(deployment),
+        }
     }
 
     fn routing_detail(&self, error: &oath_inference::RoutingError) -> String {
@@ -6351,12 +6381,40 @@ pub(crate) fn operation_ending(
 /// in the artifact.
 const MAX_REJECTION_DETAIL_BYTES: usize = 1024;
 
-/// Withhold every image waiting to go with its result, saying why, when a
-/// call that would carry one cannot be routed: true where one was waiting,
-/// so the call is planned again without it.
-fn withhold_images(progress: &mut TurnProgress, routing: &oath_inference::RoutingError) -> bool {
+/// Withhold the images waiting to go with their results, saying why, when
+/// a call that would carry one cannot be routed: true where one was
+/// waiting, so the call is planned again without it. Where one is classed to
+/// stay on the host and nothing local could be had, those alone go first, each
+/// saying so, so the call is planned again with any other image still in it;
+/// otherwise every one.
+fn withhold_images(
+    results: &mut [crate::observation::Observation],
+    routing: &oath_inference::RoutingError,
+) -> bool {
+    if not_local_excluded(routing) {
+        let mut withheld = false;
+        for result in results.iter_mut() {
+            if let Some(pending) = result.image.as_mut()
+                && pending.withheld.is_none()
+                && let Some(class) = pending
+                    .sensitivity
+                    .filter(|class| *class > oath_core::sensitivity::Sensitivity::Normal)
+            {
+                pending.withheld = Some(format!(
+                    "classed {}; shown only to a model this host reaches at a loopback or a \
+                     private address, and no route there that accepts IMAGE could be had for \
+                     the call ({routing})",
+                    class.name()
+                ));
+                withheld = true;
+            }
+        }
+        if withheld {
+            return true;
+        }
+    }
     let mut withheld = false;
-    for result in &mut progress.results {
+    for result in results.iter_mut() {
         if let Some(pending) = result.image.as_mut()
             && pending.withheld.is_none()
         {
@@ -6367,6 +6425,48 @@ fn withhold_images(progress: &mut TurnProgress, routing: &oath_inference::Routin
         }
     }
     withheld
+}
+
+/// Class each image waiting to go in `results` as `class_of` reads its
+/// artifact's record now, never lower than an earlier read; one whose class
+/// cannot be read is withheld, saying why, and stays unclassed, which no
+/// compilation attaches.
+fn reclass(
+    results: &mut [crate::observation::Observation],
+    class_of: impl Fn(oath_core::ids::ArtifactId) -> Option<oath_core::sensitivity::Sensitivity>,
+) {
+    for result in results.iter_mut() {
+        let Some(pending) = result.image.as_mut() else {
+            continue;
+        };
+        if pending.withheld.is_some() {
+            continue;
+        }
+        match class_of(pending.viewed.artifact_id) {
+            Some(class) => {
+                pending.sensitivity =
+                    Some(pending.sensitivity.map_or(class, |was| was.inherit(class)));
+            }
+            None => {
+                pending.withheld = Some(
+                    "its artifact's record could not be read, so how it is classed is not known"
+                        .to_owned(),
+                );
+            }
+        }
+    }
+}
+
+/// Whether routing excluded a deployment for not keeping a sensitive
+/// image on this host's network.
+fn not_local_excluded(routing: &oath_inference::RoutingError) -> bool {
+    match routing {
+        oath_inference::RoutingError::NoCandidate { exclusions }
+        | oath_inference::RoutingError::PolicyBlocked { exclusions } => exclusions
+            .iter()
+            .any(|e| e.reason == oath_inference::routing::LOCAL_REQUIRED),
+        _ => false,
+    }
 }
 
 /// Withhold each image waiting to go with its result that would take the
@@ -7914,6 +8014,130 @@ fn ended_for_taint(ended: &[oath_core::ids::ProcessId]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A result of `artifact.view` whose image waits, classed `class`.
+    fn waiting(
+        class: Option<oath_core::sensitivity::Sensitivity>,
+    ) -> crate::observation::Observation {
+        crate::observation::Observation {
+            tool: "artifact.view".into(),
+            operation_id: oath_core::ids::OperationId::generate(),
+            text: "artifact a: image/png, 1x1 pixels, 70 bytes, viewed.".into(),
+            artifacts: Vec::new(),
+            sources: Vec::new(),
+            failed: false,
+            evidence: None,
+            image: Some(crate::observation::PendingImage {
+                viewed: Arc::new(oath_execution::capability::artifact::ViewedImage {
+                    artifact_id: oath_core::ids::ArtifactId::generate(),
+                    facts: oath_core::image::ImageFacts {
+                        media_type: "image/png",
+                        width: 1,
+                        height: 1,
+                    },
+                    bytes: Arc::from(&b"\x89PNG"[..]),
+                }),
+                sensitivity: class,
+                withheld: None,
+            }),
+        }
+    }
+
+    fn withheld(result: &crate::observation::Observation) -> Option<&str> {
+        result.image.as_ref().unwrap().withheld.as_deref()
+    }
+
+    fn no_route(reason: &str) -> oath_inference::RoutingError {
+        oath_inference::RoutingError::NoCandidate {
+            exclusions: vec![oath_core::inference::RouteExclusion {
+                model_id: oath_core::ids::ModelId::generate(),
+                deployment_id: oath_core::ids::DeploymentId::generate(),
+                reason: reason.to_owned(),
+            }],
+        }
+    }
+
+    // Where routing found no route because none local could take a sensitive
+    // image, that image alone is withheld first, saying its class and why, and
+    // a `NORMAL` one waits on, so the call is planned again with it; only if
+    // that call cannot be routed either is the rest withheld, withholds an
+    // image no route takes. A failure of any other kind withholds every image
+    // at once.
+    #[test]
+    fn a_sensitive_image_is_withheld_first_and_a_normal_one_waits_on() {
+        use oath_core::sensitivity::Sensitivity;
+        let mut results = vec![
+            waiting(Some(Sensitivity::SecretAdjacent)),
+            waiting(Some(Sensitivity::Normal)),
+        ];
+        let local = no_route(oath_inference::routing::LOCAL_REQUIRED);
+        assert!(withhold_images(&mut results, &local));
+        let why = withheld(&results[0]).unwrap();
+        assert!(
+            why.starts_with("classed SECRET_ADJACENT; shown only"),
+            "{why}"
+        );
+        assert!(withheld(&results[1]).is_none(), "the normal one waits on");
+        assert!(withhold_images(&mut results, &local));
+        assert!(
+            withheld(&results[1])
+                .unwrap()
+                .starts_with("no route that accepts IMAGE")
+        );
+        assert!(!withhold_images(&mut results, &local), "nothing left");
+
+        let mut results = vec![
+            waiting(Some(Sensitivity::Sensitive)),
+            waiting(Some(Sensitivity::Normal)),
+        ];
+        assert!(withhold_images(&mut results, &no_route("vision missing")));
+        for result in &results {
+            assert!(
+                withheld(result)
+                    .unwrap()
+                    .starts_with("no route that accepts IMAGE")
+            );
+        }
+    }
+
+    // An image's class is read from its record before each compilation and
+    // never lowered; one whose record cannot be read is withheld, saying why,
+    // and stays unclassed.
+    #[test]
+    fn an_images_class_is_read_before_each_compilation_never_lowered_and_unread_withheld() {
+        use oath_core::sensitivity::Sensitivity;
+        let mut results = vec![waiting(None), waiting(None), waiting(None)];
+        let ids: Vec<_> = results
+            .iter()
+            .map(|r| r.image.as_ref().unwrap().viewed.artifact_id)
+            .collect();
+        let read = |id| {
+            if id == ids[0] {
+                Some(Sensitivity::Sensitive)
+            } else if id == ids[1] {
+                Some(Sensitivity::Normal)
+            } else {
+                None
+            }
+        };
+        reclass(&mut results, read);
+        let class = |r: &crate::observation::Observation| r.image.as_ref().unwrap().sensitivity;
+        assert_eq!(class(&results[0]), Some(Sensitivity::Sensitive));
+        assert_eq!(class(&results[1]), Some(Sensitivity::Normal));
+        assert_eq!(class(&results[2]), None);
+        assert!(withheld(&results[2]).unwrap().contains("could not be read"));
+        // Read again lower, it is not lowered; read again higher, raised.
+        reclass(&mut results, |id| {
+            Some(if id == ids[0] {
+                Sensitivity::Normal
+            } else {
+                Sensitivity::SecretAdjacent
+            })
+        });
+        assert_eq!(class(&results[0]), Some(Sensitivity::Sensitive));
+        assert_eq!(class(&results[1]), Some(Sensitivity::SecretAdjacent));
+        assert_eq!(class(&results[2]), None, "a withheld one is left as it is");
+    }
 
     // A question about a process's own authority says what a person would
     // approve, the binding by its declared name, the destinations, the

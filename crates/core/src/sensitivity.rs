@@ -36,6 +36,17 @@ impl Sensitivity {
     pub fn inherit(self, other: Self) -> Self {
         self.max(other)
     }
+
+    /// Its name, as its wire form spells it.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::PublicMetadata => "PUBLIC_METADATA",
+            Self::Normal => "NORMAL",
+            Self::Sensitive => "SENSITIVE",
+            Self::SecretAdjacent => "SECRET_ADJACENT",
+        }
+    }
 }
 
 /// How long a record is retained before ordinary garbage collection may remove it.
@@ -68,6 +79,21 @@ mod tests {
             Sensitivity::SecretAdjacent.inherit(Sensitivity::PublicMetadata),
             Sensitivity::SecretAdjacent
         );
+    }
+
+    #[test]
+    fn each_name_is_its_wire_form() {
+        for sensitivity in [
+            Sensitivity::PublicMetadata,
+            Sensitivity::Normal,
+            Sensitivity::Sensitive,
+            Sensitivity::SecretAdjacent,
+        ] {
+            assert_eq!(
+                serde_json::to_value(sensitivity).unwrap(),
+                sensitivity.name()
+            );
+        }
     }
 
     #[test]

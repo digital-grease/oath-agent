@@ -318,9 +318,15 @@ pub(crate) fn transport_error(error: TransportError) -> ProviderError {
 
 /// Where a call to a deployment that may connect as `own` permits may
 /// connect: so, and only to this host's network where the request is
-/// confined to it. Plain HTTP stays as `own` has it.
-pub(crate) const fn reach(own: Reach, request: &InferenceRequest) -> Reach {
-    match (request.this_network_only, own) {
+/// confined to it, or carries an image classed `SENSITIVE` or
+/// `SECRET_ADJACENT`, which reaches no model but one this host reaches at a
+/// loopback or a private address, wherever its deployment's name resolves now.
+/// Plain HTTP stays as `own` has it.
+pub(crate) fn reach(own: Reach, request: &InferenceRequest) -> Reach {
+    match (
+        request.this_network_only || request.carries_what_stays_on_host(),
+        own,
+    ) {
         (false, own) | (true, own @ Reach::ThisNetwork { .. }) => own,
         (true, Reach::Anywhere | Reach::Public { .. }) => Reach::ThisNetwork { plain_http: false },
     }
@@ -370,6 +376,42 @@ mod tests {
         );
         assert_eq!(reach(flagged, &request(true)), flagged);
         assert_eq!(reach(flagged, &request(false)), flagged);
+
+        // A request carrying an image classed above `NORMAL` is confined
+        // whatever the policy, and one carrying a `NORMAL` image is not.
+        let carrying = |sensitivity| {
+            let mut message = oath_core::context::SemanticMessage::text(
+                SemanticRole::ToolObservation,
+                oath_core::context::ContextAuthority::ExternalEvidence,
+                "artifact a1, viewed",
+            );
+            message.attachments.push(oath_core::context::Attachment {
+                artifact_id: oath_core::ids::ArtifactId::generate(),
+                modality: oath_core::inference::Modality::Image,
+                mime_type: "image/png".into(),
+                sensitivity,
+            });
+            InferenceRequest::new(
+                oath_core::ids::InvocationId::generate(),
+                oath_core::context::SemanticContext::new(
+                    oath_core::ids::ContextManifestId::generate(),
+                    vec![message],
+                ),
+                oath_core::inference::ReasoningIntensity::Off,
+            )
+        };
+        use oath_core::sensitivity::Sensitivity;
+        for sensitivity in [Sensitivity::Sensitive, Sensitivity::SecretAdjacent] {
+            assert_eq!(
+                reach(Reach::Anywhere, &carrying(sensitivity)),
+                Reach::ThisNetwork { plain_http: false }
+            );
+            assert_eq!(reach(flagged, &carrying(sensitivity)), flagged);
+        }
+        assert_eq!(
+            reach(Reach::Anywhere, &carrying(Sensitivity::Normal)),
+            Reach::Anywhere
+        );
 
         let outside = transport_error(TransportError::OutsideThisNetwork("gpu.example".to_owned()));
         assert_eq!(outside.class, ErrorClass::InvalidRequest);

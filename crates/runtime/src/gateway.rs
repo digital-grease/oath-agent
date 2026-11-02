@@ -63,6 +63,7 @@ use oath_core::extension::{
 use oath_core::ids::{ArtifactId, ExtensionId, GrantId, PrincipalId, SessionId};
 use oath_core::process::CommandLine;
 use oath_core::secret::{CredentialResolver, Secret};
+use oath_core::sensitivity::Sensitivity;
 use oath_core::time::Clock;
 use oath_execution::background::ChannelControl;
 use oath_execution::sandbox::ExtensionMount;
@@ -1380,9 +1381,10 @@ impl McpGateway {
     }
 
     /// Read `uri` on `connection`, within the call timeout, and store each of
-    /// its items as an artifact: text as its bytes, a blob decoded. Whether
-    /// `uri` may be read is the caller's to have decided, before this sends
-    /// anything. Relists the catalog if the server said it changed.
+    /// its items as an artifact: text as its bytes, a blob decoded, each
+    /// classed `sensitivity`, its integration's. Whether `uri` may be read is
+    /// the caller's to have decided, before this sends anything. Relists the
+    /// catalog if the server said it changed.
     ///
     /// # Errors
     ///
@@ -1395,6 +1397,7 @@ impl McpGateway {
         connection: &Arc<Connection>,
         extension: &Extension,
         uri: &str,
+        sensitivity: Sensitivity,
     ) -> Result<ReadOutcome, Box<Failed>> {
         let result = connection
             .read_resource(uri, oath_extensions::mcp::client::CALL_TIMEOUT)
@@ -1413,14 +1416,15 @@ impl McpGateway {
             };
             Failed::of(&error, mapped)
         })?;
-        self.kept(items).map_err(Into::into)
+        self.kept(items, sensitivity).map_err(Into::into)
     }
 
-    /// Each item of a read decoded and checked whole, then stored, so a
-    /// read that fails keeps nothing.
+    /// Each item of a read decoded and checked whole, then stored, classed
+    /// `sensitivity`, so a read that fails keeps nothing.
     fn kept(
         &self,
         items: Vec<oath_extensions::mcp::client::ResourceItem>,
+        sensitivity: Sensitivity,
     ) -> Result<ReadOutcome, CapabilityError> {
         // Decoded and checked whole before anything is stored, so a read
         // that fails keeps nothing.
@@ -1447,7 +1451,8 @@ impl McpGateway {
                 .artifacts
                 .put(
                     &bytes,
-                    PutRequest::new(oath_core::artifact::ArtifactKind::Blob, media_type.clone()),
+                    PutRequest::new(oath_core::artifact::ArtifactKind::Blob, media_type.clone())
+                        .sensitivity(sensitivity),
                 )?
                 .id;
             outcome.artifacts.push(artifact_id);
@@ -1776,7 +1781,9 @@ impl McpGateway {
     }
 
     /// Call `remote_name` on `connection` with `arguments`, within the call
-    /// timeout; relist the catalog if the server said it changed.
+    /// timeout, storing what its answer carries that is not text classed
+    /// `sensitivity`, its integration's; relist the catalog if the server said
+    /// it changed.
     ///
     /// # Errors
     ///
@@ -1791,6 +1798,7 @@ impl McpGateway {
         extension: &Extension,
         remote_name: &str,
         arguments: serde_json::Value,
+        sensitivity: Sensitivity,
     ) -> Result<CallOutcome, Box<Failed>> {
         let result = connection
             .call_tool(
@@ -1805,7 +1813,7 @@ impl McpGateway {
         // server again.
         self.after(session_id, connection, extension, &result).await;
         let result = result.map_err(|e| Failed::of(&e, failed(&e)))?;
-        self.outcome(result)
+        self.outcome(result, sensitivity)
     }
 
     /// The OAuth session of `extension`, the integration `name` configured
@@ -1952,7 +1960,11 @@ impl McpGateway {
         }
     }
 
-    fn outcome(&self, result: CallResult) -> Result<CallOutcome, Box<Failed>> {
+    fn outcome(
+        &self,
+        result: CallResult,
+        sensitivity: Sensitivity,
+    ) -> Result<CallOutcome, Box<Failed>> {
         let mut lines = Vec::new();
         let mut artifacts = Vec::new();
         let mut content = Vec::new();
@@ -1969,7 +1981,7 @@ impl McpGateway {
                     content.push(ContentValue::Resource { uri, text: None });
                 }
                 ContentItem::Image { data, mime_type } | ContentItem::Audio { data, mime_type } => {
-                    let id = self.store(&data, &mime_type)?;
+                    let id = self.store(&data, &mime_type, sensitivity)?;
                     lines.push(format!("[{mime_type} stored as artifact {id}]"));
                     artifacts.push(id);
                     content.push(ContentValue::Artifact {
@@ -1993,7 +2005,7 @@ impl McpGateway {
                     }
                     (None, Some(blob)) => {
                         let mime = mime_type.unwrap_or_else(|| "application/octet-stream".into());
-                        let id = self.store(&blob, &mime)?;
+                        let id = self.store(&blob, &mime, sensitivity)?;
                         lines.push(format!("[resource {uri}, {mime}, stored as artifact {id}]"));
                         artifacts.push(id);
                         content.push(ContentValue::Artifact {
@@ -2033,7 +2045,12 @@ impl McpGateway {
         })
     }
 
-    fn store(&self, base64: &str, mime_type: &str) -> Result<ArtifactId, CapabilityError> {
+    fn store(
+        &self,
+        base64: &str,
+        mime_type: &str,
+        sensitivity: Sensitivity,
+    ) -> Result<ArtifactId, CapabilityError> {
         // The server answered, so the call ran: a result that cannot be kept
         // leaves its effect done and unrecorded, not undone.
         let bytes = decode_base64(base64).ok_or_else(|| CapabilityError::Interrupted {
@@ -2050,7 +2067,8 @@ impl McpGateway {
             .artifacts
             .put(
                 &bytes,
-                PutRequest::new(oath_core::artifact::ArtifactKind::Blob, mime),
+                PutRequest::new(oath_core::artifact::ArtifactKind::Blob, mime)
+                    .sensitivity(sensitivity),
             )?
             .id)
     }

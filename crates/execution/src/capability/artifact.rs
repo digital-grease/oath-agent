@@ -17,6 +17,7 @@ use std::sync::Arc;
 
 use oath_core::capability::Capability;
 use oath_core::ids::ArtifactId;
+use oath_core::sensitivity::Sensitivity;
 use oath_store::Database;
 use oath_store::artifact::ArtifactStore;
 use serde::{Deserialize, Serialize};
@@ -129,8 +130,11 @@ pub trait ArtifactCapability: Send + Sync + std::fmt::Debug {
     /// An image this session's events reference, whole, for `artifact.view`
     /// to show the model once: refused when its content is no longer held, and
     /// when it is not an image a model is shown, by its recorded media type and
-    /// then by its bytes ([`oath_core::image`]). The default shows nothing, so
-    /// a host that has not built it refuses.
+    /// then by its bytes ([`oath_core::image`]); and one classed `SENSITIVE` or
+    /// `SECRET_ADJACENT` refused unless `route_on_host`, the route whose answer
+    /// called the view reaching its model at a loopback or a private address,
+    /// before a byte of it is read. The default shows nothing, so a host that
+    /// has not built it refuses.
     ///
     /// # Errors
     ///
@@ -141,8 +145,9 @@ pub trait ArtifactCapability: Send + Sync + std::fmt::Debug {
         &self,
         authorization: &Authorization,
         artifact_id: ArtifactId,
+        route_on_host: bool,
     ) -> CapabilityResult<ViewedImage> {
-        let _ = (authorization, artifact_id);
+        let _ = (authorization, artifact_id, route_on_host);
         Err(CapabilityError::UnsupportedOperation {
             detail: "this host shows the model no image".to_owned(),
         })
@@ -171,6 +176,16 @@ impl std::fmt::Debug for ViewedImage {
             .field("bytes", &self.bytes.len())
             .finish()
     }
+}
+
+/// Why an image classed `sensitivity` is not shown to the route a view was
+/// called: what the refusal says after the artifact's identity.
+fn sensitive_off_host(sensitivity: Sensitivity) -> String {
+    format!(
+        "is classed {}; shown only to a model this host reaches at a loopback or a private \
+         address, and this session's current route does not reach its model there",
+        sensitivity.name()
+    )
 }
 
 /// A whole text artifact read to be sent beyond the host.
@@ -252,7 +267,7 @@ impl ArtifactCapability for LocalArtifacts {
             .ok_or_else(|| CapabilityError::InvalidArguments {
                 detail: format!("no artifact {artifact_id} in this session"),
             })?;
-        if record.sensitivity > oath_core::sensitivity::Sensitivity::Normal {
+        if record.sensitivity > Sensitivity::Normal {
             return Err(refused("is classed to stay on this host".to_owned()));
         }
         if record.size > max_bytes {
@@ -280,6 +295,7 @@ impl ArtifactCapability for LocalArtifacts {
         &self,
         authorization: &Authorization,
         artifact_id: ArtifactId,
+        route_on_host: bool,
     ) -> CapabilityResult<ViewedImage> {
         use oath_store::artifact::ArtifactCatalog as _;
         authorization.require(&[read_capability()])?;
@@ -310,6 +326,13 @@ impl ArtifactCapability for LocalArtifacts {
             return Err(refused(
                 oath_core::image::ImageRefusal::TooLarge { size: record.size }.to_string(),
             ));
+        }
+        // One classed to stay on the host is shown only to a model this host
+        // reaches on its own network, by its record's class, before a byte is
+        // read. A narrowing of where it goes, never an authorization: the read
+        // was authorized above.
+        if record.sensitivity > Sensitivity::Normal && !route_on_host {
+            return Err(refused(sensitive_off_host(record.sensitivity)));
         }
         // Then what its bytes are: the record is what a producer said, and
         // a producer may be the model's own code.

@@ -91,6 +91,20 @@ impl Lab {
             .id
     }
 
+    /// An image of the session, classed `sensitivity`.
+    fn classed(&self, sensitivity: oath_core::sensitivity::Sensitivity) -> ArtifactId {
+        let id = self
+            .store
+            .put(
+                PNG,
+                PutRequest::new(ArtifactKind::Blob, "image/png").sensitivity(sensitivity),
+            )
+            .unwrap()
+            .id;
+        self.reference(self.world.session_id, id);
+        id
+    }
+
     /// An event of `session_id` that references `artifact_id`.
     fn reference(&self, session_id: SessionId, artifact_id: ArtifactId) {
         self.world
@@ -157,7 +171,7 @@ impl Lab {
 
     fn view(&self, tool: &LocalArtifacts, id: ArtifactId) -> Result<(), CapabilityError> {
         let authorization = tool.authorize_read(&self.context)?;
-        tool.view_authorized(&authorization, id).map(|_| ())
+        tool.view_authorized(&authorization, id, false).map(|_| ())
     }
 }
 
@@ -169,7 +183,7 @@ fn a_sessions_image_is_viewed_whole_with_what_its_bytes_are() {
     let id = lab.image(PNG, "image/png");
     let tool = lab.tool(&["artifact.read"]);
     let authorization = tool.authorize_read(&lab.context).unwrap();
-    let viewed = tool.view_authorized(&authorization, id).unwrap();
+    let viewed = tool.view_authorized(&authorization, id, false).unwrap();
     assert_eq!(&*viewed.bytes, PNG);
     assert_eq!(viewed.facts.media_type, "image/png");
     assert_eq!((viewed.facts.width, viewed.facts.height), (1, 1));
@@ -305,7 +319,7 @@ fn a_child_views_only_under_what_its_parent_delegated_it() {
         ..lab.context
     };
     let authorization = tool.authorize_read(&context).unwrap();
-    let viewed = tool.view_authorized(&authorization, id).unwrap();
+    let viewed = tool.view_authorized(&authorization, id, false).unwrap();
     assert_eq!(&*viewed.bytes, PNG);
     // And nothing of another session, as for its parent.
     let other = lab.other_session();
@@ -313,7 +327,43 @@ fn a_child_views_only_under_what_its_parent_delegated_it() {
     lab.reference(other, theirs);
     let authorization = tool.authorize_read(&context).unwrap();
     assert!(matches!(
-        tool.view_authorized(&authorization, theirs).unwrap_err(),
+        tool.view_authorized(&authorization, theirs, false)
+            .unwrap_err(),
         CapabilityError::InvalidArguments { .. }
     ));
+}
+
+// An image classed `SENSITIVE` or `SECRET_ADJACENT` is refused, saying its
+// class and why, to a view whose route does not reach its model on this host's
+// network, and shown to one that does; a `NORMAL` one is shown either way.
+#[test]
+fn an_image_classed_to_stay_on_the_host_is_shown_only_to_a_route_on_the_host() {
+    use oath_core::sensitivity::Sensitivity;
+    let lab = Lab::new();
+    let tool = lab.tool(&["artifact.read"]);
+    let authorization = tool.authorize_read(&lab.context).unwrap();
+    for (sensitivity, class) in [
+        (Sensitivity::Sensitive, "SENSITIVE"),
+        (Sensitivity::SecretAdjacent, "SECRET_ADJACENT"),
+    ] {
+        let id = lab.classed(sensitivity);
+        let refused = tool.view_authorized(&authorization, id, false).unwrap_err();
+        let CapabilityError::UnsupportedOperation { detail } = &refused else {
+            panic!("{refused:?}");
+        };
+        assert!(detail.contains(&format!("classed {class}")), "{detail}");
+        assert!(
+            detail.contains("a loopback or a private address"),
+            "{detail}"
+        );
+        let shown = tool.view_authorized(&authorization, id, true).unwrap();
+        assert_eq!(&*shown.bytes, PNG);
+    }
+    let normal = lab.classed(Sensitivity::Normal);
+    for on_host in [false, true] {
+        let shown = tool
+            .view_authorized(&authorization, normal, on_host)
+            .unwrap();
+        assert_eq!(&*shown.bytes, PNG);
+    }
 }

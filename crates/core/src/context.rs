@@ -569,6 +569,27 @@ pub struct Attachment {
     pub modality: Modality,
     /// The media type, so a renderer can decide whether the model can take it.
     pub mime_type: String,
+    /// How its artifact is classed, as its record says at compilation: above
+    /// `NORMAL`, it reaches no model but one this host reaches at a loopback or
+    /// a private address. Omitted when `NORMAL`, so an attachment written
+    /// before reads back as it was.
+    #[serde(default, skip_serializing_if = "is_normal")]
+    pub sensitivity: crate::sensitivity::Sensitivity,
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)] // serde's `skip_serializing_if` passes a reference.
+fn is_normal(sensitivity: &crate::sensitivity::Sensitivity) -> bool {
+    *sensitivity == crate::sensitivity::Sensitivity::Normal
+}
+
+impl Attachment {
+    /// Whether it may go only to a model this host reaches at a loopback or
+    /// a private address: an artifact classed `SENSITIVE` or
+    /// `SECRET_ADJACENT`.
+    #[must_use]
+    pub fn stays_on_host(&self) -> bool {
+        self.sensitivity > crate::sensitivity::Sensitivity::Normal
+    }
 }
 
 /// The compiled, provider-neutral context for one invocation.
@@ -977,6 +998,39 @@ mod tests {
                 local_deployment_required: false,
                 ..demand
             }
+        );
+    }
+
+    // An image classed `SENSITIVE` or `SECRET_ADJACENT` stays on the host's
+    // network, and a `NORMAL` one, or one written before, does not and reads
+    // back byte for byte.
+    #[test]
+    fn only_an_attachment_classed_above_normal_stays_on_the_host() {
+        use crate::sensitivity::Sensitivity;
+        let attachment = |sensitivity| Attachment {
+            artifact_id: crate::ids::ArtifactId::generate(),
+            modality: Modality::Image,
+            mime_type: "image/png".into(),
+            sensitivity,
+        };
+        assert!(!attachment(Sensitivity::PublicMetadata).stays_on_host());
+        assert!(!attachment(Sensitivity::Normal).stays_on_host());
+        assert!(attachment(Sensitivity::Sensitive).stays_on_host());
+        assert!(attachment(Sensitivity::SecretAdjacent).stays_on_host());
+
+        let normal = attachment(Sensitivity::Normal);
+        let written = serde_json::to_value(&normal).unwrap();
+        assert!(written.get("sensitivity").is_none(), "{written}");
+        assert_eq!(
+            serde_json::from_value::<Attachment>(written).unwrap(),
+            normal
+        );
+        let sensitive = attachment(Sensitivity::Sensitive);
+        let written = serde_json::to_value(&sensitive).unwrap();
+        assert_eq!(written["sensitivity"], "SENSITIVE");
+        assert_eq!(
+            serde_json::from_value::<Attachment>(written).unwrap(),
+            sensitive
         );
     }
 

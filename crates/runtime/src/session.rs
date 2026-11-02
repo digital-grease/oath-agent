@@ -5546,6 +5546,7 @@ impl InProcessSessionRuntime {
                         .and_then(|artifact_id| self.viewed_again(*artifact_id))
                         .map(|viewed| crate::observation::PendingImage {
                             viewed: Arc::new(viewed),
+                            sensitivity: None,
                             withheld: None,
                         });
                     history.observations.push(crate::observation::Observation {

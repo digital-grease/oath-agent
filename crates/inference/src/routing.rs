@@ -424,6 +424,19 @@ impl Router {
         )
     }
 
+    /// Whether a call routed to `deployment` stays on this host's network:
+    /// the scripted model, in the host's own process, which sends nothing
+    /// anywhere, or a deployment reached at a loopback or a private address.
+    /// What an image classed `SENSITIVE` or `SECRET_ADJACENT` is shown only to,
+    /// and `artifact.view` judges its route. One the registry does not hold
+    /// does not.
+    #[must_use]
+    pub fn keeps_on_host(&self, deployment: DeploymentId) -> bool {
+        self.registry
+            .get(deployment)
+            .is_some_and(|entry| stays_on_host(entry.deployment.provider, self.is_local(entry)))
+    }
+
     /// Whether this decision keeps off deployments billed per token: once its
     /// chain has tried a deployment on a plan, or while a paused plan would
     /// have won this route; unless the session's pin leaves out every
@@ -912,6 +925,13 @@ fn exclusion(
     ) {
         return Some(Excluded::Unfit(reason));
     }
+    // A context carrying an image classed `SENSITIVE` or `SECRET_ADJACENT` goes
+    // only where it stays on this host's network, a hard filter at every step,
+    // a pin's included; a privacy requirement, never an authorization.
+    if request.demand.local_deployment_required && !stays_on_host(entry.deployment.provider, local)
+    {
+        return Some(Excluded::Unfit(LOCAL_REQUIRED.to_owned()));
+    }
     let pinned_here = request
         .pin
         .is_some_and(|pin| pin.kind == RoutePinKind::Model && pin.target == entry.model.name);
@@ -969,6 +989,21 @@ fn exclusion(
         }
     }
     None
+}
+
+/// Why a deployment is excluded from a decision whose context carries an
+/// image classed `SENSITIVE` or `SECRET_ADJACENT` and is not reached on this
+/// host's network: recorded with the decision, and read by the loop to withhold
+/// the image when nothing local can take it.
+pub const LOCAL_REQUIRED: &str = "LOCAL_REQUIRED: the context carries an image classed SENSITIVE, \
+     shown only to a model this host reaches at a loopback or a private address, and it is not \
+     reached there";
+
+/// Whether a call to a deployment of `provider`, reached at a loopback or a
+/// private address where `local`, stays on this host's network: the
+/// scripted model always, as the cloud policy exempts it.
+const fn stays_on_host(provider: ProviderKind, local: bool) -> bool {
+    local || matches!(provider, ProviderKind::Scripted)
 }
 
 /// Why `entry` is outside `fallback`'s step, if it is: the same route again,
@@ -2601,6 +2636,209 @@ mod tests {
                 .iter()
                 .any(|e| e.deployment_id == failed.id() && e.reason.contains("route that failed"))
         );
+    }
+
+    /// A decision for a context that carries an image classed `SENSITIVE`,
+    /// requiring a local route where `local`, at `fallback`'s step if any.
+    fn route_sensitive(
+        router: &Router,
+        local: bool,
+        fallback: Option<Fallback>,
+        pin: Option<&RoutePin>,
+        given_up: &[DeploymentId],
+    ) -> Result<RouteDecision, RoutingError> {
+        let intent = intent(InferenceRequirements::default());
+        let mut demand = demand(100, Vec::new());
+        demand.local_deployment_required = local;
+        router
+            .route(
+                RouteDecisionId::generate(),
+                &RouteRequest {
+                    permissions: RoutingPermissions {
+                        degraded_fallback: true,
+                        ..RoutingPermissions::SILENCE
+                    },
+                    pin,
+                    already_tried: given_up,
+                    fallback,
+                    ..RouteRequest::new(&intent, &demand)
+                },
+                Timestamp::UNIX_EPOCH,
+            )
+            .map(|routed| routed.decision)
+    }
+
+    fn excluded_as_not_local(error: &RoutingError, id: DeploymentId) -> bool {
+        let (RoutingError::NoCandidate { exclusions } | RoutingError::PolicyBlocked { exclusions }) =
+            error
+        else {
+            return false;
+        };
+        exclusions
+            .iter()
+            .any(|e| e.deployment_id == id && e.reason.starts_with("LOCAL_REQUIRED"))
+    }
+
+    // A context carrying an image classed `SENSITIVE` is routed only where it
+    // stays on this host's network. A deployment reached in the cloud and one
+    // whose place is not known are excluded, each recorded with its reason,
+    // however much better they score; one at a loopback, one at a private
+    // address and the scripted model are kept. A cloud name a connection found
+    // on this host's network is kept, and a private one a connection found
+    // outside it is not; `keeps_on_host` says the same. Without the requirement
+    // the cloud wins, so the filter is what decides.
+    #[test]
+    fn a_context_carrying_a_sensitive_image_is_routed_only_where_it_stays_on_the_host() {
+        use oath_core::inference::{PolicyTag, ProviderKind};
+        let far = cloud("sonnet", 900);
+        let unplaced = placed(ProviderKind::Anthropic, None, None, "opus", 800);
+        let loopback = placed(
+            ProviderKind::OpenaiCompatible,
+            Some(PolicyTag::Local),
+            None,
+            "qwen",
+            40,
+        );
+        let private = lan("llama", 50);
+        let scripted = entry(constraints(128_000, true), 30);
+        let ids = [
+            far.id(),
+            unplaced.id(),
+            loopback.id(),
+            private.id(),
+            scripted.id(),
+        ];
+        let [far_id, unplaced_id, loopback_id, private_id, scripted_id] = ids;
+        let router = Router::new(ModelRegistry::new(vec![
+            far, unplaced, loopback, private, scripted,
+        ]));
+
+        assert_eq!(
+            route_sensitive(&router, false, None, None, &[])
+                .unwrap()
+                .selected_deployment_id,
+            far_id
+        );
+        let decision = route_sensitive(&router, true, None, None, &[]).unwrap();
+        assert_eq!(decision.selected_deployment_id, private_id);
+        for id in [far_id, unplaced_id] {
+            assert!(
+                decision
+                    .exclusions
+                    .iter()
+                    .any(|e| e.deployment_id == id && e.reason.starts_with("LOCAL_REQUIRED")),
+                "{:?}",
+                decision.exclusions
+            );
+            assert!(!router.keeps_on_host(id));
+        }
+        for id in [loopback_id, private_id, scripted_id] {
+            assert!(
+                decision
+                    .candidate_scores
+                    .iter()
+                    .any(|c| c.deployment_id == id),
+                "{:?}",
+                decision.candidate_scores
+            );
+            assert!(router.keeps_on_host(id));
+        }
+        assert!(!router.keeps_on_host(DeploymentId::generate()));
+
+        // Where a connection went decides over where its endpoint suggested.
+        let reached = |id, place| {
+            router
+                .health()
+                .reached(id, place, None, |_| Ok::<(), ()>(()))
+                .unwrap();
+        };
+        reached(far_id, PolicyTag::Lan);
+        reached(private_id, PolicyTag::Cloud);
+        let decision = route_sensitive(&router, true, None, None, &[]).unwrap();
+        assert_eq!(decision.selected_deployment_id, far_id);
+        assert!(router.keeps_on_host(far_id));
+        assert!(!router.keeps_on_host(private_id));
+        assert!(
+            decision
+                .exclusions
+                .iter()
+                .any(|e| e.deployment_id == private_id && e.reason.starts_with("LOCAL_REQUIRED"))
+        );
+    }
+
+    // A context carrying an image classed `SENSITIVE` stays on this host's
+    // network at every fallback step. After a private deployment fails, each
+    // step that would reach the cloud, its model elsewhere at its provider,
+    // through another provider, another model and one below the minimum, finds
+    // no candidate, saying why of each; without the requirement each step
+    // reaches it. The same route again is still taken.
+    #[test]
+    fn a_sensitive_image_stays_on_the_host_at_every_fallback_step() {
+        use oath_core::inference::{PolicyTag, ProviderKind};
+        let failed = placed(
+            ProviderKind::Anthropic,
+            Some(PolicyTag::Lan),
+            None,
+            "m",
+            100,
+        );
+        let placed_twin = |provider| {
+            let mut twin = twin(&failed, provider);
+            twin.deployment.policy_tags = vec![PolicyTag::Cloud];
+            twin
+        };
+        let sibling = placed_twin(ProviderKind::Anthropic);
+        let elsewhere = placed_twin(ProviderKind::Openai);
+        let other = cloud("other", 500);
+        let weak = cloud("weak", 40);
+        let (sibling_id, elsewhere_id, other_id, weak_id) =
+            (sibling.id(), elsewhere.id(), other.id(), weak.id());
+        let router = Router::new(
+            ModelRegistry::new(vec![failed.clone(), sibling, elsewhere, other, weak])
+                .with_minimum_quality(vec![oath_core::inference::WorkloadScore {
+                    workload_class: WorkloadClass::AgentForeground,
+                    score: 80,
+                }]),
+        );
+        let step = |step| Some(fallback_from(&failed, step));
+
+        let again = route_sensitive(&router, true, step(FallbackStep::SameRoute), None, &[]);
+        assert_eq!(again.unwrap().selected_deployment_id, failed.id());
+        for (at, cloud_id, given_up) in [
+            (FallbackStep::SameModelDeployment, sibling_id, vec![]),
+            (FallbackStep::SameModelProvider, elsewhere_id, vec![]),
+            (FallbackStep::CompatibleModel, other_id, vec![]),
+            (
+                FallbackStep::DegradedModel,
+                weak_id,
+                vec![sibling_id, elsewhere_id, other_id],
+            ),
+        ] {
+            let without = route_sensitive(&router, false, step(at), None, &given_up).unwrap();
+            assert_eq!(without.selected_deployment_id, cloud_id, "{at:?}");
+            let with = route_sensitive(&router, true, step(at), None, &given_up).unwrap_err();
+            assert!(excluded_as_not_local(&with, cloud_id), "{at:?}: {with:?}");
+        }
+    }
+
+    // A person's pin to a cloud deployment is no way round the requirement:
+    // with only the cloud inside the pin, nothing is a candidate, the pinned
+    // deployment excluded as not local; the loop then withholds the image.
+    #[test]
+    fn a_pin_to_a_cloud_deployment_does_not_take_a_sensitive_image_there() {
+        let far = cloud("sonnet", 100);
+        let near = lan("qwen", 10);
+        let far_id = far.id();
+        let router = Router::new(ModelRegistry::new(vec![far, near]));
+        let pinned = pin(RoutePinKind::Model, "sonnet");
+        assert_eq!(
+            route_sensitive(&router, false, None, Some(&pinned), &[])
+                .unwrap()
+                .selected_deployment_id,
+            far_id
+        );
+        let blocked = route_sensitive(&router, true, None, Some(&pinned), &[]).unwrap_err();
+        assert!(excluded_as_not_local(&blocked, far_id), "{blocked:?}");
     }
 
     // Fifth step: below the workload's minimum only where

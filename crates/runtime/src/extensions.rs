@@ -1536,6 +1536,9 @@ impl ExtensionHost {
                 &call.extension,
                 &call.tool.remote_name,
                 std::mem::take(&mut call.arguments),
+                // What a private integration's answer stores is the
+                // person's own.
+                oath_core::extension::stored_sensitivity(call.config.data),
             )
             .await
             .map_err(|failed| CallFailure::of(*failed, context, &call.extension, &call.config))?;

@@ -1061,6 +1061,22 @@ impl ExtensionHost {
         Ok(result)
     }
 
+    /// How what `remote`'s agent returns is classed as it is stored:
+    /// `SENSITIVE` where the agent is marked private, as its delegation
+    /// recorded it, by the taint that agent's data put on the task when it was
+    /// sent, or as its configuration marks it now; `NORMAL` otherwise. Either
+    /// restricts, so a marking changed while the task runs never lowers it.
+    fn returned_sensitivity(
+        &self,
+        remote: &RemoteTask,
+    ) -> RuntimeResult<oath_core::sensitivity::Sensitivity> {
+        let reader = self.db.reader()?;
+        let taints = oath_store::repository::taint::for_task(&reader, remote.task_id)?;
+        let marked = extension_repo::get_remote_agent(&reader, remote.integration_id)?
+            .and_then(|agent| agent.config.data);
+        Ok(returned_class(&taints, remote.integration_id, marked))
+    }
+
     /// A remote task's result: what the remote agent said, its artifacts
     /// stored, a finding for each, and the whole stored as the result's
     /// artifact. The artifacts stored besides the whole.
@@ -1075,6 +1091,10 @@ impl ExtensionHost {
             RuntimeError::Refused("this host keeps no remote agent's artifacts".to_owned())
         })?;
         let ids = self.writer.ids();
+        // What a private remote agent returns is the person's own, its
+        // files, its artifacts' words and the result holding them, each
+        // classed as it is stored.
+        let sensitivity = self.returned_sensitivity(remote)?;
         let mut stored = Vec::new();
         let mut findings = Vec::new();
         let mut links = Vec::new();
@@ -1119,7 +1139,8 @@ impl ExtensionHost {
                                 media_type
                                     .clone()
                                     .unwrap_or_else(|| "application/octet-stream".to_owned()),
-                            ),
+                            )
+                            .sensitivity(sensitivity),
                         )?;
                         stored.push(file.id);
                         push_paragraph(
@@ -1146,7 +1167,8 @@ impl ExtensionHost {
             }
             let held = reach.artifacts.put(
                 text.as_bytes(),
-                PutRequest::new(oath_core::artifact::ArtifactKind::Blob, "text/plain"),
+                PutRequest::new(oath_core::artifact::ArtifactKind::Blob, "text/plain")
+                    .sensitivity(sensitivity),
             )?;
             stored.push(held.id);
             let label = artifact
@@ -1239,7 +1261,8 @@ impl ExtensionHost {
             PutRequest::new(
                 oath_core::artifact::ArtifactKind::AgentReport,
                 "application/json",
-            ),
+            )
+            .sensitivity(sensitivity),
         )?;
         let result = AgentResult {
             id,
@@ -2115,6 +2138,26 @@ fn push_paragraph(text: &mut String, more: &str) {
     text.push_str(more);
 }
 
+/// How what the remote agent `integration` returns to a task carrying
+/// `taints` is classed, its configuration marking it `marked` now: `SENSITIVE`
+/// where its delegation tainted the task with that agent's private data, or its
+/// configuration marks it private; `NORMAL` otherwise.
+fn returned_class(
+    taints: &[oath_core::task::TaskTaint],
+    integration: oath_core::ids::ExtensionId,
+    marked: Option<oath_core::extension::DataClass>,
+) -> oath_core::sensitivity::Sensitivity {
+    let delegated_private = taints.iter().any(|taint| {
+        taint.kind == oath_core::task::TaintKind::PrivateData && taint.integration_id == integration
+    });
+    let marked_now = oath_core::extension::stored_sensitivity(marked);
+    if delegated_private {
+        oath_core::sensitivity::Sensitivity::Sensitive.inherit(marked_now)
+    } else {
+        marked_now
+    }
+}
+
 /// A stranger's words, past the secret gate and cut to `chars`: withheld,
 /// naming only the pattern, when they hold a secret.
 fn screened(text: &str, chars: usize) -> String {
@@ -2168,6 +2211,43 @@ mod tests {
             artifacts: Vec::new(),
             max_wall_time_ms: None,
         }
+    }
+
+    // What a remote agent returns is classed `SENSITIVE` where its delegation
+    // tainted the task with that agent's private data, or where its
+    // configuration marks it private now, either alone; another agent's taint,
+    // or none, leaves it `NORMAL`.
+    #[test]
+    fn what_a_private_remote_agent_returns_is_sensitive_by_its_delegation_or_its_marking() {
+        use oath_core::extension::DataClass;
+        use oath_core::sensitivity::Sensitivity;
+        let (agent, other) = (
+            oath_core::ids::ExtensionId::generate(),
+            oath_core::ids::ExtensionId::generate(),
+        );
+        let taint = |integration_id| oath_core::task::TaskTaint {
+            task_id: oath_core::ids::TaskId::generate(),
+            kind: oath_core::task::TaintKind::PrivateData,
+            integration_id,
+            operation_id: None,
+            from_task_id: None,
+            tainted_at: oath_core::time::Timestamp::UNIX_EPOCH,
+        };
+        let private = Some(DataClass::Private);
+        assert_eq!(
+            returned_class(&[taint(agent)], agent, None),
+            Sensitivity::Sensitive
+        );
+        assert_eq!(returned_class(&[], agent, private), Sensitivity::Sensitive);
+        assert_eq!(
+            returned_class(&[taint(agent)], agent, private),
+            Sensitivity::Sensitive
+        );
+        assert_eq!(
+            returned_class(&[taint(other)], agent, None),
+            Sensitivity::Normal
+        );
+        assert_eq!(returned_class(&[], agent, None), Sensitivity::Normal);
     }
 
     // What is sent passes the secret gate first, and a refusal quotes nothing

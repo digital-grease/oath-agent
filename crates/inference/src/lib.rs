@@ -89,7 +89,12 @@
 //! # An image beside its result
 //!
 //! The [`contract`] carries an image's bytes beside the result that showed it,
-//! among the call's messages.
+//! among the call's messages. An image classed `SENSITIVE` or `SECRET_ADJACENT`
+//! stays on the host: [`routing`] excludes, at every step and whatever the pin,
+//! a deployment not reached at a loopback or a private address from a demand
+//! that requires a local route, saying so, and every live adapter confines a
+//! call carrying one to this host's network, wherever its deployment's name
+//! resolves now.
 
 #![forbid(unsafe_code)]
 

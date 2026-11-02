@@ -66,6 +66,9 @@
 //!   trusted project's instruction files, which of a task's constraints are
 //!   theirs decided by provenance alone; and an instruction file's sentence
 //!   stating that order.
+//! * [`context`]: a demand whose context would carry an image classed
+//!   `SENSITIVE` or `SECRET_ADJACENT` requires a route that stays on the
+//!   host.
 //!
 //! # What is deliberately absent
 //!
