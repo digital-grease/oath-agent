@@ -426,13 +426,19 @@ fn an_interrupt_of_the_waiting_command_cancels_its_turn_and_withdraws_the_questi
 /// fake the runtime's tests use, declared to a lab's host as the
 /// integration `tracker`, signed in by an `OAUTH` binding, its `get_issue`
 /// a read.
-struct Tracker {
-    fake: Arc<FakeMcpAuth>,
+pub(crate) struct Tracker {
+    pub(crate) fake: Arc<FakeMcpAuth>,
     _runtime: tokio::runtime::Runtime,
 }
 
 impl Tracker {
     fn declare(lab: &Lab) -> Self {
+        Self::declare_with(lab, "")
+    }
+
+    /// As [`Self::declare`], `extra` added to the integration's file: a
+    /// person's `data = "private"` (the follow-up acceptance).
+    pub(crate) fn declare_with(lab: &Lab, extra: &str) -> Self {
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let fake = Arc::new(FakeMcpAuth::default());
         runtime.block_on(fake.serve());
@@ -441,7 +447,7 @@ impl Tracker {
             lab.path("config/oath/integrations/tracker.toml"),
             format!(
                 "schema_version = 1\ntransport = \"http\"\nurl = \"{}\"\n\
-                 credential = \"tracker-oauth\"\nread = [\"get_issue\"]\n",
+                 credential = \"tracker-oauth\"\nread = [\"get_issue\"]\n{extra}",
                 fake.resource()
             ),
         )
@@ -460,7 +466,7 @@ impl Tracker {
 
     /// The person signs in at another terminal, in a protected file, the
     /// test playing their browser.
-    fn login(&self, lab: &Lab) {
+    pub(crate) fn login(&self, lab: &Lab) {
         use std::io::{Read as _, Write as _};
         let mut child = lab
             .command(&[
@@ -499,7 +505,7 @@ impl Tracker {
     }
 
     /// How many tool calls reached the server.
-    fn calls(&self) -> usize {
+    pub(crate) fn calls(&self) -> usize {
         self.fake
             .seen()
             .iter()
@@ -554,7 +560,7 @@ fn answer(text: &str) -> serde_json::Value {
 /// A session whose first turn called the tracker's tool while its person
 /// was signed in, they allowing it for the session, after which they
 /// signed out: a later call from code is asked nothing but their sign-in.
-fn signed_out_after_allowing(lab: &Lab, tracker: &Tracker) -> SessionId {
+pub(crate) fn signed_out_after_allowing(lab: &Lab, tracker: &Tracker) -> SessionId {
     tracker.login(lab);
     let session = lab.session();
     let first = turn(
@@ -611,7 +617,7 @@ const CALLS_THE_TRACKER: &str = "import oath\n\
 
 /// Start the prompt whose code calls the tracker, and read what it says
 /// until it says how to sign in: the command and the lines it said.
-fn waiting_for_a_sign_in(
+pub(crate) fn waiting_for_a_sign_in(
     lab: &Lab,
     session: SessionId,
 ) -> (
@@ -676,7 +682,7 @@ fn executed(lab: &Lab) -> String {
 }
 
 /// How the code's call of the tracker ended: the last call of its tool.
-fn code_call(lab: &Lab) -> OperationStatus {
+pub(crate) fn code_call(lab: &Lab) -> OperationStatus {
     let events = lab.events();
     let id = events
         .iter()

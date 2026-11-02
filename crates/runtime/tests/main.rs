@@ -52,6 +52,7 @@ mod skills_and_mcp_acceptance;
 mod evaluation_acceptance;
 mod extensions_acceptance;
 mod extensions_seams;
+mod follow_ups_acceptance;
 mod python_acceptance;
 mod memory_acceptance;
 mod context_compiler_acceptance;

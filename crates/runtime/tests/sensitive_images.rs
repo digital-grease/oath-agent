@@ -36,7 +36,7 @@ use serde_json::{Value, json};
 use crate::artifact_view::{FixedKey, PNG_BASE64, anthropic, images_in, message, messages_api};
 
 /// A one-pixel PNG.
-const PNG: &[u8] = &[
+pub(crate) const PNG: &[u8] = &[
     0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52,
     0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1F, 0x15, 0xC4,
     0x89, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x44, 0x41, 0x54, 0x78, 0xDA, 0x63, 0x64, 0xF8, 0xCF, 0x50,
@@ -46,18 +46,18 @@ const PNG: &[u8] = &[
 
 /// Where a deployment in the cloud is configured: a name nothing here
 /// routes to, so a call that reached it would fail the test.
-const CLOUD: &str = "https://api.example/v1/messages";
+pub(crate) const CLOUD: &str = "https://api.example/v1/messages";
 
-struct Lab {
-    dir: tempfile::TempDir,
-    db: Arc<Database>,
-    writer: Arc<EventWriter>,
+pub(crate) struct Lab {
+    pub(crate) dir: tempfile::TempDir,
+    pub(crate) db: Arc<Database>,
+    pub(crate) writer: Arc<EventWriter>,
     artifacts: Arc<dyn ArtifactStore>,
-    clock: Arc<FixedClock>,
+    pub(crate) clock: Arc<FixedClock>,
 }
 
 impl Lab {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(dir.path().join("workspace")).unwrap();
         std::fs::create_dir_all(dir.path().join("config")).unwrap();
@@ -99,7 +99,7 @@ impl Lab {
     }
 
     /// A host over `model`, every live deployment's key a fixed one.
-    fn runtime(&self, model: ModelSource) -> InProcessSessionRuntime {
+    pub(crate) fn runtime(&self, model: ModelSource) -> InProcessSessionRuntime {
         InProcessSessionRuntime::with_credential_resolver(
             Arc::clone(&self.db),
             Arc::clone(&self.writer),
@@ -112,7 +112,7 @@ impl Lab {
     }
 
     /// A host driven by `turns` on one scripted deployment taking an image.
-    fn scripted(&self, turns: &[Value]) -> InProcessSessionRuntime {
+    pub(crate) fn scripted(&self, turns: &[Value]) -> InProcessSessionRuntime {
         self.runtime(ModelSource::Scripted {
             script: json!({ "turns": turns, "modalities": [Modality::Text, Modality::Image] })
                 .to_string(),
@@ -152,7 +152,7 @@ impl Lab {
     }
 
     /// A PNG classed `sensitivity`, referenced by `session_id`'s events.
-    fn image(&self, session_id: SessionId, sensitivity: Sensitivity) -> ArtifactId {
+    pub(crate) fn image(&self, session_id: SessionId, sensitivity: Sensitivity) -> ArtifactId {
         let id = self
             .artifacts
             .put(
@@ -190,14 +190,14 @@ impl Lab {
             .id
     }
 
-    fn manifests(&self, session: SessionId) -> Vec<ContextManifest> {
+    pub(crate) fn manifests(&self, session: SessionId) -> Vec<ContextManifest> {
         inference::list_manifests_for_turn(&self.db.reader().unwrap(), self.last_turn(session))
             .unwrap()
     }
 
     /// The demand a manifest was compiled for: its modalities and whether
     /// it required a local route.
-    fn asked(&self, manifest: &ContextManifest) -> (Vec<Modality>, bool) {
+    pub(crate) fn asked(&self, manifest: &ContextManifest) -> (Vec<Modality>, bool) {
         let demand = inference::get_demand(&self.db.reader().unwrap(), manifest.context_demand_id)
             .unwrap()
             .unwrap();
@@ -207,7 +207,7 @@ impl Lab {
         )
     }
 
-    fn route(&self, manifest: &ContextManifest) -> RouteDecision {
+    pub(crate) fn route(&self, manifest: &ContextManifest) -> RouteDecision {
         inference::get_route(&self.db.reader().unwrap(), manifest.route_decision_id)
             .unwrap()
             .unwrap()
@@ -215,7 +215,7 @@ impl Lab {
 
     /// Every route decision of `session`'s last turn, a decision no
     /// compilation followed included.
-    fn decisions(&self, session: SessionId) -> Vec<RouteDecision> {
+    pub(crate) fn decisions(&self, session: SessionId) -> Vec<RouteDecision> {
         let turn = self.last_turn(session);
         oath_store::SqliteEventStore::from_writer(&self.writer)
             .read(&EventQuery::for_stream(StreamRef::turn(turn)))
@@ -233,7 +233,7 @@ impl Lab {
             .collect()
     }
 
-    fn deployment(&self, name: &str) -> oath_core::ids::DeploymentId {
+    pub(crate) fn deployment(&self, name: &str) -> oath_core::ids::DeploymentId {
         oath_store::repository::catalog::find_deployment(&self.db.reader().unwrap(), name)
             .unwrap()
             .unwrap()
@@ -242,7 +242,7 @@ impl Lab {
 
     /// How each `artifact.view` of `session` ended: its observation, or
     /// its error.
-    fn views(&self, session: SessionId) -> Vec<Result<String, String>> {
+    pub(crate) fn views(&self, session: SessionId) -> Vec<Result<String, String>> {
         let events = oath_store::SqliteEventStore::from_writer(&self.writer)
             .read(&EventQuery::for_session(session))
             .unwrap();
@@ -339,7 +339,7 @@ fn calls(items: Vec<Value>) -> Value {
     json!({ "kind": "RESPOND", "finish_reason": "TOOL_CALL", "items": items })
 }
 
-fn view(artifact: ArtifactId) -> Value {
+pub(crate) fn view(artifact: ArtifactId) -> Value {
     calls(vec![call(
         "v",
         "artifact.view",
@@ -355,7 +355,7 @@ fn read_notes() -> Value {
     )])
 }
 
-fn text(message: &str) -> Value {
+pub(crate) fn text(message: &str) -> Value {
     json!({
         "kind": "RESPOND",
         "finish_reason": "STOP",
@@ -363,13 +363,13 @@ fn text(message: &str) -> Value {
     })
 }
 
-fn overloaded() -> Value {
+pub(crate) fn overloaded() -> Value {
     json!({ "kind": "FAIL", "class": "OVERLOADED", "message": "busy" })
 }
 
 /// The reason the fragment of `manifest` that is an `artifact.view`'s
 /// result was kept with.
-fn view_reason(manifest: &ContextManifest) -> &str {
+pub(crate) fn view_reason(manifest: &ContextManifest) -> &str {
     &manifest
         .selected_fragments
         .iter()
@@ -577,7 +577,7 @@ async fn a_view_judged_by_a_route_reaching_its_model_in_the_cloud_is_refused() {
 /// `eyes`, a scripted deployment taking an image; `far`, one in the cloud
 /// taking an image, weaker than every other; `words`, a scripted one
 /// taking text.
-fn local_cloud_and_words(lab: &Lab, eyes: &[Value], words: &[Value]) {
+pub(crate) fn local_cloud_and_words(lab: &Lab, eyes: &[Value], words: &[Value]) {
     let eyes = lab.script("eyes", eyes);
     let words = lab.script("words", words);
     lab.models(

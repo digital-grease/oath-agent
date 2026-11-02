@@ -34,7 +34,7 @@ pub(crate) struct Host {
 }
 
 impl Host {
-    async fn start(script: &str) -> Self {
+    pub(crate) async fn start(script: &str) -> Self {
         Self::start_in(tempfile::tempdir().unwrap(), script).await
     }
 

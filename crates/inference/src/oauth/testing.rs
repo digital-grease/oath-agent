@@ -108,6 +108,10 @@ pub struct Knobs {
     /// A gate each `tools/call` waits at before it is answered, so a test
     /// acts while a call is in flight.
     pub call_gate: Option<Arc<CallGate>>,
+    /// An image, base64 PNG, each `tools/call` answers beside its text, so
+    /// a test sees what the host stores from a call's media (the follow-up
+    /// acceptance: a private source's image classed as it is stored).
+    pub call_image: Option<String>,
 }
 
 /// A gate a `tools/call` waits at: it says it has arrived, then waits to be
@@ -139,6 +143,7 @@ impl Default for Knobs {
             client_secret: false,
             resources_and_prompts: false,
             call_gate: None,
+            call_image: None,
         }
     }
 }
@@ -498,9 +503,16 @@ impl FakeMcpAuth {
                 {"name": "get_issue", "description": "Read an issue by id.",
                  "inputSchema": {"type": "object", "properties": {"id": {"type": "integer"}}}},
             ]})),
-            "tools/call" => answer(serde_json::json!({"content": [
-                {"type": "text", "text": "issue 7 is open"},
-            ]})),
+            "tools/call" => {
+                let mut content =
+                    vec![serde_json::json!({"type": "text", "text": "issue 7 is open"})];
+                if let Some(image) = &knobs.call_image {
+                    content.push(
+                        serde_json::json!({"type": "image", "data": image, "mimeType": "image/png"}),
+                    );
+                }
+                answer(serde_json::json!({ "content": content }))
+            }
             _ => {
                 return Canned {
                     status: 202,
