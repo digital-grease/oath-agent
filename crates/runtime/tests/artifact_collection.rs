@@ -106,14 +106,62 @@ impl Lab {
             .with_ids(Arc::new(SeededIds::new(SEED + 1))),
         );
         let artifacts: Arc<dyn ArtifactStore> = cas.clone();
-        Self {
+        let lab = Self {
             dir,
             db,
             writer,
             cas,
             artifacts,
             clock,
+        };
+        lab.failing_skill();
+        lab
+    }
+
+    /// An executable skill `failing-probe`, installed by a person, whose one
+    /// export, `broken`, raises: its traceback is stored.
+    fn failing_skill(&self) {
+        let dir = self.dir.path().join("config/skills/failing-probe");
+        let files = [
+            (
+                "SKILL.md",
+                "---\nname: failing-probe\ndescription: Probe and fail.\n---\nUse it.\n",
+            ),
+            (
+                "skill.toml",
+                "schema_version = 1\nname = \"failing-probe\"\nversion = \"1.0.0\"\n\
+                 publisher = \"acme\"\n[runtime]\nlanguage = \"python\"\n[[exports]]\n\
+                 name = \"broken\"\nentrypoint = \"failing_probe:broken\"\n\
+                 description = \"It raises.\"\ninput_schema = \"schemas/in.json\"\n\
+                 output_schema = \"schemas/out.json\"\ncapability_ceiling = []\n",
+            ),
+            ("requirements.txt", "# the standard library only\n"),
+            (
+                "failing_probe.py",
+                "def broken():\n    raise RuntimeError('the probe could not run')\n",
+            ),
+            ("schemas/in.json", r#"{"type": "object"}"#),
+            ("schemas/out.json", r#"{"type": "object"}"#),
+        ];
+        for (path, content) in files {
+            let path = dir.join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, content).unwrap();
         }
+        oath_runtime::extensions::install_extension(
+            &self.db,
+            &self.writer,
+            self.clock.as_ref(),
+            &python_data(),
+            &ExtensionDirectories {
+                system: None,
+                user: Some(self.dir.path().join("config")),
+                project: false,
+            },
+            &dir,
+            LOCAL_USER,
+        )
+        .unwrap();
     }
 
     /// A host driven by `turns`, granted the tools and the catalog, running
@@ -121,6 +169,7 @@ impl Lab {
     fn host(&self, turns: &[Value], python: bool) -> InProcessSessionRuntime {
         let mut grants = tool_capabilities();
         grants.push("integration.catalog.read");
+        grants.push("integration.skill.invoke");
         let mut config = RuntimeConfig::new(
             self.dir.path().join("workspace"),
             ModelSource::Scripted {
@@ -303,6 +352,12 @@ async fn a_finished_flow_through_every_store_path_leaves_nothing_a_collection_re
                 json!({ "argv": ["/bin/sh", "-c", "seq 1 40000"] }),
             ),
             call("python.execute", json!({ "code": code })),
+            // An executable skill that fails, its traceback stored.
+            call(
+                "integrations.use",
+                json!({ "tool": "skill.failing_probe.broken" }),
+            ),
+            call("skill.failing_probe.broken", json!({})),
             call(
                 "memory.note",
                 json!({ "kind": "PRIVATE_NOTE", "content": "add is in src/lib.rs" }),
@@ -397,6 +452,20 @@ async fn a_finished_flow_through_every_store_path_leaves_nothing_a_collection_re
         assert!(completed(tool), "{tool} did not complete");
     }
     let has = |matches: &dyn Fn(&DomainEvent) -> bool| all.iter().any(|e| matches(&e.payload));
+    let skill_calls: Vec<_> = all
+        .iter()
+        .filter_map(|e| match &e.payload {
+            DomainEvent::ToolCallRequested(r) if r.tool_name == "skill.failing_probe.broken" => {
+                Some(r.operation_id)
+            }
+            _ => None,
+        })
+        .collect();
+    assert!(
+        has(&|p| matches!(p, DomainEvent::OperationFailed(f)
+            if skill_calls.contains(&f.operation_id) && f.error.contains("traceback"))),
+        "a skill's failure and its traceback"
+    );
     assert!(
         has(&|p| matches!(p, DomainEvent::AgentResultRecorded(_))),
         "a child's result"

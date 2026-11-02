@@ -330,6 +330,27 @@ pub(crate) fn refuse_if_referenced(
     Ok(())
 }
 
+/// Refuse, as [`refuse_if_referenced`], to delete an artifact that anything
+/// but its own attribution references: for one stored under an event whose
+/// record was never committed (`super::ArtifactStore::delete_unrecorded`).
+pub(crate) fn refuse_if_referenced_beside_attribution(
+    connection: &Connection,
+    artifact_id: ArtifactId,
+) -> StoreResult<()> {
+    let ids = std::iter::once(artifact_id.to_string()).collect();
+    if !super::walk::referenced_beside(connection, &ids, &[super::walk::Place::Attribution])?
+        .is_empty()
+    {
+        return Err(StoreError::InvalidTransition {
+            entity: ENTITY,
+            id: artifact_id.to_string(),
+            actual: "referenced".to_owned(),
+            target: "deleted; purge its content instead",
+        });
+    }
+    Ok(())
+}
+
 /// Read an artifact row inside an existing transaction.
 ///
 /// # Errors

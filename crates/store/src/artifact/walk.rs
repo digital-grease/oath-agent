@@ -334,6 +334,12 @@ pub const MENTIONS: &[(&str, &str, &str)] = &[
         "as selected_fragments",
     ),
     (
+        "operations",
+        "error",
+        "a failure's words, which may name what it stored, an executable skill's traceback, \
+         that the failure's event declares",
+    ),
+    (
         "working_memory",
         "source_ref",
         "the model's own words for what a note points at, never a reference the host holds",

@@ -1112,11 +1112,11 @@ impl LocalFilesystem {
     /// The workspace-relative path of `resolved`, a file a patch writes as
     /// [`WorkspaceRoot::resolve`] resolved it through the folder's links:
     /// the target its dispatch mark names. `None`, which counts the patch as a
-    /// writer of every file of the folder, when no one path names what it
-    /// writes: a file written `in_place` that has another hard link, whose
-    /// content every name of it shows, and one whose links cannot be read. A
-    /// patch never writes the root itself, which it cannot read or create as a
-    /// file.
+    /// writer of every file of every folder, since another hard link may be in
+    /// any, when no one path names what it writes: a file written `in_place`
+    /// that has another hard link, whose content every name of it shows, and
+    /// one whose links cannot be read. A patch never writes the root itself,
+    /// which it cannot read or create as a file.
     fn reached(&self, resolved: &Path, in_place: bool) -> Option<String> {
         use std::os::unix::fs::MetadataExt as _;
         if in_place && !std::fs::metadata(resolved).is_ok_and(|held| held.nlink() <= 1) {

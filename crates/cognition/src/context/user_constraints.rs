@@ -24,11 +24,15 @@
 //! words say where the constraints stand and that they grant nothing; then
 //! the terms, then the refusals, each one quoted line under a heading
 //! saying what it is, so a name an agent's call put inside a refusal's
-//! sentence reads as what was refused (a judgment).
+//! sentence reads as what was refused (a judgment). A heading follows each
+//! line's origin: a term `PERSON` gave at creation is under the terms; a
+//! refusal the host carried into a child's or a fork's contract,
+//! `PERSON_REFUSAL`, is under the refusals with the task's own, never shown as
+//! a term its person gave at creation.
 
 use oath_core::context::{ContextAuthority, ContextPriority, FragmentKind, SemanticRole};
 use oath_core::ids::TaskId;
-use oath_core::task::{ContractConstraint, TaskConstraint};
+use oath_core::task::{ConstraintOrigin, ContractConstraint, TaskConstraint};
 
 use super::fragment::FragmentSource;
 
@@ -56,23 +60,31 @@ pub fn source_ref(task_id: TaskId) -> String {
 
 /// The fragment of the person's constraints on task `task_id`: those of
 /// `terms`, its contract's, that are the person's, and those of `active`,
-/// its active recorded constraints, that are. `None` when none is.
+/// its active recorded constraints, that are. `None` when none is. Under
+/// the terms' heading, the contract's `PERSON` terms; under the refusals',
+/// its `PERSON_REFUSAL` terms, carried from another task, then the task's
+/// own refusals.
 #[must_use]
 pub fn fragment(
     task_id: TaskId,
     terms: &[ContractConstraint],
     active: &[TaskConstraint],
 ) -> Option<FragmentSource> {
-    let terms: Vec<&str> = terms
-        .iter()
-        .filter(|term| term.is_persons())
-        .map(|term| term.text.as_str())
+    let of = |origin: ConstraintOrigin| {
+        terms
+            .iter()
+            .filter(move |term| term.origin == Some(origin))
+            .map(|term| term.text.as_str())
+    };
+    let refusals: Vec<&str> = of(ConstraintOrigin::PersonRefusal)
+        .chain(
+            active
+                .iter()
+                .filter(|constraint| constraint.is_persons())
+                .map(|constraint| constraint.content.as_str()),
+        )
         .collect();
-    let refusals: Vec<&str> = active
-        .iter()
-        .filter(|constraint| constraint.is_persons())
-        .map(|constraint| constraint.content.as_str())
-        .collect();
+    let terms: Vec<&str> = of(ConstraintOrigin::Person).collect();
     if terms.is_empty() && refusals.is_empty() {
         return None;
     }
@@ -116,7 +128,7 @@ mod tests {
     use oath_core::authority::EvidenceAuthority;
     use oath_core::context::{Fidelity, Freshness};
     use oath_core::ids::{EventId, TaskConstraintId};
-    use oath_core::task::{ConstraintOrigin, TaskConstraintKind, TaskConstraintStatus};
+    use oath_core::task::{TaskConstraintKind, TaskConstraintStatus};
     use oath_core::time::Timestamp;
 
     fn recorded(task_id: TaskId, authority: EvidenceAuthority, content: &str) -> TaskConstraint {
@@ -136,7 +148,9 @@ mod tests {
     // The person's constraints are one fragment at their own standing, P2,
     // whole with no cheaper rendering, its role `USER_CONSTRAINT`, its
     // freshness a digest of its lines; terms first, then refusals, each quoted
-    // on one line; and nothing not the person's is in it.
+    // on one line, a refusal carried into its contract among the refusals and
+    // never shown as a term given at creation; and nothing not the person's is
+    // in it.
     #[test]
     fn the_persons_constraints_are_one_full_p2_fragment_at_their_own_standing() {
         let task = TaskId::generate();
@@ -173,7 +187,7 @@ mod tests {
         assert_eq!(
             after,
             format!(
-                "\n{TERMS_HEADING}\n  - \"stay in src\"\n  - \"no pushing\"\n{REFUSALS_HEADING}\n  \
+                "\n{TERMS_HEADING}\n  - \"stay in src\"\n{REFUSALS_HEADING}\n  - \"no pushing\"\n  \
                  - \"network.connect was refused\"\n"
             )
         );
@@ -187,6 +201,29 @@ mod tests {
         // Another line moves the digest.
         let more = fragment_of(task, &terms, &active[..1], "and another");
         assert_ne!(more.freshness, fragment.freshness);
+    }
+
+    // A refusal the host carried into a child's or a fork's contract, origin
+    // `PERSON_REFUSAL`, is shown among the person's refusals, under the heading
+    // that says not to pursue it by another route, never as a term they gave
+    // when the task was created.
+    #[test]
+    fn a_refusal_carried_into_a_contract_is_among_the_refusals_never_the_terms_given_at_creation() {
+        let task = TaskId::generate();
+        let terms = [ContractConstraint::new(
+            "filesystem.write on deploy/ was denied by the user",
+            ConstraintOrigin::PersonRefusal,
+        )];
+        let text = fragment(task, &terms, &[]).unwrap().renderings[0]
+            .text
+            .clone();
+        assert!(!text.contains(TERMS_HEADING), "{text}");
+        assert!(
+            text.ends_with(&format!(
+                "{REFUSALS_HEADING}\n  - \"filesystem.write on deploy/ was denied by the user\"\n"
+            )),
+            "{text}"
+        );
     }
 
     fn fragment_of(

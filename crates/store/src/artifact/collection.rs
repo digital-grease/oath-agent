@@ -38,10 +38,17 @@
 //! - an execution's output and traceback: its operation's outcome; a host
 //!   killed between storing them and the outcome's commit leaves them
 //!   unnamed (`execution.output_stored`), and the collection removes them;
-//! - a display's representations and listing: attributed to the
-//!   execution's start ([`super::references`]'s attribution), so referenced
-//!   while the session lives, and removed only by its deletion
-//!   (`kernel.display_stored`);
+//! - a display's representations: attributed to the execution's start
+//!   ([`super::references`]'s attribution), so referenced while the
+//!   session lives, and removed only by its deletion
+//!   (`kernel.display_stored`); those of a display whose record fails are
+//!   removed at once, beside that attribution alone
+//!   ([`super::ArtifactStore::delete_unrecorded`]);
+//! - a display listing, every display line when they do not fit: its
+//!   execution's outcome, as its output is, and unnamed, so removed, when a
+//!   host is killed before that outcome commits (`execution.output_stored`);
+//! - an executable skill's traceback, and a result too large to show: the
+//!   invocation's outcome, the traceback on its failure;
 //! - an MCP tool's result items and images, and a resource's items: the
 //!   operation's outcome (`mcp.result_stored`);
 //! - an MCP prompt's answer and its media: the person's message

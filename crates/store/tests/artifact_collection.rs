@@ -859,3 +859,78 @@ fn the_catalog_refuses_to_forget_what_the_walk_finds_referenced() {
             .any(|candidate| candidate.artifact_id == offered.id)
     );
 }
+
+// An artifact's attribution to the event it was stored under keeps it from the
+// collection and from an ordinary deletion, failing closed; the host that
+// stored it and saw its record fail removes it, beside that attribution alone:
+// not one attributed to another event or to none, and not one any other place
+// names.
+#[test]
+fn an_artifact_whose_record_failed_is_removed_beside_its_own_attribution_alone() {
+    let h = Harness::new();
+    let a = h.bootstrap();
+    let started = h
+        .writer
+        .commit(h.user_message(a.session_id, "run it"), Vec::new())
+        .unwrap();
+    let other = h
+        .writer
+        .commit(h.user_message(a.session_id, "and this"), Vec::new())
+        .unwrap();
+    let attributed = |bytes: &[u8]| {
+        h.artifacts
+            .put(
+                bytes,
+                PutRequest::new(ArtifactKind::Display, "image/png").created_by(started.id),
+            )
+            .unwrap()
+    };
+    let unrecorded = attributed(b"a display never recorded");
+    assert!(
+        h.artifacts.delete(unrecorded.id).is_err(),
+        "an ordinary deletion reads its attribution as a reference"
+    );
+    assert!(
+        h.artifacts
+            .delete_unrecorded(unrecorded.id, other.id)
+            .is_err(),
+        "not stored under that event"
+    );
+    let unattributed = put(&h, b"attributed to nothing");
+    assert!(
+        h.artifacts
+            .delete_unrecorded(unattributed.id, started.id)
+            .is_err()
+    );
+    h.artifacts
+        .delete_unrecorded(unrecorded.id, started.id)
+        .unwrap();
+    assert!(!h.artifacts.exists(unrecorded.id).unwrap_or(false));
+    assert!(matches!(
+        h.artifacts.get(unrecorded.id),
+        Err(oath_store::StoreError::NotFound { .. })
+    ));
+
+    // One an event names besides is kept.
+    let named = attributed(b"a display that was recorded");
+    h.writer
+        .commit(
+            {
+                let mut event = h.user_message(a.session_id, "see it");
+                event
+                    .artifact_refs
+                    .push(oath_core::artifact::ArtifactRef::new(
+                        named.id,
+                        oath_core::artifact::ArtifactRole::FullReport,
+                    ));
+                event
+            },
+            Vec::new(),
+        )
+        .unwrap();
+    assert!(h.artifacts.delete_unrecorded(named.id, started.id).is_err());
+    assert_eq!(
+        h.artifacts.get(named.id).unwrap(),
+        b"a display that was recorded"
+    );
+}

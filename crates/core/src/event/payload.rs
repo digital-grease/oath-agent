@@ -1339,12 +1339,12 @@ impl DispatchedFile {
     /// target, a mark written or a file no one path names, and otherwise when
     /// its target is `path`.
     ///
-    /// **Judgment**: the two are compared component by component without regard
-    /// to case, and a target component that is an 8.3 short name, such as
-    /// `AGENTS~1.MD`, is taken to be any name, since on a folder whose
-    /// filesystem folds case or keeps short names the target the capability
-    /// resolved is spelled as the patch named it, not as the file is listed.
-    /// Each widens what counts, so neither lets a write through.
+    /// **Judgment** (widened): the two are compared component by component as
+    /// [`names_may_coincide`] compares them, since on a folder whose filesystem
+    /// folds case, ignores a name's trailing dots or keeps short names the
+    /// target the capability resolved is spelled as the patch named it, not as
+    /// the file is listed. Each widens what counts, so none lets a write
+    /// through.
     #[must_use]
     pub fn may_have_written(&self, path: &str) -> bool {
         let Some(target) = &self.target else {
@@ -1353,10 +1353,35 @@ impl DispatchedFile {
         let target: Vec<&str> = target.split('/').filter(|c| !c.is_empty()).collect();
         let path: Vec<&str> = path.split('/').filter(|c| !c.is_empty()).collect();
         target.len() == path.len()
-            && target.iter().zip(&path).all(|(written, named)| {
-                written.to_lowercase() == named.to_lowercase() || may_be_short_name(written)
-            })
+            && target
+                .iter()
+                .zip(&path)
+                .all(|(written, named)| names_may_coincide(written, named))
     }
+}
+
+/// Whether `written` and `named`, one path component each, may name one
+/// entry of a folder on some filesystem a folder may sit on ('s judgment,
+/// widened), failing toward yes:
+///
+/// - equal once each is lowercased and stripped of trailing dots and
+///   spaces, which vfat and exfat ignore in a name;
+/// - either holds a character outside ASCII: a case-folding directory
+///   (ext4's or tmpfs's `+F`) compares names after Unicode normalization
+///   and full case folding, by which `ſ` is `s` though its lowercase is
+///   itself, and this host carries no table of either, so any such name
+///   may be any other;
+/// - `written` has the form of an 8.3 short name, such as `AGENTS~1.MD`,
+///   which stands for any name.
+///
+/// Every rule widens what counts as the same name; none narrows it.
+#[must_use]
+pub fn names_may_coincide(written: &str, named: &str) -> bool {
+    let fold = |name: &str| name.trim_end_matches(['.', ' ']).to_lowercase();
+    !written.is_ascii()
+        || !named.is_ascii()
+        || fold(written) == fold(named)
+        || may_be_short_name(written.trim_end_matches(['.', ' ']))
 }
 
 /// Whether `name`, one path component, has the form of an 8.3 short name:
@@ -5221,6 +5246,35 @@ mod tests {
         assert!(!file("~1.MD").may_have_written("AGENTS.md"));
         assert!(!file("AGENTS~.MD").may_have_written("AGENTS.md"));
         assert!(!file("AGENTS~1.LONG").may_have_written("AGENTS.md"));
+    }
+
+    // A target spelled as a case-folding or vfat folder takes it to be the file
+    // counts: Unicode case folding (`ſ` folds to `s`), a name's trailing dots
+    // or spaces, which vfat and exfat ignore, and any name outside ASCII, which
+    // this host cannot fold; a different name still does not.
+    #[test]
+    fn a_target_a_folding_or_vfat_folder_takes_to_be_the_file_still_counts() {
+        let file = |target: &str| DispatchedFile {
+            path: target.into(),
+            before: Some("blake3:aa".into()),
+            after: Some("blake3:bb".into()),
+            target: Some(target.into()),
+        };
+        for spelled in [
+            "AGENT\u{17f}.md",
+            "AGENTS.md.",
+            "AGENTS.md ",
+            "agents.MD. .",
+            "AGENTS~1.MD.",
+            "\u{c5}GENTS.md",
+        ] {
+            assert!(file(spelled).may_have_written("AGENTS.md"), "{spelled:?}");
+        }
+        assert!(file("docs./AGENTS.md").may_have_written("docs/AGENTS.md"));
+        assert!(file("docs/AGENTS.md").may_have_written("d\u{f6}cs/AGENTS.md"));
+        assert!(!file("notes.md.").may_have_written("AGENTS.md"));
+        assert!(!file("AGENTS.md.bak").may_have_written("AGENTS.md"));
+        assert!(!file("docs/AGENTS.md.").may_have_written("AGENTS.md"));
     }
 
     #[test]

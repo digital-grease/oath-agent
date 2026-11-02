@@ -4395,6 +4395,21 @@ impl TurnRunner<'_> {
             integration_id,
             integration: integration.to_owned(),
         });
+        // A sign-in counts from no later than the need was found, as the
+        // snapshot counts it, so one committed before this hold still wakes
+        // the call.
+        let since = {
+            use oath_store::EventStore as _;
+            let store = oath_store::SqliteEventStore::from_writer(self.writer);
+            let events = store
+                .read(&oath_store::EventQuery {
+                    session_id: Some(handle.session_id),
+                    task_id: Some(progress.task.id),
+                    ..oath_store::EventQuery::default()
+                })
+                .map_err(|e| StopReason::Host(e.into()))?;
+            crate::session::code_hold_since(&store, &events, &held).map_err(StopReason::Host)?
+        };
         // Held, and nothing of the call sent: a host that ends here leaves
         // the execution `UNKNOWN` and the call, never marked dispatched,
         // settled `CANCELLED` at the next start (row).
@@ -4409,6 +4424,7 @@ impl TurnRunner<'_> {
                 operation_id,
                 integration_id,
                 held_seq: held.global_seq,
+                since,
                 held_at: held.occurred_at,
             },
             &mut stop,

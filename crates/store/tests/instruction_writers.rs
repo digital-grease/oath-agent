@@ -404,3 +404,52 @@ fn a_target_is_compared_in_each_overlapping_folder_with_the_path_translated_into
     );
     assert_eq!(ledger.writer(other, "AGENTS.md"), None);
 }
+
+// A folder recorded under another spelling of the same directory, as a folder
+// that folds case takes it, reaches the reading folder's files, so its patch of
+// the file counts; a folder of another name does not.
+#[test]
+fn a_folder_recorded_under_another_spelling_of_the_same_directory_reaches_its_files() {
+    let ledger = Ledger::new();
+    let reading = ledger.folder("/mnt/usb/proj");
+    let spelled = ledger.folder("/mnt/usb/PROJ");
+    let other = ledger.folder("/mnt/usb/prog");
+    ledger.patched(other, vec![file("AGENTS.md", Some("AGENTS.md"))]);
+    assert_eq!(ledger.writer(reading, "AGENTS.md"), None);
+    ledger.patched(spelled, vec![file("AGENTS.md", Some("AGENTS.md"))]);
+    assert_eq!(
+        ledger.writer(reading, "AGENTS.md"),
+        Some(InstructionWriter::FileTool)
+    );
+}
+
+// A patch that wrote in place to a file with another hard link names no target,
+// and a hard link may lead out of its folder, so it counts as a writer of every
+// folder's files, a sibling's or a nested folder's that does not hold the
+// file's path among them; one in such a folder that names its target does not.
+#[test]
+fn a_write_in_place_through_a_hard_link_counts_in_every_folder_not_only_its_own() {
+    let ledger = Ledger::new();
+    let reading = ledger.folder("/home/user/repo");
+    let nested = ledger.folder("/home/user/repo/sub");
+    let sibling = ledger.folder("/home/user/elsewhere");
+    ledger.patched(nested, vec![file("notes.md", Some("notes.md"))]);
+    ledger.patched(sibling, vec![file("notes.md", Some("notes.md"))]);
+    assert_eq!(ledger.writer(reading, "AGENTS.md"), None);
+    ledger.patched(nested, vec![file("notes.md", None)]);
+    assert_eq!(
+        ledger.writer(reading, "AGENTS.md"),
+        Some(InstructionWriter::FileTool),
+        "a nested folder's write through a hard link"
+    );
+
+    let ledger = Ledger::new();
+    let reading = ledger.folder("/home/user/repo");
+    let sibling = ledger.folder("/home/user/elsewhere");
+    ledger.patched(sibling, vec![file("notes.md", None)]);
+    assert_eq!(
+        ledger.writer(reading, "AGENTS.md"),
+        Some(InstructionWriter::FileTool),
+        "a sibling folder's write through a hard link"
+    );
+}

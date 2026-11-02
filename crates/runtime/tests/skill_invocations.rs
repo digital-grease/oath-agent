@@ -643,6 +643,61 @@ async fn an_invocation_is_checked_both_ways_and_its_failure_typed() {
     assert!(!ok, "{said}");
 }
 
+// A failed invocation's traceback, stored and named to the model and the
+// person, is declared on its operation's failure, so the reference walk reads
+// it and a host's start past the collection's grace keeps it, record and bytes;
+// an artifact the host stores and names in a finished flow is never one the
+// collection removes.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_skills_traceback_is_named_by_its_failure_and_kept_by_the_collection() {
+    let lab = Lab::new();
+    let mut turns = Vec::new();
+    turns.extend(select_and_call("skill.release_audit.broken", json!({})));
+    turns.push(text("done"));
+    let session_id = lab.run(&turns, CALLER).await;
+    let (ok, said) = lab
+        .observed(session_id, "skill.release_audit.broken")
+        .pop()
+        .unwrap();
+    assert!(!ok, "{said}");
+    let traceback: oath_core::ids::ArtifactId = said
+        .split("stored as artifact ")
+        .nth(1)
+        .expect("the traceback is named")
+        .trim()
+        .parse()
+        .unwrap();
+    let failed = lab
+        .events(session_id)
+        .into_iter()
+        .find(|e| matches!(e.payload, DomainEvent::OperationFailed(_)))
+        .expect("the invocation failed");
+    assert!(
+        failed
+            .artifact_refs
+            .iter()
+            .any(|r| r.artifact_id == traceback),
+        "the failure declares its traceback: {:?}",
+        failed.artifact_refs
+    );
+    assert!(
+        oath_store::artifact::is_referenced(&lab.db.reader().unwrap(), traceback).unwrap(),
+        "the walk reads it"
+    );
+
+    let later = oath_core::time::Clock::now(lab.clock.as_ref())
+        .saturating_add(oath_store::artifact::collection::GRACE * 30);
+    oath_store::artifact::collection::collect(
+        &lab.writer,
+        &lab.root.join("artifacts"),
+        later,
+        &oath_store::DeferredCause::none(),
+    )
+    .unwrap();
+    let kept = String::from_utf8(lab.artifacts.get(traceback).unwrap()).unwrap();
+    assert!(kept.contains("RuntimeError"), "{kept}");
+}
+
 fn python(code: &str) -> Value {
     call("python.execute", json!({ "code": code }))
 }

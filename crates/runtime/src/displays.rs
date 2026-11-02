@@ -100,7 +100,7 @@ pub(crate) fn record(
                 artifact_id: artifact.id,
             }),
             Err(error) => {
-                forget(recorder.artifacts.as_ref(), &stored);
+                forget(recorder.artifacts.as_ref(), caused_by, &stored);
                 return Ok(Err(format!(
                     "its {} could not be stored ({error})",
                     representation.media_type.as_str()
@@ -135,18 +135,21 @@ pub(crate) fn record(
     match committed {
         Ok(_) => Ok(Ok(stored)),
         Err(error) => {
-            forget(recorder.artifacts.as_ref(), &stored);
+            forget(recorder.artifacts.as_ref(), caused_by, &stored);
             Err(error.into())
         }
     }
 }
 
 /// Delete the artifacts of a display not recorded: nothing references
-/// them yet. One that cannot be deleted is left for the store's own
-/// collection of what nothing references.
-fn forget(artifacts: &dyn ArtifactStore, stored: &[DisplayRepresentation]) {
+/// them but their own attribution to `caused_by`, which the collection
+/// reads as a reference, failing closed, and a deletion of their session
+/// would find; so they go here, beside that attribution alone
+/// (`ArtifactStore::delete_unrecorded`). One that cannot be deleted is left,
+/// kept by its attribution until its session is deleted.
+fn forget(artifacts: &dyn ArtifactStore, caused_by: EventId, stored: &[DisplayRepresentation]) {
     for representation in stored {
-        if let Err(error) = artifacts.delete(representation.artifact_id) {
+        if let Err(error) = artifacts.delete_unrecorded(representation.artifact_id, caused_by) {
             tracing::warn!(%error, artifact = %representation.artifact_id, "a display's artifact was left");
         }
     }
@@ -356,6 +359,85 @@ mod tests {
             ],
             text: Some(text.to_owned()),
         }
+    }
+
+    // The representations of a display whose record failed are removed at once,
+    // record and bytes, though their attribution to the execution's start keeps
+    // them from the collection; nothing else names them.
+    #[test]
+    fn a_display_not_recorded_is_removed_whole_beside_its_attribution() {
+        let dir = tempfile::tempdir().unwrap();
+        let clock = Arc::new(oath_core::time::FixedClock::new(
+            oath_core::time::Timestamp::UNIX_EPOCH,
+            1,
+        ));
+        let db = Arc::new(
+            oath_store::Database::open(oath_store::DatabaseConfig::new(
+                dir.path().join("state.db"),
+            ))
+            .unwrap(),
+        );
+        let writer = EventWriter::new(Arc::clone(&db), clock.clone(), 4);
+        let artifacts: Arc<dyn ArtifactStore> = Arc::new(
+            oath_store::artifact::LocalCasArtifactStore::open(
+                dir.path().join("a"),
+                Arc::clone(&db),
+                clock.clone(),
+            )
+            .unwrap(),
+        );
+        let integration = oath_core::ids::ExtensionId::generate();
+        let started = writer
+            .commit(
+                NewEvent::builder(
+                    StreamRef::extension(integration),
+                    oath_core::time::Timestamp::UNIX_EPOCH,
+                    DomainEvent::IntegrationSignedIn(oath_core::event::IntegrationSignedIn {
+                        extension_id: integration,
+                        issuer: "https://auth.example.com".to_owned(),
+                        scopes: Vec::new(),
+                        expires_at: None,
+                        signed_in_by: oath_core::principal::LOCAL_USER,
+                    }),
+                )
+                .build(),
+                Vec::new(),
+            )
+            .unwrap();
+        let stored: Vec<DisplayRepresentation> = [
+            (DisplayMediaType::ImagePng, &b"png"[..]),
+            (DisplayMediaType::TextPlain, &b"<Figure>"[..]),
+        ]
+        .into_iter()
+        .map(|(media_type, bytes)| {
+            let artifact = artifacts
+                .put(
+                    bytes,
+                    PutRequest::new(ArtifactKind::Display, media_type.as_str())
+                        .created_by(started.id),
+                )
+                .unwrap();
+            DisplayRepresentation {
+                media_type,
+                size: artifact.size,
+                artifact_id: artifact.id,
+            }
+        })
+        .collect();
+        forget(artifacts.as_ref(), started.id, &stored);
+        for representation in &stored {
+            assert!(
+                artifacts.get(representation.artifact_id).is_err(),
+                "{:?} was left",
+                representation.media_type
+            );
+        }
+        let left: i64 = db
+            .reader()
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM artifacts", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(left, 0);
     }
 
     // The model reads a line per display, naming each representation's media

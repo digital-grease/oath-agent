@@ -45,6 +45,7 @@ pub use payload::{
     CapabilityGrantExpired, CapabilityGrantHeld, CapabilityGrantInvalidated,
     CapabilityGrantReleased, DispatchedFile, OperationCancelled, OperationDispatched,
     OperationResolved, OperationUnknown, RecoveryCompleted, RecoveryCounts, RecoveryStarted,
+    names_may_coincide,
 };
 pub use payload::{
     CredentialBindingRecorded, CredentialBindingRevoked, DeploymentHealthChanged, DisableCause,

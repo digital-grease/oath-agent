@@ -1835,9 +1835,13 @@ impl ToolCatalog {
             request,
         } = prepared;
         let recovery_strategy = self.recovery_of(&call.name, &call.arguments);
+        // What the invocation stored and its failure names, its traceback:
+        // declared on the failed operation's outcome, never in its words
+        // alone.
+        let mut stored = Vec::new();
         let ran = match (request, &self.extensions) {
             (PreparedRequest::Skill(skill), Some((_, host))) => {
-                host.invoke_skill(&authorization, *skill, calls, cancel)
+                host.invoke_skill(&authorization, *skill, calls, cancel, &mut stored)
                     .await
             }
             _ => Err(CapabilityError::UnsupportedOperation {
@@ -1868,7 +1872,11 @@ impl ToolCatalog {
                     taints: success.taints,
                 }
             }
-            Err(error) => failure(operation_id, &call, &error),
+            Err(error) => {
+                let mut outcome = failure(operation_id, &call, &error);
+                outcome.artifacts = stored;
+                outcome
+            }
         };
         outcome.recovery_strategy = recovery_strategy;
         outcome

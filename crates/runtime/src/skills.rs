@@ -397,13 +397,17 @@ impl ExtensionHost {
     /// # Errors
     ///
     /// Returns [`CapabilityError`] naming the failure, typed, with a traceback
-    /// stored as an artifact and named, never shown.
+    /// stored as an artifact, never shown, and pushed onto `kept` whatever the
+    /// failure, so the failed operation's outcome declares it and the
+    /// collection keeps it while its event does: named in the error's words
+    /// alone, it was referenced by nothing.
     pub async fn invoke_skill(
         &self,
         authorization: &Authorization,
         call: SkillCall,
         calls: &mut dyn SkillCalls,
         cancel: Option<tokio::sync::watch::Receiver<bool>>,
+        kept: &mut Vec<oath_core::ids::ArtifactId>,
     ) -> CapabilityResult<ToolResult> {
         require_skill_invoke(authorization)?;
         let context = *authorization.context();
@@ -468,6 +472,7 @@ impl ExtensionHost {
             calls,
             cancel,
             elevated,
+            kept,
         ))
         .await;
         self.revoke_intersection(&context, &intersection);
@@ -486,6 +491,7 @@ impl ExtensionHost {
         calls: &mut dyn SkillCalls,
         cancel: Option<tokio::sync::watch::Receiver<bool>>,
         elevated: oath_execution::supervisor::Elevated,
+        kept: &mut Vec<oath_core::ids::ArtifactId>,
     ) -> CapabilityResult<ToolResult> {
         let access = intersection.access();
         // What it returns or says in failing is scrubbed of what it holds,
@@ -571,11 +577,12 @@ impl ExtensionHost {
         })?;
         let writable = access == WorkspaceAccess::ReadWrite;
         let invoked = scrubbed(&scrubber, invoked);
-        self.judge(launcher, context, call, invoked, gate.denied)
+        self.judge(launcher, context, call, invoked, gate.denied, kept)
             .map_err(|error| if writable { ambiguous(error) } else { error })
     }
 
-    /// What an invocation's outcome means for its operation.
+    /// What an invocation's outcome means for its operation; a failure's
+    /// traceback, stored, is pushed onto `kept`.
     fn judge(
         &self,
         launcher: &SkillLauncher,
@@ -583,6 +590,7 @@ impl ExtensionHost {
         call: &SkillCall,
         invoked: oath_execution::python::skill::Invoked,
         denied: bool,
+        kept: &mut Vec<oath_core::ids::ArtifactId>,
     ) -> CapabilityResult<ToolResult> {
         let identity = &call.installed.skill.identity;
         let label = format!("{} {}", identity.qualified(), identity.digest);
@@ -613,6 +621,7 @@ impl ExtensionHost {
                     )?)
                     .map(|a| a.id)
                 };
+                kept.extend(traceback);
                 let refused = failure.kind == FailureKind::Runtime
                     && denied
                     && matches!(

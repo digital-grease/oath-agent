@@ -1674,6 +1674,142 @@ async fn a_call_from_code_refused_by_a_second_401_is_held_again_and_sent_once_af
     rt.shutdown().await;
 }
 
+// A sign-in counts for a call from code from no later than its need was found.
+// The person signs in while the call's request is in flight, and its server
+// refuses that request's token; the call held in its place, after that sign-in
+// committed, is woken by it and sent once more, with no second sign-in.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sign_in_while_a_call_from_code_was_in_flight_wakes_the_call_held_in_its_place() {
+    let lab = Lab::new(&["tracker"]).await;
+    let fake = Arc::clone(lab.fake("tracker"));
+    let rt = lab.runtime_with_python(&from_code(CALLS, None), true);
+    let session_id = allowed_for_the_session(&lab, &rt, true).await;
+    let gate = Arc::new(oath_inference::oauth::testing::CallGate::default());
+    fake.set(|k| {
+        k.always_unauthorized = true;
+        k.call_gate = Some(Arc::clone(&gate));
+    });
+    let before = tool_calls(&lab);
+    let arrives = |what: &'static str| {
+        let gate = Arc::clone(&gate);
+        async move {
+            tokio::time::timeout(std::time::Duration::from_secs(180), gate.arrived.notified())
+                .await
+                .unwrap_or_else(|_| panic!("{what} did not arrive"));
+        }
+    };
+    let drive = rt.prompt(session_id, "check issue 7 from code", Cancellation::new());
+    let person = async {
+        // Refused, and renewed once; the person signs in while the second
+        // request is in flight, and it is refused too.
+        arrives("the call").await;
+        gate.release.notify_one();
+        arrives("the call renewed").await;
+        lab.sign_in("tracker").await;
+        gate.release.notify_one();
+        // Held in its place after that sign-in, it is woken by it.
+        arrives("the call held in its place, woken by the sign-in already made").await;
+        fake.set(|k| k.always_unauthorized = false);
+        gate.release.notify_one();
+    };
+    let (outcome, ()) = within(async { tokio::join!(drive, person) }).await;
+    assert_eq!(outcome.unwrap().outcome, LoopOutcome::TurnComplete);
+    let [refused, again] = code_calls(&lab, session_id)[..] else {
+        panic!("the refused call and the one held in its place");
+    };
+    assert_eq!(status_of(&lab, refused), OperationStatus::Failed);
+    assert_eq!(status_of(&lab, again), OperationStatus::Completed);
+    let signed_in = lab
+        .events()
+        .iter()
+        .filter(|e| matches!(e.payload, DomainEvent::IntegrationSignedIn(_)))
+        .count();
+    assert_eq!(
+        signed_in, 2,
+        "the session's first sign-in and the one in flight"
+    );
+    assert_eq!(
+        tool_calls(&lab),
+        before + 3,
+        "the one held in its place sent once"
+    );
+    let said = executed(&lab, session_id);
+    assert!(said.contains("got=issue 7 is open"), "{said}");
+    rt.shutdown().await;
+}
+
+// A turn that waited on one integration's sign-in and was resumed keeps that
+// `turn.waiting` as its last; a call its execution's code then holds for
+// another integration's sign-in is listed once, as code's, never also as the
+// model's held call of the old wait.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_call_from_code_held_in_a_turn_resumed_after_a_sign_in_is_listed_once_as_codes() {
+    let lab = Lab::new(&["tracker", "vault"]).await;
+    let vault_tool = "mcp.vault.get_issue";
+    let code = CALLS.replace(TOOL, vault_tool);
+    let rt = lab.runtime_with_python(
+        &[
+            // First, each tool used once and allowed for the session.
+            call("integrations.search_tools", json!({"query": "issue"})),
+            call("integrations.use", json!({"tool": TOOL})),
+            call("integrations.use", json!({"tool": vault_tool})),
+            call(TOOL, json!({"id": 1})),
+            call(vault_tool, json!({"id": 2})),
+            text("warm"),
+            // Then the model's call waits on the tracker's sign-in, and once
+            // resumed its code calls the vault, whose person is signed out.
+            call(TOOL, json!({"id": 7})),
+            call("python.execute", json!({"code": code})),
+            text("done"),
+        ],
+        true,
+    );
+    lab.sign_in("tracker").await;
+    lab.sign_in("vault").await;
+    let session_id = rt.create_session("issues").await.unwrap();
+    let first = rt
+        .prompt(session_id, "look around", Cancellation::new())
+        .await
+        .unwrap();
+    let first = answered_for_the_session(&lab, &rt, session_id, first).await;
+    assert_eq!(first.outcome, LoopOutcome::TurnComplete, "{first:?}");
+    for name in ["tracker", "vault"] {
+        lab.host()
+            .sign_out_integration(name, LOCAL_USER)
+            .await
+            .unwrap();
+    }
+    let waited = rt
+        .prompt(session_id, "check issue 7", Cancellation::new())
+        .await
+        .unwrap();
+    let tracker = lab.extension_id("tracker");
+    let vault = lab.extension_id("vault");
+    assert_eq!(waited.waiting_on_sign_in, Some(tracker), "{waited:?}");
+    lab.sign_in("tracker").await;
+
+    let drive = rt.resume(session_id, Cancellation::new());
+    let person = async {
+        let held = held_from_code(&rt, session_id).await;
+        assert_eq!(
+            (held.integration_id, held.tool.as_str()),
+            (vault, vault_tool)
+        );
+        assert!(held.from_code);
+        let turn = session::get_turn(&lab.db.reader().unwrap(), held.turn_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(turn.status, TurnStatus::Running, "the resumed turn runs");
+        lab.sign_in("vault").await;
+    };
+    let (outcome, ()) = within(async { tokio::join!(drive, person) }).await;
+    assert_eq!(outcome.unwrap().outcome, LoopOutcome::TurnComplete);
+    let said = executed(&lab, session_id);
+    assert!(said.contains("got="), "{said}");
+    assert!(rt.pending_sign_ins(session_id).unwrap().is_empty());
+    rt.shutdown().await;
+}
+
 // The model's call held for a sign-in is recorded as it is held,
 // `integration.sign_in.requested` naming it, not from code, its turn and agent,
 // before its turn's wait; and a person's decline commits

@@ -137,20 +137,141 @@ pub(crate) struct CodeHeldCall {
     pub(crate) requested_at: Timestamp,
 }
 
+/// From where an `integration.signed_in` counts for `hold`, a call from
+/// code held for a sign-in, read from `events` and the integration's stream:
+/// what the execution's wait ([`crate::waits::sign_in`]) and the snapshot
+/// ([`code_held_calls`]) both count from, so the two agree.
+///
+/// The need is found before the hold commits, as the call is prepared or
+/// from its server's answer to the call's own request, so a sign-in that
+/// commits in between would otherwise be before the hold and never wake
+/// it, found for the model's call ([`wait_of`]). So a sign-in counts:
+///
+/// - for the call's first hold, from its request;
+/// - for its operation held again, from the sign-in that woke the last
+///   hold, which was spent on it, so one sign-in never wakes a call twice;
+/// - for a new operation held in place of one its server refused (a second
+///   `401` or a `403` asking more scope, its request caused by that
+///   operation's failure), from where that operation's own sending could
+///   have begun: the sign-in that woke its last hold, or else what its
+///   request counts from. A sign-in while the refused request was in
+///   flight wakes the call.
+///
+/// A sign-in in that window that did not answer the need wakes the call
+/// once, and it is prepared and held again, as `wait_of` accepts for a
+/// turn. With no request in `events`, the hold itself.
+pub(crate) fn code_hold_since(
+    store: &SqliteEventStore,
+    events: &[EventEnvelope],
+    hold: &EventEnvelope,
+) -> RuntimeResult<GlobalSeq> {
+    let DomainEvent::IntegrationSignInRequested(held) = &hold.payload else {
+        return Ok(hold.global_seq);
+    };
+    match last_code_hold(events, held.operation_id, hold.global_seq) {
+        Some(previous) => woken_at(store, events, previous),
+        None => request_since(store, events, held.operation_id, hold.global_seq),
+    }
+}
+
+/// `operation_id`'s last hold from code before `before`.
+fn last_code_hold(
+    events: &[EventEnvelope],
+    operation_id: OperationId,
+    before: GlobalSeq,
+) -> Option<&EventEnvelope> {
+    events
+        .iter()
+        .rev()
+        .filter(|event| event.global_seq < before)
+        .find(|event| {
+            matches!(&event.payload, DomainEvent::IntegrationSignInRequested(held)
+                if held.from_code && held.operation_id == operation_id)
+        })
+}
+
+/// The sign-in that woke `hold`: the first of its integration since it
+/// counted from; the hold itself if none did.
+fn woken_at(
+    store: &SqliteEventStore,
+    events: &[EventEnvelope],
+    hold: &EventEnvelope,
+) -> RuntimeResult<GlobalSeq> {
+    let DomainEvent::IntegrationSignInRequested(held) = &hold.payload else {
+        return Ok(hold.global_seq);
+    };
+    let since = code_hold_since(store, events, hold)?;
+    Ok(first_sign_in(store, held.integration_id, since)?.unwrap_or(hold.global_seq))
+}
+
+/// Where a sign-in counts from for `operation_id`'s first hold: its
+/// request, or, for an operation requested in place of one its server
+/// refused, that one's.
+fn request_since(
+    store: &SqliteEventStore,
+    events: &[EventEnvelope],
+    operation_id: OperationId,
+    fallback: GlobalSeq,
+) -> RuntimeResult<GlobalSeq> {
+    let Some(request) = events.iter().find(|event| {
+        matches!(&event.payload, DomainEvent::ToolCallRequested(requested)
+            if requested.operation_id == operation_id)
+    }) else {
+        return Ok(fallback);
+    };
+    let refused = request
+        .causation_id
+        .and_then(|cause| events.iter().find(|event| event.id == cause))
+        .and_then(|cause| match &cause.payload {
+            DomainEvent::OperationFailed(failed) if failed.operation_id != operation_id => {
+                Some((cause.global_seq, failed.operation_id))
+            }
+            _ => None,
+        });
+    match refused {
+        None => Ok(request.global_seq),
+        Some((failed_at, refused)) => match last_code_hold(events, refused, failed_at) {
+            Some(previous) => woken_at(store, events, previous),
+            None => request_since(store, events, refused, request.global_seq),
+        },
+    }
+}
+
+/// The first `integration.signed_in` of `integration_id` after `after`.
+fn first_sign_in(
+    store: &SqliteEventStore,
+    integration_id: ExtensionId,
+    after: GlobalSeq,
+) -> RuntimeResult<Option<GlobalSeq>> {
+    use oath_store::EventStore as _;
+    Ok(store
+        .read(&oath_store::EventQuery {
+            stream: Some(StreamRef::extension(integration_id)),
+            after_global_seq: Some(after),
+            event_type: Some(
+                EventType::new("integration.signed_in")
+                    .expect("a built-in event type name is valid"),
+            ),
+            limit: Some(1),
+            ..oath_store::EventQuery::default()
+        })?
+        .first()
+        .map(|event| event.global_seq))
+}
+
 /// The calls `turn`'s execution holds for a sign-in, read from `events`: for a
 /// `RUNNING` turn, each call whose latest `integration.sign_in.requested` names
 /// it `from_code` and whose operation is still `REQUESTED`, unless a decline
-/// has named it or its integration has been signed in to since that hold,
-/// either of which its execution is about to act on. None for a turn not
-/// running: an execution's wait never outlives its turn's running, and recovery
-/// ends a call a stopped host's execution held.
+/// has named it since that hold or its integration has been signed in to since
+/// [`code_hold_since`], either of which its execution is about to act on. None
+/// for a turn not running: an execution's wait never outlives its turn's
+/// running, and recovery ends a call a stopped host's execution held.
 pub(crate) fn code_held_calls(
     db: &Database,
     store: &SqliteEventStore,
     turn: &Turn,
     events: &[EventEnvelope],
 ) -> RuntimeResult<Vec<CodeHeldCall>> {
-    use oath_store::EventStore as _;
     if turn.status != TurnStatus::Running {
         return Ok(Vec::new());
     }
@@ -186,19 +307,8 @@ pub(crate) fn code_held_calls(
         if !still_requested || declined {
             continue;
         }
-        let signed_in = !store
-            .read(&oath_store::EventQuery {
-                stream: Some(StreamRef::extension(held.integration_id)),
-                after_global_seq: Some(event.global_seq),
-                event_type: Some(
-                    EventType::new("integration.signed_in")
-                        .expect("a built-in event type name is valid"),
-                ),
-                limit: Some(1),
-                ..oath_store::EventQuery::default()
-            })?
-            .is_empty();
-        if signed_in {
+        let since = code_hold_since(store, events, event)?;
+        if first_sign_in(store, held.integration_id, since)?.is_some() {
             continue;
         }
         let requested_at = events
@@ -235,12 +345,18 @@ type EventsOf<'a> = &'a dyn Fn(&Turn) -> RuntimeResult<Vec<EventEnvelope>>;
 /// or whose question was never answered, was never authorized, so it was
 /// never held for a sign-in, and its own answer decides it. Each is the
 /// integration its tool is of; one whose tool no longer resolves is counted as
-/// the wait's, so it is never stranded. None when the turn waits on no sign-in.
+/// the wait's, so it is never stranded. None when the turn waits on no sign-in,
+/// and none when it is not waiting at all: a turn resumed after a sign-in keeps
+/// its last `turn.waiting`, and a call its execution's code holds since is
+/// [`code_held_calls`]' alone, never also the model's.
 pub(crate) fn held_calls(
     db: &Database,
     turn: &Turn,
     events: &[EventEnvelope],
 ) -> RuntimeResult<Vec<HeldSignInCall>> {
+    if turn.status != TurnStatus::Waiting {
+        return Ok(Vec::new());
+    }
     let Some(waiting) = last_wait(turn, events) else {
         return Ok(Vec::new());
     };
@@ -630,6 +746,8 @@ fn held_in_session(
             held.last = Some(event.id);
         }
         if turn.status == TurnStatus::Waiting {
+            // A waiting turn's own calls alone ([`held_calls`] reads none of
+            // a running turn's).
             for call in held_calls(db, &turn, &events)? {
                 if call.integration_id == integration_id {
                     held.from_turns.push((turn.clone(), call));
@@ -883,4 +1001,295 @@ fn last_wait<'a>(
         DomainEvent::TurnWaiting(waiting) if waiting.turn_id == turn.id => Some(waiting),
         _ => None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use oath_core::event::{
+        IntegrationSignInRequested, IntegrationSignedIn, OperationFailed, ToolCallRequested,
+    };
+    use oath_core::ids::{IdSource, SeededIds};
+    use oath_core::operation::{Operation, RecoveryStrategy};
+    use oath_core::time::FixedClock;
+    use std::sync::Arc;
+
+    const TOOL: &str = "mcp.tracker.get_issue";
+
+    /// A store, its writer and the identities of one turn's call from code
+    /// to one integration: what [`code_hold_since`] and [`code_held_calls`]
+    /// read.
+    struct Ledger {
+        _dir: tempfile::TempDir,
+        db: Arc<Database>,
+        writer: EventWriter,
+        clock: Arc<FixedClock>,
+        ids: SeededIds,
+        turn_id: TurnId,
+        integration_id: ExtensionId,
+    }
+
+    impl Ledger {
+        fn new() -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let db = Arc::new(
+                Database::open(oath_store::DatabaseConfig::new(dir.path().join("state.db")))
+                    .unwrap(),
+            );
+            let clock = Arc::new(FixedClock::new(Timestamp::UNIX_EPOCH, 1_000_000));
+            let writer = EventWriter::new(Arc::clone(&db), clock.clone(), 16);
+            let ids = SeededIds::new(40);
+            let turn_id = (&ids as &dyn IdSource).next();
+            let integration_id = (&ids as &dyn IdSource).next();
+            // The person whose operations these are, recorded beside another
+            // integration's sign-in, which never counts for this one.
+            let other: ExtensionId = (&ids as &dyn IdSource).next();
+            writer
+                .commit(
+                    NewEvent::builder(
+                        StreamRef::extension(other),
+                        clock.now(),
+                        DomainEvent::IntegrationSignedIn(IntegrationSignedIn {
+                            extension_id: other,
+                            issuer: "https://auth.example.com".to_owned(),
+                            scopes: Vec::new(),
+                            expires_at: None,
+                            signed_in_by: oath_core::principal::LOCAL_USER,
+                        }),
+                    )
+                    .build(),
+                    vec![StateMutation::InsertPrincipal(Box::new(
+                        oath_core::principal::Principal {
+                            id: oath_core::principal::LOCAL_USER,
+                            kind: oath_core::principal::PrincipalKind::User,
+                            display_name: None,
+                            tenant_scope: None,
+                            status: oath_core::principal::PrincipalStatus::Active,
+                            created_at: clock.now(),
+                        },
+                    ))],
+                )
+                .unwrap();
+            Self {
+                _dir: dir,
+                db,
+                writer,
+                clock,
+                ids,
+                turn_id,
+                integration_id,
+            }
+        }
+
+        fn next<T: oath_core::ids::TypedId>(&self) -> T {
+            (&self.ids as &dyn IdSource).next()
+        }
+
+        fn store(&self) -> SqliteEventStore {
+            SqliteEventStore::from_writer(&self.writer)
+        }
+
+        fn commit(
+            &self,
+            stream: StreamRef,
+            payload: DomainEvent,
+            caused_by: Option<EventId>,
+            mutations: Vec<StateMutation>,
+        ) -> EventEnvelope {
+            let mut builder = NewEvent::builder(stream, self.clock.now(), payload);
+            if let Some(cause) = caused_by {
+                builder = builder.caused_by(cause);
+            }
+            self.writer.commit(builder.build(), mutations).unwrap()
+        }
+
+        /// The call's request of `operation_id`, its operation `REQUESTED`.
+        fn requested(
+            &self,
+            operation_id: OperationId,
+            caused_by: Option<EventId>,
+        ) -> EventEnvelope {
+            self.commit(
+                StreamRef::turn(self.turn_id),
+                DomainEvent::ToolCallRequested(ToolCallRequested {
+                    operation_id,
+                    tool_name: TOOL.to_owned(),
+                    arguments: oath_core::event::ContentRef::inline("{}").unwrap(),
+                }),
+                caused_by,
+                vec![StateMutation::InsertOperation(Box::new(Operation {
+                    id: operation_id,
+                    kind: TOOL.to_owned(),
+                    principal_id: oath_core::principal::LOCAL_USER,
+                    agent_id: None,
+                    task_id: None,
+                    status: OperationStatus::Requested,
+                    idempotency_key: None,
+                    recovery_strategy: RecoveryStrategy::QueryThenReconcile,
+                    input_ref: None,
+                    output_ref: None,
+                    requested_at: self.clock.now(),
+                    started_at: None,
+                    finished_at: None,
+                    error: None,
+                    dispatched_at: None,
+                    resolution: None,
+                    resolved_by: None,
+                    resolved_at: None,
+                }))],
+            )
+        }
+
+        fn signed_in(&self) -> EventEnvelope {
+            self.commit(
+                StreamRef::extension(self.integration_id),
+                DomainEvent::IntegrationSignedIn(IntegrationSignedIn {
+                    extension_id: self.integration_id,
+                    issuer: "https://auth.example.com".to_owned(),
+                    scopes: Vec::new(),
+                    expires_at: None,
+                    signed_in_by: oath_core::principal::LOCAL_USER,
+                }),
+                None,
+                Vec::new(),
+            )
+        }
+
+        fn held(&self, operation_id: OperationId) -> EventEnvelope {
+            self.commit(
+                StreamRef::turn(self.turn_id),
+                DomainEvent::IntegrationSignInRequested(IntegrationSignInRequested {
+                    integration_id: self.integration_id,
+                    operation_id,
+                    turn_id: self.turn_id,
+                    agent_id: self.next(),
+                    tool: TOOL.to_owned(),
+                    from_code: true,
+                }),
+                None,
+                Vec::new(),
+            )
+        }
+
+        fn failed(&self, operation_id: OperationId) -> EventEnvelope {
+            self.commit(
+                StreamRef::operation(operation_id),
+                DomainEvent::OperationFailed(OperationFailed {
+                    operation_id,
+                    status: OperationStatus::Failed,
+                    error: "refused".to_owned(),
+                }),
+                None,
+                vec![StateMutation::SetOperationStatus {
+                    operation_id,
+                    status: OperationStatus::Failed,
+                    error: Some("refused".to_owned()),
+                }],
+            )
+        }
+
+        fn events(&self) -> Vec<EventEnvelope> {
+            use oath_store::EventStore as _;
+            self.store()
+                .read(&oath_store::EventQuery::default())
+                .unwrap()
+        }
+
+        fn since(&self, hold: &EventEnvelope) -> GlobalSeq {
+            code_hold_since(&self.store(), &self.events(), hold).unwrap()
+        }
+
+        fn running_turn(&self) -> Turn {
+            Turn {
+                id: self.turn_id,
+                session_id: self.next(),
+                task_id: None,
+                root_agent_id: self.next(),
+                agent_id: None,
+                status: TurnStatus::Running,
+                started_at: Timestamp::UNIX_EPOCH,
+                completed_at: None,
+                trigger_event_id: self.next(),
+            }
+        }
+
+        fn listed(&self) -> Vec<OperationId> {
+            code_held_calls(
+                &self.db,
+                &self.store(),
+                &self.running_turn(),
+                &self.events(),
+            )
+            .unwrap()
+            .into_iter()
+            .map(|call| call.operation_id)
+            .collect()
+        }
+    }
+
+    // A sign-in counts for a call from code from its request at its first hold,
+    // so one committed between finding the need and the hold wakes it; from the
+    // sign-in that woke it, when it is held again, so one sign-in never wakes
+    // it twice; and, for an operation held in place of one its server refused,
+    // from where the refused one's sending began, so a sign-in while that
+    // request was in flight wakes it.
+    #[test]
+    fn a_code_holds_sign_in_counts_from_its_request_and_after_every_sign_in_already_spent() {
+        let ledger = Ledger::new();
+        let first: OperationId = ledger.next();
+        let before = ledger.signed_in();
+        let request = ledger.requested(first, None);
+        let raced = ledger.signed_in();
+        let hold = ledger.held(first);
+        assert_eq!(ledger.since(&hold), request.global_seq);
+        assert!(before.global_seq < request.global_seq && raced.global_seq < hold.global_seq);
+
+        let again = ledger.held(first);
+        assert_eq!(
+            ledger.since(&again),
+            raced.global_seq,
+            "held again, after the sign-in that woke it"
+        );
+        let woke_again = ledger.signed_in();
+        let refused = ledger.failed(first);
+        let replacement: OperationId = ledger.next();
+        let replaced = ledger.requested(replacement, Some(refused.id));
+        let in_its_place = ledger.held(replacement);
+        assert_eq!(
+            ledger.since(&in_its_place),
+            woke_again.global_seq,
+            "in its place, from where the refused one's sending began"
+        );
+        assert!(replaced.global_seq < in_its_place.global_seq);
+
+        // A refused operation never held: from its own request.
+        let ledger = Ledger::new();
+        let first: OperationId = ledger.next();
+        let request = ledger.requested(first, None);
+        let refused = ledger.failed(first);
+        let replacement: OperationId = ledger.next();
+        ledger.requested(replacement, Some(refused.id));
+        let in_its_place = ledger.held(replacement);
+        assert_eq!(ledger.since(&in_its_place), request.global_seq);
+    }
+
+    // The snapshot counts a sign-in from where the execution's wait does, so a
+    // call from code whose integration was signed in to between its request and
+    // its hold is not listed as waiting, while one with no such sign-in is.
+    #[test]
+    fn a_call_from_code_signed_in_for_between_its_request_and_its_hold_is_not_listed_as_waiting() {
+        let ledger = Ledger::new();
+        let call: OperationId = ledger.next();
+        ledger.signed_in();
+        ledger.requested(call, None);
+        ledger.held(call);
+        assert_eq!(ledger.listed(), [call], "a sign-in before its request");
+
+        let ledger = Ledger::new();
+        let call: OperationId = ledger.next();
+        ledger.requested(call, None);
+        ledger.signed_in();
+        ledger.held(call);
+        assert!(ledger.listed().is_empty());
+    }
 }

@@ -266,9 +266,13 @@ pub(crate) struct HeldSignIn {
     pub(crate) operation_id: OperationId,
     /// The integration it waits for.
     pub(crate) integration_id: oath_core::ids::ExtensionId,
-    /// Its hold's place in the ledger: a sign-in or a decline counts only
-    /// after it.
+    /// Its hold's place in the ledger: a decline counts only after it.
     pub(crate) held_seq: oath_core::event::GlobalSeq,
+    /// From where a sign-in counts: no later than the need was found, so a
+    /// sign-in committed between finding it and committing the hold still
+    /// wakes the call, and after every sign-in that already woke the call
+    /// once (`crate::session::code_hold_since`).
+    pub(crate) since: oath_core::event::GlobalSeq,
     /// When it was held, from which it lapses.
     pub(crate) held_at: oath_core::time::Timestamp,
 }
@@ -304,8 +308,9 @@ pub(crate) async fn sign_in(
     }
 }
 
-/// Whether `held`'s integration was signed in to, or its call declined,
-/// after its hold, read from the store: whichever came first.
+/// Whether `held`'s integration was signed in to since `held.since`, or
+/// its call declined after its hold, read from the store: whichever came
+/// first.
 fn sign_in_settled(writer: &EventWriter, held: HeldSignIn) -> RuntimeResult<Option<SignInSettled>> {
     use oath_core::event::{EventType, StreamRef};
     use oath_store::EventStore as _;
@@ -313,7 +318,7 @@ fn sign_in_settled(writer: &EventWriter, held: HeldSignIn) -> RuntimeResult<Opti
     let signed_in = store
         .read(&oath_store::EventQuery {
             stream: Some(StreamRef::extension(held.integration_id)),
-            after_global_seq: Some(held.held_seq),
+            after_global_seq: Some(held.since),
             event_type: Some(
                 EventType::new("integration.signed_in")
                     .expect("a built-in event type name is valid"),
@@ -486,6 +491,7 @@ mod tests {
                     operation_id,
                     integration_id,
                     held_seq: oath_core::event::GlobalSeq::new(0),
+                    since: oath_core::event::GlobalSeq::new(0),
                     held_at: oath_core::time::Timestamp::UNIX_EPOCH,
                 },
                 ids,
@@ -507,6 +513,7 @@ mod tests {
                 ),
             );
             lab.held.held_seq = hold.global_seq;
+            lab.held.since = hold.global_seq;
             lab.held.held_at = hold.occurred_at;
             lab
         }
@@ -576,6 +583,32 @@ mod tests {
         let lab = Held::new();
         lab.declined(&[next(&lab.ids), lab.held.operation_id]);
         assert_eq!(lab.settled(), Some(SignInSettled::Declined));
+    }
+
+    // A sign-in counts from where the call's need could first have been found,
+    // so one committed after the call's request and before its hold settles the
+    // wait, `wait_of` counts one for the model's call; a decline still counts
+    // only after the hold, which is what it names.
+    #[test]
+    fn a_sign_in_between_a_calls_request_and_its_hold_settles_it_and_a_decline_does_not() {
+        let mut lab = Held::new();
+        lab.held.since = oath_core::event::GlobalSeq::new(0);
+        assert_eq!(
+            lab.settled(),
+            Some(SignInSettled::SignedIn),
+            "the sign-in before the hold, since the request, counts"
+        );
+        let mut lab = Held::new();
+        let events = {
+            use oath_store::EventStore as _;
+            oath_store::SqliteEventStore::from_writer(&lab.writer)
+                .read(&oath_store::EventQuery::default())
+                .unwrap()
+        };
+        // Since the sign-in and before the decline: the decline before the
+        // hold alone is left, and it never counts.
+        lab.held.since = events[0].global_seq;
+        assert_eq!(lab.settled(), None);
     }
 
     // ("Declined", "Woken"): a sign-in and a decline both after the hold settle

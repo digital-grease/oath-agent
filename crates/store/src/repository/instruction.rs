@@ -169,13 +169,17 @@ pub fn last_accepted(
 }
 
 /// Each folder whose agents could reach the file at `path` of the folder
-/// whose root workspace is `workspace_id`, with the file's path in it: the
-/// folder itself, every folder that holds it, and every folder within it
-/// that holds the file. Folders are compared by the canonical paths their roots
-/// were recorded with, so `/repo` and `/repo/sub` are two folders over the same
-/// files, and a session in either can write the other's instruction files. A
-/// link inside a folder leads nowhere outside it: a file tool resolves none
-/// that leaves its root, and a sandbox mounts its folder alone.
+/// whose root workspace is `workspace_id`, by the path, with the file's
+/// path in it: the folder itself, every folder that holds it, and every
+/// folder within it that holds the file. Folders are compared by the canonical
+/// paths their roots were recorded with, so `/repo` and `/repo/sub` are two
+/// folders over the same files, and a session in either can write the other's
+/// instruction files; each component is compared as a folding filesystem may
+/// take it to be the same ([`within`]), so `/mnt/usb/proj` and `/mnt/usb/PROJ`
+/// are one folder. A symbolic link inside a folder leads nowhere outside it: a
+/// file tool resolves none that leaves its root, and a sandbox mounts its
+/// folder alone. A hard link may: a write in place to a file with another, its
+/// mark naming no target, is read in every folder ([`writers_since`]).
 fn reaching(
     connection: &Connection,
     workspace_id: WorkspaceId,
@@ -203,13 +207,39 @@ fn reaching(
     while let Some(row) = rows.next()? {
         let id: String = row.get(0)?;
         let root: String = row.get(1)?;
-        if let Ok(within) = file.strip_prefix(&root)
-            && !within.as_os_str().is_empty()
-        {
+        if let Some(within) = within(std::path::Path::new(&root), &file) {
             out.push((id, within.to_string_lossy().into_owned()));
         }
     }
     Ok(out)
+}
+
+/// `file`'s path inside `root`, if `root`'s components lead it, each
+/// compared as a folding filesystem may take two names to be one
+/// ([`oath_core::event::names_may_coincide`], either way round), failing
+/// toward reaching: on a folder that folds case or drops a name's trailing
+/// dots, two spellings of one directory are one folder. `None` for the root
+/// itself.
+fn within(root: &std::path::Path, file: &std::path::Path) -> Option<std::path::PathBuf> {
+    use std::path::Component;
+    let mut rest = file.components();
+    for part in root.components() {
+        let next = rest.next()?;
+        if part == next {
+            continue;
+        }
+        let (Component::Normal(a), Component::Normal(b)) = (part, next) else {
+            return None;
+        };
+        let (a, b) = (a.to_string_lossy(), b.to_string_lossy());
+        if !oath_core::event::names_may_coincide(&a, &b)
+            && !oath_core::event::names_may_coincide(&b, &a)
+        {
+            return None;
+        }
+    }
+    let rest: std::path::PathBuf = rest.collect();
+    (!rest.as_os_str().is_empty()).then_some(rest)
 }
 
 /// What of this host could have written `path` in the folder whose root
@@ -224,7 +254,8 @@ fn reaching(
 /// mounting it writable, not ended by then; a session of this host
 /// deleted after it, whose records are gone with it; or a root agent's
 /// `patch` in a folder that started and had not ended by then and wrote
-/// the file. A patch reaches the file it names through any link in its
+/// the file, or, in any folder, wrote in place to a file with another
+/// hard link. A patch reaches the file it names through any link in its
 /// folder, and the link may be gone or moved by the time the file is read,
 /// so what a patch names never says what it wrote; its dispatch mark
 /// records the file each write reaches, resolved before it wrote, and a
@@ -348,6 +379,36 @@ pub fn writers_since(
             if patch_may_have_written(&status, marked, mark.as_ref(), path) {
                 return Ok(Some(InstructionWriter::FileTool));
             }
+        }
+    }
+    // A root agent's `patch` in any other folder whose mark names a file
+    // with no target: a write in place to a file with another hard link,
+    // which may be this one wherever its other name is, or a mark written. A
+    // hard link leaves its folder, where a symbolic link a file tool follows
+    // does not. One not yet marked has written nothing anywhere: its mark
+    // commits before its write.
+    let mut elsewhere = connection.prepare(
+        "SELECT m.payload FROM operations o
+         JOIN events e ON e.agent_id = o.agent_id AND e.type = 'tool.call.requested'
+             AND json_extract(e.payload, '$.operation_id') = o.id
+         JOIN sessions s ON s.id = e.session_id AND s.root_agent_id = e.agent_id
+         JOIN events m ON m.stream_kind = 'OPERATION' AND m.stream_id = o.id
+             AND m.type = 'operation.dispatched'
+         WHERE o.kind = 'patch' AND o.started_at IS NOT NULL
+           AND (o.status IN ('REQUESTED', 'AUTHORIZED', 'STARTED')
+                OR o.id IN (
+                    SELECT json_extract(t.payload, '$.operation_id') FROM events t
+                    WHERE t.type IN ('operation.completed', 'operation.failed',
+                                     'operation.cancelled', 'operation.unknown')
+                      AND t.global_seq > ?1))",
+    )?;
+    let mut rows = elsewhere.query(params![after])?;
+    while let Some(row) = rows.next()? {
+        let mark: oath_core::event::OperationDispatched =
+            serde_json::from_str(&row.get::<_, String>(0)?)
+                .map_err(|e| StoreError::corrupt("events", "payload", e))?;
+        if mark.files.iter().any(|file| file.target.is_none()) {
+            return Ok(Some(InstructionWriter::FileTool));
         }
     }
     Ok(None)

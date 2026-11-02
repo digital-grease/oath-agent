@@ -209,6 +209,28 @@ pub trait ArtifactStore: std::fmt::Debug + Send + Sync {
     /// and [`crate::StoreError::InvalidTransition`] if anything references it.
     fn delete(&self, artifact_id: ArtifactId) -> StoreResult<()>;
 
+    /// Remove an artifact stored for a record that was never committed, as
+    /// [`Self::delete`] does, when its only reference is its own
+    /// attribution to `created_by`, the event it was stored under.
+    ///
+    /// Attribution points from the artifact to an event, so removing the
+    /// artifact leaves nothing pointing at nothing; it is read as a
+    /// reference so that the collection keeps, failing closed, what a host
+    /// killed before its record leaves. The host that stored it and saw its
+    /// record fail knows it was never named, and removes it at once. Anything
+    /// else the walk finds keeps it, as does an attribution to another event or
+    /// to none. A store that cannot tell refuses, as `delete` does.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::StoreError::NotFound`] if there is no such artifact,
+    /// and [`crate::StoreError::InvalidTransition`] if it is not attributed
+    /// to `created_by` or anything else references it.
+    fn delete_unrecorded(&self, artifact_id: ArtifactId, created_by: EventId) -> StoreResult<()> {
+        let _ = created_by;
+        self.delete(artifact_id)
+    }
+
     /// Unlink the blobs a session's deletion removed artifacts from, each
     /// once no available artifact shares it, and record the work done. Run
     /// right after a deletion commits and, for one a stopped host left, at the
@@ -356,6 +378,61 @@ impl LocalCasArtifactStore {
         let artifact = self.load_metadata(artifact_id)?;
         let bytes = self.read_content(&artifact)?;
         Ok(String::from_utf8_lossy(&bytes).into_owned())
+    }
+
+    /// [`ArtifactStore::delete`], or, with `unrecorded`, its
+    /// [`ArtifactStore::delete_unrecorded`]: its own attribution to that
+    /// event aside, and only that one.
+    fn delete_where(
+        &self,
+        artifact_id: ArtifactId,
+        unrecorded: Option<EventId>,
+    ) -> StoreResult<()> {
+        let mut connection = self.db.writer();
+        let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let artifact =
+            catalog::get_in_tx(&tx, artifact_id)?.ok_or_else(|| StoreError::NotFound {
+                entity: "artifact",
+                id: artifact_id.to_string(),
+            })?;
+        match unrecorded {
+            None => catalog::refuse_if_referenced(&tx, artifact_id)?,
+            Some(created_by) => {
+                if artifact.created_by_event_id != Some(created_by) {
+                    return Err(StoreError::InvalidTransition {
+                        entity: "artifact",
+                        id: artifact_id.to_string(),
+                        actual: "not attributed to the event it was stored under".to_owned(),
+                        target: "deleted as never recorded",
+                    });
+                }
+                catalog::refuse_if_referenced_beside_attribution(&tx, artifact_id)?;
+            }
+        }
+        tx.execute(
+            "DELETE FROM artifacts WHERE id = ?1",
+            [artifact_id.to_string()],
+        )?;
+        let remaining = available_sharers(&tx, &artifact.storage_key)?;
+        tx.commit()?;
+
+        // The blob is unlinked only once nothing else points at it, and while
+        // the writer lock is still held; otherwise a concurrent `put` could
+        // observe the blob, skip writing it, and commit a row pointing at a file
+        // this call is about to remove.
+        //
+        // Unlinking after the commit rather than before is deliberate: a crash
+        // in between leaves an orphan file, which the collector can reclaim,
+        // whereas the reverse order would leave a catalog row pointing at
+        // nothing, which it could not.
+        if remaining == 0 {
+            let path = self.blob_path(&artifact.storage_key);
+            if path.exists() {
+                std::fs::remove_file(&path).map_err(|e| StoreError::io(path.display(), e))?;
+            }
+        }
+        drop(connection);
+        Ok(())
     }
 }
 
@@ -708,38 +785,11 @@ impl ArtifactStore for LocalCasArtifactStore {
     }
 
     fn delete(&self, artifact_id: ArtifactId) -> StoreResult<()> {
-        let mut connection = self.db.writer();
-        let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let artifact =
-            catalog::get_in_tx(&tx, artifact_id)?.ok_or_else(|| StoreError::NotFound {
-                entity: "artifact",
-                id: artifact_id.to_string(),
-            })?;
-        catalog::refuse_if_referenced(&tx, artifact_id)?;
-        tx.execute(
-            "DELETE FROM artifacts WHERE id = ?1",
-            [artifact_id.to_string()],
-        )?;
-        let remaining = available_sharers(&tx, &artifact.storage_key)?;
-        tx.commit()?;
+        self.delete_where(artifact_id, None)
+    }
 
-        // The blob is unlinked only once nothing else points at it, and while
-        // the writer lock is still held — otherwise a concurrent `put` could
-        // observe the blob, skip writing it, and commit a row pointing at a file
-        // this call is about to remove.
-        //
-        // Unlinking after the commit rather than before is deliberate: a crash
-        // in between leaves an orphan file, which the collector can reclaim,
-        // whereas the reverse order would leave a catalog row pointing at
-        // nothing, which it could not.
-        if remaining == 0 {
-            let path = self.blob_path(&artifact.storage_key);
-            if path.exists() {
-                std::fs::remove_file(&path).map_err(|e| StoreError::io(path.display(), e))?;
-            }
-        }
-        drop(connection);
-        Ok(())
+    fn delete_unrecorded(&self, artifact_id: ArtifactId, created_by: EventId) -> StoreResult<()> {
+        self.delete_where(artifact_id, Some(created_by))
     }
 
     fn finish_deletions(&self) -> StoreResult<usize> {

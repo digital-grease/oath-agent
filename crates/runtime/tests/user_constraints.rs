@@ -256,6 +256,31 @@ fn assert_persons(manifest: &ContextManifest, task: &Task, active: &[TaskConstra
     assert_eq!(persons.freshness, built.freshness, "built from the records");
 }
 
+/// What `task`'s person's constraints say, as every call of it compiles
+/// them: `term` under the heading for terms given at creation, and
+/// `refused`, a refusal carried into its contract, under the refusals',
+/// never shown as a term its person gave.
+fn assert_carried_refusal_under_the_refusals(task: &Task, term: &str, refused: &str) {
+    use oath_cognition::context::user_constraints::{REFUSALS_HEADING, TERMS_HEADING};
+    let built = situation::user_constraints_fragment(task, &[]).unwrap();
+    let text = &built.renderings[0].text;
+    let (terms, refusals) = text
+        .split_once(REFUSALS_HEADING)
+        .unwrap_or_else(|| panic!("no refusals heading: {text}"));
+    let terms = terms
+        .split_once(TERMS_HEADING)
+        .unwrap_or_else(|| panic!("no terms heading: {text}"))
+        .1;
+    // Each a quoted line.
+    let (term, refused) = (json!(term).to_string(), json!(refused).to_string());
+    assert!(terms.contains(&term), "{text}");
+    assert!(
+        !terms.contains(&refused),
+        "a refusal shown as a term: {text}"
+    );
+    assert!(refusals.contains(&refused), "{text}");
+}
+
 /// A session prompted under `task`, its read refused by the person and its
 /// write by the policy, then ended with `then`.
 async fn refused_twice(lab: &Lab, task: InitialTask, then: &[Value]) -> SessionId {
@@ -408,6 +433,7 @@ async fn a_childs_inherited_persons_constraints_stand_at_its_user_constraint_and
         );
         assert_eq!(contract.priority, Some(ContextPriority::CurrentIntent));
     }
+    assert_carried_refusal_under_the_refusals(&child_task, TERM, &refusal(true));
     let rendered = oath_runtime::agents::render_contract(&child_task);
     assert!(rendered.contains(&refusal(false)), "{rendered}");
     assert!(!rendered.contains(TERM), "{rendered}");
@@ -459,6 +485,7 @@ async fn a_forks_carried_terms_keep_their_origins() {
         .unwrap();
     let manifest = lab.manifests(forked.session_id).pop().unwrap();
     assert_persons(&manifest, &copy, &[]);
+    assert_carried_refusal_under_the_refusals(&copy, TERM, &content(true));
     let contract = situation::contract_fragment(&copy);
     assert!(contract.renderings[0].text.contains(&content(false)));
     assert!(!contract.renderings[0].text.contains(&content(true)));
