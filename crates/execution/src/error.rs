@@ -215,6 +215,18 @@ pub enum CapabilityError {
         detail: String,
     },
 
+    /// The person declined to sign in to a remote MCP server a call from
+    /// code waited for, so the call was never sent: a refusal of the call,
+    /// raised in the code as `oath.SignInDeclined`, a kind of
+    /// `CapabilityDenied`.
+    #[error(
+        "the person declined to sign in to integration {integration}, so the call was not sent"
+    )]
+    SignInDeclined {
+        /// The integration, by its configured name.
+        integration: String,
+    },
+
     /// The artifact store or the catalog failed.
     #[error(transparent)]
     Storage(#[from] oath_store::StoreError),
@@ -268,6 +280,10 @@ impl CapabilityError {
             | Self::ProtectedPath { .. }
             | Self::SandboxDenied { .. } => "denied",
             Self::ApprovalRequired { .. } => "approval_required",
+            // A call that needs its person to sign in and cannot wait for
+            // them, as an approval's: `oath.SignInRequired`.
+            Self::SignInNeeded { .. } => "sign_in_required",
+            Self::SignInDeclined { .. } => "sign_in_declined",
             Self::PathNotFound { .. } | Self::NotFound { .. } => "not_found",
             Self::InvalidArguments { .. }
             | Self::StaleRevision { .. }
@@ -277,7 +293,6 @@ impl CapabilityError {
             | Self::Timeout { .. }
             | Self::Cancelled
             | Self::Interrupted { .. }
-            | Self::SignInNeeded { .. }
             | Self::Storage(_)
             | Self::Io { .. } => "failed",
         }
@@ -330,5 +345,23 @@ mod tests {
             reason: DenialReason::EnforcementNotImplemented,
         };
         assert_eq!(denied.suggested_tool(), None);
+    }
+
+    // Code learns a call needs a sign-in it cannot wait for, and that its
+    // person declined one, each as its own kind, and never as a generic
+    // failure.
+    #[test]
+    fn a_sign_in_needed_or_declined_reaches_code_as_its_own_kind() {
+        let needed = CapabilityError::SignInNeeded {
+            integration: "github".into(),
+            scopes: Vec::new(),
+            detail: "sign in with `oath extension login github`".into(),
+        };
+        assert_eq!(needed.sdk_kind(), "sign_in_required");
+        let declined = CapabilityError::SignInDeclined {
+            integration: "github".into(),
+        };
+        assert_eq!(declined.sdk_kind(), "sign_in_declined");
+        assert!(declined.to_string().contains("github"));
     }
 }

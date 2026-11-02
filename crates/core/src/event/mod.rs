@@ -40,6 +40,7 @@ pub use payload::{
     WorkspaceTrustRevoked,
 };
 pub use payload::{ApprovalPresented, EditorAttachment, IntegrationPromptAnswer};
+pub use payload::{ArtifactCollected, IntegrationSignInDeclined, IntegrationSignInRequested};
 pub use payload::{
     CapabilityGrantExpired, CapabilityGrantHeld, CapabilityGrantInvalidated,
     CapabilityGrantReleased, DispatchedFile, OperationCancelled, OperationDispatched,

@@ -91,10 +91,13 @@ pub struct PendingSignIn {
     pub tool: String,
     /// The agent whose call it is: the root's, or a child's.
     pub agent_id: AgentId,
-    /// The waiting turn.
+    /// The waiting turn: for a call from code, its execution's.
     pub turn_id: TurnId,
     /// When the call was asked for.
     pub requested_at: Timestamp,
+    /// Whether the call came from an execution's code, which waits inside
+    /// its execution.
+    pub from_code: bool,
 }
 
 /// What a person's decline ended.
@@ -533,6 +536,8 @@ impl InProcessSessionRuntime {
                     agent_id: turn.agent_id.unwrap_or(turn.root_agent_id),
                     turn_id: turn.id,
                     requested_at: call.requested_at,
+                    // A turn's held call: the model's.
+                    from_code: false,
                 });
             }
         }

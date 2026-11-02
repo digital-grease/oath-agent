@@ -21,6 +21,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::authority::EvidenceAuthority;
 use crate::capability::{Capability, ResourceScope};
+use crate::context::ContextAuthority;
 use crate::ids::{
     AgentId, AgentResultId, ArtifactId, BudgetId, ChangeSetId, EventId, SessionId,
     TaskConstraintId, TaskId,
@@ -52,11 +53,12 @@ pub struct Task {
     pub deliverable: Option<String>,
     /// How completion is judged.
     pub success_criteria: Vec<String>,
-    /// Contractual restrictions present at assignment or amendment.
+    /// Contractual restrictions present at assignment or amendment, each
+    /// with where it came.
     ///
     /// Distinct from [`TaskConstraint`], which is discovered at runtime: a
     /// capability denial adds a constraint, it does not rewrite the contract.
-    pub initial_constraints: Vec<String>,
+    pub initial_constraints: Vec<ContractConstraint>,
 
     /// What the contract offers the context beyond the task itself. Empty for a
     /// root task.
@@ -318,6 +320,158 @@ impl Task {
             || self.deliverable != other.deliverable
             || self.success_criteria != other.success_criteria
             || self.initial_constraints != other.initial_constraints
+    }
+
+    /// The words of the contract's terms, in order, for every reader that
+    /// wants only the words: `task.inspect`'s and `agent.inspect`'s
+    /// `constraints`, `oath.task.current()` and `oath task show`.
+    #[must_use]
+    pub fn constraint_words(&self) -> Vec<String> {
+        self.initial_constraints
+            .iter()
+            .map(|term| term.text.clone())
+            .collect()
+    }
+}
+
+/// One term of a task's contract: its words, and where they came.
+///
+/// The origin is set by the host when it writes the term, from the act that
+/// wrote it, and never read back from the words: no tool, SDK method or
+/// delegation writes a contract term, so nothing the agent writes reaches
+/// the person's standing. A term with no origin, as every term written
+/// that migration 0040 could not attribute, stands where every term stood
+/// before, at `ACTIVE_TASK_STATE`: it fails closed.
+///
+/// Serialized as an object, `text` and `origin` when known. A bare string,
+/// as every task, checkpoint artifact and evaluation copy written, reads as a
+/// term with no origin.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct ContractConstraint {
+    /// The term's words.
+    pub text: String,
+    /// Where it came from; absent when not known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<ConstraintOrigin>,
+}
+
+impl ContractConstraint {
+    /// A term whose origin the host recorded at the act that wrote it.
+    #[must_use]
+    pub fn new(text: impl Into<String>, origin: ConstraintOrigin) -> Self {
+        Self {
+            text: text.into(),
+            origin: Some(origin),
+        }
+    }
+
+    /// A term whose origin is not known, standing where every term stood.
+    #[must_use]
+    pub fn unattributed(text: impl Into<String>) -> Self {
+        Self {
+            text: text.into(),
+            origin: None,
+        }
+    }
+
+    /// Whether the term is the person's: one they gave when the task was
+    /// created, or one they refused when asked, carried as the host copied
+    /// it.
+    #[must_use]
+    pub fn is_persons(&self) -> bool {
+        self.origin.is_some_and(ConstraintOrigin::is_persons)
+    }
+
+    /// The standing the term is compiled at: the person's own,
+    /// [`ContextAuthority::UserConstraint`], for a person's term or refusal,
+    /// and [`ContextAuthority::ActiveTaskState`] for a policy's refusal and for
+    /// a term whose origin is not known.
+    #[must_use]
+    pub fn standing(&self) -> ContextAuthority {
+        self.origin.map_or(
+            ContextAuthority::ActiveTaskState,
+            ConstraintOrigin::standing,
+        )
+    }
+}
+
+/// A term written without an origin: its words alone, standing where every
+/// term stood. A writer that knows where a term came from uses
+/// [`ContractConstraint::new`].
+impl From<&str> for ContractConstraint {
+    fn from(text: &str) -> Self {
+        Self::unattributed(text)
+    }
+}
+
+/// As `From<&str>`: a term with no origin.
+impl From<String> for ContractConstraint {
+    fn from(text: String) -> Self {
+        Self::unattributed(text)
+    }
+}
+
+impl<'de> Deserialize<'de> for ContractConstraint {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        /// The two forms a stored term takes: an object, a bare string before
+        /// it.
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Stored {
+            Words(String),
+            Term {
+                text: String,
+                #[serde(default)]
+                origin: Option<ConstraintOrigin>,
+            },
+        }
+        Ok(match Stored::deserialize(deserializer)? {
+            Stored::Words(text) => Self::unattributed(text),
+            Stored::Term { text, origin } => Self { text, origin },
+        })
+    }
+}
+
+/// Where a contract term came. Constraint origins, a closed list.
+///
+/// Decided by provenance, never by a term's words: the host sets it at the
+/// act that wrote the term.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum ConstraintOrigin {
+    /// A term a person gave when the task was created, or its words the
+    /// host carried into a child's, a fork's or a restart's contract.
+    Person,
+    /// A refusal a person gave when asked, a `USER_EXPLICIT`
+    /// [`TaskConstraint`] whose source is their `approval.denied`, as the
+    /// host carried its words into another contract.
+    PersonRefusal,
+    /// A refusal a policy rule made, a `TOOL_DIRECT_OBSERVATION`
+    /// [`TaskConstraint`], as the host carried its words into another
+    /// contract. Enforced by the broker whatever its standing, and never
+    /// raised with the person's: a rule may be a trusted project's.
+    PolicyRefusal,
+}
+
+impl ConstraintOrigin {
+    /// Every origin, in declaration order.
+    pub const ALL: &'static [Self] = &[Self::Person, Self::PersonRefusal, Self::PolicyRefusal];
+
+    /// Whether a term of this origin is the person's.
+    #[must_use]
+    pub const fn is_persons(self) -> bool {
+        matches!(self, Self::Person | Self::PersonRefusal)
+    }
+
+    /// The standing a term of this origin is compiled at.
+    #[must_use]
+    pub const fn standing(self) -> ContextAuthority {
+        match self {
+            Self::Person | Self::PersonRefusal => ContextAuthority::UserConstraint,
+            Self::PolicyRefusal => ContextAuthority::ActiveTaskState,
+        }
     }
 }
 
@@ -922,6 +1076,85 @@ mod tests {
         assert!(!object.contains_key("status"));
         assert!(!object.contains_key("completed_at"));
         assert!(object.contains_key("contract_version"));
+    }
+
+    // A term written is a bare string, read as its words with no origin,
+    // standing where every term stood before; a term is written as an object,
+    // its origin only when known; and the origins are a closed list, an unknown
+    // one refused rather than read as none.
+    #[test]
+    fn a_bare_string_term_reads_as_its_words_with_no_origin_and_fails_closed() {
+        let older: Vec<ContractConstraint> =
+            serde_json::from_str(r#"["do not modify generated files"]"#).unwrap();
+        assert_eq!(
+            older,
+            [ContractConstraint::unattributed(
+                "do not modify generated files"
+            )]
+        );
+        assert!(!older[0].is_persons());
+        assert_eq!(older[0].standing(), ContextAuthority::ActiveTaskState);
+        assert_eq!(
+            serde_json::to_string(&older).unwrap(),
+            r#"[{"text":"do not modify generated files"}]"#
+        );
+        let given = ContractConstraint::new("stay in src", ConstraintOrigin::Person);
+        let wire = serde_json::to_string(&given).unwrap();
+        assert_eq!(wire, r#"{"text":"stay in src","origin":"PERSON"}"#);
+        assert_eq!(
+            serde_json::from_str::<ContractConstraint>(&wire).unwrap(),
+            given
+        );
+        assert!(
+            serde_json::from_str::<ContractConstraint>(r#"{"text":"x","origin":"AGENT"}"#).is_err(),
+            "an origin outside the closed list is refused"
+        );
+        assert!(serde_json::from_str::<ContractConstraint>("7").is_err());
+    }
+
+    // A person's term and a person's refusal stand at the person's own
+    // standing; a policy's refusal stays at the task's state, whatever its
+    // words.
+    #[test]
+    fn only_a_persons_term_or_refusal_reaches_the_persons_standing() {
+        assert_eq!(
+            ConstraintOrigin::ALL,
+            [
+                ConstraintOrigin::Person,
+                ConstraintOrigin::PersonRefusal,
+                ConstraintOrigin::PolicyRefusal
+            ]
+        );
+        for origin in ConstraintOrigin::ALL {
+            let term = ContractConstraint::new("words", *origin);
+            assert_eq!(
+                term.is_persons(),
+                *origin != ConstraintOrigin::PolicyRefusal
+            );
+            assert_eq!(
+                term.standing(),
+                if term.is_persons() {
+                    ContextAuthority::UserConstraint
+                } else {
+                    ContextAuthority::ActiveTaskState
+                }
+            );
+        }
+        assert_eq!(
+            serde_json::to_value(ConstraintOrigin::PersonRefusal).unwrap(),
+            "PERSON_REFUSAL"
+        );
+    }
+
+    // `Task::is_contract_change` compares the words and the origins, so moving
+    // a term's standing is a change to the contract.
+    #[test]
+    fn a_terms_origin_is_part_of_the_contract() {
+        let original = contract();
+        let mut raised = original.clone();
+        raised.initial_constraints[0].origin = Some(ConstraintOrigin::Person);
+        assert!(original.is_contract_change(&raised));
+        assert_eq!(raised.constraint_words(), original.constraint_words());
     }
 
     #[test]

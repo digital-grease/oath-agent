@@ -341,6 +341,25 @@ pub fn body(event: &DomainEvent) -> Option<Value> {
             }
             Some(body)
         }
+        // A call held for its person's sign-in: the integration, the held
+        // call's operation, its turn and agent, its tool by local name, and
+        // whether it came from code. Never a token, an address or a scope's
+        // consent text, which a sign-in shows the person itself.
+        DomainEvent::IntegrationSignInRequested(requested) => Some(json!({
+            "integration_id": requested.integration_id,
+            "operation_id": requested.operation_id,
+            "turn_id": requested.turn_id,
+            "agent_id": requested.agent_id,
+            "tool": requested.tool,
+            "from_code": requested.from_code,
+        })),
+        // A person's decline: the integration and the session's calls it
+        // ended, so a client takes each down. Not who declined, which a
+        // client presenting the call has no use for.
+        DomainEvent::IntegrationSignInDeclined(declined) => Some(json!({
+            "integration_id": declined.integration_id,
+            "operation_ids": declined.operation_ids,
+        })),
         DomainEvent::KernelDisplayProduced(display) => {
             let mut body = json!({
                 "operation_id": display.operation_id,

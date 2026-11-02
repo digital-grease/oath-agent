@@ -1323,6 +1323,14 @@ pub struct DispatchedFile {
     pub before: Option<String>,
     /// Its content's digest after, absent if it will not exist.
     pub after: Option<String>,
+    /// The workspace-relative path the write reaches once the folder's
+    /// links are followed, as the filesystem capability resolved it before
+    /// writing the mark, which refuses a path that leaves the folder: the file
+    /// a patch writes, so an instruction file's writers count a patch only when
+    /// it wrote that file through any link. Absent on a mark written, which is
+    /// read under the coarse rule.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
 }
 
 /// An operation ended `CANCELLED`: its effect never happened.
@@ -3051,6 +3059,70 @@ pub struct WorkspaceInstructionChanged {
     pub could_have_written: Option<crate::workspace::InstructionWriter>,
 }
 
+/// A call to a remote MCP server was held unsent until its person signs in,
+/// the model's or a call from an execution's code.
+///
+/// On the session's stream, committed as the call is held, its operation
+/// still `REQUESTED`. Exposed to clients, so a client presents the held call as
+/// it is held and takes it down however it ends; it names the integration and
+/// the call, never a token, an address or a scope's consent text.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct IntegrationSignInRequested {
+    /// The integration whose sign-in the call waits for.
+    pub integration_id: crate::ids::ExtensionId,
+    /// The held call's operation, still `REQUESTED`.
+    pub operation_id: OperationId,
+    /// The turn whose call it is: for a call from code, its execution's.
+    pub turn_id: TurnId,
+    /// The agent whose call it is.
+    pub agent_id: AgentId,
+    /// The call's tool, by its local name.
+    pub tool: String,
+    /// Whether the call came from an execution's code, which waits inside
+    /// its execution, rather than from the model, whose turn waits.
+    pub from_code: bool,
+}
+
+/// A person declined to sign in to a remote MCP server, and the calls held
+/// for it end unsent.
+///
+/// On the stream of each session the decline reaches, attributed to the
+/// person, naming that session's held calls. A turn's held calls end
+/// `FAILED` in its commit; a call from code is ended by its own execution,
+/// which reads the decline. Exposed to clients, so a client takes the held
+/// calls down.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct IntegrationSignInDeclined {
+    /// The integration the person declined to sign in to.
+    pub integration_id: crate::ids::ExtensionId,
+    /// The session's calls held for it, by operation.
+    pub operation_ids: Vec<OperationId>,
+    /// Who declined.
+    pub declined_by: PrincipalId,
+}
+
+/// A host's start removed the artifacts nothing references, stored more
+/// than the grace before it.
+///
+/// On the `SYSTEM` stream with no principal, caused by `recovery.started`,
+/// committed in the transaction that deletes the records, their blobs
+/// unlinked after it. Names how many and how many bytes, and the cutoff the
+/// collection advanced to, never an artifact or its content. Withheld from
+/// clients: it describes the host, as recovery's events do.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct ArtifactCollected {
+    /// How many artifact records were removed.
+    pub count: u64,
+    /// Their content's size, in bytes, as their records gave it.
+    pub bytes: u64,
+    /// When the last artifact this collection examined was stored: the
+    /// next start examines only what was stored after it.
+    pub cutoff: Timestamp,
+}
+
 /// A name as a kernel listing keeps it: at most
 /// [`KernelSnapshotCreated::NAME_CHARS`] characters.
 fn listed_name(name: &str) -> String {
@@ -3301,6 +3373,15 @@ pub enum DomainEvent {
     /// See [`WorkspaceInstructionChanged`].
     #[serde(rename = "workspace.instruction.changed")]
     WorkspaceInstructionChanged(WorkspaceInstructionChanged),
+    /// See [`IntegrationSignInRequested`].
+    #[serde(rename = "integration.sign_in.requested")]
+    IntegrationSignInRequested(IntegrationSignInRequested),
+    /// See [`IntegrationSignInDeclined`].
+    #[serde(rename = "integration.sign_in.declined")]
+    IntegrationSignInDeclined(IntegrationSignInDeclined),
+    /// See [`ArtifactCollected`].
+    #[serde(rename = "artifact.collected")]
+    ArtifactCollected(ArtifactCollected),
     /// See [`MemoryProposalCreated`].
     #[serde(rename = "memory.proposal.created")]
     MemoryProposalCreated(MemoryProposalCreated),
@@ -3629,6 +3710,9 @@ impl DomainEvent {
             Self::TaskTainted(_) => "task.tainted",
             Self::WorkspaceInstructionAccepted(_) => "workspace.instruction.accepted",
             Self::WorkspaceInstructionChanged(_) => "workspace.instruction.changed",
+            Self::IntegrationSignInRequested(_) => "integration.sign_in.requested",
+            Self::IntegrationSignInDeclined(_) => "integration.sign_in.declined",
+            Self::ArtifactCollected(_) => "artifact.collected",
             Self::MemoryProposalCreated(_) => "memory.proposal.created",
             Self::MemoryProposalRefused(_) => "memory.proposal.refused",
             Self::MemoryCurated(_) => "memory.curated",
@@ -4539,6 +4623,7 @@ mod tests {
                     path: "src/lib.rs".into(),
                     before: Some("blake3:aa".into()),
                     after: Some("blake3:bb".into()),
+                    target: Some("src/lib.rs".into()),
                 }],
             }),
             DomainEvent::OperationCancelled(OperationCancelled {
@@ -4717,6 +4802,24 @@ mod tests {
                 path: "AGENTS.md".into(),
                 digest: digest(),
                 could_have_written: Some(crate::workspace::InstructionWriter::Process),
+            }),
+            DomainEvent::IntegrationSignInRequested(IntegrationSignInRequested {
+                integration_id: crate::ids::ExtensionId::generate(),
+                operation_id: OperationId::generate(),
+                turn_id: TurnId::generate(),
+                agent_id: AgentId::generate(),
+                tool: "mcp.github.create_issue".into(),
+                from_code: true,
+            }),
+            DomainEvent::IntegrationSignInDeclined(IntegrationSignInDeclined {
+                integration_id: crate::ids::ExtensionId::generate(),
+                operation_ids: vec![OperationId::generate()],
+                declined_by: crate::principal::LOCAL_USER,
+            }),
+            DomainEvent::ArtifactCollected(ArtifactCollected {
+                count: 3,
+                bytes: 4_096,
+                cutoff: Timestamp::UNIX_EPOCH,
             }),
             DomainEvent::ProtectedPathAttempt(
                 ProtectedPathAttempt::new(
@@ -4982,11 +5085,45 @@ mod tests {
                 DomainEvent::TaskTainted(_) => 139,
                 DomainEvent::WorkspaceInstructionAccepted(_) => 140,
                 DomainEvent::WorkspaceInstructionChanged(_) => 141,
+                DomainEvent::IntegrationSignInRequested(_) => 142,
+                DomainEvent::IntegrationSignInDeclined(_) => 143,
+                DomainEvent::ArtifactCollected(_) => 144,
             }
         }
         let listed: std::collections::BTreeSet<usize> =
             all_variants().iter().map(ordinal).collect();
-        assert_eq!(listed.len(), 142);
+        assert_eq!(listed.len(), 145);
+    }
+
+    // A patch's mark written no target and reads back with its own bytes; one
+    // written now names the file each write reached, and no event schema
+    // version moves.
+    #[test]
+    fn a_dispatch_mark_written_before_names_no_target_and_reads_back_byte_for_byte() {
+        let older = format!(
+            r#"{{"operation_id":"{}","files":[{{"path":"CLAUDE.md","before":"blake3:aa","after":"blake3:bb"}}]}}"#,
+            OperationId::generate()
+        );
+        let read: OperationDispatched = serde_json::from_str(&older).unwrap();
+        assert_eq!(read.files[0].target, None);
+        assert_eq!(serde_json::to_string(&read).unwrap(), older);
+        let now = OperationDispatched {
+            files: vec![DispatchedFile {
+                target: Some("AGENTS.md".into()),
+                ..read.files[0].clone()
+            }],
+            ..read
+        };
+        let wire = serde_json::to_value(&now).unwrap();
+        assert_eq!(wire["files"][0]["target"], "AGENTS.md");
+        assert_eq!(
+            serde_json::from_value::<OperationDispatched>(wire).unwrap(),
+            now
+        );
+        assert_eq!(
+            DomainEvent::OperationDispatched(now).schema_version(),
+            SchemaVersion::V1
+        );
     }
 
     #[test]
@@ -5045,8 +5182,8 @@ mod tests {
         // discard and display rows; protected path, two egress rows and a
         // secret's reveal; kernel environment; sign-in and sign-out, a task's
         // taint and an instruction file's acceptance, 's instruction file read
-        // changed.
-        assert_eq!(all_variants().len(), 142);
+        // changed; held sign-in, its decline and the collection.
+        assert_eq!(all_variants().len(), 145);
     }
 
     #[test]
@@ -5090,6 +5227,7 @@ mod tests {
                 "approval.granted",
                 "approval.presented",
                 "approval.requested",
+                "artifact.collected",
                 "budget.allocated",
                 "budget.released",
                 "capability.approval_required",
@@ -5135,6 +5273,8 @@ mod tests {
                 "inference.route.selected",
                 "integration.card.recorded",
                 "integration.catalog.updated",
+                "integration.sign_in.declined",
+                "integration.sign_in.requested",
                 "integration.signed_in",
                 "integration.signed_out",
                 "kernel.display.produced",
@@ -5279,6 +5419,9 @@ mod tests {
                         // milestone.
                         | "egress"
                         | "secret"
+                        // The collection at start of the artifacts nothing
+                        // references, an act on artifacts as such.
+                        | "artifact"
                 ),
                 "unexpected namespace {:?}",
                 ty.namespace()

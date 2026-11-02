@@ -723,7 +723,9 @@
         "session.question.answered",
         "session.question.withdrawn",
         "kernel.display.produced",
-        "task.tainted"
+        "task.tainted",
+        "integration.sign_in.requested",
+        "integration.sign_in.declined"
       ]
     },
     "ApprovalAnswer": {
@@ -1193,6 +1195,11 @@
           "description": "`IntegrationPrompt`.",
           "type": "string",
           "const": "INTEGRATION_PROMPT"
+        },
+        {
+          "description": "`UserConstraint`.",
+          "type": "string",
+          "const": "USER_CONSTRAINT"
         }
       ]
     },
@@ -1223,6 +1230,11 @@
           "description": "`TrustedProjectPolicy`.",
           "type": "string",
           "const": "TRUSTED_PROJECT_POLICY"
+        },
+        {
+          "description": "`UserConstraint`: the constraints the person set, above a trusted project's\ninstructions, additive `EXTERNAL_AGENT_ASSERTION` was.",
+          "type": "string",
+          "const": "USER_CONSTRAINT"
         },
         {
           "description": "`CurrentUserInstruction`.",

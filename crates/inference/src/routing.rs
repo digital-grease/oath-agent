@@ -1337,6 +1337,7 @@ mod tests {
             modality_requirements: vec![Modality::Text],
             tool_requirements: tools,
             structured_output_required: false,
+            local_deployment_required: false,
             stable_prefix_fingerprint: None,
             cache_affinity_hint: None,
             created_at: Timestamp::UNIX_EPOCH,

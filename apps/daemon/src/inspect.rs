@@ -118,7 +118,7 @@ fn agent(
         task: crate::snapshot::task_summary(db, &found.task, &found.state)?,
         deliverable: found.task.deliverable.clone(),
         success_criteria: found.task.success_criteria.clone(),
-        constraints: found.task.initial_constraints.clone(),
+        constraints: found.task.constraint_words(),
         files_offered: found.task.context_spec.files.clone(),
         // What its delegation handed it, so its reach is visible.
         skills_handed: found.task.context_spec.skills.clone(),

@@ -1352,6 +1352,10 @@
         "requested_at": {
           "description": "When the call was asked for.",
           "$ref": "#/$defs/Timestamp"
+        },
+        "from_code": {
+          "description": "Whether the call came from an execution's code, which waits inside its\nexecution with its turn `RUNNING`, rather than from the model, whose turn\nwaits. A client says so as it presents the call. Additive: absent when\nfalse, and from an older host's snapshot.",
+          "type": "boolean"
         }
       },
       "required": [

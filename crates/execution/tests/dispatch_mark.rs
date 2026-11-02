@@ -164,6 +164,7 @@ fn an_edit_is_marked_with_the_digests_it_moves_between_before_it_writes() {
             path: "notes.txt".to_owned(),
             before: before.clone(),
             after: after.clone(),
+            target: None,
         }]],
         "one mark, with the digests a reader of the file computes"
     );
@@ -193,6 +194,7 @@ fn a_new_file_is_marked_as_absent_before_and_a_deleted_one_as_absent_after() {
             path: "fresh.txt".to_owned(),
             before: None,
             after: lab.hash_of("fresh.txt"),
+            target: None,
         }]]
     );
     assert_eq!(created.seen, vec![vec![("fresh.txt".to_owned(), None)]]);
@@ -210,6 +212,7 @@ fn a_new_file_is_marked_as_absent_before_and_a_deleted_one_as_absent_after() {
             path: "notes.txt".to_owned(),
             before: before.clone(),
             after: None,
+            target: None,
         }]]
     );
     assert_eq!(
@@ -239,11 +242,13 @@ fn a_rename_is_marked_as_the_file_it_empties_and_the_one_it_fills() {
                 path: "notes.txt".to_owned(),
                 before: before.clone(),
                 after: None,
+                target: None,
             },
             DispatchedFile {
                 path: "moved/notes.txt".to_owned(),
                 before: None,
                 after: lab.hash_of("moved/notes.txt"),
+                target: None,
             },
         ]]
     );

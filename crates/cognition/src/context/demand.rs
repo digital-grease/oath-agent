@@ -98,6 +98,9 @@ pub fn plan_demand(
         },
         tool_requirements: situation.tool_requirements.clone(),
         structured_output_required: situation.structured_output_required,
+        // Set only for an image classed `SENSITIVE` or `SECRET_ADJACENT`,
+        // which no compilation carries yet.
+        local_deployment_required: false,
         // The design makes cache affinity a routing input. The stable
         // fragments, policy and the task contract, are what change least within
         // a session; absent when there are none.

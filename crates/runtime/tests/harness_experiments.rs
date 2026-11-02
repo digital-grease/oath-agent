@@ -1072,7 +1072,7 @@ fn a_case_s_constraints_become_its_initial_task_contract() {
     let task = oath_store::repository::task::get(&reader, run.task_id)
         .unwrap()
         .expect("the task exists");
-    assert_eq!(task.initial_constraints, constrained.constraints);
+    assert_eq!(task.constraint_words(), constrained.constraints);
     let session = oath_store::repository::session::get(&reader, run.session_id)
         .unwrap()
         .expect("the session exists");

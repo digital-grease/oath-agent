@@ -125,6 +125,11 @@ pub enum SemanticRole {
     /// person chose, each labelled with the role the server gave it and
     /// none as the agent's own.
     IntegrationPrompt,
+    /// The constraints the person set for a task: the terms they gave when
+    /// it was created and what they refused when asked, rendered in the
+    /// user content under their own element and never as system content,
+    /// a person's words being the person's.
+    UserConstraint,
 }
 
 /// How much standing a fragment has relative to other fragments.
@@ -153,6 +158,12 @@ pub enum ContextAuthority {
     /// instructions: how to work in the project, never what may be done
     /// there, since only a policy file's rules reach the broker.
     TrustedProjectPolicy,
+    /// The constraints the person set for a task, the terms they gave and
+    /// what they refused, decided by where each came from and never by its
+    /// words: above a trusted project's instructions and below the person's
+    /// current words and the system's policy (as v0.4.9 amends it). Nothing the
+    /// agent or a repository writes reaches it, and it grants nothing.
+    UserConstraint,
     /// What the user is asking for right now.
     CurrentUserInstruction,
     /// Administrator and system policy.
@@ -169,7 +180,10 @@ impl ContextAuthority {
     pub const fn is_directive(self) -> bool {
         matches!(
             self,
-            Self::AdminSystemPolicy | Self::CurrentUserInstruction | Self::TrustedProjectPolicy
+            Self::AdminSystemPolicy
+                | Self::CurrentUserInstruction
+                | Self::UserConstraint
+                | Self::TrustedProjectPolicy
         )
     }
 }
@@ -348,6 +362,13 @@ pub struct ContextDemand {
     pub tool_requirements: Vec<String>,
     /// Whether schema-constrained output is required.
     pub structured_output_required: bool,
+    /// Whether every deployment routing considers must be local, reached at
+    /// a loopback or a private address: set when the context would carry an
+    /// image artifact classed `SENSITIVE` or `SECRET_ADJACENT`, which
+    /// reaches no other model. A narrowing of the route, never an
+    /// authorization. False on every demand written.
+    #[serde(default)]
+    pub local_deployment_required: bool,
     /// Fingerprint of the stable prompt prefix, for provider cache affinity.
     pub stable_prefix_fingerprint: Option<String>,
     /// A hint that a particular route would hit a warm cache.
@@ -645,6 +666,7 @@ impl SemanticRole {
         Self::ExtensionCatalog,
         Self::EditorContext,
         Self::IntegrationPrompt,
+        Self::UserConstraint,
     ];
 }
 
@@ -656,6 +678,7 @@ impl ContextAuthority {
         Self::RetrievedMemory,
         Self::ActiveTaskState,
         Self::TrustedProjectPolicy,
+        Self::UserConstraint,
         Self::CurrentUserInstruction,
         Self::AdminSystemPolicy,
     ];
@@ -740,10 +763,11 @@ mod every_value_is_listed {
             SemanticRole::ExtensionCatalog => 12,
             SemanticRole::EditorContext => 13,
             SemanticRole::IntegrationPrompt => 14,
+            SemanticRole::UserConstraint => 15,
         };
         let listed: std::collections::BTreeSet<usize> =
             SemanticRole::ALL.iter().map(|v| index(*v)).collect();
-        assert_eq!(listed.len(), 15);
+        assert_eq!(listed.len(), 16);
     }
 
     #[test]
@@ -754,12 +778,13 @@ mod every_value_is_listed {
             ContextAuthority::RetrievedMemory => 2,
             ContextAuthority::ActiveTaskState => 3,
             ContextAuthority::TrustedProjectPolicy => 4,
-            ContextAuthority::CurrentUserInstruction => 5,
-            ContextAuthority::AdminSystemPolicy => 6,
+            ContextAuthority::UserConstraint => 5,
+            ContextAuthority::CurrentUserInstruction => 6,
+            ContextAuthority::AdminSystemPolicy => 7,
         };
         let listed: std::collections::BTreeSet<usize> =
             ContextAuthority::ALL.iter().map(|v| index(*v)).collect();
-        assert_eq!(listed.len(), 7);
+        assert_eq!(listed.len(), 8);
     }
 
     #[test]
@@ -878,18 +903,90 @@ mod tests {
     fn context_authority_orders_policy_above_memory() {
         // Retrieved memory may inform but must not overrule.
         assert!(ContextAuthority::AdminSystemPolicy > ContextAuthority::CurrentUserInstruction);
-        assert!(ContextAuthority::CurrentUserInstruction > ContextAuthority::TrustedProjectPolicy);
+        assert!(ContextAuthority::CurrentUserInstruction > ContextAuthority::UserConstraint);
+        assert!(ContextAuthority::UserConstraint > ContextAuthority::TrustedProjectPolicy);
         assert!(ContextAuthority::TrustedProjectPolicy > ContextAuthority::ActiveTaskState);
         assert!(ContextAuthority::ActiveTaskState > ContextAuthority::RetrievedMemory);
         assert!(ContextAuthority::RetrievedMemory > ContextAuthority::SkillContribution);
         assert!(ContextAuthority::SkillContribution > ContextAuthority::ExternalEvidence);
     }
 
+    // The person's constraints stand above a trusted project's instructions,
+    // and below the person's current words and the system's policy, and they
+    // direct.
     #[test]
-    fn only_the_top_three_layers_may_direct_behaviour() {
+    fn a_persons_constraints_stand_above_the_project_and_below_their_current_words() {
+        assert!(ContextAuthority::UserConstraint > ContextAuthority::TrustedProjectPolicy);
+        assert!(ContextAuthority::UserConstraint < ContextAuthority::CurrentUserInstruction);
+        assert!(ContextAuthority::UserConstraint < ContextAuthority::AdminSystemPolicy);
+        assert!(ContextAuthority::UserConstraint.is_directive());
+        let order: Vec<ContextAuthority> = {
+            let mut all = ContextAuthority::ALL.to_vec();
+            all.sort();
+            all
+        };
+        assert_eq!(
+            order,
+            ContextAuthority::ALL,
+            "declared least to most authoritative"
+        );
+        assert_eq!(
+            serde_json::to_value(ContextAuthority::UserConstraint).unwrap(),
+            "USER_CONSTRAINT"
+        );
+        assert_eq!(
+            serde_json::to_value(SemanticRole::UserConstraint).unwrap(),
+            "USER_CONSTRAINT"
+        );
+    }
+
+    // A demand written nothing of locality and reads back as not requiring a
+    // local route.
+    #[test]
+    fn a_demand_written_before_milestone_20_reads_back_as_not_requiring_a_local_route() {
+        let demand = ContextDemand {
+            id: ContextDemandId::generate(),
+            session_id: SessionId::generate(),
+            turn_id: None,
+            agent_id: None,
+            task_id: None,
+            mandatory_semantic_roles: vec![SemanticRole::UserConstraint],
+            estimated_mandatory_tokens: 1,
+            estimated_desired_tokens: 2,
+            expected_output_tokens: 3,
+            minimum_output_capacity: None,
+            modality_requirements: vec![Modality::Text],
+            tool_requirements: Vec::new(),
+            structured_output_required: false,
+            local_deployment_required: true,
+            stable_prefix_fingerprint: None,
+            cache_affinity_hint: None,
+            created_at: Timestamp::UNIX_EPOCH,
+        };
+        let mut older = serde_json::to_value(&demand).unwrap();
+        assert_eq!(older["local_deployment_required"], true);
+        older
+            .as_object_mut()
+            .unwrap()
+            .remove("local_deployment_required");
+        let read: ContextDemand = serde_json::from_value(older).unwrap();
+        assert!(!read.local_deployment_required);
+        assert_eq!(
+            read,
+            ContextDemand {
+                local_deployment_required: false,
+                ..demand
+            }
+        );
+    }
+
+    #[test]
+    fn only_the_top_four_layers_may_direct_behaviour() {
         assert!(ContextAuthority::AdminSystemPolicy.is_directive());
         assert!(ContextAuthority::CurrentUserInstruction.is_directive());
+        assert!(ContextAuthority::UserConstraint.is_directive());
         assert!(ContextAuthority::TrustedProjectPolicy.is_directive());
+        assert!(!ContextAuthority::ActiveTaskState.is_directive());
         assert!(!ContextAuthority::RetrievedMemory.is_directive());
         assert!(!ContextAuthority::SkillContribution.is_directive());
         assert!(!ContextAuthority::ExternalEvidence.is_directive());

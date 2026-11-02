@@ -675,6 +675,7 @@ fn each_effect_is_marked_dispatched_before_it_leaves_and_a_read_is_not() {
             path: "src/lib.rs".to_owned(),
             before: Some(before),
             after: Some(after),
+            target: None,
         }]
     );
     assert!(row(patch).dispatched_at.is_some());
@@ -923,10 +924,7 @@ fn a_session_can_start_with_an_initial_task_whose_constraints_reach_its_contract
         .unwrap();
     let records = runtime().block_on(h.runtime.snapshot(session)).unwrap();
     let task = records.task.expect("the session has its initial task");
-    assert_eq!(
-        task.initial_constraints,
-        vec!["do not touch the tests".to_owned()]
-    );
+    assert_eq!(task.constraint_words(), ["do not touch the tests"]);
     assert_eq!(records.session.current_task_id, Some(task.id));
     let fragment = oath_runtime::situation::contract_fragment(&task);
     assert!(

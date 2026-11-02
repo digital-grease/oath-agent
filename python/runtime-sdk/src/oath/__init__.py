@@ -38,6 +38,8 @@ from .errors import (
     InvalidArguments,
     NotFound,
     OathError,
+    SignInDeclined,
+    SignInRequired,
     Unsupported,
 )
 from .handles import AgentHandle, ArtifactRef, ChangeSetRef, MemoryRef, ProcessHandle, TaskRef
@@ -54,6 +56,8 @@ __all__ = [
     "NotFound",
     "OathError",
     "ProcessHandle",
+    "SignInDeclined",
+    "SignInRequired",
     "TaskRef",
     "Unsupported",
     "agents",

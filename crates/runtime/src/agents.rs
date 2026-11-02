@@ -34,7 +34,8 @@ use oath_core::event::{
 use oath_core::ids::{AgentId, ArtifactId, TaskConstraintId, TaskId};
 use oath_core::inference::InferenceRequirements;
 use oath_core::task::{
-    ContextSpec, RequestedCapability, Task, TaskConstraintKind, TaskState, WorkspaceSpec,
+    ContextSpec, ContractConstraint, RequestedCapability, Task, TaskConstraintKind, TaskState,
+    WorkspaceSpec,
 };
 use oath_core::time::Clock;
 use oath_core::workspace::WorkspaceMode;
@@ -944,7 +945,7 @@ impl AgentHost {
             let refusal = constraint.kind == TaskConstraintKind::Prohibition;
             if active.contains(&constraint.id) && (named || refusal) {
                 inherited_ids.push(constraint.id);
-                inherited_words.push(constraint.content.clone());
+                inherited_words.push(ContractConstraint::unattributed(constraint.content.clone()));
             }
         }
         for named in &request.constraints {
@@ -3156,7 +3157,7 @@ pub fn render_contract(task: &Task) -> String {
     if !task.initial_constraints.is_empty() {
         text.push_str("constraints that bind you:\n");
         for constraint in &task.initial_constraints {
-            text.push_str(&format!("  - {constraint}\n"));
+            text.push_str(&format!("  - {}\n", constraint.text));
         }
     }
     if !task.context_spec.files.is_empty() {

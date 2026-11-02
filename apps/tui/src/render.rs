@@ -608,6 +608,7 @@ mod tests {
                 agent_id: oath_core::ids::AgentId::generate(),
                 turn_id: oath_core::ids::TurnId::generate(),
                 requested_at: now,
+                from_code: false,
             }],
             ..snapshot
         };

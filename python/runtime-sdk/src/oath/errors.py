@@ -28,6 +28,25 @@ class ApprovalRequired(OathError):
     kind = "approval_required"
 
 
+class SignInRequired(OathError):
+    """The call is to a remote MCP server that needs its person to sign in,
+    and no sign-in can come for it here: on a host with no person to ask, an
+    evaluation lab's, from an executable skill's runner, or when the wait
+    lapsed with no sign-in. Where a person can be asked, the call waits for
+    their sign-in inside its execution, as a call waiting on an approval
+does."""
+
+    kind = "sign_in_required"
+
+
+class SignInDeclined(CapabilityDenied):
+    """The person declined to sign in to the remote MCP server the call
+    waited for, so the call was never sent. A kind of `CapabilityDenied`, so
+code that catches a denial catches a decline."""
+
+    kind = "sign_in_declined"
+
+
 class NotFound(OathError):
     """What the call named does not exist, or is not this session's."""
 
@@ -54,7 +73,15 @@ class HostError(OathError):
 
 _BY_KIND = {
     cls.kind: cls
-    for cls in (CapabilityDenied, ApprovalRequired, NotFound, InvalidArguments, Unsupported)
+    for cls in (
+        CapabilityDenied,
+        ApprovalRequired,
+        SignInRequired,
+        SignInDeclined,
+        NotFound,
+        InvalidArguments,
+        Unsupported,
+    )
 }
 
 

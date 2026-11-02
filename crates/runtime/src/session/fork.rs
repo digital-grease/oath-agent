@@ -38,7 +38,7 @@ use oath_core::context::{ContextAuthority, ContextPriority, FragmentKind, Semant
 use oath_core::event::{DomainEvent, NewEvent, SessionRoutePinned, StreamRef, TaskCreated};
 use oath_core::ids::{AgentId, CheckpointId, PrincipalId, SessionId, TaskId};
 use oath_core::session::{Session, SessionLifecycle, SessionStatus, TurnStatus};
-use oath_core::task::{Task, TaskState};
+use oath_core::task::{ContractConstraint, Task, TaskState};
 use oath_store::StateMutation;
 use oath_store::repository::{
     agent as agent_repo, constraint as constraint_repo, session as session_repo, task as task_repo,
@@ -229,8 +229,8 @@ impl InProcessSessionRuntime {
         };
         let mut initial_constraints = parent_task.initial_constraints.clone();
         for words in carried {
-            if !initial_constraints.contains(&words) {
-                initial_constraints.push(words);
+            if !initial_constraints.iter().any(|term| term.text == words) {
+                initial_constraints.push(ContractConstraint::unattributed(words));
             }
         }
         // The parent's contract with a new identity, as agreed now: a new

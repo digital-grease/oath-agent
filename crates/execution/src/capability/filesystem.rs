@@ -1016,6 +1016,7 @@ impl FilesystemCapability for LocalFilesystem {
                 path: request.path.clone(),
                 before: before_hash,
                 after: None,
+                target: None,
             }])?;
             std::fs::remove_file(&resolved).map_err(|e| CapabilityError::Io {
                 path: request.path.clone(),
@@ -1043,11 +1044,13 @@ impl FilesystemCapability for LocalFilesystem {
                     path: request.path.clone(),
                     before: before_hash,
                     after: None,
+                    target: None,
                 },
                 DispatchedFile {
                     path: destination.clone(),
                     before: None,
                     after: Some(after_hash.clone()),
+                    target: None,
                 },
             ]
         } else {
@@ -1055,6 +1058,7 @@ impl FilesystemCapability for LocalFilesystem {
                 path: destination.clone(),
                 before: before_hash,
                 after: Some(after_hash.clone()),
+                target: None,
             }]
         };
         mark.dispatched(files)?;

@@ -282,6 +282,14 @@ pub const MIGRATIONS: &[Migration] = &[
         sql: include_str!("migrations/0039_private_data_taint.sql"),
         rebuilds_tables: true,
     },
+    // 's records: each task's contract terms given their origins, a demand's
+    // locality, and the collection's cursor and window.
+    Migration {
+        version: 40,
+        name: "owners_review",
+        sql: include_str!("migrations/0040_owners_review.sql"),
+        rebuilds_tables: false,
+    },
 ];
 
 /// Every migration of the evaluation store, `eval.db`, in ascending version
@@ -1884,6 +1892,257 @@ mod tests {
         }
         answer("approval_1", "ALLOWED_TASK").unwrap();
         answer("approval_2", "ALLOWED_POLICY").unwrap();
+        let broken: i64 = connection
+            .query_row("SELECT COUNT(*) FROM pragma_foreign_key_check", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(broken, 0);
+    }
+
+    #[test]
+    fn migration_0040_gives_each_stored_term_its_origin_by_its_source_and_keeps_every_other_shape()
+    {
+        // A root's terms are its person's; a child's, a fork's, a fork of a
+        // fork's and a restart's are matched by their words against their
+        // chain's first root's terms and its recorded constraints, an ambiguous
+        // term taking the lowest standing and an unmatched one no origin, the
+        // order kept. A demand gains its locality, `0` before; the collection's
+        // cursor is one row; and the collection's window has its index.
+        let connection = connection();
+        connection
+            .execute_batch(
+                "CREATE TABLE schema_migrations (
+                     version    INTEGER PRIMARY KEY,
+                     name       TEXT    NOT NULL,
+                     checksum   TEXT    NOT NULL,
+                     applied_at TEXT    NOT NULL
+                 ) STRICT;",
+            )
+            .unwrap();
+        let apply = |below: i64, from: i64| {
+            for migration in MIGRATIONS
+                .iter()
+                .filter(|m| m.version >= from && m.version < below)
+            {
+                if migration.rebuilds_tables {
+                    connection
+                        .pragma_update(None, "foreign_keys", "OFF")
+                        .unwrap();
+                }
+                apply_one(&connection, migration, &checksum(migration.sql)).unwrap();
+                if migration.rebuilds_tables {
+                    connection
+                        .pragma_update(None, "foreign_keys", "ON")
+                        .unwrap();
+                }
+            }
+        };
+        apply(40, 0);
+        connection
+            .execute_batch(
+                r#"INSERT INTO principals (id, kind, display_name, tenant_scope, status, created_at)
+                   VALUES ('principal_1', 'USER', 'local', NULL, 'ACTIVE', '2026-01-01T00:00:00Z');
+                   INSERT INTO sessions (id, principal_id, status, created_at, updated_at)
+                   VALUES ('session_1', 'principal_1', 'ACTIVE', '2026-01-01T00:00:00Z',
+                           '2026-01-01T00:00:00Z'),
+                          ('session_2', 'principal_1', 'ACTIVE', '2026-01-01T00:00:00Z',
+                           '2026-01-01T00:00:00Z'),
+                          ('session_3', 'principal_1', 'ACTIVE', '2026-01-01T00:00:00Z',
+                           '2026-01-01T00:00:00Z');
+                   INSERT INTO tasks (id, session_id, parent_task_id, forked_from_task_id,
+                                      continues_task_id, objective, success_criteria,
+                                      initial_constraints, contract_version, created_at)
+                   VALUES
+                     -- A root: its person's terms, one of which a policy also refused.
+                     ('task_root', 'session_1', NULL, NULL, NULL, 'o', '[]',
+                      '["stay in src","no force pushes"]', 1, '2026-01-01T00:00:00Z'),
+                     -- A child: its parent's terms, the words of a person's and a
+                     -- policy's refusal, and a parent model's words.
+                     ('task_child', 'session_1', 'task_root', NULL, NULL, 'o', '[]',
+                      '["stay in src","no force pushes","do not touch deploy/","network to prod refused","the parent model said so"]',
+                      1, '2026-01-01T00:00:01Z'),
+                     -- A grandchild, its chain two deep.
+                     ('task_grandchild', 'session_1', 'task_child', NULL, NULL, 'o', '[]',
+                      '["do not touch deploy/","stay in src"]', 1, '2026-01-01T00:00:02Z'),
+                     -- A restart of the child.
+                     ('task_restart', 'session_1', 'task_root', NULL, 'task_child', 'o', '[]',
+                      '["stay in src","keep the changelog","the parent model said so"]', 1,
+                      '2026-01-01T00:00:03Z'),
+                     -- A fork of the root, and a fork of the fork, each carrying the
+                     -- refusals binding its parent at the cut.
+                     ('task_fork', 'session_2', NULL, 'task_root', NULL, 'o', '[]',
+                      '["stay in src","do not touch deploy/"]', 1, '2026-01-01T00:00:04Z'),
+                     ('task_fork_fork', 'session_3', NULL, 'task_fork', NULL, 'o', '[]',
+                      '["stay in src","leave the README","network to prod refused"]', 1,
+                      '2026-01-01T00:00:05Z'),
+                     -- A child with no terms at all.
+                     ('task_bare', 'session_1', 'task_root', NULL, NULL, 'o', '[]', '[]', 1,
+                      '2026-01-01T00:00:06Z');
+                   INSERT INTO task_constraints (id, task_id, kind, content, source_event_id,
+                                                 authority, status, created_at)
+                   VALUES ('constraint_1', 'task_root', 'PROHIBITION', 'do not touch deploy/',
+                           'event_1', 'USER_EXPLICIT', 'ACTIVE', '2026-01-01T00:00:00Z'),
+                          ('constraint_2', 'task_root', 'PROHIBITION', 'network to prod refused',
+                           'event_2', 'TOOL_DIRECT_OBSERVATION', 'ACTIVE',
+                           '2026-01-01T00:00:00Z'),
+                          ('constraint_3', 'task_root', 'PROHIBITION', 'no force pushes',
+                           'event_3', 'TOOL_DIRECT_OBSERVATION', 'ACTIVE',
+                           '2026-01-01T00:00:00Z'),
+                          ('constraint_4', 'task_fork', 'PROHIBITION', 'leave the README',
+                           'event_4', 'USER_EXPLICIT', 'ACTIVE', '2026-01-01T00:00:04Z'),
+                          -- The lost child's own refusal, which only its restart
+                          -- descends from.
+                          ('constraint_5', 'task_child', 'PROHIBITION', 'keep the changelog',
+                           'event_5', 'USER_EXPLICIT', 'ACTIVE', '2026-01-01T00:00:02Z');
+                   INSERT INTO context_demands (id, session_id, turn_id, agent_id, task_id,
+                       estimated_mandatory_tokens, estimated_desired_tokens,
+                       expected_output_tokens, minimum_output_capacity,
+                       structured_output_required, stable_prefix_fingerprint,
+                       cache_affinity_hint, mandatory_semantic_roles, modality_requirements,
+                       tool_requirements, created_at)
+                   VALUES ('demand_1', 'session_1', NULL, NULL, NULL, 1, 2, 3, NULL, 0, NULL,
+                           NULL, '[]', '["TEXT"]', '[]', '2026-01-01T00:00:00Z');"#,
+            )
+            .unwrap();
+        let other_columns = |connection: &Connection| -> Vec<Vec<Option<String>>> {
+            let mut statement = connection
+                .prepare(
+                    "SELECT id, session_id, parent_task_id, forked_from_task_id,
+                            continues_task_id, objective, success_criteria, contract_version,
+                            created_at
+                     FROM tasks ORDER BY id",
+                )
+                .unwrap();
+            statement
+                .query_map([], |row| {
+                    (0..9)
+                        .map(|i| row.get::<_, rusqlite::types::Value>(i))
+                        .map(|value| {
+                            value.map(|value| match value {
+                                rusqlite::types::Value::Null => None,
+                                rusqlite::types::Value::Integer(i) => Some(i.to_string()),
+                                rusqlite::types::Value::Text(t) => Some(t),
+                                other => Some(format!("{other:?}")),
+                            })
+                        })
+                        .collect::<Result<Vec<_>, _>>()
+                })
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap()
+        };
+        let before = other_columns(&connection);
+        apply(41, 40);
+        assert_eq!(
+            other_columns(&connection),
+            before,
+            "every other column of every task kept"
+        );
+
+        let terms = |task: &str| -> String {
+            connection
+                .query_row(
+                    "SELECT initial_constraints FROM tasks WHERE id = ?1",
+                    [task],
+                    |row| row.get(0),
+                )
+                .unwrap()
+        };
+        assert_eq!(
+            terms("task_root"),
+            r#"[{"text":"stay in src","origin":"PERSON"},{"text":"no force pushes","origin":"PERSON"}]"#,
+            "a root's terms are its person's, whatever else shares their words"
+        );
+        assert_eq!(
+            terms("task_child"),
+            concat!(
+                r#"[{"text":"stay in src","origin":"PERSON"},"#,
+                r#"{"text":"no force pushes","origin":"POLICY_REFUSAL"},"#,
+                r#"{"text":"do not touch deploy/","origin":"PERSON_REFUSAL"},"#,
+                r#"{"text":"network to prod refused","origin":"POLICY_REFUSAL"},"#,
+                r#"{"text":"the parent model said so"}]"#,
+            ),
+            "a child's terms by their source, an ambiguous one the lowest standing, \
+             in their order"
+        );
+        assert_eq!(
+            terms("task_grandchild"),
+            r#"[{"text":"do not touch deploy/","origin":"PERSON_REFUSAL"},{"text":"stay in src","origin":"PERSON"}]"#
+        );
+        assert_eq!(
+            terms("task_restart"),
+            concat!(
+                r#"[{"text":"stay in src","origin":"PERSON"},"#,
+                r#"{"text":"keep the changelog","origin":"PERSON_REFUSAL"},"#,
+                r#"{"text":"the parent model said so"}]"#,
+            ),
+            "a restart reads through the task it continues"
+        );
+        assert_eq!(
+            terms("task_fork"),
+            r#"[{"text":"stay in src","origin":"PERSON"},{"text":"do not touch deploy/","origin":"PERSON_REFUSAL"}]"#
+        );
+        assert_eq!(
+            terms("task_fork_fork"),
+            concat!(
+                r#"[{"text":"stay in src","origin":"PERSON"},"#,
+                r#"{"text":"leave the README","origin":"PERSON_REFUSAL"},"#,
+                r#"{"text":"network to prod refused","origin":"POLICY_REFUSAL"}]"#,
+            ),
+            "a fork of a fork reads through both cuts"
+        );
+        assert_eq!(terms("task_bare"), "[]");
+        // Each reads back as the domain's terms.
+        let read: Vec<oath_core::task::ContractConstraint> =
+            serde_json::from_str(&terms("task_child")).unwrap();
+        assert_eq!(read.len(), 5);
+        assert!(read[0].is_persons() && !read[1].is_persons() && read[2].is_persons());
+        assert_eq!(read[4].origin, None);
+
+        // A demand's locality: `0` before, and a flag.
+        let local: i64 = connection
+            .query_row(
+                "SELECT local_deployment_required FROM context_demands WHERE id = 'demand_1'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(local, 0);
+        assert!(
+            connection
+                .execute(
+                    "UPDATE context_demands SET local_deployment_required = 2",
+                    []
+                )
+                .is_err()
+        );
+
+        // The collection's cursor: one row at most.
+        let cursor = |id: i64, artifact: &str| {
+            connection.execute(
+                "INSERT INTO artifact_collection (id, examined_through_at, examined_through_id,
+                     collected_at)
+                 VALUES (?1, '2026-01-01T00:00:00Z', ?2, '2026-01-02T00:00:00Z')",
+                rusqlite::params![id, artifact],
+            )
+        };
+        assert!(cursor(2, "artifact_1").is_err(), "one row");
+        assert!(cursor(1, "").is_err(), "a position names an artifact");
+        cursor(1, "artifact_1").unwrap();
+        assert!(cursor(1, "artifact_2").is_err());
+
+        // The window's index.
+        let indexed: i64 = connection
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master
+                 WHERE type = 'index' AND name = 'artifacts_created_idx'
+                   AND tbl_name = 'artifacts'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(indexed, 1);
         let broken: i64 = connection
             .query_row("SELECT COUNT(*) FROM pragma_foreign_key_check", [], |row| {
                 row.get(0)

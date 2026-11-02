@@ -36,7 +36,7 @@ use oath_core::inference::WorkloadClass;
 use oath_core::operation::OperationStatus;
 use oath_core::principal::{Principal, PrincipalKind, PrincipalStatus};
 use oath_core::session::{LoopOutcome, Session, SessionLifecycle, SessionStatus, TurnStatus};
-use oath_core::task::{Task, TaskState, TaskStatus};
+use oath_core::task::{ContractConstraint, Task, TaskState, TaskStatus};
 use oath_core::time::Clock;
 use oath_execution::capability::filesystem::LocalFilesystem;
 use oath_execution::capability::process::LocalProcess;
@@ -5978,7 +5978,11 @@ impl InProcessSessionRuntime {
             objective: initial.objective.clone(),
             deliverable: initial.deliverable.clone(),
             success_criteria: initial.success_criteria.clone(),
-            initial_constraints: initial.initial_constraints.clone(),
+            initial_constraints: initial
+                .initial_constraints
+                .iter()
+                .map(ContractConstraint::unattributed)
+                .collect(),
             budget_id: Some(budget.id),
             result_schema: initial.result_schema.clone(),
             contract_version: 1,

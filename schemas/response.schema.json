@@ -2273,6 +2273,10 @@
         "requested_at": {
           "description": "When the call was asked for.",
           "$ref": "#/$defs/Timestamp"
+        },
+        "from_code": {
+          "description": "Whether the call came from an execution's code, which waits inside its\nexecution with its turn `RUNNING`, rather than from the model, whose turn\nwaits. A client says so as it presents the call. Additive: absent when\nfalse, and from an older host's snapshot.",
+          "type": "boolean"
         }
       },
       "required": [
@@ -4420,6 +4424,11 @@
           "description": "`IntegrationPrompt`.",
           "type": "string",
           "const": "INTEGRATION_PROMPT"
+        },
+        {
+          "description": "`UserConstraint`.",
+          "type": "string",
+          "const": "USER_CONSTRAINT"
         }
       ]
     },
@@ -4450,6 +4459,11 @@
           "description": "`TrustedProjectPolicy`.",
           "type": "string",
           "const": "TRUSTED_PROJECT_POLICY"
+        },
+        {
+          "description": "`UserConstraint`: the constraints the person set, above a trusted project's\ninstructions, additive `EXTERNAL_AGENT_ASSERTION` was.",
+          "type": "string",
+          "const": "USER_CONSTRAINT"
         },
         {
           "description": "`CurrentUserInstruction`.",

@@ -134,7 +134,9 @@
         "session.question.answered",
         "session.question.withdrawn",
         "kernel.display.produced",
-        "task.tainted"
+        "task.tainted",
+        "integration.sign_in.requested",
+        "integration.sign_in.declined"
       ]
     },
     "SessionId": {

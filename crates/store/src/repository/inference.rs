@@ -58,7 +58,8 @@ const DEMAND_COLUMNS: &str = "id, session_id, turn_id, agent_id, task_id, \
                               expected_output_tokens, minimum_output_capacity, \
                               structured_output_required, stable_prefix_fingerprint, \
                               cache_affinity_hint, mandatory_semantic_roles, \
-                              modality_requirements, tool_requirements, created_at";
+                              modality_requirements, tool_requirements, created_at, \
+                              local_deployment_required";
 
 /// Insert a pre-route context demand.
 ///
@@ -97,8 +98,9 @@ pub(crate) fn insert_demand(tx: &Transaction<'_>, demand: &ContextDemand) -> Sto
                                       expected_output_tokens, minimum_output_capacity,
                                       structured_output_required, stable_prefix_fingerprint,
                                       cache_affinity_hint, mandatory_semantic_roles,
-                                      modality_requirements, tool_requirements, created_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
+                                      modality_requirements, tool_requirements, created_at,
+                                      local_deployment_required)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
         params![
             demand.id.to_string(),
             demand.session_id.to_string(),
@@ -122,6 +124,8 @@ pub(crate) fn insert_demand(tx: &Transaction<'_>, demand: &ContextDemand) -> Sto
             )?,
             json_to_sql(DEMAND_TABLE, "tool_requirements", &demand.tool_requirements)?,
             demand.created_at.to_rfc3339(),
+            // Migration 0040's column, `0` on every demand before it.
+            demand.local_deployment_required,
         ],
     );
     match result {
@@ -203,6 +207,7 @@ fn demand_from_row(row: &rusqlite::Row<'_>) -> StoreResult<ContextDemand> {
             &column::<String>(row, 14)?,
         )?,
         created_at: timestamp_from_sql(DEMAND_TABLE, "created_at", &column::<String>(row, 15)?)?,
+        local_deployment_required: column::<bool>(row, 16)?,
     })
 }
 

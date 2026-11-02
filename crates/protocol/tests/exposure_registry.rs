@@ -308,7 +308,30 @@ fn samples() -> Vec<DomainEvent> {
         }),
         DomainEvent::KernelDisplayProduced(display()),
         DomainEvent::TaskTainted(tainted()),
+        DomainEvent::IntegrationSignInRequested(sign_in_requested()),
+        DomainEvent::IntegrationSignInDeclined(sign_in_declined()),
     ]
+}
+
+/// A call from code held for its person's sign-in.
+fn sign_in_requested() -> oath_core::event::IntegrationSignInRequested {
+    oath_core::event::IntegrationSignInRequested {
+        integration_id: oath_core::ids::ExtensionId::generate(),
+        operation_id: OperationId::generate(),
+        turn_id: TurnId::generate(),
+        agent_id: oath_core::ids::AgentId::generate(),
+        tool: "mcp.github.create_issue".into(),
+        from_code: true,
+    }
+}
+
+/// A person's decline, ending two held calls.
+fn sign_in_declined() -> oath_core::event::IntegrationSignInDeclined {
+    oath_core::event::IntegrationSignInDeclined {
+        integration_id: oath_core::ids::ExtensionId::generate(),
+        operation_ids: vec![OperationId::generate(), OperationId::generate()],
+        declined_by: PrincipalId::generate(),
+    }
 }
 
 /// A child's taint, passed from its parent.
@@ -725,6 +748,57 @@ fn a_taints_frame_names_its_source_and_never_what_was_read() {
     };
     let body = oath_protocol::event_body(&DomainEvent::TaskTainted(prompted)).expect("exposed");
     assert!(body.get("operation_id").is_none(), "{body}");
+}
+
+#[test]
+fn a_held_sign_in_and_its_decline_are_exposed_naming_calls_and_never_a_secret() {
+    // Both are on the session's stream and exposed, so a client presents a held
+    // call as it is held and takes it down however it ends; each body names the
+    // integration and the calls, and nothing of a token, an address, a scope or
+    // who declined.
+    let requested = sign_in_requested();
+    let event = DomainEvent::IntegrationSignInRequested(requested.clone());
+    assert_eq!(
+        public_name(&event).map(|name| name.as_str().to_owned()),
+        Some("integration.sign_in.requested".to_owned())
+    );
+    assert_eq!(
+        oath_protocol::event_body(&event).expect("exposed"),
+        serde_json::json!({
+            "integration_id": requested.integration_id,
+            "operation_id": requested.operation_id,
+            "turn_id": requested.turn_id,
+            "agent_id": requested.agent_id,
+            "tool": "mcp.github.create_issue",
+            "from_code": true,
+        })
+    );
+    let declined = sign_in_declined();
+    let event = DomainEvent::IntegrationSignInDeclined(declined.clone());
+    assert_eq!(
+        public_name(&event).map(|name| name.as_str().to_owned()),
+        Some("integration.sign_in.declined".to_owned())
+    );
+    assert_eq!(
+        oath_protocol::event_body(&event).expect("exposed"),
+        serde_json::json!({
+            "integration_id": declined.integration_id,
+            "operation_ids": declined.operation_ids,
+        })
+    );
+}
+
+#[test]
+fn an_artifact_collection_is_withheld_as_recoverys_events_are() {
+    // On the `SYSTEM` stream, describing the host; no client is sent it.
+    let event = DomainEvent::ArtifactCollected(oath_core::event::ArtifactCollected {
+        count: 2,
+        bytes: 1_024,
+        cutoff: oath_core::time::Timestamp::UNIX_EPOCH,
+    });
+    assert_eq!(public_name(&event), None);
+    assert!(WITHHELD.contains(&"artifact.collected"));
+    assert!(oath_protocol::event_body(&event).is_none());
 }
 
 #[test]

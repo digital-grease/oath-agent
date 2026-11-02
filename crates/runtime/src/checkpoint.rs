@@ -96,7 +96,7 @@ pub fn assemble(
         .task
         .initial_constraints
         .iter()
-        .cloned()
+        .map(|term| term.text.clone())
         .chain(records.constraints.iter().map(|c| c.content.clone()))
         .fold(Vec::new(), |mut all, constraint| {
             push_unique(&mut all, constraint);

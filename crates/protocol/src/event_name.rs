@@ -164,6 +164,12 @@ pub enum PublicEvent {
     /// A task read from a source its person marked private, so every
     /// open-world write of it asks them.
     TaskTainted,
+    /// A call to a remote MCP server was held unsent until its person signs
+    /// in, the model's or one from an execution's code.
+    IntegrationSignInRequested,
+    /// The person declined that sign-in, and the calls held for it end
+    /// unsent.
+    IntegrationSignInDeclined,
     /// The host is winding down.
     ///
     /// Not a durable event: clients to be notified and names no event, so this
@@ -253,6 +259,8 @@ impl PublicEvent {
             Self::PersonQuestionWithdrawn => "session.question.withdrawn",
             Self::KernelDisplayProduced => "kernel.display.produced",
             Self::TaskTainted => "task.tainted",
+            Self::IntegrationSignInRequested => "integration.sign_in.requested",
+            Self::IntegrationSignInDeclined => "integration.sign_in.declined",
             Self::DaemonStopping => "daemon.stopping",
             Self::SessionCaughtUp => "session.caught_up",
             Self::EvalDraftsWaiting => "eval.drafts_waiting",
@@ -318,6 +326,8 @@ impl PublicEvent {
         Self::PersonQuestionWithdrawn,
         Self::KernelDisplayProduced,
         Self::TaskTainted,
+        Self::IntegrationSignInRequested,
+        Self::IntegrationSignInDeclined,
     ];
 }
 
@@ -614,6 +624,10 @@ pub const WITHHELD: &[&str] = &[
     "integration.signed_out",
     "workspace.instruction.accepted",
     "workspace.instruction.changed",
+    // ── ──────────────────────────────────── A host start's collection of the
+    // artifacts nothing references, on the `SYSTEM` stream: it describes the
+    // host, as recovery's events do, and names no session's record.
+    "artifact.collected",
 ];
 
 /// The wire name for a durable event, or `None` if it has none.
@@ -727,6 +741,13 @@ pub const fn public_name(event: &DomainEvent) -> Option<PublicEvent> {
         // task, the kind, the private integration and the read it descends
         // from, and the task it passed from; never what was read.
         DomainEvent::TaskTainted(_) => Some(PublicEvent::TaskTainted),
+        // ── A call held for a sign-in ───────────────────────────────────────
+        // Exposed, on the session's stream: a client presents a held call as it
+        // is held, the model's or one from code, and takes it down however it
+        // ends, by a decline among others. Each body names the integration and
+        // the calls, never a token, an address or a scope's consent text.
+        DomainEvent::IntegrationSignInRequested(_) => Some(PublicEvent::IntegrationSignInRequested),
+        DomainEvent::IntegrationSignInDeclined(_) => Some(PublicEvent::IntegrationSignInDeclined),
         // Not a catch-all for convenience: `DomainEvent` is `#[non_exhaustive]`,
         // so a wildcard is mandatory, and withholding is the default.
         _ => None,

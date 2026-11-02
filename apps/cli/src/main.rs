@@ -5375,7 +5375,7 @@ fn print_task(db: &Database, task_id: oath_core::ids::TaskId) -> Result<(), CliE
         println!("  success         {criterion}");
     }
     for constraint in &task.initial_constraints {
-        println!("  constraint      {constraint}");
+        println!("  constraint      {}", constraint.text);
     }
     println!("  version         {}", task.contract_version);
     println!(

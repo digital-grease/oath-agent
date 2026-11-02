@@ -1686,6 +1686,7 @@ mod tests {
             agent_id: child,
             turn_id: turn,
             requested_at: oath_core::time::Timestamp::UNIX_EPOCH,
+            from_code: false,
         }]);
         let asks = session.unpresented_sign_ins();
         assert_eq!(asks.len(), 1);
@@ -1728,6 +1729,7 @@ mod tests {
             agent_id: root,
             turn_id: first,
             requested_at: oath_core::time::Timestamp::UNIX_EPOCH,
+            from_code: false,
         }]);
         assert_eq!(session.unpresented_sign_ins().len(), 1);
         session.sign_ins.get_mut(&integration).unwrap().request = Some(11);

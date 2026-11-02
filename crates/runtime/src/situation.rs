@@ -356,7 +356,7 @@ pub fn contract_fragment(task: &Task) -> FragmentSource {
     if !task.initial_constraints.is_empty() {
         text.push_str("constraints agreed at assignment:\n");
         for constraint in &task.initial_constraints {
-            text.push_str(&format!("  - {constraint}\n"));
+            text.push_str(&format!("  - {}\n", constraint.text));
         }
     }
     // The model is told the schema whichever route answers. A native route also

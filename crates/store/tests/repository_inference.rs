@@ -69,6 +69,8 @@ fn a_demand(h: &Harness, b: &Bootstrap, turn_id: TurnId) -> ContextDemand {
         modality_requirements: vec![Modality::Text, Modality::Image],
         tool_requirements: vec!["fs.read".into(), "process.run".into()],
         structured_output_required: true,
+        // Set, so a column dropped on the way shows.
+        local_deployment_required: true,
         stable_prefix_fingerprint: Some("blake3:0f1e2d3c".into()),
         cache_affinity_hint: Some(warm_route),
         created_at: h.now(),
@@ -451,6 +453,7 @@ fn a_demand_with_no_optional_requirements_reads_back_absent_rather_than_zero() {
         modality_requirements: Vec::new(),
         tool_requirements: Vec::new(),
         structured_output_required: false,
+        local_deployment_required: false,
         ..a_demand(&h, &b, turn_id)
     };
     commit_demand(&h, &b, &demand).expect("commit the context demand");

@@ -1426,6 +1426,8 @@ pub enum ContextRole {
     EditorContext,
     /// `IntegrationPrompt`.
     IntegrationPrompt,
+    /// `UserConstraint`.
+    UserConstraint,
 }
 
 impl TryFrom<oath_core::context::SemanticRole> for ContextRole {
@@ -1448,6 +1450,7 @@ impl TryFrom<oath_core::context::SemanticRole> for ContextRole {
             oath_core::context::SemanticRole::ExtensionCatalog => Self::ExtensionCatalog,
             oath_core::context::SemanticRole::EditorContext => Self::EditorContext,
             oath_core::context::SemanticRole::IntegrationPrompt => Self::IntegrationPrompt,
+            oath_core::context::SemanticRole::UserConstraint => Self::UserConstraint,
             other => {
                 return Err(UnmappedValue {
                     vocabulary: "ContextRole",
@@ -1511,6 +1514,9 @@ pub enum ContextStanding {
     ActiveTaskState,
     /// `TrustedProjectPolicy`.
     TrustedProjectPolicy,
+    /// `UserConstraint`: the constraints the person set, above a trusted
+    /// project's instructions, additive `EXTERNAL_AGENT_ASSERTION` was.
+    UserConstraint,
     /// `CurrentUserInstruction`.
     CurrentUserInstruction,
     /// `AdminSystemPolicy`.
@@ -1527,6 +1533,7 @@ impl From<oath_core::context::ContextAuthority> for ContextStanding {
             oath_core::context::ContextAuthority::TrustedProjectPolicy => {
                 Self::TrustedProjectPolicy
             }
+            oath_core::context::ContextAuthority::UserConstraint => Self::UserConstraint,
             oath_core::context::ContextAuthority::CurrentUserInstruction => {
                 Self::CurrentUserInstruction
             }
@@ -2157,6 +2164,25 @@ mod tests {
         }
     }
 
+    // Each standing and role reaches the wire as the domain spells it, the
+    // person's constraints' among them, so a client never reads one fragment's
+    // standing as another's.
+    #[test]
+    fn each_standing_and_role_crosses_the_wire_as_the_domain_spells_it() {
+        for authority in oath_core::context::ContextAuthority::ALL {
+            assert_eq!(
+                serde_json::to_value(ContextStanding::from(*authority)).unwrap(),
+                serde_json::to_value(authority).unwrap()
+            );
+        }
+        for role in oath_core::context::SemanticRole::ALL {
+            assert_eq!(
+                serde_json::to_value(ContextRole::try_from(*role).unwrap()).unwrap(),
+                serde_json::to_value(role).unwrap()
+            );
+        }
+    }
+
     // A pin on the wire is the domain's, both ways, and a provider is named in
     // the domain by its configuration name.
     #[test]
@@ -2440,9 +2466,12 @@ mod tests {
             agent_id: AgentId::generate(),
             turn_id: TurnId::generate(),
             requested_at: Timestamp::UNIX_EPOCH,
+            from_code: false,
         };
         let json = serde_json::to_value(&pending).unwrap();
         assert!(json.get("issuer").is_none());
+        // A model's call says nothing of code.
+        assert!(json.get("from_code").is_none());
         let mut fields: Vec<&String> = json.as_object().unwrap().keys().collect();
         fields.sort();
         assert_eq!(
@@ -2462,6 +2491,16 @@ mod tests {
         assert_eq!(
             serde_json::from_value::<PendingSignIn>(json).unwrap(),
             pending
+        );
+        let from_code = PendingSignIn {
+            from_code: true,
+            ..pending
+        };
+        let json = serde_json::to_value(&from_code).unwrap();
+        assert_eq!(json["from_code"], true);
+        assert_eq!(
+            serde_json::from_value::<PendingSignIn>(json).unwrap(),
+            from_code
         );
     }
 
@@ -2978,6 +3017,12 @@ pub struct PendingSignIn {
     pub turn_id: TurnId,
     /// When the call was asked for.
     pub requested_at: Timestamp,
+    /// Whether the call came from an execution's code, which waits inside
+    /// its execution with its turn `RUNNING`, rather than from the model,
+    /// whose turn waits. A client says so as it presents the call. Additive:
+    /// absent when false, and from an older host's snapshot.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub from_code: bool,
 }
 
 /// A project instruction file of the session's folder that changed while

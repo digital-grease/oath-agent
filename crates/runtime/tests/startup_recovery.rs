@@ -655,6 +655,7 @@ fn a_patch_its_host_stopped_is_settled_by_what_its_files_hold() {
                 path: path.to_owned(),
                 before: Some(digest(before)),
                 after: Some(digest(after)),
+                target: None,
             }]),
         )
         .0
@@ -677,6 +678,7 @@ fn a_patch_its_host_stopped_is_settled_by_what_its_files_hold() {
             path: "src/created.rs".to_owned(),
             before: None,
             after: Some(digest(after)),
+            target: None,
         }]),
     );
     // A mark written had no files: nothing to compare.

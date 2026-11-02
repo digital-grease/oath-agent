@@ -24,7 +24,9 @@ use oath_core::ids::{
 };
 use oath_core::principal::{Principal, PrincipalKind, PrincipalStatus};
 use oath_core::session::{Session, SessionLifecycle, SessionStatus, Turn, TurnStatus};
-use oath_core::task::{Task, TaskPlanRef, TaskState, TaskStateField, TaskStatus};
+use oath_core::task::{
+    ConstraintOrigin, ContractConstraint, Task, TaskPlanRef, TaskState, TaskStateField, TaskStatus,
+};
 use oath_core::time::Timestamp;
 use oath_store::repository::{principal, session, task};
 use oath_store::{EventQuery, EventStore, SqliteEventStore, StateMutation, StoreError};
@@ -1179,9 +1181,12 @@ fn a_task_contract_round_trips_every_field() {
         ],
         // Contractual, and deliberately worded unlike the success criteria: the
         // two are adjacent JSON columns, so a swapped index must show.
+        // Each term keeps where it came from, one of each, and one with none.
         initial_constraints: vec![
-            "do not touch the vendored tree".into(),
-            "no new dependencies".into(),
+            ContractConstraint::new("do not touch the vendored tree", ConstraintOrigin::Person),
+            ContractConstraint::new("no new dependencies", ConstraintOrigin::PersonRefusal),
+            ContractConstraint::new("not production", ConstraintOrigin::PolicyRefusal),
+            ContractConstraint::unattributed("no force pushes"),
         ],
         budget_id: Some(budget_id),
         result_schema: Some(serde_json::json!({
@@ -1219,12 +1224,18 @@ fn a_task_contract_round_trips_every_field() {
         "criteria keep their order, not just their membership"
     );
     assert_eq!(
-        stored.initial_constraints,
-        vec![
-            "do not touch the vendored tree".to_owned(),
-            "no new dependencies".to_owned()
+        stored.initial_constraints, task.initial_constraints,
+        "restrictions present at assignment are contractual, each with its origin"
+    );
+    assert_eq!(
+        stored.constraint_words(),
+        [
+            "do not touch the vendored tree",
+            "no new dependencies",
+            "not production",
+            "no force pushes"
         ],
-        "restrictions present at assignment are contractual"
+        "the words in order, for every reader that wants only them"
     );
     assert_eq!(stored.budget_id, Some(budget_id));
     assert_eq!(
@@ -1250,6 +1261,45 @@ fn a_task_contract_round_trips_every_field() {
     assert!(
         task::get(&reader, unknown.id).unwrap().is_none(),
         "an absent row reads as None"
+    );
+}
+
+// A task stored s terms as bare strings; each reads back as the same words with
+// no origin, standing where every term stood before, and a term is written back
+// as an object, its origin only when known.
+#[test]
+fn a_term_stored_as_a_bare_string_reads_back_as_its_words_with_no_origin() {
+    let h = Harness::new();
+    let b = h.bootstrap();
+    let task = plain_task(&h, b.session_id, "older terms");
+    insert_task(&h, &task).expect("insert task");
+    rusqlite::Connection::open(h.db.path())
+        .unwrap()
+        .execute(
+            "UPDATE tasks SET initial_constraints = ?2 WHERE id = ?1",
+            rusqlite::params![
+                task.id.to_string(),
+                r#"["do not touch generated files",{"text":"stay in src","origin":"PERSON"}]"#
+            ],
+        )
+        .unwrap();
+    let reader = h.db.reader().unwrap();
+    let stored = task::get(&reader, task.id).unwrap().expect("task row");
+    assert_eq!(
+        stored.initial_constraints,
+        [
+            ContractConstraint::unattributed("do not touch generated files"),
+            ContractConstraint::new("stay in src", ConstraintOrigin::Person),
+        ]
+    );
+    assert_eq!(
+        stored.initial_constraints[0].standing(),
+        oath_core::context::ContextAuthority::ActiveTaskState,
+        "a term with no origin fails closed"
+    );
+    assert_eq!(
+        serde_json::to_string(&stored.initial_constraints).unwrap(),
+        r#"[{"text":"do not touch generated files"},{"text":"stay in src","origin":"PERSON"}]"#
     );
 }
 

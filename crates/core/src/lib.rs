@@ -51,6 +51,8 @@
 //! scope's item in [`capability`], and the `OAUTH_SESSION` credential source in
 //! [`inference`]. Moved address classes here, to [`address`], so the host's own
 //! fetches of an MCP server's metadata refuse what the egress gateway refuses.
+//! Added a contract term's origin, [`task::ContractConstraint`], and the person's
+//! own standing and role, `USER_CONSTRAINT`, in [`context`].
 
 #![forbid(unsafe_code)]
 

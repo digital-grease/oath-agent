@@ -524,7 +524,7 @@ impl TaskView {
             objective: task.objective.clone(),
             deliverable: task.deliverable.clone(),
             success_criteria: task.success_criteria.clone(),
-            initial_constraints: task.initial_constraints.clone(),
+            initial_constraints: task.constraint_words(),
             contract_version: task.contract_version,
             has_result_schema: task.result_schema.is_some(),
             state: TaskStateView {

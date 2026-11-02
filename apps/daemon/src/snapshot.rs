@@ -278,6 +278,7 @@ pub fn pending_sign_in(pending: oath_runtime::PendingSignIn) -> oath_protocol::d
         agent_id: pending.agent_id,
         turn_id: pending.turn_id,
         requested_at: pending.requested_at,
+        from_code: pending.from_code,
     }
 }
 
