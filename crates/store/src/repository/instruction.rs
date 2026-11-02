@@ -223,12 +223,15 @@ fn reaching(
 /// began after it, or is publishing still; a process of a folder,
 /// mounting it writable, not ended by then; a session of this host
 /// deleted after it, whose records are gone with it; or a root agent's
-/// `patch` in a folder that started and had not ended by then, whatever
-/// path it names. A patch reaches the file it names through any link in
-/// its folder, and the link may be gone by the time the file is read, so
-/// what a patch names never says what it wrote; like a writable process,
-/// any patch counts, failing closed (**judgment**). A child's own writes
-/// are to its view, and reach the folder only in a published change set.
+/// `patch` in a folder that started and had not ended by then and wrote
+/// the file. A patch reaches the file it names through any link in its
+/// folder, and the link may be gone or moved by the time the file is read,
+/// so what a patch names never says what it wrote; its dispatch mark
+/// records the file each write reaches, resolved before it wrote, and a
+/// patch counts when a target is the file's path in its folder, when its
+/// mark, written, names none, and while it is started and not yet marked
+/// (`patch_may_have_written`). A child's own writes are to its view, and reach
+/// the folder only in a published change set.
 ///
 /// # Errors
 ///
@@ -310,27 +313,74 @@ pub fn writers_since(
     // however long before `after` it was asked for, so a call held for an
     // approval across an acceptance and run after it counts. A call
     // refused before it started wrote nothing. Every call, the model's or
-    // code's, is an operation whose kind is its tool's name.
-    for (folder, _) in &folders {
-        if any(
-            "SELECT 1 FROM operations o
-             JOIN events e ON e.agent_id = o.agent_id AND e.type = 'tool.call.requested'
-                 AND json_extract(e.payload, '$.operation_id') = o.id
-             JOIN sessions s ON s.id = e.session_id AND s.root_agent_id = e.agent_id
-             WHERE o.kind = 'patch' AND o.started_at IS NOT NULL AND e.workspace_id = ?2
-               AND (o.status IN ('REQUESTED', 'AUTHORIZED', 'STARTED')
-                    OR o.id IN (
-                        SELECT json_extract(t.payload, '$.operation_id') FROM events t
-                        WHERE t.type IN ('operation.completed', 'operation.failed',
-                                         'operation.cancelled', 'operation.unknown')
-                          AND t.global_seq > ?1))
-             LIMIT 1",
-            &[&after, folder],
-        )? {
-            return Ok(Some(InstructionWriter::FileTool));
+    // code's, is an operation whose kind is its tool's name. Its dispatch
+    // mark, on its own stream, says which files it wrote.
+    let mut patches = connection.prepare(
+        "SELECT o.status, o.dispatched_at IS NOT NULL,
+                (SELECT m.payload FROM events m
+                 WHERE m.stream_kind = 'OPERATION' AND m.stream_id = o.id
+                   AND m.type = 'operation.dispatched'
+                 ORDER BY m.stream_seq LIMIT 1)
+         FROM operations o
+         JOIN events e ON e.agent_id = o.agent_id AND e.type = 'tool.call.requested'
+             AND json_extract(e.payload, '$.operation_id') = o.id
+         JOIN sessions s ON s.id = e.session_id AND s.root_agent_id = e.agent_id
+         WHERE o.kind = 'patch' AND o.started_at IS NOT NULL AND e.workspace_id = ?2
+           AND (o.status IN ('REQUESTED', 'AUTHORIZED', 'STARTED')
+                OR o.id IN (
+                    SELECT json_extract(t.payload, '$.operation_id') FROM events t
+                    WHERE t.type IN ('operation.completed', 'operation.failed',
+                                     'operation.cancelled', 'operation.unknown')
+                      AND t.global_seq > ?1))",
+    )?;
+    for (folder, path) in &folders {
+        let mut rows = patches.query(params![after, folder])?;
+        while let Some(row) = rows.next()? {
+            let status: String = row.get(0)?;
+            let marked: bool = row.get(1)?;
+            let mark: Option<String> = row.get(2)?;
+            let mark = mark
+                .map(|payload| {
+                    serde_json::from_str::<oath_core::event::OperationDispatched>(&payload)
+                        .map_err(|e| StoreError::corrupt("events", "payload", e))
+                })
+                .transpose()?;
+            if patch_may_have_written(&status, marked, mark.as_ref(), path) {
+                return Ok(Some(InstructionWriter::FileTool));
+            }
         }
     }
     Ok(None)
+}
+
+/// Whether a root agent's `patch` in the window may have written `path`,
+/// relative to its folder, by its dispatch mark: `mark` is its
+/// `operation.dispatched`, `marked` whether its row says it was dispatched, and
+/// `status` how it stands.
+///
+/// - A mark counts it when one of its files may be `path`
+///   ([`oath_core::event::DispatchedFile::may_have_written`]): its target
+///   is `path`, or it names no target, written, or a file no one path names. A
+///   mark naming no file at all says nothing, and counts it.
+/// - A row marked dispatched with no mark in the ledger, which migration gave
+///   an operation started before it, counts it.
+/// - With no mark, one started and not yet marked counts, its targets not
+///   yet known, failing closed, until its mark is written. One that ended
+///   `FAILED` or `CANCELLED` unmarked wrote nothing and does not count.
+///   **Judgment**: one that ended any other way unmarked counts: a patch has
+///   completed unmarked only wrote marks, and what it wrote is not known.
+fn patch_may_have_written(
+    status: &str,
+    marked: bool,
+    mark: Option<&oath_core::event::OperationDispatched>,
+    path: &str,
+) -> bool {
+    match mark {
+        Some(mark) => {
+            mark.files.is_empty() || mark.files.iter().any(|file| file.may_have_written(path))
+        }
+        None => marked || !matches!(status, "FAILED" | "CANCELLED"),
+    }
 }
 
 fn from_row(row: &rusqlite::Row<'_>) -> StoreResult<InstructionFile> {

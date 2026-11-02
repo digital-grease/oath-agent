@@ -295,7 +295,8 @@ pub trait FilesystemCapability: Send + Sync + std::fmt::Debug {
     /// Apply a patch to one file, under an authorization, marking it
     /// dispatched through `mark` once its result is computed and before its
     /// first file is written, with each file's digest before and after
-    /// (item 3).
+    /// (item 3) and the file its write reaches through the root's links, its
+    /// target.
     ///
     /// # Errors
     ///
@@ -1011,12 +1012,13 @@ impl FilesystemCapability for LocalFilesystem {
 
         let before_hash = exists.then(|| content_hash(before.as_bytes()));
         if deleted {
-            // Nothing is written before the mark.
+            // Nothing is written before the mark. Removing a name unlinks that
+            // name alone, whatever else links its file.
             mark.dispatched(vec![DispatchedFile {
                 path: request.path.clone(),
                 before: before_hash,
                 after: None,
-                target: None,
+                target: self.reached(&resolved, false),
             }])?;
             std::fs::remove_file(&resolved).map_err(|e| CapabilityError::Io {
                 path: request.path.clone(),
@@ -1037,20 +1039,23 @@ impl FilesystemCapability for LocalFilesystem {
         let target = self.root.resolve(&destination)?;
         // What the patch will leave, file by file, so the next host can tell
         // from the files alone whether it was applied: a rename names the file
-        // it empties and the one it fills.
+        // it empties and the one it fills. Each names the file its write
+        // reaches through the folder's links, its target: a rename's
+        // destination is a file it makes, and only a file that existed is
+        // written in place.
         let files = if target != resolved && exists {
             vec![
                 DispatchedFile {
                     path: request.path.clone(),
                     before: before_hash,
                     after: None,
-                    target: None,
+                    target: self.reached(&resolved, false),
                 },
                 DispatchedFile {
                     path: destination.clone(),
                     before: None,
                     after: Some(after_hash.clone()),
-                    target: None,
+                    target: self.reached(&target, false),
                 },
             ]
         } else {
@@ -1058,7 +1063,7 @@ impl FilesystemCapability for LocalFilesystem {
                 path: destination.clone(),
                 before: before_hash,
                 after: Some(after_hash.clone()),
-                target: None,
+                target: self.reached(&target, exists),
             }]
         };
         mark.dispatched(files)?;
@@ -1102,6 +1107,22 @@ impl LocalFilesystem {
                 None
             }
         }
+    }
+
+    /// The workspace-relative path of `resolved`, a file a patch writes as
+    /// [`WorkspaceRoot::resolve`] resolved it through the folder's links:
+    /// the target its dispatch mark names. `None`, which counts the patch as a
+    /// writer of every file of the folder, when no one path names what it
+    /// writes: a file written `in_place` that has another hard link, whose
+    /// content every name of it shows, and one whose links cannot be read. A
+    /// patch never writes the root itself, which it cannot read or create as a
+    /// file.
+    fn reached(&self, resolved: &Path, in_place: bool) -> Option<String> {
+        use std::os::unix::fs::MetadataExt as _;
+        if in_place && !std::fs::metadata(resolved).is_ok_and(|held| held.nlink() <= 1) {
+            return None;
+        }
+        self.root.relativize(resolved)
     }
 
     /// Whether a write at `relative`, as named or resolved through any link

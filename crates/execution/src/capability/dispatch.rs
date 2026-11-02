@@ -22,8 +22,8 @@ use crate::error::CapabilityResult;
 /// What records that a call's effect is about to leave the host.
 pub trait DispatchMark: Send {
     /// Record the mark, in its own commit, before returning; `files` are a
-    /// patch's, each with its content's digest before, and empty for every
-    /// other effect.
+    /// patch's, each with its content's digest before and, the file its write
+    /// reaches through the folder's links, and empty for every other effect.
     ///
     /// # Errors
     ///

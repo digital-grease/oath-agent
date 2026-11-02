@@ -697,7 +697,8 @@ fn during_a_model_call_the_invocation_is_unknown_and_charges_nothing() {
     continues(&lab, session, turn.id);
 }
 
-// Item 3: a patch is settled from what its file holds.
+// Item 3: a patch is settled from what its file holds. Its mark, committed
+// before the host was killed, names the file its write reaches, its target.
 #[test]
 fn a_patch_killed_before_its_write_is_cancelled_and_after_it_completed() {
     let before = Lab::new();
@@ -706,6 +707,23 @@ fn a_patch_killed_before_its_write_is_cancelled_and_after_it_completed() {
         session,
         &[fix_line_two(), answer("fixed")],
         Some("turn.operation_dispatched"),
+    );
+    let marked: Vec<_> = before
+        .events()
+        .into_iter()
+        .filter_map(|event| match event.payload {
+            DomainEvent::OperationDispatched(dispatched) => Some(dispatched.files),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(marked.len(), 1, "one mark");
+    assert_eq!(
+        marked[0]
+            .iter()
+            .map(|file| (file.path.as_str(), file.target.as_deref()))
+            .collect::<Vec<_>>(),
+        vec![("src/lib.rs", Some("src/lib.rs"))],
+        "the mark names the file the write reaches"
     );
     before.start_a_host();
     assert_eq!(before.operation("patch").status, OperationStatus::Cancelled);

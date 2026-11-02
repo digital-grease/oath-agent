@@ -18,7 +18,9 @@
 //! could have written a folder's instruction file ([`repository::instruction`]).
 //! Its constraint repository ([`repository::constraint`]) records a
 //! `USER_EXPLICIT` constraint, a person's refusal, only from a person's
-//! `approval.denied` on its own task's stream.
+//! `approval.denied` on its own task's stream, and an instruction file's writers
+//! count a root agent's patch only when its dispatch mark names that file as a
+//! target, or names none.
 //!
 //! # The shape of the thing
 //!

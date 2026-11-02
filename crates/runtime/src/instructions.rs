@@ -298,8 +298,8 @@ pub struct Reader<'a> {
     /// The ledger's writer, for the records a read changes.
     pub writer: &'a EventWriter,
     /// Where a call's arguments past the inline bound are kept. Not read
-    /// to judge a patch, which counts whatever it names, and kept for the
-    /// reader's callers.
+    /// to judge a patch, which is judged by the targets its dispatch mark
+    /// names, never by its arguments, and kept for the reader's callers.
     pub artifacts: &'a dyn ArtifactStore,
     /// The host's clock.
     pub clock: &'a dyn Clock,

@@ -49,7 +49,9 @@
 //! exempts, and what a local server's or a skill's launch declares it may reach and hold. Moved address
 //! classes here, to [`address`], so the host's own fetches of an MCP server's metadata refuse what the
 //! egress gateway refuses. Added a contract term's origin, [`task::ContractConstraint`], and the
-//! person's own standing and role, `USER_CONSTRAINT`, in [`context`].
+//! person's own standing and role, `USER_CONSTRAINT`, in [`context`], and a patch's target on its
+//! dispatch mark, with the rule for whether the patch may have written a file,
+//! [`event::DispatchedFile::may_have_written`].
 
 #![forbid(unsafe_code)]
 

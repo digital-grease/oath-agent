@@ -866,11 +866,12 @@ pub enum InstructionWriter {
     /// background process, a kernel, a local server or a skill. Coarse, and
     /// failing closed: the host cannot tell whether it wrote this file.
     Process,
-    /// A root agent's file tool, `patch`, from the model or from code, ran
-    /// in the folder or in one that holds the file. Coarse, and failing
-    /// closed, as for a process: a patch writes whatever its path resolves
-    /// to through the links in its folder, so the path it names does not
-    /// tell which file it wrote.
+    /// A root agent's file tool, `patch`, from the model or from code, wrote
+    /// the file, in the folder or in one that holds it: its dispatch mark
+    /// names the file as a target, resolved through the links in its folder
+    /// before it wrote, since the path it names does not tell which file it
+    /// wrote; or its mark names no target, one written, or it is started and
+    /// not yet marked, each failing closed.
     FileTool,
     /// A session of this host was deleted, and with it the record of what
     /// its agents did, so whether one wrote the file can no longer be told.

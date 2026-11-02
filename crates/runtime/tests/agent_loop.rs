@@ -675,7 +675,7 @@ fn each_effect_is_marked_dispatched_before_it_leaves_and_a_read_is_not() {
             path: "src/lib.rs".to_owned(),
             before: Some(before),
             after: Some(after),
-            target: None,
+            target: Some("src/lib.rs".to_owned()),
         }]
     );
     assert!(row(patch).dispatched_at.is_some());

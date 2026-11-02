@@ -1333,6 +1333,47 @@ pub struct DispatchedFile {
     pub target: Option<String>,
 }
 
+impl DispatchedFile {
+    /// Whether the patch whose mark names this file may have written the
+    /// file at `path`, relative to the same folder: always when it names no
+    /// target, a mark written or a file no one path names, and otherwise when
+    /// its target is `path`.
+    ///
+    /// **Judgment**: the two are compared component by component without regard
+    /// to case, and a target component that is an 8.3 short name, such as
+    /// `AGENTS~1.MD`, is taken to be any name, since on a folder whose
+    /// filesystem folds case or keeps short names the target the capability
+    /// resolved is spelled as the patch named it, not as the file is listed.
+    /// Each widens what counts, so neither lets a write through.
+    #[must_use]
+    pub fn may_have_written(&self, path: &str) -> bool {
+        let Some(target) = &self.target else {
+            return true;
+        };
+        let target: Vec<&str> = target.split('/').filter(|c| !c.is_empty()).collect();
+        let path: Vec<&str> = path.split('/').filter(|c| !c.is_empty()).collect();
+        target.len() == path.len()
+            && target.iter().zip(&path).all(|(written, named)| {
+                written.to_lowercase() == named.to_lowercase() || may_be_short_name(written)
+            })
+    }
+}
+
+/// Whether `name`, one path component, has the form of an 8.3 short name:
+/// a base of at most eight characters ending in `~` and a number, then at
+/// most a three-character extension.
+fn may_be_short_name(name: &str) -> bool {
+    let (base, extension) = name.rsplit_once('.').unwrap_or((name, ""));
+    let Some((stem, number)) = base.rsplit_once('~') else {
+        return false;
+    };
+    !stem.is_empty()
+        && base.len() <= 8
+        && extension.len() <= 3
+        && !number.is_empty()
+        && number.bytes().all(|b| b.is_ascii_digit())
+}
+
 /// An operation ended `CANCELLED`: its effect never happened.
 ///
 /// Stopped before it was dispatched, by request or because its host stopped,
@@ -5124,6 +5165,62 @@ mod tests {
             DomainEvent::OperationDispatched(now).schema_version(),
             SchemaVersion::V1
         );
+    }
+
+    // A patch's mark says which file it wrote by its target, so it may have
+    // written a file only when the target is that file's path; a mark with no
+    // target, written or naming a file no one path names, may have written any.
+    #[test]
+    fn a_patch_may_have_written_only_its_target_and_any_file_when_it_names_none() {
+        let file = |target: Option<&str>| DispatchedFile {
+            path: "CLAUDE.md".into(),
+            before: Some("blake3:aa".into()),
+            after: Some("blake3:bb".into()),
+            target: target.map(Into::into),
+        };
+        let through_a_link = file(Some("AGENTS.md"));
+        assert!(through_a_link.may_have_written("AGENTS.md"));
+        assert!(
+            !through_a_link.may_have_written("CLAUDE.md"),
+            "the path a patch names is not what it wrote"
+        );
+        assert!(!through_a_link.may_have_written("docs/AGENTS.md"));
+        assert!(!file(Some("docs/AGENTS.md")).may_have_written("AGENTS.md"));
+        assert!(file(Some("docs/AGENTS.md")).may_have_written("docs/AGENTS.md"));
+        assert!(!file(Some("notes.md")).may_have_written("AGENTS.md"));
+
+        let unknown = file(None);
+        for path in ["AGENTS.md", "docs/AGENTS.md", "CLAUDE.md"] {
+            assert!(unknown.may_have_written(path), "{path}");
+        }
+    }
+
+    // 's judgment: on a folder whose filesystem folds case or keeps 8.3 short
+    // names, the target is spelled as the patch named it, so it is compared
+    // without regard to case and a short name stands for any; each counts more,
+    // never less.
+    #[test]
+    fn a_target_spelled_in_another_case_or_as_a_short_name_still_counts() {
+        let file = |target: &str| DispatchedFile {
+            path: target.into(),
+            before: None,
+            after: Some("blake3:bb".into()),
+            target: Some(target.into()),
+        };
+        assert!(file("agents.md").may_have_written("AGENTS.md"));
+        assert!(file("Docs/Agents.MD").may_have_written("docs/AGENTS.md"));
+        assert!(file("AGENTS~1.MD").may_have_written("AGENTS.md"));
+        assert!(file("DOCS~1/AGENTS.md").may_have_written("docs/AGENTS.md"));
+        assert!(file("docs/AGENT~12").may_have_written("docs/AGENTS.md"));
+        // A short name stands for one component, never a different depth,
+        // and a name that only looks like one is compared as written.
+        assert!(!file("AGENTS~1.MD").may_have_written("docs/AGENTS.md"));
+        assert!(!file("notes~draft.md").may_have_written("AGENTS.md"));
+        assert!(!file("AB~CD.MD").may_have_written("AGENTS.md"));
+        assert!(!file("LONGNAME~1.MD").may_have_written("AGENTS.md"));
+        assert!(!file("~1.MD").may_have_written("AGENTS.md"));
+        assert!(!file("AGENTS~.MD").may_have_written("AGENTS.md"));
+        assert!(!file("AGENTS~1.LONG").may_have_written("AGENTS.md"));
     }
 
     #[test]
