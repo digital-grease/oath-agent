@@ -782,6 +782,7 @@ fn elevation(network: &[String], env_refs: &[(&str, &str)]) -> ProcessElevation 
             vec![ProcessGrantRequest {
                 capability: "network.connect".into(),
                 destinations: network.to_vec(),
+                paths: Vec::new(),
             }]
         },
         env_refs: env_refs
@@ -1430,7 +1431,9 @@ fn a_server_whose_certificate_fails_verification_is_refused() {
 fn a_process_without_a_stand_in_is_tunnelled_untouched_and_never_given_the_authority() {
     let lab = Lab::new();
     let (host, port) = lab.api();
-    let ca = lab.workspace.join("test-root.pem");
+    // A `.crt`: a `.pem` in the workspace is a secret path, which the
+    // sandbox masks.
+    let ca = lab.workspace.join("test-root.crt");
     std::fs::write(
         &ca,
         oath_execution::egress::authority::certificate_pem(&lab.pki_root),
@@ -1443,7 +1446,7 @@ fn a_process_without_a_stand_in_is_tunnelled_untouched_and_never_given_the_autho
             "kind": "request", "scheme": "https", "host": host, "port": port, "path": "/",
             "headers": {"Authorization": "Bearer something-of-its-own",
                         "Accept-Encoding": "gzip"},
-            "cafile": "/workspace/test-root.pem",
+            "cafile": "/workspace/test-root.crt",
         },
     ]);
     let (outcome, results) = lab.probe(&actions, &[], &lab.network());

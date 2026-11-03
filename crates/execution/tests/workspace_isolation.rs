@@ -1338,26 +1338,26 @@ fn a_write_that_fails_mid_publish_is_undone_at_once_and_leaves_no_journal_open()
 
 #[test]
 fn a_publish_keeps_the_targets_permissions_and_changes_only_what_the_change_set_changed() {
-    // A person's 0600 secret stays 0600, a `chmod +x` the person made after the
+    // A person's 0600 file stays 0600, a `chmod +x` the person made after the
     // view was taken is kept, and an executable bit the change set set is set.
     let lab = Lab::new();
-    std::fs::write(lab.host.join(".env"), "KEY=1\n").unwrap();
-    chmod(&lab.host.join(".env"), 0o600);
+    std::fs::write(lab.host.join("private.conf"), "KEY=1\n").unwrap();
+    chmod(&lab.host.join("private.conf"), 0o600);
     let service = lab.service();
     let root = lab.root(&service);
     let view = service
         .create_view(root.id, WorkspaceMode::OverlayRw, None, &lab.by())
         .unwrap();
     let dir = service.directory(&view);
-    std::fs::write(dir.join(".env"), "KEY=2\n").unwrap();
+    std::fs::write(dir.join("private.conf"), "KEY=2\n").unwrap();
     std::fs::write(dir.join("notes.txt"), "changed\n").unwrap();
     chmod(&dir.join("README.md"), 0o755);
     let changeset = service.finalize(view.id, Vec::new(), &lab.by()).unwrap();
     chmod(&lab.host.join("notes.txt"), 0o744);
 
     assert_eq!(lab.publish(&root, changeset.id), PublishOutcome::Published);
-    assert_eq!(lab.read(".env"), "KEY=2\n");
-    assert_eq!(mode(&lab.host.join(".env")), 0o600);
+    assert_eq!(lab.read("private.conf"), "KEY=2\n");
+    assert_eq!(mode(&lab.host.join("private.conf")), 0o600);
     assert_eq!(lab.read("notes.txt"), "changed\n");
     assert_eq!(mode(&lab.host.join("notes.txt")), 0o744, "the person's +x");
     assert_eq!(lab.read("README.md"), "# project\n");
@@ -2228,4 +2228,135 @@ fn publishing_refuses_a_change_set_that_makes_a_repository_without_a_git() {
         "# project\n",
         "nothing of it written"
     );
+}
+
+// A child's copy view carries a secret path as an empty file, and another name
+// of a secret file emptied too; a secret path the child writes is in no change
+// set, nor is a path that became secret since the view was made, never as a
+// deletion.
+#[test]
+fn a_copy_view_holds_a_secret_path_empty_and_no_change_set_carries_one() {
+    let lab = Lab::new();
+    std::fs::write(lab.host.join(".env"), "TOKEN=s3cr3t\n").unwrap();
+    std::fs::hard_link(lab.host.join(".env"), lab.host.join("alias.txt")).unwrap();
+    std::fs::write(lab.host.join("later.cfg"), "plain\n").unwrap();
+    let classified = oath_execution::protected::ClassifiedPaths::none();
+    let service = lab
+        .service()
+        .with_classifications(Arc::new(Classified(classified.clone())));
+    let root = lab.root(&service);
+    let view = service
+        .create_view(root.id, WorkspaceMode::OverlayRw, None, &lab.by())
+        .unwrap();
+    let dir = service.directory(&view);
+    assert_eq!(std::fs::read_to_string(dir.join(".env")).unwrap(), "");
+    assert_eq!(std::fs::read_to_string(dir.join("alias.txt")).unwrap(), "");
+    assert_eq!(lab.read(".env"), "TOKEN=s3cr3t\n", "the root's own is kept");
+    let base = lab
+        .artifacts
+        .get(view.base_manifest_artifact_id.unwrap())
+        .unwrap();
+    let base: oath_core::workspace::WorkspaceManifest = serde_json::from_slice(&base).unwrap();
+    assert!(!base.files.contains_key(".env"));
+    std::fs::write(dir.join(".env"), "TOKEN=child\n").unwrap();
+    std::fs::write(dir.join("app.key"), "new\n").unwrap();
+    std::fs::write(dir.join("README.md"), "# changed\n").unwrap();
+    std::fs::remove_file(dir.join("later.cfg")).unwrap();
+    classified.replace_secrets(vec!["later.cfg".to_owned()], Vec::new());
+    let changeset = service.finalize(view.id, Vec::new(), &lab.by()).unwrap();
+    let paths: Vec<&str> = changeset
+        .file_changes
+        .iter()
+        .map(|c| c.path.as_str())
+        .collect();
+    assert_eq!(paths, ["README.md"]);
+    assert_eq!(lab.publish(&root, changeset.id), PublishOutcome::Published);
+    assert_eq!(lab.read(".env"), "TOKEN=s3cr3t\n");
+    assert_eq!(lab.read("later.cfg"), "plain\n");
+}
+
+// Publishing refuses a change set naming a path its target's root takes for
+// secret when the publish runs, writing nothing.
+#[test]
+fn publishing_refuses_a_change_set_naming_a_secret_path() {
+    let lab = Lab::new();
+    std::fs::write(lab.host.join("deploy.cfg"), "a = 1\n").unwrap();
+    let service = lab.service();
+    let root = lab.root(&service);
+    let view = service
+        .create_view(root.id, WorkspaceMode::OverlayRw, None, &lab.by())
+        .unwrap();
+    let dir = service.directory(&view);
+    std::fs::write(dir.join("deploy.cfg"), "a = 2\n").unwrap();
+    std::fs::write(dir.join("README.md"), "# changed\n").unwrap();
+    let changeset = service.finalize(view.id, Vec::new(), &lab.by()).unwrap();
+    let classified = oath_execution::protected::ClassifiedPaths::none();
+    classified.replace_secrets(vec!["*.cfg".to_owned()], Vec::new());
+    let publisher = lab
+        .service_for(Some(root.id))
+        .without_git()
+        .with_classifications(Arc::new(Classified(classified)));
+    let auth = publisher
+        .authorize_publish(
+            &lab.broker(Some(root.id)),
+            &lab.context(root.id, Some(lab.operation())),
+        )
+        .unwrap();
+    let authorized = lab.journal_authorized(&auth);
+    let refused = publisher
+        .publish(auth, changeset.id, authorized)
+        .unwrap_err();
+    assert!(
+        matches!(&refused, WorkspaceError::Refused { reason } if reason.contains("deploy.cfg") && reason.contains("secret")),
+        "{refused:?}"
+    );
+    assert_eq!(lab.read("deploy.cfg"), "a = 1\n");
+    assert_eq!(lab.read("README.md"), "# project\n");
+}
+
+// A worktree view checks a committed secret path out empty, as a copy carries
+// one.
+#[test]
+fn a_worktree_view_checks_a_committed_secret_path_out_empty() {
+    let lab = Lab::new();
+    let Some(_) = Git::find() else {
+        panic!("these tests need git");
+    };
+    std::fs::write(lab.host.join(".env"), "TOKEN=s3cr3t\n").unwrap();
+    let git = |args: &[&str]| {
+        let out = Command::new("git")
+            .args(args)
+            .current_dir(&lab.host)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_SYSTEM", "/dev/null")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+    };
+    git(&["init", "-q"]);
+    git(&["add", "-A"]);
+    git(&[
+        "-c",
+        "user.name=t",
+        "-c",
+        "user.email=t@example.com",
+        "commit",
+        "-qm",
+        "x",
+    ]);
+    let service = lab.service_for(None);
+    let root = lab.root(&service);
+    let view = service
+        .create_view(root.id, WorkspaceMode::OverlayRw, None, &lab.by())
+        .unwrap();
+    assert_eq!(view.backend, WorkspaceBackendKind::GitWorktree);
+    let dir = service.directory(&view);
+    assert_eq!(std::fs::read_to_string(dir.join(".env")).unwrap(), "");
+    assert!(
+        std::fs::read_to_string(dir.join("src/lib.rs"))
+            .unwrap()
+            .contains("one")
+    );
+    assert_eq!(lab.read(".env"), "TOKEN=s3cr3t\n");
+    service.discard(view.id, "done", &lab.by()).unwrap();
 }

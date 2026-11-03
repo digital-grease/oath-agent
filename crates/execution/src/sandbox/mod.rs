@@ -495,6 +495,129 @@ pub fn with_protected(
     spec
 }
 
+/// `spec` with the secret paths `launch` found masked, each after every
+/// workspace mount and every protected path, so each lies over what it
+/// covers, a redacted `.git/config` over its repository's `.git` among them: an
+/// empty read-only file or directory, `SECRET_PATH`, or a copy without its
+/// credential, `SECRET_REDACTED`. The spec names each by its target inside the
+/// sandbox alone, recording no host path and no content; the backend binds it
+/// from the host's [`MaskFiles`]. 's masks over a socket or a FIFO are laid
+/// here too.
+#[must_use]
+pub fn with_masked(
+    mut spec: SandboxSpec,
+    launch: &crate::protected::ProtectedLaunch,
+) -> SandboxSpec {
+    let after = spec
+        .mounts
+        .iter()
+        .rposition(|m| {
+            matches!(
+                m.source,
+                MountSource::Workspace
+                    | MountSource::GitMetadata
+                    | MountSource::PolicyConfiguration
+                    | MountSource::ProtectedPath
+            )
+        })
+        .map_or(spec.mounts.len(), |at| at + 1);
+    let masked = launch.masked().iter().map(|mask| SandboxMount {
+        target: workspace_path(&mask.relative),
+        source: match mask.kind {
+            crate::protected::MaskKind::Redacted(_) => MountSource::SecretRedacted,
+            crate::protected::MaskKind::SecretFile
+            | crate::protected::MaskKind::SecretDirectory => MountSource::SecretPath,
+        },
+        host_path: None,
+        access: MountAccess::ReadOnly,
+    });
+    spec.mounts.splice(after..after, masked);
+    spec
+}
+
+/// What the host writes for one process's masks, in a directory of its
+/// own, `0700`, removed when the last holder lets it go: the sandbox's
+/// prepared options and its launched child hold it while the process runs. An
+/// empty file, read-only, bound over each secret file; and each redacted
+/// `.git/config`'s copy, read-only, by the target it is bound at. Nothing in it
+/// is secret: the copies are what remains once the credential is taken out.
+#[derive(Debug, Clone)]
+pub struct MaskFiles {
+    dir: std::sync::Arc<tempfile::TempDir>,
+    empty: PathBuf,
+    redacted: std::collections::BTreeMap<String, PathBuf>,
+}
+
+impl PartialEq for MaskFiles {
+    fn eq(&self, other: &Self) -> bool {
+        self.empty == other.empty && self.redacted == other.redacted
+    }
+}
+
+impl Eq for MaskFiles {}
+
+impl MaskFiles {
+    /// Write the files `launch`'s masks need into a new private directory
+    /// within `within`, or the system's temporary directory: the process's
+    /// own runtime directory, which no sandbox mounts.
+    ///
+    /// # Errors
+    ///
+    /// Returns the I/O error that stopped a file being written.
+    pub fn write(
+        launch: &crate::protected::ProtectedLaunch,
+        within: Option<&Path>,
+    ) -> std::io::Result<Self> {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mut builder = tempfile::Builder::new();
+        builder
+            .prefix("oath-masks-")
+            .permissions(std::fs::Permissions::from_mode(0o700));
+        let dir = match within {
+            Some(within) => builder.tempdir_in(within)?,
+            None => builder.tempdir()?,
+        };
+        let read_only = |path: &Path, content: &[u8]| -> std::io::Result<()> {
+            std::fs::write(path, content)?;
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o444))
+        };
+        let empty = dir.path().join("empty");
+        read_only(&empty, b"")?;
+        let mut redacted = std::collections::BTreeMap::new();
+        for (index, mask) in launch.masked().iter().enumerate() {
+            if let crate::protected::MaskKind::Redacted(copy) = &mask.kind {
+                let path = dir.path().join(format!("redacted-{index}"));
+                read_only(&path, copy.as_bytes())?;
+                redacted.insert(workspace_path(&mask.relative), path);
+            }
+        }
+        Ok(Self {
+            dir: std::sync::Arc::new(dir),
+            empty,
+            redacted,
+        })
+    }
+
+    /// The empty read-only file bound over a secret file.
+    #[must_use]
+    pub fn empty(&self) -> &Path {
+        &self.empty
+    }
+
+    /// The redacted copy bound at `target`, a `.git/config`'s place inside
+    /// the sandbox, if one was written.
+    #[must_use]
+    pub fn redacted(&self, target: &str) -> Option<&Path> {
+        self.redacted.get(target).map(PathBuf::as_path)
+    }
+
+    /// The directory holding them.
+    #[must_use]
+    pub fn dir(&self) -> &Path {
+        self.dir.path()
+    }
+}
+
 /// `spec` with network through the egress gateway to `destinations`: the
 /// `GATEWAY` policy naming them, which the digest covers; the proxy variables'
 /// names beside the constants'; and, after everything else, the host's
@@ -684,6 +807,11 @@ pub struct HostBindings {
     /// and for one whose host runs no gateway, whose `GATEWAY` spec is then
     /// refused.
     pub egress: Option<EgressBinding>,
+    /// What the host wrote for the process's masks, for
+    /// [`MountSource::SecretPath`] and [`MountSource::SecretRedacted`]:
+    /// `None` for a process whose workspace holds nothing to mask, whose
+    /// spec naming a mask is then refused.
+    pub masks: Option<MaskFiles>,
 }
 
 /// Where a process's gateway and the forwarder it starts are on the host.
@@ -740,6 +868,9 @@ pub struct PreparedSandbox {
     launcher: PathBuf,
     options: Vec<std::ffi::OsString>,
     wrapper: Vec<std::ffi::OsString>,
+    /// The files its options bind over masked paths, held while it may be
+    /// launched.
+    masks: Option<MaskFiles>,
     #[cfg(target_os = "linux")]
     syscall_filter: syscall_filter::SyscallFilterProgram,
     /// The program, sealed, for the trampoline to open.
@@ -752,6 +883,13 @@ impl PreparedSandbox {
     #[must_use]
     pub const fn spec(&self) -> &SandboxSpec {
         &self.spec
+    }
+
+    /// The files its options bind over masked paths, which whatever it
+    /// launches holds until it ends.
+    #[must_use]
+    pub const fn masks(&self) -> Option<&MaskFiles> {
+        self.masks.as_ref()
     }
 
     /// The syscall filter's program its spec names, built for this host
@@ -1009,6 +1147,8 @@ pub struct SandboxedChild {
     /// Held until the process is gone.
     #[cfg(target_os = "linux")]
     _secrets: Option<secret_environment::SealedSecrets>,
+    /// The files bound over its masked paths, held until it is gone.
+    _masks: Option<MaskFiles>,
     backend: std::sync::Arc<dyn SandboxBackend>,
 }
 
@@ -1021,8 +1161,17 @@ impl SandboxedChild {
             cgroup: spawned.cgroup,
             #[cfg(target_os = "linux")]
             _secrets: spawned.secrets,
+            _masks: None,
             backend,
         }
+    }
+
+    /// The same, holding `masks`, its sandbox's mask files, until it is
+    /// gone.
+    #[must_use]
+    pub fn holding_masks(mut self, masks: Option<MaskFiles>) -> Self {
+        self._masks = masks;
+        self
     }
 
     /// The cgroup its sandbox was placed in, if its backend places one.

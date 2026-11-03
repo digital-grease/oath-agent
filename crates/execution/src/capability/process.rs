@@ -122,6 +122,11 @@ pub const MAX_PROCESS_DESTINATIONS: usize = 8;
 /// [`MAX_PROCESS_DESTINATIONS`] is.
 pub const MAX_SECRET_REFERENCES: usize = 8;
 
+/// The most secret paths one process's grants name, all its grants
+/// together. **Provisional**, as [`MAX_PROCESS_DESTINATIONS`] is: a size a
+/// person can read in an approval.
+pub const MAX_PROCESS_SECRET_PATHS: usize = 8;
+
 /// The longest variable a reference names, in bytes. **Provisional**: a
 /// name is recorded in the sandbox's spec, and no tool reads a longer one.
 pub const MAX_VARIABLE_BYTES: usize = 128;
@@ -195,16 +200,23 @@ impl ProcessElevation {
 
 /// One capability request a process makes for itself.
 ///
-/// `network.connect` over destinations is the one kind: a secret is asked
-/// for by naming it in `env_refs`, never here.
+/// Two kinds: `network.connect` over destinations, `workspace.secret_path_read`
+/// over secret paths its sandbox then leaves unmasked. A secret is asked for by
+/// naming it in `env_refs`, never here.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ProcessGrantRequest {
-    /// The capability, `network.connect`.
+    /// The capability, `network.connect` or `workspace.secret_path_read`.
     pub capability: String,
     /// Where it may connect, each as a person writes one: `crates.io:443`,
-    /// `*.example.com:443`, `203.0.113.0/24:443`.
+    /// `*.example.com:443`, `203.0.113.0/24:443`. For `network.connect`
+    /// alone.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub destinations: Vec<String>,
+    /// The secret paths it may read, each relative to the workspace's root.
+    /// For `workspace.secret_path_read` alone.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub paths: Vec<String>,
 }
 
 /// What a process was authorized to hold of its own, carried from its
@@ -243,11 +255,28 @@ pub fn check_elevation(elevation: &ProcessElevation) -> CapabilityResult<Checked
     let invalid = |detail: String| CapabilityError::InvalidArguments { detail };
     let mut destinations: Vec<NetworkDestination> = Vec::new();
     for grant in &elevation.grants {
+        // A secret path's read, checked by [`check_secret_paths`].
+        if grant.capability == "workspace.secret_path_read" {
+            if grant.paths.is_empty() || !grant.destinations.is_empty() {
+                return Err(invalid(
+                    "a workspace.secret_path_read grant names at least one path, and no \
+                     destination"
+                        .to_owned(),
+                ));
+            }
+            continue;
+        }
         if grant.capability != "network.connect" {
             return Err(invalid(format!(
-                "a process's grants name network.connect alone, not {}; a secret is named in env_refs",
+                "a process's grants name network.connect or workspace.secret_path_read alone, \
+                 not {}; a secret is named in env_refs",
                 grant.capability
             )));
+        }
+        if !grant.paths.is_empty() {
+            return Err(invalid(
+                "a network.connect grant names destinations, not paths".to_owned(),
+            ));
         }
         if grant.destinations.is_empty() {
             return Err(invalid(
@@ -284,6 +313,57 @@ pub fn check_elevation(elevation: &ProcessElevation) -> CapabilityResult<Checked
         references.push((variable.clone(), binding.clone()));
     }
     Ok((destinations, references))
+}
+
+/// The secret paths `elevation`'s grants name, each once, within
+/// [`MAX_PROCESS_SECRET_PATHS`], each a path relative to the workspace's
+/// root that `secrets` takes for a secret path: a path that is none is masked
+/// by nothing, and asking a person about it would be a question with nothing
+/// behind it.
+///
+/// # Errors
+///
+/// Returns [`CapabilityError::InvalidArguments`] naming what is wrong.
+pub fn check_secret_paths(
+    elevation: &ProcessElevation,
+    secrets: &crate::secret_paths::SecretRules,
+) -> CapabilityResult<Vec<String>> {
+    let invalid = |detail: String| CapabilityError::InvalidArguments { detail };
+    let mut paths: Vec<String> = Vec::new();
+    for grant in &elevation.grants {
+        if grant.capability != "workspace.secret_path_read" {
+            continue;
+        }
+        for path in &grant.paths {
+            let path = path.trim_start_matches("./").to_owned();
+            if oath_core::capability::ResourceScope::workspace_path(
+                oath_core::ids::WorkspaceId::generate(),
+                &path,
+            )
+            .is_none()
+            {
+                return Err(invalid(format!(
+                    "secret path {path:?} is not a path relative to the workspace's root"
+                )));
+            }
+            if !secrets.is_secret(&path) {
+                return Err(invalid(format!(
+                    "{path} is not a secret path, so the sandbox masks nothing there and \
+                     needs no grant to read it"
+                )));
+            }
+            if !paths.contains(&path) {
+                paths.push(path);
+            }
+        }
+    }
+    if paths.len() > MAX_PROCESS_SECRET_PATHS {
+        return Err(invalid(format!(
+            "a process names at most {MAX_PROCESS_SECRET_PATHS} secret paths; these grants name {}",
+            paths.len()
+        )));
+    }
+    Ok(paths)
 }
 
 /// Whether `variable` may hold a secret: `[A-Z_][A-Z0-9_]*`, at most
@@ -792,14 +872,15 @@ impl LocalProcess {
             });
         }
         let (destinations, references) = check_elevation(elevation)?;
+        let secret_paths = check_secret_paths(elevation, &self.classified.secrets().rules())?;
         authorize_elevated(
             &scoped,
             self.broker.as_ref(),
             self.secrets.as_deref(),
             self.supervisor.next_process_id(),
             vec![scoped.request_for(&base)],
-            destinations,
-            references,
+            (destinations, references),
+            secret_paths,
             None,
         )
     }
@@ -1232,8 +1313,8 @@ fn authorize_elevated(
     secrets_source: Option<&dyn crate::process_secrets::ProcessSecrets>,
     process_id: ProcessId,
     mut requests: Vec<crate::broker::CapabilityRequest>,
-    mut destinations: Vec<NetworkDestination>,
-    references: Vec<(String, String)>,
+    (mut destinations, references): CheckedElevation,
+    secret_paths: Vec<String>,
     launching: Option<ExtensionId>,
 ) -> CapabilityResult<Authorization> {
     if scoped.operation.is_none() {
@@ -1321,6 +1402,18 @@ fn authorize_elevated(
             },
         ));
     }
+    // Each secret path its sandbox is to leave unmasked, asked as a process's
+    // own read, which the built-in rule asks a person about.
+    for path in &secret_paths {
+        let scope = ResourceScope::workspace_path(scoped.workspace_id, path).ok_or_else(|| {
+            CapabilityError::InvalidArguments {
+                detail: format!(
+                    "secret path {path:?} is not a path relative to the workspace's root"
+                ),
+            }
+        })?;
+        requests.push(for_process(crate::secret_paths::secret_path_read(), scope));
+    }
     let mut asked: Vec<CredentialBindingId> = Vec::new();
     for reference in &secrets {
         if !asked.contains(&reference.binding_id) {
@@ -1344,14 +1437,19 @@ fn authorize_elevated(
             source.reveal_requested(scoped, reference.binding_id, &reference.variable)?;
         }
     }
-    Ok(scoped
-        .authorize_requests(broker, &requests)?
-        .for_process(ProcessAuthority {
-            process_id,
-            destinations,
-            secrets,
-            extension_id: launching,
-        }))
+    // The secret paths it may read, which its sandbox leaves unmasked,
+    // carried as a file tool's are.
+    Ok(secret_paths.into_iter().fold(
+        scoped
+            .authorize_requests(broker, &requests)?
+            .for_process(ProcessAuthority {
+                process_id,
+                destinations,
+                secrets,
+                extension_id: launching,
+            }),
+        Authorization::reading_secret,
+    ))
 }
 
 /// Authorize the launch of `extension_id`'s process, a local MCP server or
@@ -1390,19 +1488,22 @@ pub fn authorize_launch(
             vec![ProcessGrantRequest {
                 capability: "network.connect".to_owned(),
                 destinations: declared.network.iter().map(ToString::to_string).collect(),
+                paths: Vec::new(),
             }]
         },
         env_refs: declared.env.clone(),
     };
-    let (destinations, references) = check_elevation(&elevation)?;
+    let checked = check_elevation(&elevation)?;
+    // A launch's declaration names no secret path: its sandbox masks every
+    // one.
     authorize_elevated(
         context,
         broker,
         secrets,
         process_id,
         Vec::new(),
-        destinations,
-        references,
+        checked,
+        Vec::new(),
         Some(extension_id),
     )
 }
@@ -1426,6 +1527,10 @@ pub fn elevate(
     };
     if !process.destinations.is_empty() {
         authorization.require(&[network_connect_capability()])?;
+    }
+    let secret_paths = authorization.secret_paths().to_vec();
+    if !secret_paths.is_empty() {
+        authorization.require(&[crate::secret_paths::secret_path_read()])?;
     }
     let mut values = Vec::with_capacity(process.secrets.len());
     let mut stand_ins = Vec::new();
@@ -1473,6 +1578,7 @@ pub fn elevate(
         destinations: process.destinations.clone(),
         secrets: values,
         stand_ins,
+        secret_paths,
     })
 }
 

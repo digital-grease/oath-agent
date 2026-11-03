@@ -35,6 +35,8 @@ mod sandbox_adversarial;
 mod sandbox_cgroups;
 #[cfg(target_os = "linux")]
 mod sandbox_compatibility;
+#[cfg(target_os = "linux")]
+mod secret_paths;
 mod stored_credentials;
 #[cfg(target_os = "linux")]
 mod syscall_filter;

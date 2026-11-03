@@ -308,6 +308,7 @@ fn launched(
         extensions: Default::default(),
         reserved: Default::default(),
         egress: None,
+        masks: None,
     };
     let prepared = runtime
         .block_on(backend.prepare(&spec, &bindings))

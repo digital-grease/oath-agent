@@ -109,6 +109,10 @@ impl SupportedCapabilities {
             // asking for it and a writable sandbox leaving such a path writable
             // only where it is held.
             "workspace.protected_path_write",
+            // Reading a secret path, the file tools asking for it, a search
+            // leaving out what is not held standing, and a sandbox masking
+            // every one its process was not granted.
+            "workspace.secret_path_read",
             "artifact.read",
             // The memory tools and proposing.
             "memory.read",

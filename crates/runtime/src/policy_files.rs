@@ -137,6 +137,14 @@ pub struct PolicyLoadReport {
     /// a project's whether or not its root is trusted, since a protected
     /// path only restricts.
     pub protected_paths: Vec<String>,
+    /// The globs every file read names as `secret_paths`, at every layer,
+    /// a project's whether or not its root is trusted, since a secret path
+    /// only restricts.
+    pub secret_paths: Vec<String>,
+    /// The globs a system's or the person's files name as
+    /// `secret_paths_exempt`, each taking a built-in secret path away; a
+    /// project's file naming any is refused, since it would widen.
+    pub secret_paths_exempt: Vec<String>,
 }
 
 /// One directory to read, and how its rules speak.
@@ -255,6 +263,7 @@ pub fn load(
                 &integration,
                 &mut report.warnings,
                 &mut report.protected_paths,
+                (&mut report.secret_paths, &mut report.secret_paths_exempt),
             )?);
         }
     }
@@ -532,6 +541,7 @@ fn parse_file(
     integration: &dyn Fn(&str, bool) -> RuntimeResult<Option<oath_core::ids::ExtensionId>>,
     warnings: &mut Vec<String>,
     protected: &mut Vec<String>,
+    (secret, exempt): (&mut Vec<String>, &mut Vec<String>),
 ) -> RuntimeResult<Vec<PolicyRule>> {
     let shown = shown(&path.display().to_string());
     let fail = |line: Option<usize>, reason: &str| {
@@ -550,7 +560,10 @@ fn parse_file(
         toml::from_str(&text).map_err(|e| fail(line_of(e.span()), e.message()))?;
 
     for key in table.keys() {
-        if !matches!(key.as_str(), "schema_version" | "rule" | "protected_paths") {
+        if !matches!(
+            key.as_str(),
+            "schema_version" | "rule" | "protected_paths" | "secret_paths" | "secret_paths_exempt"
+        ) {
             warnings.push(format!(
                 "policy file {shown}: unknown key `{}` ignored",
                 self::shown(key)
@@ -588,6 +601,43 @@ fn parse_file(
             oath_execution::protected::check_glob(glob)
                 .map_err(|why| fail(None, &format!("protected path {}: {why}", index + 1)))?;
             protected.push(glob.to_owned());
+        }
+    }
+    // The secret paths it adds, honoured from any layer, a project's before
+    // trust, since one only restricts; and those it exempts from the
+    // built-in list, a system's or the person's alone, since an exemption
+    // widens. Each in `protected_paths`' syntax and bounds; a malformed one
+    // refuses the file, as a protected path's does.
+    for (key, into) in [("secret_paths", secret), ("secret_paths_exempt", exempt)] {
+        let Some(globs) = table.get(key) else {
+            continue;
+        };
+        if key == "secret_paths_exempt" && source.layer == PolicyLayer::Workspace {
+            return Err(fail(
+                None,
+                "`secret_paths_exempt` is a system's or the person's to set: a project's file \
+                 may add secret paths, never take one away",
+            ));
+        }
+        let globs = globs
+            .as_array()
+            .ok_or_else(|| fail(None, &format!("`{key}` must be an array of strings")))?;
+        if globs.len() > oath_execution::protected::MAX_CLASSIFIED_GLOBS {
+            return Err(fail(
+                None,
+                &format!(
+                    "`{key}` names more than {} paths",
+                    oath_execution::protected::MAX_CLASSIFIED_GLOBS
+                ),
+            ));
+        }
+        for (index, glob) in globs.iter().enumerate() {
+            let glob = glob
+                .as_str()
+                .ok_or_else(|| fail(None, &format!("{key} {} must be a string", index + 1)))?;
+            oath_execution::protected::check_glob(glob)
+                .map_err(|why| fail(None, &format!("{key} {}: {why}", index + 1)))?;
+            into.push(glob.to_owned());
         }
     }
     let Some(rules) = table.get("rule") else {

@@ -103,10 +103,14 @@
 //! answer, why policy decided, a workspace's trust and a grant's revocation;
 //! [`policy_files`] reads the policy files a person and a project write,
 //! a project's through the no-follow directory handles its instruction files are read with, as [`recovery`] reads a
-//! patch's files through the file tools' resolver.
+//! patch's files through the file tools' resolver each file's `secret_paths`, from every layer, and a system's or the
+//! person's `secret_paths_exempt`, a project's refused, which [`roots`] hands every launcher, walker and file tool
+//! over the root.
 //!
 //! A process holds grants and secret references of its own, which `exec` and `process.start` ask for it alone
-//! ([`tools`]).
+//! ([`tools`]); among them a secret path's read, which its sandbox then leaves unmasked, and `inspect.file` asks a
+//! secret path's read first, `inspect.search` saying how many it left out, a question naming the path as one that
+//! looks like it holds a secret.
 //!
 //! # Runtime plugins
 //!

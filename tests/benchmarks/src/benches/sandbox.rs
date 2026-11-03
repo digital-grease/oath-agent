@@ -174,6 +174,7 @@ async fn preparations(world: &World, runs: usize) -> BenchResult<Vec<Duration>> 
             String,
         )>::new()),
         egress: None,
+        masks: None,
     };
     let mut samples = Vec::with_capacity(runs);
     for _ in 0..runs {
@@ -199,7 +200,7 @@ fn walked(
     let protection = Protection::fixed();
     for _ in 0..runs {
         let started = Instant::now();
-        let launch = launch_walk(workspace, &protection, &world.context)
+        let launch = launch_walk(workspace, &protection, &world.context, true)
             .map_err(|e| BenchError::from_cause("the walk at launch", e))?;
         at_launch.push(started.elapsed());
         if launch.bound().len() != shape_nested(workspace) {

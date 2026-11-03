@@ -1039,3 +1039,69 @@ fn a_malformed_protected_path_refuses_the_file_without_quoting_it() {
         assert!(!refused.contains("secret-name"), "{refused}");
     }
 }
+
+// `secret_paths` adds to the built-in secret paths from every layer, a
+// project's honoured before its root is trusted, since a secret path only
+// restricts; a person's `secret_paths_exempt` takes a built-in entry away;
+// neither is an unknown key.
+#[test]
+fn secret_paths_are_read_at_every_layer_and_a_persons_exemption_is_honoured() {
+    let lab = Lab::new();
+    lab.write(
+        "system/a.toml",
+        "schema_version = 1\nsecret_paths = [\"release/*.sig\"]\n",
+    );
+    lab.write(
+        "user/b.toml",
+        "schema_version = 1\nsecret_paths_exempt = [\"fixtures/**\"]\n",
+    );
+    lab.write(
+        "project/.oath/policies/c.toml",
+        "schema_version = 1\nsecret_paths = [\"config/master.key.enc\"]\n",
+    );
+    let root = lab.root("project");
+    let report = lab.load(&root).unwrap();
+    assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+    let mut added = report.secret_paths.clone();
+    added.sort();
+    assert_eq!(added, ["config/master.key.enc", "release/*.sig"]);
+    assert_eq!(report.secret_paths_exempt, ["fixtures/**"]);
+    let rules = oath_execution::secret_paths::SecretRules::of(
+        report.secret_paths,
+        report.secret_paths_exempt,
+    );
+    assert!(rules.is_secret("config/master.key.enc"));
+    assert!(rules.is_secret("release/v1.sig"));
+    assert!(!rules.is_secret("fixtures/test.pem"));
+    assert!(rules.is_secret("test.pem"));
+}
+
+// A project's file naming `secret_paths_exempt` is refused, trusted or not,
+// since an exemption widens what is read; a malformed secret path refuses the
+// file, quoting nothing of it.
+#[test]
+fn a_projects_secret_exemption_and_a_malformed_secret_path_refuse_the_file() {
+    let lab = Lab::new();
+    lab.write(
+        "project/.oath/policies/c.toml",
+        "schema_version = 1\nsecret_paths_exempt = [\"secret-name/**\"]\n",
+    );
+    let root = lab.root("project");
+    lab.trust(&root);
+    let refused = lab.load(&root).unwrap_err().to_string();
+    assert!(refused.contains("secret_paths_exempt"), "{refused}");
+    assert!(!refused.contains("secret-name"), "{refused}");
+    for (text, why) in [
+        ("secret_paths = \".env\"", "array of strings"),
+        ("secret_paths = [1]", "must be a string"),
+        ("secret_paths = [\"/etc/secret-name\"]", "relative"),
+        ("secret_paths_exempt = [\"a/../secret-name\"]", "`..`"),
+    ] {
+        let lab = Lab::new();
+        lab.write("user/bad.toml", &format!("schema_version = 1\n{text}\n"));
+        let root = lab.root("project");
+        let refused = lab.load(&root).unwrap_err().to_string();
+        assert!(refused.contains(why), "{text}: {refused}");
+        assert!(!refused.contains("secret-name"), "{refused}");
+    }
+}

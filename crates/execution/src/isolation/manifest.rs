@@ -10,7 +10,10 @@
 //! A scan is the host's walk of a tree a process can write ([`super::walk`]):
 //! through handles, judging each entry on its parent's handle and each file on
 //! its own, never following a link out of the folder or blocking on a FIFO, and
-//! bounded in bytes, entries and time, past which it says it is partial.
+//! bounded in bytes, entries and time, past which it says it is partial. And a
+//! secret path is left out, and with it any other name of a secret file: a
+//! manifest, and so a change set, never carries one, nor a stored manifest its
+//! content's hash.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
@@ -105,6 +108,20 @@ pub fn scan(root: &Path) -> std::io::Result<WorkspaceManifest> {
 ///
 /// Returns the I/O error that stopped the walk, naming the path it met.
 pub fn scan_within(root: &Path, bounds: Bounds) -> std::io::Result<Scanned> {
+    scan_with(root, bounds, &std::sync::Arc::default())
+}
+
+/// As [`scan_within`], leaving out what `secrets` takes for a secret path,
+/// and any other name of a secret file.
+///
+/// # Errors
+///
+/// As [`scan_within`].
+pub fn scan_with(
+    root: &Path,
+    bounds: Bounds,
+    secrets: &std::sync::Arc<crate::secret_paths::SecretRules>,
+) -> std::io::Result<Scanned> {
     let tree = Tree::open(root)?;
     let start = rustix::fs::openat(tree.root(), c".", DIRECTORY, rustix::fs::Mode::empty())?;
     let mut scanning = Scanning {
@@ -112,6 +129,9 @@ pub fn scan_within(root: &Path, bounds: Bounds) -> std::io::Result<Scanned> {
             files: BTreeMap::new(),
             others: BTreeSet::new(),
         },
+        secrets: crate::secret_paths::SecretJudge::new(std::sync::Arc::clone(secrets)),
+        linked: Vec::new(),
+        secret_files: std::collections::HashSet::new(),
     };
     let mut budget = Budget::new(bounds);
     walk::walk(
@@ -124,8 +144,19 @@ pub fn scan_within(root: &Path, bounds: Bounds) -> std::io::Result<Scanned> {
         &mut budget,
         &mut scanning,
     )?;
+    let Scanning {
+        mut manifest,
+        linked,
+        secret_files,
+        ..
+    } = scanning;
+    for (path, identity) in linked {
+        if secret_files.contains(&identity) {
+            manifest.files.remove(&path);
+        }
+    }
     Ok(Scanned {
-        manifest: scanning.manifest,
+        manifest,
         partial: budget.stopped(),
     })
 }
@@ -133,6 +164,13 @@ pub fn scan_within(root: &Path, bounds: Bounds) -> std::io::Result<Scanned> {
 /// A manifest being made by a walk.
 struct Scanning {
     manifest: WorkspaceManifest,
+    /// What is a secret path, left out.
+    secrets: crate::secret_paths::SecretJudge,
+    /// Each file with more than one name, by its path and identity.
+    linked: Vec<(String, (u64, u64))>,
+    /// Each secret file with more than one name, by identity: its other
+    /// names are left out too.
+    secret_files: std::collections::HashSet<(u64, u64)>,
 }
 
 /// `shown` as a manifest writes it, `/`-separated.
@@ -164,11 +202,25 @@ impl Visitor for Scanning {
         budget: &mut Budget,
     ) -> std::io::Result<()> {
         let path = written(shown);
+        if self.secrets.is_secret(&path) {
+            // Left out, never read; its identity kept when it has another
+            // name, which is left out too.
+            if let Ok(stat) = rustix::fs::statat(dir, name, rustix::fs::AtFlags::SYMLINK_NOFOLLOW)
+                && stat.st_nlink > 1
+            {
+                self.secret_files.insert(super::handles::identity(&stat));
+            }
+            return Ok(());
+        }
         let Some((file, stat)) = walk::open_regular(dir, name).map_err(|e| walk::at(shown, e))?
         else {
             self.manifest.others.insert(path);
             return Ok(());
         };
+        if stat.st_nlink > 1 {
+            self.linked
+                .push((path.clone(), super::handles::identity(&stat)));
+        }
         let size = u64::try_from(stat.st_size).unwrap_or(u64::MAX);
         if !budget.bytes(size) {
             return Ok(());
@@ -243,6 +295,19 @@ mod tests {
             "a link is listed and never followed"
         );
         assert_eq!(manifest.files["vendor/lib/a.rs"].hash, hash_bytes(b"a"));
+    }
+
+    // A secret path, and any other name of a secret file, is left out of a
+    // manifest, so no stored manifest holds its content's hash.
+    #[test]
+    fn a_scan_leaves_out_a_secret_path_and_its_other_names() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(".env"), "TOKEN=1").unwrap();
+        std::fs::hard_link(dir.path().join(".env"), dir.path().join("plain.txt")).unwrap();
+        std::fs::write(dir.path().join("a.rs"), "a").unwrap();
+        let manifest = scan(dir.path()).unwrap();
+        let files: Vec<&str> = manifest.files.keys().map(String::as_str).collect();
+        assert_eq!(files, ["a.rs"]);
     }
 
     #[test]

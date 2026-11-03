@@ -507,6 +507,7 @@ impl WorkspaceRoots {
             )?;
             notices.policy = report.warnings;
             classified.replace(report.protected_paths);
+            classified.replace_secrets(report.secret_paths, report.secret_paths_exempt);
         }
         Ok(notices)
     }

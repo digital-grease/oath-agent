@@ -125,6 +125,9 @@ pub struct Elevated {
     /// Its stand-ins, each with the credential it stands for, which its
     /// egress gateway alone is given.
     pub stand_ins: Vec<crate::egress::stand_in::StandIn>,
+    /// The secret paths it was granted the read of, which its sandbox
+    /// leaves unmasked.
+    pub secret_paths: Vec<String>,
 }
 
 impl Elevated {
@@ -141,6 +144,7 @@ impl Elevated {
             && self.destinations.is_empty()
             && self.secrets.is_empty()
             && self.stand_ins.is_empty()
+            && self.secret_paths.is_empty()
     }
 
     /// The scrubber for what a process holding these prints: each value and
@@ -314,6 +318,9 @@ pub struct ProcessSupervisor {
     /// that runs none, whose every process granted network is refused its
     /// sandbox.
     egress: Option<Arc<crate::egress::EgressHost>>,
+    /// Where each process's masks' files are written: the system's
+    /// temporary directory when `None`.
+    masks: Option<PathBuf>,
 }
 
 impl ProcessSupervisor {
@@ -336,7 +343,17 @@ impl ProcessSupervisor {
             quarantine: crate::protected::Quarantine::none(),
             watches: std::sync::Mutex::default(),
             egress: None,
+            masks: None,
         }
+    }
+
+    /// The same supervisor, writing each process's masks' files into a
+    /// directory of its own within `dir` rather than the system's
+    /// temporary directory.
+    #[must_use]
+    pub fn with_masks_in(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.masks = Some(dir.into());
+        self
     }
 
     /// The same supervisor, running an egress gateway through `egress` for
@@ -455,18 +472,20 @@ impl ProcessSupervisor {
     /// reports.
     pub async fn run(&self, mut launch: Launch<'_>) -> CapabilityResult<Supervised> {
         let context = launch.context;
-        let (prepared, process_id, sandbox_id, protected, egress) = self
-            .register(
-                context,
-                launch.access,
-                launch.workspace_root,
-                &launch.command,
-                launch.python_runtime.as_deref(),
-                &launch.extensions,
-                &launch.protection,
-                &launch.elevated,
-            )
-            .await?;
+        // Boxed: a launch's future is held inside a turn's, polled deep in
+        // a debug build's two-megabyte stack ('s note on the stack), and
+        // registering grew with the walk's masks.
+        let (prepared, process_id, sandbox_id, protected, egress) = Box::pin(self.register(
+            context,
+            launch.access,
+            launch.workspace_root,
+            &launch.command,
+            launch.python_runtime.as_deref(),
+            &launch.extensions,
+            &launch.protection,
+            &launch.elevated,
+        ))
+        .await?;
         if let Err(error) = self.dispatch(&mut launch, process_id) {
             self.unwatch(process_id);
             return Err(error);
@@ -541,18 +560,20 @@ impl ProcessSupervisor {
                 detail: HeldError::TooMany.to_string(),
             });
         }
-        let (prepared, process_id, sandbox_id, protected, egress) = self
-            .register(
-                context,
-                launch.access,
-                launch.workspace_root,
-                &launch.command,
-                launch.python_runtime.as_deref(),
-                &launch.extensions,
-                &launch.protection,
-                &launch.elevated,
-            )
-            .await?;
+        // Boxed: a launch's future is held inside a turn's, polled deep in
+        // a debug build's two-megabyte stack ('s note on the stack), and
+        // registering grew with the walk's masks.
+        let (prepared, process_id, sandbox_id, protected, egress) = Box::pin(self.register(
+            context,
+            launch.access,
+            launch.workspace_root,
+            &launch.command,
+            launch.python_runtime.as_deref(),
+            &launch.extensions,
+            &launch.protection,
+            &launch.elevated,
+        ))
+        .await?;
         if let Err(error) = self.dispatch(&mut launch, process_id) {
             self.unwatch(process_id);
             return Err(error);
@@ -637,18 +658,20 @@ impl ProcessSupervisor {
         mut launch: Launch<'_>,
     ) -> CapabilityResult<crate::background::Channelled> {
         let context = launch.context;
-        let (prepared, process_id, sandbox_id, protected, egress) = self
-            .register(
-                context,
-                launch.access,
-                launch.workspace_root,
-                &launch.command,
-                launch.python_runtime.as_deref(),
-                &launch.extensions,
-                &launch.protection,
-                &launch.elevated,
-            )
-            .await?;
+        // Boxed: a launch's future is held inside a turn's, polled deep in
+        // a debug build's two-megabyte stack ('s note on the stack), and
+        // registering grew with the walk's masks.
+        let (prepared, process_id, sandbox_id, protected, egress) = Box::pin(self.register(
+            context,
+            launch.access,
+            launch.workspace_root,
+            &launch.command,
+            launch.python_runtime.as_deref(),
+            &launch.extensions,
+            &launch.protection,
+            &launch.elevated,
+        ))
+        .await?;
         if let Err(error) = self.dispatch(&mut launch, process_id) {
             self.unwatch(process_id);
             return Err(error);
@@ -728,6 +751,7 @@ impl ProcessSupervisor {
             extensions: crate::sandbox::extension_bindings(&extensions),
             reserved: self.reserved.clone(),
             egress: None,
+            masks: None,
         };
         let prepared = match self.backend.prepare(&spec, &bindings).await {
             Ok(prepared) => prepared,
@@ -899,7 +923,10 @@ impl ProcessSupervisor {
             .collect();
         self.backend
             .spawn_with_secrets(prepared, sandbox, cwd, command, stdin, &secrets)
-            .map(|spawned| SandboxedChild::new(spawned, Arc::clone(&self.backend)))
+            .map(|spawned| {
+                SandboxedChild::new(spawned, Arc::clone(&self.backend))
+                    .holding_masks(prepared.masks().cloned())
+            })
     }
 
     /// Mark a registered process's operation dispatched, before it is
@@ -1034,10 +1061,12 @@ impl ProcessSupervisor {
     }
 
     /// Derive, prepare and register a process and its sandbox, before
-    /// anything runs (the module documentation's steps 1 to 3). A writable
-    /// workspace is walked first, and each protected path found is bound
-    /// read-only over it; what the walk found is watched from then until the
-    /// process ends.
+    /// anything runs (the module documentation's steps 1 to 3). A mounted
+    /// workspace is walked first: a writable one's protected paths are bound
+    /// read-only over it, and what the walk found is watched from then until
+    /// the process ends; either one's secret paths the process was not granted
+    /// the read of are masked, from files written into a directory of the
+    /// process's own that its sandbox's child holds until it ends.
     #[allow(clippy::too_many_arguments)]
     async fn register(
         &self,
@@ -1075,15 +1104,19 @@ impl ProcessSupervisor {
                 .unwrap_or_else(|| self.writer.ids().next())
         });
         let base_digest = oath_store::artifact::content_digest(&spec.canonical_bytes());
-        // Before a writable workspace is mounted, its protected paths are
-        // found through directory handles; one the sandbox cannot bind
-        // without following a link refuses it.
-        let launch = if access == WorkspaceAccess::ReadWrite {
+        // Before a workspace is mounted, its protected paths, when it is
+        // writable, and its secret paths are found through directory
+        // handles; one the sandbox cannot bind without following a link
+        // refuses it.
+        let launch = if access == WorkspaceAccess::Hidden {
+            None
+        } else {
             let root = PathBuf::from(workspace_root);
-            let walked_protection = protection.clone();
+            let walked_protection = protection.clone().reading(elevated.secret_paths.clone());
             let walked_context = *context;
+            let writable = access == WorkspaceAccess::ReadWrite;
             let walked = tokio::task::spawn_blocking(move || {
-                crate::protected::launch_walk(&root, &walked_protection, &walked_context)
+                crate::protected::launch_walk(&root, &walked_protection, &walked_context, writable)
             })
             .await
             .map_err(|e| CapabilityError::ProcessFailed {
@@ -1107,11 +1140,22 @@ impl ProcessSupervisor {
                     return Err(CapabilityError::SandboxDenied { reason });
                 }
             }
-        } else {
-            None
         };
+        let mut masks = None;
         if let Some(launch) = &launch {
-            spec = crate::sandbox::with_protected(spec, launch);
+            let (protected, written) = self.protect(spec, launch);
+            spec = protected;
+            match written {
+                Ok(written) => masks = written,
+                Err(refusal) => {
+                    // Nothing to mask with: refused rather than run with a
+                    // secret path readable.
+                    self.denied(context, &refusal, base_digest);
+                    return Err(CapabilityError::SandboxDenied {
+                        reason: refusal.reason,
+                    });
+                }
+            }
         }
         if python_runtime.is_some() {
             spec = crate::sandbox::with_python_runtime(spec);
@@ -1167,6 +1211,7 @@ impl ProcessSupervisor {
                 .as_ref()
                 .zip(self.egress.as_deref())
                 .map(|(gateway, host)| gateway.binding(host)),
+            masks,
         };
 
         let prepared = match self.backend.prepare(&spec, &bindings).await {
@@ -1249,7 +1294,9 @@ impl ProcessSupervisor {
                 StateMutation::InsertProcess(Box::new(process)),
             ],
         )?;
-        let protected = launch.map(|launch| {
+        // Only a writable mount's protected paths are watched: a read-only
+        // one's process can make none.
+        let protected = launch.filter(|l| l.writable()).map(|launch| {
             let watch = Arc::new(crate::protected::ProtectedWatch::new(
                 process_id,
                 *context,
@@ -1263,6 +1310,34 @@ impl ProcessSupervisor {
             watch
         });
         Ok((prepared, process_id, sandbox_id, protected, gateway))
+    }
+
+    /// `spec` with `launch`'s protected paths bound read-only and its
+    /// secret paths masked, and the files its masks need written into a
+    /// directory of the process's own, or why they could not be. Apart from
+    /// [`Self::register`], whose future is polled deep in a turn's, so its
+    /// frame stays as small as before.
+    #[inline(never)]
+    fn protect(
+        &self,
+        spec: oath_core::sandbox::SandboxSpec,
+        launch: &crate::protected::ProtectedLaunch,
+    ) -> (
+        oath_core::sandbox::SandboxSpec,
+        Result<Option<crate::sandbox::MaskFiles>, SandboxRefusal>,
+    ) {
+        let spec =
+            crate::sandbox::with_masked(crate::sandbox::with_protected(spec, launch), launch);
+        if launch.masked().is_empty() {
+            return (spec, Ok(None));
+        }
+        let written = crate::sandbox::MaskFiles::write(launch, self.masks.as_deref())
+            .map(Some)
+            .map_err(|error| SandboxRefusal {
+                reason: oath_core::sandbox::SandboxDenialReason::BackendFailed,
+                detail: format!("the masks' files could not be written: {error}"),
+            });
+        (spec, written)
     }
 
     /// Wait for a launched one-shot process, under its timeout and

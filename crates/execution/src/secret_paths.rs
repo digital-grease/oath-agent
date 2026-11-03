@@ -1,0 +1,734 @@
+//! Secret paths: a protected class for reading.
+//!
+//! # What is a secret path
+//!
+//! A path that matches a secret glob, or lies within a directory that does,
+//! by the same syntax as `protected_paths` and its matcher
+//! ([`crate::capability::glob`]), in any case and in its 8.3 short form
+//! ([`crate::capability::glob::matches_folded`]), as the file tools match a
+//! protected name. The globs are the built-in list ([`BUILT_IN_SECRET_GLOBS`]),
+//! less what an exemption takes away ([`BUILT_IN_SECRET_EXEMPT`] and a system's
+//! or the person's `secret_paths_exempt`), and what any policy file's
+//! `secret_paths` adds, a project's honoured before trust since it only
+//! restricts. An exemption takes a built-in entry away and never an added one,
+//! and is matched in any case but never by a short name, which stands for more
+//! than one long name. A `.git/config` that holds a credential is one too,
+//! judged from its content ([`judge_git_config`]).
+//!
+//! # What reading one does
+//!
+//! `workspace.secret_path_read` ([`secret_path_read`]) over the path, which
+//! the host's built-in rule asks a person about
+//! ([`oath_core::capability::BUILT_IN_SECRET_PATH_RULE`]): the file tools ask
+//! it before a read of one and before a patch of an existing one, a search
+//! leaves one out unless it is held standing, a process asks it among its
+//! own grants, and a sandbox masks every one its process holds no grant
+//! for: an empty read-only file over a file, an empty read-only directory
+//! over a directory, and over a `.git/config` that holds a credential a copy
+//! of it with the credential removed ([`crate::protected`],
+//! [`crate::sandbox`]). A copy view carries one as an empty file, and a
+//! manifest, so a change set, never carries one ([`crate::isolation`]).
+//!
+//! # Not covered
+//!
+//! Content a process prints from a secret file it was granted; a secret in a
+//! file no glob names; a secret inside a file read whole by a granted tool.
+//! A secret path a person creates while a long-running process runs is
+//! readable by that process until it ends, and one the process itself writes
+//! it already held.
+
+use std::sync::{Arc, RwLock};
+
+use oath_core::capability::Capability;
+
+use crate::capability::glob::matches_lowered;
+
+/// The built-in secret globs, at the system layer.
+///
+/// **Provisional**: the shapes credentials take in a developer's folder, with
+/// the templates people commit beside them left out
+/// ([`BUILT_IN_SECRET_EXEMPT`]). A name with a directory in it is written from
+/// any depth (`**/`), since a pattern with a `/` matches the whole path.
+pub const BUILT_IN_SECRET_GLOBS: &[&str] = &[
+    ".env",
+    ".env.*",
+    "*.pem",
+    "*.key",
+    "*.p12",
+    "*.pfx",
+    "*.jks",
+    "*.keystore",
+    "id_rsa",
+    "id_dsa",
+    "id_ecdsa",
+    "id_ed25519",
+    "id_rsa.*",
+    "id_dsa.*",
+    "id_ecdsa.*",
+    "id_ed25519.*",
+    ".netrc",
+    ".npmrc",
+    ".pypirc",
+    ".pgpass",
+    ".git-credentials",
+    ".dockercfg",
+    "**/.docker/config.json",
+    "credentials",
+    "credentials.json",
+    "credentials.toml",
+    "**/.aws/credentials",
+    "**/.kube/config",
+    "*.tfstate",
+    "*.tfvars",
+];
+
+/// What the built-in list leaves out: the templates people commit beside a
+/// `.env`, and a key's public half. **Provisional**, with
+/// [`BUILT_IN_SECRET_GLOBS`].
+pub const BUILT_IN_SECRET_EXEMPT: &[&str] = &[
+    ".env.example",
+    ".env.sample",
+    ".env.template",
+    ".env.dist",
+    "id_rsa.pub",
+    "id_dsa.pub",
+    "id_ecdsa.pub",
+    "id_ed25519.pub",
+];
+
+/// The largest `.git/config` the host reads to judge whether it holds a
+/// credential. One larger is masked whole rather than read: a credential in
+/// it cannot be ruled out.
+///
+/// **Provisional.** A repository's configuration is a few kilobytes; a
+/// mebibyte is a policy file's bound too (`MAX_POLICY_FILE_BYTES`).
+pub const MAX_GIT_CONFIG_BYTES: u64 = 1024 * 1024;
+
+/// The capability a secret path's read needs.
+#[must_use]
+pub fn secret_path_read() -> Capability {
+    "workspace.secret_path_read"
+        .parse()
+        .expect("workspace.secret_path_read is a capability")
+}
+
+/// What makes a path secret for one root: the globs policy files add, and
+/// those a system's or the person's take away from the built-in list.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SecretRules {
+    added: Vec<String>,
+    exempt: Vec<String>,
+}
+
+/// The built-in globs and exemptions, in one case, for matching many paths.
+fn built_in_lowered() -> &'static (Vec<String>, Vec<String>) {
+    static LOWERED: std::sync::OnceLock<(Vec<String>, Vec<String>)> = std::sync::OnceLock::new();
+    LOWERED.get_or_init(|| {
+        (
+            BUILT_IN_SECRET_GLOBS
+                .iter()
+                .map(|g| g.to_lowercase())
+                .collect(),
+            BUILT_IN_SECRET_EXEMPT
+                .iter()
+                .map(|g| g.to_lowercase())
+                .collect(),
+        )
+    })
+}
+
+impl SecretRules {
+    /// The built-in list alone.
+    #[must_use]
+    pub fn built_in() -> Self {
+        Self::default()
+    }
+
+    /// The built-in list, with `added` and less `exempt`, each glob already
+    /// checked ([`crate::protected::check_glob`]).
+    #[must_use]
+    pub fn of(added: Vec<String>, exempt: Vec<String>) -> Self {
+        // Kept in one case, as every path is matched.
+        let lowered = |globs: Vec<String>| {
+            let mut globs: Vec<String> = globs.iter().map(|g| g.to_lowercase()).collect();
+            globs.sort();
+            globs.dedup();
+            globs
+        };
+        Self {
+            added: lowered(added),
+            exempt: lowered(exempt),
+        }
+    }
+
+    /// The globs policy files add, in one case.
+    #[must_use]
+    pub fn added(&self) -> &[String] {
+        &self.added
+    }
+
+    /// The globs a system's or the person's file exempts, in one case.
+    #[must_use]
+    pub fn exempt(&self) -> &[String] {
+        &self.exempt
+    }
+
+    /// The secret path `relative`, a workspace-relative path, is or lies
+    /// within: the shortest of it and the directories it lies within that
+    /// is secret, the one a grant must name or lie within. `None` when it is
+    /// not secret.
+    #[must_use]
+    pub fn secret(&self, relative: &str) -> Option<String> {
+        let parts: Vec<&str> = relative
+            .split('/')
+            .filter(|p| !p.is_empty() && *p != ".")
+            .collect();
+        // No character's lower case is a separator, so the parts stay the
+        // parts.
+        let lowered = parts.join("/").to_lowercase();
+        let lowered: Vec<&str> = lowered.split('/').collect();
+        (1..=parts.len())
+            .find(|&n| self.judges(&lowered[..n]))
+            .map(|n| parts[..n].join("/"))
+    }
+
+    /// Whether `relative` is, or lies within, a secret path.
+    #[must_use]
+    pub fn is_secret(&self, relative: &str) -> bool {
+        self.secret(relative).is_some()
+    }
+
+    /// Whether `relative` is itself a secret path, not judging the
+    /// directories it lies within: for a walk, which judged them on its way
+    /// down ([`SecretJudge`]).
+    fn judges_leaf(&self, relative: &str) -> bool {
+        let lowered = relative.to_lowercase();
+        let parts: Vec<&str> = lowered.split('/').collect();
+        self.judges(&parts)
+    }
+
+    /// Whether the path `parts` names, in one case, is secret itself: an
+    /// added glob matches it, or a built-in one does and no exemption takes
+    /// it away.
+    fn judges(&self, parts: &[&str]) -> bool {
+        let path = parts.join("/");
+        if self.added.iter().any(|g| matches_lowered(g, &path, true)) {
+            return true;
+        }
+        built_in_lowered()
+            .0
+            .iter()
+            .any(|g| matches_lowered(g, &path, true))
+            && !self.exempted(parts)
+    }
+
+    /// Whether an exemption takes the path `parts` names, in one case, away:
+    /// it, or a directory it lies within, matches one, and never by a short
+    /// name.
+    fn exempted(&self, parts: &[&str]) -> bool {
+        (1..=parts.len()).any(|n| {
+            let prefix = parts[..n].join("/");
+            built_in_lowered()
+                .1
+                .iter()
+                .chain(&self.exempt)
+                .any(|g| matches_lowered(g, &prefix, false))
+        })
+    }
+}
+
+/// [`SecretRules`] applied by a walk, which meets each directory before
+/// what it holds: a path is judged itself, and the directories it lies
+/// within are judged once each and remembered along the walk's way down, so
+/// a path's judgment costs its own length, not its depth times its length,
+/// however deep a process nests directories.
+#[derive(Debug)]
+pub struct SecretJudge {
+    rules: Arc<SecretRules>,
+    /// The directories on the way to the last path judged, each with
+    /// whether it is, or lies within, a secret path.
+    way: Vec<(String, bool)>,
+}
+
+impl SecretJudge {
+    /// A judge applying `rules`.
+    #[must_use]
+    pub fn new(rules: Arc<SecretRules>) -> Self {
+        Self {
+            rules,
+            way: Vec::new(),
+        }
+    }
+
+    /// The rules it applies.
+    #[must_use]
+    pub fn rules(&self) -> &Arc<SecretRules> {
+        &self.rules
+    }
+
+    /// As [`SecretRules::is_secret`].
+    pub fn is_secret(&mut self, relative: &str) -> bool {
+        let relative = relative.trim_start_matches("./");
+        let within = match relative.rsplit_once('/') {
+            Some((directory, _)) => self.directory(directory),
+            None => false,
+        };
+        within || self.rules.judges_leaf(relative)
+    }
+
+    /// Whether the directory `directory` is, or lies within, a secret path,
+    /// the way to it judged from what is remembered of the last.
+    fn directory(&mut self, directory: &str) -> bool {
+        while let Some((last, _)) = self.way.last() {
+            if directory == last
+                || directory
+                    .strip_prefix(last.as_str())
+                    .is_some_and(|rest| rest.starts_with('/'))
+            {
+                break;
+            }
+            self.way.pop();
+        }
+        let (mut at, mut secret) = self
+            .way
+            .last()
+            .map_or((0, false), |(last, secret)| (last.len() + 1, *secret));
+        while at <= directory.len() {
+            let end = directory[at..]
+                .find('/')
+                .map_or(directory.len(), |slash| at + slash);
+            let prefix = &directory[..end];
+            if !prefix.is_empty() {
+                secret = secret || self.rules.judges_leaf(prefix);
+                self.way.push((prefix.to_owned(), secret));
+            }
+            at = end + 1;
+        }
+        secret
+    }
+}
+
+/// One root's [`SecretRules`], shared: the host replaces them when it reads
+/// the root's policy files again, and every launcher, walker and file tool
+/// over the root sees the new ones. The built-in list until then.
+#[derive(Debug, Clone, Default)]
+pub struct SecretPaths {
+    rules: Arc<RwLock<Arc<SecretRules>>>,
+}
+
+impl SecretPaths {
+    /// The built-in list alone.
+    #[must_use]
+    pub fn built_in() -> Self {
+        Self::default()
+    }
+
+    /// The built-in list, with `added` and less `exempt`.
+    #[must_use]
+    pub fn of(added: Vec<String>, exempt: Vec<String>) -> Self {
+        let paths = Self::default();
+        paths.replace(added, exempt);
+        paths
+    }
+
+    /// Replace what the policy files add and exempt, read again.
+    pub fn replace(&self, added: Vec<String>, exempt: Vec<String>) {
+        *self
+            .rules
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            Arc::new(SecretRules::of(added, exempt));
+    }
+
+    /// The rules as they stand.
+    #[must_use]
+    pub fn rules(&self) -> Arc<SecretRules> {
+        Arc::clone(
+            &self
+                .rules
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        )
+    }
+
+    /// As [`SecretRules::secret`], under the rules as they stand.
+    #[must_use]
+    pub fn secret(&self, relative: &str) -> Option<String> {
+        self.rules().secret(relative)
+    }
+}
+
+/// What a `.git/config` holds, as the host judges it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GitConfig {
+    /// No credential: left as it is.
+    Clean,
+    /// A credential, removed from this copy of it, which a sandbox is shown
+    /// instead, so `git` keeps the remote's address without its password.
+    Redacted(String),
+    /// A credential, or perhaps one, that no copy can be made without: a
+    /// file larger than [`MAX_GIT_CONFIG_BYTES`], or one that is not UTF-8
+    /// and holds one. Masked whole, as any secret path is.
+    Masked,
+}
+
+/// Judge a `.git/config`'s bytes, read through a handle: it holds a credential
+/// when a URL in it carries a password in its user part, or, for `http`,
+/// `https`, `ftp` and `ftps`, any user part, which a token is often written as,
+/// or when an `extraheader` key names `Authorization`. The copy keeps each
+/// URL's user without its password, drops a user part that may be a token, and
+/// drops each such header line and the lines it continues onto, writing a
+/// comment in its place.
+///
+/// **Provisional**: a URL is found wherever `://` is, section headers (`[url
+/// "…"]`) and comments included, since a credential in either is as readable.
+#[must_use]
+pub fn judge_git_config(bytes: &[u8]) -> GitConfig {
+    if bytes.len() as u64 > MAX_GIT_CONFIG_BYTES {
+        return GitConfig::Masked;
+    }
+    let Ok(text) = std::str::from_utf8(bytes) else {
+        return match redact_git_config(&String::from_utf8_lossy(bytes)) {
+            None => GitConfig::Clean,
+            Some(_) => GitConfig::Masked,
+        };
+    };
+    redact_git_config(text).map_or(GitConfig::Clean, GitConfig::Redacted)
+}
+
+/// `text` with every credential removed, or `None` when it holds none.
+fn redact_git_config(text: &str) -> Option<String> {
+    let mut out = String::with_capacity(text.len());
+    let mut changed = false;
+    let mut dropping = false;
+    for line in text.split_inclusive('\n') {
+        let body = line.trim_end_matches(['\n', '\r']);
+        let ending = &line[body.len()..];
+        if dropping || names_authorization(body) {
+            changed = true;
+            // A value continued onto the next line goes with it.
+            dropping = body.ends_with('\\');
+            out.push_str("# a credential the host removed");
+            out.push_str(ending);
+            continue;
+        }
+        match without_userinfo(body) {
+            Some(redacted) => {
+                changed = true;
+                out.push_str(&redacted);
+                out.push_str(ending);
+            }
+            None => out.push_str(line),
+        }
+    }
+    changed.then_some(out)
+}
+
+/// Whether `line` sets an `extraheader` naming `Authorization`, in any case.
+fn names_authorization(line: &str) -> bool {
+    let Some((key, value)) = line.split_once('=') else {
+        return false;
+    };
+    key.trim().eq_ignore_ascii_case("extraheader")
+        && value.to_ascii_lowercase().contains("authorization")
+}
+
+/// `line` with the credential in each URL's user part removed, or `None`
+/// when no URL in it carries one.
+fn without_userinfo(line: &str) -> Option<String> {
+    let mut out = String::with_capacity(line.len());
+    let mut rest = line;
+    let mut changed = false;
+    while let Some(at) = rest.find("://") {
+        let (before, after) = rest.split_at(at + 3);
+        let scheme: String = before[..at]
+            .chars()
+            .rev()
+            .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect();
+        out.push_str(before);
+        let end = after
+            .find(|c: char| c == '/' || c == '"' || c == ']' || c.is_whitespace())
+            .unwrap_or(after.len());
+        let authority = &after[..end];
+        let Some(sign) = authority.rfind('@') else {
+            rest = after;
+            continue;
+        };
+        let userinfo = &authority[..sign];
+        let host = &authority[sign + 1..];
+        let web = matches!(
+            scheme.to_ascii_lowercase().as_str(),
+            "http" | "https" | "ftp" | "ftps"
+        );
+        if let Some((user, _password)) = userinfo.split_once(':') {
+            changed = true;
+            out.push_str(user);
+            out.push('@');
+            out.push_str(host);
+        } else if web {
+            changed = true;
+            out.push_str(host);
+        } else {
+            out.push_str(authority);
+        }
+        rest = &after[end..];
+    }
+    out.push_str(rest);
+    changed.then_some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn secret(relative: &str) -> bool {
+        SecretRules::built_in().is_secret(relative)
+    }
+
+    // Every entry of the built-in list is secret, at the root and at depth, and
+    // nothing else is.
+    #[test]
+    fn every_built_in_entry_is_secret_at_any_depth() {
+        for path in [
+            ".env",
+            ".env.local",
+            ".env.production",
+            "server.pem",
+            "tls.key",
+            "store.p12",
+            "cert.pfx",
+            "keys.jks",
+            "release.keystore",
+            "id_rsa",
+            "id_dsa",
+            "id_ecdsa",
+            "id_ed25519",
+            "id_rsa.old",
+            "id_dsa.bak",
+            "id_ecdsa.2024",
+            "id_ed25519.backup",
+            ".netrc",
+            ".npmrc",
+            ".pypirc",
+            ".pgpass",
+            ".git-credentials",
+            ".dockercfg",
+            ".docker/config.json",
+            "credentials",
+            "credentials.json",
+            "credentials.toml",
+            ".aws/credentials",
+            ".kube/config",
+            "prod.tfstate",
+            "prod.tfvars",
+        ] {
+            assert!(secret(path), "{path}");
+            assert!(secret(&format!("deep/er/{path}")), "deep/er/{path}");
+        }
+        for path in [
+            "src/lib.rs",
+            "README.md",
+            "credentials.rs",
+            "environment",
+            ".envrc",
+            "docker/config.json",
+            ".kube/other",
+            "keys",
+            "id_rsa_notes.md",
+        ] {
+            assert!(!secret(path), "{path}");
+        }
+    }
+
+    // The templates beside a `.env` and a key's public half are not secret.
+    #[test]
+    fn the_templates_and_a_keys_public_half_are_left_out() {
+        for path in [
+            ".env.example",
+            ".env.sample",
+            ".env.template",
+            ".env.dist",
+            "id_rsa.pub",
+            "id_dsa.pub",
+            "id_ecdsa.pub",
+            "id_ed25519.pub",
+            "app/.env.example",
+        ] {
+            assert!(!secret(path), "{path}");
+        }
+    }
+
+    // Matched in any case and by an 8.3 short name, as the file tools match
+    // `.git`.
+    #[test]
+    fn a_secret_is_found_in_any_case_and_by_its_short_name() {
+        for path in [
+            ".ENV",
+            ".Env.Local",
+            "SERVER.PEM",
+            "ID_RSA",
+            "ENV~1",
+            "ENV~1.LOC",
+            "CREDEN~1.JSO",
+            "AWS~1/CREDEN~1",
+            "ID_ED2~1",
+            "TERRAF~1.TFS",
+            "NETRC~1",
+            "sub/ENV~12",
+        ] {
+            assert!(secret(path), "{path}");
+        }
+        for path in ["README~1.MD", "SRC~1/LIB~1.RS", "NOTES~1.TXT"] {
+            assert!(!secret(path), "{path}");
+        }
+        // A short name is never exempt: it may be a `.env.local`.
+        assert!(secret("ENV~1.EXA"));
+    }
+
+    // A directory a glob names is secret whole, with everything within it, and
+    // the secret path a grant must name is the directory.
+    #[test]
+    fn a_path_within_a_secret_directory_is_secret_and_names_the_directory() {
+        let rules = SecretRules::of(vec!["vault".to_owned()], Vec::new());
+        assert_eq!(
+            rules.secret("app/vault/a/b.txt").as_deref(),
+            Some("app/vault")
+        );
+        assert_eq!(rules.secret("./.env").as_deref(), Some(".env"));
+        assert_eq!(rules.secret("src/lib.rs"), None);
+    }
+
+    // A walk's judge agrees with the rules for every path, whatever order it
+    // meets them in, and judges a path in a chain thousands of directories deep
+    // in bounded time.
+    #[test]
+    fn a_walks_judge_agrees_with_the_rules_and_is_fast_at_any_depth() {
+        let rules = Arc::new(SecretRules::of(
+            vec!["vault".to_owned(), "**/deep/config".to_owned()],
+            vec!["fixtures/**".to_owned()],
+        ));
+        let mut judge = SecretJudge::new(Arc::clone(&rules));
+        for path in [
+            "src/lib.rs",
+            "vault/a/b.txt",
+            "src/.env",
+            "vault/c",
+            "fixtures/x.pem",
+            "a/deep/config",
+            "a/deep/config/inner",
+            "a/deep/other",
+            ".env",
+            "src/sub/.env.example",
+        ] {
+            assert_eq!(judge.is_secret(path), rules.is_secret(path), "{path}");
+        }
+        let deep = "d/".repeat(2000) + ".env";
+        let started = std::time::Instant::now();
+        let mut judge = SecretJudge::new(rules);
+        for depth in 1..2000 {
+            assert!(!judge.is_secret("d/".repeat(depth).trim_end_matches('/')));
+        }
+        assert!(judge.is_secret(&deep));
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(20),
+            "{:?}",
+            started.elapsed()
+        );
+    }
+
+    // What a policy file adds is secret, and an exemption takes a built-in
+    // entry away and never an added one.
+    #[test]
+    fn an_added_glob_is_secret_and_an_exemption_takes_only_a_built_in_entry_away() {
+        let rules = SecretRules::of(
+            vec![
+                "config/master.key.enc".to_owned(),
+                "fixtures/.env".to_owned(),
+            ],
+            vec![
+                "fixtures/**".to_owned(),
+                "*.pem".to_owned(),
+                "legacy".to_owned(),
+            ],
+        );
+        // A directory an exemption names takes away what lies within it.
+        assert!(!rules.is_secret("app/legacy/old.key"));
+        assert!(rules.is_secret("config/master.key.enc"));
+        assert!(rules.is_secret("CONFIG/MASTER.KEY.ENC"));
+        assert!(!rules.is_secret("fixtures/tls.key"));
+        assert!(!rules.is_secret("FIXTURES/tls.key"));
+        assert!(rules.is_secret("fixtures/.env"), "an added glob stands");
+        assert!(!rules.is_secret("server.pem"));
+        assert!(rules.is_secret("tls.key"));
+    }
+
+    // A remote's password and an Authorization header are credentials, removed
+    // from the copy, which keeps the remote's address.
+    #[test]
+    fn a_git_configs_credentials_are_removed_and_its_addresses_kept() {
+        let config = "[core]\n\trepositoryformatversion = 0\n\
+            [remote \"origin\"]\n\turl = https://alice:s3cret@example.com/a/b.git\n\
+            \tfetch = +refs/heads/*:refs/remotes/origin/*\n\
+            [remote \"mirror\"]\n\turl = https://ghp_token@github.com/a/b.git\n\
+            [remote \"ssh\"]\n\turl = ssh://git@example.com/a/b.git\n\
+            [http \"https://example.com/\"]\n\textraHeader = AUTHORIZATION: bearer abc\n";
+        let GitConfig::Redacted(copy) = judge_git_config(config.as_bytes()) else {
+            panic!("a credential is found");
+        };
+        assert!(!copy.contains("s3cret"), "{copy}");
+        assert!(!copy.contains("ghp_token"), "{copy}");
+        assert!(!copy.contains("bearer abc"), "{copy}");
+        assert!(
+            copy.contains("url = https://alice@example.com/a/b.git"),
+            "{copy}"
+        );
+        assert!(copy.contains("url = https://github.com/a/b.git"), "{copy}");
+        assert!(
+            copy.contains("url = ssh://git@example.com/a/b.git"),
+            "{copy}"
+        );
+        assert!(copy.contains("fetch = +refs/heads/*:refs/remotes/origin/*"));
+        assert_eq!(copy.lines().count(), config.lines().count());
+    }
+
+    // A configuration with no credential is left as it is.
+    #[test]
+    fn a_git_config_without_a_credential_is_clean() {
+        let config = "[remote \"origin\"]\n\turl = git@github.com:a/b.git\n\
+            [remote \"up\"]\n\turl = https://github.com/a/b.git\n\
+            [user]\n\temail = a@example.com\n";
+        assert_eq!(judge_git_config(config.as_bytes()), GitConfig::Clean);
+    }
+
+    // A credential in a section header, and a header continued onto the next
+    // line, are removed whole.
+    #[test]
+    fn a_credential_in_a_section_header_or_a_continued_line_is_removed() {
+        let config = "[url \"https://u:p4ss@example.com/\"]\n\tinsteadOf = https://example.com/\n\
+            [http]\n\textraheader = Authorization: \\\n\t  Basic Zm9vOmJhcg==\n[core]\n";
+        let GitConfig::Redacted(copy) = judge_git_config(config.as_bytes()) else {
+            panic!("a credential is found");
+        };
+        assert!(!copy.contains("p4ss"), "{copy}");
+        assert!(!copy.contains("Zm9vOmJhcg"), "{copy}");
+        assert!(copy.contains("[core]"), "{copy}");
+    }
+
+    // One too large to read, or not UTF-8 and holding a credential, is masked
+    // whole.
+    #[test]
+    fn a_git_config_too_large_or_not_utf8_with_a_credential_is_masked_whole() {
+        let large = vec![b'#'; usize::try_from(MAX_GIT_CONFIG_BYTES).unwrap() + 1];
+        assert_eq!(judge_git_config(&large), GitConfig::Masked);
+        let mut odd = b"[remote \"o\"]\n\turl = https://u:pw@h/x\n#".to_vec();
+        odd.push(0xff);
+        assert_eq!(judge_git_config(&odd), GitConfig::Masked);
+        let mut clean = b"[core]\n#".to_vec();
+        clean.push(0xff);
+        assert_eq!(judge_git_config(&clean), GitConfig::Clean);
+    }
+}

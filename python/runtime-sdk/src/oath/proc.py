@@ -63,7 +63,10 @@ async def run(argv, cwd=None, timeout_ms=None, grants=None, env_refs=None):
 
     Needs `process.exec`. `grants` and `env_refs` ask for what this command
     alone holds, as `exec`'s do: `grants`, a list of
-    `{"capability": "network.connect", "destinations": [...]}`, and
+    `{"capability": "network.connect", "destinations": [...]}` and
+    `{"capability": "workspace.secret_path_read", "paths": [...]}`, the
+    secret-looking files, a `.env` or a key, it may read, which otherwise
+    read as empty; and
     `env_refs`, a dict of environment variable to the name of a credential
     binding a person declared for processes: one declared for revealing
     puts its value there, asked of the person for this command alone; one

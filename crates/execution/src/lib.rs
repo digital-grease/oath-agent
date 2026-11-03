@@ -35,9 +35,15 @@
 //! * [`sandbox`] — the second enforcement plane: a spec derived from the grants held, and [`BubblewrapBackend`], which enforces
 //!   it or refuses to launch; every sandbox is launched through a fixed trampoline into a cgroup of its own, in a subtree
 //!   delegated to the host, with the spec's memory, task and CPU limits, and under the syscall filter its spec names, held in a
-//!   sealed memfd, and a dead host's sandboxes are ended at the next start ([`sandbox::orphans`]); a spec naming a secret
-//!   path's or a channel's mask, or Landlock's restriction, is refused place them, and a Python execution's result carries its
-//!   failed calls and dropped late output, empty until its eleventh;
+//!   sealed memfd, and a dead host's sandboxes are ended at the next start ([`sandbox::orphans`]); a spec naming a channel's
+//!   mask, or Landlock's restriction, is refused places them, and a Python execution's result carries its failed calls and
+//!   dropped late output, empty until its eleventh; and since its third every launch that mounts a workspace, read-only or
+//!   writable, masks each secret path its process was not granted, an empty read-only file or directory, and shows a
+//!   `.git/config` holding a credential as a copy without it ([`sandbox::MaskFiles`]);
+//! * [`secret_paths`]: secret paths, a protected class for reading, the built-in list, what policy files add and exempt, the
+//!   matcher in any case and in an 8.3 short form, the judge a walk applies, and a `.git/config`'s credentials found and
+//!   removed; `workspace.secret_path_read` is supported, the file tools asking it, a search leaving out what is not held
+//!   standing, a process asking it among its own grants, and copies, manifests and change sets never carrying one;
 //! * [`protected`] and [`reserved`]: the walks that bind a workspace's protected paths read-only and quarantine one a process
 //!   made, and the directories no sandbox's root may hold;
 //! * [`setting`] — policy settings, questions only policy answers, evaluated under the same merge and trust rule as capability
@@ -113,6 +119,7 @@ pub mod python;
 pub mod reserved;
 pub mod sandbox;
 pub mod scrub;
+pub mod secret_paths;
 pub mod setting;
 pub mod supervisor;
 pub mod taint;

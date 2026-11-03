@@ -559,6 +559,9 @@ pub(crate) struct Resolved<'t> {
     /// The leaf's type and identity when it stood at the resolution, the
     /// tail being the leaf alone.
     leaf: Option<(FileType, (u64, u64))>,
+    /// How many names the leaf had then: a secret file's other names are
+    /// secret too.
+    leaf_links: u64,
 }
 
 impl Tree {
@@ -589,6 +592,7 @@ impl Tree {
         let mut tail: Vec<OsString> = Vec::new();
         let mut blocked = false;
         let mut leaf = None;
+        let mut leaf_links = 0;
         let mut links = 0;
         while let Some((name, from_link)) = queue.pop_front() {
             if !tail.is_empty() {
@@ -722,6 +726,10 @@ impl Tree {
                         break;
                     }
                     leaf = Some((file_type, identity(&stat)));
+                    #[allow(clippy::useless_conversion)]
+                    {
+                        leaf_links = u64::from(stat.st_nlink);
+                    }
                     tail.push(name);
                 }
             }
@@ -735,6 +743,7 @@ impl Tree {
             tail,
             blocked,
             leaf,
+            leaf_links,
         })
     }
 
@@ -778,6 +787,25 @@ impl Resolved<'_> {
     /// The type of what stood at the path, when it is no directory.
     pub(crate) fn leaf_type(&self) -> Option<FileType> {
         self.leaf.map(|(file_type, _)| file_type)
+    }
+
+    /// The identity of the regular file that stood at the path, when one
+    /// did.
+    pub(crate) fn regular_file(&self) -> Option<(u64, u64)> {
+        match self.leaf {
+            Some((FileType::RegularFile, identity)) => Some(identity),
+            _ => None,
+        }
+    }
+
+    /// The identity of the regular file that stood at the path, when it
+    /// has more than one name: the file whose other names a secret one may
+    /// be.
+    pub(crate) fn linked_file(&self) -> Option<(u64, u64)> {
+        match self.leaf {
+            Some((FileType::RegularFile, identity)) if self.leaf_links > 1 => Some(identity),
+            _ => None,
+        }
     }
 
     /// The directory the path names, held, when it names one.

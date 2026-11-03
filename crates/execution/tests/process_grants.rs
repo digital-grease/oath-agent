@@ -319,6 +319,7 @@ fn network(destinations: &[&str]) -> ProcessElevation {
         grants: vec![ProcessGrantRequest {
             capability: "network.connect".into(),
             destinations: destinations.iter().map(|d| (*d).to_owned()).collect(),
+            paths: Vec::new(),
         }],
         env_refs: BTreeMap::new(),
     }
@@ -1111,6 +1112,7 @@ fn a_processs_grants_and_references_are_bounded_and_their_names_checked() {
         grants: vec![ProcessGrantRequest {
             capability: "secrets.reveal".into(),
             destinations: vec!["crates.io:443".into()],
+            paths: Vec::new(),
         }],
         env_refs: BTreeMap::new(),
     }));
@@ -1662,6 +1664,7 @@ fn a_process_not_granted_a_reference_never_sees_it() {
                         Secret::new(VALUE.to_owned()),
                     )],
                     stand_ins: Vec::new(),
+                    secret_paths: Vec::new(),
                 },
             }),
         )
@@ -1685,6 +1688,7 @@ fn a_launch_delivers_only_the_values_its_spec_names() {
         extensions: Default::default(),
         reserved: Default::default(),
         egress: None,
+        masks: None,
     };
     let rt = runtime();
     let plain = rt

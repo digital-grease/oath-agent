@@ -167,10 +167,11 @@ fn a_processs_network_is_asked_at_the_profile_layer_and_a_value_at_the_compiled_
 
 // The host's built-in rule for a secret path's read, `REQUIRE_APPROVAL` for
 // `workspace.secret_path_read` at the profile layer, as a classified path's
-// write's is; and until the milestone's enforces the capability the broker
-// answers it unsupported, never allowed, whatever a policy file says.
+// write's is: since the milestone's enforces it, asked about with no rule
+// stored, a policy file's plain `ALLOW` does not waive it, and its `DENY`
+// denies.
 #[test]
-fn a_secret_paths_read_is_asked_at_the_profile_layer_and_unsupported_until_it_is_enforced() {
+fn a_secret_paths_read_is_asked_at_the_profile_layer_and_a_plain_allow_does_not_waive_it() {
     use oath_core::capability::BUILT_IN_SECRET_PATH_RULE;
     let w = World::new();
     let rules = built_in_rules(&"workspace.secret_path_read".parse().unwrap());
@@ -186,6 +187,10 @@ fn a_secret_paths_read_is_asked_at_the_profile_layer_and_unsupported_until_it_is
     let mut request = w.request("workspace.secret_path_read");
     request.resource_scope =
         oath_core::capability::ResourceScope::workspace_path(w.workspace_id, ".env").unwrap();
+    assert_eq!(
+        w.broker(Vec::new()).authorize(&request),
+        AuthorizationDecision::ApprovalRequired
+    );
     w.rule(
         "workspace.secret_path_read",
         PolicyLayer::User,
@@ -194,6 +199,18 @@ fn a_secret_paths_read_is_asked_at_the_profile_layer_and_unsupported_until_it_is
     );
     assert_eq!(
         w.broker(Vec::new()).authorize(&request),
-        AuthorizationDecision::Unsupported
+        AuthorizationDecision::ApprovalRequired
+    );
+    let deny = w.rule(
+        "workspace.secret_path_read",
+        PolicyLayer::Workspace,
+        PolicyEffect::Deny,
+        false,
+    );
+    assert_eq!(
+        w.broker(Vec::new()).authorize(&request),
+        AuthorizationDecision::Denied {
+            reason: DenialReason::PolicyDenied { rule_id: deny.id }
+        }
     );
 }

@@ -7943,8 +7943,9 @@ async fn streamed(
 /// question's resource. A process's own authority says what it would approve,
 /// as the question's resource does: the value of a binding, named as the person
 /// declared it, for that process alone; the use of a binding's stand-in; the
-/// destinations a process would reach; the protected path a write would reach.
-/// Anything else, the tool and the capability.
+/// destinations a process would reach; the protected path a write would reach
+/// the secret path a read would reach, by a tool or a process. Anything else,
+/// the tool and the capability.
 fn question_reason(
     tool: &str,
     from_code: bool,
@@ -8018,6 +8019,28 @@ fn question_reason(
             format!(
                 "{tool} would write {path}, a protected path, which no write reaches \
                  without a person's answer (workspace.protected_path_write)"
+            )
+        }
+        // A secret path's read, by a file tool or by the process a call starts.
+        ("workspace.secret_path_read", ResourceScope::WorkspacePath { path, .. }) => {
+            let path: String = path
+                .chars()
+                .map(|c| {
+                    if c.is_control() {
+                        c.escape_default().to_string()
+                    } else {
+                        c.to_string()
+                    }
+                })
+                .collect();
+            let reader = if tool.starts_with("`exec`") || tool.starts_with("`process.start`") {
+                format!("{tool} asks that {process} read")
+            } else {
+                format!("{tool} would read")
+            };
+            format!(
+                "{reader} {path}, which looks like it holds a secret, and which nothing reads \
+                 without a person's answer (workspace.secret_path_read)"
             )
         }
         _ => format!("{tool} needs {capability}"),
@@ -8252,6 +8275,29 @@ mod tests {
         );
         assert!(path.contains("sub/.git/config\\nallowed"), "{path}");
         assert!(!path.contains('\n'), "{path}");
+        // A secret path's read names the path, says it looks like it holds a
+        // secret, and whose read it is.
+        let secret = question_reason(
+            "inspect.file",
+            false,
+            &"workspace.secret_path_read".parse().unwrap(),
+            &ResourceScope::workspace_path(workspace, "app/.env\nx").unwrap(),
+            None,
+        );
+        assert!(secret.contains("would read app/.env\\nx"), "{secret}");
+        assert!(secret.contains("looks like it holds a secret"), "{secret}");
+        assert!(!secret.contains('\n'), "{secret}");
+        let process = question_reason(
+            "exec",
+            true,
+            &"workspace.secret_path_read".parse().unwrap(),
+            &ResourceScope::workspace_path(workspace, ".env").unwrap(),
+            None,
+        );
+        assert!(
+            process.contains("asks that its process read .env"),
+            "{process}"
+        );
         assert_eq!(
             question_reason(
                 "patch",

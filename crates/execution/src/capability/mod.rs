@@ -94,6 +94,14 @@ pub struct Authorization {
     /// authorized to hold of its own, when it named any: its identity, the
     /// destinations and the secret references its grants cover.
     process: Option<process::ProcessAuthority>,
+    /// The secret paths whose read was authorized, each over its own path: a
+    /// file tool reads, patches or sends a secret path only when one of these
+    /// is it or a directory it lies within, as resolved when it acts, and a
+    /// process's sandbox leaves these unmasked. Boxed, and absent for most
+    /// calls: an authorization is held inside a turn's future, which a debug
+    /// build polls deep in its stack ('s note on the stack).
+    #[allow(clippy::box_collection)] // One word where a `Vec` is three.
+    secret_paths: Option<Box<Vec<String>>>,
 }
 
 impl Authorization {
@@ -138,7 +146,43 @@ impl Authorization {
         }
         self.granted.extend(other.granted);
         self.process = self.process.or(other.process);
+        if let Some(other) = other.secret_paths {
+            self.secret_paths
+                .get_or_insert_with(Box::default)
+                .extend(*other);
+        }
         Ok(self)
+    }
+
+    /// This authorization, its read of the secret path `path` authorized.
+    pub(crate) fn reading_secret(mut self, path: String) -> Self {
+        self.secret_paths
+            .get_or_insert_with(Box::default)
+            .push(path);
+        self
+    }
+
+    /// The secret paths whose read was authorized.
+    pub(crate) fn secret_paths(&self) -> &[String] {
+        self.secret_paths.as_deref().map_or(&[], Vec::as_slice)
+    }
+
+    /// Refuse unless reading the secret path `path` was authorized: over
+    /// it, or over a directory it lies within.
+    pub(crate) fn require_secret(&self, path: &str) -> CapabilityResult<()> {
+        let covered = self.secret_paths().iter().any(|granted| {
+            path == granted
+                || path
+                    .strip_prefix(granted.as_str())
+                    .is_some_and(|rest| rest.starts_with('/'))
+        });
+        if covered {
+            Ok(())
+        } else {
+            Err(CapabilityError::NotAuthorized {
+                capability: crate::secret_paths::secret_path_read(),
+            })
+        }
     }
 
     /// What the process this authorizes holds of its own, if it named any:
@@ -213,6 +257,7 @@ impl CapabilityContext {
                 context: *self,
                 granted: vec![(capability.clone(), grant_id)],
                 process: None,
+                secret_paths: None,
             }),
             AuthorizationDecision::Denied { reason } => Err(CapabilityError::Denied {
                 capability: capability.clone(),
@@ -308,6 +353,7 @@ impl CapabilityContext {
                 .map(|(i, grant_id)| (requests[i].capability.clone(), grant_id))
                 .collect(),
             process: None,
+            secret_paths: None,
         })
     }
 

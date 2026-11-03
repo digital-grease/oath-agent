@@ -301,16 +301,25 @@ impl BubblewrapBackend {
         check_gateway(spec, bindings)?;
         require_cgroup_limits(spec)?;
         refuse_reserved_workspace(spec, bindings)?;
+        // A mask counts as a protected path does: each is a bind the
+        // launcher makes.
         let protected = spec
             .mounts
             .iter()
-            .filter(|m| m.source == MountSource::ProtectedPath)
+            .filter(|m| {
+                matches!(
+                    m.source,
+                    MountSource::ProtectedPath
+                        | MountSource::SecretPath
+                        | MountSource::SecretRedacted
+                )
+            })
             .count();
         if protected > crate::protected::MAX_BOUND_PATHS {
             return Err(SandboxRefusal::new(
                 SandboxDenialReason::RestrictionUnavailable,
                 format!(
-                    "the spec binds {protected} protected paths, more than {}",
+                    "the spec binds and masks {protected} protected paths, more than {}",
                     crate::protected::MAX_BOUND_PATHS
                 ),
             ));
@@ -533,13 +542,75 @@ impl BubblewrapBackend {
                     };
                     push(&["--ro-bind".as_ref(), host.as_os_str(), target]);
                 }
-                // The design masks, recorded and placed by its third (a secret
-                // path and a redacted `.git/config`) and its fourth (a socket
-                // or a FIFO): until then a spec naming one is refused rather
-                // than launched with the path unmasked.
-                MountSource::SecretPath | MountSource::SecretRedacted => {
-                    return Err(unenforced("a secret path's mask"));
+                // A secret path the launch's walk found, masked whatever the
+                // spec's access says: an empty read-only file over a file,
+                // an empty read-only directory over a directory, from what
+                // the host wrote for this process, and only over what the
+                // walk found: a link there now, or nothing, refuses the
+                // sandbox rather than masking what was not judged.
+                MountSource::SecretPath => {
+                    let Some(masks) = &bindings.masks else {
+                        return Err(unenforced(
+                            "a secret path's mask, which this host wrote nothing for",
+                        ));
+                    };
+                    let Some(relative) = protected_relative(&mount.target) else {
+                        return Err(SandboxRefusal::new(
+                            SandboxDenialReason::BackendFailed,
+                            format!("a secret path at {} is not in the workspace", mount.target),
+                        ));
+                    };
+                    match std::fs::symlink_metadata(workspace.join(relative)) {
+                        Ok(metadata) if metadata.is_file() => {
+                            push(&["--ro-bind".as_ref(), masks.empty().as_os_str(), target]);
+                        }
+                        Ok(metadata) if metadata.is_dir() => {
+                            push(&["--tmpfs".as_ref(), target]);
+                            push(&["--remount-ro".as_ref(), target]);
+                        }
+                        _ => {
+                            return Err(SandboxRefusal::new(
+                                SandboxDenialReason::BackendFailed,
+                                format!(
+                                    "the secret path at {} changed before its sandbox was built",
+                                    mount.target
+                                ),
+                            ));
+                        }
+                    }
                 }
+                // A `.git/config` holding a credential, shown as the copy
+                // without it the host wrote for this process, read-only,
+                // over the file the walk judged.
+                MountSource::SecretRedacted => {
+                    let Some(copy) = bindings
+                        .masks
+                        .as_ref()
+                        .and_then(|masks| masks.redacted(&mount.target))
+                    else {
+                        return Err(unenforced(
+                            "a redacted .git/config, which this host wrote no copy of",
+                        ));
+                    };
+                    let judged = protected_relative(&mount.target)
+                        .and_then(|relative| {
+                            std::fs::symlink_metadata(workspace.join(relative)).ok()
+                        })
+                        .is_some_and(|metadata| metadata.is_file());
+                    if !judged {
+                        return Err(SandboxRefusal::new(
+                            SandboxDenialReason::BackendFailed,
+                            format!(
+                                "the .git/config at {} changed before its sandbox was built",
+                                mount.target
+                            ),
+                        ));
+                    }
+                    push(&["--ro-bind".as_ref(), copy.as_os_str(), target]);
+                }
+                // Mask over a socket or a FIFO, recorded and placed by its
+                // fourth: until then a spec naming one is refused rather than
+                // launched with the channel unmasked.
                 MountSource::ChannelMask => {
                     return Err(unenforced("a socket's or a FIFO's mask"));
                 }
@@ -991,6 +1062,7 @@ impl BubblewrapBackend {
             launcher: self.launcher.clone(),
             options: Self::options(spec, bindings)?,
             wrapper: Self::wrapper_with(spec, bindings),
+            masks: bindings.masks.clone(),
             syscall_filter,
             sealed_filter,
         })
@@ -1169,6 +1241,7 @@ impl SandboxBackend for BubblewrapBackend {
             extensions: Default::default(),
             reserved: Default::default(),
             egress: None,
+            masks: None,
         };
         let prepared = self.prepared(&spec, &bindings)?;
         #[cfg(target_os = "linux")]
@@ -1504,6 +1577,7 @@ mod tests {
             extensions: Default::default(),
             reserved: Default::default(),
             egress: None,
+            masks: None,
         };
         let backend = BubblewrapBackend::locate();
         let mut prepared = runtime
@@ -1563,6 +1637,7 @@ mod tests {
             extensions: Default::default(),
             reserved: Default::default(),
             egress: None,
+            masks: None,
         }
     }
 
@@ -1641,6 +1716,7 @@ mod tests {
             extensions: Default::default(),
             reserved: Default::default(),
             egress: None,
+            masks: None,
         };
         let spec = derive_spec(WorkspaceAccess::ReadWrite, true, &bindings.layout);
         let rw: Vec<String> = BubblewrapBackend::options(&spec, &bindings)
@@ -1667,6 +1743,7 @@ mod tests {
             extensions: Default::default(),
             reserved: Default::default(),
             egress: None,
+            masks: None,
         };
         let spec = derive_spec(WorkspaceAccess::ReadWrite, false, &bindings.layout);
         Ok(BubblewrapBackend::options(&spec, &bindings)?
@@ -1748,6 +1825,7 @@ mod tests {
             extensions: Default::default(),
             reserved,
             egress: None,
+            masks: None,
         };
         let context = crate::capability::CapabilityContext {
             principal_id: oath_core::ids::PrincipalId::generate(),
@@ -1761,6 +1839,7 @@ mod tests {
             root,
             &crate::protected::Protection::fixed(),
             &context,
+            true,
         )
         .map_err(|e| SandboxRefusal::new(SandboxDenialReason::BackendFailed, e.to_string()))?;
         let spec = crate::sandbox::with_protected(
@@ -1824,6 +1903,7 @@ mod tests {
             extensions: Default::default(),
             reserved: Default::default(),
             egress: None,
+            masks: None,
         };
         let mut spec = derive_spec(WorkspaceAccess::ReadWrite, false, &bindings.layout);
         spec.mounts.push(oath_core::sandbox::SandboxMount {
@@ -1913,6 +1993,7 @@ mod tests {
             extensions: Default::default(),
             reserved: Default::default(),
             egress: None,
+            masks: None,
         };
         let mut spec = derive_spec(WorkspaceAccess::ReadWrite, false, &bindings.layout);
         for n in 0..=crate::protected::MAX_BOUND_PATHS {
@@ -1965,32 +2046,23 @@ mod tests {
     }
 
     #[test]
-    fn a_spec_naming_milestone_21s_masks_or_landlock_is_refused_until_they_are_enforced() {
-        // Invariant 7: the three new mount sources and `landlock?` are recorded
-        // in the milestone's and enforced by its third and fourth; a spec
-        // naming any of them before is refused RESTRICTION_UNAVAILABLE, so no
-        // process runs believed masked or restricted when it is not.
+    fn a_spec_naming_a_channels_mask_or_landlock_is_refused_until_they_are_enforced() {
+        // Invariant 7: a channel's mask and `landlock?` are recorded in the
+        // milestone's and enforced by its fourth; a spec naming either before
+        // is refused RESTRICTION_UNAVAILABLE, so no process runs believed
+        // masked or restricted when it is not. A secret path's masks are placed
+        // (below).
         let base = derive_spec(WorkspaceAccess::ReadWrite, false, &bindings().layout);
         BubblewrapBackend::options(&base, &bindings()).unwrap();
-        for source in [
-            MountSource::SecretPath,
-            MountSource::SecretRedacted,
-            MountSource::ChannelMask,
-        ] {
-            let mut masked = base.clone();
-            masked.mounts.push(oath_core::sandbox::SandboxMount {
-                target: "/workspace/.env".into(),
-                source,
-                host_path: None,
-                access: MountAccess::ReadOnly,
-            });
-            let refused = BubblewrapBackend::options(&masked, &bindings()).unwrap_err();
-            assert_eq!(
-                refused.reason,
-                SandboxDenialReason::RestrictionUnavailable,
-                "{source:?}"
-            );
-        }
+        let mut masked = base.clone();
+        masked.mounts.push(oath_core::sandbox::SandboxMount {
+            target: "/workspace/server.sock".into(),
+            source: MountSource::ChannelMask,
+            host_path: None,
+            access: MountAccess::ReadOnly,
+        });
+        let refused = BubblewrapBackend::options(&masked, &bindings()).unwrap_err();
+        assert_eq!(refused.reason, SandboxDenialReason::RestrictionUnavailable);
         for landlock in [
             oath_core::sandbox::LandlockRestriction::Applied,
             oath_core::sandbox::LandlockRestriction::Unavailable,
@@ -2004,6 +2076,203 @@ mod tests {
                 "{landlock:?}"
             );
         }
+    }
+
+    /// A workspace holding a secret file, a secret directory and a
+    /// credential in its `.git/config`, walked at launch, with the spec and
+    /// bindings the supervisor builds for it.
+    fn masked_launch() -> (tempfile::TempDir, SandboxSpec, HostBindings) {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(root.path().join(".git")).unwrap();
+        std::fs::create_dir_all(root.path().join("sub/.git")).unwrap();
+        std::fs::create_dir_all(root.path().join("vault/inner")).unwrap();
+        std::fs::write(root.path().join(".env"), "TOKEN=1").unwrap();
+        for config in [".git/config", "sub/.git/config"] {
+            std::fs::write(
+                root.path().join(config),
+                "[remote \"o\"]\n\turl = https://u:pw@example.com/r\n",
+            )
+            .unwrap();
+        }
+        let classified = crate::protected::ClassifiedPaths::none();
+        classified.replace_secrets(vec!["vault".to_owned()], Vec::new());
+        let context = crate::capability::CapabilityContext {
+            principal_id: oath_core::ids::PrincipalId::generate(),
+            agent_id: oath_core::ids::AgentId::generate(),
+            task_id: oath_core::ids::TaskId::generate(),
+            session_id: oath_core::ids::SessionId::generate(),
+            workspace_id: oath_core::ids::WorkspaceId::generate(),
+            operation: None,
+        };
+        let launch = crate::protected::launch_walk(
+            root.path(),
+            &crate::protected::Protection::classified(classified),
+            &context,
+            true,
+        )
+        .unwrap();
+        let spec = crate::sandbox::with_masked(
+            crate::sandbox::with_protected(
+                derive_spec(WorkspaceAccess::ReadWrite, true, &bindings().layout),
+                &launch,
+            ),
+            &launch,
+        );
+        let bindings = HostBindings {
+            workspace_root: root.path().to_path_buf(),
+            masks: Some(crate::sandbox::MaskFiles::write(&launch, None).unwrap()),
+            ..bindings()
+        };
+        (root, spec, bindings)
+    }
+
+    #[test]
+    fn a_secret_file_is_masked_by_an_empty_file_a_directory_whole_and_a_config_by_its_copy() {
+        // The spec names each mask by its target alone, after the workspace and
+        // `.git`; the backend binds an empty read-only file over a file, an
+        // empty read-only directory over a directory, and the copy without its
+        // credential over a `.git/config`, each read-only whatever the spec
+        // says.
+        let (_root, spec, bindings) = masked_launch();
+        let at = |target: &str| {
+            spec.mounts
+                .iter()
+                .position(|m| m.target == target)
+                .unwrap_or_else(|| panic!("{target} is not mounted"))
+        };
+        assert!(at("/workspace/.git") < at("/workspace/.git/config"));
+        // A nested repository's bound `.git` lies under its config's copy.
+        assert!(at("/workspace/sub/.git") < at("/workspace/sub/.git/config"));
+        assert!(at("/workspace") < at("/workspace/.env"));
+        assert_eq!(
+            spec.mounts[at("/workspace/.env")].source,
+            MountSource::SecretPath
+        );
+        assert_eq!(
+            spec.mounts[at("/workspace/vault")].source,
+            MountSource::SecretPath
+        );
+        assert_eq!(
+            spec.mounts[at("/workspace/.git/config")].source,
+            MountSource::SecretRedacted
+        );
+        assert!(
+            spec.mounts
+                .iter()
+                .all(|m| m.host_path.is_none() || m.source == MountSource::HostSystem)
+        );
+        let masks = bindings.masks.clone().unwrap();
+        let copy = masks.redacted("/workspace/.git/config").unwrap().to_owned();
+        assert_eq!(std::fs::read(masks.empty()).unwrap(), b"");
+        let text = std::fs::read_to_string(&copy).unwrap();
+        assert!(
+            text.contains("https://u@example.com/r") && !text.contains("pw"),
+            "{text}"
+        );
+        use std::os::unix::fs::PermissionsExt as _;
+        assert_eq!(
+            std::fs::metadata(masks.dir()).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        let rendered: Vec<String> = BubblewrapBackend::options(&spec, &bindings)
+            .unwrap()
+            .into_iter()
+            .map(|o| o.to_string_lossy().into_owned())
+            .collect();
+        let empty = masks.empty().to_string_lossy().into_owned();
+        assert!(
+            rendered
+                .windows(3)
+                .any(|w| w == ["--ro-bind", empty.as_str(), "/workspace/.env"]),
+            "{rendered:?}"
+        );
+        assert!(
+            rendered.windows(4).any(|w| w
+                == [
+                    "--tmpfs",
+                    "/workspace/vault",
+                    "--remount-ro",
+                    "/workspace/vault"
+                ]),
+            "{rendered:?}"
+        );
+        let copy = copy.to_string_lossy().into_owned();
+        assert!(
+            rendered
+                .windows(3)
+                .any(|w| w == ["--ro-bind", copy.as_str(), "/workspace/.git/config"]),
+            "{rendered:?}"
+        );
+    }
+
+    #[test]
+    fn more_than_a_thousand_masks_and_bindings_refuse_the_spec() {
+        // A mask is a bind the launcher makes, and counts toward the thousand
+        // with the protected paths.
+        let (_root, mut spec, bindings) = masked_launch();
+        BubblewrapBackend::options(&spec, &bindings).unwrap();
+        for i in 0..crate::protected::MAX_BOUND_PATHS {
+            spec.mounts.push(oath_core::sandbox::SandboxMount {
+                target: format!("/workspace/{i}.pem"),
+                source: MountSource::SecretPath,
+                host_path: None,
+                access: MountAccess::ReadOnly,
+            });
+        }
+        assert_eq!(
+            BubblewrapBackend::options(&spec, &bindings)
+                .unwrap_err()
+                .reason,
+            SandboxDenialReason::RestrictionUnavailable
+        );
+    }
+
+    #[test]
+    fn a_secret_mask_with_no_files_written_or_over_a_path_changed_since_is_refused() {
+        // Invariant 7: a spec naming a mask the host wrote nothing for is
+        // refused as unenforced, and one over a path that is no longer what the
+        // walk judged, a link now, or gone, is refused rather than masking what
+        // was not judged.
+        let (root, spec, bindings) = masked_launch();
+        let without = HostBindings {
+            masks: None,
+            ..bindings.clone()
+        };
+        // Each kind of mask alone, a file's and a copy's.
+        for kept in [MountSource::SecretPath, MountSource::SecretRedacted] {
+            let mut alone = spec.clone();
+            alone.mounts.retain(|m| {
+                !matches!(
+                    m.source,
+                    MountSource::SecretPath | MountSource::SecretRedacted
+                ) || m.source == kept
+            });
+            assert_eq!(
+                BubblewrapBackend::options(&alone, &without)
+                    .unwrap_err()
+                    .reason,
+                SandboxDenialReason::RestrictionUnavailable,
+                "{kept:?}"
+            );
+        }
+        std::fs::remove_file(root.path().join(".env")).unwrap();
+        std::os::unix::fs::symlink("/etc/hostname", root.path().join(".env")).unwrap();
+        assert_eq!(
+            BubblewrapBackend::options(&spec, &bindings)
+                .unwrap_err()
+                .reason,
+            SandboxDenialReason::BackendFailed
+        );
+        std::fs::remove_file(root.path().join(".env")).unwrap();
+        std::fs::write(root.path().join(".env"), "TOKEN=1").unwrap();
+        BubblewrapBackend::options(&spec, &bindings).unwrap();
+        std::fs::remove_file(root.path().join(".git/config")).unwrap();
+        assert_eq!(
+            BubblewrapBackend::options(&spec, &bindings)
+                .unwrap_err()
+                .reason,
+            SandboxDenialReason::BackendFailed
+        );
     }
 
     /// A gateway spec whose process holds a stand-in, as the supervisor
@@ -2726,6 +2995,7 @@ mod tests {
             launcher: PathBuf::from("/usr/bin/bwrap"),
             options: BubblewrapBackend::options(&spec, &bindings()).unwrap(),
             wrapper: BubblewrapBackend::wrapper(&spec),
+            masks: None,
             #[cfg(target_os = "linux")]
             syscall_filter: super::super::syscall_filter::program(super::super::SYSCALL_FILTER)
                 .unwrap(),

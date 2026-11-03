@@ -37,6 +37,9 @@ blake3 = { workspace = true }
 keyring-core = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+# A process's private directory of the files its masks bind: an empty
+# file and a redacted `.git/config`, removed when it ends.
+tempfile = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }

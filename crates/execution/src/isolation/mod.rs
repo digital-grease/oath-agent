@@ -277,9 +277,14 @@ impl WorkspaceService {
     }
 
     /// The manifest of the folder at `dir`, whole within this service's
-    /// bounds, or refused past them.
-    fn scan(&self, dir: &Path) -> std::io::Result<WorkspaceManifest> {
-        let scanned = manifest::scan_within(dir, self.bounds)?;
+    /// bounds, or refused past them, leaving out what `secrets` takes for a
+    /// secret path.
+    fn scan(
+        &self,
+        dir: &Path,
+        secrets: &std::sync::Arc<crate::secret_paths::SecretRules>,
+    ) -> std::io::Result<WorkspaceManifest> {
+        let scanned = manifest::scan_with(dir, self.bounds, secrets)?;
         match scanned.partial {
             None => Ok(scanned.manifest),
             Some(partial) => Err(walk::TooLarge(partial).into_io()),
@@ -295,6 +300,35 @@ impl WorkspaceService {
     ) -> Self {
         self.classifications = Some(classifications);
         self
+    }
+
+    /// What makes a path secret in `workspace`: its root's policy files' as
+    /// `classifications` holds them, a view's root the root it was made
+    /// from, or the built-in list.
+    fn secrets_of(
+        &self,
+        workspace: &Workspace,
+    ) -> WorkspaceResult<std::sync::Arc<crate::secret_paths::SecretRules>> {
+        let Some(classifications) = &self.classifications else {
+            return Ok(std::sync::Arc::default());
+        };
+        let mut root = workspace.clone();
+        while let Some(parent) = root.parent_workspace_id {
+            root = self.get(parent)?;
+        }
+        Ok(classifications.classified(root.id).secrets().rules())
+    }
+
+    /// The paths `changeset` names that its target's root takes for secret
+    /// paths, which no change set carries.
+    fn secret_paths(&self, changeset: &WorkspaceChangeSet) -> WorkspaceResult<Vec<String>> {
+        let secrets = self.secrets_of(&self.get(changeset.target_workspace_id)?)?;
+        Ok(changeset
+            .file_changes
+            .iter()
+            .filter(|change| secrets.is_secret(&change.path))
+            .map(|change| change.path.clone())
+            .collect())
     }
 
     /// The paths `changeset` names that its target's root classifies as
@@ -377,6 +411,7 @@ impl WorkspaceService {
         let source = self.directory(&parent);
         let id: WorkspaceId = self.writer.ids().next();
         let dir = self.views.join(id.to_string());
+        let secrets = self.secrets_of(&parent)?;
 
         let worktree = self
             .git
@@ -387,19 +422,35 @@ impl WorkspaceService {
             Some((git, commit)) => {
                 // A worktree is registered at its final path, so it is made
                 // there; a failure forgets that registration and removes it.
-                if let Err(error) = git.materialize(&source, &dir, &commit) {
+                // A secret path the commit holds is checked out empty, as a
+                // copy carries one.
+                let made = git
+                    .materialize(&source, &dir, &commit)
+                    .map_err(WorkspaceError::from)
+                    .and_then(|()| {
+                        let checked_out = git
+                            .tracked(&dir)
+                            .map_err(|e| WorkspaceError::Refused {
+                                reason: format!("what Git checked out could not be read: {e}"),
+                            })?
+                            .unwrap_or_default();
+                        empty_secrets(&dir, &checked_out, &secrets).map_err(WorkspaceError::from)
+                    });
+                if let Err(error) = made {
                     if let Err(forget) = git.forget_worktree(&source, &dir) {
                         tracing::warn!(%forget, "a worktree registration could not be removed");
                     }
                     remove_dir(&dir);
-                    return Err(error.into());
+                    return Err(error);
                 }
                 (WorkspaceBackendKind::GitWorktree, Some(commit))
             }
             None => {
                 let staging = self.views.join(STAGING).join(id.to_string());
                 std::fs::create_dir(&staging)?;
-                if let Err(error) = copy::copy_within(&source, &staging, None, self.bounds) {
+                if let Err(error) =
+                    copy::copy_within(&source, &staging, None, self.bounds, &secrets)
+                {
                     remove_dir(&staging);
                     return Err(walked(error, "copy"));
                 }
@@ -415,7 +466,9 @@ impl WorkspaceService {
                 make_read_only(&dir, self.bounds)
                     .map_err(|error| walked(error, "make read-only"))?;
             }
-            let manifest = self.scan(&dir).map_err(|error| walked(error, "scan"))?;
+            let manifest = self
+                .scan(&dir, &secrets)
+                .map_err(|error| walked(error, "scan"))?;
             manifest.validate().map_err(StoreError::from)?;
             let manifest_id = self.store_durable(
                 &manifest.canonical_bytes(),
@@ -457,7 +510,9 @@ impl WorkspaceService {
         target: &Workspace,
     ) -> WorkspaceResult<(oath_core::workspace::WorkspaceManifest, BTreeSet<String>)> {
         let dir = self.directory(target);
-        let mut current = self.scan(&dir).map_err(|error| walked(error, "scan"))?;
+        let mut current = self
+            .scan(&dir, &self.secrets_of(target)?)
+            .map_err(|error| walked(error, "scan"))?;
         let mut left_out = BTreeSet::new();
         if let (true, Some(git)) = (target.is_root(), &self.git) {
             let tracked = git.tracked(&dir).map_err(|e| WorkspaceError::Refused {
@@ -534,6 +589,7 @@ impl WorkspaceService {
                 &staging,
                 Some(&left_out),
                 self.bounds,
+                &self.secrets_of(&target)?,
             )
             .map_err(|error| walked(error, "copy"))?;
             let executable_changes = self.executable_changes(&changeset)?;
@@ -654,7 +710,7 @@ impl WorkspaceService {
         let workspace = self.get(workspace_id)?;
         Ok(manifest::revision(
             &self
-                .scan(&self.directory(&workspace))
+                .scan(&self.directory(&workspace), &self.secrets_of(&workspace)?)
                 .map_err(|error| walked(error, "scan"))?,
         ))
     }
@@ -768,11 +824,16 @@ impl WorkspaceService {
             .parent_workspace_id
             .ok_or_else(|| refused("a root has nothing to publish to"))?;
         let parent = self.get(parent_id)?;
-        let base = self.base_manifest(&view)?;
+        let secrets = self.secrets_of(&view)?;
+        let mut base = self.base_manifest(&view)?;
+        // A path secret now is in neither side, whatever it was when the
+        // view was made, so a change set never carries one, nor a deletion
+        // of one the base held.
+        base.files.retain(|path, _| !secrets.is_secret(path));
         let dir = self.directory(&view);
         // A path its agent made unreadable is the agent's to fix, not the
         // host's failure.
-        let mut current = self.scan(&dir).map_err(|error| {
+        let mut current = self.scan(&dir, &secrets).map_err(|error| {
             if let Some(too_large) = walk::TooLarge::of(&error) {
                 WorkspaceError::Unpublishable {
                     reason: format!(
@@ -1203,7 +1264,21 @@ impl WorkspaceService {
         // (`check_workspace_path`), and a path the target's policy classifies
         // is refused here, as classified when the publish runs. It reaches a
         // root only through the file tools, under
-        // `workspace.protected_path_write`.
+        // `workspace.protected_path_write`. And a secret path, which no change
+        // set carries: one named by a change set made before the path was
+        // secret.
+        let secret = self.secret_paths(&changeset)?;
+        if let Some(first) = secret.first() {
+            return Err(refused(&format!(
+                "the change set changes {first}{}, which the workspace takes for a secret path; \
+                 a change set never carries a secret path, which a person writes",
+                if secret.len() > 1 {
+                    format!(" and {} more", secret.len() - 1)
+                } else {
+                    String::new()
+                }
+            )));
+        }
         let classified = self.classified_paths(&changeset)?;
         if let Some(first) = classified.first() {
             return Err(refused(&format!(
@@ -2086,7 +2161,37 @@ fn remove_dir(dir: &Path) {
 /// write ([`walk`]), each file's mode changed through a handle that names it
 /// and no link put there since, and each directory's through its own handle
 /// once its entries are done. A walk past its bounds fails, so no view is
-/// recorded read-only that is not.
+/// recorded read-only that is not. Empty each of `checked_out`, the paths a
+/// worktree view at `dir` checked out of its commit, that `secrets` takes for a
+/// secret path, before anything is recorded and before any process reaches the
+/// view: each resolved through handles, never following a link out of the view,
+/// and truncated through a handle opened from its directory's, never following
+/// a link and never blocking, so a view carries a secret path as an empty file,
+/// as a copy does. Only what the commit holds is judged, so no walk of the view
+/// is made: what Git checked out is what it lists.
+fn empty_secrets(
+    dir: &Path,
+    checked_out: &BTreeSet<String>,
+    secrets: &std::sync::Arc<crate::secret_paths::SecretRules>,
+) -> std::io::Result<()> {
+    let tree = handles::Tree::open(dir)?;
+    let mut judge = crate::secret_paths::SecretJudge::new(std::sync::Arc::clone(secrets));
+    for path in checked_out {
+        if !judge.is_secret(path) {
+            continue;
+        }
+        let resolved = tree
+            .resolve(path)
+            .map_err(|error| std::io::Error::other(format!("{path}: {error:?}")))?;
+        if let Some(identity) = resolved.regular_file() {
+            resolved
+                .write_in_place(identity, b"")
+                .map_err(|error| std::io::Error::other(format!("{path}: {error:?}")))?;
+        }
+    }
+    Ok(())
+}
+
 fn make_read_only(dir: &Path, bounds: walk::Bounds) -> std::io::Result<()> {
     let tree = handles::Tree::open(dir)?;
     let start = rustix::fs::openat(

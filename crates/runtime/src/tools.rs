@@ -1031,7 +1031,10 @@ impl ToolCatalog {
                               revealing puts its value there, asked of the person for this \
                               command alone; one declared with destinations puts a stand-in \
                               there, which the host swaps for the credential in requests to \
-                              those destinations alone, and the command may reach them."
+                              those destinations alone, and the command may reach them. A \
+                              secret-looking file, a .env or a key, reads as empty unless the \
+                              command asks to read it, naming it with workspace.secret_path_read, \
+                              which the person is asked about."
                     .into(),
                 input_schema: serde_json::json!({
                     "type": "object",
@@ -1318,9 +1321,11 @@ impl ToolCatalog {
             .name
             .as_str()
         {
-            "inspect.file" => parse(&call.arguments).and_then(|request| {
+            // A secret path's read asked first.
+            "inspect.file" => parse::<ReadRequest>(&call.arguments).and_then(|request| {
                 Ok((
-                    self.filesystem.authorize_read(context)?,
+                    self.filesystem
+                        .authorize_read_file(context, &request.path)?,
                     PreparedRequest::Read(request),
                 ))
             }),
@@ -1666,9 +1671,11 @@ impl ToolCatalog {
                             let target = host.remote_agent_named(&request.agent)?;
                             let mut authorization = capability
                                 .authorize_remote_delegation(context, target.extension.id)?;
+                            // Never a secret path unasked.
                             if !request.files.is_empty() {
-                                authorization = authorization
-                                    .joined(self.filesystem.authorize_read(context)?)?;
+                                authorization = authorization.joined(
+                                    self.filesystem.authorize_send(context, &request.files)?,
+                                )?;
                             }
                             if !request.artifacts.is_empty() {
                                 authorization = authorization
@@ -2086,6 +2093,14 @@ impl ToolCatalog {
                 );
                 for hit in &results.hits {
                     rendered.push_str(&format!("{}:{}: {}\n", hit.path, hit.line_number, hit.text));
+                }
+                if results.secret_paths_left_out > 0 {
+                    rendered.push_str(&format!(
+                        "{} secret-looking file(s) left out, their names and content: reading one \
+                         asks a person (workspace.secret_path_read); name one to inspect.file to \
+                         be asked\n",
+                        results.secret_paths_left_out
+                    ));
                 }
                 let sources = results.files.clone();
                 Ok(Success::text(rendered)
@@ -2766,19 +2781,29 @@ impl PythonRequest {
 }
 
 /// The schema of `exec`'s and `process.start`'s `grants`: capability
-/// requests for that process alone, `network.connect` over destinations. The
-/// bounds are the host's to check: eight destinations a process, all its grants
-/// together.
+/// requests for that process alone, `network.connect` over destinations
+/// `workspace.secret_path_read` over the secret paths its sandbox then leaves
+/// unmasked. One shape for both, which capability takes which list the host's
+/// to check, with the bounds: eight destinations and eight paths a process, all
+/// its grants together.
 fn process_grants_schema() -> serde_json::Value {
     serde_json::json!({
         "type": "array",
         "items": {
             "type": "object",
-            "required": ["capability", "destinations"],
+            "required": ["capability"],
             "additionalProperties": false,
             "properties": {
-                "capability": { "type": "string", "enum": ["network.connect"] },
+                "capability": {
+                    "type": "string",
+                    "enum": ["network.connect", "workspace.secret_path_read"]
+                },
                 "destinations": {
+                    "type": "array",
+                    "minItems": 1,
+                    "items": { "type": "string" }
+                },
+                "paths": {
                     "type": "array",
                     "minItems": 1,
                     "items": { "type": "string" }

@@ -137,23 +137,45 @@ const HANDLE: OFlags = OFlags::PATH
     .union(OFlags::NOFOLLOW)
     .union(OFlags::CLOEXEC);
 
+/// How a `.git/config` is opened to be judged for a credential: never
+/// through a link, and never waiting on a FIFO.
+const CONFIG: OFlags = OFlags::RDONLY
+    .union(OFlags::NOFOLLOW)
+    .union(OFlags::NONBLOCK)
+    .union(OFlags::CLOEXEC);
+
 /// An owner's read and search on a directory: what the walk needs to list
 /// it and to look at what it holds.
 const OWNER_READ_SEARCH: u32 = 0o500;
 
-/// The globs policy files classify as protected, for one root. Shared: the host
-/// replaces them when it reads the root's policy files again, and every
-/// launcher and file tool over the root sees the new ones.
+/// The globs policy files classify as protected, for one root
+/// the secret paths they add and exempt (`crate::secret_paths`). Shared: the
+/// host replaces them when it reads the root's policy files again, and every
+/// launcher, walker and file tool over the root sees the new ones.
 #[derive(Debug, Clone, Default)]
 pub struct ClassifiedPaths {
     globs: Arc<RwLock<Arc<Vec<String>>>>,
+    secrets: crate::secret_paths::SecretPaths,
 }
 
 impl ClassifiedPaths {
-    /// None: only the fixed two are protected.
+    /// None: only the fixed two are protected, and the built-in secret
+    /// paths are secret.
     #[must_use]
     pub fn none() -> Self {
         Self::default()
+    }
+
+    /// The secret paths, the built-in list until policy files are read.
+    #[must_use]
+    pub fn secrets(&self) -> &crate::secret_paths::SecretPaths {
+        &self.secrets
+    }
+
+    /// Replace what policy files add to and exempt from the built-in secret
+    /// paths, read again.
+    pub fn replace_secrets(&self, added: Vec<String>, exempt: Vec<String>) {
+        self.secrets.replace(added, exempt);
     }
 
     /// `globs`, each already checked ([`check_glob`]).
@@ -266,6 +288,9 @@ pub fn check_glob(glob: &str) -> Result<(), &'static str> {
 pub struct Protection {
     classified: ClassifiedPaths,
     broker: Option<Arc<dyn CapabilityBroker>>,
+    /// The secret paths the process was granted the read of, among its own
+    /// grants, which its sandbox leaves unmasked.
+    reading: Vec<String>,
 }
 
 impl Protection {
@@ -283,6 +308,7 @@ impl Protection {
         Self {
             classified,
             broker: None,
+            reading: Vec::new(),
         }
     }
 
@@ -291,6 +317,16 @@ impl Protection {
     #[must_use]
     pub fn granting(mut self, broker: Arc<dyn CapabilityBroker>) -> Self {
         self.broker = Some(broker);
+        self
+    }
+
+    /// The same, the secret paths `paths` left unmasked: those the process
+    /// was granted `workspace.secret_path_read` over among its own grants.
+    /// Every other secret path its workspace holds is masked, whatever its
+    /// agent holds standing: a process holds what it names.
+    #[must_use]
+    pub fn reading(mut self, paths: Vec<String>) -> Self {
+        self.reading = paths;
         self
     }
 
@@ -305,6 +341,8 @@ impl Protection {
             globs: self.classified.globs(),
             broker: self.broker.clone(),
             context: Some(*context),
+            secrets: self.classified.secrets().rules(),
+            reading: self.reading.clone(),
         }
     }
 }
@@ -324,9 +362,26 @@ struct Rules {
     globs: Arc<Vec<String>>,
     broker: Option<Arc<dyn CapabilityBroker>>,
     context: Option<CapabilityContext>,
+    /// What makes a path secret: judged at launch alone.
+    secrets: Arc<crate::secret_paths::SecretRules>,
+    /// The secret paths the process was granted the read of.
+    reading: Vec<String>,
 }
 
 impl Rules {
+    /// Whether the process was granted the read of `relative` by its own
+    /// grants: one names it, or a directory it lies within.
+    fn reads(&self, relative: &str) -> bool {
+        self.reading.iter().any(|granted| within(relative, granted))
+    }
+
+    /// Whether a path the process was granted the read of lies within the
+    /// directory `relative`, which is then entered rather than masked whole,
+    /// so what was granted stays readable and the rest is masked.
+    fn reads_within(&self, relative: &str) -> bool {
+        self.reading.iter().any(|granted| within(granted, relative))
+    }
+
     fn granted(&self, relative: &str) -> bool {
         let (Some(broker), Some(context)) = (&self.broker, &self.context) else {
             return false;
@@ -347,6 +402,14 @@ impl Rules {
             launching: None,
         })
     }
+}
+
+/// Whether the workspace-relative `path` is `directory` or lies within it.
+fn within(path: &str, directory: &str) -> bool {
+    path == directory
+        || path
+            .strip_prefix(directory)
+            .is_some_and(|rest| rest.starts_with('/'))
 }
 
 /// What stands at a protected path.
@@ -376,6 +439,13 @@ pub struct FoundPath {
     /// Whether every component of its path is UTF-8, so a sandbox's spec
     /// can name it.
     named: bool,
+    /// How many names the file has, for a secret file: one with more is
+    /// looked for under its others too.
+    links: u64,
+    /// For a `.git/config` holding a credential, the copy without it a
+    /// sandbox is shown instead: `None` for every other path, and for one
+    /// masked whole.
+    redacted: Option<String>,
 }
 
 /// Why a launch's walk refused its sandbox.
@@ -501,10 +571,15 @@ struct Frame {
     /// The length of the walk's path at its parent.
     parent_len: usize,
     /// Its subdirectories still to be entered, each with whether it lies
-    /// within a classified directory the process may write.
-    pending: Vec<(OsString, bool)>,
+    /// within a classified directory the process may write, and whether
+    /// within one bound read-only already.
+    pending: Vec<(OsString, bool, bool)>,
     /// Whether it lies within a classified directory the process may write.
     within: bool,
+    /// Whether it lies within a protected directory bound read-only whole,
+    /// entered at launch only to find the secret paths it holds, which a
+    /// read-only binding leaves readable.
+    bound: bool,
     /// Whether every component of its path is UTF-8.
     named: bool,
 }
@@ -548,11 +623,29 @@ struct Walk<'a> {
     restored: Vec<String>,
     /// Afterwards: whether something could not be looked at or moved.
     incomplete: bool,
+    /// Whether the workspace is mounted writable, so its protected paths are
+    /// found; a read-only mount's walk finds its secret paths alone. Always for
+    /// a walk afterwards, which only a writable mount's process has.
+    writable: bool,
+    /// For a walk at launch that looks for a secret file's other names:
+    /// the files, by device and inode, whose every name is masked. Nothing
+    /// else is judged.
+    aliases: Option<std::collections::HashSet<(u64, u64)>>,
+    /// Which paths are secret, the directories on the walk's way judged
+    /// once each.
+    judge: crate::secret_paths::SecretJudge,
 }
 
 impl<'a> Walk<'a> {
     fn launching(&self) -> bool {
         self.mover.is_none()
+    }
+
+    /// Whether this walk finds secret paths: at launch, and not when it
+    /// looks for a secret file's other names. A walk afterwards never does: a
+    /// secret path a process made it could read.
+    fn judges_secrets(&self) -> bool {
+        self.launching() && self.aliases.is_none()
     }
 
     /// At launch, refuse; afterwards, log it and go on, the walk not
@@ -618,12 +711,13 @@ impl<'a> Walk<'a> {
             parent_len: 0,
             pending: Vec::new(),
             within: false,
+            bound: false,
             named: true,
         });
         self.list()?;
         while let Some(top) = self.frames.last_mut() {
             match top.pending.pop() {
-                Some((name, within)) => self.descend(&name, within)?,
+                Some((name, within, bound)) => self.descend(&name, within, bound)?,
                 None => self.ascend()?,
             }
         }
@@ -651,7 +745,10 @@ impl<'a> Walk<'a> {
                 return self.fail(refusal);
             }
         };
-        if holds_git_directory(entries.iter().map(|(name, _)| name.as_os_str())) {
+        // Only a writable mount's, outside a directory bound read-only
+        // already, is protected.
+        let protects = self.writable && !self.frames.last().is_some_and(|f| f.bound);
+        if protects && holds_git_directory(entries.iter().map(|(name, _)| name.as_os_str())) {
             if at_root {
                 if self.launching() {
                     return Err(WalkRefusal::RootRepository);
@@ -696,23 +793,79 @@ impl<'a> Walk<'a> {
         let git = text.is_some_and(is_git_name);
         let oath = text.is_some_and(is_oath_name);
         if (git || oath) && at_root {
-            // The root's own, which the backend binds whatever is there.
+            // The root's own, which the backend binds whatever is there; at
+            // launch, its configuration judged for a credential.
+            if git && self.judges_secrets() {
+                let len = self.push_name(&name);
+                let result = self.git_config(&name);
+                self.path.truncate(len);
+                result?;
+            }
             return Ok(());
         }
-        let within = self.frames.last().expect("a directory on top").within;
         let len = self.push_name(&name);
-        let mut child_within = within;
-        let kind = if git {
-            Some(ProtectedPathKind::Git)
-        } else if oath {
-            Some(ProtectedPathKind::PolicyConfiguration)
-        } else if within
-            || self
-                .rules
-                .globs
-                .iter()
-                .any(|g| crate::capability::glob::matches(g, &self.path))
+        let result = self.judge_entry(name, listed, git, oath);
+        self.path.truncate(len);
+        result
+    }
+
+    /// Judge `name`, an entry of the directory on top, at the walk's path.
+    fn judge_entry(
+        &mut self,
+        name: OsString,
+        listed: FileType,
+        git: bool,
+        oath: bool,
+    ) -> Result<(), WalkRefusal> {
+        if self.aliases.is_some() {
+            return self.judge_alias(name, listed, git || oath);
+        }
+        let (within, bound) = self
+            .frames
+            .last()
+            .map(|f| (f.within, f.bound))
+            .expect("a directory on top");
+        let protects = self.writable && !bound;
+        if git || oath {
+            // Never entered. A writable mount's is bound read-only; at
+            // launch a `.git`'s configuration is judged for a credential,
+            // whatever the mount.
+            if protects {
+                let kind = if git {
+                    ProtectedPathKind::Git
+                } else {
+                    ProtectedPathKind::PolicyConfiguration
+                };
+                self.judge_found(&name, kind)?;
+            }
+            if git && self.judges_secrets() {
+                self.git_config(&name)?;
+            }
+            return Ok(());
+        }
+        // A secret path the process was not granted the read of is masked,
+        // judged first, since a mask hides what a read-only binding shows;
+        // a directory holding one it was granted is entered instead, so
+        // what was granted stays readable and the rest is masked.
+        if self.judges_secrets()
+            && self.judge.is_secret(&self.path)
+            && !self.rules.reads(&self.path)
         {
+            if !(self.is_directory(&name, listed) && self.rules.reads_within(&self.path)) {
+                return self.judge_secret(&name);
+            }
+            self.pend(name, within, bound);
+            return Ok(());
+        }
+        let mut child_within = within;
+        let classified = protects
+            && (within
+                || self
+                    .rules
+                    .globs
+                    .iter()
+                    .any(|g| crate::capability::glob::matches(g, &self.path)));
+        let kind = if classified {
             // Classified: it or a directory it lies within matches, each
             // directory on the way judged on its own way down.
             if self.rules.granted(&self.path) {
@@ -724,32 +877,222 @@ impl<'a> Walk<'a> {
         } else {
             None
         };
-        let result = match kind {
-            Some(kind) => self.judge_found(&name, kind),
-            None => {
-                let directory = match listed {
-                    FileType::Directory => true,
-                    FileType::Unknown => {
-                        let fd = self.frames.last().and_then(|f| f.fd.as_ref());
-                        fd.is_some_and(|fd| {
-                            rustix::fs::statat(fd, name.as_os_str(), AtFlags::SYMLINK_NOFOLLOW)
-                                .is_ok_and(|stat| {
-                                    FileType::from_raw_mode(stat.st_mode) == FileType::Directory
-                                })
-                        })
-                    }
-                    _ => false,
-                };
-                if directory {
-                    self.frames
-                        .last_mut()
-                        .expect("a directory on top")
-                        .pending
-                        .push((name, child_within));
+        let directory = self.is_directory(&name, listed);
+        match kind {
+            Some(kind) => {
+                self.judge_found(&name, kind)?;
+                // Bound read-only whole, and entered at launch for the
+                // secret paths within it, which the binding leaves readable.
+                if directory && self.judges_secrets() {
+                    self.pend(name, false, true);
                 }
                 Ok(())
             }
+            None => {
+                if directory {
+                    self.pend(name, child_within, bound);
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// Whether `name`, in the directory on top, is a directory, judged by
+    /// the type its listing gave or, where it gave none, on the directory's
+    /// handle without following a link.
+    fn is_directory(&self, name: &OsStr, listed: FileType) -> bool {
+        match listed {
+            FileType::Directory => true,
+            FileType::Unknown => {
+                let fd = self.frames.last().and_then(|f| f.fd.as_ref());
+                fd.is_some_and(|fd| {
+                    rustix::fs::statat(fd, name, AtFlags::SYMLINK_NOFOLLOW).is_ok_and(|stat| {
+                        FileType::from_raw_mode(stat.st_mode) == FileType::Directory
+                    })
+                })
+            }
+            _ => false,
+        }
+    }
+
+    /// Enter the subdirectory `name` of the directory on top later.
+    fn pend(&mut self, name: OsString, within: bool, bound: bool) {
+        self.frames
+            .last_mut()
+            .expect("a directory on top")
+            .pending
+            .push((name, within, bound));
+    }
+
+    /// For a walk looking for a secret file's other names: `name` found
+    /// when it is a regular file one of them is, and entered when it is a
+    /// directory but a `.git` or a `.oath`.
+    fn judge_alias(
+        &mut self,
+        name: OsString,
+        listed: FileType,
+        protected: bool,
+    ) -> Result<(), WalkRefusal> {
+        if protected {
+            return Ok(());
+        }
+        if self.is_directory(&name, listed) {
+            self.pend(name, false, false);
+            return Ok(());
+        }
+        if !matches!(listed, FileType::RegularFile | FileType::Unknown) {
+            return Ok(());
+        }
+        let stat = {
+            let fd = self
+                .frames
+                .last()
+                .and_then(|f| f.fd.as_ref())
+                .expect("the top directory is held");
+            rustix::fs::statat(fd, name.as_os_str(), AtFlags::SYMLINK_NOFOLLOW)
         };
+        match stat {
+            Ok(stat)
+                if FileType::from_raw_mode(stat.st_mode) == FileType::RegularFile
+                    && self
+                        .aliases
+                        .as_ref()
+                        .is_some_and(|aliases| aliases.contains(&identity(&stat))) =>
+            {
+                #[allow(clippy::useless_conversion)]
+                let links = u64::from(stat.st_nlink);
+                self.found_secret(&name, FoundType::File, identity(&stat), links, None)
+            }
+            Ok(_) | Err(rustix::io::Errno::NOENT) => Ok(()),
+            Err(errno) => {
+                let refusal = WalkRefusal::Io(format!(
+                    "{}: {}",
+                    self.shown_path(),
+                    std::io::Error::from(errno)
+                ));
+                self.fail(refusal)
+            }
+        }
+    }
+
+    /// A secret path, `name` in the directory on top: masked when it is a
+    /// regular file or a directory. A link is not: inside the sandbox it
+    /// reaches what it reaches in the workspace, judged at its own path, or
+    /// nothing; and a socket or a FIFO is a channel, whose mask is 's.
+    fn judge_secret(&mut self, name: &OsStr) -> Result<(), WalkRefusal> {
+        let stat = {
+            let fd = self
+                .frames
+                .last()
+                .and_then(|f| f.fd.as_ref())
+                .expect("the top directory is held");
+            rustix::fs::statat(fd, name, AtFlags::SYMLINK_NOFOLLOW)
+        };
+        match stat {
+            Ok(stat) => {
+                let file_type = found_type(FileType::from_raw_mode(stat.st_mode));
+                if !matches!(file_type, FoundType::File | FoundType::Directory) {
+                    return Ok(());
+                }
+                #[allow(clippy::useless_conversion)]
+                let links = u64::from(stat.st_nlink);
+                self.found_secret(name, file_type, identity(&stat), links, None)
+            }
+            // Gone under the walk: nothing to mask.
+            Err(rustix::io::Errno::NOENT) => Ok(()),
+            Err(errno) => {
+                let refusal = WalkRefusal::Io(format!(
+                    "{}: {}",
+                    self.shown_path(),
+                    std::io::Error::from(errno)
+                ));
+                self.fail(refusal)
+            }
+        }
+    }
+
+    /// `name` in the directory on top, at the walk's path, is a secret path
+    /// to mask; `redacted`, for a `.git/config` holding a credential, what
+    /// is shown in its place, and otherwise it is masked whole.
+    fn found_secret(
+        &mut self,
+        name: &OsStr,
+        file_type: FoundType,
+        identity: (u64, u64),
+        links: u64,
+        redacted: Option<String>,
+    ) -> Result<(), WalkRefusal> {
+        let named = self.frames.last().is_some_and(|f| f.named) && name.to_str().is_some();
+        self.found.push(FoundPath {
+            relative: self.path.clone(),
+            kind: ProtectedPathKind::Secret,
+            file_type,
+            identity,
+            named,
+            links,
+            redacted,
+        });
+        // Masks count toward the bound with the paths bound read-only.
+        if self.found.len() > MAX_BOUND_PATHS {
+            return Err(WalkRefusal::TooMany);
+        }
+        Ok(())
+    }
+
+    /// At launch, the `.git` named `name` in the directory on top, at the
+    /// walk's path: when it is a directory holding a `config` that is a
+    /// regular file, that file read through handles, never following a
+    /// link and never blocking, bounded, and judged for a credential
+    /// ([`crate::secret_paths::judge_git_config`]). One that holds one is
+    /// shown to the sandbox as a copy without it, or masked whole when no
+    /// copy can be made or it cannot be read.
+    fn git_config(&mut self, name: &OsStr) -> Result<(), WalkRefusal> {
+        use crate::secret_paths::{GitConfig, MAX_GIT_CONFIG_BYTES, judge_git_config};
+        use std::io::Read as _;
+        let opened = {
+            let fd = self
+                .frames
+                .last()
+                .and_then(|f| f.fd.as_ref())
+                .expect("the top directory is held");
+            rustix::fs::openat(fd, name, DIRECTORY, Mode::empty())
+        };
+        // A git file, a link or nothing: no configuration of its own here.
+        let Ok(git) = opened else {
+            return Ok(());
+        };
+        let config = match rustix::fs::openat(&git, c"config", CONFIG, Mode::empty()) {
+            Ok(config) => Some(config),
+            // None, or a link, which reaches a file judged at its own path.
+            Err(rustix::io::Errno::NOENT | rustix::io::Errno::LOOP) => return Ok(()),
+            Err(_) => None,
+        };
+        let judged = config.and_then(|config| {
+            let stat = rustix::fs::fstat(&config).ok()?;
+            if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile {
+                // A FIFO or a socket: a channel, the fourth unit's.
+                return Some((identity(&stat), 1, GitConfig::Clean));
+            }
+            let mut bytes = Vec::new();
+            std::fs::File::from(config)
+                .take(MAX_GIT_CONFIG_BYTES + 1)
+                .read_to_end(&mut bytes)
+                .ok()?;
+            #[allow(clippy::useless_conversion)]
+            let links = u64::from(stat.st_nlink);
+            Some((identity(&stat), links, judge_git_config(&bytes)))
+        });
+        // One that cannot be read is masked whole: a credential in it
+        // cannot be ruled out.
+        let (identity, links, judged) = judged.unwrap_or(((0, 0), 1, GitConfig::Masked));
+        let redacted = match judged {
+            GitConfig::Clean => return Ok(()),
+            GitConfig::Redacted(copy) => Some(copy),
+            GitConfig::Masked => None,
+        };
+        let config = OsStr::new("config");
+        let len = self.push_name(config);
+        let result = self.found_secret(config, FoundType::File, identity, links, redacted);
         self.path.truncate(len);
         result
     }
@@ -803,6 +1146,8 @@ impl<'a> Walk<'a> {
                 file_type,
                 identity,
                 named,
+                links: 1,
+                redacted: None,
             });
             // Past the bound nothing more is needed to refuse.
             if self.found.len() > MAX_BOUND_PATHS {
@@ -845,9 +1190,9 @@ impl<'a> Walk<'a> {
     }
 
     /// Enter the subdirectory `name` of the directory on top.
-    fn descend(&mut self, name: &OsStr, within: bool) -> Result<(), WalkRefusal> {
+    fn descend(&mut self, name: &OsStr, within: bool, bound: bool) -> Result<(), WalkRefusal> {
         let len = self.push_name(name);
-        let result = self.open_and_list(name, within, len);
+        let result = self.open_and_list(name, within, bound, len);
         if self
             .frames
             .last()
@@ -859,7 +1204,13 @@ impl<'a> Walk<'a> {
         result
     }
 
-    fn open_and_list(&mut self, name: &OsStr, within: bool, len: usize) -> Result<(), WalkRefusal> {
+    fn open_and_list(
+        &mut self,
+        name: &OsStr,
+        within: bool,
+        bound: bool,
+        len: usize,
+    ) -> Result<(), WalkRefusal> {
         if self.path.len() > MAX_WALKED_PATH_BYTES {
             if self.launching() {
                 return Err(WalkRefusal::TooDeep(self.path.clone()));
@@ -893,6 +1244,13 @@ impl<'a> Walk<'a> {
             Opened::OthersUnreadable(errno) => {
                 tracing::warn!(path = %self.path, %errno,
                     "a directory in a workspace another user owns could not be read for protected paths");
+                return Ok(());
+            }
+            // A read-only mount's process cannot give it its mode back
+            // either, so it reads nothing in it; a writable one's could.
+            Opened::OwnUnreadable if !self.writable => {
+                tracing::warn!(path = %self.path,
+                    "a directory in a read-only workspace cannot be read, nor by its process");
                 return Ok(());
             }
             Opened::OwnUnreadable => {
@@ -933,6 +1291,7 @@ impl<'a> Walk<'a> {
             parent_len: len,
             pending: Vec::new(),
             within,
+            bound,
             named,
         });
         // Only the deepest are held, and the root.
@@ -1286,19 +1645,59 @@ fn renamed_in_place(leaf: &OsStr, process_id: ProcessId, walk: u32) -> Option<Os
 /// costs the walk once, and a glob is matched against its path alone, so
 /// the walk is linear in the entries it lists, each bounded by the path's
 /// bound.
-fn launch_paths(root: &Path, rules: &Rules) -> Result<Vec<FoundPath>, WalkRefusal> {
-    let mut walk = Walk {
-        rules,
-        me: rustix::process::getuid().as_raw(),
-        path: String::new(),
-        frames: Vec::new(),
-        found: Vec::new(),
-        mover: None,
-        restored: Vec::new(),
-        incomplete: false,
+///
+/// It finds, whatever the mount, every secret path the process was not granted
+/// the read of, a directory holding one it was granted entered rather than
+/// masked, and each `.git`'s configuration holding a credential; a classified
+/// directory bound read-only whole is entered for the secret paths within it;
+/// and a secret file with more than one name is looked for under its others by
+/// a second walk, which judges nothing else, so it is masked under each. A
+/// read-only mount's walk finds nothing protected from writing, and enters what
+/// a writable one would bind.
+fn launch_paths(root: &Path, rules: &Rules, writable: bool) -> Result<Vec<FoundPath>, WalkRefusal> {
+    let walk = |aliases: Option<std::collections::HashSet<(u64, u64)>>| {
+        let mut walk = Walk {
+            rules,
+            me: rustix::process::getuid().as_raw(),
+            path: String::new(),
+            frames: Vec::new(),
+            found: Vec::new(),
+            mover: None,
+            restored: Vec::new(),
+            incomplete: false,
+            writable: writable && aliases.is_none(),
+            aliases,
+            judge: crate::secret_paths::SecretJudge::new(Arc::clone(&rules.secrets)),
+        };
+        walk.run(root).map(|()| walk.found)
     };
-    walk.run(root)?;
-    let mut found = walk.found;
+    let mut found = walk(None)?;
+    let linked: std::collections::HashSet<(u64, u64)> = found
+        .iter()
+        .filter(|f| f.kind == ProtectedPathKind::Secret && f.file_type == FoundType::File)
+        .filter(|f| f.links > 1)
+        .map(|f| f.identity)
+        .collect();
+    if !linked.is_empty() {
+        let masked_whole: Vec<String> = found
+            .iter()
+            .filter(|f| f.kind == ProtectedPathKind::Secret && f.file_type == FoundType::Directory)
+            .map(|f| f.relative.clone())
+            .collect();
+        for alias in walk(Some(linked))? {
+            // Masked already, or within a directory masked whole, where a
+            // sandbox could not bind it.
+            if found.iter().any(|f| f.relative == alias.relative)
+                || masked_whole.iter().any(|d| within(&alias.relative, d))
+            {
+                continue;
+            }
+            found.push(alias);
+        }
+        if found.len() > MAX_BOUND_PATHS {
+            return Err(WalkRefusal::TooMany);
+        }
+    }
     found.sort_by(|a, b| a.relative.cmp(&b.relative));
     Ok(found)
 }
@@ -1346,6 +1745,9 @@ fn after_walk(
         }),
         restored: Vec::new(),
         incomplete: false,
+        writable: true,
+        aliases: None,
+        judge: crate::secret_paths::SecretJudge::new(Arc::default()),
     };
     if let Err(refusal) = walk.run(&launch.root) {
         tracing::warn!(process = %process_id, %refusal,
@@ -1439,13 +1841,39 @@ const fn found_type(file_type: FileType) -> FoundType {
     }
 }
 
-/// What a launch protected: the paths it binds read-only, and what the walk
-/// afterwards judges by.
+/// What a launch protected: the paths it binds read-only, what the walk
+/// afterwards judges by, the paths it masks.
 #[derive(Debug, Clone)]
 pub struct ProtectedLaunch {
     root: PathBuf,
     rules: Rules,
     bound: Vec<Bound>,
+    masked: Vec<Mask>,
+    writable: bool,
+}
+
+/// One path a launch masks, relative to the workspace's root, and how. 's masks
+/// over a socket or a FIFO join these, found by the same walk.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Mask {
+    /// Where, relative to the workspace's root.
+    pub relative: String,
+    /// What is shown in its place.
+    pub kind: MaskKind,
+}
+
+/// What a launch shows in a masked path's place.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MaskKind {
+    /// A secret file's: an empty read-only file
+    /// ([`oath_core::sandbox::MountSource::SecretPath`]).
+    SecretFile,
+    /// A secret directory's: an empty read-only directory
+    /// ([`oath_core::sandbox::MountSource::SecretPath`]).
+    SecretDirectory,
+    /// A `.git/config` holding a credential: this copy of it without the
+    /// credential ([`oath_core::sandbox::MountSource::SecretRedacted`]).
+    Redacted(String),
 }
 
 /// One path a launch bound read-only: its place, what made it protected,
@@ -1464,35 +1892,54 @@ impl ProtectedLaunch {
     pub fn bound(&self) -> Vec<&str> {
         self.bound.iter().map(|b| b.relative.as_str()).collect()
     }
+
+    /// The paths to mask, in path order.
+    #[must_use]
+    pub fn masked(&self) -> &[Mask] {
+        &self.masked
+    }
+
+    /// Whether the workspace is mounted writable, so its protected paths
+    /// are watched until its process ends.
+    #[must_use]
+    pub const fn writable(&self) -> bool {
+        self.writable
+    }
 }
 
-/// Walk a writable workspace at `root` before its sandbox is built, for a
-/// process `context` runs under `protection`.
+/// Walk a workspace at `root` before its sandbox is built, for a process
+/// `context` runs under `protection`, mounted `writable` or read-only: a
+/// writable one's protected paths to bind read-only, either one's secret paths
+/// to mask.
 ///
 /// # Errors
 ///
 /// Returns why the sandbox is refused: a protected path that is a link,
-/// more than [`MAX_BOUND_PATHS`] of them, a directory the host's user owns
-/// that cannot be read, a protected path whose name is not UTF-8, a
-/// directory that changed under the walk, one deeper than
-/// [`MAX_WALKED_PATH_BYTES`], a root git takes as a repository, or a
-/// workspace that cannot be read.
+/// more than [`MAX_BOUND_PATHS`] paths to bind and mask, a directory the
+/// host's user owns that cannot be read under a writable mount, a path to
+/// bind or mask whose name is not UTF-8, a directory that changed under the
+/// walk, one deeper than [`MAX_WALKED_PATH_BYTES`], a root git takes as a
+/// repository under a writable mount, or a workspace that cannot be read.
 pub fn launch_walk(
     root: &Path,
     protection: &Protection,
     context: &CapabilityContext,
+    writable: bool,
 ) -> Result<ProtectedLaunch, WalkRefusal> {
     let rules = protection.rules(context);
-    let bound = launch_paths(root, &rules)?;
-    if let Some(link) = bound.iter().find(|f| f.file_type == FoundType::Link) {
+    let found = launch_paths(root, &rules, writable)?;
+    if let Some(link) = found.iter().find(|f| f.file_type == FoundType::Link) {
         return Err(WalkRefusal::Link(link.relative.clone()));
     }
-    if bound.iter().any(|f| !f.named) {
+    if found.iter().any(|f| !f.named) {
         return Err(WalkRefusal::Unnamed);
     }
-    if bound.len() > MAX_BOUND_PATHS {
+    if found.len() > MAX_BOUND_PATHS {
         return Err(WalkRefusal::TooMany);
     }
+    let (secret, bound): (Vec<FoundPath>, Vec<FoundPath>) = found
+        .into_iter()
+        .partition(|f| f.kind == ProtectedPathKind::Secret);
     Ok(ProtectedLaunch {
         root: root.to_path_buf(),
         rules,
@@ -1504,6 +1951,18 @@ pub fn launch_walk(
                 identity: Some(found.identity),
             })
             .collect(),
+        masked: secret
+            .into_iter()
+            .map(|found| Mask {
+                relative: found.relative,
+                kind: match (found.redacted, found.file_type) {
+                    (Some(copy), _) => MaskKind::Redacted(copy),
+                    (None, FoundType::Directory) => MaskKind::SecretDirectory,
+                    (None, _) => MaskKind::SecretFile,
+                },
+            })
+            .collect(),
+        writable,
     })
 }
 
@@ -1692,7 +2151,11 @@ pub fn recover(
             globs: Arc::new(Vec::new()),
             broker: None,
             context: None,
+            secrets: Arc::default(),
+            reading: Vec::new(),
         },
+        masked: Vec::new(),
+        writable: true,
         bound: bound
             .iter()
             .map(|relative| Bound {
@@ -1930,12 +2393,269 @@ mod tests {
     }
 
     fn bound(root: &Path, protection: &Protection) -> Vec<String> {
-        launch_walk(root, protection, &context())
+        launch_walk(root, protection, &context(), true)
             .unwrap()
             .bound()
             .into_iter()
             .map(str::to_owned)
             .collect()
+    }
+
+    fn masked(root: &Path, protection: &Protection, writable: bool) -> Vec<(String, MaskKind)> {
+        launch_walk(root, protection, &context(), writable)
+            .unwrap()
+            .masked()
+            .iter()
+            .map(|m| (m.relative.clone(), m.kind.clone()))
+            .collect()
+    }
+
+    // At launch, a read-only mount's walk as well as a writable one's masks
+    // every secret path, a file as a file and a directory whole, in any case
+    // and by a short name, at any depth, and binds nothing read-only for a
+    // read-only mount.
+    #[test]
+    fn the_walk_masks_every_secret_path_under_either_mount_and_binds_only_a_writable_ones() {
+        let root = tempfile::tempdir().unwrap();
+        for dir in ["src", "deep/er", ".aws", "sub/.git"] {
+            std::fs::create_dir_all(root.path().join(dir)).unwrap();
+        }
+        for file in [
+            ".env",
+            ".env.example",
+            "src/lib.rs",
+            "deep/er/.ENV",
+            "deep/er/ENV~1",
+            "deep/tls.key",
+            ".aws/credentials",
+        ] {
+            std::fs::write(root.path().join(file), "TOKEN=1").unwrap();
+        }
+        let protection = Protection::classified(ClassifiedPaths::none());
+        let expected = vec![
+            (".aws/credentials".to_owned(), MaskKind::SecretFile),
+            (".env".to_owned(), MaskKind::SecretFile),
+            ("deep/er/.ENV".to_owned(), MaskKind::SecretFile),
+            ("deep/er/ENV~1".to_owned(), MaskKind::SecretFile),
+            ("deep/tls.key".to_owned(), MaskKind::SecretFile),
+        ];
+        for writable in [true, false] {
+            assert_eq!(masked(root.path(), &protection, writable), expected);
+        }
+        let read_only = launch_walk(root.path(), &protection, &context(), false).unwrap();
+        assert!(read_only.bound().is_empty());
+        assert!(!read_only.writable());
+        let writable = launch_walk(root.path(), &protection, &context(), true).unwrap();
+        assert_eq!(writable.bound(), ["sub/.git"]);
+        // A directory a glob names is masked whole, and not entered.
+        let vault = ClassifiedPaths::none();
+        vault.replace_secrets(vec!["deep".to_owned()], Vec::new());
+        assert_eq!(
+            masked(root.path(), &Protection::classified(vault), false)
+                .into_iter()
+                .filter(|(path, _)| path.starts_with("deep"))
+                .collect::<Vec<_>>(),
+            [("deep".to_owned(), MaskKind::SecretDirectory)]
+        );
+    }
+
+    // A secret path the process was granted the read of is left unmasked, and a
+    // directory holding one is entered so the rest within it is masked.
+    #[test]
+    fn a_granted_secret_path_is_left_unmasked_and_the_rest_masked() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(root.path().join("vault")).unwrap();
+        for file in [".env", "vault/a.txt", "vault/b.txt", "server.pem"] {
+            std::fs::write(root.path().join(file), "x").unwrap();
+        }
+        let classified = ClassifiedPaths::none();
+        classified.replace_secrets(vec!["vault".to_owned()], Vec::new());
+        let protection = Protection::classified(classified)
+            .reading(vec![".env".to_owned(), "vault/a.txt".to_owned()]);
+        assert_eq!(
+            masked(root.path(), &protection, true),
+            [
+                ("server.pem".to_owned(), MaskKind::SecretFile),
+                ("vault/b.txt".to_owned(), MaskKind::SecretFile),
+            ]
+        );
+    }
+
+    // A secret file's other name, a hard link, is masked too, found by a second
+    // walk; a link is not masked, since what it reaches is judged at its own
+    // path.
+    #[test]
+    fn a_secret_files_other_names_are_masked_and_a_link_is_not() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(root.path().join("notes")).unwrap();
+        std::fs::write(root.path().join(".env"), "TOKEN=1").unwrap();
+        std::fs::hard_link(
+            root.path().join(".env"),
+            root.path().join("notes/plain.txt"),
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(".env", root.path().join("pointer")).unwrap();
+        // A link named as a secret is not masked either.
+        std::os::unix::fs::symlink("notes", root.path().join(".npmrc")).unwrap();
+        assert_eq!(
+            masked(root.path(), &Protection::fixed(), false),
+            [
+                (".env".to_owned(), MaskKind::SecretFile),
+                ("notes/plain.txt".to_owned(), MaskKind::SecretFile),
+            ]
+        );
+    }
+
+    // A `.git/config` holding a credential, the root's and a nested
+    // repository's, is shown as a copy without it, and one that holds none is
+    // left as it is.
+    #[test]
+    fn a_git_config_holding_a_credential_is_redacted_at_any_depth() {
+        let root = tempfile::tempdir().unwrap();
+        for dir in [".git", "sub/.git", "clean/.git"] {
+            std::fs::create_dir_all(root.path().join(dir)).unwrap();
+        }
+        let secret = "[remote \"origin\"]\n\turl = https://u:pw@example.com/r.git\n";
+        std::fs::write(root.path().join(".git/config"), secret).unwrap();
+        std::fs::write(root.path().join("sub/.git/config"), secret).unwrap();
+        std::fs::write(
+            root.path().join("clean/.git/config"),
+            "[remote \"origin\"]\n\turl = https://example.com/r.git\n",
+        )
+        .unwrap();
+        for writable in [true, false] {
+            let found = masked(root.path(), &Protection::fixed(), writable);
+            let paths: Vec<&str> = found.iter().map(|(p, _)| p.as_str()).collect();
+            assert_eq!(paths, [".git/config", "sub/.git/config"]);
+            for (_, kind) in &found {
+                let MaskKind::Redacted(copy) = kind else {
+                    panic!("{kind:?}");
+                };
+                assert!(copy.contains("https://u@example.com/r.git"), "{copy}");
+                assert!(!copy.contains("pw"), "{copy}");
+            }
+        }
+    }
+
+    // A `.git/config` is read through a handle that follows no link and never
+    // waits: one that is a link to a file outside holding a credential is not
+    // read, so no copy of it is shown, and one that is a FIFO does not hold the
+    // launch.
+    #[test]
+    fn a_git_config_that_is_a_link_or_a_fifo_is_neither_followed_nor_waited_on() {
+        let root = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(
+            outside.path().join("credentials-store"),
+            "[remote \"o\"]\n\turl = https://u:pw@example.com/r\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(root.path().join(".git")).unwrap();
+        std::fs::create_dir_all(root.path().join("sub/.git")).unwrap();
+        std::os::unix::fs::symlink(
+            outside.path().join("credentials-store"),
+            root.path().join(".git/config"),
+        )
+        .unwrap();
+        rustix::fs::mknodat(
+            rustix::fs::CWD,
+            root.path().join("sub/.git/config"),
+            FileType::Fifo,
+            Mode::from_raw_mode(0o600),
+            0,
+        )
+        .unwrap();
+        let path = root.path().to_path_buf();
+        let (sent, received) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = sent.send(masked(&path, &Protection::fixed(), false));
+        });
+        let found = received
+            .recv_timeout(std::time::Duration::from_secs(20))
+            .expect("the walk waited on a FIFO");
+        assert!(found.is_empty(), "{found:?}");
+    }
+
+    // The walk afterwards judges no secret path, so it enters a directory a
+    // glob names and sets aside a `.git` a process planted within it.
+    #[test]
+    fn a_git_planted_within_a_secret_directory_is_still_set_aside() {
+        let root = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(root.path().join("credentials")).unwrap();
+        let launch = launch_walk(root.path(), &Protection::fixed(), &context(), true).unwrap();
+        assert_eq!(
+            launch.masked(),
+            [Mask {
+                relative: "credentials".to_owned(),
+                kind: MaskKind::SecretDirectory
+            }]
+        );
+        std::fs::create_dir_all(root.path().join("credentials/.git")).unwrap();
+        let watch = ProtectedWatch::new(
+            ProcessId::generate(),
+            context(),
+            launch,
+            Quarantine::in_data_dir(data.path()),
+        );
+        let walked = watch.check(true);
+        assert_eq!(walked.found.len(), 1, "{walked:?}");
+        assert_eq!(walked.found[0].path, "credentials/.git");
+        assert!(!root.path().join("credentials/.git").exists());
+    }
+
+    // A classified directory, bound read-only whole, is entered at launch for
+    // the secret paths within it, which the binding would leave readable.
+    #[test]
+    fn a_secret_path_within_a_classified_directory_is_masked() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(root.path().join("deploy")).unwrap();
+        std::fs::write(root.path().join("deploy/.env"), "x").unwrap();
+        let protection = Protection::classified(ClassifiedPaths::of(["deploy".to_owned()]));
+        let launch = launch_walk(root.path(), &protection, &context(), true).unwrap();
+        assert_eq!(launch.bound(), ["deploy"]);
+        assert_eq!(
+            launch.masked(),
+            [Mask {
+                relative: "deploy/.env".to_owned(),
+                kind: MaskKind::SecretFile
+            }]
+        );
+    }
+
+    // Masks count toward the thousand a launch binds, and the walk stops at the
+    // bound, never walking on past it.
+    #[test]
+    fn more_than_a_thousand_masks_refuse_the_sandbox() {
+        let root = tempfile::tempdir().unwrap();
+        for i in 0..=MAX_BOUND_PATHS {
+            std::fs::write(root.path().join(format!("{i}.pem")), "x").unwrap();
+        }
+        // What the walk would refuse for had it gone on.
+        std::fs::create_dir(root.path().join("chain")).unwrap();
+        chain(&root.path().join("chain"), 2000);
+        assert_eq!(
+            launch_walk(root.path(), &Protection::fixed(), &context(), false).unwrap_err(),
+            WalkRefusal::TooMany
+        );
+    }
+
+    // The walk afterwards never moves a secret path aside: one a process made
+    // it could read.
+    #[test]
+    fn a_secret_path_a_process_made_is_left_where_it_is() {
+        let root = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let launch = launch_walk(root.path(), &Protection::fixed(), &context(), true).unwrap();
+        std::fs::write(root.path().join(".env"), "x").unwrap();
+        let watch = ProtectedWatch::new(
+            ProcessId::generate(),
+            context(),
+            launch,
+            Quarantine::in_data_dir(data.path()),
+        );
+        assert!(watch.check(true).is_empty());
+        assert!(root.path().join(".env").is_file());
     }
 
     // A `.git` at any depth, a directory or a git file, is found, and nothing
@@ -1969,7 +2689,7 @@ mod tests {
             std::fs::create_dir_all(root.path().join(dir)).unwrap();
         }
         std::fs::write(root.path().join("d/.oath"), "x").unwrap();
-        let launch = launch_walk(root.path(), &Protection::fixed(), &context()).unwrap();
+        let launch = launch_walk(root.path(), &Protection::fixed(), &context(), true).unwrap();
         assert_eq!(launch.bound(), ["a/.oath", "b/.OATH", "c/.oath", "d/.oath"]);
         assert!(
             launch
@@ -1988,7 +2708,7 @@ mod tests {
         std::fs::create_dir(root.path().join("sub")).unwrap();
         std::os::unix::fs::symlink(elsewhere.path(), root.path().join("sub/.oath")).unwrap();
         assert_eq!(
-            launch_walk(root.path(), &Protection::fixed(), &context()).unwrap_err(),
+            launch_walk(root.path(), &Protection::fixed(), &context(), true).unwrap_err(),
             WalkRefusal::Link("sub/.oath".into())
         );
     }
@@ -2007,7 +2727,7 @@ mod tests {
         );
         std::fs::create_dir_all(root.path().join("one-more/.oath")).unwrap();
         assert_eq!(
-            launch_walk(root.path(), &Protection::fixed(), &context()).unwrap_err(),
+            launch_walk(root.path(), &Protection::fixed(), &context(), true).unwrap_err(),
             WalkRefusal::TooMany
         );
     }
@@ -2020,7 +2740,7 @@ mod tests {
         std::fs::create_dir(root.path().join("sub")).unwrap();
         std::os::unix::fs::symlink(elsewhere.path(), root.path().join("sub/.git")).unwrap();
         assert_eq!(
-            launch_walk(root.path(), &Protection::fixed(), &context()).unwrap_err(),
+            launch_walk(root.path(), &Protection::fixed(), &context(), true).unwrap_err(),
             WalkRefusal::Link("sub/.git".into())
         );
     }
@@ -2074,7 +2794,7 @@ mod tests {
         );
         std::fs::create_dir_all(root.path().join("one-more/.git")).unwrap();
         assert_eq!(
-            launch_walk(root.path(), &Protection::fixed(), &context()).unwrap_err(),
+            launch_walk(root.path(), &Protection::fixed(), &context(), true).unwrap_err(),
             WalkRefusal::TooMany
         );
     }
@@ -2088,7 +2808,7 @@ mod tests {
         let hidden = root.path().join("hidden");
         std::fs::create_dir_all(hidden.join(".git")).unwrap();
         std::fs::set_permissions(&hidden, std::fs::Permissions::from_mode(0o000)).unwrap();
-        let refused = launch_walk(root.path(), &Protection::fixed(), &context());
+        let refused = launch_walk(root.path(), &Protection::fixed(), &context(), true);
         std::fs::set_permissions(&hidden, std::fs::Permissions::from_mode(0o755)).unwrap();
         assert_eq!(
             refused.unwrap_err(),
@@ -2098,7 +2818,7 @@ mod tests {
 
     fn watch(root: &Path, quarantine: Quarantine) -> ProtectedWatch {
         let context = context();
-        let launch = launch_walk(root, &Protection::fixed(), &context).unwrap();
+        let launch = launch_walk(root, &Protection::fixed(), &context, true).unwrap();
         ProtectedWatch::new(ProcessId::generate(), context, launch, quarantine)
     }
 
@@ -2603,7 +3323,7 @@ mod tests {
             bottom = rustix::fs::openat(&bottom, c"d", DIRECTORY, Mode::empty()).unwrap();
         }
         rustix::fs::mkdirat(&bottom, c".git", Mode::from_raw_mode(0o755)).unwrap();
-        let launch = launch_walk(within.path(), &protection, &context()).unwrap();
+        let launch = launch_walk(within.path(), &protection, &context(), true).unwrap();
         assert_eq!(launch.bound().len(), 1);
         assert!(launch.bound()[0].ends_with("/d/.git"));
 
@@ -2612,7 +3332,7 @@ mod tests {
         std::fs::create_dir(deeper.path().join("chain")).unwrap();
         chain(&deeper.path().join("chain"), 2000);
         assert!(matches!(
-            launch_walk(deeper.path(), &protection, &context()),
+            launch_walk(deeper.path(), &protection, &context(), true),
             Err(WalkRefusal::TooDeep(_))
         ));
 
@@ -2620,7 +3340,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let data = tempfile::tempdir().unwrap();
         let context = context();
-        let launch = launch_walk(root.path(), &protection, &context).unwrap();
+        let launch = launch_walk(root.path(), &protection, &context, true).unwrap();
         let watch = ProtectedWatch::new(
             ProcessId::generate(),
             context,
@@ -2776,7 +3496,7 @@ mod tests {
         std::fs::write(root.path().join("wt/commondir"), "../vendor/bare.git\n").unwrap();
         std::fs::create_dir_all(root.path().join("notes/refs")).unwrap();
         std::fs::write(root.path().join("notes/HEAD"), "x").unwrap();
-        let launch = launch_walk(root.path(), &Protection::fixed(), &context()).unwrap();
+        let launch = launch_walk(root.path(), &Protection::fixed(), &context(), true).unwrap();
         assert_eq!(launch.bound(), ["vendor/bare.git", "wt"]);
         assert!(
             launch
@@ -2793,7 +3513,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         plant_bare(root.path());
         assert_eq!(
-            launch_walk(root.path(), &Protection::fixed(), &context()).unwrap_err(),
+            launch_walk(root.path(), &Protection::fixed(), &context(), true).unwrap_err(),
             WalkRefusal::RootRepository
         );
     }

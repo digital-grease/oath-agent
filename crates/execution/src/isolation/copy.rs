@@ -10,7 +10,9 @@
 //! has no Git metadata of its own, and does not carry a root's policy files. A
 //! socket or a device is not copied either, because there is nothing a view
 //! could do with one. A publish never touches what a view did not receive, so
-//! the parent's socket stays where it is.
+//! the parent's socket stays where it is. A secret path is carried as an empty
+//! file, and another name of a secret file is emptied too, so a child's view
+//! holds the path without what it held.
 //!
 //! The parent is walked as the host walks any tree a process can write
 //! ([`super::walk`]): through handles, each entry judged on its directory's
@@ -49,10 +51,17 @@ pub(super) fn copy_within(
     to: &Path,
     left_out: Option<&BTreeSet<String>>,
     bounds: Bounds,
+    secrets: &std::sync::Arc<crate::secret_paths::SecretRules>,
 ) -> std::io::Result<()> {
     let tree = Tree::open(from)?;
     let start = rustix::fs::openat(tree.root(), c".", DIRECTORY, rustix::fs::Mode::empty())?;
-    let mut copying = Copying { to, left_out };
+    let mut copying = Copying {
+        to,
+        left_out,
+        secrets: crate::secret_paths::SecretJudge::new(std::sync::Arc::clone(secrets)),
+        linked: Vec::new(),
+        secret_files: std::collections::HashSet::new(),
+    };
     let mut budget = Budget::new(bounds);
     walk::walk(
         "copy",
@@ -64,10 +73,30 @@ pub(super) fn copy_within(
         &mut budget,
         &mut copying,
     )?;
-    match budget.stopped() {
-        None => Ok(()),
-        Some(partial) => Err(TooLarge(partial).into_io()),
+    if let Some(partial) = budget.stopped() {
+        return Err(TooLarge(partial).into_io());
     }
+    // Another name of a secret file, copied before it was known to be one,
+    // is emptied.
+    for (copied, identity) in &copying.linked {
+        if copying.secret_files.contains(identity) {
+            empty_copy(&to.join(copied))?;
+        }
+    }
+    Ok(())
+}
+
+/// Empty the copy at `path`, in the host's staging directory, keeping its
+/// mode: its owner's write given for the moment where the copy has none.
+fn empty_copy(path: &Path) -> std::io::Result<()> {
+    let mode = std::fs::symlink_metadata(path)?.permissions().mode() & 0o7777;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode | 0o200))?;
+    std::fs::OpenOptions::new()
+        .write(true)
+        .truncate(true)
+        .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
+        .open(path)?;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
 }
 
 /// A copy being made by a walk. The destination is a staging directory in
@@ -76,6 +105,13 @@ pub(super) fn copy_within(
 struct Copying<'a> {
     to: &'a Path,
     left_out: Option<&'a BTreeSet<String>>,
+    /// What is a secret path, carried as an empty file.
+    secrets: crate::secret_paths::SecretJudge,
+    /// Each file copied that has more than one name, by its path and
+    /// identity.
+    linked: Vec<(PathBuf, (u64, u64))>,
+    /// Each secret file with more than one name, by identity.
+    secret_files: std::collections::HashSet<(u64, u64)>,
 }
 
 impl Visitor for Copying<'_> {
@@ -109,7 +145,21 @@ impl Visitor for Copying<'_> {
         else {
             return Ok(());
         };
-        let size = u64::try_from(stat.st_size).unwrap_or(u64::MAX);
+        let identity = super::handles::identity(&stat);
+        let secret = self.secrets.is_secret(&written(shown));
+        if stat.st_nlink > 1 {
+            if secret {
+                self.secret_files.insert(identity);
+            } else {
+                self.linked.push((shown.to_path_buf(), identity));
+            }
+        }
+        // Carried as an empty file, none of it read.
+        let size = if secret {
+            0
+        } else {
+            u64::try_from(stat.st_size).unwrap_or(u64::MAX)
+        };
         if !budget.bytes(size) {
             return Ok(());
         }
@@ -174,7 +224,14 @@ mod tests {
         .unwrap();
         std::os::unix::fs::symlink("src/lib.rs", from.path().join("link")).unwrap();
 
-        copy_within(from.path(), to.path(), None, Bounds::HOST).unwrap();
+        copy_within(
+            from.path(),
+            to.path(),
+            None,
+            Bounds::HOST,
+            &std::sync::Arc::default(),
+        )
+        .unwrap();
         assert_eq!(
             std::fs::read_to_string(to.path().join("src/lib.rs")).unwrap(),
             "fn main() {}"

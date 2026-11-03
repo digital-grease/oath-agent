@@ -30,17 +30,169 @@
 /// Whether `path` matches `pattern`.
 #[must_use]
 pub fn matches(pattern: &str, path: &str) -> bool {
+    matches_by(pattern, path, match_one)
+}
+
+/// Whether `path` matches `pattern` in any case, each segment of the path
+/// also matching by the 8.3 short name a filesystem that keeps one would
+/// give a name the pattern matches (`GIT~1` for `.git`), as the file tools
+/// match a protected name: a secret glob's matcher, since a root on a
+/// filesystem that folds case, or keeps short names, opens `.ENV` or `ENV~1` as
+/// the `.env` beside it.
+///
+/// A short name matches when some name the pattern's segment matches could
+/// have been shortened to it: its stem a beginning of the long name's,
+/// that name's dots and spaces left out, and its extension a beginning of
+/// the long name's last one. Judged from the pattern alone, so it says yes
+/// for a short name of any such name, a `.env.example` as well as a
+/// `.env.local`: it can be wrong only by asking.
+#[must_use]
+pub fn matches_folded(pattern: &str, path: &str) -> bool {
+    matches_by(&pattern.to_lowercase(), &path.to_lowercase(), |p, s| {
+        match_one(p, s) || short_name_matches(p, s)
+    })
+}
+
+/// Whether `path` matches `pattern` in any case, never by a short name: a
+/// secret exemption's matcher, which a short name, standing for more than
+/// one long name, does not satisfy.
+#[must_use]
+pub fn matches_any_case(pattern: &str, path: &str) -> bool {
+    matches_by(&pattern.to_lowercase(), &path.to_lowercase(), match_one)
+}
+
+/// As [`matches_folded`], or as [`matches_any_case`] without
+/// `short_names`, for a pattern and a path already in one case: for a
+/// caller matching many paths against the same patterns.
+pub(crate) fn matches_lowered(pattern: &str, path: &str, short_names: bool) -> bool {
+    if short_names {
+        matches_by(pattern, path, |p, s| {
+            match_one(p, s) || short_name_matches(p, s)
+        })
+    } else {
+        matches_by(pattern, path, match_one)
+    }
+}
+
+fn matches_by(pattern: &str, path: &str, one: fn(&str, &str) -> bool) -> bool {
     if pattern.is_empty() {
         return false;
     }
     if !pattern.contains('/') {
+        // One segment, against the name alone: `**` matches any.
         let name = path.rsplit('/').next().unwrap_or(path);
-        return match_segments(&pattern.split('/').collect::<Vec<_>>(), &[name]);
+        return pattern == "**" || one(pattern, name);
     }
-    match_segments(
-        &pattern.split('/').collect::<Vec<_>>(),
-        &path.split('/').collect::<Vec<_>>(),
-    )
+    let segments: Vec<&str> = pattern.split('/').collect();
+    // Without `**` but at its start, a pattern matches as many of the
+    // path's last segments as it has, so a deep path costs no more than a
+    // shallow one; with none at all, the path has as many as it has.
+    let (leading, rest) = match segments.split_first() {
+        Some((&"**", rest)) => (true, rest),
+        _ => (false, segments.as_slice()),
+    };
+    if !rest.contains(&"**") {
+        let mut tail = path.rsplitn(rest.len() + 1, '/');
+        let mut matched = rest
+            .iter()
+            .rev()
+            .all(|p| tail.next().is_some_and(|s| one(p, s)));
+        matched &= leading || tail.next().is_none();
+        return matched;
+    }
+    match_segments(&segments, &path.split('/').collect::<Vec<_>>(), one)
+}
+
+/// The stem and the extension of `segment` when it has an 8.3 short name's
+/// form: up to eight characters of stem, `~` and digits, then a dot and up
+/// to three characters, or nothing.
+fn short_name(segment: &str) -> Option<(&str, Option<&str>)> {
+    let (base, extension) = match segment.split_once('.') {
+        Some((base, extension)) => (base, Some(extension)),
+        None => (segment, None),
+    };
+    if extension.is_some_and(|e| e.is_empty() || e.chars().count() > 3 || e.contains('.')) {
+        return None;
+    }
+    let (stem, digits) = base.rsplit_once('~')?;
+    if stem.is_empty()
+        || digits.is_empty()
+        || !digits.bytes().all(|b| b.is_ascii_digit())
+        || base.chars().count() > 8
+    {
+        return None;
+    }
+    Some((stem, extension))
+}
+
+/// Whether `segment`, an 8.3 short name, could be the short name of a name
+/// the pattern segment `pattern` matches, both already in one case.
+fn short_name_matches(pattern: &str, segment: &str) -> bool {
+    let Some((stem, extension)) = short_name(segment) else {
+        return false;
+    };
+    // A short name's basis leaves out a long name's leading dots, and its
+    // other dots and spaces but the last dot, which begins its extension.
+    let long = pattern.trim_start_matches('.');
+    let (base, long_extension) = match long.rfind('.') {
+        Some(at) => (&long[..at], Some(&long[at + 1..])),
+        None => (long, None),
+    };
+    let mut base: String = base.chars().filter(|c| !matches!(c, '.' | ' ')).collect();
+    // A star in the extension may hold the long name's last dot, so its
+    // basis may run on past what the pattern names before it; one in the
+    // basis may hold it too, so its extension may be anything.
+    if long_extension.is_some_and(|e| e.contains('*')) {
+        base.push('*');
+    }
+    if !prefix_matches(&base, stem) {
+        return false;
+    }
+    match (extension, long_extension) {
+        (None, None) => true,
+        (None, Some(_)) => false,
+        (Some(extension), Some(long_extension)) => {
+            prefix_matches(long_extension, extension) || long_extension.contains('*')
+        }
+        (Some(_), None) => base.contains('*'),
+    }
+}
+
+/// Whether `text` begins some string the one-segment `pattern` matches:
+/// what is left of a pattern can always be matched, so it is whether every
+/// character of `text` can be consumed.
+fn prefix_matches(pattern: &str, text: &str) -> bool {
+    let pattern: Vec<char> = pattern.chars().collect();
+    let close = |states: &mut Vec<bool>| {
+        for i in 0..pattern.len() {
+            if states[i] && pattern[i] == '*' {
+                states[i + 1] = true;
+            }
+        }
+    };
+    let mut states = vec![false; pattern.len() + 1];
+    states[0] = true;
+    close(&mut states);
+    for c in text.chars() {
+        let mut next = vec![false; pattern.len() + 1];
+        for i in 0..pattern.len() {
+            if !states[i] {
+                continue;
+            }
+            match pattern[i] {
+                '*' => next[i] = true,
+                '?' => next[i + 1] = true,
+                literal if literal == c => next[i + 1] = true,
+                _ => {}
+            }
+        }
+        close(&mut next);
+        if !next.contains(&true) {
+            return false;
+        }
+        states = next;
+    }
+    true
 }
 
 /// Whether `pattern` matches `path`, segment by segment.
@@ -55,12 +207,12 @@ pub fn matches(pattern: &str, path: &str) -> bool {
 /// that uses it is synchronous, and the runtime driving it is single-threaded —
 /// an unbounded matcher is a way to wedge the process from a prompt, and
 /// cancellation cannot preempt it because it is only checked at loop boundaries.
-fn match_segments(pattern: &[&str], path: &[&str]) -> bool {
+fn match_segments(pattern: &[&str], path: &[&str], one: fn(&str, &str) -> bool) -> bool {
     // `failed[p][s]` records that `(pattern[p..], path[s..])` was tried and did
     // not match. Only failures are recorded: a success returns immediately, so
     // there is nothing to remember about it.
     let mut failed = vec![vec![false; path.len() + 1]; pattern.len() + 1];
-    match_from(pattern, path, 0, 0, &mut failed)
+    match_from(pattern, path, 0, 0, &mut failed, one)
 }
 
 fn match_from(
@@ -69,6 +221,7 @@ fn match_from(
     p: usize,
     s: usize,
     failed: &mut Vec<Vec<bool>>,
+    one: fn(&str, &str) -> bool,
 ) -> bool {
     if failed[p][s] {
         return false;
@@ -77,11 +230,11 @@ fn match_from(
         None => s == path.len(),
         Some(&"**") => {
             // `**` consumes zero or more segments; try each split point.
-            (s..=path.len()).any(|skip| match_from(pattern, path, p + 1, skip, failed))
+            (s..=path.len()).any(|skip| match_from(pattern, path, p + 1, skip, failed, one))
         }
         Some(head) => match path.get(s) {
-            Some(segment) if match_one(head, segment) => {
-                match_from(pattern, path, p + 1, s + 1, failed)
+            Some(segment) if one(head, segment) => {
+                match_from(pattern, path, p + 1, s + 1, failed, one)
             }
             _ => false,
         },
@@ -143,6 +296,11 @@ mod tests {
             "a single star does not cross a separator"
         );
         assert!(!matches("src/*.rs", "tests/lib.rs"));
+        assert!(
+            !matches("src/*.rs", "app/src/lib.rs"),
+            "a rooted pattern is not matched by a path's last segments alone"
+        );
+        assert!(matches("**/src/*.rs", "app/src/lib.rs"));
     }
 
     #[test]

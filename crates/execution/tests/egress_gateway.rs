@@ -517,6 +517,7 @@ fn network(destinations: &[String]) -> ProcessElevation {
         grants: vec![ProcessGrantRequest {
             capability: "network.connect".into(),
             destinations: destinations.to_vec(),
+            paths: Vec::new(),
         }],
         env_refs: BTreeMap::new(),
     }

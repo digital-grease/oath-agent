@@ -167,6 +167,16 @@ pub struct SearchResults {
     /// changes. Read anyway to search.
     #[serde(default)]
     pub files: Vec<oath_core::context::SourceFile>,
+    /// How many secret paths the search left out, results and content,
+    /// for want of `workspace.secret_path_read` held standing over each.
+    /// Omitted when none.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub secret_paths_left_out: u64,
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)]
+const fn is_zero(count: &u64) -> bool {
+    *count == 0
 }
 
 /// One mutation within a patch.
@@ -262,6 +272,34 @@ pub trait FilesystemCapability: Send + Sync + std::fmt::Debug {
     ///
     /// Returns [`CapabilityError::Denied`] if authority refuses.
     fn authorize_read(&self, context: &CapabilityContext) -> CapabilityResult<Authorization>;
+
+    /// Authorize reading the file `path`: `filesystem.read`, and first, when
+    /// it is a secret path as named or as resolved now, or another name of a
+    /// secret file, `workspace.secret_path_read` over it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CapabilityError::Denied`] if authority refuses, and
+    /// [`CapabilityError::ApprovalRequired`] while a secret path's read
+    /// waits for a person's answer.
+    fn authorize_read_file(
+        &self,
+        context: &CapabilityContext,
+        path: &str,
+    ) -> CapabilityResult<Authorization>;
+
+    /// Authorize reading `paths` whole to send them beyond the host, as
+    /// [`FilesystemCapability::authorize_read_file`] authorizes each: a
+    /// remote delegation's files never carry a secret path unasked.
+    ///
+    /// # Errors
+    ///
+    /// As [`FilesystemCapability::authorize_read_file`].
+    fn authorize_send(
+        &self,
+        context: &CapabilityContext,
+        paths: &[String],
+    ) -> CapabilityResult<Authorization>;
 
     /// Authorize every capability a patch's operations need.
     ///
@@ -368,7 +406,7 @@ pub trait FilesystemCapability: Send + Sync + std::fmt::Debug {
         context: &CapabilityContext,
         request: &ReadRequest,
     ) -> CapabilityResult<FileContent> {
-        let authorization = self.authorize_read(context)?;
+        let authorization = self.authorize_read_file(context, &request.path)?;
         self.read_authorized(authorization, request).await
     }
 
@@ -496,6 +534,114 @@ impl LocalFilesystem {
         self.classified_among(&named)
     }
 
+    /// The secret paths a read of `named`, resolved as `resolved`, reaches,
+    /// each the path a grant must name or lie within: it as named and as
+    /// resolved, when either is or lies within a secret path; and, when neither
+    /// is, a regular file with more than one name another of which is, by its
+    /// own path, judged so too when the folder is too large to look through for
+    /// one, since that cannot be ruled out.
+    fn secrets_reached(&self, tree: &Tree, named: &str, resolved: &Resolved<'_>) -> Vec<String> {
+        let rules = self.classified.secrets().rules();
+        let mut reached: Vec<String> = Vec::new();
+        for candidate in [
+            named.trim_start_matches("./").to_owned(),
+            resolved.relative(),
+        ] {
+            if rules.is_secret(&candidate) && !reached.contains(&candidate) {
+                reached.push(candidate);
+            }
+        }
+        if reached.is_empty()
+            && let Some(identity) = resolved.linked_file()
+            && linked_secrets(tree, &rules, self.bounds).is_none_or(|ids| ids.contains(&identity))
+        {
+            reached.push(resolved.relative());
+        }
+        reached
+    }
+
+    /// Authorize `filesystem.read` for `context`, and first, as the
+    /// doubtful ones, `workspace.secret_path_read` over each secret path
+    /// reading `paths` reaches as they resolve now. A path that does not
+    /// resolve is judged by its name.
+    fn authorize_reading(
+        &self,
+        context: &CapabilityContext,
+        paths: &[String],
+    ) -> CapabilityResult<Authorization> {
+        let context = self.scoped(context);
+        let asked = self.authorize_secret_reads(&context, paths)?;
+        let read = context.authorize_all(self.broker.as_ref(), &[read_capability()])?;
+        match asked {
+            Some(asked) => read.joined(asked),
+            None => Ok(read),
+        }
+    }
+
+    /// `workspace.secret_path_read` over each secret path reading `paths`
+    /// reaches as they resolve now, for `context`, already this
+    /// capability's; `None` when they reach none. A path that does not resolve
+    /// is judged by its name.
+    fn authorize_secret_reads(
+        &self,
+        context: &CapabilityContext,
+        paths: &[String],
+    ) -> CapabilityResult<Option<Authorization>> {
+        let tree = self.tree()?;
+        let rules = self.classified.secrets().rules();
+        let mut secrets: Vec<String> = Vec::new();
+        for path in paths {
+            let reached = match tree.resolve(path) {
+                Ok(resolved) => self.secrets_reached(&tree, path, &resolved),
+                Err(_) => rules
+                    .is_secret(path)
+                    .then(|| path.trim_start_matches("./").to_owned())
+                    .into_iter()
+                    .collect(),
+            };
+            for secret in reached {
+                if !secrets.contains(&secret) {
+                    secrets.push(secret);
+                }
+            }
+        }
+        let mut asked: Option<Authorization> = None;
+        for secret in secrets {
+            let Some(scope) = ResourceScope::workspace_path(context.workspace_id, &secret) else {
+                return Err(CapabilityError::PathOutsideWorkspace { path: secret });
+            };
+            let authorized = context
+                .authorize_scoped(
+                    self.broker.as_ref(),
+                    &crate::secret_paths::secret_path_read(),
+                    scope,
+                )?
+                .reading_secret(secret);
+            asked = Some(match asked {
+                Some(earlier) => earlier.joined(authorized)?,
+                None => authorized,
+            });
+        }
+        Ok(asked)
+    }
+
+    /// Refuse unless `authorization` covers reading every secret path a
+    /// read of `named`, as `resolved` now, reaches: judged again from the
+    /// resolution the effect acts on, so a path swapped for a secret one
+    /// since it was authorized is not read.
+    fn require_secrets(
+        &self,
+        authorization: &Authorization,
+        tree: &Tree,
+        named: &str,
+        resolved: &Resolved<'_>,
+    ) -> CapabilityResult<()> {
+        for secret in self.secrets_reached(tree, named, resolved) {
+            authorization.require_secret(&secret)?;
+        }
+        Ok(())
+    }
+
     /// The same capability over a child's view: `root` is the view's
     /// directory, and every authorization it asks for names the view.
     #[must_use]
@@ -574,6 +720,73 @@ impl LocalFilesystem {
         let links = u64::from(stat.st_nlink);
         Ok((text, identity(&stat), links))
     }
+}
+
+/// Every secret file in `tree` that has more than one name, by identity, as
+/// `rules` judge a secret path, walked within `bounds`: what a file with more
+/// than one name is judged against. `None` when the walk could not look
+/// everywhere, every such file then judged one.
+fn linked_secrets(
+    tree: &Tree,
+    rules: &Arc<crate::secret_paths::SecretRules>,
+    bounds: Bounds,
+) -> Option<std::collections::HashSet<(u64, u64)>> {
+    struct Finding {
+        rules: crate::secret_paths::SecretJudge,
+        found: std::collections::HashSet<(u64, u64)>,
+    }
+    impl walk::Visitor for Finding {
+        fn admit(&mut self, name: &OsStr, _shown: &Path) -> walk::Admit {
+            if crate::isolation::manifest::skipped(name) {
+                walk::Admit::Skip
+            } else {
+                walk::Admit::Judge
+            }
+        }
+
+        fn file(
+            &mut self,
+            dir: &OwnedFd,
+            name: &OsStr,
+            shown: &Path,
+            _budget: &mut Budget,
+        ) -> std::io::Result<()> {
+            if !self
+                .rules
+                .is_secret(&crate::isolation::manifest::written(shown))
+            {
+                return Ok(());
+            }
+            if let Ok(stat) = rustix::fs::statat(dir, name, rustix::fs::AtFlags::SYMLINK_NOFOLLOW)
+                && stat.st_nlink > 1
+            {
+                self.found.insert(identity(&stat));
+            }
+            Ok(())
+        }
+
+        fn other(&mut self, _shown: &Path) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let start = rustix::fs::openat(tree.root(), c".", DIRECTORY, rustix::fs::Mode::empty()).ok()?;
+    let mut finding = Finding {
+        rules: crate::secret_paths::SecretJudge::new(Arc::clone(rules)),
+        found: std::collections::HashSet::new(),
+    };
+    let mut budget = Budget::new(bounds);
+    walk::walk(
+        "secrets",
+        tree,
+        start,
+        PathBuf::new(),
+        PathBuf::new(),
+        false,
+        &mut budget,
+        &mut finding,
+    )
+    .ok()?;
+    budget.stopped().is_none().then_some(finding.found)
 }
 
 /// The text of the regular file `file`, `stat` its status on its handle,
@@ -721,6 +934,22 @@ impl FilesystemCapability for LocalFilesystem {
             .authorize_all(self.broker.as_ref(), &[read_capability()])
     }
 
+    fn authorize_read_file(
+        &self,
+        context: &CapabilityContext,
+        path: &str,
+    ) -> CapabilityResult<Authorization> {
+        self.authorize_reading(context, &[path.to_owned()])
+    }
+
+    fn authorize_send(
+        &self,
+        context: &CapabilityContext,
+        paths: &[String],
+    ) -> CapabilityResult<Authorization> {
+        self.authorize_reading(context, paths)
+    }
+
     fn authorize_patch(
         &self,
         context: &CapabilityContext,
@@ -736,7 +965,14 @@ impl FilesystemCapability for LocalFilesystem {
         // Asked first, as the doubtful one, so a one-use grant for the write is
         // not spent on a call the question stops.
         let context = self.scoped(context);
-        let mut protected: Option<Authorization> = None;
+        // A patch of an existing secret path reads it, and its diff is
+        // stored, so its read is asked first; creating one is not.
+        let mut protected: Option<Authorization> = match self.tree()?.resolve(&request.path) {
+            Ok(resolved) if resolved.exists() && !resolved.is_directory() => {
+                self.authorize_secret_reads(&context, std::slice::from_ref(&request.path))?
+            }
+            _ => None,
+        };
         for target in self.classified_targets(request) {
             let Some(scope) = ResourceScope::workspace_path(context.workspace_id, &target) else {
                 return Err(CapabilityError::PathOutsideWorkspace { path: target });
@@ -785,6 +1021,8 @@ impl FilesystemCapability for LocalFilesystem {
                 path: path.to_owned(),
             });
         }
+        // Never a secret path unasked.
+        self.require_secrets(authorization, &tree, path, &resolved)?;
         let (text, _, _) = self.read_resolved(&resolved, path)?;
         if text.len() as u64 > max_bytes {
             return Err(CapabilityError::UnsupportedOperation {
@@ -809,6 +1047,8 @@ impl FilesystemCapability for LocalFilesystem {
         authorization.require(&[read_capability()])?;
         let tree = self.tree()?;
         let resolved = self.resolve(&tree, &request.path)?;
+        // A secret path is read only under its own read.
+        self.require_secrets(&authorization, &tree, &request.path, &resolved)?;
         let (text, _, _) = self.read_resolved(&resolved, &request.path)?;
         let all = split_lines(&text);
         let total_lines = all.len() as u64;
@@ -881,6 +1121,7 @@ impl FilesystemCapability for LocalFilesystem {
                         truncated: false,
                         files_searched: 0,
                         files: Vec::new(),
+                        secret_paths_left_out: 0,
                     });
                 };
                 let dir = rustix::fs::openat(dir, c".", DIRECTORY, rustix::fs::Mode::empty())
@@ -893,6 +1134,18 @@ impl FilesystemCapability for LocalFilesystem {
                 PathBuf::new(),
             ),
         };
+        // A secret path is searched only when its read is held standing,
+        // asked of the broker as a view is derived, spending, minting and
+        // recording nothing.
+        let context = *authorization.context();
+        let broker = Arc::clone(&self.broker);
+        let held = move |path: &str| {
+            ResourceScope::workspace_path(context.workspace_id, path).is_some_and(|scope| {
+                let mut request = context.request_for(&crate::secret_paths::secret_path_read());
+                request.resource_scope = scope;
+                broker.holds(&request)
+            })
+        };
         let mut searching = Searching {
             tree: &tree,
             request,
@@ -901,6 +1154,11 @@ impl FilesystemCapability for LocalFilesystem {
             files: Vec::new(),
             truncated: false,
             files_searched: 0,
+            secrets: crate::secret_paths::SecretJudge::new(self.classified.secrets().rules()),
+            held: &held,
+            bounds: self.bounds,
+            linked: None,
+            left_out: 0,
         };
         let mut budget = Budget::new(self.bounds);
         walk::walk(
@@ -919,6 +1177,7 @@ impl FilesystemCapability for LocalFilesystem {
             mut files,
             mut truncated,
             files_searched,
+            left_out,
             ..
         } = searching;
         // A walk past its bounds is a search cut short, as one past its
@@ -931,6 +1190,7 @@ impl FilesystemCapability for LocalFilesystem {
             truncated,
             files_searched,
             files,
+            secret_paths_left_out: left_out,
         })
     }
 
@@ -1006,6 +1266,9 @@ impl FilesystemCapability for LocalFilesystem {
             });
         }
         let (before, read) = if exists {
+            // An existing secret path is patched only under its read, judged
+            // from this resolution.
+            self.require_secrets(&authorization, &tree, &request.path, &source)?;
             let (text, read, links) = self.read_resolved(&source, &request.path)?;
             (text, Some((read, links)))
         } else if creating {
@@ -1183,14 +1446,62 @@ struct Searching<'a> {
     files: Vec<oath_core::context::SourceFile>,
     truncated: bool,
     files_searched: u64,
+    /// What is a secret path.
+    secrets: crate::secret_paths::SecretJudge,
+    /// Whether the agent holds a secret path's read standing.
+    held: &'a dyn Fn(&str) -> bool,
+    /// The bounds of the walk that looks for a secret file's other names.
+    bounds: Bounds,
+    /// The secret files with more than one name, by identity, looked for
+    /// once, at the first file found with more than one name; `Some(None)`
+    /// when that walk could not look everywhere.
+    linked: Option<Option<std::collections::HashSet<(u64, u64)>>>,
+    /// How many secret paths were left out.
+    left_out: u64,
 }
 
 impl Searching<'_> {
-    /// Search the file at `shown`, which `open` opens, as a read opens one:
-    /// judged a regular file on its handle, bounded, and UTF-8.
+    /// Whether the file at `relative`, reached as `reached` too, and
+    /// `stat` when it is open, is a secret path whose read the agent does
+    /// not hold standing, which the search leaves out.
+    fn withheld(
+        &mut self,
+        relative: &str,
+        reached: Option<&str>,
+        stat: Option<&rustix::fs::Stat>,
+    ) -> bool {
+        let mut secret: Vec<&str> = Vec::new();
+        for path in std::iter::once(relative).chain(reached) {
+            if self.secrets.is_secret(path) {
+                secret.push(path);
+            }
+        }
+        if secret.is_empty()
+            && let Some(stat) = stat
+            && stat.st_nlink > 1
+        {
+            let (tree, secrets, bounds) = (self.tree, self.secrets.rules(), self.bounds);
+            let linked = self
+                .linked
+                .get_or_insert_with(|| linked_secrets(tree, secrets, bounds));
+            if linked
+                .as_ref()
+                .is_none_or(|ids| ids.contains(&identity(stat)))
+            {
+                secret.push(relative);
+            }
+        }
+        secret.iter().any(|path| !(self.held)(path))
+    }
+
+    /// Search the file at `shown`, reached as `reached` through a link,
+    /// which `open` opens, as a read opens one: judged a regular file on its
+    /// handle, bounded, and UTF-8; and left out, counted, when it is a
+    /// secret path whose read is not held standing.
     fn search(
         &mut self,
         shown: &Path,
+        reached: Option<&str>,
         open: impl FnOnce() -> Option<(std::fs::File, rustix::fs::Stat)>,
         budget: &mut Budget,
     ) {
@@ -1209,6 +1520,10 @@ impl Searching<'_> {
         {
             return;
         }
+        if self.withheld(&relative, reached, None) {
+            self.left_out += 1;
+            return;
+        }
         // Judged, and not yet opened.
         oath_core::failpoint!(
             "file.resolved",
@@ -1217,6 +1532,11 @@ impl Searching<'_> {
         let Some((file, stat)) = open() else {
             return;
         };
+        // Another name of a secret file, judged once it is open.
+        if stat.st_nlink > 1 && self.withheld(&relative, reached, Some(&stat)) {
+            self.left_out += 1;
+            return;
+        }
         if !budget.bytes(
             u64::try_from(stat.st_size)
                 .unwrap_or(u64::MAX)
@@ -1261,6 +1581,7 @@ impl walk::Visitor for Searching<'_> {
     ) -> std::io::Result<()> {
         self.search(
             shown,
+            None,
             || walk::open_regular(dir, name).ok().flatten(),
             budget,
         );
@@ -1290,7 +1611,13 @@ impl walk::Visitor for Searching<'_> {
             return Ok(Some(PathBuf::from(resolved.relative())));
         }
         if resolved.leaf_type() == Some(rustix::fs::FileType::RegularFile) {
-            self.search(shown, || resolved.open_read().ok().flatten(), budget);
+            let reached = resolved.relative();
+            self.search(
+                shown,
+                Some(&reached),
+                || resolved.open_read().ok().flatten(),
+                budget,
+            );
         }
         Ok(None)
     }
@@ -1309,7 +1636,11 @@ impl LocalFilesystem {
     /// past its bounds is partial and computes none, which a patch tolerates and
     /// says.
     fn workspace_revision(&self) -> (Option<String>, Option<String>) {
-        match crate::isolation::manifest::scan_within(self.root.path(), self.bounds) {
+        match crate::isolation::manifest::scan_with(
+            self.root.path(),
+            self.bounds,
+            &self.classified.secrets().rules(),
+        ) {
             Ok(scanned) => match scanned.partial {
                 None => (
                     Some(crate::isolation::manifest::revision(&scanned.manifest).to_string()),
