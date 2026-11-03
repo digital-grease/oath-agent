@@ -95,8 +95,9 @@
 //! passed is published for a parent or a person. There is no presenter that puts an approval in front of a person; it is later
 //! work. The egress gateway is built ([`egress`]): a process's network goes through it alone, to its destinations and never to
 //! the addresses it refuses, reached from inside the sandbox by the forwarder's body, and a stand-in for a secret is swapped by
-//! it alone, over TLS it terminates for the stand-in's destinations, signed by the host's certificate authority. A local MCP
-//! server's or an executable skill's runner's launch holds what its declaration was granted the same way
+//! it alone, over TLS it terminates for the stand-in's destinations, signed by the host's certificate authority; a refusal it
+//! answers is closed lingering, at the gateway and in the forwarder, so the answer reaches a client that sent on before it
+//! read. A local MCP server's or an executable skill's runner's launch holds what its declaration was granted the same way
 //! ([`capability::process::authorize_launch`], [`ProcessSupervisor::start_extension`]). Nothing is stubbed permissively: warns
 //! against "an unsandboxed shortcut", and a host that cannot build a sandbox, or the gateway or the authority a process needs,
 //! runs no process at all.

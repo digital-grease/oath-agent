@@ -612,6 +612,21 @@ def run(action):
             if action.get('shut'):
                 s.shutdown(socket.SHUT_WR)
             return {'status': status_of(s)}
+        if op == 'flood':
+            # Its head, then `fill` more bytes sent on, whatever was answered
+            # meanwhile, before its answer is read: a client that sends its
+            # whole request before it reads.
+            s = proxy()
+            sent = 0
+            try:
+                s.sendall(action['bytes'].encode('latin-1'))
+                chunk = b'a' * 65536
+                while sent < action['fill']:
+                    s.sendall(chunk)
+                    sent += len(chunk)
+            except OSError:
+                pass
+            return {'status': status_of(s), 'sent': sent}
         if op == 'direct':
             family = socket.AF_INET6 if ':' in action['host'] else socket.AF_INET
             s = socket.socket(family, socket.SOCK_STREAM)
@@ -1000,6 +1015,51 @@ fn hostile_requests_from_inside_are_refused_and_the_gateway_goes_on() {
     assert_eq!(protocol[0].refusals, 1);
     assert_eq!(protocol[1].refusals, 3);
     assert_eq!(lab.server.connections(), 1);
+}
+
+// A refusal's lingering close: a head past its bound, from a client inside that
+// sends on before it reads, is answered 400 and the answer reaches it through
+// the forwarder. Closed with the rest unread, the gateway's socket would fail
+// the forwarder's next write, which ended the relay before the answer was
+// passed on.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_refusal_of_a_head_past_its_bound_reaches_a_client_that_keeps_sending() {
+    // Within the gateway's lingering bound, past what the sockets between
+    // hold, so its bytes are unread when it is answered.
+    const FILL: usize = 192 * 1024;
+    let lab = Lab::new();
+    let p = lab.port();
+    let flood = serde_json::json!({
+        "op": "flood",
+        "bytes": format!("CONNECT service.example.com:{p} HTTP/1.1\r\nX: "),
+        "fill": FILL,
+    });
+    let found = lab.probe(&serde_json::Value::Array(vec![flood; 10]));
+    assert_eq!(statuses(&found), ["400"; 10], "{found:?}");
+    for f in &found {
+        assert_eq!(f["sent"], FILL, "{found:?}");
+    }
+}
+
+// Where the gateway reads nothing on after its answer, as past its bound on
+// connections lingering at once, the forwarder still passes the answer on to a
+// client inside that sends on before it reads: its way to the gateway failing
+// ends neither the way back nor the connection.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_refusal_the_gateway_does_not_read_on_after_still_reaches_its_client_through_the_forwarder() {
+    let lab = Lab::with_limits(small(|l| l.lingering = 0));
+    let p = lab.port();
+    let flood = serde_json::json!({
+        "op": "flood",
+        "bytes": format!("CONNECT service.example.com:{p} HTTP/1.1\r\nX: "),
+        "fill": 192 * 1024,
+    });
+    // Thirty: through the sandbox the loss was a race the forwarder lost
+    // on about one connection in nine.
+    let found = lab.probe(&serde_json::Value::Array(vec![flood; 30]));
+    assert_eq!(statuses(&found), ["400"; 30], "{found:?}");
 }
 
 // A process's limits hold through its sandbox: with three new connections a
@@ -1797,6 +1857,232 @@ fn connections_that_say_nothing_are_bounded_and_timed_out() {
         "{denied:?}"
     );
     assert!(summary.used.is_empty());
+}
+
+// ── A refusal's lingering close ─────────────────────────────
+
+/// A `CONNECT` whose head runs `extra` bytes past its bound, never ended.
+fn past_the_bound(port: u16, extra: usize) -> Vec<u8> {
+    let mut head = format!("CONNECT service.example.com:{port} HTTP/1.1\r\nX: ").into_bytes();
+    head.extend(std::iter::repeat_n(
+        b'a',
+        oath_execution::egress::request::MAX_HEAD_BYTES + extra,
+    ));
+    head
+}
+
+/// Whether the gateway closes `stream` within `within`: a byte written
+/// every 20 milliseconds until a write fails, as each does once it has
+/// closed. A connection it reads on takes each.
+fn closed_within(stream: &mut std::os::unix::net::UnixStream, within: Duration) -> bool {
+    let until = std::time::Instant::now() + within;
+    while std::time::Instant::now() < until {
+        if stream.write_all(b"a").is_err() {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    false
+}
+
+// A refusal, and an answer that a server could not be reached, is written, and
+// the gateway reads on what its client still sends until the client closes, so
+// the client reads its answer and then the gateway's close, never a reset: a
+// head past its bound, a destination not granted, one not resolved, and one
+// unreachable, each sent on past, and more sent a moment after its answer.
+// Closed with those bytes unread, the connection would be reset: the read after
+// the answer failing here, and through the forwarder the answer itself lost.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_refusal_is_read_on_until_its_client_closes() {
+    let alone = Alone::new(LIMITS);
+    let p = alone.lab.port();
+    let sent_on = |head: String| {
+        let mut bytes = head.into_bytes();
+        bytes.extend(std::iter::repeat_n(b'a', 64 * 1024));
+        bytes
+    };
+    for (bytes, status) in [
+        (past_the_bound(p, 64 * 1024), "400 Bad Request"),
+        (
+            sent_on(format!("CONNECT other.test:{p} HTTP/1.1\r\n\r\n")),
+            "403 Forbidden",
+        ),
+        (
+            sent_on(format!("CONNECT nowhere.example.com:{p} HTTP/1.1\r\n\r\n")),
+            "502 Bad Gateway",
+        ),
+        (
+            sent_on(format!("CONNECT 93.184.215.99:{p} HTTP/1.1\r\n\r\n")),
+            "502 Bad Gateway",
+        ),
+    ] {
+        let mut stream = alone.connect();
+        stream.write_all(&bytes).unwrap();
+        // And more a moment later, after the gateway has answered.
+        std::thread::sleep(Duration::from_millis(100));
+        stream
+            .write_all(&[b'a'; 16 * 1024])
+            .unwrap_or_else(|e| panic!("{status}: closed before its client: {e}"));
+        stream.shutdown(std::net::Shutdown::Write).unwrap();
+        let mut answer = Vec::new();
+        stream
+            .read_to_end(&mut answer)
+            .unwrap_or_else(|e| panic!("{status}: a reset, not the gateway's close: {e}"));
+        assert!(
+            answer.starts_with(format!("HTTP/1.1 {status}\r\n").as_bytes()),
+            "{}",
+            String::from_utf8_lossy(&answer)
+        );
+    }
+}
+
+// The gateway's reading on is bounded in bytes. A client that sends on without
+// end has its connection closed once the bound is read, its writes then
+// failing, and its answer is still there to read.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_refused_client_that_sends_on_is_closed_past_the_lingering_bytes() {
+    let alone = Alone::new(small(|l| {
+        l.linger = Duration::from_secs(60);
+        l.linger_bytes = 64 * 1024;
+    }));
+    let mut stream = alone.connect();
+    stream
+        .write_all(&past_the_bound(alone.lab.port(), 0))
+        .unwrap();
+    let chunk = [b'a'; 64 * 1024];
+    let mut sent = 0usize;
+    while sent < 64 << 20 {
+        if stream.write_all(&chunk).is_err() {
+            break;
+        }
+        sent += chunk.len();
+    }
+    assert!(sent < 8 << 20, "read on past its bound: {sent} bytes");
+    assert_eq!(status_line(&mut stream), "400");
+}
+
+// The gateway's reading on is bounded in time. A client that trickles bytes on,
+// never reaching the bound in bytes, has its connection closed once the time is
+// up.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_refused_client_that_trickles_on_is_closed_past_the_lingering_time() {
+    let alone = Alone::new(small(|l| l.linger = Duration::from_millis(300)));
+    let mut stream = alone.connect();
+    stream
+        .write_all(&past_the_bound(alone.lab.port(), 0))
+        .unwrap();
+    assert_eq!(status_line(&mut stream), "400");
+    let began = std::time::Instant::now();
+    assert!(
+        closed_within(&mut stream, Duration::from_secs(10)),
+        "read on past its time"
+    );
+    assert!(
+        began.elapsed() >= Duration::from_millis(250),
+        "closed at once"
+    );
+}
+
+// The connections read on at once are bounded. With one allowed, a second
+// refusal while the first lingers is closed at once, and the first is still
+// read on; once the first's client closes, a third is read on in its place.
+#[cfg(target_os = "linux")]
+#[test]
+fn refusals_read_on_at_once_are_bounded() {
+    let alone = Alone::new(small(|l| {
+        l.linger = Duration::from_secs(60);
+        l.lingering = 1;
+    }));
+    let p = alone.lab.port();
+    let mut first = alone.connect();
+    first.write_all(&past_the_bound(p, 0)).unwrap();
+    // Its answer ends at once, the gateway's side shut, while it is read on.
+    first
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    let mut answer = Vec::new();
+    first
+        .read_to_end(&mut answer)
+        .expect("the answer ended while it is read on");
+    assert!(answer.starts_with(b"HTTP/1.1 400 "));
+    std::thread::sleep(Duration::from_millis(200));
+    let mut second = alone.connect();
+    second.write_all(&past_the_bound(p, 0)).unwrap();
+    assert_eq!(status_line(&mut second), "400");
+    assert!(
+        closed_within(&mut second, Duration::from_secs(10)),
+        "the second was read on past the bound"
+    );
+    assert!(
+        !closed_within(&mut first, Duration::from_millis(300)),
+        "the first was not read on"
+    );
+    // Its client's close ends the first's reading on, and frees its place.
+    drop(first);
+    std::thread::sleep(Duration::from_millis(200));
+    let mut third = alone.connect();
+    third.write_all(&past_the_bound(p, 0)).unwrap();
+    assert_eq!(status_line(&mut third), "400");
+    assert!(
+        !closed_within(&mut third, Duration::from_millis(300)),
+        "a closed client's place was kept"
+    );
+}
+
+// A refusal made before a server is reached frees its connection's slot before
+// it lingers, so a process's own refused connection, held open, keeps none of
+// its connections at once: with one allowed, a tunnel is taken beside each, not
+// resolved, refused by its address, or unreachable.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_refusal_before_a_server_is_reached_frees_its_slot_while_it_lingers() {
+    let alone = Alone::new(small(|l| {
+        l.concurrent = 1;
+        l.linger = Duration::from_secs(60);
+    }));
+    let p = alone.lab.port();
+    let mut held = Vec::new();
+    for (asked, status) in [
+        (format!("nowhere.example.com:{p}"), "502"),
+        (format!("private.example.com:{p}"), "403"),
+        (format!("93.184.215.99:{p}"), "502"),
+    ] {
+        // Once the tunnel before it has let its slot go.
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let refused = loop {
+            let mut refused = alone.connect();
+            refused
+                .write_all(format!("CONNECT {asked} HTTP/1.1\r\n\r\n").as_bytes())
+                .unwrap();
+            let found = status_line(&mut refused);
+            if found != "429" {
+                assert_eq!(found, status, "{asked}");
+                break refused;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "a slot was never freed"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        held.push(refused);
+        loop {
+            let (mut good, status) = alone.tunnel("beside");
+            if status == "200" {
+                assert_eq!(read_line(&mut good), "beside\n");
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "{asked} kept its slot while it lingered"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+    drop(held);
 }
 
 // Audit: the first refusal of a destination is recorded at once, and the rest

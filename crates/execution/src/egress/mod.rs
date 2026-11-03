@@ -30,6 +30,13 @@
 //!    request in origin form; and relays ([`relay`]) until either end
 //!    closes, the budget is spent, or nothing moves for the idle bound.
 //!
+//! A refusal, and an answer that a server could not be reached, is written
+//! whole, the gateway's side shut, and then closed lingering
+//! ([`EgressLimits::linger`]): what the process still sends is read and
+//! dropped until it closes, or for a bounded time and number of bytes, so
+//! the answer is not lost to the reset a close with unread bytes sends its
+//! end ("a refusal's lingering close").
+//!
 //! The host a `CONNECT` names is not tied to the name the client's TLS then
 //! sends, so a shared front can carry another site's traffic: accepted, not
 //! closed, and every address check still holds.
@@ -154,6 +161,14 @@ pub struct EgressLimits {
     pub head_deadline: Duration,
     /// How long resolving a name, and connecting, may each take.
     pub connect_timeout: Duration,
+    /// How long a connection answered with a refusal is read on after its
+    /// answer, before it is closed whatever its process still sends.
+    pub linger: Duration,
+    /// How many bytes it is read on for, at most.
+    pub linger_bytes: usize,
+    /// Connections read on after their answer, at once: one past it is
+    /// closed at once.
+    pub lingering: usize,
 }
 
 /// The limits every gateway applies.
@@ -163,6 +178,16 @@ pub struct EgressLimits {
 /// the host as an unmetered pipe. Beside them, bounds of this unit's own: 32
 /// connections waiting to be read, 30 seconds to send a request's head, and 30
 /// seconds to resolve or to connect.
+///
+/// And a refusal's lingering close, **Provisional**: five seconds, 256 KiB and
+/// 32 connections at once. A close with bytes unread resets the connection, and
+/// the forwarder's TCP client can lose the answer to it, so the gateway reads
+/// on until the process closes; five seconds is long enough for a client that
+/// has sent its request to read its answer and close, even on a loaded host,
+/// 256 KiB covers a request's body sent before its answer is read, and 32, the
+/// bound on connections waiting to be read, keeps what lingers to the same
+/// order. Past any of them the connection is closed as before: the answer may
+/// then be lost, and the gateway holds nothing.
 pub const LIMITS: EgressLimits = EgressLimits {
     concurrent: 32,
     per_minute: 120,
@@ -171,6 +196,9 @@ pub const LIMITS: EgressLimits = EgressLimits {
     pending: 32,
     head_deadline: Duration::from_secs(30),
     connect_timeout: Duration::from_secs(30),
+    linger: Duration::from_secs(5),
+    linger_bytes: 256 * 1024,
+    lingering: 32,
 };
 
 /// The most destinations, each with its reason, a process's refusals are
@@ -508,6 +536,7 @@ impl EgressHost {
             budget: Budget::new(self.limits.bytes_each_way),
             established: AtomicUsize::new(0),
             pending: AtomicUsize::new(0),
+            lingering: AtomicUsize::new(0),
             state: Mutex::new(State::default()),
         });
         let (stop, stopped) = tokio::sync::watch::channel(false);
@@ -735,6 +764,7 @@ struct Shared {
     budget: Budget,
     established: AtomicUsize,
     pending: AtomicUsize,
+    lingering: AtomicUsize,
     state: Mutex<State>,
 }
 
@@ -1009,11 +1039,40 @@ impl Shared {
         requested.is_some_and(|requested| self.destinations.iter().any(|d| d.covers(requested)))
     }
 
+    /// Answer a refusal for `reason`, naming `what`, and close lingering.
+    async fn answer(&self, stream: &mut UnixStream, reason: Reason, what: &str) {
+        let (status, phrase, text) = reason.status();
+        let text = if what.is_empty() {
+            text.trim_end_matches(", for").to_owned()
+        } else {
+            format!("{text} {what}")
+        };
+        self.close_answered(stream, &response(status, phrase, &text))
+            .await;
+    }
+
+    /// Write `answer` whole, shut the gateway's side, and close lingering: read
+    /// and drop what the process still sends until it closes, for
+    /// [`EgressLimits::linger`] and [`EgressLimits::linger_bytes`] at most, and
+    /// only while fewer than [`EgressLimits::lingering`] connections do, one
+    /// past it closed at once. A close with bytes unread resets the connection:
+    /// its other end, the forwarder, then fails its next write, and a TCP peer
+    /// is sent a reset that can discard the answer before it is read.
+    async fn close_answered(&self, stream: &mut UnixStream, answer: &[u8]) {
+        let _ = stream.write_all(answer).await;
+        let _ = stream.shutdown().await;
+        let Some(_lingering) = slot(&self.lingering, self.limits.lingering) else {
+            return;
+        };
+        let _ =
+            tokio::time::timeout(self.limits.linger, drain(stream, self.limits.linger_bytes)).await;
+    }
+
     /// Serve one connection from the sandbox.
     async fn serve(self: Arc<Self>, mut stream: UnixStream) {
         let Some(waiting) = slot(&self.pending, self.limits.pending) else {
             self.refuse("", 0, Reason::LimitReached, None);
-            answer(&mut stream, Reason::LimitReached, "").await;
+            self.answer(&mut stream, Reason::LimitReached, "").await;
             return;
         };
         let read = tokio::time::timeout(self.limits.head_deadline, read_head(&mut stream)).await;
@@ -1024,7 +1083,7 @@ impl Shared {
             Ok(Ok(None) | Err(HeadError::Io)) => return,
             Err(_) | Ok(Err(HeadError::TooLong)) => {
                 self.refuse("", 0, Reason::ProtocolRefused, None);
-                answer(&mut stream, Reason::ProtocolRefused, "").await;
+                self.answer(&mut stream, Reason::ProtocolRefused, "").await;
                 return;
             }
         };
@@ -1032,7 +1091,8 @@ impl Shared {
             Ok(request) => request,
             Err(why) => {
                 self.refuse("", 0, Reason::ProtocolRefused, None);
-                answer(&mut stream, Reason::ProtocolRefused, why.0).await;
+                self.answer(&mut stream, Reason::ProtocolRefused, why.0)
+                    .await;
                 return;
             }
         };
@@ -1049,7 +1109,7 @@ impl Shared {
                 || !termination.stand_ins.found_in(host.as_bytes()).is_empty())
         {
             self.refuse(&host, port, Reason::StandInElsewhere, None);
-            answer(
+            self.answer(
                 &mut stream,
                 Reason::StandInElsewhere,
                 &format!("{}:{port}", self.recorded_host(&host)),
@@ -1059,16 +1119,18 @@ impl Shared {
         }
         if !self.granted(requested.as_ref()) {
             self.refuse(&host, port, Reason::NotGranted, None);
-            answer(&mut stream, Reason::NotGranted, &format!("{host}:{port}")).await;
+            self.answer(&mut stream, Reason::NotGranted, &format!("{host}:{port}"))
+                .await;
             return;
         }
-        let Some(_established) = (!self.budget.exhausted())
+        let Some(established) = (!self.budget.exhausted())
             .then(|| slot(&self.established, self.limits.concurrent))
             .flatten()
             .filter(|_| self.admit())
         else {
             self.refuse(&host, port, Reason::LimitReached, None);
-            answer(&mut stream, Reason::LimitReached, &format!("{host}:{port}")).await;
+            self.answer(&mut stream, Reason::LimitReached, &format!("{host}:{port}"))
+                .await;
             return;
         };
         // The fault matrix's host killed while its gateway serves a
@@ -1086,7 +1148,11 @@ impl Shared {
                     Ok(Ok(addresses)) if !addresses.is_empty() => addresses,
                     _ => {
                         self.refuse(&host, port, Reason::NotResolved, None);
-                        answer(&mut stream, Reason::NotResolved, &format!("{host}:{port}")).await;
+                        // Its slot freed before it lingers, as for every
+                        // refusal before a server is reached.
+                        drop(established);
+                        self.answer(&mut stream, Reason::NotResolved, &format!("{host}:{port}"))
+                            .await;
                         return;
                     }
                 }
@@ -1100,7 +1166,8 @@ impl Shared {
             .find(|a| address::refused(*a).is_some())
         {
             self.refuse(&host, port, Reason::AddressRefused, Some(bad));
-            answer(
+            drop(established);
+            self.answer(
                 &mut stream,
                 Reason::AddressRefused,
                 &format!("{host}:{port}"),
@@ -1122,13 +1189,12 @@ impl Shared {
         }
         let Some(mut server) = server else {
             tracing::debug!(%host, port, "the egress gateway could not reach a granted destination");
-            let _ = stream
-                .write_all(&response(
-                    502,
-                    "Bad Gateway",
-                    "the server could not be reached",
-                ))
-                .await;
+            drop(established);
+            self.close_answered(
+                &mut stream,
+                &response(502, "Bad Gateway", "the server could not be reached"),
+            )
+            .await;
             return;
         };
         self.opened(&host, port);
@@ -1156,7 +1222,7 @@ impl Shared {
                 Ok(_) => {}
                 Err((terminate::Refused::NotVerified, mut stream)) => {
                     self.refuse(&host, port, Reason::ServerNotVerified, None);
-                    answer(
+                    self.answer(
                         &mut stream,
                         Reason::ServerNotVerified,
                         &format!("{host}:{port}"),
@@ -1164,13 +1230,15 @@ impl Shared {
                     .await;
                 }
                 Err((terminate::Refused::Unreachable, mut stream)) => {
-                    let _ = stream
-                        .write_all(&response(
+                    self.close_answered(
+                        &mut stream,
+                        &response(
                             502,
                             "Bad Gateway",
                             "the server could not be reached over TLS",
-                        ))
-                        .await;
+                        ),
+                    )
+                    .await;
                 }
             }
             self.closed(&host, port);
@@ -1198,7 +1266,7 @@ impl Shared {
                     let released = scrubber.feed(&leftover);
                     if scrubber.found() {
                         self.refuse(&host, port, Reason::StandInElsewhere, None);
-                        answer(
+                        self.answer(
                             &mut stream,
                             Reason::StandInElsewhere,
                             &format!("{host}:{port}"),
@@ -1413,15 +1481,22 @@ fn response(status: u16, phrase: &str, text: &str) -> Vec<u8> {
     .into_bytes()
 }
 
-async fn answer(stream: &mut UnixStream, reason: Reason, what: &str) {
-    let (status, phrase, text) = reason.status();
-    let text = if what.is_empty() {
-        text.trim_end_matches(", for").to_owned()
-    } else {
-        format!("{text} {what}")
-    };
-    let _ = stream.write_all(&response(status, phrase, &text)).await;
-    let _ = stream.shutdown().await;
+/// Read and drop what `stream` sends until it closes or fails, or `bytes`
+/// have been read, rounded up to the 8 KiB read that passes them: a
+/// lingering close's reading, the gateway's and the forwarder's, whose
+/// caller bounds its time.
+async fn drain<R>(stream: &mut R, bytes: usize)
+where
+    R: tokio::io::AsyncRead + Unpin,
+{
+    let mut chunk = [0u8; 8192];
+    let mut left = bytes;
+    while left > 0 {
+        match stream.read(&mut chunk).await {
+            Ok(0) | Err(_) => return,
+            Ok(read) => left = left.saturating_sub(read),
+        }
+    }
 }
 
 /// Take connections until told to stop, then end those still open.

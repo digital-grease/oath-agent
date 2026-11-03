@@ -68,13 +68,15 @@ const BEARER_CREDENTIAL: &str = "real-bearer-credential-Q7w2Kx9LmPz";
 const BASIC_CREDENTIAL: &str = "real-basic-password-Vb3Nq8Zr1Td";
 const HEADER_CREDENTIAL: &str = "real-header-key-Hy6Pt4Ws0Ue";
 const OTHER_CREDENTIAL: &str = "real-other-credential-Mc5Jd2Fg7Ri";
+const PLAIN_CREDENTIAL: &str = "real-plain-credential-Rk8Vn3Bx6Ya";
 
 /// Every credential, for the scans.
-const CREDENTIALS: [&str; 4] = [
+const CREDENTIALS: [&str; 5] = [
     BEARER_CREDENTIAL,
     BASIC_CREDENTIAL,
     HEADER_CREDENTIAL,
     OTHER_CREDENTIAL,
+    PLAIN_CREDENTIAL,
 ];
 
 /// The user a basic binding names.
@@ -85,6 +87,9 @@ const BEARER: &str = "bearer-token";
 const BASIC: &str = "basic-token";
 const HEADER: &str = "header-token";
 const OTHER: &str = "other-token";
+/// Recorded only by a test that needs a stand-in's destination whose
+/// server closes before TLS.
+const PLAIN: &str = "plain-token";
 
 /// The header a header binding names.
 const API_KEY_HEADER: &str = "X-Api-Key";
@@ -95,6 +100,7 @@ fn credential_of(binding: &str) -> Option<&'static str> {
         BASIC => Some(BASIC_CREDENTIAL),
         HEADER => Some(HEADER_CREDENTIAL),
         OTHER => Some(OTHER_CREDENTIAL),
+        PLAIN => Some(PLAIN_CREDENTIAL),
         _ => None,
     }
 }
@@ -390,6 +396,8 @@ struct Lab {
     tls: Arc<Log>,
     plain_port: u16,
     plain: Arc<Log>,
+    /// A server that closes each connection it takes, saying nothing.
+    closing_port: u16,
     pki_root: rustls::pki_types::CertificateDer<'static>,
     host: Arc<EgressHost>,
 }
@@ -428,6 +436,13 @@ impl Lab {
         .unwrap();
         let (tls_port, tls) = serve(Some(Arc::new(config)));
         let (plain_port, plain) = serve(None);
+        let closing = TcpListener::bind("127.0.0.1:0").unwrap();
+        let closing_port = closing.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for taken in closing.incoming() {
+                drop(taken);
+            }
+        });
         let public: IpAddr = PUBLIC.parse().unwrap();
         let mut resolver = ScriptedResolver::new();
         for name in [
@@ -447,6 +462,10 @@ impl Lab {
             .standing(
                 SocketAddr::new(public, plain_port),
                 SocketAddr::from(([127, 0, 0, 1], plain_port)),
+            )
+            .standing(
+                SocketAddr::new(public, closing_port),
+                SocketAddr::from(([127, 0, 0, 1], closing_port)),
             );
         let host = Arc::new(
             EgressHost::with_seam(
@@ -468,6 +487,7 @@ impl Lab {
             tls,
             plain_port,
             plain,
+            closing_port,
             pki_root: pki.root,
             host,
         };
@@ -903,6 +923,29 @@ for action in json.loads(sys.argv[1]):
                 data += chunk
             s.close()
             results.append({'ok': True, 'status': data.split(b' ')[1].decode() if data else 'closed'})
+        elif kind == 'unix':
+            # A request sent to the gateway's own socket, past the
+            # forwarder, then `fill` bytes more before the answer is read,
+            # and whether the gateway's close was a reset.
+            import socket
+            s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            s.settimeout(30)
+            s.connect(action['socket'])
+            s.sendall(expand(action['send']).encode() + b'a' * action.get('fill', 0))
+            s.shutdown(socket.SHUT_WR)
+            data = b''
+            reset = False
+            try:
+                while True:
+                    chunk = s.recv(4096)
+                    if not chunk:
+                        break
+                    data += chunk
+            except ConnectionResetError:
+                reset = True
+            s.close()
+            results.append({'ok': True, 'status': data.split(b' ')[1].decode() if data else 'closed',
+                            'reset': reset})
         elif kind == 'write_env':
             with open(action['path'], 'w') as f:
                 f.write(json.dumps(dict(os.environ)))
@@ -1421,6 +1464,61 @@ fn a_server_whose_certificate_fails_verification_is_refused() {
     assert_eq!(denied.len(), 1, "{denied:?}");
     assert_eq!(denied[0].reason, EgressDenialReason::ServerNotVerified);
     assert_eq!(denied[0].host, "mismatch.example.com");
+}
+
+// A refusal's lingering close: a connection the gateway would terminate and
+// cannot is answered, its server failing verification or closing before TLS,
+// and then read on until its client closes, so a client that sent on before it
+// read reads its answer and the gateway's close, never a reset. Spoken to on
+// the gateway's own socket, past the forwarder, whose own reading on would hide
+// the gateway's.
+#[test]
+fn a_terminated_connections_refusal_is_read_on_until_its_client_closes() {
+    let lab = Lab::new();
+    let closing = lab.closing_port;
+    lab.record(
+        PLAIN,
+        vec![format!("plain.example.com:{closing}")],
+        CredentialInjection::Bearer,
+    );
+    lab.allow(
+        "network.connect",
+        ResourceScope::Network {
+            destinations: vec![
+                format!("*.example.com:{}", lab.tls_port).parse().unwrap(),
+                format!("plain.example.com:{closing}").parse().unwrap(),
+            ],
+        },
+    );
+    lab.allow(
+        "secrets.use",
+        ResourceScope::Credential {
+            binding_id: lab.binding(PLAIN).id,
+        },
+    );
+    let socket = oath_execution::egress::SOCKET_TARGET;
+    let actions = serde_json::json!([
+        {
+            "kind": "unix", "socket": socket, "fill": 64 * 1024,
+            "send": format!("CONNECT mismatch.example.com:{} HTTP/1.1\r\n\r\n", lab.tls_port),
+        },
+        {
+            "kind": "unix", "socket": socket, "fill": 64 * 1024,
+            "send": format!("CONNECT plain.example.com:{closing} HTTP/1.1\r\n\r\n"),
+        },
+    ]);
+    let (outcome, results) = lab.probe(
+        &actions,
+        &[("BEARER_TOKEN", BEARER), ("PLAIN_TOKEN", PLAIN)],
+        &[],
+    );
+    assert!(outcome.succeeded(), "{results:?}");
+    for result in &results {
+        assert_eq!(result["status"], "502", "{results:?}");
+        assert_eq!(result["reset"], false, "{results:?}");
+    }
+    let denied = lab.denied();
+    assert_eq!(denied[0].reason, EgressDenialReason::ServerNotVerified);
 }
 
 // A process holding no stand-in has its connections tunnelled untouched and is

@@ -27,6 +27,16 @@
 //!    connection to [`super::SOCKET_TARGET`], until the sandbox ends: when
 //!    the command exits, bubblewrap's init exits and the kernel ends every
 //!    other process of the PID namespace.
+//!
+//! # Each connection
+//!
+//! Relayed each way on its own (`relay`): what the gateway sends reaches
+//! the client whatever became of the other way, so a gateway's answer is
+//! passed on though it no longer takes what the client sends; and once the
+//! gateway takes nothing more, what the client still sends is read and
+//! dropped, for a bounded time and number of bytes (`LINGER`), before the
+//! connection is closed, so the client's end is not reset before it reads
+//! the answer ("a refusal's lingering close").
 
 use std::ffi::OsString;
 use std::io::Write as _;
@@ -97,6 +107,24 @@ impl Forwarder {
 /// The most connections relayed at once: more than the gateway's own
 /// bound, which is the one that counts (**Provisional**).
 const MAX_RELAYS: usize = 256;
+
+/// How long, and for how many bytes, a client is read on once its gateway
+/// takes nothing more: the gateway's own bounds ([`super::LIMITS`]'s
+/// `linger` and `linger_bytes`, **Provisional** there and for the same
+/// reason), since the forwarder passes on the close the gateway made.
+const LINGER: Linger = Linger {
+    time: super::LIMITS.linger,
+    bytes: super::LIMITS.linger_bytes,
+};
+
+/// A lingering close's bounds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Linger {
+    /// How long the client is read on, at most.
+    time: std::time::Duration,
+    /// How many bytes, at most.
+    bytes: usize,
+}
 
 /// Run the forwarder's step named by the last of `arguments`, the whole
 /// argument vector it was started with, its program first. Returns the
@@ -187,10 +215,197 @@ fn serve() -> i32 {
             };
             tokio::spawn(async move {
                 let _permit = permit;
-                if let Ok(mut unix) = tokio::net::UnixStream::connect(super::SOCKET_TARGET).await {
-                    let _ = tokio::io::copy_bidirectional(&mut tcp, &mut unix).await;
+                if let Ok(unix) = tokio::net::UnixStream::connect(super::SOCKET_TARGET).await {
+                    relay(&mut tcp, unix, LINGER).await;
                 }
             });
         }
     })
+}
+
+/// Relay one connection, `client` the TCP one, `gateway` its connection to
+/// the gateway, until each way has ended.
+///
+/// Each way runs on its own, never ended by the other's failure: the
+/// gateway's way until the gateway closes or fails, then the client's side
+/// shut; the client's way until the client closes, its side to the gateway
+/// then shut, or until the gateway takes nothing more. In that last case
+/// the client is read on and what it sends dropped, for `linger` at most,
+/// once the gateway's way has ended, so a close of the client with bytes
+/// unread, which sends it a reset, does not discard an answer it has not
+/// read yet.
+async fn relay(
+    client: &mut tokio::net::TcpStream,
+    mut gateway: tokio::net::UnixStream,
+    linger: Linger,
+) {
+    use tokio::io::AsyncWriteExt as _;
+    let (mut from_client, mut to_client) = client.split();
+    let (mut from_gateway, mut to_gateway) = gateway.split();
+    let up = async {
+        let copied = tokio::io::copy(&mut from_client, &mut to_gateway).await;
+        let _ = to_gateway.shutdown().await;
+        // Ended by the client's close, or by the gateway taking nothing.
+        copied.is_ok()
+    };
+    let down = async {
+        let _ = tokio::io::copy(&mut from_gateway, &mut to_client).await;
+        let _ = to_client.shutdown().await;
+    };
+    let (client_closed, ()) = tokio::join!(up, down);
+    if !client_closed {
+        let _ =
+            tokio::time::timeout(linger.time, super::drain(&mut from_client, linger.bytes)).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{Read as _, Write as _};
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    use super::{Linger, relay};
+
+    /// What the stand-in gateway answers.
+    const ANSWER: &[u8] = b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n";
+
+    /// Relay one connection to a stand-in gateway that takes the first
+    /// 1,024 bytes it is sent and then nothing more, says so on the
+    /// channel `client` is given, and answers [`ANSWER`] a moment later, as
+    /// a gateway closing on bytes unread past its own bounds does; `client`
+    /// speaks to the forwarder over TCP.
+    fn relayed(linger: Linger, client: impl FnOnce(std::net::TcpStream, mpsc::Receiver<()>)) {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("gateway.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        let (stopped, told) = mpsc::channel();
+        let gateway = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut first = [0u8; 1024];
+            stream.read_exact(&mut first).unwrap();
+            stream.shutdown(std::net::Shutdown::Read).unwrap();
+            stopped.send(()).unwrap();
+            std::thread::sleep(Duration::from_millis(300));
+            let _ = stream.write_all(ANSWER);
+        });
+        let tcp = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let address = tcp.local_addr().unwrap();
+        let forwarder = std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            runtime.block_on(async move {
+                tcp.set_nonblocking(true).unwrap();
+                let tcp = tokio::net::TcpListener::from_std(tcp).unwrap();
+                let (mut client, _) = tcp.accept().await.unwrap();
+                let gateway = tokio::net::UnixStream::connect(&path).await.unwrap();
+                relay(&mut client, gateway, linger).await;
+            });
+        });
+        let stream = std::net::TcpStream::connect(address).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(20)))
+            .unwrap();
+        client(stream, told);
+        gateway.join().unwrap();
+        forwarder.join().unwrap();
+    }
+
+    /// Its head, then, once the gateway takes nothing more, more bytes.
+    fn send_past_the_gateway(stream: &mut std::net::TcpStream, told: &mpsc::Receiver<()>) {
+        stream.write_all(&[b'a'; 2048]).unwrap();
+        told.recv().unwrap();
+        stream.write_all(&[b'a'; 64 * 1024]).unwrap();
+    }
+
+    // The forwarder reads a client on for as long, and for as many bytes, as
+    // the gateway it passes on does.
+    #[test]
+    fn the_forwarders_lingering_bounds_are_the_gateways() {
+        let gateway = crate::egress::LIMITS;
+        assert_eq!(super::LINGER.time, gateway.linger);
+        assert_eq!(super::LINGER.bytes, gateway.linger_bytes);
+        assert!(gateway.linger > Duration::ZERO && gateway.linger_bytes > 0);
+    }
+
+    // The gateway's answer reaches the client though the gateway took nothing
+    // more of what the client sent, and its end, never a reset: its way to the
+    // gateway failing ends neither the other way nor, at once, the connection,
+    // whose bytes still unread are read on.
+    #[test]
+    fn the_gateways_answer_reaches_a_client_whose_bytes_it_no_longer_takes() {
+        let linger = Linger {
+            time: Duration::from_secs(10),
+            bytes: 1 << 20,
+        };
+        relayed(linger, |mut stream, told| {
+            send_past_the_gateway(&mut stream, &told);
+            // Its answer, ended while the forwarder still reads it on.
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut answer = Vec::new();
+            stream
+                .read_to_end(&mut answer)
+                .expect("the answer ended, not reset or left open");
+            assert_eq!(answer, ANSWER, "{}", String::from_utf8_lossy(&answer));
+            // Still read on, not closed with its bytes unread, which would
+            // have reset it and failed this write.
+            std::thread::sleep(Duration::from_millis(200));
+            stream.write_all(b"more").expect("read on, not reset");
+            stream.shutdown(std::net::Shutdown::Write).unwrap();
+        });
+    }
+
+    // The forwarder's reading on is bounded in bytes. A client that sends on
+    // without end is closed once the bound is read, its writes then failing,
+    // and its answer is still there to read.
+    #[test]
+    fn a_client_that_sends_on_is_closed_past_the_lingering_bytes() {
+        let linger = Linger {
+            time: Duration::from_secs(60),
+            bytes: 64 * 1024,
+        };
+        relayed(linger, |mut stream, told| {
+            send_past_the_gateway(&mut stream, &told);
+            let chunk = [b'a'; 64 * 1024];
+            let mut sent = 0usize;
+            while sent < 256 << 20 {
+                if stream.write_all(&chunk).is_err() {
+                    break;
+                }
+                sent += chunk.len();
+            }
+            assert!(sent < 64 << 20, "read on past its bound: {sent} bytes");
+            let mut answer = vec![0u8; ANSWER.len()];
+            stream.read_exact(&mut answer).unwrap();
+            assert_eq!(answer, ANSWER);
+        });
+    }
+
+    // The forwarder's reading on is bounded in time. A client that trickles
+    // bytes on, never reaching the bound in bytes, is closed once the time is
+    // up.
+    #[test]
+    fn a_client_that_trickles_on_is_closed_past_the_lingering_time() {
+        let linger = Linger {
+            time: Duration::from_millis(300),
+            bytes: 1 << 30,
+        };
+        relayed(linger, |mut stream, told| {
+            send_past_the_gateway(&mut stream, &told);
+            let until = std::time::Instant::now() + Duration::from_secs(10);
+            let mut closed = false;
+            while std::time::Instant::now() < until {
+                if stream.write_all(b"a").is_err() {
+                    closed = true;
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            assert!(closed, "read on past its time");
+        });
+    }
 }
