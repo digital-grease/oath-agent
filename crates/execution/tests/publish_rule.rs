@@ -164,3 +164,36 @@ fn a_processs_network_is_asked_at_the_profile_layer_and_a_value_at_the_compiled_
     assert_eq!(reveal[0].effect, PolicyEffect::RequireApproval);
     assert!(reveal[0].trusted);
 }
+
+// The host's built-in rule for a secret path's read, `REQUIRE_APPROVAL` for
+// `workspace.secret_path_read` at the profile layer, as a classified path's
+// write's is; and until the milestone's enforces the capability the broker
+// answers it unsupported, never allowed, whatever a policy file says.
+#[test]
+fn a_secret_paths_read_is_asked_at_the_profile_layer_and_unsupported_until_it_is_enforced() {
+    use oath_core::capability::BUILT_IN_SECRET_PATH_RULE;
+    let w = World::new();
+    let rules = built_in_rules(&"workspace.secret_path_read".parse().unwrap());
+    assert_eq!(rules.len(), 1);
+    assert_eq!(rules[0].id, BUILT_IN_SECRET_PATH_RULE);
+    assert_eq!(rules[0].source, PolicyLayer::Profile);
+    assert_eq!(rules[0].effect, PolicyEffect::RequireApproval);
+    assert!(rules[0].trusted);
+    assert_ne!(
+        BUILT_IN_SECRET_PATH_RULE,
+        oath_core::capability::BUILT_IN_PROTECTED_PATH_RULE
+    );
+    let mut request = w.request("workspace.secret_path_read");
+    request.resource_scope =
+        oath_core::capability::ResourceScope::workspace_path(w.workspace_id, ".env").unwrap();
+    w.rule(
+        "workspace.secret_path_read",
+        PolicyLayer::User,
+        PolicyEffect::Allow,
+        true,
+    );
+    assert_eq!(
+        w.broker(Vec::new()).authorize(&request),
+        AuthorizationDecision::Unsupported
+    );
+}

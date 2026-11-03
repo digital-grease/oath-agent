@@ -533,6 +533,16 @@ impl BubblewrapBackend {
                     };
                     push(&["--ro-bind".as_ref(), host.as_os_str(), target]);
                 }
+                // The design masks, recorded and placed by its third (a secret
+                // path and a redacted `.git/config`) and its fourth (a socket
+                // or a FIFO): until then a spec naming one is refused rather
+                // than launched with the path unmasked.
+                MountSource::SecretPath | MountSource::SecretRedacted => {
+                    return Err(unenforced("a secret path's mask"));
+                }
+                MountSource::ChannelMask => {
+                    return Err(unenforced("a socket's or a FIFO's mask"));
+                }
             }
             // A merged-`/usr` host's top-level links point into `/usr`, so
             // they follow it.
@@ -558,6 +568,12 @@ impl BubblewrapBackend {
 /// goes through its gateway, so a spec never says a sandbox was asked for
 /// something it could not have had.
 fn refuse_unenforced(spec: &SandboxSpec) -> Result<(), SandboxRefusal> {
+    // `landlock?`, recorded: its fourth probes the kernel, applies the
+    // restriction and names it, and until then a spec that names it, either
+    // way, says what was not done.
+    if spec.landlock.is_some() {
+        return Err(unenforced("Landlock's restriction on named sockets"));
+    }
     for reference in &spec.secrets {
         // A stand-in is useless but through its gateway, which only a
         // sandbox with network has.
@@ -1946,6 +1962,48 @@ mod tests {
         });
         let refusal = BubblewrapBackend::options(&secret, &bindings()).unwrap_err();
         assert_eq!(refusal.reason, SandboxDenialReason::BackendFailed);
+    }
+
+    #[test]
+    fn a_spec_naming_milestone_21s_masks_or_landlock_is_refused_until_they_are_enforced() {
+        // Invariant 7: the three new mount sources and `landlock?` are recorded
+        // in the milestone's and enforced by its third and fourth; a spec
+        // naming any of them before is refused RESTRICTION_UNAVAILABLE, so no
+        // process runs believed masked or restricted when it is not.
+        let base = derive_spec(WorkspaceAccess::ReadWrite, false, &bindings().layout);
+        BubblewrapBackend::options(&base, &bindings()).unwrap();
+        for source in [
+            MountSource::SecretPath,
+            MountSource::SecretRedacted,
+            MountSource::ChannelMask,
+        ] {
+            let mut masked = base.clone();
+            masked.mounts.push(oath_core::sandbox::SandboxMount {
+                target: "/workspace/.env".into(),
+                source,
+                host_path: None,
+                access: MountAccess::ReadOnly,
+            });
+            let refused = BubblewrapBackend::options(&masked, &bindings()).unwrap_err();
+            assert_eq!(
+                refused.reason,
+                SandboxDenialReason::RestrictionUnavailable,
+                "{source:?}"
+            );
+        }
+        for landlock in [
+            oath_core::sandbox::LandlockRestriction::Applied,
+            oath_core::sandbox::LandlockRestriction::Unavailable,
+        ] {
+            let mut restricted = base.clone();
+            restricted.landlock = Some(landlock);
+            let refused = BubblewrapBackend::options(&restricted, &bindings()).unwrap_err();
+            assert_eq!(
+                refused.reason,
+                SandboxDenialReason::RestrictionUnavailable,
+                "{landlock:?}"
+            );
+        }
     }
 
     /// A gateway spec whose process holds a stand-in, as the supervisor

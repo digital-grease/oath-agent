@@ -86,6 +86,22 @@ pub enum MountSource {
     /// The installed `oath` binary, always read-only, for the forwarder it
     /// starts inside the sandbox. Symbolic, like the Python runtime.
     HostBinary,
+    /// An empty read-only file bound over a secret path a process holds no
+    /// standing `workspace.secret_path_read` for, so it reads nothing there.
+    /// Its target names the path inside the sandbox; no host path and no
+    /// content is recorded.
+    SecretPath,
+    /// A copy of a `.git/config` that holds a credential with the
+    /// credential removed, which the host writes into the process's private
+    /// runtime directory and binds read-only over the original, so `git`
+    /// keeps the remote's address without its password. Symbolic: where the
+    /// copy is on the host is not recorded, nor what it holds.
+    SecretRedacted,
+    /// An empty read-only file bound over a Unix socket or a FIFO found in
+    /// a mounted workspace at launch, so a process can neither connect to
+    /// nor open a channel to a program outside its sandbox. Its target names
+    /// the path inside the sandbox; no host path is recorded.
+    ChannelMask,
     /// A host system path, such as `/usr`. The only source with a host path.
     HostSystem,
     /// A private, empty, writable filesystem that ends with the sandbox.
@@ -213,6 +229,22 @@ pub struct ResourceLimits {
     pub cpu_weight: Option<u64>,
 }
 
+/// Whether a sandbox's processes are refused a connection to a named Unix
+/// socket in the workspace's tree that appears after launch, by Landlock's
+/// restriction, or the running kernel cannot refuse it. Closed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum LandlockRestriction {
+    /// The restriction is applied over the workspace's tree for every
+    /// process, a socket the sandbox itself made allowed.
+    Applied,
+    /// The running kernel offers no such restriction: a socket a program
+    /// outside the sandbox makes in the folder after launch is reachable
+    /// until the process ends, the residual, and the host says so.
+    Unavailable,
+}
+
 /// What a secret reference puts in a process's environment. Closed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
@@ -285,6 +317,17 @@ pub struct SandboxSpec {
     /// reads back with its own digest.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub secrets: Vec<SecretReference>,
+    /// Whether the sandbox's processes are refused a connection to a named
+    /// socket that appears in the folder after launch, or the kernel cannot
+    /// refuse one.
+    ///
+    /// Absent from every spec recorded, and left out of the serialization when
+    /// absent, so such a spec reads back with its own digest. As built in the
+    /// milestone's no spec names it, and the backend refuses one that does as
+    /// `RESTRICTION_UNAVAILABLE` probes the kernel and applies it, so a spec
+    /// never says what was not done.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub landlock: Option<LandlockRestriction>,
 }
 
 impl SandboxSpec {
@@ -381,7 +424,9 @@ pub enum SandboxDenialReason {
 /// and a directory git would read as a repository without one, each at any
 /// depth, is protected unless a policy file says so (list is examples of what
 /// policy may guard). And one more, found only afterwards: a directory whose
-/// contents the walk cannot judge, set aside whole.
+/// contents the walk cannot judge, set aside whole. The design adds a fourth
+/// fixed kind, an editor's settings, and the secret class, a path protected
+/// from reading.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
@@ -396,8 +441,18 @@ pub enum ProtectedPathKind {
     /// and a nested one would be read as the policy of a session opened on
     /// its folder.
     PolicyConfiguration,
+    /// A `.vscode`, `.zed` or `.idea` directory at any depth, the three named,
+    /// and, as a judgment open to correction, a `*.code-workspace` file and a
+    /// `.devcontainer` directory: an editor's settings, which run on the host
+    /// when the person opens the folder. A fourth fixed kind, treated as a
+    /// classified path is. Recorded from the milestone's.
+    EditorConfiguration,
     /// A path a policy file's `protected_paths` names.
     Classified,
+    /// A path a secret glob names, read only with a person's answer
+    /// (`workspace.secret_path_read`), and never carried by a copy, a view
+    /// or a change set. Recorded from the milestone's.
+    Secret,
     /// A directory the host's user owns whose contents the walk afterwards
     /// cannot judge, so it is set aside whole: one a process made
     /// unreadable and whose owner's read and search could not be given
@@ -459,6 +514,7 @@ mod tests {
                 version: 1,
             }),
             secrets: Vec::new(),
+            landlock: None,
         }
     }
 
@@ -582,6 +638,45 @@ mod tests {
         assert_eq!(read.limits.memory_max_bytes, None);
         assert!(read.secrets.is_empty());
         assert_eq!(read.network, NetworkPolicy::Off);
+    }
+
+    #[test]
+    fn the_spec_digest_covers_landlock_and_milestone_21s_mount_sources_absent_before() {
+        // `landlock?` is absent from every spec recorded before, which keeps
+        // its bytes (the test above); named, it and each new mount source are
+        // part of the confinement, spelled spells them.
+        let base = completed();
+        let mut applied = completed();
+        applied.landlock = Some(LandlockRestriction::Applied);
+        let mut unavailable = completed();
+        unavailable.landlock = Some(LandlockRestriction::Unavailable);
+        let text = String::from_utf8(unavailable.canonical_bytes()).unwrap();
+        assert!(text.ends_with(r#""landlock":"UNAVAILABLE"}"#), "{text}");
+        assert!(
+            !String::from_utf8(base.canonical_bytes())
+                .unwrap()
+                .contains("landlock")
+        );
+        assert_ne!(base.canonical_bytes(), applied.canonical_bytes());
+        assert_ne!(applied.canonical_bytes(), unavailable.canonical_bytes());
+        for (source, spelled) in [
+            (MountSource::SecretPath, "SECRET_PATH"),
+            (MountSource::SecretRedacted, "SECRET_REDACTED"),
+            (MountSource::ChannelMask, "CHANNEL_MASK"),
+        ] {
+            let mut masked = completed();
+            masked.mounts.push(SandboxMount {
+                target: "/workspace/.env".into(),
+                source,
+                host_path: None,
+                access: MountAccess::ReadOnly,
+            });
+            assert_ne!(base.canonical_bytes(), masked.canonical_bytes());
+            let text = String::from_utf8(masked.canonical_bytes()).unwrap();
+            assert!(text.contains(&format!(r#""source":"{spelled}""#)), "{text}");
+            let read: SandboxSpec = serde_json::from_str(&text).unwrap();
+            assert_eq!(read, masked);
+        }
     }
 
     #[test]

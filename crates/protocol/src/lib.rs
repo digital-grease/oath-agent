@@ -48,6 +48,11 @@
 //! and decline one; the instruction files held back, and their acceptance; and
 //! [`prompt_command`], how a person writes an MCP prompt's command, read alike by
 //! the shell and the editor adapter.
+//!
+//! Added a pending approval's `arguments`, what the call it stalls sends
+//! ([`dto::ApprovalArguments`]), absent joins them; an answer's `cut_off` on its
+//! message's frame; and the acceptance of an integration's tools and a change of
+//! account withheld.
 
 #![forbid(unsafe_code)]
 

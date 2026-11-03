@@ -633,6 +633,16 @@ pub const BUILT_IN_PROTECTED_PATH_RULE: PolicyRuleId = PolicyRuleId::from_uuid(
     uuid::Uuid::from_u128(0x6f61_7468_0000_4000_8000_7072_6f74_0001),
 );
 
+/// The host's built-in rule that every read of a secret path is asked about:
+/// `REQUIRE_APPROVAL` for `workspace.secret_path_read` at the profile layer, as
+/// [`BUILT_IN_PROTECTED_PATH_RULE`] is for a protected path's write, so a
+/// person's standing answer for the path waives it and a policy file's `DENY`
+/// still denies. As built in the milestone's the capability is unsupported, so
+/// nothing reaches the rule until secret paths ask for it.
+pub const BUILT_IN_SECRET_PATH_RULE: PolicyRuleId = PolicyRuleId::from_uuid(uuid::Uuid::from_u128(
+    0x6f61_7468_0000_4000_8000_7370_6174_0001,
+));
+
 /// The host's built-in rule that a process's own `network.connect` and
 /// `secrets.use` are asked about: `REQUIRE_APPROVAL` at the profile layer, as
 /// [`BUILT_IN_PUBLISH_RULE`] is for publishing, so a person's standing answer
@@ -735,6 +745,7 @@ pub fn answer_offered_for(
 /// [`BUILT_IN_INTEGRATION_RULE`] for the two MCP capabilities,
 /// [`BUILT_IN_REMOTE_DELEGATION_RULE`] for `integration.a2a.delegate`,
 /// [`BUILT_IN_PROTECTED_PATH_RULE`] for `workspace.protected_path_write`,
+/// [`BUILT_IN_SECRET_PATH_RULE`] for `workspace.secret_path_read`,
 /// [`BUILT_IN_PROCESS_ELEVATION_RULE`] for `network.connect` and
 /// `secrets.use`, [`BUILT_IN_REVEAL_RULE`] for `secrets.reveal`, and nothing
 /// else.
@@ -743,6 +754,7 @@ pub fn built_in_rules(capability: &Capability) -> Vec<PolicyRule> {
     let (id, source) = match capability.to_string().as_str() {
         "workspace.publish" => (BUILT_IN_PUBLISH_RULE, PolicyLayer::Profile),
         "workspace.protected_path_write" => (BUILT_IN_PROTECTED_PATH_RULE, PolicyLayer::Profile),
+        "workspace.secret_path_read" => (BUILT_IN_SECRET_PATH_RULE, PolicyLayer::Profile),
         "integration.mcp.read" | "integration.mcp.write" => {
             (BUILT_IN_INTEGRATION_RULE, PolicyLayer::Profile)
         }

@@ -321,6 +321,8 @@ pub fn record_listing(
                 removed,
                 resources: resource_count,
                 prompts: prompt_count,
+                // A definition changed is 's to find, by its digest.
+                changed: Vec::new(),
             }),
         )
         .build(),

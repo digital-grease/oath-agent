@@ -202,6 +202,7 @@ fn list_catalog(
         h,
         StreamRef::extension(extension.id),
         DomainEvent::IntegrationCatalogUpdated(IntegrationCatalogUpdated {
+            changed: Vec::new(),
             prompts: 0,
             resources: 0,
             extension_id: extension.id,
@@ -1945,6 +1946,7 @@ fn list_at(
         h,
         StreamRef::extension(extension.id),
         DomainEvent::IntegrationCatalogUpdated(IntegrationCatalogUpdated {
+            changed: Vec::new(),
             extension_id: extension.id,
             identity: extension.identity.clone(),
             catalog_version: version,

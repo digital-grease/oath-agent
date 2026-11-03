@@ -653,6 +653,8 @@ pub fn derive_spec(
             .map(|(name, _)| (*name).to_owned())
             .collect(),
         syscall_filter: Some(SYSCALL_FILTER),
+        // Probes the kernel and names it; until then no spec does.
+        landlock: None,
     }
 }
 

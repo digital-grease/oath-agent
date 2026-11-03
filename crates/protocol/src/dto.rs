@@ -1074,6 +1074,54 @@ pub struct PendingApproval {
     /// answered once, for its task, or denied. Absent for every other request.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub taint: Option<TaskTaintSummary>,
+    /// What the call it stalls sends: the arguments its
+    /// `tool.call.requested` recorded, joined by its operation, so a person
+    /// answers what will actually be sent and not a tool's name alone. Absent
+    /// for a request that stalls no operation, and, as built in the
+    /// milestone's, for every request: joins them where a snapshot or a frame
+    /// is projected.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub arguments: Option<ApprovalArguments>,
+}
+
+/// A call's arguments as a question shows them: the text when the call
+/// recorded them inline, and otherwise the artifact they are in with its
+/// bounded preview, as `tool.call.requested`'s frame carries them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(untagged)]
+pub enum ApprovalArguments {
+    /// Recorded inline.
+    Inline {
+        /// The arguments, as the call recorded them.
+        text: String,
+    },
+    /// Recorded as an artifact.
+    Stored {
+        /// The artifact they are in.
+        artifact_id: ArtifactId,
+        /// Its bounded preview.
+        preview: String,
+    },
+}
+
+impl ApprovalArguments {
+    /// The arguments `reference` holds, as a client is shown them.
+    #[must_use]
+    pub fn from_content(reference: &oath_core::event::ContentRef) -> Self {
+        match reference {
+            oath_core::event::ContentRef::Inline { text, .. } => {
+                Self::Inline { text: text.clone() }
+            }
+            oath_core::event::ContentRef::Artifact {
+                artifact_id,
+                digest_text,
+                ..
+            } => Self::Stored {
+                artifact_id: *artifact_id,
+                preview: digest_text.clone(),
+            },
+        }
+    }
 }
 
 /// The extension a question was raised for, as a person is shown it: its
@@ -1137,6 +1185,7 @@ impl PendingApproval {
             expires_at: request.expires_at,
             extension: shown,
             taint: None,
+            arguments: None,
         }
     }
 
@@ -1153,6 +1202,22 @@ impl PendingApproval {
         self.taint = taint
             .filter(|taint| request.taint == Some(taint.kind) && taint.task_id == request.task_id)
             .map(|taint| TaskTaintSummary::from_domain(taint, integration));
+        self
+    }
+
+    /// The same question, naming what its call sends: `requested`, the
+    /// `tool.call.requested` of the operation the request stalls. A request
+    /// that stalls no operation, or a record of another operation, names
+    /// none.
+    #[must_use]
+    pub fn with_arguments(
+        mut self,
+        request: &ApprovalRequest,
+        requested: Option<&oath_core::event::ToolCallRequested>,
+    ) -> Self {
+        self.arguments = requested
+            .filter(|requested| request.operation_id == Some(requested.operation_id))
+            .map(|requested| ApprovalArguments::from_content(&requested.arguments));
         self
     }
 
@@ -1983,6 +2048,79 @@ mod tests {
             resolved_via: None,
             taint: None,
         }
+    }
+
+    // A question names what its call sends, joined by its operation, the text
+    // when inline and the artifact with its preview otherwise; a record of
+    // another operation, or a question stalling none, names nothing; and a
+    // question with no arguments is written as before, without the field, and
+    // read back from bytes written before.
+    #[test]
+    fn a_question_names_what_its_call_sends_and_only_its_own_operations() {
+        let operation = oath_core::ids::OperationId::generate();
+        let mut asked = request(ResourceScope::Nothing, None);
+        asked.operation_id = Some(operation);
+        let requested = |operation_id, arguments| oath_core::event::ToolCallRequested {
+            operation_id,
+            tool_name: "exec".into(),
+            arguments,
+        };
+        let inline = requested(
+            operation,
+            oath_core::event::ContentRef::inline(r#"{"command":"rm -rf build"}"#).unwrap(),
+        );
+        let shown = PendingApproval::from_domain(&asked).with_arguments(&asked, Some(&inline));
+        assert_eq!(
+            shown.arguments,
+            Some(ApprovalArguments::Inline {
+                text: r#"{"command":"rm -rf build"}"#.into()
+            })
+        );
+        let wire = serde_json::to_value(&shown).unwrap();
+        assert_eq!(
+            wire["arguments"],
+            serde_json::json!({ "text": r#"{"command":"rm -rf build"}"# })
+        );
+        assert_eq!(
+            serde_json::from_value::<PendingApproval>(wire).unwrap(),
+            shown
+        );
+
+        let artifact = ArtifactId::generate();
+        let stored = requested(
+            operation,
+            oath_core::event::ContentRef::artifact(artifact, "an issue's body, 40 KiB").unwrap(),
+        );
+        let shown = PendingApproval::from_domain(&asked).with_arguments(&asked, Some(&stored));
+        let wire = serde_json::to_value(&shown).unwrap();
+        assert_eq!(
+            wire["arguments"],
+            serde_json::json!({ "artifact_id": artifact, "preview": "an issue's body, 40 KiB" })
+        );
+        assert_eq!(
+            serde_json::from_value::<PendingApproval>(wire).unwrap(),
+            shown
+        );
+
+        let another = requested(
+            oath_core::ids::OperationId::generate(),
+            oath_core::event::ContentRef::inline("{}").unwrap(),
+        );
+        assert_eq!(
+            PendingApproval::from_domain(&asked)
+                .with_arguments(&asked, Some(&another))
+                .arguments,
+            None
+        );
+        let none = request(ResourceScope::Nothing, None);
+        let plain = PendingApproval::from_domain(&none).with_arguments(&none, Some(&inline));
+        assert_eq!(plain.arguments, None);
+        let older = serde_json::to_value(&plain).unwrap();
+        assert!(older.get("arguments").is_none(), "{older}");
+        assert_eq!(
+            serde_json::from_value::<PendingApproval>(older).unwrap(),
+            plain
+        );
     }
 
     // A question over scopes names what it would approve, the destinations, the

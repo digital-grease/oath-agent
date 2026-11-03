@@ -240,13 +240,21 @@ impl UpcasterRegistry {
     ///
     /// Returns [`EventDecodeError::MalformedPayload`] if the payload cannot be
     /// serialized, which would indicate a broken `Serialize` implementation.
+    ///
+    /// Written to bytes and read back, rather than serialized into a
+    /// [`Value`] directly: the same JSON, but the derived serializer of an
+    /// enum of this many variants into a `Value` takes a stack frame of
+    /// some 78 KiB in a debug build, which the writer's does not, and an
+    /// event is committed from deep within a turn's polled future
+    /// ('s note).
     pub fn encode(event: &DomainEvent) -> Result<Value, EventDecodeError> {
-        let tagged =
-            serde_json::to_value(event).map_err(|e| EventDecodeError::MalformedPayload {
-                event_type: event.event_type(),
-                message: e.to_string(),
-            })?;
-        Ok(tagged.get("data").cloned().unwrap_or(Value::Null))
+        let malformed = |e: serde_json::Error| EventDecodeError::MalformedPayload {
+            event_type: event.event_type(),
+            message: e.to_string(),
+        };
+        let bytes = serde_json::to_vec(event).map_err(malformed)?;
+        let mut tagged: Value = serde_json::from_slice(&bytes).map_err(malformed)?;
+        Ok(tagged.get_mut("data").map_or(Value::Null, Value::take))
     }
 }
 

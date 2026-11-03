@@ -4429,6 +4429,48 @@ fn a_read_only_file_system_stops_the_host_honestly() {
 
 // ── The list of points ──────────────────────────────────────────────────────
 
+// The action `call` runs a function a test armed at a point, in the test's own
+// process, with the subject the point names, each time any thread reaches it
+// and before the point does anything else, until its guard is dropped; a point
+// no test armed, or another point, runs nothing. The variable cannot set it,
+// and a name that is no point cannot be armed. Other tests of this binary may
+// reach the same point beside this one under `cargo test`, so the function
+// counts only its own subject.
+#[test]
+fn a_call_runs_the_tests_function_at_its_point_with_its_subject_until_disarmed() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    const MINE: &str = "fault-matrix-call-subject";
+    let reached = Arc::new(AtomicUsize::new(0));
+    let seen = Arc::clone(&reached);
+    let guard = oath_core::failpoint::call_at("turn.paused", move |subject| {
+        if subject == MINE {
+            seen.fetch_add(1, Ordering::SeqCst);
+        }
+    });
+    let reach = |subject: &str| {
+        oath_core::failpoint!("turn.paused", at = subject);
+    };
+    reach(MINE);
+    reach("another test's");
+    std::thread::scope(|scope| {
+        scope.spawn(|| reach(MINE));
+    });
+    oath_core::failpoint!("session.archived", at = MINE);
+    assert_eq!(
+        reached.load(Ordering::SeqCst),
+        2,
+        "each reach of its point, from any thread"
+    );
+    drop(guard);
+    reach(MINE);
+    assert_eq!(reached.load(Ordering::SeqCst), 2, "disarmed with its guard");
+    assert_eq!(oath_core::failpoint::parse("turn.paused=call"), None);
+    let unknown = std::panic::catch_unwind(|| {
+        drop(oath_core::failpoint::call_at("no.such_point", |_| {}));
+    });
+    assert!(unknown.is_err(), "a name that is no point is refused");
+}
+
 /// Every name a `failpoint!` in `dir`'s Rust sources gives, the macro's own
 /// definition aside.
 fn points_in(dir: &std::path::Path, found: &mut std::collections::BTreeSet<String>) {

@@ -628,6 +628,13 @@ pub const WITHHELD: &[&str] = &[
     // artifacts nothing references, on the `SYSTEM` stream: it describes the
     // host, as recovery's events do, and names no session's record.
     "artifact.collected",
+    // ── Security and correctness hardening, ──────────────────── A person's
+    // acceptance of an integration's held-back tools, and a sign-in as another
+    // account withdrawing the answers and grants given for it, each on the
+    // integration's stream as `integration.signed_in` is: withheld for the same
+    // reasons, the person told by the command or the turn that caused them.
+    "integration.tools.accepted",
+    "integration.account_changed",
 ];
 
 /// The wire name for a durable event, or `None` if it has none.

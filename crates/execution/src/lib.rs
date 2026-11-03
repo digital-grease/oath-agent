@@ -35,7 +35,9 @@
 //! * [`sandbox`] — the second enforcement plane: a spec derived from the grants held, and [`BubblewrapBackend`], which enforces
 //!   it or refuses to launch; every sandbox is launched through a fixed trampoline into a cgroup of its own, in a subtree
 //!   delegated to the host, with the spec's memory, task and CPU limits, and under the syscall filter its spec names, held in a
-//!   sealed memfd, and a dead host's sandboxes are ended at the next start ([`sandbox::orphans`]);
+//!   sealed memfd, and a dead host's sandboxes are ended at the next start ([`sandbox::orphans`]); a spec naming a secret
+//!   path's or a channel's mask, or Landlock's restriction, is refused place them, and a Python execution's result carries its
+//!   failed calls and dropped late output, empty until its eleventh;
 //! * [`protected`] and [`reserved`]: the walks that bind a workspace's protected paths read-only and quarantine one a process
 //!   made, and the directories no sandbox's root may hold;
 //! * [`setting`] — policy settings, questions only policy answers, evaluated under the same merge and trust rule as capability

@@ -241,9 +241,17 @@ pub fn body(event: &DomainEvent) -> Option<Value> {
             "status": crate::dto::TaskState::from(updated.status),
             "changed": updated.changed.iter().copied().map(crate::dto::TaskField::from).collect::<Vec<_>>(),
         })),
-        DomainEvent::AssistantMessageCompleted(completed) => Some(json!({
-            "content": content(&completed.content),
-        })),
+        // The message, and that it was cut off at the output limit when it
+        // was, so every client shows it as cut off; absent when it was not.
+        DomainEvent::AssistantMessageCompleted(completed) => {
+            let mut body = json!({
+                "content": content(&completed.content),
+            });
+            if completed.cut_off {
+                body["cut_off"] = json!(true);
+            }
+            Some(body)
+        }
         DomainEvent::TurnCompleted(completed) => Some(json!({
             "turn_id": completed.turn_id,
             // Both axes, because them as two: the lifecycle state the turn

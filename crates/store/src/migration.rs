@@ -290,6 +290,15 @@ pub const MIGRATIONS: &[Migration] = &[
         sql: include_str!("migrations/0040_owners_review.sql"),
         rebuilds_tables: false,
     },
+    // Security and correctness hardening's records: an MCP tool's definition
+    // digest and the one accepted, and an instruction file's content as read
+    // and as accepted.
+    Migration {
+        version: 41,
+        name: "hardening",
+        sql: include_str!("migrations/0041_hardening.sql"),
+        rebuilds_tables: false,
+    },
 ];
 
 /// Every migration of the evaluation store, `eval.db`, in ascending version
@@ -2143,6 +2152,175 @@ mod tests {
             )
             .unwrap();
         assert_eq!(indexed, 1);
+        let broken: i64 = connection
+            .query_row("SELECT COUNT(*) FROM pragma_foreign_key_check", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(broken, 0);
+    }
+
+    #[test]
+    fn migration_0041_adds_a_tools_digests_and_a_files_content_null_and_keeps_every_row() {
+        // An MCP tool gains its definition's digest and the digest accepted,
+        // and an instruction file its content as read and as accepted, each
+        // `NULL` on every row found, which a first listing after the upgrade
+        // reads as a first listing; every other column of every row is kept; a
+        // digest is never empty, and a file's content names an artifact that
+        // exists.
+        let connection = connection();
+        connection
+            .execute_batch(
+                "CREATE TABLE schema_migrations (
+                     version    INTEGER PRIMARY KEY,
+                     name       TEXT    NOT NULL,
+                     checksum   TEXT    NOT NULL,
+                     applied_at TEXT    NOT NULL
+                 ) STRICT;",
+            )
+            .unwrap();
+        let apply = |below: i64, from: i64| {
+            for migration in MIGRATIONS
+                .iter()
+                .filter(|m| m.version >= from && m.version < below)
+            {
+                if migration.rebuilds_tables {
+                    connection
+                        .pragma_update(None, "foreign_keys", "OFF")
+                        .unwrap();
+                }
+                apply_one(&connection, migration, &checksum(migration.sql)).unwrap();
+                if migration.rebuilds_tables {
+                    connection
+                        .pragma_update(None, "foreign_keys", "ON")
+                        .unwrap();
+                }
+            }
+        };
+        apply(41, 0);
+        connection
+            .execute_batch(
+                r#"INSERT INTO extensions (id, class, publisher, name, version, digest, source,
+                       location, status, created_at, updated_at)
+                   VALUES ('ext_mcp', 'EXTERNAL_INTEGRATION', 'acme', 'github', '1', 'blake3:11',
+                           'USER', '/u/github', 'AVAILABLE', '2026-01-01T00:00:00Z',
+                           '2026-01-01T00:00:00Z');
+                   INSERT INTO integrations (extension_id, name, protocol, config)
+                   VALUES ('ext_mcp', 'github', 'MCP', '{}');
+                   INSERT INTO integration_tools (extension_id, remote_name, local_name,
+                       description, input_schema, classification, catalog_version, available)
+                   VALUES ('ext_mcp', 'create_issue', 'mcp.github.create_issue', 'Create one.',
+                           '{"type":"object"}', 'WRITE', 1, 1);
+                   INSERT INTO artifacts (id, kind, mime_type, size, digest, compression,
+                                          sensitivity, storage_backend, storage_key,
+                                          retention_class, created_at)
+                   VALUES ('artifact_1', 'BLOB', 'text/plain', 2, 'blake3:22', 'none',
+                           'NORMAL', 'local', 'k', 'DURABLE', '2026-01-01T00:00:00Z');
+                   INSERT INTO workspaces (id, backend, host_path, mode, status, created_at)
+                   VALUES ('root_1', 'HOST_DIRECTORY', '/home/user/p', 'LIVE_RW', 'READY',
+                           '2026-01-01T00:00:00Z');
+                   INSERT INTO instruction_files (workspace_id, path, digest, accepted,
+                       accepted_by, accepted_at, read_at)
+                   VALUES ('root_1', 'AGENTS.md', 'blake3:33', 1, NULL, '2026-01-01T00:00:02Z',
+                           '2026-01-01T00:00:01Z');"#,
+            )
+            .unwrap();
+        let rows = |connection: &Connection, table: &str, columns: &str| -> Vec<Vec<String>> {
+            let mut statement = connection
+                .prepare(&format!("SELECT {columns} FROM {table}"))
+                .unwrap();
+            let count = statement.column_count();
+            statement
+                .query_map([], |row| {
+                    (0..count)
+                        .map(|i| {
+                            row.get::<_, rusqlite::types::Value>(i)
+                                .map(|value| format!("{value:?}"))
+                        })
+                        .collect::<Result<Vec<_>, _>>()
+                })
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap()
+        };
+        let tools_before = rows(&connection, "integration_tools", "*");
+        let files_before = rows(&connection, "instruction_files", "*");
+        apply(42, 41);
+
+        let tool_columns = "extension_id, remote_name, local_name, description, input_schema, \
+                            annotations, classification, catalog_version, available";
+        let file_columns =
+            "workspace_id, path, digest, accepted, accepted_by, accepted_at, read_at";
+        assert_eq!(
+            rows(&connection, "integration_tools", tool_columns),
+            tools_before,
+            "every other column of every tool kept"
+        );
+        assert_eq!(
+            rows(&connection, "instruction_files", file_columns),
+            files_before,
+            "every other column of every file kept"
+        );
+        let nulls: (Option<String>, Option<String>) = connection
+            .query_row(
+                "SELECT definition_digest, accepted_digest FROM integration_tools",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(nulls, (None, None), "a tool found is read as never listed");
+        let nulls: (Option<String>, Option<String>) = connection
+            .query_row(
+                "SELECT read_artifact_id, accepted_artifact_id FROM instruction_files",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(nulls, (None, None), "nothing of a file was kept before");
+
+        // A digest is never empty.
+        for column in ["definition_digest", "accepted_digest"] {
+            assert!(
+                connection
+                    .execute(&format!("UPDATE integration_tools SET {column} = ''"), [])
+                    .is_err(),
+                "{column}"
+            );
+            connection
+                .execute(
+                    &format!("UPDATE integration_tools SET {column} = 'blake3:44'"),
+                    [],
+                )
+                .unwrap();
+        }
+        // A file's content names an artifact that exists, and is declared a
+        // reference to `artifacts`, which the reference walk reads.
+        for column in ["read_artifact_id", "accepted_artifact_id"] {
+            assert!(
+                connection
+                    .execute(
+                        &format!("UPDATE instruction_files SET {column} = 'artifact_none'"),
+                        [],
+                    )
+                    .is_err(),
+                "{column}"
+            );
+            connection
+                .execute(
+                    &format!("UPDATE instruction_files SET {column} = 'artifact_1'"),
+                    [],
+                )
+                .unwrap();
+            let keyed: i64 = connection
+                .query_row(
+                    "SELECT COUNT(*) FROM pragma_foreign_key_list('instruction_files')
+                     WHERE \"table\" = 'artifacts' AND \"from\" = ?1",
+                    [column],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(keyed, 1, "{column}");
+        }
         let broken: i64 = connection
             .query_row("SELECT COUNT(*) FROM pragma_foreign_key_check", [], |row| {
                 row.get(0)

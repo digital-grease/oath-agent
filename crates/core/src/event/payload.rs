@@ -707,6 +707,13 @@ pub struct IntegrationCatalogUpdated {
     /// How many prompts it listed. Additive, as `resources` is.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub prompts: u32,
+    /// The tools, by remote name, whose definition, their description or
+    /// input schema as the server sent them, changed since the listing
+    /// before, beside the counts of those `added` and `removed`. Additive:
+    /// empty, and absent, for a listing that changed none, and for every
+    /// listing until the milestone's compares definitions by their digests.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub changed: Vec<String>,
 }
 
 /// A remote agent's card was read and differs from the one recorded before
@@ -1470,6 +1477,12 @@ pub struct TaskStateUpdated {
 pub struct AssistantMessageCompleted {
     /// The message.
     pub content: ContentRef,
+    /// Whether the provider cut the answer off at its output limit, so its
+    /// text is kept as said and marked, and none of its tool calls ran.
+    /// Additive and absent when false, as it is on every message written and on
+    /// every message until the milestone's reads the finish.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cut_off: bool,
 }
 
 /// A continuation cycle ended.
@@ -3189,6 +3202,58 @@ pub struct ArtifactCollected {
     pub cutoff: Timestamp,
 }
 
+/// One tool of an integration a person accepted at a definition's digest.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct AcceptedTool {
+    /// The tool, by its remote name.
+    pub tool: String,
+    /// The digest of the definition accepted: BLAKE3 over its remote name,
+    /// its description and its input schema as the server sent them.
+    pub digest: ContentDigest,
+}
+
+/// A person accepted tools of an MCP integration that were held back,
+/// changed or listed after the integration's tools were first accepted, at
+/// the digests of the definitions they were shown.
+///
+/// On the integration's extension's stream, attributed to the person.
+/// Withheld from clients, as signing in is: the person who accepted is told by
+/// the command that did it. Payload only until the milestone's, which accepts.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct IntegrationToolsAccepted {
+    /// The integration.
+    pub extension_id: crate::ids::ExtensionId,
+    /// Each tool accepted, with the digest it was accepted at.
+    pub tools: Vec<AcceptedTool>,
+    /// Who accepted.
+    pub accepted_by: PrincipalId,
+}
+
+/// A person signed in to a remote MCP server as another account than its
+/// last sign-in recorded, or where either names none, and every answer and
+/// grant a person gave for it was withdrawn.
+///
+/// On the integration's extension's stream, attributed to the person,
+/// caused by the `integration.signed_in` it is committed with, which names
+/// who signed in, and causing each `policy.rule.revoked` and
+/// `capability.grant.revoked` committed with it. Names how many it
+/// withdrew, never an account. Withheld from clients, as signing in is. Payload
+/// only until the milestone's, which compares accounts.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct IntegrationAccountChanged {
+    /// The integration.
+    pub extension_id: crate::ids::ExtensionId,
+    /// How many standing answers, user-layer rules a person's answer made
+    /// for it, were revoked.
+    pub rules_revoked: u32,
+    /// How many active grants scoped to it, a task's or a session's, were
+    /// revoked.
+    pub grants_revoked: u32,
+}
+
 /// A name as a kernel listing keeps it: at most
 /// [`KernelSnapshotCreated::NAME_CHARS`] characters.
 fn listed_name(name: &str) -> String {
@@ -3448,6 +3513,12 @@ pub enum DomainEvent {
     /// See [`ArtifactCollected`].
     #[serde(rename = "artifact.collected")]
     ArtifactCollected(ArtifactCollected),
+    /// See [`IntegrationToolsAccepted`].
+    #[serde(rename = "integration.tools.accepted")]
+    IntegrationToolsAccepted(IntegrationToolsAccepted),
+    /// See [`IntegrationAccountChanged`].
+    #[serde(rename = "integration.account_changed")]
+    IntegrationAccountChanged(IntegrationAccountChanged),
     /// See [`MemoryProposalCreated`].
     #[serde(rename = "memory.proposal.created")]
     MemoryProposalCreated(MemoryProposalCreated),
@@ -3779,6 +3850,8 @@ impl DomainEvent {
             Self::IntegrationSignInRequested(_) => "integration.sign_in.requested",
             Self::IntegrationSignInDeclined(_) => "integration.sign_in.declined",
             Self::ArtifactCollected(_) => "artifact.collected",
+            Self::IntegrationToolsAccepted(_) => "integration.tools.accepted",
+            Self::IntegrationAccountChanged(_) => "integration.account_changed",
             Self::MemoryProposalCreated(_) => "memory.proposal.created",
             Self::MemoryProposalRefused(_) => "memory.proposal.refused",
             Self::MemoryCurated(_) => "memory.curated",
@@ -4048,6 +4121,7 @@ mod tests {
             }),
             DomainEvent::AssistantMessageCompleted(AssistantMessageCompleted {
                 content: ContentRef::inline("done").unwrap(),
+                cut_off: true,
             }),
             DomainEvent::TurnCompleted(TurnCompleted {
                 turn_id: TurnId::generate(),
@@ -4568,6 +4642,7 @@ mod tests {
                 listed: 100,
                 added: 3,
                 removed: 1,
+                changed: vec!["create_issue".into()],
             }),
             DomainEvent::IntegrationCardRecorded(IntegrationCardRecorded {
                 extension_id: crate::ids::ExtensionId::generate(),
@@ -4887,6 +4962,19 @@ mod tests {
                 bytes: 4_096,
                 cutoff: Timestamp::UNIX_EPOCH,
             }),
+            DomainEvent::IntegrationToolsAccepted(IntegrationToolsAccepted {
+                extension_id: crate::ids::ExtensionId::generate(),
+                tools: vec![AcceptedTool {
+                    tool: "create_issue".into(),
+                    digest: digest(),
+                }],
+                accepted_by: crate::principal::LOCAL_USER,
+            }),
+            DomainEvent::IntegrationAccountChanged(IntegrationAccountChanged {
+                extension_id: crate::ids::ExtensionId::generate(),
+                rules_revoked: 2,
+                grants_revoked: 1,
+            }),
             DomainEvent::ProtectedPathAttempt(
                 ProtectedPathAttempt::new(
                     ProcessId::generate(),
@@ -5154,11 +5242,64 @@ mod tests {
                 DomainEvent::IntegrationSignInRequested(_) => 142,
                 DomainEvent::IntegrationSignInDeclined(_) => 143,
                 DomainEvent::ArtifactCollected(_) => 144,
+                DomainEvent::IntegrationToolsAccepted(_) => 145,
+                DomainEvent::IntegrationAccountChanged(_) => 146,
             }
         }
         let listed: std::collections::BTreeSet<usize> =
             all_variants().iter().map(ordinal).collect();
-        assert_eq!(listed.len(), 145);
+        assert_eq!(listed.len(), 147);
+    }
+
+    // A message that was not cut off and a listing that changed no definition,
+    // as every one written is, carry neither new field and read back with their
+    // own bytes; one that was cut off, or that changed a tool, names it; no
+    // schema version moves.
+    #[test]
+    fn a_message_not_cut_off_and_a_listing_that_changed_nothing_keep_their_bytes() {
+        let message = AssistantMessageCompleted {
+            content: ContentRef::inline("done").unwrap(),
+            cut_off: false,
+        };
+        let older = serde_json::to_string(&message).unwrap();
+        assert!(!older.contains("cut_off"), "{older}");
+        let read: AssistantMessageCompleted = serde_json::from_str(&older).unwrap();
+        assert_eq!(read, message);
+        assert_eq!(serde_json::to_string(&read).unwrap(), older);
+        let cut = AssistantMessageCompleted {
+            cut_off: true,
+            ..message
+        };
+        assert_eq!(serde_json::to_value(&cut).unwrap()["cut_off"], true);
+        assert_eq!(
+            DomainEvent::AssistantMessageCompleted(cut).schema_version(),
+            SchemaVersion::V1
+        );
+
+        let listing = IntegrationCatalogUpdated {
+            extension_id: crate::ids::ExtensionId::generate(),
+            identity: identity(),
+            catalog_version: 3,
+            listed: 4,
+            added: 1,
+            removed: 0,
+            resources: 0,
+            prompts: 0,
+            changed: Vec::new(),
+        };
+        let older = serde_json::to_string(&listing).unwrap();
+        assert!(!older.contains("changed"), "{older}");
+        let read: IntegrationCatalogUpdated = serde_json::from_str(&older).unwrap();
+        assert_eq!(read, listing);
+        assert_eq!(serde_json::to_string(&read).unwrap(), older);
+        let changed = IntegrationCatalogUpdated {
+            changed: vec!["create_issue".into()],
+            ..listing
+        };
+        assert_eq!(
+            serde_json::to_value(&changed).unwrap()["changed"],
+            serde_json::json!(["create_issue"])
+        );
     }
 
     // A patch's mark written no target and reads back with its own bytes; one
@@ -5333,8 +5474,9 @@ mod tests {
         // discard and display rows; protected path, two egress rows and a
         // secret's reveal; kernel environment; sign-in and sign-out, a task's
         // taint and an instruction file's acceptance, 's instruction file read
-        // changed; held sign-in, its decline and the collection.
-        assert_eq!(all_variants().len(), 145);
+        // changed; held sign-in, its decline and the collection; tools accepted
+        // and an account changed.
+        assert_eq!(all_variants().len(), 147);
     }
 
     #[test]
@@ -5479,12 +5621,14 @@ mod tests {
                 "inference.route.lease.ended",
                 "inference.route.lease.started",
                 "inference.route.selected",
+                "integration.account_changed",
                 "integration.card.recorded",
                 "integration.catalog.updated",
                 "integration.sign_in.declined",
                 "integration.sign_in.requested",
                 "integration.signed_in",
                 "integration.signed_out",
+                "integration.tools.accepted",
                 "kernel.display.produced",
                 "kernel.ended",
                 "kernel.environment.recorded",

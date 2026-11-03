@@ -144,6 +144,10 @@ pub const KEYED: &[(&str, &str)] = &[
     ("agent_results", "artifact_id"),
     ("context_checkpoints", "body_artifact_id"),
     ("event_artifact_refs", "artifact_id"),
+    // An instruction file's content as accepted and as read (migration
+    // 0041).
+    ("instruction_files", "accepted_artifact_id"),
+    ("instruction_files", "read_artifact_id"),
     ("integrations", "card_artifact_id"),
     ("kernel_environments", "lock_artifact_id"),
     ("kernel_snapshots", "artifact_id"),

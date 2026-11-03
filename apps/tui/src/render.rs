@@ -823,6 +823,7 @@ mod tests {
                 expires_at: None,
                 extension: None,
                 taint: Some(taint),
+                arguments: None,
             }],
             pending_memory_questions: Vec::new(),
             unread_results: Vec::new(),

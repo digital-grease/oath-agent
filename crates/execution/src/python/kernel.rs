@@ -130,6 +130,24 @@ pub struct Execution {
     /// What it displayed: each display kept, as the handler stored it, and
     /// what was dropped or refused.
     pub displays: Displays,
+    /// The host calls it made that failed, each by its method and the
+    /// first line of its error, so a refusal the code caught is not read as
+    /// success. Empty until the milestone's them.
+    pub failed_calls: Vec<FailedCall>,
+    /// How many lines an earlier execution's thread wrote to Python's own
+    /// streams while this one ran, dropped rather than taken for this
+    /// one's output. Absent when none was, and on every execution until the
+    /// milestone's drops them.
+    pub late_output_dropped: Option<u64>,
+}
+
+/// A host call an execution made that failed, as its result names it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FailedCall {
+    /// The call's method, as `<service>.<method>`.
+    pub method: String,
+    /// The first line of its error.
+    pub error: String,
 }
 
 /// A saved namespace.
@@ -487,6 +505,8 @@ impl Kernel {
             catalog: Catalog::default(),
             host_calls: 0,
             displays: Displays::default(),
+            failed_calls: Vec::new(),
+            late_output_dropped: None,
         };
         // This execution's displays, put together as their frames arrive
         // and each kept as it is whole.

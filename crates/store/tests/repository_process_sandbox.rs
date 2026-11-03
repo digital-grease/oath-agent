@@ -26,6 +26,7 @@ use oath_store::{StateMutation, StoreError};
 
 fn spec() -> SandboxSpec {
     SandboxSpec {
+        landlock: None,
         secrets: Vec::new(),
         mounts: vec![SandboxMount {
             target: "/workspace".into(),

@@ -22,6 +22,7 @@ pub use envelope::{
     EventEnvelope, EventType, EventTypeParseError, GlobalSeq, NewEvent, NewEventBuilder,
     SchemaVersion, StreamSeq,
 };
+pub use payload::{AcceptedTool, IntegrationAccountChanged, IntegrationToolsAccepted};
 pub use payload::{
     AgentAdmitted, AgentEnded, AgentMessageRead, AgentMessageSent, AgentResultRecorded,
     AgentStarted, ApprovalCancelled, ApprovalDenied, ApprovalExpired, ApprovalGranted,

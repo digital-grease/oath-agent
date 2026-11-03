@@ -54,7 +54,13 @@
 //! [`event::DispatchedFile::may_have_written`]; an attachment's class, read from its artifact's record,
 //! and whether it stays on the host, [`context::Attachment::stays_on_host`], with a demand's requirement
 //! of a local route; and what is stored from a private source's answer is classed `SENSITIVE`,
-//! [`extension::stored_sensitivity`].
+//! [`extension::stored_sensitivity`]. Added security and correctness hardening's records beside the ones
+//! they extend: an editor's settings and the secret class among the protected path kinds, the secret and
+//! channel masks among the mount sources and a spec's Landlock restriction,
+//! [`sandbox::LandlockRestriction`], in [`sandbox`]; `workspace.secret_path_read`'s built-in rule,
+//! [`capability::BUILT_IN_SECRET_PATH_RULE`]; an answer cut off, a listing's changed tools, and the
+//! tools accepted and an account changed, in [`event`]; and the failpoint action `call`, a test's own
+//! function run at a point in its process, in [`mod@failpoint`]. Each later unit builds what reads them.
 
 #![forbid(unsafe_code)]
 

@@ -52,6 +52,7 @@ fn process(h: &Harness, b: &Bootstrap) -> Process {
         task_id: Some(b.task_id),
         spec_digest: ContentDigest::new(DigestAlgorithm::Blake3, vec![3; 32]).unwrap(),
         spec: SandboxSpec {
+            landlock: None,
             secrets: Vec::new(),
             mounts: vec![SandboxMount {
                 target: "/opt/oath/python".into(),

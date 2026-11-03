@@ -2619,6 +2619,8 @@ impl TurnRunner<'_> {
                                         oath_core::artifact::ArtifactKind::Report,
                                     )
                                     .map_err(StopReason::Host)?,
+                                    // A cut-off answer is 's to read.
+                                    cut_off: false,
                                 },
                             ),
                         )
@@ -8330,6 +8332,8 @@ mod tests {
             catalog: Default::default(),
             host_calls: 0,
             displays: Default::default(),
+            failed_calls: Vec::new(),
+            late_output_dropped: None,
         };
         let call = oath_inference::contract::ToolCall {
             call_id: "1".into(),
@@ -8515,6 +8519,8 @@ mod tests {
             },
             host_calls: 3,
             displays: Default::default(),
+            failed_calls: Vec::new(),
+            late_output_dropped: None,
         };
         let call = oath_inference::contract::ToolCall {
             call_id: "c".into(),
@@ -8586,6 +8592,8 @@ mod tests {
                 total: 5,
             },
             host_calls: 4,
+            failed_calls: Vec::new(),
+            late_output_dropped: None,
             displays: oath_execution::python::display::Displays {
                 kept: (0..16)
                     .map(|index| oath_execution::python::display::Kept {

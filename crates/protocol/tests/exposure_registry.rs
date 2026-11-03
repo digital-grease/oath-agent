@@ -74,6 +74,7 @@ fn samples() -> Vec<DomainEvent> {
             attachments: Vec::new(),
         }),
         DomainEvent::AssistantMessageCompleted(AssistantMessageCompleted {
+            cut_off: false,
             content: ContentRef::inline("an answer").expect("short enough to inline"),
         }),
         DomainEvent::TurnStarted(TurnStarted {
@@ -786,6 +787,60 @@ fn a_held_sign_in_and_its_decline_are_exposed_naming_calls_and_never_a_secret() 
             "operation_ids": declined.operation_ids,
         })
     );
+}
+
+#[test]
+fn an_answer_cut_off_says_so_on_its_frame_and_one_that_was_not_is_as_before() {
+    // `cut_off` crosses on the message's exposed frame, so every client shows
+    // the message as cut off; a message that was not is sent as before, without
+    // the field.
+    let mut completed = AssistantMessageCompleted {
+        cut_off: false,
+        content: ContentRef::inline("an answer").expect("short enough to inline"),
+    };
+    let event = DomainEvent::AssistantMessageCompleted(completed.clone());
+    assert_eq!(
+        oath_protocol::event_body(&event).expect("exposed"),
+        serde_json::json!({ "content": { "text": "an answer" } })
+    );
+    completed.cut_off = true;
+    let event = DomainEvent::AssistantMessageCompleted(completed);
+    assert_eq!(
+        oath_protocol::event_body(&event).expect("exposed"),
+        serde_json::json!({ "content": { "text": "an answer" }, "cut_off": true })
+    );
+}
+
+#[test]
+fn tools_accepted_and_an_account_changed_are_withheld_as_signing_in_is() {
+    // Both are on the integration's stream, as `integration.signed_in` is, and
+    // no client is sent either; a listing's `changed` stays on the withheld
+    // `integration.catalog.updated`.
+    let integration = oath_core::ids::ExtensionId::generate();
+    for event in [
+        DomainEvent::IntegrationToolsAccepted(oath_core::event::IntegrationToolsAccepted {
+            extension_id: integration,
+            tools: vec![oath_core::event::AcceptedTool {
+                tool: "create_issue".into(),
+                digest: oath_core::artifact::ContentDigest::new(
+                    oath_core::artifact::DigestAlgorithm::Blake3,
+                    vec![7; 32],
+                )
+                .unwrap(),
+            }],
+            accepted_by: PrincipalId::generate(),
+        }),
+        DomainEvent::IntegrationAccountChanged(oath_core::event::IntegrationAccountChanged {
+            extension_id: integration,
+            rules_revoked: 2,
+            grants_revoked: 1,
+        }),
+    ] {
+        assert_eq!(public_name(&event), None, "{}", event.type_name());
+        assert!(WITHHELD.contains(&event.type_name()));
+        assert!(oath_protocol::event_body(&event).is_none());
+    }
+    assert!(WITHHELD.contains(&"integration.catalog.updated"));
 }
 
 #[test]

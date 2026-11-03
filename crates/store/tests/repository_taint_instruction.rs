@@ -467,6 +467,7 @@ fn a_deleted_session_takes_its_taints_and_its_servers_items_and_nothing_else() {
             &h,
             StreamRef::extension(server.id),
             DomainEvent::IntegrationCatalogUpdated(IntegrationCatalogUpdated {
+                changed: Vec::new(),
                 extension_id: server.id,
                 identity: server.identity.clone(),
                 catalog_version: 1,

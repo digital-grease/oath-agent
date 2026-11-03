@@ -17,6 +17,15 @@
 //!   or, at a point that can return one, an error: `error`, `full` (a full
 //!   disk) or `readonly` (a read-only file system).
 //!
+//! One more action is a test's own and is never set by the variable:
+//! `call`, which runs a function the test arms at a point in its own
+//! process with `call_at`, before the point does anything else, so a
+//! test can act between two steps of the host deterministically, as
+//! swapping a directory for a link between a file tool's resolution and
+//! its use. A point may name a subject for the function, `failpoint!("name", at = subject)`,
+//! a path or another name the test can tell its own reach by, since the points are reached by
+//! every test running in the process.
+//!
 //! A point is written with [`failpoint!`](crate::failpoint!), which expands to nothing unless
 //! the crate using it is built with its own `fault-injection` feature, each
 //! of which enables this crate's. A release build has neither the points
@@ -214,6 +223,10 @@ pub const POINTS: &[(&str, &str)] = &[
     ),
 ];
 
+/// Every action a point can take, lists them: the four `OATH_FAILPOINT` sets, and `call`,
+/// which only a test in its own process arms (`call_at`, compiled under `fault-injection`).
+pub const ACTIONS: &[&str] = &["abort", "error", "full", "readonly", "call"];
+
 /// What a point does when it acts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Action {
@@ -365,24 +378,123 @@ mod armed {
 #[cfg(feature = "fault-injection")]
 pub use armed::{abort_at, fire, is_set};
 
+// The action `call`: a function a test arms at a point, in its own process, run
+// when the point is reached and before anything else it does. Compiled under
+// `fault-injection` alone, as every action is.
+#[cfg(feature = "fault-injection")]
+mod called {
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex, PoisonError};
+
+    type Called = Arc<dyn Fn(&str) + Send + Sync>;
+
+    static ARMED: Mutex<Vec<(u64, &'static str, Called)>> = Mutex::new(Vec::new());
+    /// How many are armed, read before the lock so a point no test armed
+    /// costs one load.
+    static COUNT: AtomicUsize = AtomicUsize::new(0);
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+
+    /// A function armed at a point, disarmed when this is dropped.
+    #[must_use = "the function is disarmed when the guard is dropped"]
+    #[derive(Debug)]
+    pub struct CallGuard {
+        id: u64,
+    }
+
+    impl Drop for CallGuard {
+        fn drop(&mut self) {
+            let mut armed = ARMED.lock().unwrap_or_else(PoisonError::into_inner);
+            armed.retain(|(id, _, _)| *id != self.id);
+            COUNT.store(armed.len(), Ordering::SeqCst);
+        }
+    }
+
+    /// Arm `function` at the point `name`: each time any thread of this
+    /// process reaches it, until the guard is dropped, `function` runs with
+    /// the subject the point names, or `""` where it names none, before the
+    /// point does anything else.
+    ///
+    /// # Panics
+    ///
+    /// When `name` is not among [`super::POINTS`]: a test arming a point
+    /// that does not exist would pass without ever being reached.
+    pub fn call_at(
+        name: &'static str,
+        function: impl Fn(&str) + Send + Sync + 'static,
+    ) -> CallGuard {
+        assert!(
+            super::POINTS.iter().any(|(point, _)| *point == name),
+            "no failpoint is named {name}"
+        );
+        let id = NEXT.fetch_add(1, Ordering::SeqCst);
+        let mut armed = ARMED.lock().unwrap_or_else(PoisonError::into_inner);
+        armed.push((id, name, Arc::new(function)));
+        COUNT.store(armed.len(), Ordering::SeqCst);
+        CallGuard { id }
+    }
+
+    /// Reach `name` for the action `call`: run every function armed at it,
+    /// outside the lock, so a function may itself reach a point.
+    pub fn call(name: &'static str, subject: &str) {
+        if COUNT.load(Ordering::SeqCst) == 0 {
+            return;
+        }
+        let due: Vec<Called> = ARMED
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .filter(|(_, point, _)| *point == name)
+            .map(|(_, _, function)| Arc::clone(function))
+            .collect();
+        for function in due {
+            function(subject);
+        }
+    }
+}
+
+#[cfg(feature = "fault-injection")]
+pub use called::{CallGuard, call, call_at};
+
 /// A named failpoint (see the module documentation).
 ///
 /// `failpoint!("name")` ends the process there when the point is set.
 /// `failpoint!("name", |injected| error)` also returns
 /// `Err(error)` from the enclosing function when the point is set to fail.
-/// Both expand to nothing unless the crate that writes them is built with
-/// its `fault-injection` feature.
+/// Either may name a subject, `failpoint!("name", at = subject)` or
+/// `failpoint!("name", at = subject, |injected| error)`, anything that is
+/// `AsRef<str>`, which a function a test armed there with `call_at` is
+/// given; every form runs such a function first. All expand to nothing
+/// unless the crate that writes them is built with its `fault-injection`
+/// feature, the subject unevaluated.
 #[macro_export]
 macro_rules! failpoint {
     ($name:literal) => {
         #[cfg(feature = "fault-injection")]
         {
+            $crate::failpoint::call($name, "");
             $crate::failpoint::abort_at($name);
+        }
+    };
+    ($name:literal, at = $subject:expr) => {
+        #[cfg(feature = "fault-injection")]
+        {
+            $crate::failpoint::call($name, ::core::convert::AsRef::<str>::as_ref(&$subject));
+            $crate::failpoint::abort_at($name);
+        }
+    };
+    ($name:literal, at = $subject:expr, $error:expr) => {
+        #[cfg(feature = "fault-injection")]
+        {
+            $crate::failpoint::call($name, ::core::convert::AsRef::<str>::as_ref(&$subject));
+            if let ::core::option::Option::Some(injected) = $crate::failpoint::fire($name) {
+                return ::core::result::Result::Err(($error)(injected));
+            }
         }
     };
     ($name:literal, $error:expr) => {
         #[cfg(feature = "fault-injection")]
         {
+            $crate::failpoint::call($name, "");
             if let ::core::option::Option::Some(injected) = $crate::failpoint::fire($name) {
                 return ::core::result::Result::Err(($error)(injected));
             }
@@ -431,6 +543,18 @@ mod tests {
         for value in ["", "#2", "x#0", "x#two", "x=explode"] {
             assert_eq!(parse(value), None, "{value:?}");
         }
+    }
+
+    // The variable sets each action but `call`, which only a test arms in its
+    // own process with a function the variable cannot carry; `x=call` sets
+    // nothing.
+    #[test]
+    fn the_variable_sets_every_action_but_call() {
+        for action in ACTIONS {
+            let set = parse(&format!("store.commit={action}"));
+            assert_eq!(set.is_some(), *action != "call", "{action}");
+        }
+        assert_eq!(ACTIONS.last(), Some(&"call"));
     }
 
     #[test]

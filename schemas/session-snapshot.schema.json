@@ -692,6 +692,17 @@
               "type": "null"
             }
           ]
+        },
+        "arguments": {
+          "description": "What the call it stalls sends: the arguments its `tool.call.requested`\nrecorded, joined by its operation, so a person answers what will actually be\nsent and not a tool's name alone. Absent for a request that stalls no\noperation, and, as built in the milestone's, for every request: joins them\nwhere a snapshot or a frame is projected.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ApprovalArguments"
+            },
+            {
+              "type": "null"
+            }
+          ]
         }
       },
       "required": [
@@ -801,6 +812,47 @@
           "const": "RUNTIME_PLUGIN"
         }
       ]
+    },
+    "ApprovalArguments": {
+      "description": "A call's arguments as a question shows them: the text when the call recorded\nthem inline, and otherwise the artifact they are in with its bounded\npreview, as `tool.call.requested`'s frame carries them.",
+      "anyOf": [
+        {
+          "description": "Recorded inline.",
+          "type": "object",
+          "properties": {
+            "text": {
+              "description": "The arguments, as the call recorded them.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "text"
+          ]
+        },
+        {
+          "description": "Recorded as an artifact.",
+          "type": "object",
+          "properties": {
+            "artifact_id": {
+              "description": "The artifact they are in.",
+              "$ref": "#/$defs/ArtifactId"
+            },
+            "preview": {
+              "description": "Its bounded preview.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "artifact_id",
+            "preview"
+          ]
+        }
+      ]
+    },
+    "ArtifactId": {
+      "description": "Opaque durable identifier of the form `artifact_<uuid>`.",
+      "type": "string",
+      "pattern": "^artifact_[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
     },
     "PendingMemoryQuestion": {
       "description": "A scope question waiting for the person: what they asked to be remembered,\nand whether it is for this project or everywhere.",
@@ -970,11 +1022,6 @@
           "const": "HYPOTHESIS"
         }
       ]
-    },
-    "ArtifactId": {
-      "description": "Opaque durable identifier of the form `artifact_<uuid>`.",
-      "type": "string",
-      "pattern": "^artifact_[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
     },
     "PendingChangeset": {
       "description": "A change set waiting on a person or a verifier, as the snapshot lists it.",

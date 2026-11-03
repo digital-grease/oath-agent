@@ -351,6 +351,7 @@ impl Lab {
             plugin_instance_id: None,
             spec_digest: ContentDigest::new(DigestAlgorithm::Blake3, vec![7; 32]).unwrap(),
             spec: SandboxSpec {
+                landlock: None,
                 secrets: Vec::new(),
                 mounts: Vec::new(),
                 network: NetworkPolicy::Off,

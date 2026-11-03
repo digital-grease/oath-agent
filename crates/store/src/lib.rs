@@ -28,7 +28,9 @@
 //! a session's deletion and the collection at a host's start
 //! ([`artifact::collection`]) all judge; the collection removes, record and
 //! blob, what nothing references and nothing pins, past its grace, and keeps its
-//! cursor.
+//! cursor. Added migration 0041: an MCP tool's definition digest and the digest
+//! a person accepted, and an instruction file's content as read and as accepted,
+//! which the walk reads; nothing writes them.
 //!
 //! # The shape of the thing
 //!
