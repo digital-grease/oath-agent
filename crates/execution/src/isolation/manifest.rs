@@ -6,16 +6,24 @@
 //! in any case and at any depth, is skipped and nothing inside it is read: Git
 //! metadata and a root's policy files are never part of a workspace's content
 //! as a change set sees it.
+//!
+//! A scan is the host's walk of a tree a process can write ([`super::walk`]):
+//! through handles, judging each entry on its parent's handle and each file on
+//! its own, never following a link out of the folder or blocking on a FIFO, and
+//! bounded in bytes, entries and time, past which it says it is partial.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::Read as _;
-use std::os::unix::fs::PermissionsExt as _;
-use std::path::Path;
+use std::ffi::OsStr;
+use std::os::fd::OwnedFd;
+use std::path::{Path, PathBuf};
 
 use oath_core::artifact::{ContentDigest, DigestAlgorithm};
 use oath_core::workspace::{
     ManifestEntry, WorkspaceManifest, check_workspace_path, is_protected_name,
 };
+
+use super::handles::{DIRECTORY, Tree, hash_within};
+use super::walk::{self, Admit, Bounds, Budget, Partial, TooLarge, Visitor};
 
 /// Whether an entry named `name` is skipped, at every depth, by a scan and by
 /// a copy.
@@ -29,28 +37,9 @@ pub fn hash_bytes(bytes: &[u8]) -> ContentDigest {
     digest(blake3::hash(bytes))
 }
 
-fn digest(hash: blake3::Hash) -> ContentDigest {
+pub(crate) fn digest(hash: blake3::Hash) -> ContentDigest {
     ContentDigest::new(DigestAlgorithm::Blake3, hash.as_bytes().to_vec())
         .expect("a BLAKE3 hash is 32 bytes")
-}
-
-/// The content hash of the file at `path`, read in pieces.
-///
-/// # Errors
-///
-/// Returns the I/O error that stopped the read.
-pub fn hash_file(path: &Path) -> std::io::Result<ContentDigest> {
-    let mut file = std::fs::File::open(path)?;
-    let mut hasher = blake3::Hasher::new();
-    let mut buffer = vec![0u8; 64 * 1024];
-    loop {
-        let read = file.read(&mut buffer)?;
-        if read == 0 {
-            break;
-        }
-        hasher.update(&buffer[..read]);
-    }
-    Ok(digest(hasher.finalize()))
 }
 
 /// What is at a workspace path right now, as far as a change set can tell.
@@ -73,33 +62,17 @@ pub enum FileState {
     Other,
 }
 
-/// What is at `path`, without following a link.
-///
-/// # Errors
-///
-/// Returns an I/O error other than the path not existing.
-pub fn file_state(path: &Path) -> std::io::Result<FileState> {
-    let metadata = match std::fs::symlink_metadata(path) {
-        Ok(metadata) => metadata,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(FileState::Absent);
-        }
-        Err(error) => return Err(error),
-    };
-    let kind = metadata.file_type();
-    if kind.is_dir() {
-        Ok(FileState::Directory)
-    } else if kind.is_file() {
-        Ok(FileState::File {
-            hash: hash_file(path)?,
-            executable: metadata.permissions().mode() & 0o111 != 0,
-        })
-    } else {
-        Ok(FileState::Other)
-    }
+/// A manifest, and why its walk stopped short of the whole folder, if it
+/// did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Scanned {
+    /// What the walk found.
+    pub manifest: WorkspaceManifest,
+    /// Why it is partial: `None` when the walk was whole.
+    pub partial: Option<Partial>,
 }
 
-/// The manifest of the directory at `root`.
+/// The manifest of the directory at `root`, whole.
 ///
 /// A name that is not UTF-8 cannot be written in a manifest and is listed among
 /// the other entries under its lossy spelling, so that a change involving it is
@@ -107,58 +80,118 @@ pub fn file_state(path: &Path) -> std::io::Result<FileState> {
 ///
 /// # Errors
 ///
-/// Returns the I/O error that stopped the walk.
+/// Returns the I/O error that stopped the walk, and [`TooLarge`] as an I/O
+/// error ([`TooLarge::of`]) when the folder is past [`Bounds::HOST`]: a
+/// manifest is never taken for whole when it is not.
 pub fn scan(root: &Path) -> std::io::Result<WorkspaceManifest> {
-    let mut manifest = WorkspaceManifest {
-        files: BTreeMap::new(),
-        others: BTreeSet::new(),
-    };
-    walk(root, "", &mut manifest)?;
-    Ok(manifest)
+    let scanned = scan_within(root, Bounds::HOST)?;
+    match scanned.partial {
+        None => Ok(scanned.manifest),
+        Some(partial) => Err(TooLarge(partial).into_io()),
+    }
 }
 
-fn walk(directory: &Path, prefix: &str, manifest: &mut WorkspaceManifest) -> std::io::Result<()> {
-    // An error says which path it met, so a view that cannot be read can be
-    // told which of its files to fix.
-    let at = |path: &str| {
-        let path = if path.is_empty() { "." } else { path }.to_owned();
-        move |error: std::io::Error| std::io::Error::new(error.kind(), format!("{path}: {error}"))
+/// The manifest of the directory at `root`, walked within `bounds`
+/// ([`super::walk`]): each directory opened from its parent's handle without
+/// following a link, each entry judged on its parent's handle without
+/// following it, and each regular file opened without following a link and
+/// without blocking, judged a regular file on its handle and hashed at most
+/// to its size when it was opened. A FIFO, a socket, a link, or anything
+/// swapped in for a file after the listing is listed among the others and
+/// never read; a directory swapped for a link is never entered. Past a
+/// bound the walk stops, and the manifest is partial.
+///
+/// # Errors
+///
+/// Returns the I/O error that stopped the walk, naming the path it met.
+pub fn scan_within(root: &Path, bounds: Bounds) -> std::io::Result<Scanned> {
+    let tree = Tree::open(root)?;
+    let start = rustix::fs::openat(tree.root(), c".", DIRECTORY, rustix::fs::Mode::empty())?;
+    let mut scanning = Scanning {
+        manifest: WorkspaceManifest {
+            files: BTreeMap::new(),
+            others: BTreeSet::new(),
+        },
     };
-    for entry in std::fs::read_dir(directory).map_err(at(prefix))? {
-        let entry = entry.map_err(at(prefix))?;
-        let name = entry.file_name();
-        if skipped(&name) {
-            continue;
+    let mut budget = Budget::new(bounds);
+    walk::walk(
+        "scan",
+        &tree,
+        start,
+        PathBuf::new(),
+        PathBuf::new(),
+        false,
+        &mut budget,
+        &mut scanning,
+    )?;
+    Ok(Scanned {
+        manifest: scanning.manifest,
+        partial: budget.stopped(),
+    })
+}
+
+/// A manifest being made by a walk.
+struct Scanning {
+    manifest: WorkspaceManifest,
+}
+
+/// `shown` as a manifest writes it, `/`-separated.
+pub(crate) fn written(shown: &Path) -> String {
+    shown
+        .iter()
+        .map(|name| name.to_string_lossy())
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+impl Visitor for Scanning {
+    fn admit(&mut self, name: &OsStr, shown: &Path) -> Admit {
+        if skipped(name) {
+            return Admit::Skip;
         }
-        let (name, readable) = match name.to_str() {
-            Some(name) => (name.to_owned(), true),
-            None => (name.to_string_lossy().into_owned(), false),
-        };
-        let path = if prefix.is_empty() {
-            name
+        if name.to_str().is_none() || check_workspace_path(&written(shown)).is_err() {
+            Admit::Other
         } else {
-            format!("{prefix}/{name}")
-        };
-        let kind = entry.file_type().map_err(at(&path))?;
-        if !readable || check_workspace_path(&path).is_err() {
-            manifest.others.insert(path);
-        } else if kind.is_dir() {
-            walk(&entry.path(), &path, manifest)?;
-        } else if kind.is_file() {
-            let metadata = entry.metadata().map_err(at(&path))?;
-            let hash = hash_file(&entry.path()).map_err(at(&path))?;
-            manifest.files.insert(
-                path,
-                ManifestEntry {
-                    hash,
-                    executable: metadata.permissions().mode() & 0o111 != 0,
-                },
-            );
-        } else {
-            manifest.others.insert(path);
+            Admit::Judge
         }
     }
-    Ok(())
+
+    fn file(
+        &mut self,
+        dir: &OwnedFd,
+        name: &OsStr,
+        shown: &Path,
+        budget: &mut Budget,
+    ) -> std::io::Result<()> {
+        let path = written(shown);
+        let Some((file, stat)) = walk::open_regular(dir, name).map_err(|e| walk::at(shown, e))?
+        else {
+            self.manifest.others.insert(path);
+            return Ok(());
+        };
+        let size = u64::try_from(stat.st_size).unwrap_or(u64::MAX);
+        if !budget.bytes(size) {
+            return Ok(());
+        }
+        let Some(hash) =
+            hash_within(file, size, || budget.in_time()).map_err(|e| walk::at(shown, e))?
+        else {
+            return Ok(());
+        };
+        self.manifest.files.insert(
+            path,
+            ManifestEntry {
+                hash,
+                executable: stat.st_mode & 0o111 != 0,
+            },
+        );
+        Ok(())
+    }
+
+    fn other(&mut self, shown: &Path) -> std::io::Result<()> {
+        self.manifest.others.insert(written(shown));
+        Ok(())
+    }
 }
 
 /// The digest of a manifest, which is the revision of the workspace it
@@ -170,6 +203,8 @@ pub fn revision(manifest: &WorkspaceManifest) -> ContentDigest {
 
 #[cfg(test)]
 mod tests {
+    use std::os::unix::fs::PermissionsExt as _;
+
     use super::*;
 
     #[test]

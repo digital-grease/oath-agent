@@ -930,13 +930,11 @@ fn files(reads: &Reads<'_>, found: &Found) -> RuntimeResult<FilesFound> {
     let mut after = true;
     let mut before = true;
     for file in &found.files {
-        let Ok(path) = root.resolve(&file.path) else {
+        // Resolved and read through handles, as the file tools read: a
+        // FIFO or a link a process left in the folder is neither waited on
+        // nor followed out of it.
+        let Ok(now) = root.file_hash(&file.path) else {
             return Ok(FilesFound::Otherwise);
-        };
-        let now = match std::fs::read(&path) {
-            Ok(bytes) => Some(oath_execution::capability::content_hash(&bytes)),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-            Err(_) => return Ok(FilesFound::Otherwise),
         };
         after &= now == file.after;
         before &= now == file.before;

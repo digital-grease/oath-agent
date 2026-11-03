@@ -101,7 +101,9 @@
 //!
 //! What a person does about authority is [`host_commands`]: an approval's
 //! answer, why policy decided, a workspace's trust and a grant's revocation;
-//! [`policy_files`] reads the policy files a person and a project write.
+//! [`policy_files`] reads the policy files a person and a project write,
+//! a project's through the no-follow directory handles its instruction files are read with, as [`recovery`] reads a
+//! patch's files through the file tools' resolver.
 //!
 //! A process holds grants and secret references of its own, which `exec` and `process.start` ask for it alone
 //! ([`tools`]).

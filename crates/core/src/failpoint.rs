@@ -77,6 +77,14 @@ pub const POINTS: &[(&str, &str)] = &[
         "a patch's file written, its outcome not recorded",
     ),
     (
+        "file.resolved",
+        "a file tool's path resolved through handles and not yet used: read, written, created, removed, renamed or searched, a patch's mark committed before its write",
+    ),
+    (
+        "isolation.listed",
+        "a host walk of a folder has listed and judged an entry and not yet opened it",
+    ),
+    (
         "publish.journal_opened",
         "a publish's journal open, no file written",
     ),

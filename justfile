@@ -25,6 +25,8 @@ fmt-check:
 lint:
     cargo clippy --workspace --all-targets -- -D warnings
     cargo clippy -p oath-cli --all-targets --features fault-injection -- -D warnings
+    cargo clippy -p oath-execution --all-targets --features fault-injection -- -D warnings
+    cargo clippy -p oath-runtime --all-targets --features fault-injection -- -D warnings
 
 # Run every test, as CI does: nextest for the test binaries, and cargo test
 # for the doctests nextest does not run.
@@ -32,6 +34,8 @@ test:
     cargo nextest run --workspace --profile ci
     cargo test --workspace --doc
     cargo nextest run -p oath-cli --features fault-injection --test fault_matrix --test plan_accounts --profile ci
+    cargo nextest run -p oath-execution --features fault-injection --test handle_races --profile ci
+    cargo nextest run -p oath-runtime --features fault-injection --test handle_races --profile ci
 
 # The deterministic subset: no network, no live model, no wall clock.
 #

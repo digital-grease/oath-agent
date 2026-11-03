@@ -16,6 +16,7 @@ mod egress_gateway;
 #[cfg(target_os = "linux")]
 mod egress_stand_ins;
 mod handed_items;
+mod host_walks;
 mod integration_authority;
 mod kernel_displays;
 mod kernel_environments;

@@ -24,7 +24,9 @@
 //! workspace per patch. A scan that fails leaves it absent; the patch is done
 //! either way.
 
-use std::path::Path;
+use std::ffi::OsStr;
+use std::os::fd::OwnedFd;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -40,6 +42,8 @@ use super::dispatch::{DispatchMark, Unjournaled};
 use super::{Authorization, CapabilityContext, content_hash, glob};
 use crate::broker::CapabilityBroker;
 use crate::error::{CapabilityError, CapabilityResult};
+use crate::isolation::handles::{DIRECTORY, Resolved, Tree, identity};
+use crate::isolation::walk::{self, Bounds, Budget};
 use crate::workspace::WorkspaceRoot;
 
 /// The largest file this build will read into memory.
@@ -239,6 +243,10 @@ pub struct PatchOutcome {
     /// The workspace's revision after the patch: the digest of its content
     /// manifest, absent when it could not be read.
     pub workspace_revision: Option<String>,
+    /// Why the workspace's revision was not computed, when it was not: a
+    /// scan past its bounds is partial and computes none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision_not_computed: Option<String>,
 }
 
 /// Reading and writing workspace files, behind the broker.
@@ -408,7 +416,14 @@ pub struct LocalFilesystem {
     /// The paths its root's policy files classify as protected, a write to
     /// which needs `workspace.protected_path_write` naming it.
     classified: crate::protected::ClassifiedPaths,
+    /// The bounds of its walks: a patch's revision scan and a search.
+    bounds: Bounds,
 }
+
+/// What a file tool says of a path changed between its resolution and its
+/// use: a changed precondition, nothing read or written.
+pub const CHANGED_SINCE_RESOLVED: &str = "changed while the call ran: a directory on the way, or the file itself, \
+     is no longer what the host resolved, so nothing was read or written; read it again";
 
 impl LocalFilesystem {
     /// Build a filesystem capability over `root`.
@@ -424,6 +439,7 @@ impl LocalFilesystem {
             artifacts,
             view: None,
             classified: crate::protected::ClassifiedPaths::none(),
+            bounds: Bounds::HOST,
         }
     }
 
@@ -436,24 +452,22 @@ impl LocalFilesystem {
         self
     }
 
-    /// The classified paths `request` writes, each as named and as it
-    /// resolves through a link inside the root: its own path and every
-    /// rename's destination. Each needs `workspace.protected_path_write`
-    /// naming it.
-    fn classified_targets(&self, request: &PatchRequest) -> Vec<String> {
-        let mut named = vec![request.path.clone()];
-        for operation in &request.operations {
-            if let PatchOperation::Rename { to } = operation {
-                named.push(to.clone());
-            }
-        }
+    /// The same capability, its walks bounded by `bounds` rather than
+    /// [`Bounds::HOST`]: for a test that shows a walk past its bounds
+    /// without making one of the host's size.
+    #[must_use]
+    pub const fn with_walk_bounds(mut self, bounds: Bounds) -> Self {
+        self.bounds = bounds;
+        self
+    }
+
+    /// The classified paths among `named`, each a path a patch writes as
+    /// named, with what it resolved to through a link inside the root when
+    /// it resolved: its own path and every rename's destination. Each needs
+    /// `workspace.protected_path_write` naming it.
+    fn classified_among(&self, named: &[(String, Option<String>)]) -> Vec<String> {
         let mut targets: Vec<String> = Vec::new();
-        for path in named {
-            let resolved = self
-                .root
-                .resolve(&path)
-                .ok()
-                .and_then(|resolved| self.root.relativize(&resolved));
+        for (path, resolved) in named {
             for candidate in std::iter::once(path).chain(resolved) {
                 let candidate = candidate.trim_start_matches("./").to_owned();
                 if self.classified.classifies(&candidate) && !targets.contains(&candidate) {
@@ -462,6 +476,24 @@ impl LocalFilesystem {
             }
         }
         targets
+    }
+
+    /// The classified paths `request` writes, each as named and as it
+    /// resolves through the root's links now.
+    fn classified_targets(&self, request: &PatchRequest) -> Vec<String> {
+        let tree = Tree::open(self.root.path()).ok();
+        let resolve = |path: &str| {
+            tree.as_ref()
+                .and_then(|tree| tree.resolve(path).ok())
+                .map(|resolved| resolved.relative())
+        };
+        let mut named = vec![(request.path.clone(), resolve(&request.path))];
+        for operation in &request.operations {
+            if let PatchOperation::Rename { to } = operation {
+                named.push((to.clone(), resolve(to)));
+            }
+        }
+        self.classified_among(&named)
     }
 
     /// The same capability over a child's view: `root` is the view's
@@ -489,64 +521,87 @@ impl LocalFilesystem {
         &self.root
     }
 
-    /// Read a regular file as text.
-    ///
-    /// The file is opened without blocking and the opened handle's own type
-    /// is checked, so a FIFO, a socket or a device an agent put in place of a
-    /// file is refused rather than read: reading a FIFO with no writer blocks
-    /// forever, and the host reads to hash before every compilation. Checking
-    /// the handle rather than the path leaves no window to swap the file
-    /// between the check and the read, and the read is bounded whatever the
-    /// file's metadata claimed.
-    fn read_text(&self, resolved: &Path, path: &str) -> CapabilityResult<String> {
-        use std::io::Read as _;
-        use std::os::unix::fs::OpenOptionsExt as _;
-        let io = |e: std::io::Error| match e.kind() {
-            std::io::ErrorKind::NotFound => CapabilityError::PathNotFound {
-                path: path.to_owned(),
-            },
-            _ => CapabilityError::Io {
-                path: path.to_owned(),
-                source: e,
-            },
-        };
-        let file = std::fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(rustix::fs::OFlags::NONBLOCK.bits() as i32)
-            .open(resolved)
-            .map_err(io)?;
-        let metadata = file.metadata().map_err(io)?;
-        if metadata.is_dir() {
+    /// The root's directory, opened once for one call: every path the call
+    /// names is resolved from it, through handles.
+    fn tree(&self) -> CapabilityResult<Tree> {
+        Tree::open(self.root.path()).map_err(|source| CapabilityError::Io {
+            path: ".".to_owned(),
+            source,
+        })
+    }
+
+    /// `path`, resolved through handles from `tree`.
+    fn resolve<'t>(&self, tree: &'t Tree, path: &str) -> CapabilityResult<Resolved<'t>> {
+        tree.resolve(path)
+            .map_err(|error| crate::workspace::unresolved(path, error))
+    }
+
+    /// Read the regular file `resolved` names as text, `path` as the call
+    /// named it: the failpoint `file.resolved` reached, every directory on
+    /// the way and the file looked at again, and the file opened from its
+    /// held directory without following a link and without blocking, its
+    /// handle's own type judged, so a FIFO, a socket or a device an agent
+    /// put in place of a file is refused rather than read, and a link swapped
+    /// in since the resolution is never followed. With the text, the file's
+    /// identity and its link count, which a write in place is held to and its
+    /// dispatch mark judged by.
+    fn read_resolved(
+        &self,
+        resolved: &Resolved<'_>,
+        path: &str,
+    ) -> CapabilityResult<(String, (u64, u64), u64)> {
+        if resolved.is_directory() {
             return Err(CapabilityError::InvalidArguments {
                 detail: format!("{path} is a directory"),
             });
         }
-        if !metadata.is_file() {
+        if !resolved.exists() {
+            return Err(CapabilityError::PathNotFound {
+                path: path.to_owned(),
+            });
+        }
+        // Resolved, and not yet read.
+        oath_core::failpoint!("file.resolved", at = resolved.subject("read"));
+        let changed = |error| crate::workspace::unresolved(path, error);
+        resolved.verify().map_err(changed)?;
+        let Some((file, stat)) = resolved.open_read().map_err(changed)? else {
             return Err(CapabilityError::UnsupportedOperation {
                 detail: format!("{path} is not a regular file"),
             });
-        }
-        if metadata.len() > MAX_FILE_BYTES {
-            return Err(CapabilityError::UnsupportedOperation {
-                detail: format!(
-                    "{path} is {} bytes, above the {MAX_FILE_BYTES}-byte read limit",
-                    metadata.len()
-                ),
-            });
-        }
-        let mut bytes = Vec::new();
-        file.take(MAX_FILE_BYTES + 1)
-            .read_to_end(&mut bytes)
-            .map_err(io)?;
-        if bytes.len() as u64 > MAX_FILE_BYTES {
-            return Err(CapabilityError::UnsupportedOperation {
-                detail: format!("{path} grew past the {MAX_FILE_BYTES}-byte read limit"),
-            });
-        }
-        String::from_utf8(bytes).map_err(|_| CapabilityError::UnsupportedOperation {
-            detail: format!("{path} is not UTF-8 text"),
-        })
+        };
+        let text = text_of(file, &stat, path)?;
+        #[allow(clippy::useless_conversion)]
+        let links = u64::from(stat.st_nlink);
+        Ok((text, identity(&stat), links))
     }
+}
+
+/// The text of the regular file `file`, `stat` its status on its handle,
+/// read bounded whatever that status claimed, and refused when it is larger
+/// than [`MAX_FILE_BYTES`] or is not UTF-8.
+fn text_of(file: std::fs::File, stat: &rustix::fs::Stat, path: &str) -> CapabilityResult<String> {
+    use std::io::Read as _;
+    let size = u64::try_from(stat.st_size).unwrap_or(u64::MAX);
+    if size > MAX_FILE_BYTES {
+        return Err(CapabilityError::UnsupportedOperation {
+            detail: format!("{path} is {size} bytes, above the {MAX_FILE_BYTES}-byte read limit"),
+        });
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_FILE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| CapabilityError::Io {
+            path: path.to_owned(),
+            source: e,
+        })?;
+    if bytes.len() as u64 > MAX_FILE_BYTES {
+        return Err(CapabilityError::UnsupportedOperation {
+            detail: format!("{path} grew past the {MAX_FILE_BYTES}-byte read limit"),
+        });
+    }
+    String::from_utf8(bytes).map_err(|_| CapabilityError::UnsupportedOperation {
+        detail: format!("{path} is not UTF-8 text"),
+    })
 }
 
 /// Split `text` into lines, discarding the terminators.
@@ -655,8 +710,9 @@ fn bounds(
 #[async_trait]
 impl FilesystemCapability for LocalFilesystem {
     fn current_hash(&self, path: &str) -> Option<String> {
-        let resolved = self.root.resolve(path).ok()?;
-        let text = self.read_text(&resolved, path).ok()?;
+        let tree = self.tree().ok()?;
+        let resolved = self.resolve(&tree, path).ok()?;
+        let (text, _, _) = self.read_resolved(&resolved, path).ok()?;
         Some(content_hash(text.as_bytes()))
     }
 
@@ -715,13 +771,21 @@ impl FilesystemCapability for LocalFilesystem {
         max_bytes: u64,
     ) -> CapabilityResult<FileText> {
         authorization.require(&[read_capability()])?;
-        if WorkspaceRoot::is_protected(path) || self.resolves_protected(path)? {
+        if WorkspaceRoot::is_protected(path) {
             return Err(CapabilityError::ProtectedPath {
                 path: path.to_owned(),
             });
         }
-        let resolved = self.root.resolve(path)?;
-        let text = self.read_text(&resolved, path)?;
+        // Resolved once, and read through what that resolution holds, so a
+        // file outside the folder swapped in since is never sent away.
+        let tree = self.tree()?;
+        let resolved = self.resolve(&tree, path)?;
+        if WorkspaceRoot::is_protected(&resolved.relative()) {
+            return Err(CapabilityError::ProtectedPath {
+                path: path.to_owned(),
+            });
+        }
+        let (text, _, _) = self.read_resolved(&resolved, path)?;
         if text.len() as u64 > max_bytes {
             return Err(CapabilityError::UnsupportedOperation {
                 detail: format!(
@@ -743,8 +807,9 @@ impl FilesystemCapability for LocalFilesystem {
         request: &ReadRequest,
     ) -> CapabilityResult<FileContent> {
         authorization.require(&[read_capability()])?;
-        let resolved = self.root.resolve(&request.path)?;
-        let text = self.read_text(&resolved, &request.path)?;
+        let tree = self.tree()?;
+        let resolved = self.resolve(&tree, &request.path)?;
+        let (text, _, _) = self.read_resolved(&resolved, &request.path)?;
         let all = split_lines(&text);
         let total_lines = all.len() as u64;
 
@@ -799,99 +864,67 @@ impl FilesystemCapability for LocalFilesystem {
                 detail: "an empty query matches everything and helps nobody".to_owned(),
             });
         }
-        let start = match &request.root {
-            Some(relative) => self.root.resolve(relative)?,
-            None => self.root.path().to_path_buf(),
+        let tree = self.tree()?;
+        let io = |path: &str| {
+            let path = path.to_owned();
+            move |source: std::io::Error| CapabilityError::Io { path, source }
         };
-        let limit = request.limit.unwrap_or(DEFAULT_SEARCH_LIMIT);
-
-        let mut hits = Vec::new();
-        let mut files = Vec::new();
-        let mut truncated = false;
-        let mut files_searched = 0u64;
-        // Explicit stack rather than recursion: directory depth is workspace
-        // content, and content must not decide how deep the process recurses.
-        let mut stack = vec![start];
-        while let Some(directory) = stack.pop() {
-            let entries = match std::fs::read_dir(&directory) {
-                Ok(entries) => entries,
-                Err(_) => continue,
-            };
-            let mut paths: Vec<_> = entries.flatten().map(|e| e.path()).collect();
-            // Sorted so two runs over the same tree return the same hits in the
-            // same order, which is what makes a search assertion stable.
-            paths.sort();
-            for path in paths {
-                // Containment is checked on this route too. `relativize` is a
-                // textual `strip_prefix`, and `is_dir` follows symlinks, so
-                // walking without this check let a symlinked directory carry the
-                // search out of the workspace and report the hit under a
-                // workspace-relative path that was a fiction.
-                let Ok(metadata) = std::fs::symlink_metadata(&path) else {
-                    continue;
-                };
-                if metadata.file_type().is_symlink() {
-                    match path.canonicalize() {
-                        Ok(target) if target.starts_with(self.root.path()) => {}
-                        // Outside the root, or dangling. Either way not ours.
-                        _ => continue,
-                    }
-                }
-                if path.is_dir() {
-                    stack.push(path);
-                    continue;
-                }
-                let Some(relative) = self.root.relativize(&path) else {
-                    continue;
-                };
-                // The work bound is charged before the glob is evaluated, not
-                // after. Testing the pattern first meant a pathological glob
-                // could burn unbounded time while `files_searched` stayed at
-                // zero, so the bound never applied to the work it names.
-                if files_searched as usize >= MAX_SEARCHED_FILES {
-                    truncated = true;
-                    break;
-                }
-                files_searched += 1;
-                if let Some(pattern) = &request.glob
-                    && !glob::matches(pattern, &relative)
-                {
-                    continue;
-                }
-                let Ok(text) = self.read_text(&path, &relative) else {
-                    continue;
-                };
-                let hits_before = hits.len();
-                for (index, line) in text.lines().enumerate() {
-                    if !line.contains(&request.query) {
-                        continue;
-                    }
-                    if hits.len() >= limit {
-                        truncated = true;
-                        break;
-                    }
-                    hits.push(SearchHit {
-                        path: relative.clone(),
-                        line_number: index as u64 + 1,
-                        text: line.to_owned(),
+        // The directory searched, resolved through handles and walked from
+        // the handle its resolution reached; one that is not a directory
+        // holds nothing to search.
+        let (start, real) = match &request.root {
+            Some(relative) => {
+                let resolved = self.resolve(&tree, relative)?;
+                let Some(dir) = resolved.directory() else {
+                    return Ok(SearchResults {
+                        hits: Vec::new(),
+                        truncated: false,
+                        files_searched: 0,
+                        files: Vec::new(),
                     });
-                }
-                if hits.len() > hits_before {
-                    files.push(oath_core::context::SourceFile {
-                        path: relative.clone(),
-                        content_hash: content_hash(text.as_bytes()),
-                    });
-                }
-                if truncated {
-                    break;
-                }
+                };
+                let dir = rustix::fs::openat(dir, c".", DIRECTORY, rustix::fs::Mode::empty())
+                    .map_err(|errno| io(relative)(errno.into()))?;
+                (dir, PathBuf::from(resolved.relative()))
             }
-            if truncated {
-                break;
-            }
-        }
+            None => (
+                rustix::fs::openat(tree.root(), c".", DIRECTORY, rustix::fs::Mode::empty())
+                    .map_err(|errno| io(".")(errno.into()))?,
+                PathBuf::new(),
+            ),
+        };
+        let mut searching = Searching {
+            tree: &tree,
+            request,
+            limit: request.limit.unwrap_or(DEFAULT_SEARCH_LIMIT),
+            hits: Vec::new(),
+            files: Vec::new(),
+            truncated: false,
+            files_searched: 0,
+        };
+        let mut budget = Budget::new(self.bounds);
+        walk::walk(
+            "search",
+            &tree,
+            start,
+            real.clone(),
+            real,
+            true,
+            &mut budget,
+            &mut searching,
+        )
+        .map_err(io("."))?;
+        let Searching {
+            mut hits,
+            mut files,
+            mut truncated,
+            files_searched,
+            ..
+        } = searching;
+        // A walk past its bounds is a search cut short, as one past its
+        // files is.
+        truncated |= budget.stopped().is_some();
         hits.sort_by(|a, b| (&a.path, a.line_number).cmp(&(&b.path, b.line_number)));
-
         files.sort();
         Ok(SearchResults {
             hits,
@@ -913,44 +946,58 @@ impl FilesystemCapability for LocalFilesystem {
             });
         }
         authorization.require(&required_capabilities(&request.operations))?;
-        // A path classified now, whatever it was when the call was
-        // authorized, is written only under `workspace.protected_path_write`.
-        if !self.classified_targets(request).is_empty() {
-            authorization.require(&[crate::protected::protected_path_write()])?;
-        }
 
         // Write access to source files does not imply `.git` mutation, and
         // nothing writes a project's `.oath`. Checked after authorization and
         // before anything is touched, and checked on the destination too — a
         // rename is a write wherever it lands. Each is checked as named and
         // again as resolved, so a link inside the root that leads into either
-        // is refused too.
+        // is refused too. Every path is resolved once, through handles, and
+        // every check after is judged from what that one resolution's walk
+        // held.
         if WorkspaceRoot::is_protected(&request.path) {
             return Err(CapabilityError::ProtectedPath {
                 path: request.path.clone(),
             });
         }
+        let tree = self.tree()?;
+        let mut renamed: Vec<(String, Resolved<'_>)> = Vec::new();
         for operation in &request.operations {
-            if let PatchOperation::Rename { to } = operation
-                && (WorkspaceRoot::is_protected(to)
-                    || self.resolves_protected(to)?
-                    || self.writes_repository(to)?)
-            {
-                return Err(CapabilityError::ProtectedPath { path: to.clone() });
+            if let PatchOperation::Rename { to } = operation {
+                let resolved = self.resolve(&tree, to)?;
+                if WorkspaceRoot::is_protected(to)
+                    || WorkspaceRoot::is_protected(&resolved.relative())
+                    || resolved.repository_written().is_some()
+                {
+                    return Err(CapabilityError::ProtectedPath { path: to.clone() });
+                }
+                renamed.push((to.clone(), resolved));
             }
         }
-
-        let resolved = self.root.resolve(&request.path)?;
-        if self.resolves_protected(&request.path)? || self.writes_repository(&request.path)? {
+        let source = self.resolve(&tree, &request.path)?;
+        if WorkspaceRoot::is_protected(&source.relative()) || source.repository_written().is_some()
+        {
             return Err(CapabilityError::ProtectedPath {
                 path: request.path.clone(),
             });
+        }
+        // A path classified now, whatever it was when the call was
+        // authorized, is written only under `workspace.protected_path_write`,
+        // judged from the same resolution.
+        let mut named = vec![(request.path.clone(), Some(source.relative()))];
+        named.extend(
+            renamed
+                .iter()
+                .map(|(to, resolved)| (to.clone(), Some(resolved.relative()))),
+        );
+        if !self.classified_among(&named).is_empty() {
+            authorization.require(&[crate::protected::protected_path_write()])?;
         }
         let creating = request
             .operations
             .iter()
             .any(|op| matches!(op, PatchOperation::CreateFile { .. }));
-        let exists = resolved.exists();
+        let exists = source.exists();
 
         if creating && exists {
             return Err(CapabilityError::PatchConflict {
@@ -958,10 +1005,11 @@ impl FilesystemCapability for LocalFilesystem {
                 detail: "the file already exists".to_owned(),
             });
         }
-        let before = if exists {
-            self.read_text(&resolved, &request.path)?
+        let (before, read) = if exists {
+            let (text, read, links) = self.read_resolved(&source, &request.path)?;
+            (text, Some((read, links)))
         } else if creating {
-            String::new()
+            (String::new(), None)
         } else {
             return Err(CapabilityError::PathNotFound {
                 path: request.path.clone(),
@@ -983,19 +1031,21 @@ impl FilesystemCapability for LocalFilesystem {
         // the file exactly as it was rather than half rewritten.
         let mut lines = split_lines(&before);
         let mut destination = request.path.clone();
+        let mut target = &source;
         let mut deleted = false;
+        let mut renames = renamed.iter();
         for operation in &request.operations {
             apply(&mut lines, operation, &request.path)?;
             match operation {
                 PatchOperation::DeleteFile => deleted = true,
                 PatchOperation::Rename { to } => {
-                    let target = self.root.resolve(to)?;
+                    let (_, resolved) = renames.next().expect("each rename was resolved");
                     // A rename that lands on an existing file would destroy it,
                     // which is a write and a delete wearing a rename's authority.
                     // The design separates the three, and `CreateFile` above
                     // refuses to clobber for the same reason — this is that guard
                     // on the other path.
-                    if target.exists() {
+                    if resolved.exists() {
                         return Err(CapabilityError::PatchConflict {
                             path: to.clone(),
                             detail: "the destination already exists; renaming onto it \
@@ -1005,150 +1055,273 @@ impl FilesystemCapability for LocalFilesystem {
                         });
                     }
                     destination = to.clone();
+                    target = resolved;
                 }
                 _ => {}
             }
         }
 
+        let changed = |path: &str| {
+            let path = path.to_owned();
+            move |error| crate::workspace::unresolved(&path, error)
+        };
         let before_hash = exists.then(|| content_hash(before.as_bytes()));
         if deleted {
-            // Nothing is written before the mark. Removing a name unlinks that
-            // name alone, whatever else links its file.
+            let (read, _) = read.expect("a file deleted was read");
+            // Nothing is written before the mark, and the mark is committed
+            // while the resolution's handles are held. Removing a name unlinks
+            // that name alone, whatever else links its file.
             mark.dispatched(vec![DispatchedFile {
                 path: request.path.clone(),
                 before: before_hash,
                 after: None,
-                target: self.reached(&resolved, false),
+                target: Some(source.relative()),
             }])?;
-            std::fs::remove_file(&resolved).map_err(|e| CapabilityError::Io {
-                path: request.path.clone(),
-                source: e,
-            })?;
+            // Marked, resolved, and not yet removed.
+            oath_core::failpoint!("file.resolved", at = source.subject("delete"));
+            source.verify().map_err(changed(&request.path))?;
+            source.remove(read).map_err(changed(&request.path))?;
             let diff = diff::unified(&request.path, &before, "");
+            let (workspace_revision, revision_not_computed) = self.workspace_revision();
             return Ok(PatchOutcome {
                 path: request.path.clone(),
                 new_hash: None,
                 changed_ranges: Vec::new(),
                 diff_artifact_id: self.store_diff(&diff)?,
-                workspace_revision: self.workspace_revision(),
+                workspace_revision,
+                revision_not_computed,
             });
         }
 
         let after = join_lines(&lines, line_ending(&before));
         let after_hash = content_hash(after.as_bytes());
-        let target = self.root.resolve(&destination)?;
+        let moved = target.relative() != source.relative() && exists;
         // What the patch will leave, file by file, so the next host can tell
         // from the files alone whether it was applied: a rename names the file
         // it empties and the one it fills. Each names the file its write
-        // reaches through the folder's links, its target: a rename's
-        // destination is a file it makes, and only a file that existed is
-        // written in place.
-        let files = if target != resolved && exists {
+        // reaches through the folder's links, its target, as the one resolution
+        // reached it: a rename's destination is a file it makes, and only a
+        // file that existed is written in place. A file written in place that
+        // has another hard link names no one path.
+        let files = if moved {
             vec![
                 DispatchedFile {
                     path: request.path.clone(),
                     before: before_hash,
                     after: None,
-                    target: self.reached(&resolved, false),
+                    target: Some(source.relative()),
                 },
                 DispatchedFile {
                     path: destination.clone(),
                     before: None,
                     after: Some(after_hash.clone()),
-                    target: self.reached(&target, false),
+                    target: Some(target.relative()),
                 },
             ]
         } else {
+            let alone = read.is_none_or(|(_, links)| links <= 1);
             vec![DispatchedFile {
                 path: destination.clone(),
                 before: before_hash,
                 after: Some(after_hash.clone()),
-                target: self.reached(&target, exists),
+                target: alone.then(|| target.relative()),
             }]
         };
         mark.dispatched(files)?;
-        if let Some(parent) = target.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| CapabilityError::Io {
-                path: destination.clone(),
-                source: e,
-            })?;
-        }
-        std::fs::write(&target, after.as_bytes()).map_err(|e| CapabilityError::Io {
-            path: destination.clone(),
-            source: e,
-        })?;
-        // Written, and the outcome not yet recorded.
-        oath_core::failpoint!("patch.written");
-        if target != resolved && exists {
-            std::fs::remove_file(&resolved).map_err(|e| CapabilityError::Io {
-                path: request.path.clone(),
-                source: e,
-            })?;
+        match read {
+            Some((read, _)) if moved => {
+                // The new written by handle, then the old unlinked by handle.
+                oath_core::failpoint!("file.resolved", at = target.subject("rename"));
+                source.verify().map_err(changed(&request.path))?;
+                target.verify().map_err(changed(&destination))?;
+                target
+                    .create(after.as_bytes())
+                    .map_err(changed(&destination))?;
+                // Written, and the outcome not yet recorded.
+                oath_core::failpoint!("patch.written");
+                source.remove(read).map_err(changed(&request.path))?;
+            }
+            Some((read, _)) => {
+                oath_core::failpoint!("file.resolved", at = target.subject("write"));
+                target.verify().map_err(changed(&destination))?;
+                target
+                    .write_in_place(read, after.as_bytes())
+                    .map_err(changed(&destination))?;
+                oath_core::failpoint!("patch.written");
+            }
+            None => {
+                oath_core::failpoint!("file.resolved", at = target.subject("create"));
+                target.verify().map_err(changed(&destination))?;
+                target
+                    .create(after.as_bytes())
+                    .map_err(changed(&destination))?;
+                oath_core::failpoint!("patch.written");
+            }
         }
 
         let diff = diff::unified(&destination, &before, &after);
+        let (workspace_revision, revision_not_computed) = self.workspace_revision();
         Ok(PatchOutcome {
             path: destination,
             new_hash: Some(after_hash),
             changed_ranges: diff.changed_ranges.clone(),
             diff_artifact_id: self.store_diff(&diff)?,
-            workspace_revision: self.workspace_revision(),
+            workspace_revision,
+            revision_not_computed,
         })
     }
 }
 
+/// A search being made by a walk: each file opened from its directory's handle
+/// as a read opens one, a link followed by the handle resolver and kept only
+/// when it lands inside the folder.
+struct Searching<'a> {
+    tree: &'a Tree,
+    request: &'a SearchRequest,
+    limit: usize,
+    hits: Vec<SearchHit>,
+    files: Vec<oath_core::context::SourceFile>,
+    truncated: bool,
+    files_searched: u64,
+}
+
+impl Searching<'_> {
+    /// Search the file at `shown`, which `open` opens, as a read opens one:
+    /// judged a regular file on its handle, bounded, and UTF-8.
+    fn search(
+        &mut self,
+        shown: &Path,
+        open: impl FnOnce() -> Option<(std::fs::File, rustix::fs::Stat)>,
+        budget: &mut Budget,
+    ) {
+        let relative = crate::isolation::manifest::written(shown);
+        // The work bound is charged before the glob is evaluated, not
+        // after. Testing the pattern first meant a pathological glob
+        // could burn unbounded time while `files_searched` stayed at
+        // zero, so the bound never applied to the work it names.
+        if self.files_searched as usize >= MAX_SEARCHED_FILES {
+            self.truncated = true;
+            return;
+        }
+        self.files_searched += 1;
+        if let Some(pattern) = &self.request.glob
+            && !glob::matches(pattern, &relative)
+        {
+            return;
+        }
+        // Judged, and not yet opened.
+        oath_core::failpoint!(
+            "file.resolved",
+            at = self.tree.subject("search", Path::new(&relative))
+        );
+        let Some((file, stat)) = open() else {
+            return;
+        };
+        if !budget.bytes(
+            u64::try_from(stat.st_size)
+                .unwrap_or(u64::MAX)
+                .min(MAX_FILE_BYTES),
+        ) {
+            return;
+        }
+        let Ok(text) = text_of(file, &stat, &relative) else {
+            return;
+        };
+        let hits_before = self.hits.len();
+        for (index, line) in text.lines().enumerate() {
+            if !line.contains(&self.request.query) {
+                continue;
+            }
+            if self.hits.len() >= self.limit {
+                self.truncated = true;
+                break;
+            }
+            self.hits.push(SearchHit {
+                path: relative.clone(),
+                line_number: index as u64 + 1,
+                text: line.to_owned(),
+            });
+        }
+        if self.hits.len() > hits_before {
+            self.files.push(oath_core::context::SourceFile {
+                path: relative,
+                content_hash: content_hash(text.as_bytes()),
+            });
+        }
+    }
+}
+
+impl walk::Visitor for Searching<'_> {
+    fn file(
+        &mut self,
+        dir: &OwnedFd,
+        name: &OsStr,
+        shown: &Path,
+        budget: &mut Budget,
+    ) -> std::io::Result<()> {
+        self.search(
+            shown,
+            || walk::open_regular(dir, name).ok().flatten(),
+            budget,
+        );
+        Ok(())
+    }
+
+    fn link(
+        &mut self,
+        _dir: &OwnedFd,
+        _name: &OsStr,
+        shown: &Path,
+        real: &Path,
+        budget: &mut Budget,
+    ) -> std::io::Result<Option<PathBuf>> {
+        // Containment is checked on this route too: a link is followed by
+        // the resolver, and kept only when it lands inside the folder, so a
+        // linked directory cannot carry the search out of the workspace and
+        // report a hit under a workspace-relative path that is a fiction.
+        let Ok(resolved) = self
+            .tree
+            .resolve(&crate::isolation::manifest::written(real))
+        else {
+            // Outside the root, or dangling. Either way not ours.
+            return Ok(None);
+        };
+        if resolved.is_directory() {
+            return Ok(Some(PathBuf::from(resolved.relative())));
+        }
+        if resolved.leaf_type() == Some(rustix::fs::FileType::RegularFile) {
+            self.search(shown, || resolved.open_read().ok().flatten(), budget);
+        }
+        Ok(None)
+    }
+
+    fn other(&mut self, _shown: &Path) -> std::io::Result<()> {
+        Ok(())
+    }
+
+    fn done(&self) -> bool {
+        self.truncated
+    }
+}
+
 impl LocalFilesystem {
-    /// This workspace's revision now, or `None` when it cannot be scanned.
-    fn workspace_revision(&self) -> Option<String> {
-        match crate::isolation::manifest::scan(self.root.path()) {
-            Ok(manifest) => Some(crate::isolation::manifest::revision(&manifest).to_string()),
+    /// This workspace's revision now, or, when it was not computed, why: a scan
+    /// past its bounds is partial and computes none, which a patch tolerates and
+    /// says.
+    fn workspace_revision(&self) -> (Option<String>, Option<String>) {
+        match crate::isolation::manifest::scan_within(self.root.path(), self.bounds) {
+            Ok(scanned) => match scanned.partial {
+                None => (
+                    Some(crate::isolation::manifest::revision(&scanned.manifest).to_string()),
+                    None,
+                ),
+                Some(partial) => (None, Some(partial.to_string())),
+            },
             Err(error) => {
                 tracing::warn!(%error, "a workspace's revision could not be read");
-                None
+                (None, Some(format!("the folder could not be read: {error}")))
             }
         }
-    }
-
-    /// The workspace-relative path of `resolved`, a file a patch writes as
-    /// [`WorkspaceRoot::resolve`] resolved it through the folder's links:
-    /// the target its dispatch mark names. `None`, which counts the patch as a
-    /// writer of every file of every folder, since another hard link may be in
-    /// any, when no one path names what it writes: a file written `in_place`
-    /// that has another hard link, whose content every name of it shows, and
-    /// one whose links cannot be read. A patch never writes the root itself,
-    /// which it cannot read or create as a file.
-    fn reached(&self, resolved: &Path, in_place: bool) -> Option<String> {
-        use std::os::unix::fs::MetadataExt as _;
-        if in_place && !std::fs::metadata(resolved).is_ok_and(|held| held.nlink() <= 1) {
-            return None;
-        }
-        self.root.relativize(resolved)
-    }
-
-    /// Whether a write at `relative`, as named or resolved through any link
-    /// in the root, changes or completes a directory git takes as a
-    /// repository without any `.git`: git metadata whatever it is named,
-    /// refused as one under a `.git` is.
-    fn writes_repository(&self, relative: &str) -> CapabilityResult<bool> {
-        if crate::protected::repository_written(self.root.path(), [relative]).is_some() {
-            return Ok(true);
-        }
-        let resolved = self.root.resolve(relative)?;
-        Ok(self.root.relativize(&resolved).is_some_and(|inside| {
-            !inside.is_empty()
-                && crate::protected::repository_written(self.root.path(), [inside.as_str()])
-                    .is_some()
-        }))
-    }
-
-    /// Whether `relative`, resolved through any link in the root, lands in a
-    /// protected path ([`WorkspaceRoot::is_protected`]).
-    fn resolves_protected(&self, relative: &str) -> CapabilityResult<bool> {
-        let resolved = self.root.resolve(relative)?;
-        Ok(self
-            .root
-            .relativize(&resolved)
-            .is_some_and(|inside| WorkspaceRoot::is_protected(&inside)))
     }
 
     fn store_diff(&self, diff: &diff::Diff) -> CapabilityResult<Option<ArtifactId>> {

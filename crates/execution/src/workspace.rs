@@ -10,18 +10,24 @@
 //! It is the containment rule for whichever directory a capability is given,
 //! a root or a view: a path that resolves outside it does not resolve at all.
 //!
-//! # Why containment is checked after canonicalization
+//! # Why containment is judged by walking handles
 //!
 //! Textual `..` stripping is not containment. A symlink inside the workspace
 //! pointing at `/etc` is a path that looks contained and is not, and the only
-//! way to tell is to ask the filesystem what the path actually names. So the
-//! root is canonicalized once at construction, every resolution canonicalizes
-//! what exists of the target, and the answer is a prefix comparison on real
-//! paths rather than on the strings a caller supplied.
+//! way to tell is to ask the filesystem what the path actually names. That
+//! asking was `canonicalize` and a prefix comparison on the real path, and
+//! every tool then opened the path again by its name, which a process writing
+//! the same folder could swap for a link in between. Since then a path is
+//! resolved by walking it from the root's handle one component at a time,
+//! following a link the host reads itself and keeping it only while it stays
+//! inside the root ([`crate::isolation`]'s handle resolver), and the file tools
+//! act through the handles that walk held. [`WorkspaceRoot::resolve`] answers
+//! with the same walk, for a caller that only needs to know where a path lands.
 
 use std::path::{Component, Path, PathBuf};
 
 use crate::error::{CapabilityError, CapabilityResult};
+use crate::isolation::handles::{Tree, Unresolved};
 
 /// One workspace view's root directory.
 #[derive(Debug, Clone)]
@@ -59,9 +65,12 @@ impl WorkspaceRoot {
 
     /// Resolve a workspace-relative path.
     ///
-    /// The target need not exist. Every component that *does* exist is inspected
-    /// with [`std::fs::symlink_metadata`], and a symlink is followed only when it
-    /// lands back inside the root.
+    /// The target need not exist. The path is walked from the root's handle
+    /// one component at a time, each opened without following a link, and a
+    /// symlink is followed by the walk itself only while it lands back inside
+    /// the root. What it returns is a name, for a caller that only needs to know
+    /// where a path lands; the file tools act through the walk's handles
+    /// instead.
     ///
     /// # Errors
     ///
@@ -71,55 +80,60 @@ impl WorkspaceRoot {
     /// whose target cannot be checked at all, so following it would be writing
     /// somewhere nobody has verified.
     pub fn resolve(&self, relative: &str) -> CapabilityResult<PathBuf> {
-        let outside = || CapabilityError::PathOutsideWorkspace {
+        let tree = Tree::open(&self.root).map_err(|source| CapabilityError::Io {
             path: relative.to_owned(),
-        };
-        if relative.is_empty() {
+            source,
+        })?;
+        let resolved = tree
+            .resolve(relative)
+            .map_err(|error| unresolved(relative, error))?;
+        Ok(resolved.host_path())
+    }
+
+    /// The content hash of the regular file `relative` names now, as a read
+    /// of it would report it, or `None` when nothing is there: resolved and
+    /// opened through handles as the file tools open one, judged a regular file
+    /// on its handle, and hashed at most to its size when it was opened, for a
+    /// host that compares a patch's files with its dispatch mark at its next
+    /// start.
+    ///
+    /// # Errors
+    ///
+    /// Returns the resolution's errors, and an error for a path through
+    /// something that is no directory, a directory, and anything that is not
+    /// a regular file, none of which a patch wrote.
+    pub fn file_hash(&self, relative: &str) -> CapabilityResult<Option<String>> {
+        let tree = Tree::open(&self.root).map_err(|source| CapabilityError::Io {
+            path: relative.to_owned(),
+            source,
+        })?;
+        let resolved = tree
+            .resolve(relative)
+            .map_err(|error| unresolved(relative, error))?;
+        if resolved.blocked() || resolved.is_directory() {
             return Err(CapabilityError::InvalidArguments {
-                detail: "an empty path names nothing".to_owned(),
+                detail: format!("{relative} is not a file"),
             });
         }
-
-        // Walk down from the root one component at a time. The earlier version
-        // canonicalized the deepest *existing* ancestor and appended the rest,
-        // which let a dangling symlink through: `canonicalize` fails on one, so
-        // it was treated as a not-yet-created leaf and `fs::write` then followed
-        // it out of the workspace. Checking each component as it is reached is
-        // what closes that, and it is also the only way to notice a symlink that
-        // appears part-way down a path whose ancestors are ordinary directories.
-        let mut resolved = self.root.clone();
-        for component in Path::new(relative).components() {
-            let name = match component {
-                Component::CurDir => continue,
-                Component::Normal(name) => name,
-                // Never workspace-relative, whatever they resolve to.
-                Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
-                    return Err(outside());
-                }
-            };
-            resolved.push(name);
-
-            let Ok(metadata) = std::fs::symlink_metadata(&resolved) else {
-                // Does not exist yet. Nothing to follow, and the components
-                // above were checked as they were reached.
-                continue;
-            };
-            if metadata.file_type().is_symlink() {
-                // A symlink is honoured only if its target is inside the root.
-                // `canonicalize` fails for a dangling one, which is refused
-                // rather than trusted.
-                let target = resolved.canonicalize().map_err(|_| outside())?;
-                if !target.starts_with(&self.root) {
-                    return Err(outside());
-                }
-                resolved = target;
+        if !resolved.exists() {
+            return Ok(None);
+        }
+        let Some((file, stat)) = resolved
+            .open_read()
+            .map_err(|error| unresolved(relative, error))?
+        else {
+            return Err(CapabilityError::UnsupportedOperation {
+                detail: format!("{relative} is not a regular file"),
+            });
+        };
+        let size = u64::try_from(stat.st_size).unwrap_or(u64::MAX);
+        let hash = crate::isolation::handles::hash_open(file, size).map_err(|source| {
+            CapabilityError::Io {
+                path: relative.to_owned(),
+                source,
             }
-        }
-
-        if !resolved.starts_with(&self.root) {
-            return Err(outside());
-        }
-        Ok(resolved)
+        })?;
+        Ok(Some(hash.to_string()))
     }
 
     /// Whether `relative` names anything inside Git's own metadata.
@@ -185,6 +199,33 @@ impl WorkspaceRoot {
             .map(|c| c.as_os_str().to_string_lossy().into_owned())
             .collect();
         Some(parts.join("/"))
+    }
+}
+
+/// A path that did not resolve through handles, as the error a capability
+/// call gives: one changed between its resolution and its use is a changed
+/// precondition, nothing read or written.
+pub(crate) fn unresolved(path: &str, error: Unresolved) -> CapabilityError {
+    match error {
+        Unresolved::Empty => CapabilityError::InvalidArguments {
+            detail: "an empty path names nothing".to_owned(),
+        },
+        Unresolved::Outside => CapabilityError::PathOutsideWorkspace {
+            path: path.to_owned(),
+        },
+        Unresolved::Changed => CapabilityError::PatchConflict {
+            path: path.to_owned(),
+            detail: crate::capability::filesystem::CHANGED_SINCE_RESOLVED.to_owned(),
+        },
+        Unresolved::Io(source) if source.kind() == std::io::ErrorKind::NotFound => {
+            CapabilityError::PathNotFound {
+                path: path.to_owned(),
+            }
+        }
+        Unresolved::Io(source) => CapabilityError::Io {
+            path: path.to_owned(),
+            source,
+        },
     }
 }
 
@@ -307,5 +348,43 @@ mod tests {
             WorkspaceRoot::open(dir.path().join("missing")),
             Err(CapabilityError::PathNotFound { .. })
         ));
+    }
+
+    // A patch's file is hashed at the next start through the file tools'
+    // resolver and a handle, never through a link out of the folder, never
+    // waiting on a FIFO, and never as absent when something that is no file
+    // stands on the way.
+    #[test]
+    #[cfg(unix)]
+    fn a_files_hash_is_read_through_handles() {
+        let (dir, root) = workspace();
+        assert_eq!(
+            root.file_hash("src/lib.rs").unwrap(),
+            Some(crate::capability::content_hash(b"fn main() {}\n"))
+        );
+        assert_eq!(root.file_hash("src/missing.rs").unwrap(), None);
+        assert!(root.file_hash("src/lib.rs/x").is_err(), "through a file");
+        assert!(root.file_hash("src").is_err(), "a directory");
+        std::os::unix::fs::symlink("/etc/passwd", dir.path().join("out")).unwrap();
+        assert!(matches!(
+            root.file_hash("out"),
+            Err(CapabilityError::PathOutsideWorkspace { .. })
+        ));
+        rustix::fs::mknodat(
+            rustix::fs::CWD,
+            dir.path().join("src/fifo"),
+            rustix::fs::FileType::Fifo,
+            rustix::fs::Mode::from_raw_mode(0o644),
+            0,
+        )
+        .unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(root.file_hash("src/fifo").is_err());
+        });
+        assert!(
+            rx.recv_timeout(std::time::Duration::from_secs(20))
+                .expect("the host never waits on a FIFO")
+        );
     }
 }

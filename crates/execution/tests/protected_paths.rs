@@ -913,6 +913,108 @@ fn a_dropped_supervisor_walks_its_process_workspace_before_recording_its_end() {
     );
 }
 
+// Every judgement of a file tool's path is made from its one resolution through
+// handles, so a link inside the folder leading into `.git`, into `.oath`, into
+// a directory git takes as a repository or to a classified path is refused or
+// asked about as the path it reaches is, named as the patched path or as a
+// rename's destination; and a file sent away through such a link is refused.
+#[test]
+fn a_link_into_a_protected_or_classified_path_is_judged_as_the_path_it_reaches() {
+    use oath_execution::capability::filesystem::{
+        FilesystemCapability, LocalFilesystem, PatchOperation, PatchRequest,
+    };
+    let mut lab = Lab::new();
+    std::fs::create_dir_all(lab.workspace.join(".git")).unwrap();
+    std::fs::write(lab.workspace.join(".git/config"), "[core]\n").unwrap();
+    std::fs::create_dir_all(lab.workspace.join("bare/objects")).unwrap();
+    std::fs::create_dir_all(lab.workspace.join("bare/refs")).unwrap();
+    std::fs::create_dir_all(lab.workspace.join("deploy")).unwrap();
+    std::fs::write(lab.workspace.join("deploy/ci.yml"), "on: push\n").unwrap();
+    for (link, target) in [
+        ("git", ".git"),
+        ("repo", "bare"),
+        ("ci", "deploy"),
+        ("config", ".git/config"),
+    ] {
+        std::os::unix::fs::symlink(target, lab.workspace.join(link)).unwrap();
+    }
+    lab.classified = ClassifiedPaths::of(["deploy".to_owned()]);
+    let filesystem = LocalFilesystem::new(
+        WorkspaceRoot::open(&lab.workspace).unwrap(),
+        Arc::new(
+            lab.world
+                .broker(FULL.iter().map(|g| lab.world.host_grant(g)).collect()),
+        ),
+        Arc::clone(&lab.artifacts),
+    )
+    .with_classified(lab.classified.clone());
+    let create = |path: &str| PatchRequest {
+        path: path.into(),
+        expected_hash: None,
+        operations: vec![PatchOperation::CreateFile {
+            content: "planted\n".into(),
+        }],
+    };
+    let rename = |to: &str| PatchRequest {
+        path: "src/lib.rs".into(),
+        expected_hash: None,
+        operations: vec![PatchOperation::Rename { to: to.into() }],
+    };
+    for request in [
+        create("git/hooks/pre-commit"),
+        create("repo/HEAD"),
+        rename("git/hooks/post-checkout"),
+        rename("repo/HEAD"),
+    ] {
+        let refused = runtime()
+            .block_on(filesystem.patch(&lab.context(), &request))
+            .unwrap_err();
+        assert!(
+            matches!(refused, CapabilityError::ProtectedPath { .. }),
+            "{request:?}: {refused:?}"
+        );
+    }
+    for request in [create("ci/deploy.yml"), rename("ci/moved.yml")] {
+        let asked = runtime()
+            .block_on(filesystem.patch(&lab.context(), &request))
+            .unwrap_err();
+        assert!(
+            matches!(&asked, CapabilityError::ApprovalRequired { capability, .. }
+                if capability.to_string() == "workspace.protected_path_write"),
+            "{request:?}: {asked:?}"
+        );
+    }
+    // Asked about before it was authorized; refused when a patch reaches it
+    // under an authorization for another path, which does not cover it.
+    let authorization = filesystem
+        .authorize_patch(&lab.context(), &create("src/plain.rs"))
+        .unwrap();
+    let refused = runtime()
+        .block_on(filesystem.patch_authorized(
+            authorization,
+            &create("ci/late.yml"),
+            &mut Unjournaled,
+        ))
+        .unwrap_err();
+    assert!(
+        matches!(refused, CapabilityError::NotAuthorized { .. }),
+        "{refused:?}"
+    );
+    assert!(!lab.workspace.join("deploy/deploy.yml").exists());
+    assert!(!lab.workspace.join("bare/HEAD").exists());
+    assert!(!lab.workspace.join(".git/hooks").exists());
+    assert!(lab.workspace.join("src/lib.rs").exists());
+
+    let authorization = filesystem.authorize_read(&lab.context()).unwrap();
+    let refused = filesystem
+        .read_to_send(&authorization, "config", 1 << 20)
+        .unwrap_err();
+    assert!(
+        matches!(refused, CapabilityError::ProtectedPath { .. }),
+        "{refused:?}"
+    );
+}
+
 // The file tools write a classified path only under
 // `workspace.protected_path_write` naming it, which the host's built-in rule
 // asks the person about; with a standing answer for its directory the write

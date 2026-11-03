@@ -55,7 +55,10 @@
 //!   is the caller's to decide and record;
 //! * [`isolation`] — workspace roots and views, change sets, the all-or-nothing
 //!   publish journal and the recovery a host runs before it serves, a change set's verification views, and publishing through
-//!   directory handles under a lock per target;
+//!   directory handles under a lock per target; the handle resolver every file tool resolves a path with, following a link
+//!   inside the folder itself and acting through the handles its one walk held, and [`isolation::walk`], the one walk of a tree
+//!   a process can write, through handles and bounded in bytes, entries and time, on which a revision scan, a copy view, a
+//!   verifier's copy, a snapshot's modes, a search and a publish's judgement run;
 //! * [`package`] — an extension's package, read through the same no-follow
 //!   directory handles, so a link in it is refused rather than followed, as a project's instruction file is too;
 //! * [`credential`] — the host's credential resolver, over the Secret Service

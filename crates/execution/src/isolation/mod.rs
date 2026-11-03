@@ -77,12 +77,12 @@
 mod copy;
 pub mod diff;
 pub mod git;
-mod handles;
+pub(crate) mod handles;
 pub use handles::Bounded;
 pub mod manifest;
+pub mod walk;
 
 use std::collections::BTreeSet;
-use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -112,6 +112,7 @@ use crate::broker::CapabilityBroker;
 use crate::capability::{Authorization, CapabilityContext};
 use crate::error::{CapabilityError, CapabilityResult};
 use git::Git;
+use handles::Reached;
 use manifest::FileState;
 
 /// Who a workspace act is done for, recorded on its event.
@@ -230,6 +231,9 @@ pub struct WorkspaceService {
     git: Option<Git>,
     /// Each root's classified paths, which no change set publishes.
     classifications: Option<Arc<dyn crate::protected::Classifications>>,
+    /// The bounds of its walks of a folder a process can write: a copy
+    /// view, a verifier's copy, a scan and a snapshot's modes.
+    bounds: walk::Bounds,
 }
 
 impl WorkspaceService {
@@ -259,7 +263,27 @@ impl WorkspaceService {
             locks,
             git: Git::find(),
             classifications: None,
+            bounds: walk::Bounds::HOST,
         })
+    }
+
+    /// The same service, its walks bounded by `bounds` rather than
+    /// [`walk::Bounds::HOST`]: for a test that shows a copy or a scan past its
+    /// bounds refused without making a folder of the host's size.
+    #[must_use]
+    pub const fn with_walk_bounds(mut self, bounds: walk::Bounds) -> Self {
+        self.bounds = bounds;
+        self
+    }
+
+    /// The manifest of the folder at `dir`, whole within this service's
+    /// bounds, or refused past them.
+    fn scan(&self, dir: &Path) -> std::io::Result<WorkspaceManifest> {
+        let scanned = manifest::scan_within(dir, self.bounds)?;
+        match scanned.partial {
+            None => Ok(scanned.manifest),
+            Some(partial) => Err(walk::TooLarge(partial).into_io()),
+        }
     }
 
     /// The same service, refusing to publish a change set that names a path
@@ -375,9 +399,9 @@ impl WorkspaceService {
             None => {
                 let staging = self.views.join(STAGING).join(id.to_string());
                 std::fs::create_dir(&staging)?;
-                if let Err(error) = copy::copy_tree(&source, &staging) {
+                if let Err(error) = copy::copy_within(&source, &staging, None, self.bounds) {
                     remove_dir(&staging);
-                    return Err(error.into());
+                    return Err(walked(error, "copy"));
                 }
                 std::fs::rename(&staging, &dir)?;
                 (WorkspaceBackendKind::Copy, None)
@@ -388,9 +412,10 @@ impl WorkspaceService {
             // "no writes" is enforced on disk, before anything is recorded, so
             // no view is ever recorded writable by mistake.
             if mode == WorkspaceMode::SnapshotRo {
-                make_read_only(&dir)?;
+                make_read_only(&dir, self.bounds)
+                    .map_err(|error| walked(error, "make read-only"))?;
             }
-            let manifest = manifest::scan(&dir)?;
+            let manifest = self.scan(&dir).map_err(|error| walked(error, "scan"))?;
             manifest.validate().map_err(StoreError::from)?;
             let manifest_id = self.store_durable(
                 &manifest.canonical_bytes(),
@@ -432,7 +457,7 @@ impl WorkspaceService {
         target: &Workspace,
     ) -> WorkspaceResult<(oath_core::workspace::WorkspaceManifest, BTreeSet<String>)> {
         let dir = self.directory(target);
-        let mut current = manifest::scan(&dir)?;
+        let mut current = self.scan(&dir).map_err(|error| walked(error, "scan"))?;
         let mut left_out = BTreeSet::new();
         if let (true, Some(git)) = (target.is_root(), &self.git) {
             let tracked = git.tracked(&dir).map_err(|e| WorkspaceError::Refused {
@@ -504,9 +529,20 @@ impl WorkspaceService {
         let staging = self.views.join(STAGING).join(id.to_string());
         std::fs::create_dir(&staging)?;
         let made = (|| {
-            copy::copy_tree_except(&self.directory(&target), &staging, &left_out)?;
+            copy::copy_within(
+                &self.directory(&target),
+                &staging,
+                Some(&left_out),
+                self.bounds,
+            )
+            .map_err(|error| walked(error, "copy"))?;
             let executable_changes = self.executable_changes(&changeset)?;
-            let dispositions = dispositions(&staging, &changeset, &executable_changes)?;
+            let dispositions = dispositions(
+                &handles::Tree::open(&staging)?,
+                &changeset,
+                &executable_changes,
+                self.bounds,
+            )?;
             let foreign = foreign_paths(&changeset, &dispositions);
             if !foreign.is_empty() {
                 return Err(WorkspaceError::Refused {
@@ -616,9 +652,11 @@ impl WorkspaceService {
     /// Returns the error that stopped the scan.
     pub fn revision(&self, workspace_id: WorkspaceId) -> WorkspaceResult<ContentDigest> {
         let workspace = self.get(workspace_id)?;
-        Ok(manifest::revision(&manifest::scan(
-            &self.directory(&workspace),
-        )?))
+        Ok(manifest::revision(
+            &self
+                .scan(&self.directory(&workspace))
+                .map_err(|error| walked(error, "scan"))?,
+        ))
     }
 
     // ── Change sets ───────────────────────────────────────────────────────
@@ -734,8 +772,15 @@ impl WorkspaceService {
         let dir = self.directory(&view);
         // A path its agent made unreadable is the agent's to fix, not the
         // host's failure.
-        let mut current = manifest::scan(&dir).map_err(|error| {
-            if error.kind() == std::io::ErrorKind::PermissionDenied {
+        let mut current = self.scan(&dir).map_err(|error| {
+            if let Some(too_large) = walk::TooLarge::of(&error) {
+                WorkspaceError::Unpublishable {
+                    reason: format!(
+                        "{}; make it smaller, and keep build output out of it",
+                        too_large.0
+                    ),
+                }
+            } else if error.kind() == std::io::ErrorKind::PermissionDenied {
                 WorkspaceError::Unpublishable {
                     reason: format!("a path in the view cannot be read: {error}"),
                 }
@@ -804,7 +849,7 @@ impl WorkspaceService {
                     if let Some(meddle) = meddle {
                         meddle(path);
                     }
-                    let bytes = match view_tree.read(path) {
+                    let bytes = match view_tree.read(path, MAX_CHANGESET_BYTES as u64) {
                         Ok(Some((bytes, _))) => bytes,
                         Ok(None) | Err(_) => {
                             return Err(WorkspaceError::Unpublishable {
@@ -829,7 +874,7 @@ impl WorkspaceService {
             // The diff shows the base where the parent still holds it; a base
             // the parent has since changed is not kept anywhere to show.
             let before_bytes = before.and_then(|entry| {
-                let (bytes, _) = parent_tree.read(path).ok()??;
+                let (bytes, _) = parent_tree.read(path, MAX_CHANGESET_BYTES as u64).ok()??;
                 (manifest::hash_bytes(&bytes) == entry.hash).then_some(bytes)
             });
             if let Some(bytes) = &before_bytes {
@@ -1196,7 +1241,12 @@ impl WorkspaceService {
         let publish = PublishTag::new(journal_id, target.id);
 
         let executable_changes = self.executable_changes(&changeset)?;
-        let dispositions = dispositions(&dir, &changeset, &executable_changes)?;
+        let dispositions = dispositions(
+            &handles::Tree::open(&dir)?,
+            &changeset,
+            &executable_changes,
+            self.bounds,
+        )?;
         let foreign = foreign_paths(&changeset, &dispositions);
         if !foreign.is_empty() {
             self.commit(
@@ -1223,18 +1273,20 @@ impl WorkspaceService {
         let tree = handles::Tree::open(&dir)?;
         let mut backups = Vec::with_capacity(changeset.file_changes.len());
         for change in &changeset.file_changes {
-            let (backup_artifact_id, mode) = match reach(&dir, &change.path)? {
-                Reach::Real(FileState::File { .. }) => match tree.read(&change.path)? {
-                    Some((bytes, mode)) => (
-                        Some(self.store_durable(
-                            &bytes,
-                            ArtifactKind::Blob,
-                            "application/octet-stream",
-                        )?),
-                        Some(mode & MODE_BITS),
-                    ),
-                    None => (None, None),
-                },
+            let (backup_artifact_id, mode) = match tree.reach(&change.path)? {
+                Reached::Real(FileState::File { .. }) => {
+                    match tree.read(&change.path, MAX_CHANGESET_BYTES as u64)? {
+                        Some((bytes, mode)) => (
+                            Some(self.store_durable(
+                                &bytes,
+                                ArtifactKind::Blob,
+                                "application/octet-stream",
+                            )?),
+                            Some(mode & MODE_BITS),
+                        ),
+                        None => (None, None),
+                    }
+                }
                 _ => (None, None),
             };
             backups.push(PublishBackup {
@@ -1314,7 +1366,12 @@ impl WorkspaceService {
             tracing::warn!(%error, "a change set's base cannot be read; keeping target modes");
             vec![false; changeset.file_changes.len()]
         });
-        let dispositions = dispositions(&dir, &changeset, &executable_changes)?;
+        let dispositions = dispositions(
+            &handles::Tree::open(&dir)?,
+            &changeset,
+            &executable_changes,
+            self.bounds,
+        )?;
         let mut foreign = foreign_paths(&changeset, &dispositions);
 
         if foreign.is_empty() {
@@ -1359,7 +1416,12 @@ impl WorkspaceService {
         let target = self.get(journal.target_workspace_id)?;
         let dir = self.directory(&target);
         let unchanged = vec![false; changeset.file_changes.len()];
-        let dispositions = dispositions(&dir, changeset, &unchanged)?;
+        let dispositions = dispositions(
+            &handles::Tree::open(&dir)?,
+            changeset,
+            &unchanged,
+            self.bounds,
+        )?;
         let backup_of = |path: &str| journal.backups.iter().find(|b| b.path == path);
         let written: Vec<&FileChange> = changeset
             .file_changes
@@ -1847,6 +1909,65 @@ pub fn read_project_file(
     handles::Tree::open(root)?.read_bounded(relative, limit)
 }
 
+/// What a project's directory holds, read through handles
+/// ([`list_project_dir`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProjectDirectory {
+    /// It, or a directory on the way, does not exist.
+    Absent,
+    /// It, or a directory on the way, is a link or a file: nothing is
+    /// reached through it.
+    NotADirectory,
+    /// The names of its entries, whatever each is: a caller reads each
+    /// through [`read_project_file`], which judges it.
+    Entries(Vec<std::ffi::OsString>),
+}
+
+/// The entries of the directory at `relative` in the folder at `root`,
+/// through no-follow directory handles, as [`read_project_file`] reads a
+/// file: each directory on the way, and it, opened without following a
+/// link from the handle of the one before. What a project's policy files
+/// are listed.
+///
+/// # Errors
+///
+/// Returns the I/O error that stopped it, other than one of those.
+pub fn list_project_dir(root: &Path, relative: &str) -> std::io::Result<ProjectDirectory> {
+    use std::os::unix::ffi::OsStrExt as _;
+    let tree = handles::Tree::open(root)?;
+    let mut current = rustix::fs::openat(
+        tree.root(),
+        c".",
+        handles::DIRECTORY,
+        rustix::fs::Mode::empty(),
+    )?;
+    for name in relative.split('/').filter(|name| !name.is_empty()) {
+        current = match rustix::fs::openat(
+            &current,
+            name,
+            handles::DIRECTORY,
+            rustix::fs::Mode::empty(),
+        ) {
+            Ok(next) => next,
+            Err(rustix::io::Errno::NOENT) => return Ok(ProjectDirectory::Absent),
+            Err(rustix::io::Errno::LOOP | rustix::io::Errno::NOTDIR) => {
+                return Ok(ProjectDirectory::NotADirectory);
+            }
+            Err(errno) => return Err(errno.into()),
+        };
+    }
+    let mut names = Vec::new();
+    for entry in rustix::fs::Dir::read_from(&current)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        if name == c"." || name == c".." {
+            continue;
+        }
+        names.push(std::ffi::OsStr::from_bytes(name.to_bytes()).to_owned());
+    }
+    Ok(ProjectDirectory::Entries(names))
+}
+
 /// The root for the directory at `dir`, recorded the first time any session
 /// opens it (one root per canonical directory).
 ///
@@ -1920,6 +2041,18 @@ fn created(workspace: &Workspace) -> DomainEvent {
     DomainEvent::WorkspaceCreated(WorkspaceCreated::from(workspace))
 }
 
+/// A walk's error as a workspace error: one past its bounds refused, saying
+/// which and that the folder is too large to `what` whole, never taken for a
+/// whole copy or manifest; any other the I/O error it is.
+fn walked(error: std::io::Error, what: &str) -> WorkspaceError {
+    match walk::TooLarge::of(&error) {
+        Some(too_large) => WorkspaceError::Refused {
+            reason: format!("the folder is too large to {what} whole: {}", too_large.0),
+        },
+        None => error.into(),
+    }
+}
+
 fn refused(reason: &str) -> WorkspaceError {
     WorkspaceError::Refused {
         reason: reason.to_owned(),
@@ -1949,43 +2082,152 @@ fn remove_dir(dir: &Path) {
 }
 
 /// Take the write bits from every file and directory under `dir`, and from
-/// `dir`, following no link.
-fn make_read_only(dir: &Path) -> std::io::Result<()> {
-    for entry in std::fs::read_dir(dir)? {
-        let entry = entry?;
-        let kind = entry.file_type()?;
-        if kind.is_dir() {
-            make_read_only(&entry.path())?;
-        } else if kind.is_file() {
-            strip_write_bits(&entry.path())?;
-        }
+/// `dir`, following no link: walked as the host walks any tree a process can
+/// write ([`walk`]), each file's mode changed through a handle that names it
+/// and no link put there since, and each directory's through its own handle
+/// once its entries are done. A walk past its bounds fails, so no view is
+/// recorded read-only that is not.
+fn make_read_only(dir: &Path, bounds: walk::Bounds) -> std::io::Result<()> {
+    let tree = handles::Tree::open(dir)?;
+    let start = rustix::fs::openat(
+        tree.root(),
+        c".",
+        handles::DIRECTORY,
+        rustix::fs::Mode::empty(),
+    )?;
+    let mut budget = walk::Budget::new(bounds);
+    walk::walk(
+        "read-only",
+        &tree,
+        start,
+        PathBuf::new(),
+        PathBuf::new(),
+        false,
+        &mut budget,
+        &mut ReadOnly,
+    )?;
+    match budget.stopped() {
+        None => Ok(()),
+        Some(partial) => Err(walk::TooLarge(partial).into_io()),
     }
-    strip_write_bits(dir)
 }
 
-fn strip_write_bits(path: &Path) -> std::io::Result<()> {
-    let mode = std::fs::symlink_metadata(path)?.permissions().mode() & MODE_BITS;
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode & !0o222))
+/// A walk taking the write bits away.
+struct ReadOnly;
+
+impl walk::Visitor for ReadOnly {
+    fn left(&mut self, shown: &Path, dir: &std::os::fd::OwnedFd) -> std::io::Result<()> {
+        let mode = rustix::fs::fstat(dir)?.st_mode & MODE_BITS;
+        rustix::fs::fchmod(dir, rustix::fs::Mode::from_raw_mode(mode & !0o222))
+            .map_err(|errno| walk::at(shown, errno.into()))
+    }
+
+    fn file(
+        &mut self,
+        dir: &std::os::fd::OwnedFd,
+        name: &std::ffi::OsStr,
+        shown: &Path,
+        _budget: &mut walk::Budget,
+    ) -> std::io::Result<()> {
+        // A file swapped for anything else since it was judged is left as
+        // it is: its mode is not the host's to change.
+        if let Some((handle, mode)) =
+            walk::path_handle(dir, name, rustix::fs::FileType::RegularFile)
+                .map_err(|e| walk::at(shown, e))?
+        {
+            walk::chmod_held(&handle, mode & !0o222).map_err(|e| walk::at(shown, e))?;
+        }
+        Ok(())
+    }
+
+    fn other(&mut self, _shown: &Path) -> std::io::Result<()> {
+        Ok(())
+    }
 }
 
 /// Give every directory under `dir`, and `dir`, back its owner's bits, so it
 /// can be emptied. Best effort: what cannot be changed is left for the
-/// removal to report.
+/// removal to report. Walked as the host walks any tree a process can write
+/// ([`walk`]), each directory's mode changed through a handle that names it,
+/// never by a name a link could have been put at, so a link swapped into a view
+/// being removed gives nothing outside it its bits.
 fn make_writable(dir: &Path) {
-    let Ok(metadata) = std::fs::symlink_metadata(dir) else {
-        return;
-    };
-    if !metadata.file_type().is_dir() {
-        return;
+    let given = (|| -> std::io::Result<()> {
+        let parent = dir.parent().unwrap_or(dir);
+        let name = dir.file_name().unwrap_or_default();
+        let parent = rustix::fs::open(
+            parent,
+            rustix::fs::OFlags::RDONLY
+                | rustix::fs::OFlags::DIRECTORY
+                | rustix::fs::OFlags::CLOEXEC,
+            rustix::fs::Mode::empty(),
+        )?;
+        let Some(start) = walk::Visitor::unreadable(&mut Writable, &parent, name, Path::new(""))?
+        else {
+            return Ok(());
+        };
+        let tree = handles::Tree::open(dir)?;
+        let mut budget = walk::Budget::new(walk::Bounds::HOST);
+        walk::walk(
+            "writable",
+            &tree,
+            start,
+            PathBuf::new(),
+            PathBuf::new(),
+            false,
+            &mut budget,
+            &mut Writable,
+        )
+    })();
+    if let Err(error) = given {
+        tracing::warn!(%error, "a workspace directory could not be made writable to remove it");
     }
-    let mode = metadata.permissions().mode() & MODE_BITS;
-    let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(mode | 0o700));
-    if let Ok(entries) = std::fs::read_dir(dir) {
-        for entry in entries.flatten() {
-            if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
-                make_writable(&entry.path());
-            }
+}
+
+/// A walk giving each directory its owner's bits back.
+struct Writable;
+
+impl walk::Visitor for Writable {
+    fn entered(&mut self, shown: &Path, dir: &std::os::fd::OwnedFd) -> std::io::Result<()> {
+        let mode = rustix::fs::fstat(dir)?.st_mode & MODE_BITS;
+        if mode & 0o700 != 0o700 {
+            rustix::fs::fchmod(dir, rustix::fs::Mode::from_raw_mode(mode | 0o700))
+                .map_err(|errno| walk::at(shown, errno.into()))?;
         }
+        Ok(())
+    }
+
+    fn unreadable(
+        &mut self,
+        parent: &std::os::fd::OwnedFd,
+        name: &std::ffi::OsStr,
+        shown: &Path,
+    ) -> std::io::Result<Option<std::os::fd::OwnedFd>> {
+        let Some((handle, mode)) = walk::path_handle(parent, name, rustix::fs::FileType::Directory)
+            .map_err(|e| walk::at(shown, e))?
+        else {
+            return Ok(None);
+        };
+        walk::chmod_held(&handle, mode | 0o700).map_err(|e| walk::at(shown, e))?;
+        // Opened again through the handle itself, so it is the directory
+        // whose bits were given and no other put at its name since.
+        rustix::fs::openat(&handle, c".", handles::DIRECTORY, rustix::fs::Mode::empty())
+            .map(Some)
+            .map_err(|errno| walk::at(shown, errno.into()))
+    }
+
+    fn file(
+        &mut self,
+        _dir: &std::os::fd::OwnedFd,
+        _name: &std::ffi::OsStr,
+        _shown: &Path,
+        _budget: &mut walk::Budget,
+    ) -> std::io::Result<()> {
+        Ok(())
+    }
+
+    fn other(&mut self, _shown: &Path) -> std::io::Result<()> {
+        Ok(())
     }
 }
 
@@ -2055,42 +2297,6 @@ enum Disposition {
     Foreign,
 }
 
-/// How a path in the target is reached from the root.
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum Reach {
-    /// Through real directories, or not at all because one is missing; what
-    /// is at the path, `Absent` when a directory on the way is missing.
-    Real(FileState),
-    /// Through a regular file standing where a directory is needed, at this
-    /// workspace-relative path.
-    ThroughFile(String),
-    /// Through a link or anything else that is not a directory.
-    ThroughOther,
-}
-
-fn reach(dir: &Path, path: &str) -> std::io::Result<Reach> {
-    let mut current = dir.to_path_buf();
-    let mut components: Vec<&str> = path.split('/').collect();
-    components.pop();
-    let mut walked = Vec::new();
-    for component in components {
-        current.push(component);
-        walked.push(component);
-        match std::fs::symlink_metadata(&current) {
-            Ok(metadata) if metadata.file_type().is_dir() => {}
-            Ok(metadata) if metadata.file_type().is_file() => {
-                return Ok(Reach::ThroughFile(walked.join("/")));
-            }
-            Ok(_) => return Ok(Reach::ThroughOther),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                return Ok(Reach::Real(FileState::Absent));
-            }
-            Err(error) => return Err(error),
-        }
-    }
-    Ok(Reach::Real(manifest::file_state(&dir.join(path))?))
-}
-
 /// Every change's disposition. Deletions are judged first, because what they
 /// remove is what the other changes may stand on: a file the change set
 /// deletes may be where a directory goes, and a directory its deletions empty
@@ -2100,9 +2306,10 @@ fn reach(dir: &Path, path: &str) -> std::io::Result<Reach> {
 /// file's executable bit; one it did not change is not part of whether the
 /// file is already written, because a publish keeps the target's own.
 fn dispositions(
-    dir: &Path,
+    tree: &handles::Tree,
     changeset: &WorkspaceChangeSet,
     executable_changes: &[bool],
+    bounds: walk::Bounds,
 ) -> std::io::Result<Vec<Disposition>> {
     let changes = &changeset.file_changes;
     let mut out = vec![Disposition::Foreign; changes.len()];
@@ -2111,16 +2318,16 @@ fn dispositions(
         if change.kind != FileChangeKind::Deleted {
             continue;
         }
-        out[index] = match reach(dir, &change.path)? {
-            Reach::ThroughOther => Disposition::Foreign,
+        out[index] = match tree.reach(&change.path)? {
+            Reached::ThroughOther => Disposition::Foreign,
             // Nothing can be at a path whose parent is a file.
-            Reach::ThroughFile(_) | Reach::Real(FileState::Absent) => Disposition::Written,
-            Reach::Real(FileState::File { hash, .. })
+            Reached::ThroughFile(_) | Reached::Real(FileState::Absent) => Disposition::Written,
+            Reached::Real(FileState::File { hash, .. })
                 if Some(&hash) == change.base_hash.as_ref() =>
             {
                 Disposition::Unwritten
             }
-            Reach::Real(_) => Disposition::Foreign,
+            Reached::Real(_) => Disposition::Foreign,
         };
         if out[index] != Disposition::Foreign {
             removed.insert(change.path.clone());
@@ -2130,10 +2337,10 @@ fn dispositions(
         if change.kind == FileChangeKind::Deleted {
             continue;
         }
-        let state = match reach(dir, &change.path)? {
-            Reach::Real(state) => state,
-            Reach::ThroughFile(file) if removed.contains(&file) => FileState::Absent,
-            Reach::ThroughFile(_) | Reach::ThroughOther => {
+        let state = match tree.reach(&change.path)? {
+            Reached::Real(state) => state,
+            Reached::ThroughFile(file) if removed.contains(&file) => FileState::Absent,
+            Reached::ThroughFile(_) | Reached::ThroughOther => {
                 out[index] = Disposition::Foreign;
                 continue;
             }
@@ -2154,7 +2361,7 @@ fn dispositions(
             FileState::Absent if change.kind == FileChangeKind::Added => Disposition::Unwritten,
             FileState::Directory
                 if change.kind == FileChangeKind::Added
-                    && vacated(&dir.join(&change.path), &change.path, &removed)? =>
+                    && vacated(tree, &change.path, &removed, bounds)? =>
             {
                 Disposition::Unwritten
             }
@@ -2164,26 +2371,75 @@ fn dispositions(
     Ok(out)
 }
 
-/// Whether the directory at `path` holds nothing but directories and files in
-/// `removed`, so the change set's own deletions leave it empty.
-fn vacated(path: &Path, relative: &str, removed: &BTreeSet<String>) -> std::io::Result<bool> {
-    for entry in std::fs::read_dir(path)? {
-        let entry = entry?;
-        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
-            return Ok(false);
-        };
-        let child = format!("{relative}/{name}");
-        let kind = entry.file_type()?;
-        let gone = if kind.is_dir() {
-            vacated(&entry.path(), &child, removed)?
+/// Whether the directory at `relative` holds nothing but directories and
+/// files in `removed`, so the change set's own deletions leave it empty:
+/// walked as the host walks any tree a process can write, through handles
+/// and within its bounds ([`walk`]), a link, anything that is not a regular
+/// file, a name that is not UTF-8, and a walk that could not finish each
+/// leaving it not vacated.
+fn vacated(
+    tree: &handles::Tree,
+    relative: &str,
+    removed: &BTreeSet<String>,
+    bounds: walk::Bounds,
+) -> std::io::Result<bool> {
+    let Some(start) = tree.directory(relative)? else {
+        return Ok(false);
+    };
+    let mut vacating = Vacating {
+        removed,
+        kept: false,
+    };
+    let mut budget = walk::Budget::new(bounds);
+    walk::walk(
+        "vacated",
+        tree,
+        start,
+        PathBuf::from(relative),
+        PathBuf::from(relative),
+        false,
+        &mut budget,
+        &mut vacating,
+    )?;
+    Ok(!vacating.kept && budget.stopped().is_none())
+}
+
+/// A walk finding whether a directory's every file is removed.
+struct Vacating<'a> {
+    removed: &'a BTreeSet<String>,
+    kept: bool,
+}
+
+impl walk::Visitor for Vacating<'_> {
+    fn admit(&mut self, name: &std::ffi::OsStr, _shown: &Path) -> walk::Admit {
+        if name.to_str().is_none() {
+            walk::Admit::Other
         } else {
-            kind.is_file() && removed.contains(&child)
-        };
-        if !gone {
-            return Ok(false);
+            walk::Admit::Judge
         }
     }
-    Ok(true)
+
+    fn file(
+        &mut self,
+        _dir: &std::os::fd::OwnedFd,
+        _name: &std::ffi::OsStr,
+        shown: &Path,
+        _budget: &mut walk::Budget,
+    ) -> std::io::Result<()> {
+        if !self.removed.contains(&manifest::written(shown)) {
+            self.kept = true;
+        }
+        Ok(())
+    }
+
+    fn other(&mut self, _shown: &Path) -> std::io::Result<()> {
+        self.kept = true;
+        Ok(())
+    }
+
+    fn done(&self) -> bool {
+        self.kept
+    }
 }
 
 /// The order changes are applied in: every deletion, then every write, each in
@@ -2250,5 +2506,37 @@ const fn with_executable(mode: u32, executable: bool) -> u32 {
         mode | ((mode & 0o444) >> 2)
     } else {
         mode & !0o111
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // A publish judges a directory its change set's own deletions empty by a
+    // walk through real directories within its bounds: one holding a link, one
+    // reached through a link, and one past the bounds are none of them taken
+    // for empty.
+    #[test]
+    fn a_directory_is_vacated_only_by_a_whole_walk_through_real_directories() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("gone/sub")).unwrap();
+        std::fs::write(root.join("gone/a"), "x").unwrap();
+        std::fs::write(root.join("gone/sub/b"), "x").unwrap();
+        let tree = handles::Tree::open(root).unwrap();
+        let removed: BTreeSet<String> = ["gone/a", "gone/sub/b"].map(String::from).into();
+        let host = walk::Bounds::HOST;
+        assert!(vacated(&tree, "gone", &removed, host).unwrap());
+        let small = walk::Bounds {
+            entries: 2,
+            ..walk::Bounds::HOST
+        };
+        assert!(!vacated(&tree, "gone", &removed, small).unwrap());
+        std::os::unix::fs::symlink(root.join("gone"), root.join("alias")).unwrap();
+        assert!(!vacated(&tree, "alias", &removed, host).unwrap());
+        std::os::unix::fs::symlink(outside.path(), root.join("gone/link")).unwrap();
+        assert!(!vacated(&tree, "gone", &removed, host).unwrap());
     }
 }

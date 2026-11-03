@@ -722,7 +722,9 @@ fn during_a_model_call_the_invocation_is_unknown_and_charges_nothing() {
 }
 
 // Item 3: a patch is settled from what its file holds. Its mark, committed
-// before the host was killed, names the file its write reaches, its target.
+// before the host was killed, names the file its write reaches, its target; the
+// mark is committed while the handles of the path's one resolution are held,
+// and names the file that resolution reached.
 #[test]
 fn a_patch_killed_before_its_write_is_cancelled_and_after_it_completed() {
     let before = Lab::new();
@@ -763,6 +765,67 @@ fn a_patch_killed_before_its_write_is_cancelled_and_after_it_completed() {
     after.start_a_host();
     assert_eq!(after.operation("patch").status, OperationStatus::Completed);
     assert!(source(&after).contains("a + b"));
+}
+
+// Killed where a file tool has resolved its path through handles and not yet
+// used it, nothing was written: at the patch's read, before its mark, the
+// operation is started and unmarked; at its write, after its mark, committed
+// while the resolution's handles were held, it is marked and unwritten. Either
+// is settled settles a patch, from what its file holds: `CANCELLED`, the file
+// as it was.
+#[test]
+fn a_patch_killed_between_its_resolution_and_its_use_wrote_nothing_and_is_cancelled() {
+    for (point, marked) in [("file.resolved", false), ("file.resolved#2", true)] {
+        let lab = Lab::new();
+        let session = lab.session();
+        lab.prompt(session, &[fix_line_two(), answer("fixed")], Some(point));
+        let marks: Vec<_> = lab
+            .events()
+            .into_iter()
+            .filter_map(|event| match event.payload {
+                DomainEvent::OperationDispatched(dispatched) => Some(dispatched.files),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(marks.len(), usize::from(marked), "{point}");
+        if marked {
+            assert_eq!(
+                marks[0]
+                    .iter()
+                    .map(|file| (file.path.as_str(), file.target.as_deref()))
+                    .collect::<Vec<_>>(),
+                vec![("src/lib.rs", Some("src/lib.rs"))],
+                "the mark names the file the resolution reached"
+            );
+        }
+        assert!(source(&lab).contains("a - b"), "{point}: nothing written");
+        lab.start_a_host();
+        assert_eq!(
+            lab.operation("patch").status,
+            OperationStatus::Cancelled,
+            "{point}"
+        );
+        assert!(source(&lab).contains("a - b"), "{point}");
+    }
+}
+
+// Killed while the folder's revision is scanned after a patch's write, the walk
+// having listed an entry and not opened it, the patch was written and its
+// outcome not recorded: the next start completes it, as one killed after its
+// write is.
+#[test]
+fn a_patch_killed_while_its_revision_is_scanned_is_completed_at_the_next_start() {
+    let lab = Lab::new();
+    let session = lab.session();
+    lab.prompt(
+        session,
+        &[fix_line_two(), answer("fixed")],
+        Some("isolation.listed"),
+    );
+    assert!(source(&lab).contains("a + b"), "written before the scan");
+    lab.start_a_host();
+    assert_eq!(lab.operation("patch").status, OperationStatus::Completed);
+    assert!(source(&lab).contains("a + b"));
 }
 
 /// A person's own rule: every write asks them first.

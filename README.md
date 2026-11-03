@@ -450,6 +450,15 @@ which only a test build asks for, so neither runs without its feature
 $ cargo nextest run -p oath-cli --features fault-injection --test fault_matrix --test plan_accounts
 ```
 
+The file tools' and the host's walkers' races, a link swapped in at the
+exact moment between a resolution or a listing and its use, are made at
+failpoints too:
+
+```console
+$ cargo nextest run -p oath-execution --features fault-injection --test handle_races
+$ cargo nextest run -p oath-runtime --features fault-injection --test handle_races
+```
+
 `just check` runs everything CI runs.
 
 ## Milestone records

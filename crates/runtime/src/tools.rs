@@ -2107,6 +2107,10 @@ impl ToolCatalog {
                 };
                 if let Some(revision) = &outcome.workspace_revision {
                     rendered.push_str(&format!("; workspace revision {revision}"));
+                } else if let Some(why) = &outcome.revision_not_computed {
+                    // A scan past its bounds is partial, and says so rather
+                    // than give a revision of part of the folder.
+                    rendered.push_str(&format!("; workspace revision not computed: {why}"));
                 }
                 Ok(Success {
                     observation: rendered,

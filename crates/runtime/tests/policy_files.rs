@@ -576,6 +576,36 @@ fn a_linked_project_configuration_directory_is_refused() {
     assert!(lab.in_force().is_empty());
 }
 
+// A project's policy files are read through no-follow handles from its folder:
+// a link at `.oath/policies` is refused as a link at `.oath` is, and a FIFO
+// named as a policy file is refused at once, never waited on.
+#[test]
+fn a_linked_project_policy_directory_or_a_fifo_among_its_files_is_refused() {
+    let lab = Lab::new();
+    std::fs::create_dir_all(lab.path("elsewhere")).unwrap();
+    lab.write("elsewhere/p.toml", DENY_NETWORK_ALLOW_EXEC);
+    std::fs::create_dir_all(lab.path("linked/.oath")).unwrap();
+    std::os::unix::fs::symlink(lab.path("elsewhere"), lab.path("linked/.oath/policies")).unwrap();
+    let root = lab.root("linked");
+    let Err(RuntimeError::Configuration(message)) = lab.load(&root) else {
+        panic!("a linked policy directory is refused");
+    };
+    assert!(message.contains("not a link"), "{message}");
+    assert!(lab.in_force().is_empty());
+
+    std::fs::create_dir_all(lab.path("piped/.oath/policies")).unwrap();
+    let made = std::process::Command::new("mkfifo")
+        .arg(lab.path("piped/.oath/policies/p.toml"))
+        .status()
+        .unwrap();
+    assert!(made.success());
+    let root = lab.root("piped");
+    let Err(RuntimeError::Configuration(message)) = lab.load(&root) else {
+        panic!("a FIFO among the policy files is refused");
+    };
+    assert!(message.contains("regular files"), "{message}");
+}
+
 #[test]
 fn rules_read_through_a_linked_directory_are_still_withdrawn() {
     // A user directory reached through a link (stow-style dotfiles) stored

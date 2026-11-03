@@ -64,6 +64,10 @@ use crate::error::{RuntimeError, RuntimeResult};
 /// The bound stops a project from making a host read without end.
 pub const MAX_POLICY_FILE_BYTES: u64 = 1024 * 1024;
 
+/// Where a project's policy files are in its folder: `<workspace
+/// root>/.oath/policies/`.
+const PROJECT_POLICIES: &str = ".oath/policies";
+
 /// The schema version this build reads.
 pub const SCHEMA_VERSION: i64 = 1;
 
@@ -113,7 +117,7 @@ impl PolicyDirectories {
     /// The project directory under `root`.
     #[must_use]
     pub fn project_dir(root: &Path) -> PathBuf {
-        root.join(".oath").join("policies")
+        root.join(PROJECT_POLICIES)
     }
 }
 
@@ -144,6 +148,9 @@ struct Source {
     /// Whether every entry must be a regular file. A project's directory is a
     /// repository's, and a link there could point anywhere on the host.
     regular_only: bool,
+    /// For a project's files, the folder they are read from through handles,
+    /// and their directory's path in it.
+    project: Option<(PathBuf, &'static str)>,
 }
 
 impl Source {
@@ -178,6 +185,7 @@ pub fn load(
             scope: PolicyScope::Global,
             trusted: true,
             regular_only: false,
+            project: None,
         });
     }
     if let Some(dir) = &directories.user {
@@ -187,6 +195,7 @@ pub fn load(
             scope: PolicyScope::Global,
             trusted: true,
             regular_only: false,
+            project: None,
         });
     }
     if directories.project
@@ -205,6 +214,7 @@ pub fn load(
             },
             trusted,
             regular_only: true,
+            project: Some((PathBuf::from(host_path), PROJECT_POLICIES)),
         });
     }
 
@@ -355,6 +365,9 @@ fn policy_files(source: &Source) -> RuntimeResult<Vec<PathBuf>> {
             shown(&source.dir.display().to_string())
         ))
     };
+    if let Some((root, relative)) = &source.project {
+        return project_policy_files(source, root, relative);
+    }
     // A project's `.oath` is the repository's too: a link there would have
     // the files under it read from anywhere on the host.
     if source.regular_only
@@ -400,6 +413,114 @@ fn policy_files(source: &Source) -> RuntimeResult<Vec<PathBuf>> {
     Ok(files)
 }
 
+/// A project's `.toml` policy files, in name order, listed through
+/// no-follow directory handles from the project's folder, as its
+/// instruction files are read: `.oath` and its `policies` each opened without
+/// following a link, so a link or a file standing at either refuses the load.
+/// None when either does not exist. Each file is judged as it is read
+/// ([`read_policy_file`]): one that is a link, or anything but a regular file,
+/// refuses the load too.
+fn project_policy_files(
+    source: &Source,
+    root: &Path,
+    relative: &str,
+) -> RuntimeResult<Vec<PathBuf>> {
+    use oath_execution::isolation::{ProjectDirectory, list_project_dir};
+    let fail = |reason: &str| {
+        RuntimeError::Configuration(format!(
+            "policy directory {}: {reason}",
+            shown(&source.dir.display().to_string())
+        ))
+    };
+    let config = relative.split('/').next().unwrap_or(relative);
+    match list_project_dir(root, config).map_err(|e| fail(&e.to_string()))? {
+        ProjectDirectory::Absent => return Ok(Vec::new()),
+        ProjectDirectory::NotADirectory => {
+            return Err(fail(
+                "a project's .oath must be a directory, not a link or a file",
+            ));
+        }
+        ProjectDirectory::Entries(_) => {}
+    }
+    let names = match list_project_dir(root, relative).map_err(|e| fail(&e.to_string()))? {
+        ProjectDirectory::Absent => return Ok(Vec::new()),
+        ProjectDirectory::NotADirectory => {
+            return Err(fail(
+                "a project's policy directory must be a directory, not a link",
+            ));
+        }
+        ProjectDirectory::Entries(names) => names,
+    };
+    let mut files: Vec<PathBuf> = names
+        .into_iter()
+        .map(|name| source.dir.join(name))
+        .filter(|path| path.extension().and_then(|e| e.to_str()) == Some("toml"))
+        .collect();
+    files.sort();
+    Ok(files)
+}
+
+/// The text of the policy file at `path` and the provenance its rules
+/// record: a project's read through no-follow handles from its folder,
+/// bounded, and never through a link; any other by its name, as a person's own
+/// directories are read.
+fn read_policy_file(
+    path: &Path,
+    source: &Source,
+    fail: &dyn Fn(Option<usize>, &str) -> RuntimeError,
+) -> RuntimeResult<(String, String)> {
+    if let Some((root, relative)) = &source.project {
+        let name = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .ok_or_else(|| fail(None, "the path is not UTF-8"))?;
+        let text = match oath_execution::isolation::read_project_file(
+            root,
+            &format!("{relative}/{name}"),
+            MAX_POLICY_FILE_BYTES,
+        )
+        .map_err(|e| fail(None, &e.to_string()))?
+        {
+            oath_execution::isolation::Bounded::File {
+                content: Some(bytes),
+                ..
+            } => String::from_utf8(bytes).map_err(|_| fail(None, "the file is not UTF-8"))?,
+            oath_execution::isolation::Bounded::File { content: None, .. } => {
+                return Err(fail(None, "larger than a policy file may be"));
+            }
+            oath_execution::isolation::Bounded::Other => {
+                return Err(fail(
+                    None,
+                    "a project's policy files must be regular files, not links",
+                ));
+            }
+            oath_execution::isolation::Bounded::Absent => {
+                return Err(fail(None, "it is no longer there"));
+            }
+        };
+        // The folder's own canonical path and names walked without a link,
+        // so the path is already the file's canonical one.
+        let provenance = path
+            .to_str()
+            .ok_or_else(|| fail(None, "the path is not UTF-8"))?
+            .to_owned();
+        return Ok((text, provenance));
+    }
+    let size = std::fs::metadata(path)
+        .map_err(|e| fail(None, &e.to_string()))?
+        .len();
+    if size > MAX_POLICY_FILE_BYTES {
+        return Err(fail(None, "larger than a policy file may be"));
+    }
+    let text = std::fs::read_to_string(path).map_err(|e| fail(None, &e.to_string()))?;
+    let provenance = std::fs::canonicalize(path)
+        .map_err(|e| fail(None, &e.to_string()))?
+        .to_str()
+        .ok_or_else(|| fail(None, "the path is not UTF-8"))?
+        .to_owned();
+    Ok((text, provenance))
+}
+
 /// The rules in one file, and the paths it classifies as protected, added to
 /// `protected`.
 #[allow(clippy::too_many_arguments)]
@@ -419,13 +540,7 @@ fn parse_file(
             None => format!("policy file {shown}: {reason}"),
         })
     };
-    let size = std::fs::metadata(path)
-        .map_err(|e| fail(None, &e.to_string()))?
-        .len();
-    if size > MAX_POLICY_FILE_BYTES {
-        return Err(fail(None, "larger than a policy file may be"));
-    }
-    let text = std::fs::read_to_string(path).map_err(|e| fail(None, &e.to_string()))?;
+    let (text, provenance) = read_policy_file(path, source, &fail)?;
     let line_of = |span: Option<std::ops::Range<usize>>| {
         span.map(|span| text[..span.start.min(text.len())].matches('\n').count() + 1)
     };
@@ -433,12 +548,6 @@ fn parse_file(
     // line, and a project's file is a repository's text.
     let table: toml::Table =
         toml::from_str(&text).map_err(|e| fail(line_of(e.span()), e.message()))?;
-
-    let provenance = std::fs::canonicalize(path)
-        .map_err(|e| fail(None, &e.to_string()))?
-        .to_str()
-        .ok_or_else(|| fail(None, "the path is not UTF-8"))?
-        .to_owned();
 
     for key in table.keys() {
         if !matches!(key.as_str(), "schema_version" | "rule" | "protected_paths") {
