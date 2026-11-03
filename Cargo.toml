@@ -69,6 +69,14 @@ schemars = "1"
 # system call numbers and flags the rules name, already in the tree through
 # seccompiler and others.
 seccompiler = { version = "0.5", default-features = false }
+# Linux only, and only for the sandbox: Landlock's restriction on
+# connecting to a named Unix socket made outside a sandbox, which the kernel's
+# ninth Landlock ABI, Linux 7.1, first offers. 0.4.7 is the first release that
+# knows that right (`AccessFs::ResolveUnix`). Its safe API is called from the
+# step a sandbox runs inside before its command, so the workspace keeps no
+# `unsafe` code of its own; MIT OR Apache-2.0, over `enumflags2`, `libc` and
+# `thiserror`, all already in the tree.
+landlock = "0.4.7"
 libc = "0.2"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }

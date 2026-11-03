@@ -8016,6 +8016,15 @@ fn question_reason(
                     }
                 })
                 .collect();
+            // An editor's settings say what they are: a person's editor runs
+            // them when the folder is opened.
+            if oath_execution::protected::editor_configuration(&path).is_some() {
+                return format!(
+                    "{tool} would write {path}, an editor's settings, which the editor runs on \
+                     this machine when the folder is opened, and which no write reaches without \
+                     a person's answer (workspace.protected_path_write)"
+                );
+            }
             format!(
                 "{tool} would write {path}, a protected path, which no write reaches \
                  without a person's answer (workspace.protected_path_write)"
@@ -8298,6 +8307,28 @@ mod tests {
             process.contains("asks that its process read .env"),
             "{process}"
         );
+        // An editor's settings' write says what they are and that the editor
+        // runs them, in any case and short form; another protected path's says
+        // it is one.
+        for editor in [
+            ".vscode/tasks.json",
+            "app/.IDEA/workspace.xml",
+            "VSCODE~1/x",
+        ] {
+            let reason = question_reason(
+                "patch",
+                false,
+                &"workspace.protected_path_write".parse().unwrap(),
+                &ResourceScope::workspace_path(workspace, editor).unwrap(),
+                None,
+            );
+            assert!(
+                reason.contains(&format!("would write {editor}, an editor's settings"))
+                    && reason.contains("when the folder is opened"),
+                "{reason}"
+            );
+        }
+        assert!(!path.contains("editor"), "{path}");
         assert_eq!(
             question_reason(
                 "patch",

@@ -189,6 +189,9 @@ struct Lab {
     resolver: Arc<ScriptedResolver>,
     connector: Arc<MappedConnector>,
     host: Arc<EgressHost>,
+    /// What its supervisor makes of Landlock's restriction, when a test
+    /// says.
+    landlock: Option<oath_execution::sandbox::landlock::Landlock>,
 }
 
 /// Each name the tests resolve, and what it answers.
@@ -262,6 +265,7 @@ impl Lab {
             resolver,
             connector,
             host,
+            landlock: None,
         }
     }
 
@@ -317,6 +321,10 @@ impl Lab {
                 .unwrap(),
             ),
         );
+        let supervisor = match &self.landlock {
+            Some(landlock) => supervisor.with_landlock(landlock.clone()),
+            None => supervisor,
+        };
         Arc::new(if egress {
             supervisor.with_egress(Arc::clone(&self.host))
         } else {
@@ -461,9 +469,11 @@ impl Lab {
             text(&outcome.stderr)
         );
         let out = text(&outcome.stdout);
+        // Found anywhere in its line: a test's own Landlock step, this test
+        // binary, may print its harness's words before the command's.
         let line = out
             .lines()
-            .find_map(|l| l.strip_prefix("probe="))
+            .find_map(|l| l.split_once("probe=").map(|(_, found)| found))
             .unwrap_or_else(|| panic!("{out}\n{}", text(&outcome.stderr)));
         serde_json::from_str(line).unwrap()
     }
@@ -750,6 +760,44 @@ fn a_process_granted_a_destination_reaches_it_through_the_gateway_and_its_use_is
         .unwrap();
     assert!(used_at < ended_at);
     assert_eq!(events[used_at].stream, events[ended_at].stream);
+}
+
+// A sandbox restricted by Landlock reaches its gateway as before, its forwarder
+// restricted with its command and the gateway's socket alone allowed, its spec
+// saying APPLIED. **Needs a kernel offering the restriction**: where the host's
+// probe says it is unavailable, this says so and checks nothing, never failing.
+#[test]
+fn a_sandbox_restricted_by_landlock_still_reaches_its_gateway() {
+    use oath_execution::sandbox::landlock::{Landlock, Probe, probe};
+    if probe() == Probe::Unavailable {
+        use std::io::Write as _;
+        let _ = writeln!(
+            std::io::stderr(),
+            "skipped: this kernel offers no Landlock restriction on named sockets"
+        );
+        return;
+    }
+    let mut lab = Lab::new();
+    lab.landlock = Some(Landlock::new(
+        Probe::Offered,
+        Some(crate::sandbox_adversarial::test_landlock_step()),
+    ));
+    let p = lab.port();
+    let found = lab.probe(&serde_json::json!([
+        {"op": "connect", "host": "service.example.com", "port": p, "payload": reversed(PAYLOAD)},
+    ]));
+    assert_eq!(found[0]["status"], "200", "{found:?}");
+    assert_eq!(found[0]["reply"], format!("{PAYLOAD}\n"));
+    let reader = lab.world.db.reader().unwrap();
+    let spec = oath_store::repository::sandbox::list_for_task(&reader, lab.world.task_id)
+        .unwrap()
+        .pop()
+        .unwrap()
+        .spec;
+    assert_eq!(
+        spec.landlock,
+        Some(oath_core::sandbox::LandlockRestriction::Applied)
+    );
 }
 
 // ── Refusals ───────────────────────────────────────────────────────────────

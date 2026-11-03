@@ -1689,6 +1689,7 @@ fn a_launch_delivers_only_the_values_its_spec_names() {
         reserved: Default::default(),
         egress: None,
         masks: None,
+        landlock: None,
     };
     let rt = runtime();
     let plain = rt

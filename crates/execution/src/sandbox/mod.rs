@@ -26,6 +26,7 @@
 pub mod bubblewrap;
 #[cfg(target_os = "linux")]
 pub mod cgroup;
+pub mod landlock;
 // The syscall filter's probe, for the adversarial suites alone.
 #[cfg(target_os = "linux")]
 #[doc(hidden)]
@@ -501,8 +502,9 @@ pub fn with_protected(
 /// empty read-only file or directory, `SECRET_PATH`, or a copy without its
 /// credential, `SECRET_REDACTED`. The spec names each by its target inside the
 /// sandbox alone, recording no host path and no content; the backend binds it
-/// from the host's [`MaskFiles`]. 's masks over a socket or a FIFO are laid
-/// here too.
+/// from the host's [`MaskFiles`]. Since the milestone's the masks over a socket
+/// or a FIFO are laid here too, `CHANNEL_MASK`, the same empty read-only file
+/// over each.
 #[must_use]
 pub fn with_masked(
     mut spec: SandboxSpec,
@@ -527,6 +529,7 @@ pub fn with_masked(
             crate::protected::MaskKind::Redacted(_) => MountSource::SecretRedacted,
             crate::protected::MaskKind::SecretFile
             | crate::protected::MaskKind::SecretDirectory => MountSource::SecretPath,
+            crate::protected::MaskKind::Channel => MountSource::ChannelMask,
         },
         host_path: None,
         access: MountAccess::ReadOnly,
@@ -538,9 +541,10 @@ pub fn with_masked(
 /// What the host writes for one process's masks, in a directory of its
 /// own, `0700`, removed when the last holder lets it go: the sandbox's
 /// prepared options and its launched child hold it while the process runs. An
-/// empty file, read-only, bound over each secret file; and each redacted
-/// `.git/config`'s copy, read-only, by the target it is bound at. Nothing in it
-/// is secret: the copies are what remains once the credential is taken out.
+/// empty file, read-only, bound over each secret file and, each socket and
+/// FIFO; and each redacted `.git/config`'s copy, read-only, by the target it is
+/// bound at. Nothing in it is secret: the copies are what remains once the
+/// credential is taken out.
 #[derive(Debug, Clone)]
 pub struct MaskFiles {
     dir: std::sync::Arc<tempfile::TempDir>,
@@ -598,7 +602,8 @@ impl MaskFiles {
         })
     }
 
-    /// The empty read-only file bound over a secret file.
+    /// The empty read-only file bound over a secret file, a socket or a
+    /// FIFO.
     #[must_use]
     pub fn empty(&self) -> &Path {
         &self.empty
@@ -674,6 +679,25 @@ pub fn with_gateway(
             crate::egress::AUTHORITY_BUNDLE_TARGET,
             MountSource::CertificateBundle,
         ));
+    }
+    spec
+}
+
+/// `spec` with what the host's Landlock restriction is for it: its `landlock?`,
+/// `APPLIED`, `UNAVAILABLE` or nothing ([`landlock::Landlock::restriction`]),
+/// and, where it is applied, the step's executable laid last, read-only at
+/// [`landlock::TARGET`], a `HOST_BINARY` mount, symbolic as the forwarder's is.
+/// The digest covers both.
+#[must_use]
+pub fn with_landlock(mut spec: SandboxSpec, landlock: &landlock::Landlock) -> SandboxSpec {
+    spec.landlock = landlock.restriction();
+    if landlock.step().is_some() {
+        spec.mounts.push(SandboxMount {
+            target: landlock::TARGET.to_owned(),
+            source: MountSource::HostBinary,
+            host_path: None,
+            access: MountAccess::ReadOnly,
+        });
     }
     spec
 }
@@ -776,7 +800,8 @@ pub fn derive_spec(
             .map(|(name, _)| (*name).to_owned())
             .collect(),
         syscall_filter: Some(SYSCALL_FILTER),
-        // Probes the kernel and names it; until then no spec does.
+        // Named by the host that probed the kernel at its start
+        // ([`with_landlock`]), never by the derivation.
         landlock: None,
     }
 }
@@ -810,8 +835,14 @@ pub struct HostBindings {
     /// What the host wrote for the process's masks, for
     /// [`MountSource::SecretPath`] and [`MountSource::SecretRedacted`]:
     /// `None` for a process whose workspace holds nothing to mask, whose
-    /// spec naming a mask is then refused.
+    /// spec naming a mask is then refused
+    /// for [`MountSource::ChannelMask`] too.
     pub masks: Option<MaskFiles>,
+    /// The step that applies Landlock's restriction on named sockets inside
+    /// the sandbox, for the [`MountSource::HostBinary`] at
+    /// [`landlock::TARGET`]: `None` for a host that applies none, whose spec
+    /// naming it `APPLIED` is then refused.
+    pub landlock: Option<landlock::Step>,
 }
 
 /// Where a process's gateway and the forwarder it starts are on the host.

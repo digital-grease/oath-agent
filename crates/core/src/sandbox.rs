@@ -84,7 +84,9 @@ pub enum MountSource {
     /// directory is not recorded.
     EgressSocket,
     /// The installed `oath` binary, always read-only, for the forwarder it
-    /// starts inside the sandbox. Symbolic, like the Python runtime.
+    /// starts inside the sandbox, at a place of its own, for the step that
+    /// applies Landlock's restriction on named sockets before the command.
+    /// Symbolic, like the Python runtime.
     HostBinary,
     /// An empty read-only file bound over a secret path a process holds no
     /// standing `workspace.secret_path_read` for, so it reads nothing there.
@@ -100,7 +102,8 @@ pub enum MountSource {
     /// An empty read-only file bound over a Unix socket or a FIFO found in
     /// a mounted workspace at launch, so a process can neither connect to
     /// nor open a channel to a program outside its sandbox. Its target names
-    /// the path inside the sandbox; no host path is recorded.
+    /// the path inside the sandbox; no host path is recorded. Placed since the
+    /// milestone's, git's own sockets inside a `.git` among them.
     ChannelMask,
     /// A host system path, such as `/usr`. The only source with a host path.
     HostSystem,
@@ -239,9 +242,11 @@ pub enum LandlockRestriction {
     /// The restriction is applied over the workspace's tree for every
     /// process, a socket the sandbox itself made allowed.
     Applied,
-    /// The running kernel offers no such restriction: a socket a program
-    /// outside the sandbox makes in the folder after launch is reachable
-    /// until the process ends, the residual, and the host says so.
+    /// The running kernel offers no such restriction, as the host's start
+    /// found: a socket a program outside the sandbox makes in the folder
+    /// after launch is reachable until the process ends, the residual, and the
+    /// host says so. A host that names no step to apply it with on a kernel
+    /// that offers it names neither.
     Unavailable,
 }
 
@@ -322,10 +327,12 @@ pub struct SandboxSpec {
     /// refuse one.
     ///
     /// Absent from every spec recorded, and left out of the serialization when
-    /// absent, so such a spec reads back with its own digest. As built in the
-    /// milestone's no spec names it, and the backend refuses one that does as
-    /// `RESTRICTION_UNAVAILABLE` probes the kernel and applies it, so a spec
-    /// never says what was not done.
+    /// absent, so such a spec reads back with its own digest. Since the
+    /// milestone's the host names it from its start's probe of the kernel:
+    /// `APPLIED` where a step inside the sandbox applied the restriction before
+    /// the command, and `UNAVAILABLE` where the kernel offers none; absent
+    /// where the kernel offers it but the host names no step, as a library's
+    /// tests do, so a spec never says what was not done.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub landlock: Option<LandlockRestriction>,
 }
@@ -445,7 +452,8 @@ pub enum ProtectedPathKind {
     /// and, as a judgment open to correction, a `*.code-workspace` file and a
     /// `.devcontainer` directory: an editor's settings, which run on the host
     /// when the person opens the folder. A fourth fixed kind, treated as a
-    /// classified path is. Recorded from the milestone's.
+    /// classified path is. Recorded since the milestone's, by the walk that
+    /// sets one aside.
     EditorConfiguration,
     /// A path a policy file's `protected_paths` names.
     Classified,

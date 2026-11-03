@@ -512,6 +512,48 @@ async fn an_enabled_plugin_runs_under_its_grant_and_stops_when_disabled() {
     assert!(host.running().await.is_empty());
 }
 
+// A runtime plugin's run, launched through `start_plugin`, says in its
+// sandbox's spec what its host found of Landlock's restriction, as an agent's
+// does: here a kernel taken to offer none.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_plugins_sandbox_says_what_its_host_found_of_landlock() {
+    let mut lab = Lab::new();
+    lab.supervisor = Arc::new(
+        ProcessSupervisor::new(
+            Arc::new(BubblewrapBackend::locate()),
+            Arc::clone(&lab.writer),
+            lab.clock.clone(),
+            Arc::clone(&lab.artifacts),
+        )
+        .with_landlock(oath_execution::sandbox::landlock::Landlock::new(
+            oath_execution::sandbox::landlock::Probe::Unavailable,
+            None,
+        )),
+    );
+    let id = lab.plugin("well", "well", &[], ExportVisibility::Metadata);
+    let host = lab.host(quick());
+    assert_eq!(host.start_enabled().await.unwrap(), vec![id]);
+    until("it runs", || {
+        lab.runs(id)
+            .first()
+            .is_some_and(|r| r.status == PluginInstanceStatus::Running)
+    })
+    .await;
+    let run = lab.run(id);
+    let process = &lab.processes(run.id)[0];
+    let sandbox =
+        oath_store::repository::sandbox::get(&lab.db.reader().unwrap(), process.sandbox_id)
+            .unwrap()
+            .unwrap();
+    assert_eq!(
+        sandbox.spec.landlock,
+        Some(oath_core::sandbox::LandlockRestriction::Unavailable)
+    );
+    oath_extensions::enablement::disable(&lab.db, &lab.writer, lab.clock.as_ref(), id, LOCAL_USER)
+        .unwrap();
+    assert!(!host.reconcile(id).await.unwrap());
+}
+
 // A runtime plugin's run, launched through `start_plugin` and not an agent's
 // path, is filtered and bounded as every sandbox is: its process under exactly
 // one filter, in the cgroup `sandbox-<id>` of this host's subtree with its

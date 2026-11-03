@@ -1450,6 +1450,15 @@ enum StoreCommand {
 }
 
 fn main() -> ExitCode {
+    // Inside a sandbox, before its command: Landlock's step restricts
+    // itself and becomes the command, whose words no option parser may
+    // read, and whose descriptors it passes on as it found them. Nothing else
+    // of the host runs.
+    if std::env::args_os().nth(1).as_deref() == Some(oath_runtime::LANDLOCK_SUBCOMMAND.as_ref()) {
+        let arguments: Vec<std::ffi::OsString> = std::env::args_os().collect();
+        let status = oath_runtime::run_landlock_step(&arguments);
+        return ExitCode::from(u8::try_from(status).unwrap_or(FAILURE));
+    }
     // First, while there is one thread: nothing this process inherited open
     // may reach a process it starts, the sandbox's included.
     descriptors::close_inherited_on_exec();
@@ -3538,7 +3547,11 @@ fn runtime_config(
     // this binary's hidden subcommand; a binary that cannot say where it is
     // runs no gateway, and such a process is refused.
     if let Ok(executable) = std::env::current_exe() {
-        config = config.with_egress_forwarder(oath_runtime::EgressForwarder::installed(executable));
+        // And the Landlock step every sandbox runs before its command, where
+        // the kernel offers the restriction.
+        config = config
+            .with_landlock_step(oath_runtime::LandlockStep::installed(&executable))
+            .with_egress_forwarder(oath_runtime::EgressForwarder::installed(executable));
     }
     config.granting(allow).map_err(CliError::Runtime)
 }

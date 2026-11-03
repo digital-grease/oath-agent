@@ -110,7 +110,10 @@
 //! A process holds grants and secret references of its own, which `exec` and `process.start` ask for it alone
 //! ([`tools`]); among them a secret path's read, which its sandbox then leaves unmasked, and `inspect.file` asks a
 //! secret path's read first, `inspect.search` saying how many it left out, a question naming the path as one that
-//! looks like it holds a secret.
+//! looks like it holds a secret. The host asks the kernel at its start whether it offers Landlock's restriction on
+//! connecting to a named socket, and gives every sandbox's supervisor what it found and the step the command line
+//! names (`RuntimeConfig::with_landlock_step`), saying so in its log where the kernel offers none; [`doctor`] says so
+//! too (`socket_restriction_unavailable`); and a question about an editor's settings' write says what they are.
 //!
 //! # Runtime plugins
 //!
@@ -337,6 +340,12 @@ pub use kernels::{KernelRestarted, KernelSaved};
 pub use oath_execution::egress::forwarder::{
     Forwarder as EgressForwarder, SUBCOMMAND as EGRESS_FORWARDER_SUBCOMMAND,
     run as run_egress_forwarder,
+};
+/// The Landlock step's body, which the installed binary's hidden subcommand
+/// runs inside a sandbox before its command.
+pub use oath_execution::sandbox::landlock::{
+    Probe as LandlockProbe, SUBCOMMAND as LANDLOCK_SUBCOMMAND, Step as LandlockStep,
+    probe as landlock_probe, run as run_landlock_step,
 };
 pub use session::{
     AgentCancellation, AnsweredQuestion, Archived, ChangesetPublication, DeclinedSignIn, Deleted,

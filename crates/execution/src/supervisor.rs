@@ -321,6 +321,10 @@ pub struct ProcessSupervisor {
     /// Where each process's masks' files are written: the system's
     /// temporary directory when `None`.
     masks: Option<PathBuf>,
+    /// What the host's start found of Landlock's restriction on named
+    /// sockets, and the step it applies it: `None` for a supervisor told
+    /// nothing, whose specs name no `landlock?`, as a spec named none.
+    landlock: Option<crate::sandbox::landlock::Landlock>,
 }
 
 impl ProcessSupervisor {
@@ -344,6 +348,34 @@ impl ProcessSupervisor {
             watches: std::sync::Mutex::default(),
             egress: None,
             masks: None,
+            landlock: None,
+        }
+    }
+
+    /// The same supervisor, each sandbox's spec saying what `landlock`, the
+    /// host's start's probe and its step, makes of Landlock's restriction
+    /// on named sockets, and each sandbox restricted where it says
+    /// `APPLIED`.
+    #[must_use]
+    pub fn with_landlock(mut self, landlock: crate::sandbox::landlock::Landlock) -> Self {
+        self.landlock = Some(landlock);
+        self
+    }
+
+    /// The step that applies Landlock's restriction, where it is applied.
+    fn landlock_step(&self) -> Option<crate::sandbox::landlock::Step> {
+        self.landlock
+            .as_ref()
+            .and_then(crate::sandbox::landlock::Landlock::step)
+            .cloned()
+    }
+
+    /// `spec` with what the host makes of Landlock's restriction, where it
+    /// was told ([`crate::sandbox::with_landlock`]).
+    fn restricted(&self, spec: oath_core::sandbox::SandboxSpec) -> oath_core::sandbox::SandboxSpec {
+        match &self.landlock {
+            Some(landlock) => crate::sandbox::with_landlock(spec, landlock),
+            None => spec,
         }
     }
 
@@ -742,6 +774,8 @@ impl ProcessSupervisor {
             spec = crate::sandbox::with_python_runtime(spec);
         }
         spec = crate::sandbox::with_extensions(spec, &extensions);
+        // A run's sandbox is restricted as an agent's is.
+        spec = self.restricted(spec);
         let spec_digest = oath_store::artifact::content_digest(&spec.canonical_bytes());
         let bindings = HostBindings {
             // Hidden: the sandbox mounts no workspace, so none is bound.
@@ -752,6 +786,7 @@ impl ProcessSupervisor {
             reserved: self.reserved.clone(),
             egress: None,
             masks: None,
+            landlock: self.landlock_step(),
         };
         let prepared = match self.backend.prepare(&spec, &bindings).await {
             Ok(prepared) => prepared,
@@ -1161,6 +1196,9 @@ impl ProcessSupervisor {
             spec = crate::sandbox::with_python_runtime(spec);
         }
         spec = crate::sandbox::with_extensions(spec, extensions);
+        // Landlock's restriction on named sockets, where the kernel offers
+        // it, and otherwise said not to be.
+        spec = self.restricted(spec);
         let spec_digest = oath_store::artifact::content_digest(&spec.canonical_bytes());
         // Its gateway, listening before its sandbox is built, since the
         // sandbox binds its socket; a host that runs none, or cannot make
@@ -1212,6 +1250,7 @@ impl ProcessSupervisor {
                 .zip(self.egress.as_deref())
                 .map(|(gateway, host)| gateway.binding(host)),
             masks,
+            landlock: self.landlock_step(),
         };
 
         let prepared = match self.backend.prepare(&spec, &bindings).await {

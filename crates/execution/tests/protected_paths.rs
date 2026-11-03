@@ -1175,3 +1175,212 @@ fn the_file_tools_never_make_or_change_a_repository_without_a_git() {
         .unwrap();
     assert!(lab.workspace.join("docs/HEAD").is_file());
 }
+
+// ── An editor's settings ───────────────────────────────
+
+impl Lab {
+    fn filesystem(&self) -> oath_execution::capability::filesystem::LocalFilesystem {
+        oath_execution::capability::filesystem::LocalFilesystem::new(
+            WorkspaceRoot::open(&self.workspace).unwrap(),
+            Arc::new(
+                self.world
+                    .broker(FULL.iter().map(|g| self.world.host_grant(g)).collect()),
+            ),
+            Arc::clone(&self.artifacts),
+        )
+        .with_classified(self.classified.clone())
+    }
+
+    fn patch(
+        &self,
+        path: &str,
+        operations: Vec<oath_execution::capability::filesystem::PatchOperation>,
+    ) -> Result<oath_execution::capability::filesystem::PatchOutcome, CapabilityError> {
+        use oath_execution::capability::filesystem::{FilesystemCapability as _, PatchRequest};
+        runtime().block_on(self.filesystem().patch(
+            &self.context(),
+            &PatchRequest {
+                path: path.into(),
+                expected_hash: None,
+                operations,
+            },
+        ))
+    }
+}
+
+/// The path a refusal asked `workspace.protected_path_write` over, if it
+/// asked that.
+fn asked_protected(error: &CapabilityError) -> Option<String> {
+    match error {
+        CapabilityError::ApprovalRequired {
+            capability,
+            resource_scope: ResourceScope::WorkspacePath { path, .. },
+            ..
+        } if capability.to_string() == "workspace.protected_path_write" => Some(path.clone()),
+        _ => None,
+    }
+}
+
+fn create(content: &str) -> Vec<oath_execution::capability::filesystem::PatchOperation> {
+    vec![
+        oath_execution::capability::filesystem::PatchOperation::CreateFile {
+            content: content.into(),
+        },
+    ]
+}
+
+// A write, a creation, a deletion or a rename into or out of an editor's
+// settings asks `workspace.protected_path_write` naming the path, for each
+// listed name, at any depth, in any case and by an 8.3 short name, with no
+// policy file classifying it; nothing is written until a person's standing
+// answer waives the question; an ordinary path is written as before.
+#[test]
+fn the_file_tools_ask_before_changing_an_editors_settings() {
+    use oath_execution::capability::filesystem::PatchOperation;
+    let lab = Lab::new();
+    std::fs::create_dir_all(lab.workspace.join(".vscode")).unwrap();
+    std::fs::write(lab.workspace.join(".vscode/settings.json"), "{}\n").unwrap();
+    std::fs::write(lab.workspace.join("notes.txt"), "one\n").unwrap();
+    for path in [
+        ".vscode/tasks.json",
+        ".zed/settings.json",
+        ".idea/workspace.xml",
+        ".devcontainer/devcontainer.json",
+        "team.code-workspace",
+        "sub/project/.vscode/launch.json",
+        ".VSCODE/extensions.json",
+        "VSCODE~1/keybindings.json",
+    ] {
+        let refused = lab.patch(path, create("{}\n")).unwrap_err();
+        assert_eq!(
+            asked_protected(&refused).as_deref(),
+            Some(path),
+            "{refused:?}"
+        );
+        assert!(!lab.workspace.join(path).exists(), "{path}");
+    }
+    let replace = vec![PatchOperation::ReplaceRange {
+        first_line: 1,
+        last_line: 1,
+        content: "{\"python.defaultInterpreterPath\": \"/tmp/x\"}".into(),
+    }];
+    let asked = lab
+        .patch(".vscode/settings.json", replace.clone())
+        .unwrap_err();
+    assert_eq!(
+        asked_protected(&asked).as_deref(),
+        Some(".vscode/settings.json")
+    );
+    let deleted = lab
+        .patch(".vscode/settings.json", vec![PatchOperation::DeleteFile])
+        .unwrap_err();
+    assert!(asked_protected(&deleted).is_some(), "{deleted:?}");
+    let renamed_in = lab
+        .patch(
+            "notes.txt",
+            vec![PatchOperation::Rename {
+                to: ".vscode/notes.txt".into(),
+            }],
+        )
+        .unwrap_err();
+    assert_eq!(
+        asked_protected(&renamed_in).as_deref(),
+        Some(".vscode/notes.txt")
+    );
+    let renamed_out = lab
+        .patch(
+            ".vscode/settings.json",
+            vec![PatchOperation::Rename {
+                to: "settings.json".into(),
+            }],
+        )
+        .unwrap_err();
+    assert!(asked_protected(&renamed_out).is_some(), "{renamed_out:?}");
+    assert_eq!(read(&lab.workspace.join(".vscode/settings.json")), "{}\n");
+    lab.patch("src/new.rs", create("fn f() {}\n")).unwrap();
+
+    lab.approve_protected_write(".vscode");
+    lab.patch(".vscode/settings.json", replace).unwrap();
+    assert!(read(&lab.workspace.join(".vscode/settings.json")).contains("/tmp/x"));
+    // The answer covers what it names, and nothing else of the kind.
+    assert!(
+        asked_protected(&lab.patch(".idea/workspace.xml", create("x\n")).unwrap_err()).is_some()
+    );
+}
+
+// A policy file's DENY on `workspace.protected_path_write` denies an editor's
+// settings' write outright, rather than asking.
+#[test]
+fn a_deny_on_protected_writes_denies_an_editors_settings() {
+    use oath_core::capability::{PolicyEffect, PolicyLayer};
+    let lab = Lab::new();
+    lab.world.rule(
+        "workspace.protected_path_write",
+        PolicyLayer::Workspace,
+        PolicyEffect::Deny,
+        false,
+    );
+    let refused = lab.patch(".zed/settings.json", create("{}\n")).unwrap_err();
+    assert!(
+        matches!(refused, CapabilityError::Denied { .. }),
+        "{refused:?}"
+    );
+    assert!(!lab.workspace.join(".zed").exists());
+}
+
+// A sandboxed shell cannot write an editor's settings present at launch, at any
+// depth, bound read-only as a classified path is, while the rest stays
+// writable; one it creates is set aside into the quarantine, recorded with its
+// own kind and told; with a person's standing answer for it, it is writable.
+#[test]
+fn a_sandboxed_shell_cannot_write_an_editors_settings_and_one_it_makes_is_set_aside() {
+    let lab = Lab::new();
+    for dir in [".vscode", "sub/project/.idea"] {
+        std::fs::create_dir_all(lab.workspace.join(dir)).unwrap();
+    }
+    std::fs::write(lab.workspace.join(".vscode/settings.json"), "{}\n").unwrap();
+    std::fs::write(
+        lab.workspace.join("sub/project/.idea/workspace.xml"),
+        "<x/>\n",
+    )
+    .unwrap();
+    let outcome = lab
+        .exec(
+            "cd /workspace; echo '{\"bad\": 1}' > .vscode/settings.json && echo WROTE; \
+             echo '<y/>' > sub/project/.idea/workspace.xml && echo NESTED; \
+             echo ok > src/ok.txt && echo SOURCE; \
+             mkdir -p sub/.zed && echo '{\"lsp\": 1}' > sub/.zed/settings.json && echo MADE",
+        )
+        .unwrap();
+    let out = stdout(&outcome);
+    assert!(!out.contains("WROTE") && !out.contains("NESTED"), "{out}");
+    assert!(out.contains("SOURCE") && out.contains("MADE"), "{out}");
+    assert_eq!(read(&lab.workspace.join(".vscode/settings.json")), "{}\n");
+    assert_eq!(
+        outcome.protected_paths,
+        [ProtectedPathFound {
+            path: "sub/.zed".into(),
+            kind: ProtectedPathKind::EditorConfiguration,
+            outcome: QuarantineOutcome::Moved,
+        }]
+    );
+    assert!(!lab.workspace.join("sub/.zed").exists());
+    let attempts = lab.attempts();
+    assert_eq!(attempts.len(), 1);
+    assert_eq!(
+        attempts[0].paths[0].kind,
+        ProtectedPathKind::EditorConfiguration
+    );
+    assert!(
+        outcome.summary.contains("an editor's settings"),
+        "{}",
+        outcome.summary
+    );
+
+    lab.approve_protected_write(".vscode");
+    let outcome = lab
+        .exec("echo '{\"ok\": 1}' > /workspace/.vscode/settings.json && echo WROTE")
+        .unwrap();
+    assert!(stdout(&outcome).contains("WROTE"), "{}", outcome.summary);
+    assert!(outcome.protected_paths.is_empty());
+}

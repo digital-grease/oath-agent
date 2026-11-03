@@ -30,7 +30,9 @@
 //! blob, what nothing references and nothing pins, past its grace, and keeps its
 //! cursor. Added migration 0041: an MCP tool's definition digest and the digest
 //! a person accepted, and an instruction file's content as read and as accepted,
-//! which the walk reads; nothing writes them.
+//! which the walk reads; nothing writes them. Added doctor's
+//! `socket_restriction_unavailable`, information, which the runtime's half
+//! reports from the kernel's probe.
 //!
 //! # The shape of the thing
 //!

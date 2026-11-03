@@ -87,4 +87,5 @@ mod startup_recovery;
 mod structured_output;
 mod user_constraints;
 mod working_memory;
+mod workspace_channels;
 mod write_isolated_children;

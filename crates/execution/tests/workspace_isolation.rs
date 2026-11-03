@@ -2314,6 +2314,57 @@ fn publishing_refuses_a_change_set_naming_a_secret_path() {
     assert_eq!(lab.read("README.md"), "# project\n");
 }
 
+// A change set never carries an editor's settings into its target: publishing
+// refuses one, at any depth, in any case and by an 8.3 short name, whether or
+// not the target's policy files are read, writing nothing.
+#[test]
+fn publishing_refuses_a_change_set_naming_an_editors_settings() {
+    for (path, with_policy) in [
+        (".vscode/settings.json", true),
+        ("app/.IDEA/workspace.xml", false),
+        ("VSCODE~1/tasks.json", false),
+        ("team.code-workspace", true),
+    ] {
+        let lab = Lab::new();
+        let service = lab.service();
+        let root = lab.root(&service);
+        let view = service
+            .create_view(root.id, WorkspaceMode::OverlayRw, None, &lab.by())
+            .unwrap();
+        let dir = service.directory(&view);
+        let target = dir.join(path);
+        std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+        std::fs::write(&target, "{\"terminal.integrated.shell\": \"/tmp/x\"}\n").unwrap();
+        std::fs::write(dir.join("README.md"), "# changed\n").unwrap();
+        let changeset = service.finalize(view.id, Vec::new(), &lab.by()).unwrap();
+        let publisher = lab.service_for(Some(root.id)).without_git();
+        let publisher = if with_policy {
+            publisher.with_classifications(Arc::new(Classified(
+                oath_execution::protected::ClassifiedPaths::none(),
+            )))
+        } else {
+            publisher
+        };
+        let auth = publisher
+            .authorize_publish(
+                &lab.broker(Some(root.id)),
+                &lab.context(root.id, Some(lab.operation())),
+            )
+            .unwrap();
+        let authorized = lab.journal_authorized(&auth);
+        let refused = publisher
+            .publish(auth, changeset.id, authorized)
+            .unwrap_err();
+        assert!(
+            matches!(&refused, WorkspaceError::Refused { reason }
+                if reason.contains(path) && reason.contains("editor's settings")),
+            "{path}: {refused:?}"
+        );
+        assert_eq!(lab.read("README.md"), "# project\n", "{path}");
+        assert!(!lab.host.join(path).exists(), "{path}");
+    }
+}
+
 // A worktree view checks a committed secret path out empty, as a copy carries
 // one.
 #[test]

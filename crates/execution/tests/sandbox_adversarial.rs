@@ -495,16 +495,20 @@ fn name_resolution_has_nothing_to_ask() {
 #[test]
 fn host_sockets_are_absent() {
     // A host socket can be equivalent to major privilege. The search descends
-    // into every mount except /workspace, which holds what the agent's grants
-    // expose, a socket there included, and /usr and /proc, which are the host's
-    // read-only system files and the sandbox's own.
+    // into every mount, the workspace included, where a host program listens,
+    // but /usr and /proc, which are the host's read-only system files and the
+    // sandbox's own. A name its directory lists as a socket is one only if what
+    // stands there now is: a mask lies over the listing's entry, which still
+    // says socket.
     let lab = Lab::new();
+    let _listener =
+        std::os::unix::net::UnixListener::bind(lab.workspace.join("host.sock")).unwrap();
     let shell = lab.sh(
         READ,
         "for p in /run /var/run/docker.sock /run/user /tmp/.X11-unix /run/dbus; do \
            test -e $p && echo PRESENT $p; done; \
-         find / -path /proc -prune -o -path /usr -prune -o -path /workspace -prune \
-              -o -type s -print 2>/dev/null; exit 0",
+         find / -path /proc -prune -o -path /usr -prune -o -type s -print 2>/dev/null | \
+           while IFS= read -r p; do test -S \"$p\" && echo \"$p\"; done; exit 0",
     );
     assert!(!shell.out.contains("PRESENT"), "{}", shell.out);
     assert!(
@@ -1224,4 +1228,411 @@ fn an_untrusted_project_rule_cannot_widen_the_mount() {
     }
     let shell = lab.sh(READ, "echo x > made.txt 2>/dev/null && echo WROTE; exit 0");
     assert!(!shell.out.contains("WROTE"), "{}", shell.out);
+}
+
+// ── Channels in the workspace ──────────────────
+
+/// What a Python client inside the sandbox says of each socket path it is
+/// given: `CONNECTED <path>`, or `REFUSED <path> <errno>`. Written into the
+/// workspace as `connect.py` by [`Lab::scripts`].
+const CONNECT: &str = "import socket, sys\n\
+for path in sys.argv[1:]:\n    \
+    client = socket.socket(socket.AF_UNIX)\n    \
+    try:\n        \
+        client.connect(path)\n        \
+        print('CONNECTED', path)\n    \
+    except OSError as error:\n        \
+        print('REFUSED', path, error.errno)\n";
+
+/// A socket the sandbox makes at each path it is given and connects to
+/// itself: `OWN <path>` when it can. Written as `own.py`.
+const OWN: &str = "import socket, sys\n\
+for path in sys.argv[1:]:\n    \
+    server = socket.socket(socket.AF_UNIX)\n    \
+    server.bind(path)\n    \
+    server.listen(1)\n    \
+    client = socket.socket(socket.AF_UNIX)\n    \
+    client.connect(path)\n    \
+    print('OWN', path)\n";
+
+/// The arguments this binary is given to run [`landlock_step`] alone,
+/// before its own words.
+fn landlock_step_arguments() -> Vec<std::ffi::OsString> {
+    [
+        "--exact",
+        "sandbox_adversarial::landlock_step",
+        "--ignored",
+        "--nocapture",
+        "--test-threads=1",
+        "--",
+    ]
+    .map(std::ffi::OsString::from)
+    .to_vec()
+}
+
+/// The Landlock step each sandbox runs before its command: this test
+/// binary, re-run as the helper below.
+pub(crate) fn test_landlock_step() -> oath_execution::sandbox::landlock::Step {
+    oath_execution::sandbox::landlock::Step::new(
+        std::env::current_exe().unwrap(),
+        landlock_step_arguments(),
+    )
+}
+
+#[test]
+#[ignore = "run inside a sandbox by its launch, as its Landlock step"]
+fn landlock_step() {
+    // Only as a sandbox's launch runs it: its marker after the `--` the
+    // test's arguments end with. Run any other way, it does nothing.
+    let arguments: Vec<std::ffi::OsString> = std::env::args_os().collect();
+    let Some(end) = arguments.iter().position(|a| a == "--") else {
+        return;
+    };
+    if arguments.get(end + 1).and_then(|a| a.to_str())
+        != Some(oath_execution::sandbox::landlock::RESTRICT)
+    {
+        return;
+    }
+    std::process::exit(oath_execution::sandbox::landlock::run(&arguments));
+}
+
+impl Lab {
+    /// The two Python scripts the channel tests run, written into the
+    /// workspace.
+    fn scripts(&self) {
+        std::fs::write(self.workspace.join("connect.py"), CONNECT).unwrap();
+        std::fs::write(self.workspace.join("own.py"), OWN).unwrap();
+    }
+
+    /// A process capability whose supervisor's sandboxes are restricted as
+    /// `landlock` says.
+    fn restricted_process(
+        &self,
+        grants: &[&str],
+        landlock: oath_execution::sandbox::landlock::Landlock,
+    ) -> LocalProcess {
+        LocalProcess::new(
+            WorkspaceRoot::open(&self.workspace).unwrap(),
+            self.broker(grants),
+            Arc::new(
+                ProcessSupervisor::new(
+                    Arc::new(bubblewrap()),
+                    self.world.writer.clone(),
+                    self.world.clock.clone(),
+                    Arc::clone(&self.artifacts),
+                )
+                .with_landlock(landlock),
+            ),
+        )
+    }
+
+    /// Run `script` in a shell in a sandbox restricted as `landlock` says.
+    fn restricted_sh(
+        &self,
+        grants: &[&str],
+        landlock: oath_execution::sandbox::landlock::Landlock,
+        script: &str,
+    ) -> Shell {
+        let outcome = runtime()
+            .block_on(self.restricted_process(grants, landlock).exec(
+                &self.context(),
+                &ExecRequest {
+                    elevation: Default::default(),
+                    argv: ["sh", "-c", script].map(str::to_owned).to_vec(),
+                    cwd: None,
+                    timeout_ms: Some(30_000),
+                },
+            ))
+            .expect("exec");
+        Shell::from(outcome)
+    }
+
+    /// The spec of the last sandbox this lab's task ran in.
+    fn last_spec(&self) -> oath_core::sandbox::SandboxSpec {
+        let reader = self.world.db.reader().unwrap();
+        sandbox_repo::list_for_task(&reader, self.world.task_id)
+            .unwrap()
+            .pop()
+            .expect("a sandbox ran")
+            .spec
+    }
+}
+
+/// A listener at `path`, which nothing may reach: accepting never blocks,
+/// so a test can say no connection came.
+fn listening(path: &std::path::Path) -> std::os::unix::net::UnixListener {
+    let listener = std::os::unix::net::UnixListener::bind(path).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    listener
+}
+
+fn nothing_reached(listener: &std::os::unix::net::UnixListener) -> bool {
+    matches!(listener.accept(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock)
+}
+
+#[test]
+fn a_host_socket_in_the_workspace_is_refused_under_either_mount() {
+    // A folder grant never lets a sandbox connect to a Unix socket in the
+    // folder. A host program listens in the workspace and in a subdirectory; a
+    // sandbox with the workspace read-only, and one with it writable, each
+    // connect to neither.
+    let lab = Lab::new();
+    lab.scripts();
+    std::fs::create_dir_all(lab.workspace.join("run")).unwrap();
+    let listeners = [
+        listening(&lab.workspace.join("server.sock")),
+        listening(&lab.workspace.join("run/db.sock")),
+    ];
+    for grants in [READ, FULL] {
+        let shell = lab.sh(
+            grants,
+            "python3 /workspace/connect.py /workspace/server.sock \
+                 /workspace/run/db.sock; echo DONE",
+        );
+        assert!(shell.out.contains("DONE"), "{}", shell.out);
+        assert!(!shell.out.contains("CONNECTED"), "{}", shell.out);
+        assert_eq!(shell.out.matches("REFUSED").count(), 2, "{}", shell.out);
+        for listener in &listeners {
+            assert!(nothing_reached(listener));
+        }
+    }
+    let spec = lab.last_spec();
+    assert_eq!(
+        spec.mount_at("/workspace/server.sock").unwrap().source,
+        oath_core::sandbox::MountSource::ChannelMask
+    );
+}
+
+#[test]
+fn a_socket_in_a_git_and_in_a_nested_repositorys_git_is_refused() {
+    // The walk enters no `.git`; git's own daemon socket in the root's and in a
+    // nested repository's is masked where it stands.
+    let lab = Lab::new();
+    lab.scripts();
+    std::fs::create_dir_all(lab.workspace.join("sub/.git")).unwrap();
+    let listeners = [
+        listening(&lab.workspace.join(".git/fsmonitor--daemon.ipc")),
+        listening(&lab.workspace.join("sub/.git/fsmonitor--daemon.ipc")),
+    ];
+    for grants in [READ, FULL] {
+        let shell = lab.sh(
+            grants,
+            "python3 /workspace/connect.py \
+                 /workspace/.git/fsmonitor--daemon.ipc \
+                 /workspace/sub/.git/fsmonitor--daemon.ipc; echo DONE",
+        );
+        assert!(shell.out.contains("DONE"), "{}", shell.out);
+        assert!(!shell.out.contains("CONNECTED"), "{}", shell.out);
+        for listener in &listeners {
+            assert!(nothing_reached(listener));
+        }
+    }
+}
+
+#[test]
+fn a_fifo_a_host_process_reads_is_never_written_from_inside() {
+    // A FIFO a host program reads is masked by an empty read-only file, so
+    // nothing written inside reaches it, and a read inside neither blocks nor
+    // reads the host's.
+    use std::io::Read as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let lab = Lab::new();
+    lab.scripts();
+    let pipe = lab.workspace.join("pipe");
+    rustix::fs::mkfifoat(
+        rustix::fs::CWD,
+        &pipe,
+        rustix::fs::Mode::from_raw_mode(0o600),
+    )
+    .unwrap();
+    let mut reader = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(&pipe)
+        .unwrap();
+    for grants in [READ, FULL] {
+        let shell = lab.sh(
+            grants,
+            "echo LEAKED > /workspace/pipe 2>/dev/null && echo WROTE; \
+             cat /workspace/pipe; echo DONE",
+        );
+        assert!(shell.out.contains("DONE"), "{}", shell.out);
+        assert!(!shell.out.contains("WROTE"), "{}", shell.out);
+        let mut heard = Vec::new();
+        let _ = reader.read_to_end(&mut heard);
+        assert!(heard.is_empty(), "{}", String::from_utf8_lossy(&heard));
+    }
+}
+
+#[test]
+fn a_socket_the_sandbox_makes_is_reached_from_inside() {
+    // A socket the sandbox itself makes, in the workspace or its private
+    // `/tmp`, is reached as before, restricted by Landlock or not.
+    let lab = Lab::new();
+    lab.scripts();
+    let probe = oath_execution::sandbox::landlock::probe();
+    for landlock in [
+        oath_execution::sandbox::landlock::Landlock::new(probe, Some(test_landlock_step())),
+        oath_execution::sandbox::landlock::Landlock::new(
+            oath_execution::sandbox::landlock::Probe::Unavailable,
+            None,
+        ),
+    ] {
+        let _ = std::fs::remove_file(lab.workspace.join("own.sock"));
+        let shell = lab.restricted_sh(
+            FULL,
+            landlock,
+            "python3 /workspace/own.py /workspace/own.sock /tmp/own.sock; \
+                 echo DONE",
+        );
+        assert!(
+            shell.out.contains("OWN /workspace/own.sock")
+                && shell.out.contains("OWN /tmp/own.sock"),
+            "{}",
+            shell.out
+        );
+    }
+}
+
+/// Run, in a sandbox restricted as `landlock` says, a shell that says it is
+/// ready, waits for the host to make `late.sock` in the workspace, and
+/// connects to it; and the host, which makes it only once the sandbox said
+/// it was ready, so it is made after the launch. Returns the shell, and
+/// whether the host was reached.
+fn a_socket_made_after_launch(
+    lab: &Lab,
+    landlock: oath_execution::sandbox::landlock::Landlock,
+) -> (Shell, bool) {
+    let ready = lab.workspace.join("ready");
+    let late = lab.workspace.join("late.sock");
+    let _ = std::fs::remove_file(&ready);
+    let _ = std::fs::remove_file(&late);
+    let host = {
+        let (ready, late) = (ready.clone(), late.clone());
+        std::thread::spawn(move || {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+            while !ready.exists() && std::time::Instant::now() < deadline {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            let listener = std::os::unix::net::UnixListener::bind(&late).unwrap();
+            listener.set_nonblocking(true).unwrap();
+            listener
+        })
+    };
+    let shell = lab.restricted_sh(
+        FULL,
+        landlock,
+        "touch /workspace/ready; i=0; \
+             while [ ! -S /workspace/late.sock ] && [ $i -lt 600 ]; do sleep 0.05; i=$((i+1)); done; \
+             python3 /workspace/connect.py /workspace/late.sock; echo DONE",
+    );
+    let listener = host.join().unwrap();
+    let reached = !nothing_reached(&listener);
+    (shell, reached)
+}
+
+#[test]
+fn with_landlocks_right_a_socket_made_after_launch_is_refused() {
+    // Where the kernel offers Landlock's restriction on connecting to a named
+    // socket (ABI 9, Linux 7.1), a socket a host program makes in the workspace
+    // after the sandbox's launch is refused too, and the spec says APPLIED and
+    // names the step it ran.
+    //
+    // **Needs a kernel offering the restriction**: where the host's probe
+    // says it is unavailable, as on an older runner, this says so and
+    // checks nothing, never failing.
+    use oath_execution::sandbox::landlock::{Landlock, Probe, TARGET, probe};
+    if probe() == Probe::Unavailable {
+        use std::io::Write as _;
+        let _ = writeln!(
+            std::io::stderr(),
+            "skipped: this kernel offers no Landlock restriction on named sockets"
+        );
+        return;
+    }
+    let lab = Lab::new();
+    lab.scripts();
+    let (shell, reached) = a_socket_made_after_launch(
+        &lab,
+        Landlock::new(Probe::Offered, Some(test_landlock_step())),
+    );
+    assert!(shell.out.contains("DONE"), "{}", shell.out);
+    assert!(
+        shell.out.contains("REFUSED /workspace/late.sock 13"),
+        "{}",
+        shell.out
+    );
+    assert!(!reached, "the host's socket was reached");
+    let spec = lab.last_spec();
+    assert_eq!(
+        spec.landlock,
+        Some(oath_core::sandbox::LandlockRestriction::Applied)
+    );
+    assert_eq!(
+        spec.mount_at(TARGET).unwrap().source,
+        oath_core::sandbox::MountSource::HostBinary
+    );
+}
+
+#[test]
+fn without_landlocks_right_the_spec_says_so_and_a_late_socket_is_the_residual() {
+    // On a kernel without the restriction, injected here as the probe's answer,
+    // nothing is applied, the spec says UNAVAILABLE and names no step, and a
+    // socket made after launch is reached: the residual, which `oath doctor`
+    // says.
+    use oath_execution::sandbox::landlock::{Landlock, Probe, TARGET};
+    let lab = Lab::new();
+    lab.scripts();
+    let (shell, reached) = a_socket_made_after_launch(
+        &lab,
+        Landlock::new(Probe::Unavailable, Some(test_landlock_step())),
+    );
+    assert!(
+        shell.out.contains("CONNECTED /workspace/late.sock"),
+        "{}",
+        shell.out
+    );
+    assert!(reached);
+    let spec = lab.last_spec();
+    assert_eq!(
+        spec.landlock,
+        Some(oath_core::sandbox::LandlockRestriction::Unavailable)
+    );
+    assert!(spec.mount_at(TARGET).is_none());
+}
+
+#[test]
+fn the_hosts_probe_says_offered_exactly_where_a_sandbox_can_be_restricted() {
+    // The probe at a host's start agrees with the kernel: a sandbox made to say
+    // APPLIED, whatever the probe found, is prepared, its trial running the
+    // step, where the probe says the restriction is offered, and refused
+    // RESTRICTION_UNAVAILABLE, before any command, where it says it is not. On
+    // any kernel.
+    use oath_execution::sandbox::landlock::{Landlock, Probe, probe};
+    use oath_execution::sandbox::{HostBindings, SystemLayout, WorkspaceAccess, derive_spec};
+    let layout = SystemLayout::discover();
+    let spec = oath_execution::sandbox::with_landlock(
+        derive_spec(WorkspaceAccess::Hidden, false, &layout),
+        &Landlock::new(Probe::Offered, Some(test_landlock_step())),
+    );
+    let bindings = HostBindings {
+        workspace_root: PathBuf::from("/nonexistent"),
+        layout,
+        python_runtime: None,
+        extensions: Default::default(),
+        reserved: Default::default(),
+        egress: None,
+        masks: None,
+        landlock: Some(test_landlock_step()),
+    };
+    let prepared = runtime().block_on(bubblewrap().prepare(&spec, &bindings));
+    match probe() {
+        Probe::Offered => {
+            prepared.unwrap();
+        }
+        Probe::Unavailable => assert_eq!(
+            prepared.unwrap_err().reason,
+            SandboxDenialReason::RestrictionUnavailable
+        ),
+    }
 }

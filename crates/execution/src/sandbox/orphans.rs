@@ -784,6 +784,7 @@ mod tests {
             reserved: Default::default(),
             egress: None,
             masks: None,
+            landlock: None,
         };
         let backend = BubblewrapBackend::locate();
         let mut prepared = runtime

@@ -8,8 +8,10 @@
 //! whose `config` git runs as it would a `.git`'s. Classified: the paths a
 //! policy file's `protected_paths` globs name, at any layer, a project's
 //! honoured before trust since it restricts. A path is classified when it, or a
-//! directory it lies within, matches one. Nothing else is protected unless a
-//! policy file says so: list is examples.
+//! directory it lies within, matches one. A fourth fixed kind, an editor's
+//! settings ([`EDITOR_CONFIGURATIONS`]), is treated as a classified path is,
+//! whatever the policy files say. Nothing else is protected unless a policy
+//! file says so: list is examples.
 //!
 //! # Two planes
 //!
@@ -31,6 +33,15 @@
 //! there could write the policy of a folder it was never given. The file
 //! tools already refuse `.oath` at any depth; the sandbox matches them
 //! (a judgment call recorded).
+//!
+//! # Channels
+//!
+//! The walk at launch, under either mount, finds every socket and FIFO it
+//! lists, and git's own sockets in each `.git` and each directory git takes as
+//! a repository, which it does not enter ([`GIT_SOCKET_NAMES`]), and each is
+//! masked by an empty read-only file ([`MaskKind::Channel`]), since a read-only
+//! binding leaves a socket connectable. A socket made after launch is
+//! Landlock's ([`crate::sandbox::landlock`]).
 //!
 //! # Afterwards
 //!
@@ -148,6 +159,53 @@ const CONFIG: OFlags = OFlags::RDONLY
 /// it and to look at what it holds.
 const OWNER_READ_SEARCH: u32 = 0o500;
 
+/// An editor's settings, the fourth fixed protected kind
+/// ([`ProtectedPathKind::EditorConfiguration`]): each a name one component of a
+/// path is matched against, in any case and in its 8.3 short form, as a `.git`
+/// is. `.vscode`, `.zed` and `.idea` are named; `.devcontainer` and
+/// `*.code-workspace` are a **judgment** open to correction, since each runs on
+/// the host from the same act of opening the folder (a `devcontainer.json`'s
+/// `initializeCommand`, a workspace file's tasks).
+pub const EDITOR_CONFIGURATIONS: &[&str] = &[
+    ".vscode",
+    ".zed",
+    ".idea",
+    ".devcontainer",
+    "*.code-workspace",
+];
+
+/// git's own sockets inside a `.git`, which the walk does not enter: each
+/// is masked where it stands as a socket or a FIFO.
+///
+/// **Provisional**: git's documented daemon socket, the built-in file
+/// system monitor's (`git fsmonitor--daemon`), which it makes in the
+/// repository's own directory. A `.git` holding another socket is rare, is
+/// recorded as not closed, and is refused by Landlock's restriction where the
+/// kernel offers it, whatever its name.
+pub const GIT_SOCKET_NAMES: &[&str] = &["fsmonitor--daemon.ipc"];
+
+/// Whether `name`, one path component, is an editor's settings
+/// ([`EDITOR_CONFIGURATIONS`]): in any case, and by an 8.3 short name any
+/// of them could have been shortened to, which can be wrong only by asking.
+#[must_use]
+pub fn is_editor_configuration_name(name: &str) -> bool {
+    EDITOR_CONFIGURATIONS
+        .iter()
+        .any(|pattern| crate::capability::glob::matches_folded(pattern, name))
+}
+
+/// The editor's settings `relative`, a workspace-relative path, is or lies
+/// within, the shortest: the path a grant must name, or name a directory it
+/// lies within. `None` when it is none.
+#[must_use]
+pub fn editor_configuration(relative: &str) -> Option<String> {
+    let parts: Vec<&str> = relative.split('/').filter(|p| !p.is_empty()).collect();
+    parts
+        .iter()
+        .position(|part| is_editor_configuration_name(part))
+        .map(|at| parts[..=at].join("/"))
+}
+
 /// The globs policy files classify as protected, for one root
 /// the secret paths they add and exempt (`crate::secret_paths`). Shared: the
 /// host replaces them when it reads the root's policy files again, and every
@@ -208,15 +266,18 @@ impl ClassifiedPaths {
     }
 
     /// Whether `relative`, a workspace-relative path, is classified: it or
-    /// a directory it lies within matches a glob.
+    /// a directory it lies within matches a glob, or, is an editor's settings,
+    /// the fourth fixed kind, which is treated as a classified path is whatever
+    /// the policy files say ([`editor_configuration`]).
     #[must_use]
     pub fn classifies(&self, relative: &str) -> bool {
-        classified_by(&self.globs(), relative)
+        classified_by(&self.globs(), relative) || editor_configuration(relative).is_some()
     }
 
     /// The classified path a write to `relative` reaches, the shortest: the
-    /// one a grant must name, or name a directory it lies within. `None`
-    /// when `relative` is not classified.
+    /// one a grant must name, or name a directory it lies within, an
+    /// editor's settings among them. `None` when `relative` is not
+    /// classified.
     #[must_use]
     pub fn classified_ancestor(&self, relative: &str) -> Option<String> {
         let globs = self.globs();
@@ -227,6 +288,10 @@ impl ClassifiedPaths {
                 globs
                     .iter()
                     .any(|g| crate::capability::glob::matches(g, prefix))
+                    || prefix
+                        .rsplit('/')
+                        .next()
+                        .is_some_and(is_editor_configuration_name)
             })
     }
 }
@@ -343,6 +408,7 @@ impl Protection {
             context: Some(*context),
             secrets: self.classified.secrets().rules(),
             reading: self.reading.clone(),
+            editors: true,
         }
     }
 }
@@ -366,6 +432,12 @@ struct Rules {
     secrets: Arc<crate::secret_paths::SecretRules>,
     /// The secret paths the process was granted the read of.
     reading: Vec<String>,
+    /// Whether an editor's settings are protected, as a classified path is: at
+    /// launch and in the walk afterwards; not in a recovery's walk, which
+    /// judges by the fixed kinds a spec's places prove alone, since whether the
+    /// process's agent held the grant that left one writable is not recorded,
+    /// as a classified path's is not.
+    editors: bool,
 }
 
 impl Rules {
@@ -584,6 +656,11 @@ struct Frame {
     named: bool,
 }
 
+/// A socket or a FIFO a launch's walk found, by its path relative to the
+/// root, with whether every component of the path is UTF-8, so a spec can
+/// name it.
+type Channel = (String, bool);
+
 /// What a walk afterwards does with each protected path it finds: moves it
 /// aside, at once, from the handle of the directory holding it.
 struct Mover<'a> {
@@ -634,6 +711,9 @@ struct Walk<'a> {
     /// Which paths are secret, the directories on the walk's way judged
     /// once each.
     judge: crate::secret_paths::SecretJudge,
+    /// At launch: each socket and FIFO found, to be masked, by path, with
+    /// whether a spec can name it.
+    channels: Vec<Channel>,
 }
 
 impl<'a> Walk<'a> {
@@ -766,7 +846,11 @@ impl<'a> Walk<'a> {
                 }
             } else {
                 // Found whole from its parent, as a `.git` is, and not
-                // entered.
+                // entered; at launch, git's own sockets in it masked, as in
+                // a `.git`.
+                if self.judges_secrets() {
+                    self.git_sockets_on_top()?;
+                }
                 let frame = self.frames.pop().expect("a directory on top");
                 self.leave(&frame);
                 let len = self.push_name(&frame.name);
@@ -792,12 +876,23 @@ impl<'a> Walk<'a> {
         let text = name.to_str();
         let git = text.is_some_and(is_git_name);
         let oath = text.is_some_and(is_oath_name);
+        // At launch, under either mount, a socket or a FIFO is masked,
+        // whatever else it is: a read-only binding leaves it connectable.
+        if self.judges_secrets() {
+            let len = self.push_name(&name);
+            let result = self.judge_channel(&name, listed);
+            self.path.truncate(len);
+            result?;
+        }
         if (git || oath) && at_root {
             // The root's own, which the backend binds whatever is there; at
-            // launch, its configuration judged for a credential.
+            // launch, its configuration judged for a credential and git's
+            // own sockets in it masked.
             if git && self.judges_secrets() {
                 let len = self.push_name(&name);
-                let result = self.git_config(&name);
+                let result = self
+                    .git_config(&name)
+                    .and_then(|()| self.git_sockets(&name));
                 self.path.truncate(len);
                 result?;
             }
@@ -840,6 +935,7 @@ impl<'a> Walk<'a> {
             }
             if git && self.judges_secrets() {
                 self.git_config(&name)?;
+                self.git_sockets(&name)?;
             }
             return Ok(());
         }
@@ -858,8 +954,14 @@ impl<'a> Walk<'a> {
             return Ok(());
         }
         let mut child_within = within;
+        // An editor's settings, the fourth fixed kind, treated as a
+        // classified path is.
+        let editor = protects
+            && self.rules.editors
+            && name.to_str().is_some_and(is_editor_configuration_name);
         let classified = protects
             && (within
+                || editor
                 || self
                     .rules
                     .globs
@@ -871,6 +973,8 @@ impl<'a> Walk<'a> {
             if self.rules.granted(&self.path) {
                 child_within = true;
                 None
+            } else if editor {
+                Some(ProtectedPathKind::EditorConfiguration)
             } else {
                 Some(ProtectedPathKind::Classified)
             }
@@ -978,7 +1082,8 @@ impl<'a> Walk<'a> {
     /// A secret path, `name` in the directory on top: masked when it is a
     /// regular file or a directory. A link is not: inside the sandbox it
     /// reaches what it reaches in the workspace, judged at its own path, or
-    /// nothing; and a socket or a FIFO is a channel, whose mask is 's.
+    /// nothing; and a socket or a FIFO is a channel, masked as one already
+    /// ([`Self::judge_channel`]).
     fn judge_secret(&mut self, name: &OsStr) -> Result<(), WalkRefusal> {
         let stat = {
             let fd = self
@@ -1033,8 +1138,112 @@ impl<'a> Walk<'a> {
             redacted,
         });
         // Masks count toward the bound with the paths bound read-only.
-        if self.found.len() > MAX_BOUND_PATHS {
+        if self.found.len() + self.channels.len() > MAX_BOUND_PATHS {
             return Err(WalkRefusal::TooMany);
+        }
+        Ok(())
+    }
+
+    /// At launch, `name` in the directory on top, at the walk's path: a
+    /// socket or a FIFO, by the type its listing gave or, where it gave
+    /// none, on the directory's handle without following a link, is a
+    /// channel to mask. Anything else is judged as before.
+    fn judge_channel(&mut self, name: &OsStr, listed: FileType) -> Result<(), WalkRefusal> {
+        let channel = match listed {
+            FileType::Socket | FileType::Fifo => true,
+            FileType::Unknown => {
+                let stat = {
+                    let fd = self
+                        .frames
+                        .last()
+                        .and_then(|f| f.fd.as_ref())
+                        .expect("the top directory is held");
+                    rustix::fs::statat(fd, name, AtFlags::SYMLINK_NOFOLLOW)
+                };
+                stat.is_ok_and(|stat| {
+                    matches!(
+                        FileType::from_raw_mode(stat.st_mode),
+                        FileType::Socket | FileType::Fifo
+                    )
+                })
+            }
+            _ => false,
+        };
+        if channel {
+            self.found_channel(name.to_str().is_some())?;
+        }
+        Ok(())
+    }
+
+    /// The walk's path is a socket or a FIFO to mask, its last name UTF-8
+    /// when `named` is.
+    fn found_channel(&mut self, named: bool) -> Result<(), WalkRefusal> {
+        let named = self.frames.last().is_some_and(|f| f.named) && named;
+        self.channels.push((self.path.clone(), named));
+        // Masks count toward the bound with the paths bound read-only.
+        if self.found.len() + self.channels.len() > MAX_BOUND_PATHS {
+            return Err(WalkRefusal::TooMany);
+        }
+        Ok(())
+    }
+
+    /// At launch, the `.git` named `name` in the directory on top, at the
+    /// walk's path: when it is a directory, each of git's own socket names
+    /// in it ([`GIT_SOCKET_NAMES`]) that stands there as a socket or a FIFO,
+    /// judged on the directory's handle, never following a link, is a
+    /// channel to mask; nothing else in it is looked at.
+    fn git_sockets(&mut self, name: &OsStr) -> Result<(), WalkRefusal> {
+        let opened = {
+            let fd = self
+                .frames
+                .last()
+                .and_then(|f| f.fd.as_ref())
+                .expect("the top directory is held");
+            rustix::fs::openat(fd, name, DIRECTORY, Mode::empty())
+        };
+        // A git file, a link or nothing: no sockets of its own here.
+        let Ok(git) = opened else {
+            return Ok(());
+        };
+        let named = name.to_str().is_some();
+        self.channels_in(&git, named)
+    }
+
+    /// At launch, the directory on top, one git takes as a repository
+    /// without a `.git`: each of git's own socket names in it, as in a
+    /// `.git`.
+    fn git_sockets_on_top(&mut self) -> Result<(), WalkRefusal> {
+        let duplicate = {
+            let fd = self
+                .frames
+                .last()
+                .and_then(|f| f.fd.as_ref())
+                .expect("the top directory is held");
+            rustix::fs::openat(fd, c".", DIRECTORY, Mode::empty())
+        };
+        let Ok(dir) = duplicate else {
+            return Ok(());
+        };
+        self.channels_in(&dir, true)
+    }
+
+    /// Each of git's own socket names in `dir`, the directory at the walk's
+    /// path, that is a socket or a FIFO, found as a channel there.
+    fn channels_in(&mut self, dir: &OwnedFd, named: bool) -> Result<(), WalkRefusal> {
+        for socket in GIT_SOCKET_NAMES {
+            let channel =
+                rustix::fs::statat(dir, *socket, AtFlags::SYMLINK_NOFOLLOW).is_ok_and(|stat| {
+                    matches!(
+                        FileType::from_raw_mode(stat.st_mode),
+                        FileType::Socket | FileType::Fifo
+                    )
+                });
+            if channel {
+                let len = self.push_name(OsStr::new(socket));
+                let result = self.found_channel(named);
+                self.path.truncate(len);
+                result?;
+            }
         }
         Ok(())
     }
@@ -1150,7 +1359,7 @@ impl<'a> Walk<'a> {
                 redacted: None,
             });
             // Past the bound nothing more is needed to refuse.
-            if self.found.len() > MAX_BOUND_PATHS {
+            if self.found.len() + self.channels.len() > MAX_BOUND_PATHS {
                 return Err(WalkRefusal::TooMany);
             }
             return Ok(());
@@ -1654,7 +1863,17 @@ fn renamed_in_place(leaf: &OsStr, process_id: ProcessId, walk: u32) -> Option<Os
 /// a second walk, which judges nothing else, so it is masked under each. A
 /// read-only mount's walk finds nothing protected from writing, and enters what
 /// a writable one would bind.
-fn launch_paths(root: &Path, rules: &Rules, writable: bool) -> Result<Vec<FoundPath>, WalkRefusal> {
+///
+/// Since the milestone's it finds too, whatever the mount, every socket and
+/// FIFO it lists, and git's own sockets in each `.git` and each directory git
+/// takes as a repository, which it does not enter, returned apart with whether
+/// a spec can name each; and an editor's settings under a writable mount, found
+/// as a classified path is.
+fn launch_paths(
+    root: &Path,
+    rules: &Rules,
+    writable: bool,
+) -> Result<(Vec<FoundPath>, Vec<Channel>), WalkRefusal> {
     let walk = |aliases: Option<std::collections::HashSet<(u64, u64)>>| {
         let mut walk = Walk {
             rules,
@@ -1668,10 +1887,11 @@ fn launch_paths(root: &Path, rules: &Rules, writable: bool) -> Result<Vec<FoundP
             writable: writable && aliases.is_none(),
             aliases,
             judge: crate::secret_paths::SecretJudge::new(Arc::clone(&rules.secrets)),
+            channels: Vec::new(),
         };
-        walk.run(root).map(|()| walk.found)
+        walk.run(root).map(|()| (walk.found, walk.channels))
     };
-    let mut found = walk(None)?;
+    let (mut found, channels) = walk(None)?;
     let linked: std::collections::HashSet<(u64, u64)> = found
         .iter()
         .filter(|f| f.kind == ProtectedPathKind::Secret && f.file_type == FoundType::File)
@@ -1684,7 +1904,7 @@ fn launch_paths(root: &Path, rules: &Rules, writable: bool) -> Result<Vec<FoundP
             .filter(|f| f.kind == ProtectedPathKind::Secret && f.file_type == FoundType::Directory)
             .map(|f| f.relative.clone())
             .collect();
-        for alias in walk(Some(linked))? {
+        for alias in walk(Some(linked))?.0 {
             // Masked already, or within a directory masked whole, where a
             // sandbox could not bind it.
             if found.iter().any(|f| f.relative == alias.relative)
@@ -1694,12 +1914,12 @@ fn launch_paths(root: &Path, rules: &Rules, writable: bool) -> Result<Vec<FoundP
             }
             found.push(alias);
         }
-        if found.len() > MAX_BOUND_PATHS {
+        if found.len() + channels.len() > MAX_BOUND_PATHS {
             return Err(WalkRefusal::TooMany);
         }
     }
     found.sort_by(|a, b| a.relative.cmp(&b.relative));
-    Ok(found)
+    Ok((found, channels))
 }
 
 /// Walk `launch`'s workspace afterwards and move aside each protected path
@@ -1748,6 +1968,7 @@ fn after_walk(
         writable: true,
         aliases: None,
         judge: crate::secret_paths::SecretJudge::new(Arc::default()),
+        channels: Vec::new(),
     };
     if let Err(refusal) = walk.run(&launch.root) {
         tracing::warn!(process = %process_id, %refusal,
@@ -1852,8 +2073,9 @@ pub struct ProtectedLaunch {
     writable: bool,
 }
 
-/// One path a launch masks, relative to the workspace's root, and how. 's masks
-/// over a socket or a FIFO join these, found by the same walk.
+/// One path a launch masks, relative to the workspace's root, and how: a secret
+/// path's, and since the milestone's a socket's or a FIFO's, found by the same
+/// walk.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Mask {
     /// Where, relative to the workspace's root.
@@ -1874,6 +2096,10 @@ pub enum MaskKind {
     /// A `.git/config` holding a credential: this copy of it without the
     /// credential ([`oath_core::sandbox::MountSource::SecretRedacted`]).
     Redacted(String),
+    /// A Unix socket's or a FIFO's: an empty read-only file, which neither
+    /// `connect(2)` nor `open(2)` reaches a program outside the sandbox
+    /// through ([`oath_core::sandbox::MountSource::ChannelMask`]).
+    Channel,
 }
 
 /// One path a launch bound read-only: its place, what made it protected,
@@ -1927,19 +2153,35 @@ pub fn launch_walk(
     writable: bool,
 ) -> Result<ProtectedLaunch, WalkRefusal> {
     let rules = protection.rules(context);
-    let found = launch_paths(root, &rules, writable)?;
+    let (found, channels) = launch_paths(root, &rules, writable)?;
     if let Some(link) = found.iter().find(|f| f.file_type == FoundType::Link) {
         return Err(WalkRefusal::Link(link.relative.clone()));
     }
-    if found.iter().any(|f| !f.named) {
+    if found.iter().any(|f| !f.named) || channels.iter().any(|(_, named)| !named) {
         return Err(WalkRefusal::Unnamed);
     }
-    if found.len() > MAX_BOUND_PATHS {
+    if found.len() + channels.len() > MAX_BOUND_PATHS {
         return Err(WalkRefusal::TooMany);
     }
     let (secret, bound): (Vec<FoundPath>, Vec<FoundPath>) = found
         .into_iter()
         .partition(|f| f.kind == ProtectedPathKind::Secret);
+    let mut masked: Vec<Mask> = secret
+        .into_iter()
+        .map(|found| Mask {
+            relative: found.relative,
+            kind: match (found.redacted, found.file_type) {
+                (Some(copy), _) => MaskKind::Redacted(copy),
+                (None, FoundType::Directory) => MaskKind::SecretDirectory,
+                (None, _) => MaskKind::SecretFile,
+            },
+        })
+        .chain(channels.into_iter().map(|(relative, _)| Mask {
+            relative,
+            kind: MaskKind::Channel,
+        }))
+        .collect();
+    masked.sort_by(|a, b| a.relative.cmp(&b.relative));
     Ok(ProtectedLaunch {
         root: root.to_path_buf(),
         rules,
@@ -1951,17 +2193,7 @@ pub fn launch_walk(
                 identity: Some(found.identity),
             })
             .collect(),
-        masked: secret
-            .into_iter()
-            .map(|found| Mask {
-                relative: found.relative,
-                kind: match (found.redacted, found.file_type) {
-                    (Some(copy), _) => MaskKind::Redacted(copy),
-                    (None, FoundType::Directory) => MaskKind::SecretDirectory,
-                    (None, _) => MaskKind::SecretFile,
-                },
-            })
-            .collect(),
+        masked,
         writable,
     })
 }
@@ -2153,6 +2385,7 @@ pub fn recover(
             context: None,
             secrets: Arc::default(),
             reading: Vec::new(),
+            editors: false,
         },
         masked: Vec::new(),
         writable: true,
@@ -2348,7 +2581,7 @@ fn told(found: &[ProtectedPathFound], count: usize, incomplete: bool) -> Option<
         "The process created protected path(s) it was not granted, which the host set aside \
          rather than leave writable: {}{}. Nothing was deleted; a person may move one back. \
          A `.git`, a `.oath` or a directory git takes as a repository is changed through the \
-         person, not a process, and a path a policy classifies needs \
+         person, not a process, and a path a policy classifies, or an editor's settings, needs \
          workspace.protected_path_write.{unreadable}{partial}",
         listed.join(", "),
         if more > 0 {
@@ -2656,6 +2889,260 @@ mod tests {
         );
         assert!(watch.check(true).is_empty());
         assert!(root.path().join(".env").is_file());
+    }
+
+    /// Make a FIFO at `path`.
+    fn fifo(path: &Path) {
+        rustix::fs::mkfifoat(rustix::fs::CWD, path, Mode::from_raw_mode(0o600)).unwrap();
+    }
+
+    /// The channels `launch_walk` masks, by path.
+    fn channels(root: &Path, protection: &Protection, writable: bool) -> Vec<String> {
+        masked(root, protection, writable)
+            .into_iter()
+            .filter(|(_, kind)| *kind == MaskKind::Channel)
+            .map(|(path, _)| path)
+            .collect()
+    }
+
+    // At launch, under either mount, every socket and FIFO the walk lists is
+    // masked, at any depth, one named as a secret and one within a classified
+    // directory bound read-only among them, since a read-only binding leaves a
+    // socket connectable; a link to one is not, since it reaches the mask.
+    #[test]
+    fn every_socket_and_fifo_is_masked_under_either_mount() {
+        let root = tempfile::tempdir().unwrap();
+        for dir in ["run", "deep/er", "deploy", "src"] {
+            std::fs::create_dir_all(root.path().join(dir)).unwrap();
+        }
+        let _listeners = ["run/app.sock", "deploy/ctl.sock", ".env"]
+            .map(|path| std::os::unix::net::UnixListener::bind(root.path().join(path)).unwrap());
+        fifo(&root.path().join("deep/er/pipe"));
+        std::fs::write(root.path().join("src/lib.rs"), "x").unwrap();
+        std::os::unix::fs::symlink("run/app.sock", root.path().join("link.sock")).unwrap();
+        let protection = Protection::classified(ClassifiedPaths::of(["deploy".to_owned()]));
+        for writable in [true, false] {
+            assert_eq!(
+                channels(root.path(), &protection, writable),
+                [".env", "deep/er/pipe", "deploy/ctl.sock", "run/app.sock"],
+                "writable {writable}"
+            );
+        }
+        // Still bound read-only where it is classified, under the mask.
+        assert_eq!(bound(root.path(), &protection), ["deploy"]);
+        // A socket named as a secret is masked as a channel, not as a file.
+        assert!(
+            !masked(root.path(), &protection, false)
+                .iter()
+                .any(|(_, kind)| *kind == MaskKind::SecretFile)
+        );
+    }
+
+    // Inside a `.git` the walk does not enter, git's own socket names are
+    // masked where they stand as a socket or a FIFO, in the root's, a nested
+    // repository's, and a directory git takes as a repository without one;
+    // another name there is not (**Provisional**).
+    #[test]
+    fn gits_own_sockets_are_masked_in_every_git_and_nothing_else_in_it() {
+        let root = tempfile::tempdir().unwrap();
+        for dir in [".git", "sub/.git", "bare/objects", "bare/refs"] {
+            std::fs::create_dir_all(root.path().join(dir)).unwrap();
+        }
+        std::fs::write(root.path().join("bare/HEAD"), "ref: refs/heads/main\n").unwrap();
+        let _listeners = [
+            ".git/fsmonitor--daemon.ipc",
+            ".git/other.sock",
+            "bare/fsmonitor--daemon.ipc",
+        ]
+        .map(|path| std::os::unix::net::UnixListener::bind(root.path().join(path)).unwrap());
+        fifo(&root.path().join("sub/.git/fsmonitor--daemon.ipc"));
+        let protection = Protection::fixed();
+        assert_eq!(
+            channels(root.path(), &protection, true),
+            [
+                ".git/fsmonitor--daemon.ipc",
+                "bare/fsmonitor--daemon.ipc",
+                "sub/.git/fsmonitor--daemon.ipc"
+            ]
+        );
+        assert_eq!(bound(root.path(), &protection), ["bare", "sub/.git"]);
+        // A `.git` that is a link is not followed for git's sockets: what
+        // it reaches is judged at its own path, here outside the folder. A
+        // writable mount refuses it; a read-only one launches.
+        let outside = tempfile::tempdir().unwrap();
+        let _outside_listener =
+            std::os::unix::net::UnixListener::bind(outside.path().join("fsmonitor--daemon.ipc"))
+                .unwrap();
+        std::fs::create_dir_all(root.path().join("linked")).unwrap();
+        std::os::unix::fs::symlink(outside.path(), root.path().join("linked/.git")).unwrap();
+        // A read-only mount enters a repository without a `.git`, and finds
+        // its socket as any other.
+        assert_eq!(
+            channels(root.path(), &protection, false),
+            [
+                ".git/fsmonitor--daemon.ipc",
+                "bare/fsmonitor--daemon.ipc",
+                "sub/.git/fsmonitor--daemon.ipc"
+            ]
+        );
+    }
+
+    // A channel's mask is a bind, and counts toward the thousand, past which
+    // the launch is refused, under either mount, the walk stopping there rather
+    // than going on.
+    #[test]
+    fn more_than_a_thousand_channels_refuse_the_sandbox() {
+        let root = tempfile::tempdir().unwrap();
+        for i in 0..=MAX_BOUND_PATHS {
+            fifo(&root.path().join(format!("pipe{i}")));
+        }
+        // What the walk would refuse for had it gone on.
+        std::fs::create_dir(root.path().join("chain")).unwrap();
+        chain(&root.path().join("chain"), 2000);
+        for writable in [true, false] {
+            assert_eq!(
+                launch_walk(root.path(), &Protection::fixed(), &context(), writable).unwrap_err(),
+                WalkRefusal::TooMany
+            );
+        }
+        std::fs::remove_dir_all(root.path().join("chain")).unwrap();
+        std::fs::remove_file(root.path().join("pipe0")).unwrap();
+        assert_eq!(
+            channels(root.path(), &Protection::fixed(), false).len(),
+            MAX_BOUND_PATHS
+        );
+    }
+
+    // A channel whose name a spec cannot name refuses the launch, as a
+    // protected path's does, under either mount.
+    #[test]
+    fn a_channel_whose_name_is_not_utf8_refuses_the_sandbox() {
+        let root = tempfile::tempdir().unwrap();
+        fifo(&root.path().join(OsStr::from_bytes(b"pipe\xff")));
+        for writable in [true, false] {
+            assert_eq!(
+                launch_walk(root.path(), &Protection::fixed(), &context(), writable).unwrap_err(),
+                WalkRefusal::Unnamed
+            );
+        }
+    }
+
+    // An editor's settings are `.vscode`, `.zed`, `.idea`, and, as a judgment,
+    // `.devcontainer` and `*.code-workspace`, each in any case and by an 8.3
+    // short name, at any depth, the path a grant names the shortest that is
+    // one.
+    #[test]
+    fn an_editors_settings_are_named_in_any_case_and_short_form() {
+        for name in [
+            ".vscode",
+            ".VSCode",
+            "VSCODE~1",
+            ".zed",
+            ".ZED",
+            "ZED~2",
+            ".idea",
+            "IDEA~1",
+            ".devcontainer",
+            "DEVCON~1",
+            "project.code-workspace",
+            "Project.CODE-WORKSPACE",
+            "PROJEC~1.COD",
+        ] {
+            assert!(is_editor_configuration_name(name), "{name}");
+        }
+        for name in [
+            "vscode",
+            ".vscodes",
+            "zed",
+            "idea",
+            "src",
+            "notes.code-workspace.txt",
+            ".git",
+        ] {
+            assert!(!is_editor_configuration_name(name), "{name}");
+        }
+        assert_eq!(
+            editor_configuration("app/.vscode/settings.json").as_deref(),
+            Some("app/.vscode")
+        );
+        assert_eq!(editor_configuration("app/src/main.rs"), None);
+        let classified = ClassifiedPaths::none();
+        assert!(classified.classifies(".idea/workspace.xml"));
+        assert!(classified.classifies("w.code-workspace"));
+        assert!(!classified.classifies("src/lib.rs"));
+        assert_eq!(
+            classified
+                .classified_ancestor("sub/.devcontainer/devcontainer.json")
+                .as_deref(),
+            Some("sub/.devcontainer")
+        );
+    }
+
+    // Under a writable mount each editor's settings found at launch is bound
+    // read-only, as a classified path is, with its own kind, at any depth and
+    // not entered; a read-only mount binds none, and an absent one is not bound
+    // as a placeholder.
+    #[test]
+    fn an_editors_settings_are_bound_read_only_under_a_writable_mount_alone() {
+        let root = tempfile::tempdir().unwrap();
+        for dir in [".vscode", "sub/.IDEA", "sub/x/ZED~1", "src"] {
+            std::fs::create_dir_all(root.path().join(dir)).unwrap();
+        }
+        std::fs::write(root.path().join(".vscode/tasks.json"), "{}").unwrap();
+        std::fs::write(root.path().join("app.code-workspace"), "{}").unwrap();
+        let launch = launch_walk(root.path(), &Protection::fixed(), &context(), true).unwrap();
+        assert_eq!(
+            launch.bound(),
+            [".vscode", "app.code-workspace", "sub/.IDEA", "sub/x/ZED~1"]
+        );
+        assert!(
+            launch
+                .bound
+                .iter()
+                .all(|b| b.kind == Some(ProtectedPathKind::EditorConfiguration))
+        );
+        let read_only = launch_walk(root.path(), &Protection::fixed(), &context(), false).unwrap();
+        assert!(read_only.bound().is_empty());
+    }
+
+    // One a process creates is set aside by the walk afterwards and recorded
+    // with its kind; one bound at launch is left; and a recovery's walk, which
+    // knows no grant, judges none.
+    #[test]
+    fn an_editors_settings_a_process_creates_are_set_aside_and_a_recovery_judges_none() {
+        let root = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(root.path().join(".idea")).unwrap();
+        let watch = watch(root.path(), Quarantine::in_data_dir(data.path()));
+        std::fs::create_dir_all(root.path().join("sub/.vscode")).unwrap();
+        std::fs::write(
+            root.path().join("sub/.vscode/tasks.json"),
+            "{\"runOn\": \"folderOpen\"}",
+        )
+        .unwrap();
+        let found = watch.check(true).found;
+        assert_eq!(
+            found,
+            [ProtectedPathFound {
+                path: "sub/.vscode".into(),
+                kind: ProtectedPathKind::EditorConfiguration,
+                outcome: QuarantineOutcome::Moved,
+            }]
+        );
+        assert!(root.path().join(".idea").is_dir(), "bound at launch");
+        assert!(!root.path().join("sub/.vscode").exists());
+        std::fs::create_dir_all(root.path().join("late/.zed")).unwrap();
+        let process = ProcessId::generate();
+        assert!(
+            recover(
+                root.path(),
+                &[],
+                process,
+                &Quarantine::in_data_dir(data.path())
+            )
+            .is_empty()
+        );
+        assert!(root.path().join("late/.zed").is_dir());
     }
 
     // A `.git` at any depth, a directory or a git file, is found, and nothing

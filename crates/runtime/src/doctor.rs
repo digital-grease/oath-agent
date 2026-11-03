@@ -22,7 +22,11 @@
 //! - the artifacts nothing references, which is information: those the
 //!   collection at the next starts would remove, past its grace; those
 //!   within it, expected; and those it examined while something referenced
-//!   them, which no start examines again.
+//!   them, which no start examines again;
+//! - a kernel without Landlock's restriction on connecting to a named
+//!   socket, which is information: a socket a program outside a sandbox
+//!   makes in its folder after its launch is reachable from it, the
+//!   residual.
 //!
 //! Nothing here writes, and no event is recorded.
 
@@ -57,10 +61,38 @@ pub fn examine(
     orphaned_sandboxes(findings);
     kernel_environments(db, artifacts, state_dir, findings)?;
     unreferenced_artifacts(db, now, findings)?;
+    socket_restriction(oath_execution::sandbox::landlock::probe(), findings);
     if let Ok(state) = oath_execution::account::StateDirectory::host() {
         mcp_sessions(db, &state, findings)?;
     }
     Ok(())
+}
+
+/// What `probe`, the running kernel's answer, says of Landlock's
+/// restriction on connecting to a named socket: nothing where it is
+/// offered, and where it is not, one finding saying a socket made in a
+/// folder after a sandbox's launch is reachable from it until it ends
+/// (`socket_restriction_unavailable`, information). Nothing is changed.
+pub fn socket_restriction(
+    probe: oath_execution::sandbox::landlock::Probe,
+    findings: &mut Findings,
+) {
+    use oath_execution::sandbox::landlock::{Probe, SOCKET_RESTRICTION_ABI};
+    if probe == Probe::Offered {
+        return;
+    }
+    findings.push(Finding::new(
+        FindingKind::SocketRestrictionUnavailable,
+        "the running kernel",
+        format!(
+            "it offers no Landlock restriction on connecting to a named Unix socket (Landlock \
+             ABI {SOCKET_RESTRICTION_ABI}, Linux 7.1 and later), so a socket a program outside \
+             a sandbox makes in its folder after the sandbox's launch is reachable from it until \
+             it ends; one there at launch is masked whatever the kernel. Each sandbox's spec \
+             names this as landlock UNAVAILABLE"
+        ),
+        None,
+    ));
 }
 
 /// The artifacts nothing references and nothing pins, at `now`, as the
@@ -447,4 +479,37 @@ fn grants(db: &Database, now: Timestamp, findings: &mut Findings) -> RuntimeResu
         ));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // A kernel without Landlock's restriction on named sockets, as the probe
+    // answers, is one finding, information, naming the ABI and the residual;
+    // one offering it is none.
+    #[test]
+    fn a_kernel_without_the_socket_restriction_is_said_and_one_with_it_is_not() {
+        use oath_execution::sandbox::landlock::Probe;
+        let mut offered = Findings::default();
+        socket_restriction(Probe::Offered, &mut offered);
+        assert!(offered.into_vec().is_empty());
+        let mut unavailable = Findings::default();
+        socket_restriction(Probe::Unavailable, &mut unavailable);
+        let found = unavailable.into_vec();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].kind, FindingKind::SocketRestrictionUnavailable);
+        assert_eq!(found[0].kind.label(), "socket_restriction_unavailable");
+        assert_eq!(
+            found[0].kind.weight(true),
+            oath_store::doctor::Weight::Information
+        );
+        assert!(
+            found[0].detail.contains("Landlock ABI 9")
+                && found[0].detail.contains("after the sandbox's launch"),
+            "{}",
+            found[0].detail
+        );
+        assert_eq!(found[0].repair, None);
+    }
 }

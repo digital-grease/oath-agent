@@ -151,6 +151,11 @@ pub enum FindingKind {
     /// collection examined while something referenced them, which no start
     /// examines again. Doctor removes none.
     ArtifactUnreferenced,
+    /// The running kernel offers no Landlock restriction on connecting to
+    /// a named Unix socket, so a socket a program outside a sandbox makes
+    /// in its folder after its launch is reachable from it until it ends:
+    /// the residual, which each sandbox's spec says too.
+    SocketRestrictionUnavailable,
 }
 
 impl FindingKind {
@@ -193,6 +198,7 @@ impl FindingKind {
             Self::KernelEnvironmentTemporary => "kernel_environment_temporary",
             Self::McpSessionOrphaned => "mcp_session_orphaned",
             Self::ArtifactUnreferenced => "artifact_unreferenced",
+            Self::SocketRestrictionUnavailable => "socket_restriction_unavailable",
         }
     }
 
@@ -211,7 +217,8 @@ impl FindingKind {
     /// `oath python add` left, the next start's work; one missing or altered is
     /// a defect. An artifact nothing references is information: a host stopped
     /// between storing it and the record naming it, and the next start past the
-    /// grace removes it.
+    /// grace removes it. A kernel without Landlock's restriction on named
+    /// sockets is information: the machine's, and a residual.
     #[must_use]
     pub const fn weight(self, strict: bool) -> Weight {
         match self {
@@ -228,7 +235,8 @@ impl FindingKind {
             | Self::KernelEnvironmentOtherRuntime
             | Self::KernelEnvironmentTemporary
             | Self::McpSessionOrphaned
-            | Self::ArtifactUnreferenced => Weight::Information,
+            | Self::ArtifactUnreferenced
+            | Self::SocketRestrictionUnavailable => Weight::Information,
             _ => Weight::Defect,
         }
     }

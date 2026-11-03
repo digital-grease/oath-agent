@@ -282,7 +282,30 @@ fn a_store_a_session_left_cleanly_has_no_defect() {
 
 // Item 9: a stopped host's leavings are defects, each with what recovery would
 // do; `doctor` records nothing; `--repair` runs the ordinary recovery, and what
-// nobody can know stays, listed.
+// nobody can know stays, listed. Doctor says, for information, that the running
+// kernel offers no Landlock restriction on connecting to a named socket exactly
+// where the host's own probe says so, and says nothing of it where the kernel
+// offers it, as this one may.
+#[test]
+fn doctor_says_the_kernel_lacks_the_socket_restriction_exactly_where_it_does() {
+    let scenario = Scenario::new();
+    scenario.a_session();
+    let (code, stdout, _) = scenario.doctor(&["--json", "--quick"]);
+    assert_eq!(code, 0, "{stdout}");
+    let report: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    let said: Vec<&serde_json::Value> = report["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|f| f["kind"] == "socket_restriction_unavailable")
+        .collect();
+    let lacks = oath_runtime::landlock_probe() == oath_runtime::LandlockProbe::Unavailable;
+    assert_eq!(said.len(), usize::from(lacks), "{stdout}");
+    if lacks {
+        assert_eq!(said[0]["weight"], "information");
+    }
+}
+
 #[test]
 fn a_host_stopped_mid_turn_leaves_defects_that_repair_settles() {
     let scenario = Scenario::new();

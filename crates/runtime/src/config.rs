@@ -199,6 +199,17 @@ pub struct RuntimeConfig {
     /// runtime directory, `$XDG_RUNTIME_DIR/oath/egress`; a directory of its
     /// own for a test, so nothing it runs leaves a socket among the host's.
     pub egress_root: Option<PathBuf>,
+    /// The step a sandbox runs before its command to apply Landlock's
+    /// restriction on named sockets, where the kernel offers it: the
+    /// installed binary's hidden subcommand, which the command line names.
+    /// `None`, as in a library's tests: a sandbox is then not restricted, and
+    /// its spec names no `landlock?` on a kernel that offers it, and
+    /// `UNAVAILABLE` on one that does not.
+    pub landlock_step: Option<oath_execution::sandbox::landlock::Step>,
+    /// What the kernel is taken to offer, in place of the host's own probe
+    /// at its start: a test's, to show a kernel without Landlock's
+    /// restriction. `None`, as every host has it: the kernel is asked.
+    pub landlock_probe: Option<oath_execution::sandbox::landlock::Probe>,
     /// Where memory's vectors come from, if anywhere. `None`: recall runs its
     /// exact and full-text channels only.
     pub embedding: Option<EmbeddingConfig>,
@@ -296,6 +307,8 @@ impl RuntimeConfig {
             egress_forwarder: None,
             egress_authority: None,
             egress_root: None,
+            landlock_step: None,
+            landlock_probe: None,
             embedding: None,
             curator: None,
             retry_timing: oath_inference::chain::RetryTiming::default(),
@@ -486,6 +499,25 @@ impl RuntimeConfig {
     #[must_use]
     pub fn with_egress_root(mut self, root: impl Into<PathBuf>) -> Self {
         self.egress_root = Some(root.into());
+        self
+    }
+
+    /// Apply Landlock's restriction on named sockets in every sandbox through
+    /// `step`, where the kernel offers it.
+    #[must_use]
+    pub fn with_landlock_step(mut self, step: oath_execution::sandbox::landlock::Step) -> Self {
+        self.landlock_step = Some(step);
+        self
+    }
+
+    /// Take the kernel to offer what `probe` says rather than ask it: a
+    /// test's, for a kernel without the restriction.
+    #[must_use]
+    pub const fn with_landlock_probe(
+        mut self,
+        probe: oath_execution::sandbox::landlock::Probe,
+    ) -> Self {
+        self.landlock_probe = Some(probe);
         self
     }
 

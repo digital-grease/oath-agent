@@ -309,6 +309,7 @@ fn launched(
         reserved: Default::default(),
         egress: None,
         masks: None,
+        landlock: None,
     };
     let prepared = runtime
         .block_on(backend.prepare(&spec, &bindings))

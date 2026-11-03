@@ -67,6 +67,9 @@ libc = { workspace = true }
 rustix = { workspace = true, features = ["system"] }
 # The sandbox's syscall filter's program.
 seccompiler = { workspace = true }
+# Landlock's restriction on connecting to a named socket, applied by the
+# step a sandbox runs before its command, where the kernel offers it.
+landlock = { workspace = true }
 # The host's delegated cgroup scope, asked of the systemd user manager.
 zbus = { workspace = true }
 

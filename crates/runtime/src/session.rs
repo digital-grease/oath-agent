@@ -3101,6 +3101,30 @@ pub(crate) fn build_embedder(
     })
 }
 
+/// What the host makes of Landlock's restriction on named sockets, asked
+/// of the kernel once, at the host's start, unless a test says: applied through
+/// the configured step where the kernel offers it, and said to be unavailable,
+/// in the log as in every spec, where it does not, the residual.
+fn landlock_at_start(config: &RuntimeConfig) -> oath_execution::sandbox::landlock::Landlock {
+    use oath_execution::sandbox::landlock::{Landlock, Probe, SOCKET_RESTRICTION_ABI, probe};
+    let probed = config.landlock_probe.unwrap_or_else(probe);
+    match (probed, &config.landlock_step) {
+        (Probe::Unavailable, _) => tracing::warn!(
+            abi = SOCKET_RESTRICTION_ABI,
+            "the running kernel offers no Landlock restriction on connecting to a named socket \
+             (Landlock ABI 9, Linux 7.1): a socket a program outside a sandbox makes in its \
+             folder after its launch is reachable from it until it ends, and each sandbox's \
+             spec says so"
+        ),
+        (Probe::Offered, None) => tracing::info!(
+            "the running kernel offers Landlock's restriction on named sockets, and this host \
+             names no step to apply it with"
+        ),
+        (Probe::Offered, Some(_)) => {}
+    }
+    Landlock::new(probed, config.landlock_step.clone())
+}
+
 /// The host's process supervisor over `backend`: refusing a workspace
 /// binding that is or holds a reserved directory, quarantining the
 /// protected paths a process creates in the host's data directory, or, for
@@ -3128,7 +3152,8 @@ fn supervisor_over(
         Arc::clone(artifacts),
     )
     .with_reserved(reserved.clone())
-    .with_quarantine(quarantine);
+    .with_quarantine(quarantine)
+    .with_landlock(landlock_at_start(config));
     // An egress gateway for each process granted `network.connect`, its
     // socket in the host's runtime directory, when the host names a
     // forwarder and the platform a runtime directory; otherwise none, and

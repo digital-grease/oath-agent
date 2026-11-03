@@ -1279,6 +1279,28 @@ impl WorkspaceService {
                 }
             )));
         }
+        // Nor an editor's settings, the fourth fixed kind, whatever the
+        // target's policy files say: they run on the person's machine when
+        // the folder is opened, and reach a root only through the file
+        // tools, under `workspace.protected_path_write`.
+        let editors: Vec<&str> = changeset
+            .file_changes
+            .iter()
+            .map(|change| change.path.as_str())
+            .filter(|path| crate::protected::editor_configuration(path).is_some())
+            .collect();
+        if let Some(first) = editors.first() {
+            return Err(refused(&format!(
+                "the change set changes {first}{}, an editor's settings, which run on the \
+                 person's machine when the folder is opened; a change set never publishes one, \
+                 which is written through the file tools under workspace.protected_path_write",
+                if editors.len() > 1 {
+                    format!(" and {} more", editors.len() - 1)
+                } else {
+                    String::new()
+                }
+            )));
+        }
         let classified = self.classified_paths(&changeset)?;
         if let Some(first) = classified.first() {
             return Err(refused(&format!(

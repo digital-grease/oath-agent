@@ -299,6 +299,7 @@ impl BubblewrapBackend {
     ) -> Result<Vec<OsString>, SandboxRefusal> {
         refuse_unenforced(spec)?;
         check_gateway(spec, bindings)?;
+        check_landlock(spec)?;
         require_cgroup_limits(spec)?;
         refuse_reserved_workspace(spec, bindings)?;
         // A mask counts as a protected path does: each is a bind the
@@ -312,6 +313,7 @@ impl BubblewrapBackend {
                     MountSource::ProtectedPath
                         | MountSource::SecretPath
                         | MountSource::SecretRedacted
+                        | MountSource::ChannelMask
                 )
             })
             .count();
@@ -528,6 +530,17 @@ impl BubblewrapBackend {
                 MountSource::CertificateBundle => {
                     push(&["--ro-bind".as_ref(), target, target]);
                 }
+                // The Landlock step's executable, read-only whatever the
+                // spec says, from the host's own step, checked above.
+                MountSource::HostBinary if mount.target == super::landlock::TARGET => {
+                    let Some(step) = &bindings.landlock else {
+                        return Err(unenforced(
+                            "Landlock's restriction on named sockets, which this host has no \
+                             step to apply",
+                        ));
+                    };
+                    push(&["--ro-bind".as_ref(), step.executable().as_os_str(), target]);
+                }
                 // The gateway's socket and the forwarder's executable, each
                 // read-only whatever the spec says, from the gateway the
                 // host runs for this process alone, checked above.
@@ -608,11 +621,40 @@ impl BubblewrapBackend {
                     }
                     push(&["--ro-bind".as_ref(), copy.as_os_str(), target]);
                 }
-                // Mask over a socket or a FIFO, recorded and placed by its
-                // fourth: until then a spec naming one is refused rather than
-                // launched with the channel unmasked.
+                // A socket or a FIFO the launch's walk found, masked
+                // whatever the spec's access says by the empty read-only
+                // file the host wrote for this process, so neither
+                // `connect` nor `open` reaches a program outside the
+                // sandbox, and only over what the walk found: anything else
+                // there now, a link among it, refuses the sandbox rather
+                // than masking what was not judged.
                 MountSource::ChannelMask => {
-                    return Err(unenforced("a socket's or a FIFO's mask"));
+                    let Some(masks) = &bindings.masks else {
+                        return Err(unenforced(
+                            "a socket's or a FIFO's mask, which this host wrote nothing for",
+                        ));
+                    };
+                    let Some(relative) = protected_relative(&mount.target) else {
+                        return Err(SandboxRefusal::new(
+                            SandboxDenialReason::BackendFailed,
+                            format!("a channel at {} is not in the workspace", mount.target),
+                        ));
+                    };
+                    let channel =
+                        std::fs::symlink_metadata(workspace.join(relative)).is_ok_and(|metadata| {
+                            use std::os::unix::fs::FileTypeExt as _;
+                            metadata.file_type().is_socket() || metadata.file_type().is_fifo()
+                        });
+                    if !channel {
+                        return Err(SandboxRefusal::new(
+                            SandboxDenialReason::BackendFailed,
+                            format!(
+                                "the socket or FIFO at {} changed before its sandbox was built",
+                                mount.target
+                            ),
+                        ));
+                    }
+                    push(&["--ro-bind".as_ref(), masks.empty().as_os_str(), target]);
                 }
             }
             // A merged-`/usr` host's top-level links point into `/usr`, so
@@ -639,12 +681,6 @@ impl BubblewrapBackend {
 /// goes through its gateway, so a spec never says a sandbox was asked for
 /// something it could not have had.
 fn refuse_unenforced(spec: &SandboxSpec) -> Result<(), SandboxRefusal> {
-    // `landlock?`, recorded: its fourth probes the kernel, applies the
-    // restriction and names it, and until then a spec that names it, either
-    // way, says what was not done.
-    if spec.landlock.is_some() {
-        return Err(unenforced("Landlock's restriction on named sockets"));
-    }
     for reference in &spec.secrets {
         // A stand-in is useless but through its gateway, which only a
         // sandbox with network has.
@@ -687,7 +723,14 @@ fn refuse_unenforced(spec: &SandboxSpec) -> Result<(), SandboxRefusal> {
 fn check_gateway(spec: &SandboxSpec, bindings: &HostBindings) -> Result<(), SandboxRefusal> {
     use oath_core::sandbox::NetworkPolicy;
     let failed = |why: &str| SandboxRefusal::new(SandboxDenialReason::BackendFailed, why);
-    let count = |source: MountSource| spec.mounts.iter().filter(|m| m.source == source).count();
+    // The gateway's own mounts: the Landlock step's executable, a
+    // `HOST_BINARY` at its own place, is checked apart ([`check_landlock`]).
+    let gateways = || {
+        spec.mounts.iter().filter(|m| {
+            !(m.source == MountSource::HostBinary && m.target == super::landlock::TARGET)
+        })
+    };
+    let count = |source: MountSource| gateways().filter(|m| m.source == source).count();
     let mut environment: Vec<&str> = ENVIRONMENT.iter().map(|(name, _)| *name).collect();
     let stand_in = super::holds_stand_in(spec);
     let bundles = spec
@@ -720,8 +763,7 @@ fn check_gateway(spec: &SandboxSpec, bindings: &HostBindings) -> Result<(), Sand
                     .map(|(name, _)| *name),
             );
             let at = |source: MountSource, target: &str| {
-                spec.mounts
-                    .iter()
+                gateways()
                     .filter(|m| m.source == source)
                     .all(|m| m.target == target && m.access == MountAccess::ReadOnly)
                     && count(source) == 1
@@ -782,6 +824,38 @@ fn check_gateway(spec: &SandboxSpec, bindings: &HostBindings) -> Result<(), Sand
     }
     if spec.environment.iter().map(String::as_str).ne(environment) {
         return Err(failed("the spec's environment is not the backend's"));
+    }
+    Ok(())
+}
+
+/// A spec's `landlock?` holds together, or is refused: `APPLIED` names the
+/// step's executable once, read-only, at its place, which the mount's own arm
+/// binds from the host's step, refusing it `RESTRICTION_UNAVAILABLE` without
+/// one; `UNAVAILABLE`, or nothing, names no step, since nothing is applied.
+fn check_landlock(spec: &SandboxSpec) -> Result<(), SandboxRefusal> {
+    use oath_core::sandbox::LandlockRestriction;
+    let steps: Vec<&oath_core::sandbox::SandboxMount> = spec
+        .mounts
+        .iter()
+        .filter(|m| m.target == super::landlock::TARGET)
+        .collect();
+    let applied = spec.landlock == Some(LandlockRestriction::Applied);
+    if !applied {
+        if steps.is_empty() {
+            return Ok(());
+        }
+        return Err(SandboxRefusal::new(
+            SandboxDenialReason::BackendFailed,
+            "a sandbox not restricted by Landlock names Landlock's step",
+        ));
+    }
+    if !matches!(steps.as_slice(), [step] if step.source == MountSource::HostBinary
+        && step.access == MountAccess::ReadOnly)
+    {
+        return Err(SandboxRefusal::new(
+            SandboxDenialReason::BackendFailed,
+            "a sandbox restricted by Landlock does not name its step once, read-only, at its place",
+        ));
     }
     Ok(())
 }
@@ -874,15 +948,28 @@ impl BubblewrapBackend {
         ]
     }
 
-    /// [`BubblewrapBackend::wrapper`], and for a sandbox with network the
-    /// forwarder's start before the command ([`EGRESS_SCRIPT`]): `/bin/sh`
-    /// inside the sandbox, under its filter, in its cgroup and its limits,
-    /// runs the forwarder's first step and waits for it to say it is
-    /// listening, then replaces itself with the command, which so keeps the
-    /// place the namespace's init gave it.
+    /// [`BubblewrapBackend::wrapper`]; for a sandbox restricted by Landlock
+    /// its step next, which restricts itself and then replaces itself with
+    /// what follows, so the forwarder and the command are restricted alike,
+    /// the gateway's socket alone allowed ([`super::landlock`]); and for a
+    /// sandbox with network the forwarder's start before the command
+    /// ([`EGRESS_SCRIPT`]): `/bin/sh` inside the sandbox, under its filter, in
+    /// its cgroup and its limits, runs the forwarder's first step and waits for
+    /// it to say it is listening, then replaces itself with the command, which
+    /// so keeps the place the namespace's init gave it.
     #[must_use]
     pub fn wrapper_with(spec: &SandboxSpec, bindings: &HostBindings) -> Vec<OsString> {
         let mut out = Self::wrapper(spec);
+        if spec.landlock == Some(oath_core::sandbox::LandlockRestriction::Applied)
+            && let Some(step) = &bindings.landlock
+        {
+            let allowed: &[&str] = if spec.network == oath_core::sandbox::NetworkPolicy::Off {
+                &[]
+            } else {
+                &[crate::egress::SOCKET_TARGET]
+            };
+            out.extend(step.command(allowed));
+        }
         if spec.network == oath_core::sandbox::NetworkPolicy::Off {
             return out;
         }
@@ -1242,6 +1329,7 @@ impl SandboxBackend for BubblewrapBackend {
             reserved: Default::default(),
             egress: None,
             masks: None,
+            landlock: None,
         };
         let prepared = self.prepared(&spec, &bindings)?;
         #[cfg(target_os = "linux")]
@@ -1578,6 +1666,7 @@ mod tests {
             reserved: Default::default(),
             egress: None,
             masks: None,
+            landlock: None,
         };
         let backend = BubblewrapBackend::locate();
         let mut prepared = runtime
@@ -1638,6 +1727,7 @@ mod tests {
             reserved: Default::default(),
             egress: None,
             masks: None,
+            landlock: None,
         }
     }
 
@@ -1717,6 +1807,7 @@ mod tests {
             reserved: Default::default(),
             egress: None,
             masks: None,
+            landlock: None,
         };
         let spec = derive_spec(WorkspaceAccess::ReadWrite, true, &bindings.layout);
         let rw: Vec<String> = BubblewrapBackend::options(&spec, &bindings)
@@ -1744,6 +1835,7 @@ mod tests {
             reserved: Default::default(),
             egress: None,
             masks: None,
+            landlock: None,
         };
         let spec = derive_spec(WorkspaceAccess::ReadWrite, false, &bindings.layout);
         Ok(BubblewrapBackend::options(&spec, &bindings)?
@@ -1826,6 +1918,7 @@ mod tests {
             reserved,
             egress: None,
             masks: None,
+            landlock: None,
         };
         let context = crate::capability::CapabilityContext {
             principal_id: oath_core::ids::PrincipalId::generate(),
@@ -1904,6 +1997,7 @@ mod tests {
             reserved: Default::default(),
             egress: None,
             masks: None,
+            landlock: None,
         };
         let mut spec = derive_spec(WorkspaceAccess::ReadWrite, false, &bindings.layout);
         spec.mounts.push(oath_core::sandbox::SandboxMount {
@@ -1994,6 +2088,7 @@ mod tests {
             reserved: Default::default(),
             egress: None,
             masks: None,
+            landlock: None,
         };
         let mut spec = derive_spec(WorkspaceAccess::ReadWrite, false, &bindings.layout);
         for n in 0..=crate::protected::MAX_BOUND_PATHS {
@@ -2045,37 +2140,281 @@ mod tests {
         assert_eq!(refusal.reason, SandboxDenialReason::BackendFailed);
     }
 
+    /// A workspace holding a socket a host program listens on and a FIFO,
+    /// walked at launch, with the spec and bindings the supervisor builds
+    /// for it, and the listener, held open while the test runs.
+    #[cfg(target_os = "linux")]
+    fn channel_launch() -> (
+        tempfile::TempDir,
+        std::os::unix::net::UnixListener,
+        SandboxSpec,
+        HostBindings,
+    ) {
+        let root = tempfile::tempdir().unwrap();
+        let listener =
+            std::os::unix::net::UnixListener::bind(root.path().join("server.sock")).unwrap();
+        let fifo = std::ffi::CString::new(
+            root.path()
+                .join("pipe")
+                .as_os_str()
+                .as_encoded_bytes()
+                .to_vec(),
+        )
+        .unwrap();
+        rustix::fs::mkfifoat(
+            rustix::fs::CWD,
+            fifo.as_c_str(),
+            rustix::fs::Mode::from_raw_mode(0o600),
+        )
+        .unwrap();
+        let context = crate::capability::CapabilityContext {
+            principal_id: oath_core::ids::PrincipalId::generate(),
+            agent_id: oath_core::ids::AgentId::generate(),
+            task_id: oath_core::ids::TaskId::generate(),
+            session_id: oath_core::ids::SessionId::generate(),
+            workspace_id: oath_core::ids::WorkspaceId::generate(),
+            operation: None,
+        };
+        let launch = crate::protected::launch_walk(
+            root.path(),
+            &crate::protected::Protection::fixed(),
+            &context,
+            false,
+        )
+        .unwrap();
+        let spec = crate::sandbox::with_masked(
+            derive_spec(WorkspaceAccess::ReadOnly, false, &bindings().layout),
+            &launch,
+        );
+        let bindings = HostBindings {
+            workspace_root: root.path().to_path_buf(),
+            masks: Some(crate::sandbox::MaskFiles::write(&launch, None).unwrap()),
+            ..bindings()
+        };
+        (root, listener, spec, bindings)
+    }
+
+    #[cfg(target_os = "linux")]
     #[test]
-    fn a_spec_naming_a_channels_mask_or_landlock_is_refused_until_they_are_enforced() {
-        // Invariant 7: a channel's mask and `landlock?` are recorded in the
-        // milestone's and enforced by its fourth; a spec naming either before
-        // is refused RESTRICTION_UNAVAILABLE, so no process runs believed
-        // masked or restricted when it is not. A secret path's masks are placed
-        // (below).
-        let base = derive_spec(WorkspaceAccess::ReadWrite, false, &bindings().layout);
-        BubblewrapBackend::options(&base, &bindings()).unwrap();
-        let mut masked = base.clone();
-        masked.mounts.push(oath_core::sandbox::SandboxMount {
-            target: "/workspace/server.sock".into(),
-            source: MountSource::ChannelMask,
-            host_path: None,
-            access: MountAccess::ReadOnly,
-        });
-        let refused = BubblewrapBackend::options(&masked, &bindings()).unwrap_err();
-        assert_eq!(refused.reason, SandboxDenialReason::RestrictionUnavailable);
-        for landlock in [
-            oath_core::sandbox::LandlockRestriction::Applied,
-            oath_core::sandbox::LandlockRestriction::Unavailable,
-        ] {
-            let mut restricted = base.clone();
-            restricted.landlock = Some(landlock);
-            let refused = BubblewrapBackend::options(&restricted, &bindings()).unwrap_err();
-            assert_eq!(
-                refused.reason,
-                SandboxDenialReason::RestrictionUnavailable,
-                "{landlock:?}"
+    fn a_channel_is_masked_by_the_empty_file_and_one_unwritten_or_changed_since_is_refused() {
+        // Invariant 7: a socket and a FIFO in the workspace at launch are each
+        // named CHANNEL_MASK by their target alone, after the workspace, and
+        // bound over by the empty read-only file; a spec naming one the host
+        // wrote nothing for is refused as unenforced, and one over a path no
+        // longer a socket or a FIFO, a file or a link now, is refused rather
+        // than masking what was not judged.
+        let (root, _listener, spec, bindings) = channel_launch();
+        let at = |target: &str| {
+            spec.mounts
+                .iter()
+                .position(|m| m.target == target)
+                .unwrap_or_else(|| panic!("{target} is not mounted"))
+        };
+        for target in ["/workspace/server.sock", "/workspace/pipe"] {
+            assert!(at("/workspace") < at(target));
+            assert_eq!(spec.mounts[at(target)].source, MountSource::ChannelMask);
+            assert_eq!(spec.mounts[at(target)].access, MountAccess::ReadOnly);
+            assert_eq!(spec.mounts[at(target)].host_path, None);
+        }
+        let rendered: Vec<String> = BubblewrapBackend::options(&spec, &bindings)
+            .unwrap()
+            .into_iter()
+            .map(|o| o.to_string_lossy().into_owned())
+            .collect();
+        let empty = bindings
+            .masks
+            .as_ref()
+            .unwrap()
+            .empty()
+            .to_string_lossy()
+            .into_owned();
+        for target in ["/workspace/server.sock", "/workspace/pipe"] {
+            assert!(
+                contains_run(&rendered, &["--ro-bind", empty.as_str(), target]),
+                "{rendered:?}"
             );
         }
+        let without = HostBindings {
+            masks: None,
+            ..bindings.clone()
+        };
+        assert_eq!(
+            BubblewrapBackend::options(&spec, &without)
+                .unwrap_err()
+                .reason,
+            SandboxDenialReason::RestrictionUnavailable
+        );
+        std::fs::remove_file(root.path().join("server.sock")).unwrap();
+        std::fs::write(root.path().join("server.sock"), "").unwrap();
+        assert_eq!(
+            BubblewrapBackend::options(&spec, &bindings)
+                .unwrap_err()
+                .reason,
+            SandboxDenialReason::BackendFailed
+        );
+        std::fs::remove_file(root.path().join("server.sock")).unwrap();
+        std::os::unix::fs::symlink("pipe", root.path().join("server.sock")).unwrap();
+        assert_eq!(
+            BubblewrapBackend::options(&spec, &bindings)
+                .unwrap_err()
+                .reason,
+            SandboxDenialReason::BackendFailed
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn channel_masks_count_toward_the_thousand() {
+        // A channel's mask is a bind the launcher makes, and counts with the
+        // protected paths.
+        let (_root, _listener, mut spec, bindings) = channel_launch();
+        BubblewrapBackend::options(&spec, &bindings).unwrap();
+        for i in 0..crate::protected::MAX_BOUND_PATHS - 1 {
+            spec.mounts.push(oath_core::sandbox::SandboxMount {
+                target: format!("/workspace/{i}"),
+                source: MountSource::ProtectedPath,
+                host_path: None,
+                access: MountAccess::ReadOnly,
+            });
+        }
+        assert_eq!(
+            BubblewrapBackend::options(&spec, &bindings)
+                .unwrap_err()
+                .reason,
+            SandboxDenialReason::RestrictionUnavailable
+        );
+    }
+
+    fn landlock_step() -> crate::sandbox::landlock::Step {
+        crate::sandbox::landlock::Step::installed("/usr/local/bin/oath")
+    }
+
+    #[test]
+    fn a_spec_restricted_by_landlock_binds_its_step_and_runs_it_before_the_command() {
+        // A spec saying APPLIED names the step's executable once, read-only at
+        // its place, symbolic; the backend binds the host's step there and runs
+        // it after the limits, before the forwarder and the command, allowing
+        // the gateway's socket alone, and none without network.
+        use crate::sandbox::landlock::{Landlock, Probe, RESTRICT, SUBCOMMAND, TARGET};
+        let applied = Landlock::new(Probe::Offered, Some(landlock_step()));
+        let spec = crate::sandbox::with_landlock(
+            derive_spec(WorkspaceAccess::ReadWrite, false, &bindings().layout),
+            &applied,
+        );
+        assert_eq!(
+            spec.landlock,
+            Some(oath_core::sandbox::LandlockRestriction::Applied)
+        );
+        let step = spec.mount_at(TARGET).unwrap();
+        assert_eq!(
+            (step.source, step.access, step.host_path.as_deref()),
+            (MountSource::HostBinary, MountAccess::ReadOnly, None)
+        );
+        let bound = HostBindings {
+            landlock: Some(landlock_step()),
+            ..bindings()
+        };
+        let rendered: Vec<String> = BubblewrapBackend::options(&spec, &bound)
+            .unwrap()
+            .into_iter()
+            .map(|o| o.to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            contains_run(&rendered, &["--ro-bind", "/usr/local/bin/oath", TARGET]),
+            "{rendered:?}"
+        );
+        let wrapper: Vec<String> = BubblewrapBackend::wrapper_with(&spec, &bound)
+            .into_iter()
+            .map(|o| o.to_string_lossy().into_owned())
+            .collect();
+        let prlimit = BubblewrapBackend::wrapper(&spec).len();
+        assert_eq!(&wrapper[prlimit..], [TARGET, SUBCOMMAND, RESTRICT, "0"]);
+        // With network: the gateway's socket allowed, and the step before
+        // the forwarder's script.
+        let gateway = crate::sandbox::with_landlock(gateway_spec(), &applied);
+        let bound = HostBindings {
+            landlock: Some(landlock_step()),
+            ..gateway_bindings(true)
+        };
+        BubblewrapBackend::options(&gateway, &bound).unwrap();
+        let wrapper: Vec<String> = BubblewrapBackend::wrapper_with(&gateway, &bound)
+            .into_iter()
+            .map(|o| o.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            &wrapper[prlimit..prlimit + 6],
+            [
+                TARGET,
+                SUBCOMMAND,
+                RESTRICT,
+                "1",
+                crate::egress::SOCKET_TARGET,
+                TRAMPOLINE_SHELL
+            ]
+        );
+    }
+
+    #[test]
+    fn a_spec_restricted_by_landlock_is_refused_without_the_hosts_step_or_its_mount_whole() {
+        // Invariant 7: APPLIED with no step bound is refused
+        // RESTRICTION_UNAVAILABLE; APPLIED without its mount, or with two, or a
+        // writable one, and a spec not restricted that names the step, are
+        // refused as malformed; UNAVAILABLE, or nothing, is launched with no
+        // step, the residual.
+        use crate::sandbox::landlock::{Landlock, Probe, TARGET};
+        let base = derive_spec(WorkspaceAccess::ReadWrite, false, &bindings().layout);
+        let applied = crate::sandbox::with_landlock(
+            base.clone(),
+            &Landlock::new(Probe::Offered, Some(landlock_step())),
+        );
+        let bound = HostBindings {
+            landlock: Some(landlock_step()),
+            ..bindings()
+        };
+        assert_eq!(
+            BubblewrapBackend::options(&applied, &bindings())
+                .unwrap_err()
+                .reason,
+            SandboxDenialReason::RestrictionUnavailable
+        );
+        let mut unmounted = applied.clone();
+        unmounted.mounts.retain(|m| m.target != TARGET);
+        let mut twice = applied.clone();
+        twice.mounts.push(applied.mount_at(TARGET).unwrap().clone());
+        let mut writable = applied.clone();
+        writable
+            .mounts
+            .iter_mut()
+            .filter(|m| m.target == TARGET)
+            .for_each(|m| m.access = MountAccess::ReadWrite);
+        let mut unrestricted = applied.clone();
+        unrestricted.landlock = Some(oath_core::sandbox::LandlockRestriction::Unavailable);
+        for malformed in [unmounted, twice, writable, unrestricted] {
+            assert_eq!(
+                BubblewrapBackend::options(&malformed, &bound)
+                    .unwrap_err()
+                    .reason,
+                SandboxDenialReason::BackendFailed,
+                "{:?}",
+                malformed.landlock
+            );
+        }
+        let unavailable = crate::sandbox::with_landlock(
+            base.clone(),
+            &Landlock::new(Probe::Unavailable, Some(landlock_step())),
+        );
+        assert_eq!(
+            unavailable.landlock,
+            Some(oath_core::sandbox::LandlockRestriction::Unavailable)
+        );
+        assert!(unavailable.mount_at(TARGET).is_none());
+        BubblewrapBackend::options(&unavailable, &bound).unwrap();
+        assert_eq!(
+            BubblewrapBackend::wrapper_with(&unavailable, &bound),
+            BubblewrapBackend::wrapper(&unavailable)
+        );
+        BubblewrapBackend::options(&base, &bindings()).unwrap();
+        assert_eq!(base.landlock, None);
     }
 
     /// A workspace holding a secret file, a secret directory and a
@@ -2121,6 +2460,7 @@ mod tests {
         let bindings = HostBindings {
             workspace_root: root.path().to_path_buf(),
             masks: Some(crate::sandbox::MaskFiles::write(&launch, None).unwrap()),
+            landlock: None,
             ..bindings()
         };
         (root, spec, bindings)
@@ -2236,6 +2576,7 @@ mod tests {
         let (root, spec, bindings) = masked_launch();
         let without = HostBindings {
             masks: None,
+            landlock: None,
             ..bindings.clone()
         };
         // Each kind of mask alone, a file's and a copy's.
