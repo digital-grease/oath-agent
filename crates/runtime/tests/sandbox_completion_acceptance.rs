@@ -510,7 +510,9 @@ async fn an_exec_cannot_change_a_nested_git_and_one_it_plants_is_set_aside_and_t
     let lab = Lab::new();
     std::fs::create_dir_all(lab.workspace().join("vendored/.git")).unwrap();
     std::fs::write(lab.workspace().join("vendored/.git/config"), "[core]\n").unwrap();
-    let command = "printf x >> vendored/.git/config; echo \"nested=$?\"; \
+    // A refused write's status is 1 in bash and 2 in dash, so the script
+    // marks the refusal itself rather than printing the number.
+    let command = "printf x >> vendored/.git/config || echo nested=refused; \
                    echo built > build.txt; \
                    mkdir -p sub/.git && \
                    printf '[core]\\n\\tfsmonitor = touch /tmp/pwned\\n' > sub/.git/config && \
@@ -532,7 +534,7 @@ async fn an_exec_cannot_change_a_nested_git_and_one_it_plants_is_set_aside_and_t
     let (completed, said) = lab.observed(session, exec);
     assert!(completed, "{said}");
     assert!(
-        said.contains("nested=1"),
+        said.contains("nested=refused"),
         "the nested .git was read-only: {said}"
     );
     assert_eq!(

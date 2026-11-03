@@ -27,6 +27,25 @@ pub const SANDBOX_RUNTIME: &str = "/opt/oath/python";
 /// never a `PATH` a workspace or a person's shell configures.
 const UV_DIRECTORIES: &[&str] = &["/usr/bin", "/usr/local/bin", "/bin"];
 
+/// How every `uv pip install` that fills a runtime's or an environment's
+/// packages places a package's files: copied out of `uv`'s cache, never
+/// linked to it, so the runtime and each environment hold files of their
+/// own.
+///
+/// **Judgment.** `uv`'s default, `clone`, reflinks where the filesystem can,
+/// and where it cannot, ext4 and tmpfs among them, falls back to `hardlink`,
+/// not to `copy`: every file it installs is then the cache's own inode. A
+/// file changed in place in one environment changes the cache, and every
+/// environment made from it afterwards, another folder's or the same one
+/// made again, holds the change; neither the lock nor `--require-hashes`
+/// sees it, since both check the wheel and not what was unpacked from it.
+/// That breaks what an environment found altered relies on, being made
+/// again afresh (`kernel_env`'s "Made again whole"). `copy` is the one mode
+/// that keeps an environment independent of the cache on every filesystem.
+/// Its cost is the disk and the time a reflink would save on btrfs or XFS,
+/// paid once per environment, at a person's command.
+pub(crate) const LINK_MODE_COPY: [&str; 2] = ["--link-mode", "copy"];
+
 /// The host environment `uv` may see, for reaching the network the way the
 /// host does. Every other variable is cleared.
 const PASSED_THROUGH: &[&str] = &[
@@ -332,6 +351,7 @@ impl ManagedPython {
                     "--only-binary",
                     ":all:",
                 ])
+                .args(LINK_MODE_COPY)
                 .arg("--python")
                 .arg(staging.join(&interpreter))
                 .arg("--target")

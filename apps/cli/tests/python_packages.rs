@@ -25,14 +25,22 @@ use wheels::Wheel;
 
 pub(crate) struct Lab {
     dir: tempfile::TempDir,
+    /// The data directory's, on the filesystem the shared runtime and
+    /// `uv`'s cache are on, as a host's data directory holds its
+    /// environments and its cache together. The rest stays in the system's
+    /// temporary directory: the folder would otherwise be inside this
+    /// repository's checkout, and the daemon's socket path too long.
+    data: tempfile::TempDir,
 }
 
 impl Lab {
     pub(crate) fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();
-        for sub in ["data", "repo", "run", "state", "config"] {
+        for sub in ["repo", "run", "state", "config"] {
             std::fs::create_dir_all(dir.path().join(sub)).unwrap();
         }
+        let data = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+        std::fs::create_dir_all(data.path().join("data")).unwrap();
         static SHARED: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
         let shared = SHARED.get_or_init(|| {
             let data = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("oath-python");
@@ -40,8 +48,8 @@ impl Lab {
                 .expect("the managed Python runtime provisions (needs uv, and the network once)");
             data.join("python")
         });
-        std::os::unix::fs::symlink(shared, dir.path().join("data/python")).unwrap();
-        let lab = Self { dir };
+        std::os::unix::fs::symlink(shared, data.path().join("data/python")).unwrap();
+        let lab = Self { dir, data };
         Wheel {
             name: "alpha",
             version: "1.0",
@@ -58,6 +66,10 @@ impl Lab {
         self.dir.path().join(sub)
     }
 
+    pub(crate) fn data(&self) -> PathBuf {
+        self.data.path().join("data")
+    }
+
     pub(crate) fn repo(&self) -> String {
         self.path("repo").display().to_string()
     }
@@ -65,7 +77,7 @@ impl Lab {
     pub(crate) fn oath(&self, arguments: &[&str]) -> Output {
         Command::new(env!("CARGO_BIN_EXE_oath"))
             .arg("--data-dir")
-            .arg(self.path("data"))
+            .arg(self.data())
             .env("XDG_CONFIG_HOME", self.path("config"))
             .env("XDG_RUNTIME_DIR", self.path("run"))
             .env("XDG_STATE_HOME", self.path("state"))
@@ -100,7 +112,7 @@ impl Lab {
     }
 
     pub(crate) fn environments(&self) -> Vec<PathBuf> {
-        std::fs::read_dir(self.path("data/kernel-environments"))
+        std::fs::read_dir(self.data().join("kernel-environments"))
             .map(|entries| {
                 entries
                     .flatten()
@@ -113,7 +125,7 @@ impl Lab {
 
     pub(crate) fn events(&self) -> Vec<EventEnvelope> {
         SqliteEventStore::new(
-            Arc::new(Database::open(DatabaseConfig::new(self.path("data/state.db"))).unwrap()),
+            Arc::new(Database::open(DatabaseConfig::new(self.data().join("state.db"))).unwrap()),
             Arc::new(oath_core::event::UpcasterRegistry::builtin()),
         )
         .read(&EventQuery::default())
@@ -130,7 +142,7 @@ impl Lab {
         let script = self.script("daemon.json", turns);
         let child = Command::new(env!("CARGO_BIN_EXE_oath"))
             .arg("--data-dir")
-            .arg(self.path("data"))
+            .arg(self.data())
             .env("XDG_CONFIG_HOME", self.path("config"))
             .env("XDG_RUNTIME_DIR", self.path("run"))
             .env("XDG_STATE_HOME", self.path("state"))
@@ -340,7 +352,7 @@ fn a_repositorys_requirements_file_installs_nothing_unless_the_person_names_it()
 #[test]
 fn a_folder_no_session_may_work_in_has_no_packages() {
     let lab = Lab::new();
-    let data = lab.path("data").display().to_string();
+    let data = lab.data().display().to_string();
     let said = fail(
         lab.oath(&["python", "add", "alpha", "--workspace", &data]),
         "the data directory",
@@ -449,7 +461,7 @@ fn doctor_reports_an_environment_missing_altered_or_for_another_runtime() {
     // The altered one set aside, never removed by the command, since a
     // kernel may have it mounted; a host's start removes it.
     let set_aside = || -> Vec<String> {
-        std::fs::read_dir(lab.path("data/kernel-environments"))
+        std::fs::read_dir(lab.data().join("kernel-environments"))
             .unwrap()
             .flatten()
             .map(|e| e.file_name().to_string_lossy().into_owned())
@@ -485,7 +497,7 @@ fn doctor_reports_an_environment_missing_altered_or_for_another_runtime() {
 
     // A record whose digest this runtime would not give its list, as one
     // an earlier build recorded.
-    let connection = rusqlite::Connection::open(lab.path("data/state.db")).unwrap();
+    let connection = rusqlite::Connection::open(lab.data().join("state.db")).unwrap();
     connection
         .execute(
             "UPDATE kernel_environments SET digest = ?1 WHERE replaced_at IS NULL",

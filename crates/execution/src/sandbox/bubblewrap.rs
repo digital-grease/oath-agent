@@ -2604,13 +2604,57 @@ mod tests {
         // `ls` reads its listing through a descriptor of its own, the
         // lowest free: 5 beside the filter's 3 and the secrets' 4, and 4
         // beside the filter's alone.
-        let fds: Vec<&str> = out.lines().skip(1).collect();
-        assert_eq!(fds, ["0", "1", "2", "3", "4", "5"], "{fds:?}");
+        assert_eq!(
+            listed_by_the_trampoline(&out, &["0", "1", "2", "3", "4", "5"]),
+            ["0", "1", "2", "3", "4", "5"],
+            "{out}"
+        );
         assert!(TRAMPOLINE.contains(r#"4< "$secrets""#));
         let (_, none, _) = run_trampoline(&cgroup, &filter);
-        let fds: Vec<&str> = none.lines().skip(1).collect();
-        assert_eq!(fds, ["0", "1", "2", "3", "4"], "{fds:?}");
+        assert_eq!(
+            listed_by_the_trampoline(&none, &["0", "1", "2", "3", "4"]),
+            ["0", "1", "2", "3", "4"],
+            "{none}"
+        );
         assert!(!TRAMPOLINE.contains("value-on-no-command-line"));
+    }
+
+    /// The descriptors the trampoline's command listed, after its first
+    /// line, less those this test process itself holds without
+    /// close-on-exec and `expected` does not name.
+    ///
+    /// A descriptor the process running the trampoline *inherited* without
+    /// close-on-exec is the host's start to close, not this crate's
+    /// (`apps/cli/src/descriptors.rs`), and the test binary may be started
+    /// holding some, a CI runner's for one; any other must be absent. As
+    /// `sandbox_adversarial`'s `only_the_standard_streams_are_inherited` reads
+    /// them.
+    #[cfg(target_os = "linux")]
+    fn listed_by_the_trampoline<'a>(out: &'a str, expected: &[&str]) -> Vec<&'a str> {
+        let inherited = inherited_without_close_on_exec();
+        out.lines()
+            .skip(1)
+            .filter(|fd| expected.contains(fd) || !inherited.iter().any(|held| held == fd))
+            .collect()
+    }
+
+    /// This process's descriptors above the standard streams that are not
+    /// close-on-exec, read from `/proc/self/fdinfo` (`O_CLOEXEC` is
+    /// `0o2000000` in its octal `flags`).
+    #[cfg(target_os = "linux")]
+    fn inherited_without_close_on_exec() -> Vec<String> {
+        std::fs::read_dir("/proc/self/fdinfo")
+            .unwrap()
+            .flatten()
+            .filter_map(|entry| {
+                let name = entry.file_name().to_str()?.to_owned();
+                let fd: u32 = name.parse().ok()?;
+                let info = std::fs::read_to_string(entry.path()).ok()?;
+                let flags = info.lines().find_map(|l| l.strip_prefix("flags:"))?.trim();
+                let flags = u32::from_str_radix(flags, 8).ok()?;
+                (fd > 2 && flags & 0o2_000_000 == 0).then_some(name)
+            })
+            .collect()
     }
 
     #[test]

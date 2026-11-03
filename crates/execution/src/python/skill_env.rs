@@ -175,8 +175,11 @@ impl SkillEnvironments {
                         "--no-deps",
                         "--only-binary",
                         ":all:",
-                        "--python",
                     ])
+                    // Files of its own, never the cache's
+                    // (`provision::LINK_MODE_COPY`).
+                    .args(super::provision::LINK_MODE_COPY)
+                    .arg("--python")
                     .arg(staging.join("bin").join("python"))
                     .arg("-r")
                     .arg(&lock),

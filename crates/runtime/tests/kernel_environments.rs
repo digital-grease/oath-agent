@@ -33,7 +33,9 @@ mod wheels;
 use wheels::Wheel;
 
 /// A data directory of the test's own, whose runtime is the shared one
-/// every Python test provisions.
+/// every Python test provisions. `dir` is on the filesystem the shared
+/// runtime and `uv`'s cache are on, as a host's data directory holds its
+/// environments and its cache together.
 fn data_dir(dir: &Path) -> PathBuf {
     let shared = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("oath-python");
     oath_runtime::python::install(&shared)
@@ -46,6 +48,10 @@ fn data_dir(dir: &Path) -> PathBuf {
 
 struct Lab {
     dir: tempfile::TempDir,
+    /// The data directory's, beside the shared runtime. The folder stays
+    /// in the system's temporary directory: under the target directory it
+    /// would be inside this repository's checkout.
+    _data_root: tempfile::TempDir,
     data: PathBuf,
     db: Arc<Database>,
     writer: Arc<EventWriter>,
@@ -57,7 +63,8 @@ impl Lab {
     fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(dir.path().join("workspace")).unwrap();
-        let data = data_dir(dir.path());
+        let data_root = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+        let data = data_dir(data_root.path());
         let db =
             Arc::new(Database::open(DatabaseConfig::new(dir.path().join("state.db"))).unwrap());
         let clock = Arc::new(FixedClock::new(Timestamp::UNIX_EPOCH, 1_000_000));
@@ -72,6 +79,7 @@ impl Lab {
         );
         let lab = Self {
             dir,
+            _data_root: data_root,
             data,
             db,
             writer,

@@ -46,13 +46,18 @@ fn requirements(texts: &[&str]) -> Vec<Requirement> {
 
 /// A data directory of its own whose runtime is the shared one, and a
 /// directory of wheels.
+///
+/// On the filesystem the shared runtime and `uv`'s cache are on, as a
+/// host's data directory holds its environments and its cache together:
+/// on two filesystems `uv` could only copy, whatever it was asked, and a
+/// test could not see what it does on one.
 struct Folder {
     dir: tempfile::TempDir,
 }
 
 impl Folder {
     fn new() -> Self {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
         std::fs::create_dir_all(dir.path().join("data")).unwrap();
         let shared = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("oath-python/python");
         std::os::unix::fs::symlink(shared, dir.path().join("data/python")).unwrap();
@@ -361,6 +366,155 @@ fn an_environment_left_without_its_marker_is_made_again() {
         OnHost::Made(made.environment.clone())
     );
     assert_eq!(environments.retired().len(), 1);
+}
+
+/// Every regular file under `dir` that has another name, which a file `uv`
+/// linked to its cache has: the cache's.
+fn files_with_another_name(dir: &Path) -> Vec<PathBuf> {
+    use std::os::unix::fs::MetadataExt;
+    let mut found = Vec::new();
+    let mut pending = vec![dir.to_path_buf()];
+    while let Some(dir) = pending.pop() {
+        for entry in std::fs::read_dir(&dir).unwrap().flatten() {
+            let path = entry.path();
+            let metadata = std::fs::symlink_metadata(&path).unwrap();
+            if metadata.is_dir() {
+                pending.push(path);
+            } else if metadata.is_file() && metadata.nlink() > 1 {
+                found.push(path);
+            }
+        }
+    }
+    found
+}
+
+// And the module's "Made again whole" (`kernel_env`): an environment holds
+// files of its own, copied out of `uv`'s cache, never linked to it. Where the
+// filesystem cannot reflink, ext4 and tmpfs among them, `uv`'s default falls
+// back to a hard link, and every file installed would be the cache's.
+#[test]
+fn an_environment_shares_no_file_with_uvs_cache() {
+    let runtime = runtime();
+    let folder = Folder::new();
+    Wheel::module(
+        "iota",
+        "1.0",
+        &[
+            ("iota/__init__.py", "VALUE = 'the wheel'\n"),
+            ("iota/data.txt", "data\n"),
+        ],
+    )
+    .write(&folder.wheels());
+    let made = folder
+        .environments()
+        .make(&runtime, &requirements(&["iota"]), &folder.source())
+        .unwrap();
+    assert!(made.environment.dir.join("site/iota/data.txt").is_file());
+    let shared = files_with_another_name(&made.environment.dir);
+    assert!(shared.is_empty(), "linked to the cache: {shared:?}");
+}
+
+// A skill's environment, made by the same `uv` from the same cache, holds files
+// of its own too.
+#[test]
+fn a_skills_environment_shares_no_file_with_uvs_cache() {
+    let runtime = runtime();
+    let folder = Folder::new();
+    let wheel = Wheel::module("kappa", "1.0", &[("kappa/__init__.py", "VALUE = 1\n")])
+        .write(&folder.wheels());
+    let hash: String = ring::digest::digest(&ring::digest::SHA256, &std::fs::read(&wheel).unwrap())
+        .as_ref()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    // From the folder's wheels alone, so no index is asked.
+    let lock = format!(
+        "--no-index\n--find-links {}\nkappa==1.0 --hash=sha256:{hash}\n",
+        folder.wheels().display()
+    );
+    let digest: oath_core::artifact::ContentDigest =
+        "blake3:6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b"
+            .parse()
+            .unwrap();
+    let made = oath_execution::python::skill_env::SkillEnvironments::new(&folder.data())
+        .install(&runtime, &digest, lock.as_bytes())
+        .unwrap();
+    let mut packages = std::fs::read_dir(made.dir.join("lib"))
+        .unwrap()
+        .flatten()
+        .map(|python| python.path().join("site-packages/kappa/__init__.py"));
+    assert!(
+        packages.any(|module| module.is_file()),
+        "kappa is installed"
+    );
+    let shared = files_with_another_name(&made.dir);
+    assert!(shared.is_empty(), "linked to the cache: {shared:?}");
+}
+
+// The runtime the environments are made against holds its packages as files of
+// its own too, so nothing altered in the cache reaches a kernel's next start
+// and nothing altered in it reaches the cache.
+#[test]
+fn the_runtimes_packages_share_no_file_with_uvs_cache() {
+    let runtime = runtime();
+    let shared = files_with_another_name(&runtime.dir.join("site"));
+    assert!(shared.is_empty(), "linked to the cache: {shared:?}");
+}
+
+// The module's "Made again whole" (`kernel_env`): a file altered in place in
+// one folder's environment, written through rather than replaced, alters no
+// environment made after it, another folder's from the same wheels or its own
+// made again once found altered: each reads the wheel's own content. Linked to
+// the cache, the write would have changed the cache's file, and neither the
+// lock nor `--require-hashes` would see it.
+#[test]
+fn altering_one_environment_in_place_alters_no_environment_made_after_it() {
+    let runtime = runtime();
+    let first = Folder::new();
+    let second = Folder::new();
+    Wheel::module(
+        "lambda_pkg",
+        "1.0",
+        &[("lambda_pkg/__init__.py", "VALUE = 'the wheel'\n")],
+    )
+    .write(&first.wheels());
+    // One directory of wheels for both folders, so both installs read the
+    // same entry of the cache.
+    let source = first.source();
+    let module = |dir: &Path| dir.join("site/lambda_pkg/__init__.py");
+    let made = first
+        .environments()
+        .make(&runtime, &requirements(&["lambda_pkg"]), &source)
+        .unwrap();
+    // Truncated and written through: the same file, not one renamed over it.
+    std::fs::write(module(&made.environment.dir), "VALUE = 'altered'\n").unwrap();
+
+    let other = second
+        .environments()
+        .make(&runtime, &requirements(&["lambda_pkg"]), &source)
+        .unwrap();
+    assert!(other.newly);
+    assert_eq!(
+        std::fs::read_to_string(module(&other.environment.dir)).unwrap(),
+        "VALUE = 'the wheel'\n",
+        "another folder's environment holds the wheel's own file"
+    );
+
+    std::fs::write(
+        made.environment.dir.join("requirements.lock"),
+        "something else\n",
+    )
+    .unwrap();
+    let again = first
+        .environments()
+        .make(&runtime, &requirements(&["lambda_pkg"]), &source)
+        .unwrap();
+    assert!(again.newly, "found altered and made again");
+    assert_eq!(
+        std::fs::read_to_string(module(&again.environment.dir)).unwrap(),
+        "VALUE = 'the wheel'\n",
+        "made again afresh, not from what was altered"
+    );
 }
 
 /// A sandbox with the runtime and an environment mounted, as a kernel's is.

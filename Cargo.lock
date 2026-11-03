@@ -1952,6 +1952,7 @@ dependencies = [
  "oath-protocol",
  "oath-runtime",
  "oath-store",
+ "rustix",
  "serde",
  "serde_json",
  "tempfile",

@@ -27,6 +27,9 @@ oath-store = { workspace = true }
 
 async-trait = { workspace = true }
 clap = { workspace = true }
+# Marking inherited descriptors close-on-exec at the start, as `oath` does
+# (`apps/cli/src/descriptors.rs`, shared by path).
+rustix = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 tempfile = { workspace = true }

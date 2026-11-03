@@ -11,9 +11,12 @@
 //!
 //! This is done here, at the host's start, rather than in `crates/execution`
 //! where the sandbox is built: touching a descriptor this process never opened
-//! takes `unsafe` code, and the execution crate forbids it. The consequence is
-//! that code which drives `crates/execution` from another process must do the
-//! same.
+//! takes `unsafe` code, and the execution crate forbids it, as every library
+//! crate of the workspace does. The consequence is that every other binary
+//! which drives `crates/execution` must do the same, first in its `main`.
+//! `oath-bench`, which starts real sandboxes, does, compiling this file into
+//! itself by path (`tests/benchmarks/src/main.rs`); a binary added later that
+//! starts one must too.
 
 use std::os::fd::{BorrowedFd, RawFd};
 

@@ -176,14 +176,19 @@ impl Terminal {
         self.oath(&arguments)
     }
 
-    /// The session's kept record and the directory it is in.
+    /// The session's kept record and the directory it is in, found by name:
+    /// its tokens file also ends in `.json`, and a directory lists in no fixed
+    /// order.
     fn record(&self) -> (std::path::PathBuf, Value) {
         let dir = self.dir.path().join("state/oath/oauth");
         let path = std::fs::read_dir(&dir)
             .unwrap()
             .flatten()
             .map(|e| e.path())
-            .find(|p| p.extension().is_some_and(|e| e == "json"))
+            .find(|p| {
+                let name = p.file_name().unwrap().to_string_lossy();
+                name.ends_with(".json") && !name.ends_with(".tokens.json")
+            })
             .expect("a session record");
         let record = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
         (path, record)
@@ -290,7 +295,7 @@ fn a_person_signs_in_at_their_terminal_access_renews_without_them_and_signing_ou
         .unwrap()
         .flatten()
         .map(|e| e.path())
-        .find(|p| p != &record_path && !p.extension().is_some_and(|e| e == "lock"))
+        .find(|p| p.to_string_lossy().ends_with(".tokens.json"))
         .expect("the tokens beside it");
     assert_eq!(mode(&tokens), 0o600);
     assert!(

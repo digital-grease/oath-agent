@@ -30,6 +30,11 @@ use oath_benchmarks::{BenchError, Benchmark, BenchmarkSize};
 use oath_core::eval::BenchmarkAcceptanceEntry;
 use oath_core::time::{Clock, SystemClock};
 
+// The `oath` binary's own, shared by path: what it does takes `unsafe` code,
+// which every library crate of the workspace forbids.
+#[path = "../../../apps/cli/src/descriptors.rs"]
+mod descriptors;
+
 #[derive(Debug, Parser)]
 #[command(name = "oath-bench", about = "Runtime performance benchmarks.")]
 struct Cli {
@@ -111,6 +116,9 @@ fn target() -> PathBuf {
 }
 
 fn main() -> ExitCode {
+    // First, while there is one thread, as `oath` does: a benchmark starts
+    // real sandboxes, and nothing this process inherited open may reach one.
+    descriptors::close_inherited_on_exec();
     let cli = Cli::parse();
     match execute(&cli) {
         Ok(code) => code,

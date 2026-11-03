@@ -35,7 +35,10 @@
 //! was altered still reads it through its mount, and removing it would
 //! take its packages from under it. A host's start removes what was set
 //! aside, once every sandbox a dead host left is ended
-//! ([`KernelEnvironments::remove_retired`]).
+//! ([`KernelEnvironments::remove_retired`]). Made afresh means files of
+//! its own: `uv` copies them out of its cache, never links them to it
+//! (`provision::LINK_MODE_COPY`), so a file altered in place in one
+//! environment is in no cache entry and no environment made after it.
 //!
 //! **After the runtime on the path.** A kernel's path gains the
 //! environment's `site` at its end, after the runtime's `site` and the
@@ -56,7 +59,9 @@ use std::process::Command;
 use oath_core::artifact::{ContentDigest, DigestAlgorithm};
 use oath_core::kernel_environment::Requirement;
 
-use super::provision::{ManagedPython, ProvisionError, Runtime, find_uv, run, uv_command};
+use super::provision::{
+    LINK_MODE_COPY, ManagedPython, ProvisionError, Runtime, find_uv, run, uv_command,
+};
 use super::sources::{PYTHON_VERSION, REQUIREMENTS_LOCK};
 
 /// Where a kernel's sandbox shows its folder's environment, read-only.
@@ -311,8 +316,11 @@ impl KernelEnvironments {
                     "--no-deps",
                     "--only-binary",
                     ":all:",
-                    "--python",
                 ])
+                // Files of its own, never the cache's, so one altered in
+                // place alters nothing made after it (`LINK_MODE_COPY`).
+                .args(LINK_MODE_COPY)
+                .arg("--python")
                 .arg(&interpreter)
                 .arg("--target")
                 .arg(&site);
