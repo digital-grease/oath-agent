@@ -141,7 +141,7 @@ fn skill(dir: &Path) {
 }
 
 struct Lab {
-    _dir: tempfile::TempDir,
+    _dir: crate::scratch::Scratch,
     root: PathBuf,
     db: Arc<Database>,
     writer: Arc<EventWriter>,
@@ -150,7 +150,7 @@ struct Lab {
     /// The host's data directory: the shared one every Python test
     /// provisions, or one of the lab's own beside it.
     data: PathBuf,
-    _data_root: Option<tempfile::TempDir>,
+    _data_root: Option<crate::scratch::Scratch>,
 }
 
 impl Lab {
@@ -165,19 +165,19 @@ impl Lab {
     /// shared runtime and `uv`'s cache are on, so a test may change the
     /// environment without reaching another test's.
     fn with_own_data() -> Self {
-        let root = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+        let root = crate::scratch::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
         let data = root.path().join("data");
         std::fs::create_dir_all(&data).unwrap();
         std::os::unix::fs::symlink(python_data().join("python"), data.join("python")).unwrap();
         Self::installed_in(Some((root, data)))
     }
 
-    fn installed_in(own: Option<(tempfile::TempDir, PathBuf)>) -> Self {
+    fn installed_in(own: Option<(crate::scratch::Scratch, PathBuf)>) -> Self {
         let (data_root, data) = match own {
             Some((root, data)) => (Some(root), data),
             None => (None, python_data()),
         };
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::scratch::tempdir().unwrap();
         let root = std::fs::canonicalize(dir.path()).unwrap();
         write(&root.join("workspace/notes.txt"), "one\ntwo\nthree\n");
         skill(&root.join("config/skills/release-audit"));

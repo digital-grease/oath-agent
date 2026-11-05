@@ -288,6 +288,43 @@ fn a_search_follows_links_inside_once_and_a_cycle_of_links_ends() {
     assert!(!results.truncated);
 }
 
+/// This process's soft bound on descriptors lowered to `limit` until it is
+/// dropped, then given back, so a test's directory is removed whole: a
+/// removal holds a descriptor for each level of a tree, and one past the
+/// bound would leave the tree behind, silently. Declared after the lab, so it
+/// is dropped first.
+struct FewerDescriptors(Option<u64>);
+
+impl FewerDescriptors {
+    fn to(limit: u64) -> Self {
+        use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
+        let was = getrlimit(Resource::Nofile);
+        setrlimit(
+            Resource::Nofile,
+            Rlimit {
+                current: Some(limit),
+                maximum: was.maximum,
+            },
+        )
+        .unwrap();
+        Self(was.current)
+    }
+}
+
+impl Drop for FewerDescriptors {
+    fn drop(&mut self) {
+        use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
+        let maximum = getrlimit(Resource::Nofile).maximum;
+        let _ = setrlimit(
+            Resource::Nofile,
+            Rlimit {
+                current: self.0,
+                maximum,
+            },
+        );
+    }
+}
+
 // The protected walk's discipline: a walk holds a bounded set of directory
 // handles, so a chain of directories deeper than a process's descriptors are
 // many is walked whole, each directory let go on the way down opened again on
@@ -303,12 +340,9 @@ fn a_walk_deeper_than_the_descriptors_a_process_may_hold_is_walked_whole() {
     std::fs::write(deep.join("bottom.rs"), "x").unwrap();
     std::fs::write(lab.workspace.join("chain/top.rs"), "x").unwrap();
     // This test's own process, which nextest gives it alone: far fewer
-    // descriptors than the chain is deep.
-    let limit = rustix::process::Rlimit {
-        current: Some(128),
-        maximum: rustix::process::getrlimit(rustix::process::Resource::Nofile).maximum,
-    };
-    rustix::process::setrlimit(rustix::process::Resource::Nofile, limit).unwrap();
+    // descriptors than the chain is deep, given back before the lab's
+    // directory is removed, whose removal holds one a level.
+    let _fewer = FewerDescriptors::to(128);
     let scanned = manifest::scan(&lab.workspace).unwrap();
     assert_eq!(scanned.files.len(), 3, "{:?}", scanned.files.keys());
     assert!(
@@ -466,4 +500,38 @@ fn a_read_only_view_with_an_unreadable_directory_is_removed_whole() {
         std::fs::symlink_metadata(&dir).is_err(),
         "the view is removed whole"
     );
+}
+
+// A fixture's directory holding a tree made read-only, one directory of it
+// unreadable and a link in it to a directory outside, is removed whole by this
+// binary's helper, and the directory the link reaches is given nothing.
+#[test]
+fn a_fixtures_read_only_tree_is_removed_whole_and_nothing_outside_is_changed() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let mode = |path: &std::path::Path, mode: u32| {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+    let outside = tempfile::tempdir().unwrap();
+    mode(outside.path(), 0o555);
+    let dir = crate::common::tempdir().unwrap();
+    let view = dir.path().join("state/workspaces/view");
+    std::fs::create_dir_all(view.join("src/inner")).unwrap();
+    std::fs::write(view.join("src/inner/lib.rs"), "pub fn f() {}\n").unwrap();
+    std::os::unix::fs::symlink(outside.path(), view.join("out")).unwrap();
+    mode(&view.join("src/inner"), 0o000);
+    mode(&view.join("src"), 0o555);
+    mode(&view, 0o555);
+    let left = dir.path().to_owned();
+    drop(dir);
+    assert!(
+        std::fs::symlink_metadata(&left).is_err(),
+        "nothing of the fixture is left behind"
+    );
+    let given = std::fs::metadata(outside.path())
+        .unwrap()
+        .permissions()
+        .mode()
+        & 0o777;
+    mode(outside.path(), 0o755);
+    assert_eq!(given, 0o555, "the directory outside is given nothing");
 }

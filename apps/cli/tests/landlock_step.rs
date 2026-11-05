@@ -63,7 +63,7 @@ fn sandboxed(dir: &std::path::Path, command: &[&str]) -> Output {
 // offers the restriction, and the same command run without the step reaches it.
 #[test]
 fn the_installed_binarys_step_refuses_a_socket_made_outside_and_runs_the_command() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::scratch::tempdir().unwrap();
     let listener = UnixListener::bind(dir.path().join("host.sock")).unwrap();
     listener.set_nonblocking(true).unwrap();
     let plain = sandboxed(dir.path(), &["/usr/bin/python3", "-c", CLIENT]);
@@ -148,7 +148,7 @@ const RUN_SCRIPT: &str = r#"{
 #[test]
 fn a_host_the_command_line_starts_restricts_its_sandboxes_where_the_kernel_offers_it() {
     use oath_store::EventStore as _;
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::scratch::tempdir().unwrap();
     let (data, repo) = (dir.path().join("data"), dir.path().join("repo"));
     std::fs::create_dir_all(&repo).unwrap();
     let script = dir.path().join("run.json");

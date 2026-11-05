@@ -23,6 +23,66 @@ use oath_protocol::envelope::{CommandEnvelope, ProtocolVersion, ResponseEnvelope
 use oath_protocol::transport::{Endpoint, FrameReader, FrameWriter, connect};
 use oath_runtime::{ModelSource, RuntimeConfig, tool_capabilities};
 
+/// A temporary directory removed whole when dropped, read-only trees under
+/// it included: a `SNAPSHOT_RO` view the host made, or a directory a sandboxed
+/// process made unreadable, cannot have its entries removed, and `tempfile`
+/// says nothing when its removal fails, so every directory under it is made
+/// writable again first, through the host's own handle walk
+/// (`oath_execution::isolation::make_removable`), which follows no link out of
+/// it. This binary's one helper for it.
+#[derive(Debug)]
+pub struct Scratch(Option<tempfile::TempDir>);
+
+impl Scratch {
+    pub fn path(&self) -> &std::path::Path {
+        self.0.as_ref().expect("held until dropped").path()
+    }
+}
+
+impl AsRef<std::path::Path> for Scratch {
+    fn as_ref(&self) -> &std::path::Path {
+        self.path()
+    }
+}
+
+/// A [`Scratch`] in the system's temporary directory, as
+/// `tempfile::tempdir` makes one: what every fixture of this binary makes
+/// its directory with.
+pub fn tempdir() -> std::io::Result<Scratch> {
+    tempfile::tempdir().map(|dir| Scratch(Some(dir)))
+}
+
+/// A [`Scratch`] in `dir`, as `tempfile::tempdir_in` makes one.
+///
+/// # Errors
+///
+/// When the directory cannot be made.
+pub fn tempdir_in(dir: impl AsRef<std::path::Path>) -> std::io::Result<Scratch> {
+    tempfile::tempdir_in(dir).map(|made| Scratch(Some(made)))
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        use std::io::Write as _;
+        let Some(dir) = self.0.take() else { return };
+        let path = dir.path().to_owned();
+        if let Err(error) = oath_execution::isolation::make_removable(&path) {
+            let _ = writeln!(
+                std::io::stderr(),
+                "{} could not be made writable to remove: {error}",
+                path.display()
+            );
+        }
+        if let Err(error) = dir.close() {
+            let _ = writeln!(
+                std::io::stderr(),
+                "{} was not removed whole: {error}",
+                path.display()
+            );
+        }
+    }
+}
+
 /// A model script with enough turns for any test here.
 ///
 /// Each turn answers and stops, so one prompt is one model call and one durable
@@ -46,7 +106,7 @@ pub const ANSWERS: &str = r#"{
 
 /// A running daemon with its own data directory and socket.
 pub struct Harness {
-    dir: tempfile::TempDir,
+    dir: Scratch,
     pub endpoint: Endpoint,
     pub shutdown: Shutdown,
     pub daemon: Arc<Daemon>,
@@ -78,7 +138,7 @@ impl Harness {
     }
 
     async fn build(script: &str, live_buffer: usize) -> Self {
-        Self::build_in(tempfile::tempdir().expect("temp dir"), script, live_buffer).await
+        Self::build_in(tempdir().expect("temp dir"), script, live_buffer).await
     }
 
     /// Start a daemon that reads each session's folder's project policy
@@ -86,7 +146,7 @@ impl Harness {
     /// person's.
     pub async fn start_reading_projects(script: &str) -> Self {
         Self::build_options(
-            tempfile::tempdir().expect("temp dir"),
+            tempdir().expect("temp dir"),
             script,
             256,
             None,
@@ -102,7 +162,7 @@ impl Harness {
     /// reaches a client).
     pub async fn start_with_python(script: &str) -> Self {
         Self::build_options(
-            tempfile::tempdir().expect("temp dir"),
+            tempdir().expect("temp dir"),
             script,
             256,
             None,
@@ -116,21 +176,14 @@ impl Harness {
     /// Start a daemon that consolidates a session once it has gone `idle`
     /// without work.
     pub async fn start_with_idle(idle: std::time::Duration) -> Self {
-        Self::build_configured(
-            tempfile::tempdir().expect("temp dir"),
-            ANSWERS,
-            256,
-            Some(idle),
-            None,
-        )
-        .await
+        Self::build_configured(tempdir().expect("temp dir"), ANSWERS, 256, Some(idle), None).await
     }
 
     /// Start a daemon that sweeps the stored grants every `every` while it
     /// serves.
     pub async fn start_with_grant_sweep(every: std::time::Duration) -> Self {
         Self::build_configured(
-            tempfile::tempdir().expect("temp dir"),
+            tempdir().expect("temp dir"),
             ANSWERS,
             256,
             None,
@@ -160,7 +213,7 @@ impl Harness {
         sessions: oath_runtime::mcp_sign_in::McpSessions,
         extra: &[&str],
     ) -> Self {
-        let dir = tempfile::tempdir().expect("temp dir");
+        let dir = tempdir().expect("temp dir");
         Self::build_with_integrations(dir, script, config, sessions, extra, false).await
     }
 
@@ -173,7 +226,7 @@ impl Harness {
         config: PathBuf,
         sessions: oath_runtime::mcp_sign_in::McpSessions,
     ) -> Self {
-        let dir = tempfile::tempdir().expect("temp dir");
+        let dir = tempdir().expect("temp dir");
         Self::build_with_integrations(dir, script, config, sessions, &[], true).await
     }
 
@@ -200,7 +253,7 @@ impl Harness {
     }
 
     async fn build_with_integrations(
-        dir: tempfile::TempDir,
+        dir: Scratch,
         script: &str,
         config: PathBuf,
         sessions: oath_runtime::mcp_sign_in::McpSessions,
@@ -310,11 +363,11 @@ impl Harness {
 
     /// Start a daemon over `dir`, whose `data` directory a test prepared,
     /// driven by `script`.
-    pub async fn start_over(dir: tempfile::TempDir, script: &str) -> Self {
+    pub async fn start_over(dir: Scratch, script: &str) -> Self {
         Self::build_in(dir, script, 256).await
     }
 
-    async fn build_in(dir: tempfile::TempDir, script: &str, live_buffer: usize) -> Self {
+    async fn build_in(dir: Scratch, script: &str, live_buffer: usize) -> Self {
         // Never consolidated for being idle, and its grants swept only at
         // start, unless a test asks: background work would add events a test
         // counting them does not expect.
@@ -322,7 +375,7 @@ impl Harness {
     }
 
     async fn build_configured(
-        dir: tempfile::TempDir,
+        dir: Scratch,
         script: &str,
         live_buffer: usize,
         idle: Option<std::time::Duration>,
@@ -332,7 +385,7 @@ impl Harness {
     }
 
     async fn build_options(
-        dir: tempfile::TempDir,
+        dir: Scratch,
         script: &str,
         live_buffer: usize,
         idle: Option<std::time::Duration>,
@@ -665,4 +718,38 @@ pub fn display_in_session(
             ),
         ),
     );
+}
+
+// A fixture's directory holding a tree made read-only, one directory of it
+// unreadable and a link in it to a directory outside, is removed whole by this
+// binary's helper, and the directory the link reaches is given nothing.
+#[test]
+fn a_fixtures_read_only_tree_is_removed_whole_and_nothing_outside_is_changed() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let mode = |path: &std::path::Path, mode: u32| {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+    let outside = tempfile::tempdir().unwrap();
+    mode(outside.path(), 0o555);
+    let dir = tempdir().unwrap();
+    let view = dir.path().join("state/workspaces/view");
+    std::fs::create_dir_all(view.join("src/inner")).unwrap();
+    std::fs::write(view.join("src/inner/lib.rs"), "pub fn f() {}\n").unwrap();
+    std::os::unix::fs::symlink(outside.path(), view.join("out")).unwrap();
+    mode(&view.join("src/inner"), 0o000);
+    mode(&view.join("src"), 0o555);
+    mode(&view, 0o555);
+    let left = dir.path().to_owned();
+    drop(dir);
+    assert!(
+        std::fs::symlink_metadata(&left).is_err(),
+        "nothing of the fixture is left behind"
+    );
+    let given = std::fs::metadata(outside.path())
+        .unwrap()
+        .permissions()
+        .mode()
+        & 0o777;
+    mode(outside.path(), 0o755);
+    assert_eq!(given, 0o555, "the directory outside is given nothing");
 }

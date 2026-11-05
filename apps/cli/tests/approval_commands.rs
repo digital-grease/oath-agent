@@ -10,12 +10,12 @@ use std::process::{Child, Command, Output, Stdio};
 /// A data directory, a project, and the person's own rule asking before
 /// any command runs.
 struct Lab {
-    dir: tempfile::TempDir,
+    dir: crate::scratch::Scratch,
 }
 
 impl Lab {
     fn new() -> Self {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::scratch::tempdir().unwrap();
         for sub in ["data", "repo", "run", "state", "config/oath/policies"] {
             std::fs::create_dir_all(dir.path().join(sub)).unwrap();
         }
@@ -71,15 +71,18 @@ impl Lab {
             .stderr(Stdio::null())
             .spawn()
             .expect("start the daemon");
+        // Held before it is waited for, so a daemon that never binds is
+        // ended with the failed assertion.
+        let daemon = Daemon { child, socket };
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
-        while !socket.exists() {
+        while !daemon.socket.exists() {
             assert!(
                 std::time::Instant::now() < deadline,
                 "the daemon never bound its socket"
             );
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
-        Daemon { child, socket }
+        daemon
     }
 
     fn repo(&self) -> String {

@@ -50,7 +50,7 @@ use oath_store::{Database, DatabaseConfig, EventQuery, EventStore, EventWriter};
 
 /// A workspace, a store, and a runtime driven by a script.
 struct Harness {
-    dir: tempfile::TempDir,
+    dir: crate::scratch::Scratch,
     db: Arc<Database>,
     writer: Arc<EventWriter>,
     artifacts: Arc<dyn ArtifactStore>,
@@ -64,7 +64,7 @@ impl Harness {
     }
 
     fn configured(script: &str, capabilities: Vec<&str>, limits: TurnLimits) -> Self {
-        let dir = tempfile::tempdir().expect("temp dir");
+        let dir = crate::scratch::tempdir().expect("temp dir");
         let workspace = dir.path().join("workspace");
         std::fs::create_dir(&workspace).unwrap();
         std::fs::create_dir(workspace.join("src")).unwrap();

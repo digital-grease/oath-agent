@@ -59,7 +59,7 @@ async fn serve_card(card: String) -> u16 {
 }
 
 struct Lab {
-    _dir: tempfile::TempDir,
+    _dir: crate::common::Scratch,
     host: ExtensionHost,
 }
 
@@ -82,7 +82,7 @@ impl Lab {
                         "tags": []}]
         });
         let port = serve_card(card.to_string()).await;
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::common::tempdir().unwrap();
         let root = std::fs::canonicalize(dir.path()).unwrap();
         write(
             &root.join("config/integrations/reviewer.toml"),

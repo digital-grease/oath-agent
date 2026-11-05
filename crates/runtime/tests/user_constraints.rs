@@ -38,7 +38,7 @@ use serde_json::{Value, json};
 const TERM: &str = "TERM-7a never push on a Friday";
 
 struct Lab {
-    dir: tempfile::TempDir,
+    dir: crate::scratch::Scratch,
     db: Arc<Database>,
     writer: Arc<EventWriter>,
     artifacts: Arc<dyn ArtifactStore>,
@@ -49,7 +49,7 @@ impl Lab {
     /// A folder with a file to read, where reading asks the person and
     /// writing is refused by a policy rule.
     fn new() -> Self {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::scratch::tempdir().unwrap();
         let workspace = dir.path().join("workspace");
         std::fs::create_dir_all(workspace.join("src")).unwrap();
         std::fs::write(workspace.join("src/lib.rs"), "pub fn add() {}\n").unwrap();

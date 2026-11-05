@@ -128,14 +128,14 @@ fn deployment(endpoint: &str, model: &str, binding: CredentialBindingId) -> Anth
 }
 
 struct Host {
-    dir: tempfile::TempDir,
+    dir: crate::scratch::Scratch,
     db: Arc<Database>,
     writer: Arc<EventWriter>,
     runtime: InProcessSessionRuntime,
 }
 
 fn host(deployment: AnthropicDeployment, resolver: Option<Arc<dyn CredentialResolver>>) -> Host {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::scratch::tempdir().unwrap();
     let workspace = dir.path().join("workspace");
     std::fs::create_dir_all(&workspace).unwrap();
     let db = Arc::new(Database::open(DatabaseConfig::new(dir.path().join("state.db"))).unwrap());

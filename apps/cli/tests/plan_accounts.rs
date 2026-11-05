@@ -10,8 +10,13 @@ use std::sync::Arc;
 
 use oath_runtime::accounts::testing::{Answer, FakeIssuer};
 
+#[path = "scratch.rs"]
+mod scratch;
+
+use scratch::Started;
+
 struct Env {
-    dir: tempfile::TempDir,
+    dir: crate::scratch::Scratch,
     base: String,
     fake: Arc<FakeIssuer>,
     _runtime: tokio::runtime::Runtime,
@@ -22,7 +27,7 @@ impl Env {
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let fake = Arc::new(FakeIssuer::default());
         let base = runtime.block_on(fake.serve());
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::scratch::tempdir().unwrap();
         for sub in ["config/oath", "state", "run", "workspace"] {
             std::fs::create_dir_all(dir.path().join(sub)).unwrap();
         }
@@ -60,21 +65,23 @@ impl Env {
 
     /// Sign `account` in, playing the browser.
     fn login(&self, account: &str) -> String {
-        let mut child = self
-            .command()
-            .args([
-                "model",
-                "login",
-                "--account",
-                account,
-                "--no-browser",
-                "--store",
-                "file",
-            ])
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
+        let mut login = Started::new(
+            self.command()
+                .args([
+                    "model",
+                    "login",
+                    "--account",
+                    account,
+                    "--no-browser",
+                    "--store",
+                    "file",
+                ])
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap(),
+        );
+        let child = login.child();
         let mut stdout = BufReader::new(child.stdout.take().unwrap());
         let mut shown = String::new();
         let url = loop {

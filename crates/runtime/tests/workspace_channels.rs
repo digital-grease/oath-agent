@@ -73,7 +73,7 @@ fn python_data() -> PathBuf {
 }
 
 struct Lab {
-    _dir: tempfile::TempDir,
+    _dir: crate::scratch::Scratch,
     root: PathBuf,
     db: Arc<Database>,
     writer: Arc<EventWriter>,
@@ -89,7 +89,7 @@ impl Lab {
             "these tests run their server with /usr/bin/python3, and fail rather than skip \
              without it"
         );
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::scratch::tempdir().unwrap();
         let root = std::fs::canonicalize(dir.path()).unwrap();
         let workspace = root.join("workspace");
         std::fs::create_dir_all(workspace.join("src")).unwrap();

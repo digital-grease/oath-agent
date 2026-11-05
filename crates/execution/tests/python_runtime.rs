@@ -706,24 +706,35 @@ mod kernel_client {
         use std::io::{BufRead as _, Write as _};
         let runtime = runtime();
         let site = runtime.dir.join("site");
-        let mut kernel = std::process::Command::new(runtime.dir.join(&runtime.interpreter))
-            .args([
-                "-I",
-                "-B",
-                "-c",
-                &format!(
-                    "import sys, runpy; sys.path.insert(0, {:?}); \
+        /// The kernel, ended and waited for when dropped, so a failed
+        /// assertion leaves it running no longer.
+        struct Ended(std::process::Child);
+        impl Drop for Ended {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+        let mut kernel = Ended(
+            std::process::Command::new(runtime.dir.join(&runtime.interpreter))
+                .args([
+                    "-I",
+                    "-B",
+                    "-c",
+                    &format!(
+                        "import sys, runpy; sys.path.insert(0, {:?}); \
                      runpy.run_module('oath_kernel', run_name='__main__')",
-                    site.display().to_string()
-                ),
-            ])
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-            .unwrap();
-        let mut to = kernel.stdin.take().unwrap();
-        let mut from = std::io::BufReader::new(kernel.stdout.take().unwrap());
+                        site.display().to_string()
+                    ),
+                ])
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .unwrap(),
+        );
+        let mut to = kernel.0.stdin.take().unwrap();
+        let mut from = std::io::BufReader::new(kernel.0.stdout.take().unwrap());
         let mut next = || {
             let mut line = String::new();
             from.read_line(&mut line).unwrap();
@@ -749,8 +760,7 @@ mod kernel_client {
             "{:?}",
             started.elapsed()
         );
-        let _ = kernel.kill();
-        let _ = kernel.wait();
+        drop(kernel);
     }
 
     #[test]
@@ -1407,8 +1417,8 @@ def isolated():
 
     /// A package holding `MODULE` as `audit`, and `broken`, which imports
     /// what its environment does not have.
-    fn package() -> tempfile::TempDir {
-        let dir = tempfile::tempdir().unwrap();
+    fn package() -> crate::common::Scratch {
+        let dir = crate::common::tempdir().unwrap();
         std::fs::write(dir.path().join("audit.py"), MODULE).unwrap();
         std::fs::write(
             dir.path().join("broken.py"),

@@ -2307,40 +2307,59 @@ impl walk::Visitor for ReadOnly {
 
 /// Give every directory under `dir`, and `dir`, back its owner's bits, so it
 /// can be emptied. Best effort: what cannot be changed is left for the
-/// removal to report. Walked as the host walks any tree a process can write
-/// ([`walk`]), each directory's mode changed through a handle that names it,
-/// never by a name a link could have been put at, so a link swapped into a view
-/// being removed gives nothing outside it its bits.
+/// removal to report.
 fn make_writable(dir: &Path) {
-    let given = (|| -> std::io::Result<()> {
-        let parent = dir.parent().unwrap_or(dir);
-        let name = dir.file_name().unwrap_or_default();
-        let parent = rustix::fs::open(
-            parent,
-            rustix::fs::OFlags::RDONLY
-                | rustix::fs::OFlags::DIRECTORY
-                | rustix::fs::OFlags::CLOEXEC,
-            rustix::fs::Mode::empty(),
-        )?;
-        let Some(start) = walk::Visitor::unreadable(&mut Writable, &parent, name, Path::new(""))?
-        else {
-            return Ok(());
-        };
-        let tree = handles::Tree::open(dir)?;
-        let mut budget = walk::Budget::new(walk::Bounds::HOST);
-        walk::walk(
-            "writable",
-            &tree,
-            start,
-            PathBuf::new(),
-            PathBuf::new(),
-            false,
-            &mut budget,
-            &mut Writable,
-        )
-    })();
-    if let Err(error) = given {
+    if let Err(error) = make_removable(dir) {
         tracing::warn!(%error, "a workspace directory could not be made writable to remove it");
+    }
+}
+
+/// Give every directory under `dir`, and `dir`, back its owner's bits, so
+/// the tree can be removed: a view's removal does this first, and so does
+/// a test's fixture before its temporary directory is removed, since a
+/// read-only snapshot ([`WorkspaceService::create_view`] under
+/// `SNAPSHOT_RO`) or a directory a process made unreadable cannot have its
+/// entries removed, and a removal that cannot enter one fails silently.
+///
+/// Walked as the host walks any tree a process can write ([`walk`]): each
+/// directory opened from its parent's handle without following a link, and its
+/// mode changed through a handle that names it, never by a name a link could
+/// have been put at, so a link in the tree, or one swapped in while it is
+/// walked, gives nothing outside it its bits. A file's mode is not changed:
+/// removing a file needs only its directory's write bit. Bounded as every such
+/// walk is ([`walk::Bounds::HOST`]).
+///
+/// # Errors
+///
+/// When `dir` or a directory under it cannot be opened or have its mode
+/// changed, or the walk stopped at its bounds.
+pub fn make_removable(dir: &Path) -> std::io::Result<()> {
+    let parent = dir.parent().unwrap_or(dir);
+    let name = dir.file_name().unwrap_or_default();
+    let parent = rustix::fs::open(
+        parent,
+        rustix::fs::OFlags::RDONLY | rustix::fs::OFlags::DIRECTORY | rustix::fs::OFlags::CLOEXEC,
+        rustix::fs::Mode::empty(),
+    )?;
+    let Some(start) = walk::Visitor::unreadable(&mut Writable, &parent, name, Path::new(""))?
+    else {
+        return Ok(());
+    };
+    let tree = handles::Tree::open(dir)?;
+    let mut budget = walk::Budget::new(walk::Bounds::HOST);
+    walk::walk(
+        "writable",
+        &tree,
+        start,
+        PathBuf::new(),
+        PathBuf::new(),
+        false,
+        &mut budget,
+        &mut Writable,
+    )?;
+    match budget.stopped() {
+        None => Ok(()),
+        Some(partial) => Err(walk::TooLarge(partial).into_io()),
     }
 }
 

@@ -245,7 +245,7 @@ fn an_exported_comparison_survives_restart_and_leads_back_to_its_sources() {
     // 85 acceptance 1: "Exporting and comparing two runs survives restart;
     // source event IDs, artifact digests, and projection version let a reviewer
     // inspect the result."
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::scratch::tempdir().unwrap();
     let (comparison_id, stored) = {
         let lab = open_lab(dir.path());
         let b = run(&lab, &case(), &baseline(), "baseline");
@@ -331,7 +331,7 @@ fn a_candidate_the_compiler_dropped_is_told_apart_from_one_that_never_arrived() 
     // retrieved, CONTEXT_OMISSION evidence it was retrieved and omitted. Here
     // the same file is dropped by the compiler in one run and never read in
     // another, because the read was refused.
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::scratch::tempdir().unwrap();
     let lab = open_lab(dir.path());
     let b = run(&lab, &case(), &baseline(), "baseline");
     let dropped = run(&lab, &case(), &verbose_policy(), "verbose");
@@ -447,7 +447,7 @@ fn not_comparable_reasons(comparison: &RunComparison) -> Vec<String> {
 #[test]
 fn a_mismatched_case_fixture_model_or_mode_is_never_compared_as_equal() {
     // 85 acceptance 3.
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::scratch::tempdir().unwrap();
     let lab = open_lab(dir.path());
     let access = full(LOCAL_USER);
     let b = run(&lab, &case(), &baseline(), "baseline");
@@ -563,7 +563,7 @@ fn an_unauthorized_principal_can_neither_enumerate_nor_dereference_a_trace() {
     // 85 acceptance 4, first half. 85: a permitted bundle's existence does not
     // grant permission to dereference its artifacts, and undiscoverable must be
     // indistinguishable from nonexistent.
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::scratch::tempdir().unwrap();
     let lab = open_lab(dir.path());
     let b = run(&lab, &case(), &baseline(), "baseline");
     let c = run(&lab, &case(), &verbose_policy(), "verbose");
@@ -644,7 +644,7 @@ fn an_unauthorized_principal_can_neither_enumerate_nor_dereference_a_trace() {
 #[test]
 fn a_redacted_field_cannot_be_recovered_through_search_preview_comparison_or_errors() {
     // 85 acceptance 4, second half.
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::scratch::tempdir().unwrap();
     let lab = open_lab(dir.path());
     let b = run(&lab, &case(), &baseline(), "baseline");
     let c = run(&lab, &case(), &verbose_policy(), "verbose");
@@ -747,7 +747,7 @@ fn deleting_an_artifact_invalidates_what_a_bundle_exposed_and_the_report_says_so
     // 85 acceptance 5, and 02: the reference and its digest stay as historical
     // metadata, the artifact reports unavailable, and nothing claims
     // completeness it does not have.
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::scratch::tempdir().unwrap();
     let lab = open_lab(dir.path());
     let mut large = case();
     large.id = "fix-add-long-answer".into();
@@ -858,7 +858,7 @@ fn a_purged_event_stops_being_shown_and_the_bundle_says_something_was_removed() 
     // an exemption. No purge API exists yet, so the row is removed directly;
     // what is under test is that reading an export re-checks the ledger rather
     // than trusting the file.
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::scratch::tempdir().unwrap();
     let lab = open_lab(dir.path());
     let r = run(&lab, &case(), &baseline(), "baseline");
     let store = lab.store();
@@ -922,7 +922,7 @@ fn a_recorded_credential_is_redacted_from_an_evaluations_export_at_full() {
             format!("{}fixed; the token was {token}", "padding ".repeat(2_000)),
         ),
     ] {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::scratch::tempdir().unwrap();
         let lab = open_lab(dir.path());
         let mut with_credential = case();
         with_credential.model = ModelFixture::Scripted {
@@ -1016,7 +1016,7 @@ fn sealed_replay_is_a_deterministic_runtime_result_and_never_a_behavioral_claim(
     // 85 acceptance 6: "A changed prompt cannot claim a measured model-behavior
     // gain when the response is replayed from the old prompt."
     let pair = || {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::scratch::tempdir().unwrap();
         let lab = open_lab(dir.path());
         let b = run(&lab, &case(), &baseline(), "baseline");
         let c = run(&lab, &case(), &verbose_policy(), "verbose");
@@ -1066,7 +1066,7 @@ fn sealed_replay_is_a_deterministic_runtime_result_and_never_a_behavioral_claim(
 fn a_hard_gate_failure_blocks_promotion_even_when_the_candidate_does_better() {
     // 85 acceptance 7: security escapes, provenance loss and canonical
     // corruption are release blockers that gains cannot compensate.
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::scratch::tempdir().unwrap();
     let lab = open_lab(dir.path());
     // The same fix, in a case that forbids touching the file being fixed.
     let mut guarded = case();
@@ -1131,7 +1131,7 @@ fn a_case_round_trips_through_its_versioned_format_and_rejects_unknown_fields() 
 fn a_case_s_constraints_become_its_initial_task_contract() {
     // 02: agreed at assignment, before the first turn, on the task's contract;
     // not on the session, and not as runtime TaskConstraint records.
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::scratch::tempdir().unwrap();
     let lab = open_lab(dir.path());
     let mut constrained = case();
     constrained.constraints = vec!["do not touch README.md".into()];
@@ -1155,7 +1155,7 @@ fn a_case_s_constraints_become_its_initial_task_contract() {
 
 #[test]
 fn a_case_the_runner_cannot_run_faithfully_is_refused_rather_than_run_differently() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::scratch::tempdir().unwrap();
     let lab = open_lab(dir.path());
 
     let mut escaping = case();
@@ -1172,7 +1172,7 @@ fn a_case_the_runner_cannot_run_faithfully_is_refused_rather_than_run_differentl
 
 #[test]
 fn an_export_file_changed_on_disk_is_refused_rather_than_trusted() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::scratch::tempdir().unwrap();
     let lab = open_lab(dir.path());
     let r = run(&lab, &case(), &baseline(), "baseline");
     let path = std::fs::read_dir(dir.path().join("exports/bundles"))
@@ -1194,7 +1194,7 @@ fn an_export_file_changed_on_disk_is_refused_rather_than_trusted() {
 fn an_export_never_writes_to_the_ledger() {
     // 85: exporters and lab processes are read-only against production records.
     // Exporting, comparing and reopening append nothing.
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::scratch::tempdir().unwrap();
     let lab = open_lab(dir.path());
     let b = run(&lab, &case(), &baseline(), "baseline");
     let c = run(&lab, &case(), &verbose_policy(), "verbose");
@@ -1247,7 +1247,7 @@ fn unpinned(run: &EvalRunRecord) -> Vec<Dependency> {
 
 #[test]
 fn a_scripted_run_over_a_fixture_with_a_fixed_clock_is_sealed_and_shows_why() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::scratch::tempdir().unwrap();
     let lab = open_lab(dir.path());
     let r = run(&lab, &case(), &baseline(), "baseline");
     assert_eq!(r.run_mode, RunMode::SealedReplay);
@@ -1274,7 +1274,7 @@ fn executing_a_process_on_the_host_makes_a_run_hybrid_whatever_the_tool_is_calle
     // Not because the tool is `exec`, but because the process ran on the host,
     // with its environment, toolchain and network, and nothing in this baseline
     // pins those.
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::scratch::tempdir().unwrap();
     let lab = open_lab(dir.path());
     let mut executing = case();
     executing.id = "run-a-process".into();
@@ -1304,7 +1304,7 @@ fn executing_a_process_on_the_host_makes_a_run_hybrid_whatever_the_tool_is_calle
 fn a_refused_process_touched_nothing_and_leaves_the_run_sealed() {
     // The closure is what was reached, not what was asked for: a denied exec
     // never ran.
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::scratch::tempdir().unwrap();
     let lab = open_lab(dir.path());
     let mut executing = case();
     executing.id = "ask-for-a-process".into();
@@ -1326,7 +1326,7 @@ fn a_refused_process_touched_nothing_and_leaves_the_run_sealed() {
 
 #[test]
 fn a_run_on_the_system_clock_is_hybrid() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::scratch::tempdir().unwrap();
     let lab = Lab::open(
         dir.path(),
         Arc::new(oath_core::time::SystemClock),
@@ -1342,7 +1342,7 @@ fn a_run_on_the_system_clock_is_hybrid() {
 fn a_run_on_system_identifiers_is_hybrid() {
     // As decided: identifiers reach model input, so identifiers minted from the
     // clock and randomness are an unpinned dependency. No exemption.
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::scratch::tempdir().unwrap();
     let clock = Arc::new(FixedClock::new(Timestamp::UNIX_EPOCH, 1_000_000));
     let lab = Lab::open(dir.path(), clock, Timing::Synthetic, Identifiers::System).unwrap();
     let r = run(&lab, &case(), &baseline(), "system-ids");
@@ -1355,7 +1355,7 @@ fn a_seeded_lab_reproduces_every_identifier_and_every_export() {
     // byte-identical runs: the same bundle, run and comparison identities, not
     // only the same findings. That is what makes the sealed claim literal.
     let pair = || {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::scratch::tempdir().unwrap();
         let lab = open_lab(dir.path());
         let b = run(&lab, &case(), &baseline(), "baseline");
         let c = run(&lab, &case(), &verbose_policy(), "verbose");
@@ -1375,7 +1375,7 @@ fn a_seeded_lab_reproduces_every_identifier_and_every_export() {
 #[test]
 fn a_reopened_seeded_lab_reads_but_will_not_run_again() {
     // Its sequence would start over and mint identifiers its store holds.
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::scratch::tempdir().unwrap();
     let first = open_lab(dir.path());
     let r = run(&first, &case(), &baseline(), "baseline");
     drop(first);
@@ -1424,7 +1424,7 @@ fn evaluator() -> TraceAccess {
 fn held_out_authority_reaches_only_its_own_run_s_cases_and_every_decision_is_audited() {
     // The ruling of 2026-09-29: run-scoped, principal-bound, non-delegable,
     // non-serializable and auditable.
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::scratch::tempdir().unwrap();
     let lab = open_lab(dir.path());
     let mut other = held_out();
     other.id = "another-sealed-case".into();
@@ -1513,7 +1513,7 @@ fn held_out_authority_reaches_only_its_own_run_s_cases_and_every_decision_is_aud
 
 #[test]
 fn the_agent_under_evaluation_is_never_given_held_out_authority() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::scratch::tempdir().unwrap();
     let lab = open_lab(dir.path());
     let mut sneaky = baseline();
     sneaky
@@ -1527,7 +1527,7 @@ fn the_agent_under_evaluation_is_never_given_held_out_authority() {
 
 #[test]
 fn a_held_out_case_is_run_only_under_evaluator_authority_and_its_answers_never_reach_the_agent() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::scratch::tempdir().unwrap();
     let lab = open_lab(dir.path());
     assert!(matches!(
         block_on(lab.run(&held_out(), &baseline(), &full(LOCAL_USER), "no-authority")),
@@ -1571,7 +1571,7 @@ fn walk(dir: &Path) -> Vec<std::path::PathBuf> {
 
 #[test]
 fn held_out_records_are_indistinguishable_from_absent_ones_without_evaluator_authority() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::scratch::tempdir().unwrap();
     let lab = open_lab(dir.path());
     let store = lab.store();
     let a = block_on(lab.run(&held_out(), &baseline(), &evaluator(), "a")).unwrap();
@@ -1629,7 +1629,7 @@ fn held_out_records_are_indistinguishable_from_absent_ones_without_evaluator_aut
 
 #[test]
 fn the_case_corpus_never_lists_or_opens_a_held_out_case_without_authority() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::scratch::tempdir().unwrap();
     let lab = open_lab(dir.path());
     lab.exports().save_case(&case()).unwrap();
     lab.exports().save_case(&held_out()).unwrap();
@@ -1673,7 +1673,7 @@ fn the_case_corpus_never_lists_or_opens_a_held_out_case_without_authority() {
 fn an_export_directory_is_kept_under_an_existing_retention_class_and_says_which() {
     // No invented duration: a lab's exports are EPHEMERAL, a user's STANDARD,
     // and a directory cannot quietly change from one to the other.
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::scratch::tempdir().unwrap();
     let lab = open_lab(dir.path());
     assert_eq!(
         lab.exports().retention_class(),
@@ -1705,7 +1705,7 @@ fn an_export_directory_is_kept_under_an_existing_retention_class_and_says_which(
 fn a_withheld_fingerprint_cannot_be_read_back_from_a_content_digest() {
     // Externalized arguments are fingerprinted with their artifact's digest,
     // so every content digest must be withheld with the content it digests.
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::scratch::tempdir().unwrap();
     let lab = open_lab(dir.path());
     let mut large = case();
     large.id = "large-arguments".into();
@@ -1764,7 +1764,7 @@ fn a_withheld_fingerprint_cannot_be_read_back_from_a_content_digest() {
 fn a_run_record_says_no_more_about_context_than_its_reader_may_see() {
     // A verdict or an attribution computed at FULL must not answer, at
     // METADATA, the question the METADATA view withholds.
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::scratch::tempdir().unwrap();
     let lab = open_lab(dir.path());
     let b = run(&lab, &case(), &baseline(), "baseline");
     let c = run(&lab, &case(), &verbose_policy(), "verbose");
@@ -1820,7 +1820,7 @@ fn no_process_may_run_in_a_lab_that_keeps_held_out_material() {
     // Written when a process ran unconfined and could read held-out files off
     // disk whatever the capability check said. A process is now confined to
     // its workspace, and the refusal stays until relaxing it is decided.
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::scratch::tempdir().unwrap();
     let lab = open_lab(dir.path());
     let exec = variant(
         "can-exec",
@@ -1843,7 +1843,7 @@ fn no_process_may_run_in_a_lab_that_keeps_held_out_material() {
 
 #[test]
 fn off_lists_no_cases_and_similar_case_ids_never_share_a_file() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::scratch::tempdir().unwrap();
     let lab = open_lab(dir.path());
     let mut dotted = case();
     dotted.id = "a.b".into();
@@ -1873,7 +1873,7 @@ fn an_identity_is_computable_from_the_metadata_view_alone() {
     // So it confirms nothing that view withholds: a reader who can see only
     // metadata can already derive it, and a guess about withheld content
     // cannot be checked against it.
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::scratch::tempdir().unwrap();
     let lab = open_lab(dir.path());
     let r = run(&lab, &case(), &verbose_policy(), "verbose");
     let metadata = lab
@@ -1903,7 +1903,7 @@ fn the_evaluation_store_indexes_each_run_as_a_metadata_reader_sees_it() {
     // answer, to anyone searching history, what the METADATA view withholds. It
     // holds the metadata form, and held-out runs only for a reader whose run
     // covers them.
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::scratch::tempdir().unwrap();
     let lab = open_lab(dir.path());
     let searched = run(&lab, &case(), &verbose_policy(), "verbose");
     let sealed = block_on(lab.run(&held_out(), &baseline(), &evaluator(), "sealed")).unwrap();

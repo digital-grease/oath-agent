@@ -79,8 +79,8 @@ fn one_turn(dir: &Path) -> String {
     session
 }
 
-fn lab() -> tempfile::TempDir {
-    let dir = tempfile::tempdir().unwrap();
+fn lab() -> crate::scratch::Scratch {
+    let dir = crate::scratch::tempdir().unwrap();
     for sub in ["run", "data", "repo", "state"] {
         std::fs::create_dir_all(dir.path().join(sub)).unwrap();
     }

@@ -47,6 +47,11 @@
 //! again first, whole; [`doctor`] names each linked (`environment_linked_to_cache`), and a host's start removes what
 //! one made again set aside.
 //!
+//! [`make_removable`] re-exports the execution crate's handle walk that gives a tree its owner's bits back before it
+//! is removed, for the command line's test fixtures, which reach that crate only through this one; every test
+//! binary's fixtures make their directories with a helper that runs it, so no read-only view a test leaves outlives
+//! it.
+//!
 //! # Native memory
 //!
 //! [`memory`] is memory's host side: a candidate becomes a proposal, the rules curate it, and what they decide
@@ -427,6 +432,12 @@ pub use oath_execution::egress::forwarder::{
     Forwarder as EgressForwarder, SUBCOMMAND as EGRESS_FORWARDER_SUBCOMMAND,
     run as run_egress_forwarder,
 };
+/// Make a tree the host made read-only, or one a process made unreadable,
+/// removable again, through the host's handle walk, following no link out
+/// of it: what a view's removal does, and what every test binary's
+/// fixtures do before their temporary directories are removed, the command
+/// line's among them, which reaches the execution crate only through this one.
+pub use oath_execution::isolation::make_removable;
 /// The Landlock step's body, which the installed binary's hidden subcommand
 /// runs inside a sandbox before its command.
 pub use oath_execution::sandbox::landlock::{

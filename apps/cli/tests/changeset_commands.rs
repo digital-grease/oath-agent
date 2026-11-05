@@ -23,7 +23,7 @@ fn oath(dir: &Path, arguments: &[&str]) -> Output {
 // rejected, and each command says why.
 #[test]
 fn a_change_set_not_the_sessions_is_not_shown_published_or_rejected() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::scratch::tempdir().unwrap();
     for sub in ["run", "data", "repo"] {
         std::fs::create_dir_all(dir.path().join(sub)).unwrap();
     }

@@ -58,7 +58,7 @@ for line in sys.stdin:
 const TOOL: &str = "mcp.hello.hello";
 
 struct Lab {
-    _dir: tempfile::TempDir,
+    _dir: crate::scratch::Scratch,
     project: PathBuf,
     db: Arc<Database>,
     writer: Arc<EventWriter>,
@@ -74,7 +74,7 @@ impl Lab {
             std::path::Path::new("/usr/bin/python3").exists(),
             "these tests run their server with /usr/bin/python3"
         );
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::scratch::tempdir().unwrap();
         let project = std::fs::canonicalize(dir.path()).unwrap().join("project");
         std::fs::create_dir_all(project.join("srv/lib")).unwrap();
         std::fs::create_dir_all(project.join(".oath/integrations")).unwrap();

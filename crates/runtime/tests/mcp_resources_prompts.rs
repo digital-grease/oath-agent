@@ -243,7 +243,7 @@ pub(crate) async fn server(script: Script) -> (u16, Seen) {
 }
 
 pub(crate) struct Lab {
-    pub(crate) dir: tempfile::TempDir,
+    pub(crate) dir: crate::scratch::Scratch,
     pub(crate) db: Arc<Database>,
     pub(crate) writer: Arc<EventWriter>,
     pub(crate) artifacts: Arc<dyn ArtifactStore>,
@@ -254,7 +254,7 @@ impl Lab {
     /// A lab whose one integration, `tracker`, is the server on `port`, its
     /// configuration ending with `extra`.
     pub(crate) fn new(port: u16, extra: &str) -> Self {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::scratch::tempdir().unwrap();
         std::fs::create_dir_all(dir.path().join("workspace")).unwrap();
         let config = dir.path().join("config");
         std::fs::create_dir_all(config.join("integrations")).unwrap();

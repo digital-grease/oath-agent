@@ -35,6 +35,11 @@ use oath_store::repository::{
 use oath_store::{Database, DatabaseConfig, EventQuery, EventStore as _, SqliteEventStore};
 use serde_json::{Value, json};
 
+#[path = "scratch.rs"]
+mod scratch;
+
+use scratch::Started;
+
 /// What a turn's command grants when it names nothing, which `--allow`
 /// replaces.
 const DEFAULT_GRANTS: &[&str] = &[
@@ -84,7 +89,7 @@ thread_local! {
 
 /// A data directory, a project, and the processes run over them in order.
 struct Lab {
-    dir: tempfile::TempDir,
+    dir: crate::scratch::Scratch,
     processes: Cell<u64>,
     scripts: Cell<u64>,
     /// Capabilities a turn's command grants beside the defaults.
@@ -95,7 +100,7 @@ struct Lab {
 
 impl Lab {
     fn new() -> Self {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::scratch::tempdir().unwrap();
         for sub in ["repo/src", "config/oath", "run"] {
             std::fs::create_dir_all(dir.path().join(sub)).unwrap();
         }
@@ -1287,8 +1292,8 @@ impl Signing {
         let _starting = HOSTS_STARTING
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut child = lab
-            .command(
+        let mut login = Started::new(
+            lab.command(
                 &[
                     "extension",
                     "login",
@@ -1302,7 +1307,9 @@ impl Signing {
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
             .spawn()
-            .unwrap();
+            .unwrap(),
+        );
+        let child = login.child();
         let mut stdout = std::io::BufReader::new(child.stdout.take().unwrap());
         let mut shown = String::new();
         let url = loop {
@@ -4746,7 +4753,7 @@ fn a_crashed_host_leaves_no_core_and_nothing_for_coredumpctl() {
     use std::os::unix::process::ExitStatusExt as _;
     let lab = Lab::new();
     let session = lab.session();
-    let ran_in = tempfile::tempdir().unwrap();
+    let ran_in = crate::scratch::tempdir().unwrap();
     let arguments = lab.turn_arguments("prompt", session, &[touch_sent(), answer("done")]);
     let arguments: Vec<&str> = arguments.iter().map(String::as_str).collect();
     let child = lab
@@ -5536,25 +5543,27 @@ fn a_pause_that_reaches_a_running_turn_survives_its_host_killed_before_the_wait(
         lab.daemon_at(&[waits_for_go, answer("never asked")], Some("turn.paused"));
     // The prompt is answered once its turn stops, which is the daemon's
     // abort here: it runs beside the test, which pauses the session meanwhile.
-    let mut prompting = Command::new(env!("CARGO_BIN_EXE_oath"))
-        .arg("--data-dir")
-        .arg(lab.data())
-        .env("XDG_CONFIG_HOME", lab.dir.path().join("config"))
-        .env("XDG_RUNTIME_DIR", lab.dir.path().join("run"))
-        .env("XDG_STATE_HOME", lab.dir.path().join("state"))
-        .env_remove("OATH_FAILPOINT")
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .args([
-            "--daemon",
-            "session",
-            "prompt",
-            &session.to_string(),
-            "go on",
-        ])
-        .spawn()
-        .unwrap();
+    let mut prompting = Started::new(
+        Command::new(env!("CARGO_BIN_EXE_oath"))
+            .arg("--data-dir")
+            .arg(lab.data())
+            .env("XDG_CONFIG_HOME", lab.dir.path().join("config"))
+            .env("XDG_RUNTIME_DIR", lab.dir.path().join("run"))
+            .env("XDG_STATE_HOME", lab.dir.path().join("state"))
+            .env_remove("OATH_FAILPOINT")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .args([
+                "--daemon",
+                "session",
+                "prompt",
+                &session.to_string(),
+                "go on",
+            ])
+            .spawn()
+            .unwrap(),
+    );
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
     while !lab
         .operations("exec")
@@ -5574,7 +5583,7 @@ fn a_pause_that_reaches_a_running_turn_survives_its_host_killed_before_the_wait(
     std::fs::write(lab.repo().join("go"), "").unwrap();
     daemon.ended_at("turn.paused", &said);
     drop(daemon);
-    let prompted = prompting.wait().unwrap();
+    let prompted = prompting.child().wait().unwrap();
     assert!(
         !prompted.success(),
         "its host was killed before it answered"
@@ -5654,25 +5663,27 @@ fn a_kernel_restart_killed_between_its_interrupt_and_the_kernels_end_is_settled_
     );
     // The prompt is answered once its turn stops, which is the daemon's
     // abort here: it runs beside the test, which restarts the kernel.
-    let mut prompting = Command::new(env!("CARGO_BIN_EXE_oath"))
-        .arg("--data-dir")
-        .arg(lab.data())
-        .env("XDG_CONFIG_HOME", lab.dir.path().join("config"))
-        .env("XDG_RUNTIME_DIR", lab.dir.path().join("run"))
-        .env("XDG_STATE_HOME", lab.dir.path().join("state"))
-        .env_remove("OATH_FAILPOINT")
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .args([
-            "--daemon",
-            "session",
-            "prompt",
-            &session.to_string(),
-            "go on",
-        ])
-        .spawn()
-        .unwrap();
+    let mut prompting = Started::new(
+        Command::new(env!("CARGO_BIN_EXE_oath"))
+            .arg("--data-dir")
+            .arg(lab.data())
+            .env("XDG_CONFIG_HOME", lab.dir.path().join("config"))
+            .env("XDG_RUNTIME_DIR", lab.dir.path().join("run"))
+            .env("XDG_STATE_HOME", lab.dir.path().join("state"))
+            .env_remove("OATH_FAILPOINT")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .args([
+                "--daemon",
+                "session",
+                "prompt",
+                &session.to_string(),
+                "go on",
+            ])
+            .spawn()
+            .unwrap(),
+    );
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
     while !lab.repo().join("started").exists() {
         assert!(
@@ -5692,7 +5703,7 @@ fn a_kernel_restart_killed_between_its_interrupt_and_the_kernels_end_is_settled_
     );
     daemon.ended_at("kernel.restart_interrupted", &said);
     drop(daemon);
-    assert!(!prompting.wait().unwrap().success());
+    assert!(!prompting.child().wait().unwrap().success());
 
     let saves = |lab: &Lab| {
         lab.events()

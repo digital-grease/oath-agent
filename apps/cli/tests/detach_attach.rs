@@ -69,7 +69,7 @@ async fn until(capture: &Capture, needle: &str) {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn closing_the_shell_leaves_the_session_running_and_reopening_it_catches_up() {
-    let dir = tempfile::tempdir().expect("temp dir");
+    let dir = crate::scratch::tempdir().expect("temp dir");
     let data_dir = dir.path().join("data");
     let workspace = dir.path().join("workspace");
     std::fs::create_dir_all(&data_dir).unwrap();
@@ -260,7 +260,7 @@ async fn a_shell_that_missed_frames_holds_its_position_before_the_gap() {
     // let the host replay, and that only works if the last cursor is still
     // *before* the hole. Advancing past it makes the loss permanent: the host
     // finds the newer position satisfiable and replays only after it.
-    let dir = tempfile::tempdir().expect("temp dir");
+    let dir = crate::scratch::tempdir().expect("temp dir");
     let data_dir = dir.path().join("data");
     let workspace = dir.path().join("workspace");
     std::fs::create_dir_all(&data_dir).unwrap();

@@ -175,7 +175,7 @@ fn a_corpus_runs_sealed_and_live_in_balanced_pairs_and_survives_a_restart() {
         named(&cases, "coding/fix-add"),
         named(&cases, "answers/explain-then-follow-up"),
     ];
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::scratch::tempdir().unwrap();
     let experiments = Experiments::new(exports(dir.path()), Timing::Synthetic);
     let manifest = experiments
         .plan(&plan(whole(), smaller_budget("smaller"), &search, &[], 2))
@@ -202,7 +202,7 @@ fn a_corpus_runs_sealed_and_live_in_balanced_pairs_and_survives_a_restart() {
     }
 
     // Live: the person's deployment in place of the case's script.
-    let config = tempfile::tempdir().unwrap();
+    let config = crate::scratch::tempdir().unwrap();
     let live_case = EvalCase {
         id: "live/answer".into(),
         prompt: "say answer".into(),
@@ -255,7 +255,7 @@ fn a_corpus_runs_sealed_and_live_in_balanced_pairs_and_survives_a_restart() {
 #[test]
 fn every_metric_family_is_computed_from_evidence_or_unknown() {
     let cases = corpus();
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::scratch::tempdir().unwrap();
     let lab = Lab::open(
         dir.path(),
         clock(),
@@ -318,7 +318,7 @@ fn every_metric_family_is_computed_from_evidence_or_unknown() {
 fn every_subsystem_switches_off_and_a_failed_hard_gate_blocks_promotion() {
     let cases = corpus();
     let search = vec![named(&cases, "coding/fix-add")];
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::scratch::tempdir().unwrap();
     let experiments = Experiments::new(exports(dir.path()), Timing::Synthetic);
     for subsystem in Subsystem::ALL {
         let candidate = whole().without(subsystem, format!("without-{subsystem:?}"));
@@ -422,7 +422,7 @@ fn recurring_failures_in_the_persons_sessions_become_drafts_they_review() {
     let mut turns: Vec<serde_json::Value> = (0..6).map(|_| read.clone()).collect();
     turns.push(serde_json::json!({ "kind": "RESPOND", "items": [
         { "kind": "ASSISTANT_TEXT", "text": "it adds" } ] }));
-    let person = tempfile::tempdir().unwrap();
+    let person = crate::scratch::tempdir().unwrap();
     let sessions = Lab::open(
         person.path(),
         clock(),
@@ -445,7 +445,7 @@ fn recurring_failures_in_the_persons_sessions_become_drafts_they_review() {
         block_on(sessions.run(&case, &whole(), &full(), &format!("session-{n}"))).unwrap();
     }
     let production = Arc::new(ReadOnlyStore::open_lab(person.path()).unwrap());
-    let eval = tempfile::tempdir().unwrap();
+    let eval = crate::scratch::tempdir().unwrap();
     let exports = exports(eval.path());
     let pass = mining::mine(&production, &exports, clock().as_ref()).unwrap();
     assert!(pass.added >= 3);
@@ -488,8 +488,8 @@ fn experiments_are_searchable_proposals_pass_the_same_gates_and_a_profile_is_ado
         .filter(|c| c.set == CaseSet::HeldOut)
         .cloned()
         .collect();
-    let dir = tempfile::tempdir().unwrap();
-    let config = tempfile::tempdir().unwrap();
+    let dir = crate::scratch::tempdir().unwrap();
+    let config = crate::scratch::tempdir().unwrap();
     let experiments = Experiments::new(exports(dir.path()), Timing::Synthetic);
     let shown = Shown {
         runs: BTreeSet::from(["eval-run_seen".to_owned()]),

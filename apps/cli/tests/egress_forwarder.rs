@@ -18,7 +18,7 @@ const BWRAP: &str = "/usr/bin/bwrap";
 // place, and nothing else was needed from the host.
 #[test]
 fn the_installed_binarys_forwarder_relays_the_proxy_port_to_the_gateways_socket() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::scratch::tempdir().unwrap();
     let socket = dir.path().join("egress.sock");
     let listener = UnixListener::bind(&socket).unwrap();
     let gateway = std::thread::spawn(move || {

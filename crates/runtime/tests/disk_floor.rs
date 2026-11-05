@@ -43,7 +43,7 @@ impl FreeSpace for Disk {
 const FLOOR: u64 = oath_store::paths::DISK_FLOOR_BYTES;
 
 struct Lab {
-    _dir: tempfile::TempDir,
+    _dir: crate::scratch::Scratch,
     writer: Arc<EventWriter>,
     runtime: InProcessSessionRuntime,
     disk: Arc<Disk>,
@@ -51,7 +51,7 @@ struct Lab {
 
 impl Lab {
     fn new(script: &str, disk: Disk) -> Self {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::scratch::tempdir().unwrap();
         let workspace = dir.path().join("workspace");
         std::fs::create_dir_all(workspace.join("src")).unwrap();
         std::fs::write(workspace.join("src/lib.rs"), "pub fn add() {}\n").unwrap();
@@ -200,7 +200,7 @@ fn a_free_space_that_cannot_be_read_refuses_a_new_turn() {
 fn the_hosts_floor_is_a_gibibyte_of_the_machines_own_free_space() {
     let floor = DiskFloor::host();
     assert_eq!(floor.bytes, 1 << 30);
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::scratch::tempdir().unwrap();
     assert!(floor.free.available(dir.path()).unwrap() > 0);
     assert_eq!(
         RuntimeConfig::new(

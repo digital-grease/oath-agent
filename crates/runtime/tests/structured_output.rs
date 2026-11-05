@@ -38,7 +38,7 @@ use oath_store::repository::inference;
 use oath_store::{Database, DatabaseConfig, EventQuery, EventStore, EventWriter, StateMutation};
 
 struct Harness {
-    _dir: tempfile::TempDir,
+    _dir: crate::scratch::Scratch,
     db: Arc<Database>,
     writer: Arc<EventWriter>,
     artifacts: Arc<dyn ArtifactStore>,
@@ -49,7 +49,7 @@ impl Harness {
     /// A runtime over `turns`, on a deployment that can or cannot constrain
     /// its output natively.
     fn new(turns: &[serde_json::Value], native: bool) -> Self {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::scratch::tempdir().unwrap();
         let workspace = dir.path().join("workspace");
         std::fs::create_dir_all(workspace.join("src")).unwrap();
         std::fs::write(workspace.join("src/lib.rs"), "pub fn one() -> u8 { 1 }\n").unwrap();

@@ -68,7 +68,7 @@ fn python_data() -> PathBuf {
 }
 
 struct Lab {
-    dir: tempfile::TempDir,
+    dir: crate::scratch::Scratch,
     db: Arc<Database>,
     writer: Arc<EventWriter>,
     cas: Arc<LocalCasArtifactStore>,
@@ -80,7 +80,7 @@ impl Lab {
     /// A store with a folder holding one source file, and the integration
     /// `tracker` configured as the server on `port`.
     fn new(port: u16) -> Self {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::scratch::tempdir().unwrap();
         std::fs::create_dir_all(dir.path().join("workspace/src")).unwrap();
         std::fs::write(
             dir.path().join("workspace/src/lib.rs"),

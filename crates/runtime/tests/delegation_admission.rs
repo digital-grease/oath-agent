@@ -23,7 +23,7 @@ use oath_store::repository::{agent, budget, grant, session, task, workspace};
 use oath_store::{Database, DatabaseConfig, EventQuery, EventStore, EventWriter};
 
 struct Lab {
-    dir: tempfile::TempDir,
+    dir: crate::scratch::Scratch,
     db: Arc<Database>,
     writer: Arc<EventWriter>,
     artifacts: Arc<dyn ArtifactStore>,
@@ -53,7 +53,7 @@ fn delegate(arguments: serde_json::Value) -> serde_json::Value {
 
 impl Lab {
     fn new() -> Self {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::scratch::tempdir().unwrap();
         std::fs::create_dir_all(dir.path().join("workspace/src")).unwrap();
         std::fs::write(dir.path().join("workspace/src/lib.rs"), "pub fn add() {}\n").unwrap();
         let db =

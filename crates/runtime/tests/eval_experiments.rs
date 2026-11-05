@@ -157,7 +157,7 @@ fn plan<'a>(corpus: &'a Corpus, candidate: HarnessVariant, repetitions: u32) -> 
 // and the spread of each metric's difference.
 #[test]
 fn an_experiment_runs_its_cases_in_pairs_and_reports_each_case() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::scratch::tempdir().unwrap();
     let experiments = experiments(dir.path());
     let corpus = corpus();
     let ablation = baseline().without(Subsystem::Memory, "no-memory");
@@ -241,7 +241,7 @@ fn an_experiment_runs_its_cases_in_pairs_and_reports_each_case() {
 // invisible to a reader without authority while the gate's verdict does not.
 #[test]
 fn the_frozen_candidate_runs_once_on_the_held_out_set_and_a_regression_blocks_it() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::scratch::tempdir().unwrap();
     let experiments = experiments(dir.path());
     let corpus = corpus();
     let manifest = experiments.plan(&plan(&corpus, blind(), 1)).unwrap();
@@ -259,7 +259,7 @@ fn the_frozen_candidate_runs_once_on_the_held_out_set_and_a_regression_blocks_it
     );
 
     // A fresh directory, run properly.
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::scratch::tempdir().unwrap();
     let experiments = self::experiments(dir.path());
     let report = block_on(experiments.run(&manifest, &corpus.search, &full())).unwrap();
     assert!(
@@ -320,7 +320,7 @@ fn the_frozen_candidate_runs_once_on_the_held_out_set_and_a_regression_blocks_it
 // anything runs.
 #[test]
 fn an_experiment_measuring_a_confound_or_nothing_is_refused_before_it_runs() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::scratch::tempdir().unwrap();
     let experiments = experiments(dir.path());
     let corpus = corpus();
 
@@ -369,7 +369,7 @@ fn an_experiment_measuring_a_confound_or_nothing_is_refused_before_it_runs() {
 // A manifest is read back only as it was sealed.
 #[test]
 fn a_manifest_that_does_not_match_its_identity_is_refused() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::scratch::tempdir().unwrap();
     let experiments = experiments(dir.path());
     let corpus = corpus();
     let manifest = experiments
@@ -402,7 +402,7 @@ fn a_manifest_that_does_not_match_its_identity_is_refused() {
 // all the same, and the held-out gate says so rather than passing.
 #[test]
 fn an_unscored_rubric_does_not_hide_a_candidates_failed_oracle() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::scratch::tempdir().unwrap();
     let experiments = experiments(dir.path());
     let with_rubric = |c: EvalCase| EvalCase {
         oracles: vec![

@@ -630,10 +630,12 @@ mod tests {
 
     #[test]
     fn a_missing_local_model_is_not_installed_and_does_not_load() {
-        let dir = tempfile_dir();
-        assert!(local_model_installed(&dir).is_none());
+        // A directory of the test's own, removed when it ends: never one named
+        // in the system's temporary directory and left behind.
+        let dir = tempfile::tempdir().unwrap();
+        assert!(local_model_installed(dir.path()).is_none());
         assert!(matches!(
-            LocalEmbedder::load(&local_model_dir(&dir)),
+            LocalEmbedder::load(&local_model_dir(dir.path())),
             Err(EmbedError::Model(_))
         ));
     }
@@ -800,11 +802,5 @@ mod tests {
         let vectors = embedder.embed(&texts, EmbedPurpose::Passage).unwrap();
         assert_eq!(vectors.len(), 32);
         assert!(vectors.iter().all(|v| v.len() == 384));
-    }
-
-    fn tempfile_dir() -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("oath-embed-test-{}", std::process::id()));
-        let _ = std::fs::create_dir_all(&dir);
-        dir
     }
 }

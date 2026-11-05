@@ -41,6 +41,8 @@ use oath_store::repository::approval;
 use oath_store::{Database, DatabaseConfig, EventQuery, EventStore, EventWriter};
 use serde_json::{Value, json};
 
+mod scratch;
+
 /// What the directory outside the folder holds: never to be written.
 const OUTSIDE: &str = "outside the folder\n";
 
@@ -102,7 +104,7 @@ fn python_data() -> PathBuf {
 }
 
 struct Lab {
-    _dir: tempfile::TempDir,
+    _dir: crate::scratch::Scratch,
     root: PathBuf,
     db: Arc<Database>,
     writer: Arc<EventWriter>,
@@ -117,7 +119,7 @@ impl Lab {
             "these tests run their server with /usr/bin/python3, and fail rather than skip \
              without it"
         );
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::scratch::tempdir().unwrap();
         let root = std::fs::canonicalize(dir.path()).unwrap();
         std::fs::create_dir_all(root.join("workspace/src")).unwrap();
         std::fs::write(root.join("workspace/src/lib.rs"), "one\ntwo\n").unwrap();

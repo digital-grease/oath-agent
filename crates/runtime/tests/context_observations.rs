@@ -21,7 +21,7 @@ use oath_store::repository::{inference, session as session_repo};
 use oath_store::{Database, DatabaseConfig, EventQuery, EventStore, EventWriter};
 
 struct Harness {
-    dir: tempfile::TempDir,
+    dir: crate::scratch::Scratch,
     db: Arc<Database>,
     writer: Arc<EventWriter>,
     runtime: InProcessSessionRuntime,
@@ -29,7 +29,7 @@ struct Harness {
 
 impl Harness {
     fn with(turns: &[serde_json::Value]) -> Self {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::scratch::tempdir().unwrap();
         let workspace = dir.path().join("workspace");
         std::fs::create_dir_all(workspace.join("src")).unwrap();
         std::fs::write(

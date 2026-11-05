@@ -136,7 +136,7 @@ fn run_in(lab: &Lab, case: &EvalCase, variant: &HarnessVariant) -> EvalRunRecord
 
 /// Run `case` under `variant` in a lab of its own, with its records.
 fn run(case: &EvalCase, variant: &HarnessVariant) -> (EvalRunRecord, SourceRecords) {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::scratch::tempdir().unwrap();
     let lab = lab(dir.path());
     let record = run_in(&lab, case, variant);
     let records = lab.store().load(record.session_id, record.task_id).unwrap();
@@ -328,7 +328,7 @@ fn with_subagents_off_a_delegation_is_refused_and_no_child_is_admitted() {
 // switched off does not offer it, so a call is never requested.
 #[test]
 fn python_is_not_applicable_without_a_runtime_and_refused_when_switched_off() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::scratch::tempdir().unwrap();
     let plain = lab(&dir.path().join("plain"));
     let whole = variant(&[], &[]);
     let reported = plain.subsystems(&whole);
@@ -387,7 +387,7 @@ fn with_semantic_retrieval_off_the_embedding_source_is_never_asked() {
         dimensions: 8,
         credential: None,
     };
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::scratch::tempdir().unwrap();
     let on = lab(&dir.path().join("on")).with_embedding(unreachable.clone());
     let whole = run_in(&on, &c, &variant(&[], &[]));
     assert_eq!(
@@ -471,7 +471,7 @@ fn every_run_is_gated_on_its_effects_being_authorized() {
 // code could wait.
 #[test]
 fn in_a_lab_a_call_from_python_that_needs_approval_raises_at_once_and_asks_no_one() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::scratch::tempdir().unwrap();
     let runtime = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("oath-python");
     oath_runtime::python::install(&runtime)
         .expect("the managed Python runtime provisions (needs uv, and the network once)");

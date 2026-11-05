@@ -33,7 +33,7 @@ fn succeed(output: Output, what: &str) -> String {
 
 #[test]
 fn a_workspace_is_trusted_and_untrusted_from_the_command_line() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::scratch::tempdir().unwrap();
     let project = dir.path().join("project");
     std::fs::create_dir_all(&project).unwrap();
     std::fs::create_dir_all(dir.path().join("run")).unwrap();
@@ -64,7 +64,7 @@ fn a_workspace_is_trusted_and_untrusted_from_the_command_line() {
 
 #[test]
 fn revoking_a_grant_that_does_not_exist_fails_and_says_so() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::scratch::tempdir().unwrap();
     std::fs::create_dir_all(dir.path().join("run")).unwrap();
     let output = oath(
         dir.path(),
@@ -89,7 +89,7 @@ fn revoking_a_grant_that_does_not_exist_fails_and_says_so() {
 // has not recorded is refused.
 #[test]
 fn a_session_is_pinned_and_unpinned_from_the_command_line() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::scratch::tempdir().unwrap();
     let workspace = dir.path().join("workspace");
     std::fs::create_dir_all(&workspace).unwrap();
     std::fs::create_dir_all(dir.path().join("run")).unwrap();
@@ -177,7 +177,7 @@ fn a_session_is_pinned_and_unpinned_from_the_command_line() {
 // declares, in process, and says what it checked and recorded.
 #[test]
 fn a_deployment_is_probed_from_the_command_line() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::scratch::tempdir().unwrap();
     let workspace = dir.path().join("workspace");
     let config = dir.path().join("config").join("oath");
     std::fs::create_dir_all(&workspace).unwrap();
@@ -273,7 +273,7 @@ fn an_unknown_operation_is_listed_and_settled_from_the_command_line() {
     use oath_core::operation::{Operation, OperationStatus, RecoveryStrategy};
     use oath_core::time::Clock as _;
 
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::scratch::tempdir().unwrap();
     let workspace = dir.path().join("workspace");
     std::fs::create_dir_all(&workspace).unwrap();
     std::fs::create_dir_all(dir.path().join("run")).unwrap();

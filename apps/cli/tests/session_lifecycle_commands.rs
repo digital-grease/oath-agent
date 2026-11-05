@@ -50,7 +50,7 @@ fn fail(output: Output, what: &str) -> String {
 // shows, and unarchives to what it was.
 #[test]
 fn a_session_is_paused_resumed_archived_and_unarchived_from_the_command_line() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::scratch::tempdir().unwrap();
     for sub in ["run", "data", "repo", "state"] {
         std::fs::create_dir_all(dir.path().join(sub)).unwrap();
     }
@@ -157,7 +157,7 @@ fn a_session_is_paused_resumed_archived_and_unarchived_from_the_command_line() {
 // and lets the same turn go on, with the answer as the call's result.
 #[test]
 fn a_question_is_shown_and_answered_from_the_command_line() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::scratch::tempdir().unwrap();
     for sub in ["run", "data", "repo", "state"] {
         std::fs::create_dir_all(dir.path().join(sub)).unwrap();
     }
@@ -300,7 +300,7 @@ fn a_question_is_shown_and_answered_from_the_command_line() {
 // is untouched.
 #[test]
 fn a_session_is_forked_and_shown_with_its_parent_from_the_command_line() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::scratch::tempdir().unwrap();
     for sub in ["run", "data", "repo", "state"] {
         std::fs::create_dir_all(dir.path().join(sub)).unwrap();
     }

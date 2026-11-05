@@ -29,7 +29,7 @@ fn succeed(output: Output, what: &str) -> String {
 // theirs to cancel apart from its session.
 #[test]
 fn an_agent_is_shown_and_the_root_is_not_cancelled_apart_from_its_session() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::scratch::tempdir().unwrap();
     for sub in ["run", "data", "repo"] {
         std::fs::create_dir_all(dir.path().join(sub)).unwrap();
     }
@@ -83,7 +83,7 @@ fn an_agent_is_shown_and_the_root_is_not_cancelled_apart_from_its_session() {
 // lost.
 #[test]
 fn an_embedded_host_is_refused_while_another_works_in_the_data_directory() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::scratch::tempdir().unwrap();
     for sub in ["run", "data", "repo"] {
         std::fs::create_dir_all(dir.path().join(sub)).unwrap();
     }

@@ -136,7 +136,7 @@ fn answering(texts: &[&str]) -> String {
 #[test]
 fn the_command_line_invokes_a_prompt_as_the_person() {
     let (port, seen) = tracker();
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::scratch::tempdir().unwrap();
     for sub in ["config/oath", "state", "run", "workspace", "data"] {
         std::fs::create_dir_all(dir.path().join(sub)).unwrap();
     }
@@ -225,7 +225,7 @@ impl oath_tui::Renderer for Capture {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_shell_invokes_a_prompt_and_lists_what_is_offered() {
     let (port, seen) = tracker();
-    let user = tempfile::tempdir().unwrap();
+    let user = crate::scratch::tempdir().unwrap();
     configured(user.path(), port);
     let host = Host::start_with_extensions(&answering(&["triaged"]), user.path().into()).await;
     let folder = host.folder("shell", false).await;
@@ -298,7 +298,7 @@ async fn the_shell_invokes_a_prompt_and_lists_what_is_offered() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_editor_is_offered_each_prompt_as_a_command_and_runs_it_as_the_person() {
     let (port, seen) = tracker();
-    let user = tempfile::tempdir().unwrap();
+    let user = crate::scratch::tempdir().unwrap();
     configured(user.path(), port);
     let host =
         Host::start_with_extensions(&answering(&["triaged", "again"]), user.path().into()).await;

@@ -220,7 +220,7 @@ async fn a_call_needing_a_sign_in_or_more_consent_waits_and_a_clients_sign_in_se
 /// `OAUTH` binding: `vault`, marked private, whose tool reads, and
 /// `tracker`, unmarked, whose tool writes.
 struct Private {
-    _dir: tempfile::TempDir,
+    _dir: crate::common::Scratch,
     config: std::path::PathBuf,
     vault: Arc<FakeMcpAuth>,
     tracker: Arc<FakeMcpAuth>,
@@ -229,7 +229,7 @@ struct Private {
 
 impl Private {
     async fn new() -> Self {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::common::tempdir().unwrap();
         let config = dir.path().join("config");
         std::fs::create_dir_all(config.join("integrations")).unwrap();
         let vault = Arc::new(FakeMcpAuth::default());

@@ -17,7 +17,7 @@ use oath_store::artifact::{ArtifactStore, LocalCasArtifactStore};
 use oath_store::{Database, DatabaseConfig, EventQuery, EventStore, EventWriter};
 
 struct Lab {
-    dir: tempfile::TempDir,
+    dir: crate::scratch::Scratch,
     db: Arc<Database>,
     writer: Arc<EventWriter>,
     artifacts: Arc<dyn ArtifactStore>,
@@ -28,7 +28,7 @@ const SKILL: &str = "---\nname: release-review\ndescription: Review a release fo
 
 impl Lab {
     fn new() -> Self {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::scratch::tempdir().unwrap();
         std::fs::create_dir_all(dir.path().join("workspace")).unwrap();
         let skill = dir.path().join("config/skills/release-review");
         std::fs::create_dir_all(skill.join("references")).unwrap();

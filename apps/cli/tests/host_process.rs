@@ -11,18 +11,20 @@
 
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
+
+use crate::scratch::Started;
 
 /// A data directory, the person's configuration, state and runtime
 /// directories, and a project, all of the test's own.
 struct Lab {
-    dir: tempfile::TempDir,
+    dir: crate::scratch::Scratch,
 }
 
 impl Lab {
     fn new() -> Self {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::scratch::tempdir().unwrap();
         for sub in ["repo", "config", "state", "run"] {
             std::fs::create_dir_all(dir.path().join(sub)).unwrap();
         }
@@ -152,33 +154,6 @@ fn sleeping(mark: &str) -> Vec<u32> {
         .collect()
 }
 
-/// A process the test started, ended with `SIGTERM` and waited for when
-/// dropped, so a failed assertion leaves no daemon or host running after it.
-struct Started(Option<Child>);
-
-impl Started {
-    fn id(&self) -> u32 {
-        self.0.as_ref().map_or(0, Child::id)
-    }
-
-    /// The process, no longer ended on drop: the test waits for it itself.
-    fn into_child(mut self) -> Child {
-        self.0.take().unwrap()
-    }
-}
-
-impl Drop for Started {
-    fn drop(&mut self) {
-        if let Some(mut child) = self.0.take() {
-            let _ = rustix::process::kill_process(
-                rustix::process::Pid::from_child(&child),
-                rustix::process::Signal::TERM,
-            );
-            let _ = child.wait();
-        }
-    }
-}
-
 // A daemon, and a command that runs a turn as its own host, each hold a core
 // bound of 0, soft and hard, set before anything else, and are non-dumpable, so
 // no other process of the user reads their descriptors or their environment;
@@ -197,7 +172,7 @@ fn a_daemon_and_an_in_process_host_hold_no_core_bound_and_are_not_dumpable() {
     let socket = lab.path("daemon.sock");
     let repo = lab.path("repo").display().to_string();
     let script = lab.script(&["true"]);
-    let daemon = Started(Some(
+    let daemon = Started::new(
         lab.command(&[
             "--socket",
             socket.to_str().unwrap(),
@@ -212,7 +187,7 @@ fn a_daemon_and_an_in_process_host_hold_no_core_bound_and_are_not_dumpable() {
         .stderr(Stdio::null())
         .spawn()
         .unwrap(),
-    ));
+    );
     let pid = daemon.id();
     assert!(within(|| socket.exists()), "the daemon serves");
     for root in ["data", "state/oath", "run/oath"] {
@@ -225,7 +200,7 @@ fn a_daemon_and_an_in_process_host_hold_no_core_bound_and_are_not_dumpable() {
     let session = lab.session();
     let mark = format!("{}.61", 4000 + std::process::id() % 1000);
     let script = lab.script(&["/bin/sh", "-c", &format!("exec sleep {mark}")]);
-    let host = Started(Some(
+    let host = Started::new(
         lab.command(&[
             "session",
             "prompt",
@@ -240,7 +215,7 @@ fn a_daemon_and_an_in_process_host_hold_no_core_bound_and_are_not_dumpable() {
         .stderr(Stdio::piped())
         .spawn()
         .unwrap(),
-    ));
+    );
     let pid = host.id();
     assert!(
         within(|| sleeping(&mark).len() == 1),

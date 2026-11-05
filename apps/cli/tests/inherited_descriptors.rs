@@ -26,7 +26,7 @@ const LIST_SCRIPT: &str = r#"{
 // before anything else.
 #[test]
 fn a_descriptor_the_binary_inherits_never_reaches_the_sandbox() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::scratch::tempdir().unwrap();
     let (data, repo) = (dir.path().join("data"), dir.path().join("repo"));
     std::fs::create_dir_all(&data).unwrap();
     std::fs::create_dir_all(&repo).unwrap();

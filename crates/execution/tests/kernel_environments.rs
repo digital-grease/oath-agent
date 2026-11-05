@@ -52,12 +52,12 @@ fn requirements(texts: &[&str]) -> Vec<Requirement> {
 /// on two filesystems `uv` could only copy, whatever it was asked, and a
 /// test could not see what it does on one.
 struct Folder {
-    dir: tempfile::TempDir,
+    dir: crate::common::Scratch,
 }
 
 impl Folder {
     fn new() -> Self {
-        let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+        let dir = crate::common::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
         std::fs::create_dir_all(dir.path().join("data")).unwrap();
         let shared = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("oath-python/python");
         std::os::unix::fs::symlink(shared, dir.path().join("data/python")).unwrap();
@@ -760,7 +760,7 @@ const SKILL_ENVIRONMENT: &str = "6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6
 fn a_runtime_and_a_skills_environment_linked_to_the_cache_are_made_again_when_given() {
     use oath_execution::python::skill_env::SkillEnvironments;
     use std::os::unix::fs::MetadataExt as _;
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::common::tempdir().unwrap();
     let data = dir.path().join("data");
     let (runtime_dir, skill_dir, cached) = linked_runtime_and_skill(&data);
     let cache_inode = std::fs::metadata(&cached).unwrap().ino();

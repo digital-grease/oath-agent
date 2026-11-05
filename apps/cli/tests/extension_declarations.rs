@@ -21,7 +21,7 @@ fn ok(output: &Output) -> String {
 // the credential itself never read.
 #[test]
 fn a_servers_declaration_is_listed_with_the_destinations_it_resolves_to() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::scratch::tempdir().unwrap();
     for sub in ["config/oath/integrations", "state", "run", "workspace"] {
         std::fs::create_dir_all(dir.path().join(sub)).unwrap();
     }
@@ -65,7 +65,7 @@ fn a_servers_declaration_is_listed_with_the_destinations_it_resolves_to() {
 // holding none says nothing more.
 #[test]
 fn a_listing_names_what_a_file_holds_that_no_person_can_see() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::scratch::tempdir().unwrap();
     for sub in ["config/oath/integrations", "state", "run", "workspace"] {
         std::fs::create_dir_all(dir.path().join(sub)).unwrap();
     }

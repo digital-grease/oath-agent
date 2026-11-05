@@ -81,13 +81,13 @@ fn base64(bytes: &[u8]) -> String {
 /// A person's directories: the data directory, their configuration, whose
 /// own rule asks before any file is written, and a folder of theirs.
 struct Person {
-    dir: tempfile::TempDir,
+    dir: crate::scratch::Scratch,
     scripts: std::cell::Cell<u32>,
 }
 
 impl Person {
     fn new() -> Self {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::scratch::tempdir().unwrap();
         for sub in ["data", "run", "state", "config/oath/policies", "project"] {
             std::fs::create_dir_all(dir.path().join(sub)).unwrap();
         }
@@ -701,7 +701,7 @@ fn to_6_a_held_calls_sensitive_image_is_kept_while_named_and_read_only_by_its_se
     );
     assert_eq!(tracker.calls(), 1, "nothing of the code's call was sent");
     tracker.login(&lab);
-    let ended = prompting.wait_with_output().unwrap();
+    let ended = prompting.wait_with_output();
     reading.join().unwrap();
     assert!(
         ended.status.success(),

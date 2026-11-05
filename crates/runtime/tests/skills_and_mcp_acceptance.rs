@@ -105,7 +105,7 @@ fn write(path: &Path, content: &str) {
 }
 
 struct Lab {
-    _dir: tempfile::TempDir,
+    _dir: crate::scratch::Scratch,
     root: PathBuf,
     db: Arc<Database>,
     writer: Arc<EventWriter>,
@@ -119,7 +119,7 @@ impl Lab {
     /// the skill.
     fn new() -> Self {
         assert!(Path::new("/usr/bin/python3").exists());
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::scratch::tempdir().unwrap();
         let root = std::fs::canonicalize(dir.path()).unwrap();
         std::fs::create_dir_all(root.join("workspace")).unwrap();
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();

@@ -42,7 +42,7 @@ use crate::mcp_resources_prompts::{Script, Seen, call, server, text};
 /// A store and a folder whose person configured `notes`, marked private,
 /// and `tracker`, unmarked, each the scripted server on its port.
 pub(crate) struct Lab {
-    pub(crate) dir: tempfile::TempDir,
+    pub(crate) dir: crate::scratch::Scratch,
     pub(crate) db: Arc<Database>,
     pub(crate) writer: Arc<EventWriter>,
     pub(crate) artifacts: Arc<dyn ArtifactStore>,
@@ -51,7 +51,7 @@ pub(crate) struct Lab {
 
 impl Lab {
     pub(crate) fn new(notes: u16, tracker: u16, seed: u64) -> Self {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::scratch::tempdir().unwrap();
         std::fs::create_dir_all(dir.path().join("workspace/src")).unwrap();
         std::fs::write(dir.path().join("workspace/src/lib.rs"), "pub fn add() {}\n").unwrap();
         let config = dir.path().join("config");

@@ -106,8 +106,8 @@ fn run_with(
     case: &EvalCase,
     clock: Arc<dyn Clock>,
     timing: Timing,
-) -> (tempfile::TempDir, Lab, EvalRunRecord) {
-    let dir = tempfile::tempdir().unwrap();
+) -> (crate::scratch::Scratch, Lab, EvalRunRecord) {
+    let dir = crate::scratch::tempdir().unwrap();
     let lab = Lab::open(dir.path(), clock, timing, Identifiers::Seeded(0x3)).unwrap();
     let record = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -123,7 +123,7 @@ fn run_with(
     (dir, lab, record)
 }
 
-fn run(case: &EvalCase) -> (tempfile::TempDir, Lab, EvalRunRecord) {
+fn run(case: &EvalCase) -> (crate::scratch::Scratch, Lab, EvalRunRecord) {
     run_with(
         case,
         Arc::new(FixedClock::new(Timestamp::UNIX_EPOCH, 1_000_000)),

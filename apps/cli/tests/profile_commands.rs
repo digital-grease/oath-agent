@@ -36,8 +36,8 @@ const REVIEWER: &str = "schema_version = 1\nname = \"reviewer\"\nversion = 1\n\
 
 #[test]
 fn a_person_adopts_a_profile_version_into_their_own_configuration() {
-    let data = tempfile::tempdir().unwrap();
-    let config = tempfile::tempdir().unwrap();
+    let data = crate::scratch::tempdir().unwrap();
+    let config = crate::scratch::tempdir().unwrap();
     let listed = ok(&oath(data.path(), config.path(), &["profile", "list"]));
     assert!(
         listed.contains("explorer@2  Explorer  built in"),

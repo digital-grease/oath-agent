@@ -3675,25 +3675,15 @@ mod tests {
     /// child a test started with a lowered descriptor limit.
     const FEW_DESCRIPTORS: &str = "OATH_PROTECTED_TEST_FEW_DESCRIPTORS";
 
-    /// Whether this is the child process of the test `name`, run again with
-    /// a soft descriptor limit of `limit`. The first call, in the test's own
-    /// process, runs this binary again with only `name`, asserts it passed,
-    /// and says no; in the child it lowers the limit and says yes. nextest
-    /// raises the soft limit to the hard one for every test, which hid
-    /// descriptor finding, and a test lowering it in its own process would
+    /// Whether this is the child process of the test `name`, run again to
+    /// lower its soft descriptor limit ([`FewerDescriptors`]). The first
+    /// call, in the test's own process, runs this binary again with only
+    /// `name`, asserts it passed, and says no; in the child it says yes.
+    /// nextest raises the soft limit to the hard one for every test, which
+    /// hid descriptor finding, and a test lowering it in its own process would
     /// lower it for every test `cargo test` runs beside it.
-    fn with_few_descriptors(name: &str, limit: u64) -> bool {
-        use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
+    fn with_few_descriptors(name: &str) -> bool {
         if std::env::var_os(FEW_DESCRIPTORS).is_some() {
-            let hard = getrlimit(Resource::Nofile).maximum;
-            setrlimit(
-                Resource::Nofile,
-                Rlimit {
-                    current: Some(limit),
-                    maximum: hard,
-                },
-            )
-            .unwrap();
             return true;
         }
         let output = std::process::Command::new(std::env::current_exe().unwrap())
@@ -3713,6 +3703,43 @@ mod tests {
             String::from_utf8_lossy(&output.stderr)
         );
         false
+    }
+
+    /// This process's soft descriptor limit lowered to `limit` until it is
+    /// dropped, then given back. Made after a test's directories, so it is
+    /// dropped before them: removing a tree holds a descriptor for each of
+    /// its levels, and a removal past the limit would leave the tree behind,
+    /// silently.
+    struct FewerDescriptors(Option<u64>);
+
+    impl FewerDescriptors {
+        fn to(limit: u64) -> Self {
+            use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
+            let was = getrlimit(Resource::Nofile);
+            setrlimit(
+                Resource::Nofile,
+                Rlimit {
+                    current: Some(limit),
+                    maximum: was.maximum,
+                },
+            )
+            .unwrap();
+            Self(was.current)
+        }
+    }
+
+    impl Drop for FewerDescriptors {
+        fn drop(&mut self) {
+            use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
+            let maximum = getrlimit(Resource::Nofile).maximum;
+            let _ = setrlimit(
+                Resource::Nofile,
+                Rlimit {
+                    current: self.0,
+                    maximum,
+                },
+            );
+        }
     }
 
     /// Make a chain of `depth` directories named `d` under `dir`, through
@@ -3736,7 +3763,6 @@ mod tests {
     fn walks_hold_descriptors_by_depth_never_breadth_and_set_every_planted_git_aside() {
         if !with_few_descriptors(
             "walks_hold_descriptors_by_depth_never_breadth_and_set_every_planted_git_aside",
-            64,
         ) {
             return;
         }
@@ -3749,6 +3775,7 @@ mod tests {
         }
         let deep = format!("chain{}", "/d".repeat(300));
         std::fs::create_dir_all(root.path().join(&deep)).unwrap();
+        let _fewer = FewerDescriptors::to(64);
         let watch = watch(root.path(), Quarantine::in_data_dir(data.path()));
         assert_eq!(watch.launch.bound(), ["sub/.git"]);
 

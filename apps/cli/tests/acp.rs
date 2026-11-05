@@ -27,7 +27,7 @@ const WAIT: Duration = Duration::from_secs(30);
 
 /// A daemon serving a socket, its sessions' folders' policy files read.
 pub(crate) struct Host {
-    pub(crate) dir: tempfile::TempDir,
+    pub(crate) dir: crate::scratch::Scratch,
     pub(crate) endpoint: Endpoint,
     shutdown: Shutdown,
     server: tokio::task::JoinHandle<()>,
@@ -35,7 +35,7 @@ pub(crate) struct Host {
 
 impl Host {
     pub(crate) async fn start(script: &str) -> Self {
-        Self::start_in(tempfile::tempdir().unwrap(), script).await
+        Self::start_in(crate::scratch::tempdir().unwrap(), script).await
     }
 
     /// Stop this host and start another over its data and socket, as a
@@ -46,21 +46,21 @@ impl Host {
         Self::start_in(self.dir, script).await
     }
 
-    async fn start_in(dir: tempfile::TempDir, script: &str) -> Self {
+    async fn start_in(dir: crate::scratch::Scratch, script: &str) -> Self {
         Self::start_configured(dir, script, false).await
     }
 
     /// A host that runs Python, in the managed runtime every test in the
     /// workspace shares (what an execution displays).
     pub(crate) async fn start_with_python(script: &str) -> Self {
-        Self::start_configured(tempfile::tempdir().unwrap(), script, true).await
+        Self::start_configured(crate::scratch::tempdir().unwrap(), script, true).await
     }
 
     /// A host reading the person's extensions from `user`, as their
     /// configuration directory holds them.
     pub(crate) async fn start_with_extensions(script: &str, user: PathBuf) -> Self {
         Self::start_options(
-            tempfile::tempdir().unwrap(),
+            crate::scratch::tempdir().unwrap(),
             script,
             false,
             Some(user),
@@ -78,7 +78,7 @@ impl Host {
         sessions: oath_runtime::mcp_sign_in::McpSessions,
     ) -> Self {
         Self::start_options(
-            tempfile::tempdir().unwrap(),
+            crate::scratch::tempdir().unwrap(),
             script,
             false,
             Some(user),
@@ -95,7 +95,7 @@ impl Host {
         sessions: oath_runtime::mcp_sign_in::McpSessions,
     ) -> Self {
         Self::start_options(
-            tempfile::tempdir().unwrap(),
+            crate::scratch::tempdir().unwrap(),
             script,
             true,
             Some(user),
@@ -104,12 +104,12 @@ impl Host {
         .await
     }
 
-    async fn start_configured(dir: tempfile::TempDir, script: &str, python: bool) -> Self {
+    async fn start_configured(dir: crate::scratch::Scratch, script: &str, python: bool) -> Self {
         Self::start_options(dir, script, python, None, None).await
     }
 
     async fn start_options(
-        dir: tempfile::TempDir,
+        dir: crate::scratch::Scratch,
         script: &str,
         python: bool,
         user: Option<PathBuf>,
@@ -1085,6 +1085,21 @@ impl Drop for Started {
                 .arg(pid.to_string())
                 .status();
         }
+        // Waited for, and killed past a bound, so the daemon writes nothing
+        // into the test's directory once it is being removed, which would
+        // leave what it wrote behind.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while !self.pids().is_empty() {
+            if std::time::Instant::now() > deadline {
+                for pid in self.pids() {
+                    let _ = std::process::Command::new("kill")
+                        .args(["-KILL", &pid.to_string()])
+                        .status();
+                }
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
     }
 }
 
@@ -1093,7 +1108,7 @@ impl Drop for Started {
 #[test]
 fn oath_acp_starts_a_daemon_where_none_serves_and_it_outlives_the_editor() {
     use std::io::{BufRead, Write};
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::scratch::tempdir().unwrap();
     let data = dir.path().join("data");
     let config = dir.path().join("config");
     let folder = dir.path().join("project");
@@ -1521,7 +1536,7 @@ async fn an_editor_asked_to_sign_in_for_a_call_from_python_sees_it_withdrawn_onc
 
     let fake = Arc::new(FakeMcpAuth::default());
     fake.serve().await;
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::scratch::tempdir().unwrap();
     let config = dir.path().join("config");
     std::fs::create_dir_all(config.join("integrations")).unwrap();
     std::fs::write(

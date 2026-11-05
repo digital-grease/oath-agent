@@ -52,7 +52,7 @@ const REVEALED: &str = "sig-5e21b0d8-the-signing-key";
 /// A data directory, the person's configuration and state, a project, and
 /// the processes run over them.
 struct Lab {
-    dir: tempfile::TempDir,
+    dir: crate::scratch::Scratch,
     scripts: std::cell::Cell<u32>,
 }
 
@@ -62,7 +62,7 @@ impl Lab {
             Path::new("/usr/bin/python3").exists(),
             "these tests run their probes with /usr/bin/python3"
         );
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::scratch::tempdir().unwrap();
         for sub in ["data", "repo/src", "config/oath", "run", "state"] {
             std::fs::create_dir_all(dir.path().join(sub)).unwrap();
         }

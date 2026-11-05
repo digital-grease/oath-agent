@@ -12,8 +12,10 @@ use std::sync::Arc;
 
 use oath_runtime::mcp_sign_in::testing::FakeMcpAuth;
 
+use crate::scratch::Started;
+
 struct Env {
-    dir: tempfile::TempDir,
+    dir: crate::scratch::Scratch,
     fake: Arc<FakeMcpAuth>,
     _runtime: tokio::runtime::Runtime,
 }
@@ -23,7 +25,7 @@ impl Env {
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let fake = Arc::new(FakeMcpAuth::default());
         runtime.block_on(fake.serve());
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::scratch::tempdir().unwrap();
         for sub in ["config/oath/integrations", "state", "run", "workspace"] {
             std::fs::create_dir_all(dir.path().join(sub)).unwrap();
         }
@@ -67,20 +69,22 @@ impl Env {
 
     /// Sign the integration in, playing the browser; what was printed.
     fn login(&self) -> String {
-        let mut child = self
-            .command()
-            .args([
-                "extension",
-                "login",
-                "tracker",
-                "--no-browser",
-                "--store",
-                "file",
-            ])
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
+        let mut login = Started::new(
+            self.command()
+                .args([
+                    "extension",
+                    "login",
+                    "tracker",
+                    "--no-browser",
+                    "--store",
+                    "file",
+                ])
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap(),
+        );
+        let child = login.child();
         let mut stdout = BufReader::new(child.stdout.take().unwrap());
         let mut shown = String::new();
         let url = loop {

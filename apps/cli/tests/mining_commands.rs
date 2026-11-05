@@ -42,9 +42,9 @@ fn rereading_script() -> String {
 
 #[test]
 fn mining_drafts_what_recurs_and_an_accepted_draft_runs_as_a_case() {
-    let data = tempfile::tempdir().unwrap();
-    let config = tempfile::tempdir().unwrap();
-    let repo = tempfile::tempdir().unwrap();
+    let data = crate::scratch::tempdir().unwrap();
+    let config = crate::scratch::tempdir().unwrap();
+    let repo = crate::scratch::tempdir().unwrap();
     std::fs::create_dir_all(repo.path().join("src")).unwrap();
     std::fs::write(
         repo.path().join("src/lib.rs"),

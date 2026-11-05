@@ -49,7 +49,7 @@ versions = [1]
 const SCRIPT: &str = r#"{ "turns": [] }"#;
 
 struct Lab {
-    dir: tempfile::TempDir,
+    dir: crate::scratch::Scratch,
 }
 
 /// A daemon serving the lab, killed when dropped, as a host that dies is.
@@ -65,7 +65,7 @@ impl Drop for Daemon {
 impl Lab {
     fn new() -> Self {
         assert!(Path::new("/usr/bin/python3").exists());
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::scratch::tempdir().unwrap();
         let plugin = dir.path().join("config/oath/plugins/exporter");
         std::fs::create_dir_all(plugin.join("bin")).unwrap();
         std::fs::write(plugin.join("plugin.toml"), MANIFEST).unwrap();

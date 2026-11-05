@@ -54,7 +54,7 @@ const WAIT: Duration = Duration::from_secs(90);
 /// A data directory, the person's configuration, a project, and the
 /// processes run over them.
 struct Lab {
-    dir: tempfile::TempDir,
+    dir: crate::scratch::Scratch,
     scripts: std::cell::Cell<u32>,
     /// Capabilities a turn's command grants, when it names them.
     allow: std::cell::RefCell<Vec<&'static str>>,
@@ -88,7 +88,7 @@ const DEFAULT_GRANTS: &[&str] = &[
 impl Lab {
     fn new() -> Self {
         assert!(Path::new("/usr/bin/python3").exists());
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::scratch::tempdir().unwrap();
         for sub in ["data", "repo/src", "config/oath", "run"] {
             std::fs::create_dir_all(dir.path().join(sub)).unwrap();
         }

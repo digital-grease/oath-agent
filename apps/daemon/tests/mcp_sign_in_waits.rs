@@ -86,7 +86,7 @@ pub(crate) fn text(message: &str) -> serde_json::Value {
 /// A daemon over the tracker's fake, with its configuration, its sessions
 /// and a temporary directory of its own.
 pub(crate) struct Lab {
-    _dir: tempfile::TempDir,
+    _dir: crate::common::Scratch,
     pub(crate) config: std::path::PathBuf,
     pub(crate) fake: Arc<FakeMcpAuth>,
     pub(crate) sessions: McpSessions,
@@ -128,7 +128,7 @@ impl Lab {
     }
 
     async fn scripted(script: &str, python: bool) -> Self {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::common::tempdir().unwrap();
         let fake = Arc::new(FakeMcpAuth::default());
         fake.serve().await;
         let config = dir.path().join("config");

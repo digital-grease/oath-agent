@@ -764,7 +764,7 @@ async fn an_executable_skills_runner_refuses_every_call_but_fs_and_artifacts() {
     use oath_store::artifact::{ArtifactStore, LocalCasArtifactStore};
     use oath_store::{Database, DatabaseConfig, EventQuery, EventStore as _, EventWriter};
 
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::scratch::tempdir().unwrap();
     let root = std::fs::canonicalize(dir.path()).unwrap();
     let write = |path: &std::path::Path, content: &str| {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();

@@ -26,12 +26,12 @@ impl CredentialResolver for Echo {
 }
 
 fn store() -> (
-    tempfile::TempDir,
+    crate::common::Scratch,
     Arc<Database>,
     EventWriter,
     Arc<FixedClock>,
 ) {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::common::tempdir().unwrap();
     let db = Arc::new(Database::open(DatabaseConfig::new(dir.path().join("state.db"))).unwrap());
     let clock = Arc::new(FixedClock::new(Timestamp::UNIX_EPOCH, 1_000_000));
     let writer = EventWriter::new(Arc::clone(&db), clock.clone(), 16);

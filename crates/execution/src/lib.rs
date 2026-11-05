@@ -83,7 +83,9 @@
 //!   a process can write, through handles and bounded in bytes, entries and time, on which a revision scan, a copy view, a
 //!   verifier's copy, a snapshot's modes, a search and a publish's judgement run [`isolation::program`], a project's local
 //!   server's program read through the same handles and hashed, its program, its scripts and what its `pin` names, a link
-//!   refusing;
+//!   refusing [`isolation::make_removable`], the same walk giving every directory of a tree its owner's bits back, which a
+//!   view's removal and every test binary's fixtures run before a tree is removed, so a read-only snapshot or a directory a
+//!   process made unreadable is never left behind;
 //! * [`package`] — an extension's package, read through the same no-follow
 //!   directory handles, so a link in it is refused rather than followed, as a project's instruction file is too;
 //! * [`credential`] — the host's credential resolver, over the Secret Service

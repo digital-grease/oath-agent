@@ -23,15 +23,17 @@ use oath_core::operation::OperationStatus;
 use oath_runtime::mcp_sign_in::testing::FakeMcpAuth;
 use oath_store::{Database, DatabaseConfig, EventQuery, EventStore as _, SqliteEventStore};
 
+use crate::scratch::Started;
+
 /// A data directory, a project, the managed Python runtime, and the
 /// person's own rule asking before any file is read.
 pub(crate) struct Lab {
-    dir: tempfile::TempDir,
+    dir: crate::scratch::Scratch,
 }
 
 impl Lab {
     pub(crate) fn new() -> Self {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::scratch::tempdir().unwrap();
         for sub in ["data", "repo/src", "run", "state", "config/oath/policies"] {
             std::fs::create_dir_all(dir.path().join(sub)).unwrap();
         }
@@ -221,8 +223,8 @@ fn a_command_line_host_says_its_code_waits_and_takes_the_answer_from_another_ter
     let lab = Lab::new();
     let session = lab.session();
     let script = lab.script("script.json");
-    let mut prompting = lab
-        .command(&[
+    let mut prompting = Started::new(
+        lab.command(&[
             "session",
             "prompt",
             &session.to_string(),
@@ -235,12 +237,13 @@ fn a_command_line_host_says_its_code_waits_and_takes_the_answer_from_another_ter
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .unwrap();
+        .unwrap(),
+    );
     // What it says, line by line, as the person at its terminal reads it.
     let said = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
     let reading = {
         let said = Arc::clone(&said);
-        let stdout = prompting.stdout.take().unwrap();
+        let stdout = prompting.child().stdout.take().unwrap();
         std::thread::spawn(move || {
             for line in std::io::BufReader::new(stdout).lines() {
                 said.lock().unwrap().push(line.unwrap());
@@ -281,7 +284,7 @@ fn a_command_line_host_says_its_code_waits_and_takes_the_answer_from_another_ter
         lab.oath(&["approval", "resolve", &question.to_string(), "once"]),
         "resolve",
     );
-    let ended = prompting.wait_with_output().unwrap();
+    let ended = prompting.wait_with_output();
     reading.join().unwrap();
     assert!(
         ended.status.success(),
@@ -325,8 +328,8 @@ fn a_daemon_wakes_a_call_from_python_from_the_answer_it_is_given() {
         std::thread::sleep(std::time::Duration::from_millis(25));
     }
     // The prompt is answered once its turn ends, which waits on the person.
-    let prompting = lab
-        .command(&[
+    let prompting = Started::new(
+        lab.command(&[
             "--daemon",
             "session",
             "prompt",
@@ -336,7 +339,8 @@ fn a_daemon_wakes_a_call_from_python_from_the_answer_it_is_given() {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .unwrap();
+        .unwrap(),
+    );
     let question = lab.question();
     succeed(
         lab.oath(&[
@@ -348,7 +352,7 @@ fn a_daemon_wakes_a_call_from_python_from_the_answer_it_is_given() {
         ]),
         "resolve",
     );
-    let ended = prompting.wait_with_output().unwrap();
+    let ended = prompting.wait_with_output();
     assert!(
         ended.status.success(),
         "{}",
@@ -383,8 +387,8 @@ fn an_interrupt_of_the_waiting_command_cancels_its_turn_and_withdraws_the_questi
     let lab = Lab::new();
     let session = lab.session();
     let script = lab.script("script.json");
-    let prompting = lab
-        .command(&[
+    let prompting = Started::new(
+        lab.command(&[
             "session",
             "prompt",
             &session.to_string(),
@@ -397,14 +401,15 @@ fn an_interrupt_of_the_waiting_command_cancels_its_turn_and_withdraws_the_questi
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .unwrap();
+        .unwrap(),
+    );
     let question = lab.question();
     let interrupted = Command::new("kill")
         .args(["-INT", &prompting.id().to_string()])
         .status()
         .unwrap();
     assert!(interrupted.success());
-    let ended = prompting.wait_with_output().unwrap();
+    let ended = prompting.wait_with_output();
     let said = String::from_utf8_lossy(&ended.stderr);
     assert!(said.contains("cancelling the turn"), "{said}");
     let reader = Database::open(DatabaseConfig::new(lab.path("data/state.db")))
@@ -468,8 +473,8 @@ impl Tracker {
     /// test playing their browser.
     pub(crate) fn login(&self, lab: &Lab) {
         use std::io::{Read as _, Write as _};
-        let mut child = lab
-            .command(&[
+        let mut login = Started::new(
+            lab.command(&[
                 "extension",
                 "login",
                 "tracker",
@@ -480,7 +485,9 @@ impl Tracker {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
-            .unwrap();
+            .unwrap(),
+        );
+        let child = login.child();
         let mut stdout = std::io::BufReader::new(child.stdout.take().unwrap());
         let mut shown = String::new();
         let url = loop {
@@ -500,7 +507,7 @@ impl Tracker {
         write!(browser, "GET {target} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n").unwrap();
         let mut page = String::new();
         browser.read_to_string(&mut page).unwrap();
-        let ended = child.wait_with_output().unwrap();
+        let ended = login.wait_with_output();
         assert!(ended.status.success(), "{shown}");
     }
 
@@ -621,30 +628,32 @@ pub(crate) fn waiting_for_a_sign_in(
     lab: &Lab,
     session: SessionId,
 ) -> (
-    Child,
+    Started,
     Arc<std::sync::Mutex<Vec<String>>>,
     std::thread::JoinHandle<()>,
 ) {
-    let mut prompting = turn(
-        lab,
-        "prompt",
-        session,
-        &[
-            tool_call(
-                "python.execute",
-                &serde_json::json!({ "code": CALLS_THE_TRACKER }),
-            ),
-            answer("the code went on"),
-        ],
-    )
-    .stdout(Stdio::piped())
-    .stderr(Stdio::piped())
-    .spawn()
-    .unwrap();
+    let mut prompting = Started::new(
+        turn(
+            lab,
+            "prompt",
+            session,
+            &[
+                tool_call(
+                    "python.execute",
+                    &serde_json::json!({ "code": CALLS_THE_TRACKER }),
+                ),
+                answer("the code went on"),
+            ],
+        )
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap(),
+    );
     let said = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
     let reading = {
         let said = Arc::clone(&said);
-        let stdout = prompting.stdout.take().unwrap();
+        let stdout = prompting.child().stdout.take().unwrap();
         std::thread::spawn(move || {
             for line in std::io::BufReader::new(stdout).lines() {
                 said.lock().unwrap().push(line.unwrap());
@@ -739,7 +748,7 @@ fn a_command_line_host_says_its_code_waits_for_a_sign_in_and_takes_one_from_anot
     }
     assert_eq!(tracker.calls(), 1, "nothing of the code's call was sent");
     tracker.login(&lab);
-    let ended = prompting.wait_with_output().unwrap();
+    let ended = prompting.wait_with_output();
     reading.join().unwrap();
     assert!(
         ended.status.success(),
@@ -773,7 +782,7 @@ fn a_command_line_hosts_code_raises_sign_in_declined_when_another_terminal_decli
     );
     assert!(declined.contains("Declined: 1 call(s)"), "{declined}");
     assert!(!declined.contains("session resume"), "{declined}");
-    let ended = prompting.wait_with_output().unwrap();
+    let ended = prompting.wait_with_output();
     reading.join().unwrap();
     assert!(
         ended.status.success(),

@@ -114,7 +114,7 @@ fn write(path: &Path, content: &str) {
 }
 
 struct Lab {
-    _dir: tempfile::TempDir,
+    _dir: crate::scratch::Scratch,
     root: PathBuf,
     db: Arc<Database>,
     writer: Arc<EventWriter>,
@@ -130,7 +130,7 @@ impl Lab {
             Path::new("/usr/bin/python3").exists(),
             "these tests probe with /usr/bin/python3, and fail rather than skip without it"
         );
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::scratch::tempdir().unwrap();
         let root = std::fs::canonicalize(dir.path()).unwrap();
         std::fs::create_dir_all(root.join("workspace/src")).unwrap();
         std::fs::write(root.join("workspace/src/lib.rs"), "pub fn add() {}\n").unwrap();

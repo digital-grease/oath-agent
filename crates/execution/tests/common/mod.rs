@@ -41,8 +41,72 @@ use oath_store::{Database, DatabaseConfig, EventWriter, StateMutation};
 
 // ── Fixture ────────────────────────────────────────────────────────────────
 
+/// A temporary directory removed whole when dropped, read-only trees under
+/// it included: a `SNAPSHOT_RO` view the host made, or a directory a sandboxed
+/// process made unreadable, cannot have its entries removed, and `tempfile`
+/// says nothing when its removal fails, so every directory under it is made
+/// writable again first, through the host's own handle walk
+/// ([`oath_execution::isolation::make_removable`]), which follows no link out
+/// of it. This binary's one helper for it.
+#[derive(Debug)]
+pub struct Scratch(Option<tempfile::TempDir>);
+
+impl Scratch {
+    pub fn new() -> Self {
+        Self(Some(tempfile::tempdir().expect("temp dir")))
+    }
+
+    pub fn path(&self) -> &std::path::Path {
+        self.0.as_ref().expect("held until dropped").path()
+    }
+}
+
+impl AsRef<std::path::Path> for Scratch {
+    fn as_ref(&self) -> &std::path::Path {
+        self.path()
+    }
+}
+
+/// A [`Scratch`] in the system's temporary directory, as
+/// `tempfile::tempdir` makes one: what every fixture of this binary makes
+/// its directory with.
+pub fn tempdir() -> std::io::Result<Scratch> {
+    tempfile::tempdir().map(|dir| Scratch(Some(dir)))
+}
+
+/// A [`Scratch`] in `dir`, as `tempfile::tempdir_in` makes one.
+///
+/// # Errors
+///
+/// When the directory cannot be made.
+pub fn tempdir_in(dir: impl AsRef<std::path::Path>) -> std::io::Result<Scratch> {
+    tempfile::tempdir_in(dir).map(|made| Scratch(Some(made)))
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        use std::io::Write as _;
+        let Some(dir) = self.0.take() else { return };
+        let path = dir.path().to_owned();
+        if let Err(error) = oath_execution::isolation::make_removable(&path) {
+            let _ = writeln!(
+                std::io::stderr(),
+                "{} could not be made writable to remove: {error}",
+                path.display()
+            );
+        }
+        if let Err(error) = dir.close() {
+            let _ = writeln!(
+                std::io::stderr(),
+                "{} was not removed whole: {error}",
+                path.display()
+            );
+        }
+    }
+}
+
 pub struct World {
-    pub dir: tempfile::TempDir,
+    pub dir: Scratch,
     pub db: Arc<Database>,
     pub writer: Arc<EventWriter>,
     pub clock: Arc<FixedClock>,
@@ -137,7 +201,7 @@ impl World {
     }
 
     pub fn new() -> Self {
-        let dir = tempfile::tempdir().expect("temp dir");
+        let dir = Scratch::new();
         let db = Arc::new(
             Database::open(DatabaseConfig::new(dir.path().join("state.db"))).expect("open db"),
         );

@@ -303,7 +303,7 @@ fn a2a_answer(port: u16, path: &str, message: &Value) -> Option<Value> {
 const SKILL: &str = "---\nname: release-review\ndescription: Review a release for readiness.\n---\nCheck the changelog first.\n";
 
 pub(crate) struct Lab {
-    pub(crate) dir: tempfile::TempDir,
+    pub(crate) dir: crate::scratch::Scratch,
     pub(crate) db: Arc<Database>,
     pub(crate) writer: Arc<EventWriter>,
     pub(crate) artifacts: Arc<dyn ArtifactStore>,
@@ -324,7 +324,7 @@ impl Lab {
 
     /// A store and a workspace for `host`, with the configuration it reads.
     pub(crate) fn on(host: Host) -> Self {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::scratch::tempdir().unwrap();
         let workspace = dir.path().join("workspace");
         std::fs::create_dir_all(workspace.join("src")).unwrap();
         std::fs::write(

@@ -24,22 +24,22 @@ mod wheels;
 use wheels::Wheel;
 
 pub(crate) struct Lab {
-    dir: tempfile::TempDir,
+    dir: crate::scratch::Scratch,
     /// The data directory's, on the filesystem the shared runtime and
     /// `uv`'s cache are on, as a host's data directory holds its
     /// environments and its cache together. The rest stays in the system's
     /// temporary directory: the folder would otherwise be inside this
     /// repository's checkout, and the daemon's socket path too long.
-    data: tempfile::TempDir,
+    data: crate::scratch::Scratch,
 }
 
 impl Lab {
     pub(crate) fn new() -> Self {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::scratch::tempdir().unwrap();
         for sub in ["repo", "run", "state", "config"] {
             std::fs::create_dir_all(dir.path().join(sub)).unwrap();
         }
-        let data = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+        let data = crate::scratch::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
         std::fs::create_dir_all(data.path().join("data")).unwrap();
         static SHARED: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
         let shared = SHARED.get_or_init(|| {

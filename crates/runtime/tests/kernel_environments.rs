@@ -47,11 +47,11 @@ fn data_dir(dir: &Path) -> PathBuf {
 }
 
 struct Lab {
-    dir: tempfile::TempDir,
+    dir: crate::scratch::Scratch,
     /// The data directory's, beside the shared runtime. The folder stays
     /// in the system's temporary directory: under the target directory it
     /// would be inside this repository's checkout.
-    _data_root: tempfile::TempDir,
+    _data_root: crate::scratch::Scratch,
     data: PathBuf,
     db: Arc<Database>,
     writer: Arc<EventWriter>,
@@ -61,9 +61,9 @@ struct Lab {
 
 impl Lab {
     fn new() -> Self {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::scratch::tempdir().unwrap();
         std::fs::create_dir_all(dir.path().join("workspace")).unwrap();
-        let data_root = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+        let data_root = crate::scratch::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
         let data = data_dir(data_root.path());
         let db =
             Arc::new(Database::open(DatabaseConfig::new(dir.path().join("state.db"))).unwrap());
@@ -1062,7 +1062,7 @@ fn a_runtime_linked_to_uvs_cache_is_made_again_before_a_kernel_starts_on_it() {
     let installed = ManagedPython::new(&shared).installed().unwrap();
     // A data directory of its own, holding a copy of the shared runtime and
     // a cache of its own, on the filesystem the shared runtime is on.
-    let root = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let root = crate::scratch::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
     let data = root.path().join("data");
     let runtime = data.join("python").join(&installed.id);
     std::fs::create_dir_all(runtime.parent().unwrap()).unwrap();

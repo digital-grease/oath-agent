@@ -282,7 +282,7 @@ async fn cancelling_a_waiting_child_over_the_socket_resumes_its_parent() {
 // so its reach is visible to its person; the root's names none.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_inspected_child_shows_what_its_delegation_handed_it() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::common::tempdir().unwrap();
     let config = dir.path().join("config");
     let skill = config.join("skills/notes");
     std::fs::create_dir_all(&skill).unwrap();

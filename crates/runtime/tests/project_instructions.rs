@@ -30,7 +30,7 @@ use oath_store::{Database, DatabaseConfig, EventQuery, EventStore, EventWriter};
 use serde_json::{Value, json};
 
 pub(crate) struct Lab {
-    pub(crate) dir: tempfile::TempDir,
+    pub(crate) dir: crate::scratch::Scratch,
     pub(crate) db: Arc<Database>,
     pub(crate) writer: Arc<EventWriter>,
     pub(crate) artifacts: Arc<dyn ArtifactStore>,
@@ -39,7 +39,7 @@ pub(crate) struct Lab {
 
 impl Lab {
     pub(crate) fn new() -> Self {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::scratch::tempdir().unwrap();
         std::fs::create_dir_all(dir.path().join("workspace")).unwrap();
         let db =
             Arc::new(Database::open(DatabaseConfig::new(dir.path().join("state.db"))).unwrap());
@@ -327,7 +327,7 @@ async fn the_roots_file_directs_from_the_first_call_and_a_nested_one_from_the_ca
 #[tokio::test]
 async fn files_are_read_from_ancestors_only_never_through_a_link_or_within_git_or_oath() {
     let lab = Lab::new();
-    let elsewhere = tempfile::tempdir().unwrap();
+    let elsewhere = crate::scratch::tempdir().unwrap();
     std::fs::write(elsewhere.path().join("AGENTS.md"), "Elsewhere's rules.\n").unwrap();
     lab.write("AGENTS.md", "root rules\n");
     lab.write(".git/AGENTS.md", "git's rules\n");

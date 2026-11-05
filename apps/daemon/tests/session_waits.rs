@@ -541,7 +541,7 @@ async fn a_serving_daemon_resumes_the_turn_a_process_end_lets_go_on() {
         ]
     };
     // A first run over the same seed finds the identifier the start mints.
-    let probe_dir = tempfile::tempdir().unwrap();
+    let probe_dir = crate::common::tempdir().unwrap();
     let probe = Seeded::start(probe_dir.path(), &turns(ProcessId::generate()));
     let (client, _events) = probe.client().await;
     let session_id = session(&client).await;
@@ -559,7 +559,7 @@ async fn a_serving_daemon_resumes_the_turn_a_process_end_lets_go_on() {
     drop(client);
     probe.stop().await;
 
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::common::tempdir().unwrap();
     let daemon = Seeded::start(dir.path(), &turns(process_id));
     let (client, mut events) = daemon.client().await;
     let (reader, _reader_events) = daemon.client().await;

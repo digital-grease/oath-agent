@@ -52,7 +52,7 @@ fn serve_card() -> u16 {
 }
 
 struct Lab {
-    dir: tempfile::TempDir,
+    dir: crate::scratch::Scratch,
 }
 
 /// A daemon serving the lab, killed when dropped.
@@ -67,7 +67,7 @@ impl Drop for Daemon {
 
 impl Lab {
     fn new(port: u16) -> Self {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::scratch::tempdir().unwrap();
         let integrations = dir.path().join("config/oath/integrations");
         std::fs::create_dir_all(&integrations).unwrap();
         std::fs::write(

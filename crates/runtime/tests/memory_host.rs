@@ -27,7 +27,7 @@ use oath_store::repository::memory as memory_repo;
 use oath_store::{Database, DatabaseConfig, EventQuery, EventStore, EventWriter, StateMutation};
 
 struct Lab {
-    dir: tempfile::TempDir,
+    dir: crate::scratch::Scratch,
     db: Arc<Database>,
     writer: Arc<EventWriter>,
     artifacts: Arc<dyn ArtifactStore>,
@@ -44,7 +44,7 @@ fn text(message: &str) -> serde_json::Value {
 
 impl Lab {
     fn new() -> Self {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::scratch::tempdir().unwrap();
         std::fs::create_dir_all(dir.path().join("workspace")).unwrap();
         let db =
             Arc::new(Database::open(DatabaseConfig::new(dir.path().join("state.db"))).unwrap());

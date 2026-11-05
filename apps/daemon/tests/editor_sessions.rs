@@ -480,8 +480,8 @@ async fn a_folders_extensions_reach_its_own_sessions_and_its_trust_finds_them_ag
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_session_never_works_in_the_folder_that_holds_the_daemons_socket() {
     use oath_runtime::InitialTask;
-    let dir = tempfile::tempdir().unwrap();
-    let sockets = tempfile::tempdir().unwrap();
+    let dir = crate::common::tempdir().unwrap();
+    let sockets = crate::common::tempdir().unwrap();
     let data_dir = dir.path().join("data");
     let workspace = dir.path().join("workspace");
     let beside = sockets.path().join("project");

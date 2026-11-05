@@ -63,8 +63,8 @@ fn field<'a>(stdout: &'a str, prefix: &str) -> &'a str {
 
 #[test]
 fn a_persons_proposal_is_tried_searched_and_rejected_with_why() {
-    let data = tempfile::tempdir().unwrap();
-    let config = tempfile::tempdir().unwrap();
+    let data = crate::scratch::tempdir().unwrap();
+    let config = crate::scratch::tempdir().unwrap();
     let corpus = corpus();
     let corpus = corpus.to_str().unwrap();
     let ran = ok(&oath(
@@ -216,8 +216,8 @@ fn a_persons_proposal_is_tried_searched_and_rejected_with_why() {
 // root instead, promotion would be refused, since that is not what they run.
 #[test]
 fn a_profile_proposal_is_measured_against_the_profile_the_person_runs() {
-    let data = tempfile::tempdir().unwrap();
-    let config = tempfile::tempdir().unwrap();
+    let data = crate::scratch::tempdir().unwrap();
+    let config = crate::scratch::tempdir().unwrap();
     let corpus = corpus();
     let corpus = corpus.to_str().unwrap();
     let theirs = data.path().join("root.toml");

@@ -156,8 +156,8 @@ fn shown(runs: &[&str]) -> Shown {
 // into their own harness file.
 #[test]
 fn a_proposal_is_tried_on_both_sets_and_only_a_person_promotes_it() {
-    let dir = tempfile::tempdir().unwrap();
-    let config = tempfile::tempdir().unwrap();
+    let dir = crate::scratch::tempdir().unwrap();
+    let config = crate::scratch::tempdir().unwrap();
     let experiments = experiments(dir.path());
     let (search, held_out, shown) = (search(), held_out(), shown(&["eval-run_seen"]));
     let trial = Trial {
@@ -232,7 +232,7 @@ fn a_proposal_is_tried_on_both_sets_and_only_a_person_promotes_it() {
 // broken one.
 #[test]
 fn a_proposal_out_of_bounds_or_unfounded_is_refused_and_kept_with_why() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::scratch::tempdir().unwrap();
     let experiments = experiments(dir.path());
     let (search, held_out, shown) = (search(), held_out(), shown(&["eval-run_seen"]));
     let trial = Trial {
@@ -321,7 +321,7 @@ fn a_proposal_out_of_bounds_or_unfounded_is_refused_and_kept_with_why() {
 // is tried as any proposal is, and what it cost is counted.
 #[test]
 fn the_proposer_reads_only_its_folder_and_its_proposal_is_tried() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::scratch::tempdir().unwrap();
     let experiments = experiments(dir.path());
     let (search, held_out) = (search(), held_out());
     // Evidence to read: one experiment's search runs.
@@ -478,8 +478,8 @@ fn profile_proposal(profile: oath_core::agent::ProfileDefinition) -> Proposal {
 // longer run.
 #[test]
 fn a_profile_is_promoted_as_tried_and_only_while_its_baseline_runs() {
-    let dir = tempfile::tempdir().unwrap();
-    let config = tempfile::tempdir().unwrap();
+    let dir = crate::scratch::tempdir().unwrap();
+    let config = crate::scratch::tempdir().unwrap();
     let experiments = experiments(dir.path());
     let (search, held_out, shown) = (search(), held_out(), shown(&["eval-run_seen"]));
     let trial = Trial {

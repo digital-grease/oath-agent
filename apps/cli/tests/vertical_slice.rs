@@ -45,12 +45,12 @@ fn succeed(output: Output, what: &str) -> String {
 
 /// A workspace with one wrong function, and a script that fixes it.
 struct Scenario {
-    dir: tempfile::TempDir,
+    dir: crate::scratch::Scratch,
 }
 
 impl Scenario {
     fn new() -> Self {
-        let dir = tempfile::tempdir().expect("temp dir");
+        let dir = crate::scratch::tempdir().expect("temp dir");
         std::fs::create_dir_all(dir.path().join("repo/src")).unwrap();
         std::fs::create_dir(dir.path().join("data")).unwrap();
         std::fs::write(

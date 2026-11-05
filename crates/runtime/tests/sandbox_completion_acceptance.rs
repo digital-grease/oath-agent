@@ -62,7 +62,7 @@ use serde_json::{Value, json};
 // ── A lab ───────────────────────────────────────────────────────────────────
 
 struct Lab {
-    _dir: tempfile::TempDir,
+    _dir: crate::scratch::Scratch,
     root: PathBuf,
     db: Arc<Database>,
     writer: Arc<EventWriter>,
@@ -76,7 +76,7 @@ impl Lab {
             Path::new("/usr/bin/python3").exists(),
             "these tests run their probes with /usr/bin/python3"
         );
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::scratch::tempdir().unwrap();
         let root = std::fs::canonicalize(dir.path()).unwrap();
         std::fs::create_dir_all(root.join("workspace/src")).unwrap();
         std::fs::write(root.join("workspace/src/lib.rs"), "pub fn add() {}\n").unwrap();
@@ -456,7 +456,7 @@ async fn helper_a_session_on_a_host_without_a_delegated_cgroup() {
 // hold alone.
 #[test]
 fn a_session_on_a_host_without_a_delegated_cgroup_runs_nothing_and_says_so() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::scratch::tempdir().unwrap();
     let report = dir.path().join("report");
     let output = std::process::Command::new(std::env::current_exe().unwrap())
         .args([

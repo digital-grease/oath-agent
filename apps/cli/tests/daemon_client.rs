@@ -14,7 +14,7 @@ use std::process::{Child, Command, Output, Stdio};
 
 /// A daemon running in its own process, with a socket and a data directory.
 struct Running {
-    dir: tempfile::TempDir,
+    dir: crate::scratch::Scratch,
     daemon: Child,
     by_default: bool,
 }
@@ -34,7 +34,7 @@ impl Running {
     }
 
     fn spawn(by_default: bool) -> Self {
-        let dir = tempfile::tempdir().expect("temp dir");
+        let dir = crate::scratch::tempdir().expect("temp dir");
         std::fs::create_dir_all(dir.path().join("data")).unwrap();
         std::fs::create_dir_all(dir.path().join("ws")).unwrap();
         std::fs::write(dir.path().join("m.json"), SCRIPT).unwrap();
@@ -341,7 +341,7 @@ fn attach(running: &Running, arguments: &[&str], until: &str) -> String {
 
 #[test]
 fn a_client_command_with_no_daemon_says_so() {
-    let dir = tempfile::tempdir().expect("temp dir");
+    let dir = crate::scratch::tempdir().expect("temp dir");
     std::fs::create_dir_all(dir.path().join("data")).unwrap();
     let output = run(
         &dir.path().join("data"),

@@ -112,13 +112,13 @@ async fn production(data: &Path) {
 // many drafts wait.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_pass_while_serving_drafts_what_recurs_and_tells_each_client() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::common::tempdir().unwrap();
     let data = dir.path().join("data");
     production(&data).await;
 
     let harness = Harness::start_over(dir, ANSWER).await;
     let (_client, mut events) = harness.client().await;
-    let config = tempfile::tempdir().unwrap();
+    let config = crate::common::tempdir().unwrap();
     let schedule = MiningSchedule {
         every: std::time::Duration::from_secs(3600),
         data_dir: harness.data_dir(),

@@ -28,12 +28,12 @@ use oath_store::repository::session as session_repo;
 use oath_store::{Database, DatabaseConfig, EventQuery, EventStore, EventWriter, StateMutation};
 
 struct Scenario {
-    dir: tempfile::TempDir,
+    dir: crate::scratch::Scratch,
 }
 
 impl Scenario {
     fn new() -> Self {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::scratch::tempdir().unwrap();
         for sub in ["repo/src", "config", "run"] {
             std::fs::create_dir_all(dir.path().join(sub)).unwrap();
         }

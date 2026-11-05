@@ -38,8 +38,8 @@ fn succeed(output: Output, what: &str) -> String {
     stdout
 }
 
-fn setup() -> tempfile::TempDir {
-    let dir = tempfile::tempdir().unwrap();
+fn setup() -> crate::scratch::Scratch {
+    let dir = crate::scratch::tempdir().unwrap();
     for sub in ["run", "data", "repo"] {
         std::fs::create_dir_all(dir.path().join(sub)).unwrap();
     }

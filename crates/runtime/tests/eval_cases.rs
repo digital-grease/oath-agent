@@ -156,7 +156,7 @@ outcome = "TURN_COMPLETE"
 // A case's set is where its file is; the corpus is read whole and ordered.
 #[test]
 fn a_corpus_case_is_in_the_set_its_directory_names() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::scratch::tempdir().unwrap();
     write(dir.path(), "search/answers/b.toml", &toml_case("b", ""));
     write(dir.path(), "search/a.toml", &toml_case("a", ""));
     write(dir.path(), "heldout/sealed.toml", &toml_case("sealed", ""));
@@ -187,7 +187,7 @@ fn a_corpus_case_is_in_the_set_its_directory_names() {
 // says otherwise is refused, as is one outside both sets.
 #[test]
 fn a_case_claiming_another_set_or_outside_both_is_refused() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::scratch::tempdir().unwrap();
     write(
         dir.path(),
         "search/leaky.toml",
@@ -195,7 +195,7 @@ fn a_case_claiming_another_set_or_outside_both_is_refused() {
     );
     assert!(matches!(load_corpus(dir.path()), Err(EvalError::Case(m)) if m.contains("leaky.toml")));
 
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::scratch::tempdir().unwrap();
     write(dir.path(), "stray.toml", &toml_case("stray", ""));
     assert!(matches!(load_corpus(dir.path()), Err(EvalError::Case(_))));
 }
@@ -203,7 +203,7 @@ fn a_case_claiming_another_set_or_outside_both_is_refused() {
 // One case per id and version, across the whole corpus.
 #[test]
 fn two_files_for_one_case_are_refused() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::scratch::tempdir().unwrap();
     write(dir.path(), "search/one.toml", &toml_case("same", ""));
     write(dir.path(), "heldout/two.toml", &toml_case("same", ""));
     assert!(matches!(load_corpus(dir.path()), Err(EvalError::Case(m)) if m.contains("same@1")));
@@ -213,8 +213,8 @@ fn two_files_for_one_case_are_refused() {
 #[cfg(unix)]
 #[test]
 fn a_link_in_a_corpus_is_refused_not_followed() {
-    let dir = tempfile::tempdir().unwrap();
-    let outside = tempfile::tempdir().unwrap();
+    let dir = crate::scratch::tempdir().unwrap();
+    let outside = crate::scratch::tempdir().unwrap();
     write(outside.path(), "secret.toml", &toml_case("outside", ""));
     std::fs::create_dir_all(dir.path().join("search")).unwrap();
     std::os::unix::fs::symlink(
@@ -229,7 +229,7 @@ fn a_link_in_a_corpus_is_refused_not_followed() {
 // format 2 added is malformed, not upgraded.
 #[test]
 fn a_malformed_case_file_is_refused_with_its_name() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::scratch::tempdir().unwrap();
     write(
         dir.path(),
         "search/typo.toml",
@@ -237,7 +237,7 @@ fn a_malformed_case_file_is_refused_with_its_name() {
     );
     assert!(matches!(load_corpus(dir.path()), Err(EvalError::Case(m)) if m.contains("typo.toml")));
 
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::scratch::tempdir().unwrap();
     write(
         dir.path(),
         "search/old.toml",
@@ -255,7 +255,7 @@ fn a_malformed_case_file_is_refused_with_its_name() {
 // run records each.
 #[test]
 fn a_case_of_several_turns_runs_each_in_order() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::scratch::tempdir().unwrap();
     let lab = open_lab(dir.path());
     let mut c = case(
         "two-turns",
@@ -281,7 +281,7 @@ fn a_case_of_several_turns_runs_each_in_order() {
 // format 2 added binds as the tool-call limit does.
 #[test]
 fn a_case_budget_binds_every_turn() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::scratch::tempdir().unwrap();
     let lab = open_lab(dir.path());
     let inspect = serde_json::json!({
         "turns": [
@@ -312,7 +312,7 @@ fn a_case_budget_binds_every_turn() {
 #[test]
 fn answers_cut_off_or_empty_are_each_counted_as_their_own_failure() {
     use oath_core::session::AnswerFailure;
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::scratch::tempdir().unwrap();
     let lab = open_lab(dir.path());
     let respond = |finish: &str, text: &str| {
         serde_json::json!({ "kind": "RESPOND", "finish_reason": finish,
@@ -368,7 +368,7 @@ fn answers_cut_off_or_empty_are_each_counted_as_their_own_failure() {
 // being a statement about content, is undecided for a reader below FULL.
 #[test]
 fn reference_evidence_reads_the_last_answer_and_only_a_full_reader_sees_it() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::scratch::tempdir().unwrap();
     let lab = open_lab(dir.path());
     let cites = |cite: &[&str]| Oracle::ReferenceEvidence {
         cite: cite.iter().map(|c| (*c).to_owned()).collect(),
@@ -408,7 +408,7 @@ fn reference_evidence_reads_the_last_answer_and_only_a_full_reader_sees_it() {
 // replayed judge leaves the run sealed.
 #[test]
 fn a_judge_is_blinded_and_its_replayed_answers_keep_a_run_sealed() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::scratch::tempdir().unwrap();
     let judge = Arc::new(ScriptedJudge::new(vec![
         r#"{"verdict": "PASS", "reason": "clear"}"#.to_owned(),
         "I think it is fine".to_owned(),
@@ -463,7 +463,7 @@ fn a_judge_is_blinded_and_its_replayed_answers_keep_a_run_sealed() {
 // With no judge there is no verdict, and no dependency on one.
 #[test]
 fn without_a_judge_a_judged_oracle_is_undecided() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::scratch::tempdir().unwrap();
     let lab = open_lab(dir.path());
     let r = run(
         &lab,
@@ -491,7 +491,7 @@ fn without_a_judge_a_judged_oracle_is_undecided() {
 // may score.
 #[test]
 fn a_person_scores_a_rubric_and_the_latest_score_decides_it() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::scratch::tempdir().unwrap();
     let lab = open_lab(dir.path());
     let r = run(
         &lab,
@@ -564,7 +564,7 @@ fn a_person_scores_a_rubric_and_the_latest_score_decides_it() {
 // it.
 #[test]
 fn labs_sharing_an_evaluation_store_are_searched_and_compared_together() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::scratch::tempdir().unwrap();
     let shared = || ExportDirectory::open(dir.path(), ExportPurpose::UserRequested).unwrap();
     let first = Lab::open_in(
         shared(),

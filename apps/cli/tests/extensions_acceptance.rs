@@ -28,6 +28,7 @@ use oath_runtime::mcp_sign_in::testing::{FakeMcpAuth, Role};
 use serde_json::{Value, json};
 
 use crate::acp::{Editor, Host};
+use crate::scratch::Started;
 
 /// What a turn's command grants: the tools' and the catalog.
 const ALLOW: &str = "filesystem.read,filesystem.create,filesystem.write,filesystem.delete,\
@@ -37,7 +38,7 @@ const ALLOW: &str = "filesystem.read,filesystem.create,filesystem.write,filesyst
 /// A person's directories and the tracker's fake, served by a runtime of
 /// the test's own.
 struct Terminal {
-    dir: tempfile::TempDir,
+    dir: crate::scratch::Scratch,
     fake: Arc<FakeMcpAuth>,
     _runtime: tokio::runtime::Runtime,
 }
@@ -47,7 +48,7 @@ impl Terminal {
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let fake = Arc::new(FakeMcpAuth::default());
         runtime.block_on(fake.serve());
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::scratch::tempdir().unwrap();
         for sub in ["config/oath/integrations", "state", "run", "workspace"] {
             std::fs::create_dir_all(dir.path().join(sub)).unwrap();
         }
@@ -104,20 +105,22 @@ impl Terminal {
     /// The person signs in, in a protected file, playing their browser;
     /// what was printed, and the address they were given.
     fn login(&self) -> (String, String) {
-        let mut child = self
-            .command()
-            .args([
-                "extension",
-                "login",
-                "tracker",
-                "--no-browser",
-                "--store",
-                "file",
-            ])
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
+        let mut login = Started::new(
+            self.command()
+                .args([
+                    "extension",
+                    "login",
+                    "tracker",
+                    "--no-browser",
+                    "--store",
+                    "file",
+                ])
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap(),
+        );
+        let child = login.child();
         let mut stdout = BufReader::new(child.stdout.take().unwrap());
         let mut shown = String::new();
         let url = loop {
@@ -444,7 +447,7 @@ pub(crate) fn revoked_at_the_server(fake: &FakeMcpAuth) {
 async fn an_editor_signs_in_for_a_held_call_and_it_is_sent_once() {
     let fake = Arc::new(FakeMcpAuth::default());
     fake.serve().await;
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::scratch::tempdir().unwrap();
     let config = dir.path().join("config");
     std::fs::create_dir_all(config.join("integrations")).unwrap();
     std::fs::write(

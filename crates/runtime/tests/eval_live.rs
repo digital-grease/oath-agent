@@ -40,12 +40,12 @@ fn answer(text: &str) -> serde_json::Value {
 /// A person's configuration directory, with a skill in it that no lab may
 /// read.
 struct Config {
-    dir: tempfile::TempDir,
+    dir: crate::scratch::Scratch,
 }
 
 impl Config {
     fn new() -> Self {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::scratch::tempdir().unwrap();
         let skill = dir.path().join("skills/release-review");
         std::fs::create_dir_all(&skill).unwrap();
         std::fs::write(
@@ -215,7 +215,7 @@ fn routing(record: &EvalRunRecord) -> (SubsystemState, String) {
 fn a_live_run_is_held_to_its_deployment_or_left_to_the_router() {
     let config = Config::new();
     config.two("plain answer", "better answer", "");
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::scratch::tempdir().unwrap();
     let exports = exports(dir.path());
 
     let held = lab_in(&exports, "held").live(config.models("plain"));
@@ -347,7 +347,7 @@ async fn a_deployment_reached_over_the_network_makes_a_run_unpinned() {
         "schema_version = 1\n[credentials.work-key]\ndeployment = \"direct\"\nenvironment = \"K\"\n",
     )
     .unwrap();
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::scratch::tempdir().unwrap();
     let lab = lab_in(&exports(dir.path()), "networked")
         .live(config.models("direct"))
         .with_credential_resolver(Arc::new(Resolver));
@@ -408,7 +408,7 @@ fn a_live_experiment_is_bounded_before_it_runs_and_refused_over_its_ceiling() {
         ),
     )
     .unwrap();
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::scratch::tempdir().unwrap();
     let experiments =
         Experiments::new(exports(dir.path()), Timing::Synthetic).live(config.models("plain"));
     let cases = [case("plain")];
@@ -474,7 +474,7 @@ fn a_live_experiment_is_bounded_before_it_runs_and_refused_over_its_ceiling() {
 fn a_live_experiment_holds_its_arms_to_one_deployment_unless_routing_is_the_point() {
     let config = Config::new();
     config.two("answer", "answer", "");
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::scratch::tempdir().unwrap();
     let experiments =
         Experiments::new(exports(dir.path()), Timing::Synthetic).live(config.models("plain"));
     let cases = [case("answer")];
@@ -580,7 +580,7 @@ fn a_live_experiment_holds_its_arms_to_one_deployment_unless_routing_is_the_poin
 fn regret_weighs_a_routers_choice_against_each_other_eligible_route() {
     let config = Config::new();
     config.two("right", "wrong", "");
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::scratch::tempdir().unwrap();
     let exports = exports(dir.path());
     let lab = lab_in(&exports, "routed").live(config.models("plain"));
     let record = block_on(lab.run(&case("right"), &variant(false), &full(), "run")).unwrap();
@@ -629,7 +629,7 @@ fn regret_weighs_a_routers_choice_against_each_other_eligible_route() {
 fn a_live_judge_is_asked_on_its_deployment_in_a_store_of_its_own() {
     let config = Config::new();
     config.two(r#"{"verdict": "PASS"}"#, "unused", "");
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::scratch::tempdir().unwrap();
     let judge = LiveJudge::open(&dir.path().join("judge"), &config.models("plain"), None).unwrap();
     assert_eq!(judge.call_bound(), 0, "a scripted judge costs nothing");
     let judge = Arc::new(judge);
@@ -689,7 +689,7 @@ fn a_route_the_persons_policy_excludes_is_never_sampled() {
         project: false,
     };
 
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::scratch::tempdir().unwrap();
     let exports = exports(dir.path());
     let lab = lab_in(&exports, "private")
         .live(models.clone())
@@ -735,7 +735,7 @@ fn a_judges_spend_is_kept_under_the_experiment_it_judged() {
         serde_json::json!({ "turns": vec![answer(r#"{"verdict": "PASS"}"#); 4] }).to_string(),
     )
     .unwrap();
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::scratch::tempdir().unwrap();
     let judge = Arc::new(
         LiveJudge::open(
             &dir.path().join("eval/judges/plain"),
@@ -824,7 +824,7 @@ fn regret_stops_when_a_reruns_cost_cannot_be_told() {
         .to_string(),
     )
     .unwrap();
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::scratch::tempdir().unwrap();
     let exports = exports(dir.path());
     let lab = lab_in(&exports, "routed").live(config.models("plain"));
     // Room for both of `plain`'s calls, so the second is made.
@@ -874,7 +874,7 @@ fn an_experiment_stops_when_a_trials_cost_cannot_be_told() {
         .to_string(),
     )
     .unwrap();
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::scratch::tempdir().unwrap();
     let experiments =
         Experiments::new(exports(dir.path()), Timing::Synthetic).live(config.models("plain"));
     let mut roomy = case("right");

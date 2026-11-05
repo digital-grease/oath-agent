@@ -140,8 +140,8 @@ fn exports(dir: &Path) -> ExportDirectory {
 // nothing new.
 #[test]
 fn a_pass_records_each_finding_once_and_moves_its_watermark() {
-    let prod = tempfile::tempdir().unwrap();
-    let eval = tempfile::tempdir().unwrap();
+    let prod = crate::scratch::tempdir().unwrap();
+    let eval = crate::scratch::tempdir().unwrap();
     let production = production(prod.path(), 2);
     let exports = exports(eval.path());
     let now = clock().now();
@@ -187,8 +187,8 @@ fn a_pass_records_each_finding_once_and_moves_its_watermark() {
 // the query alone, saying why; a draft holds references and no content.
 #[test]
 fn a_recurring_query_is_drafted_from_the_query_alone_without_a_model() {
-    let prod = tempfile::tempdir().unwrap();
-    let eval = tempfile::tempdir().unwrap();
+    let prod = crate::scratch::tempdir().unwrap();
+    let eval = crate::scratch::tempdir().unwrap();
     let production = Arc::new(production(prod.path(), 3));
     let exports = exports(eval.path());
     mining::mine(&production, &exports, clock().as_ref()).unwrap();
@@ -231,8 +231,8 @@ fn a_recurring_query_is_drafted_from_the_query_alone_without_a_model() {
 // leaves a skeleton saying why.
 #[test]
 fn the_eval_agent_drafts_from_metadata_through_history_mine() {
-    let prod = tempfile::tempdir().unwrap();
-    let eval = tempfile::tempdir().unwrap();
+    let prod = crate::scratch::tempdir().unwrap();
+    let eval = crate::scratch::tempdir().unwrap();
     let production = Arc::new(production(prod.path(), 3));
     let exports = exports(eval.path());
     mining::mine(&production, &exports, clock().as_ref()).unwrap();
@@ -309,8 +309,8 @@ fn the_eval_agent_drafts_from_metadata_through_history_mine() {
 // decided once.
 #[test]
 fn accepting_a_draft_fills_a_case_from_its_session_that_replays() {
-    let prod = tempfile::tempdir().unwrap();
-    let eval = tempfile::tempdir().unwrap();
+    let prod = crate::scratch::tempdir().unwrap();
+    let eval = crate::scratch::tempdir().unwrap();
     let production = Arc::new(production(prod.path(), 3));
     let exports = exports(eval.path());
     mining::mine(&production, &exports, clock().as_ref()).unwrap();
@@ -342,7 +342,7 @@ fn accepting_a_draft_fills_a_case_from_its_session_that_replays() {
     // file the session read given back as its fixture.
     let mut replay = case.clone();
     replay.fixture = rereading("x").fixture;
-    let lab_dir = tempfile::tempdir().unwrap();
+    let lab_dir = crate::scratch::tempdir().unwrap();
     let lab = Lab::open(
         lab_dir.path(),
         clock(),
@@ -395,8 +395,8 @@ fn later(seconds: i128) -> Arc<dyn Clock> {
 // on something no longer true, though the session itself never ran again.
 #[test]
 fn a_memory_corrected_after_its_session_went_quiet_is_still_found() {
-    let prod = tempfile::tempdir().unwrap();
-    let eval = tempfile::tempdir().unwrap();
+    let prod = crate::scratch::tempdir().unwrap();
+    let eval = crate::scratch::tempdir().unwrap();
     let mut recalling = rereading("recalls");
     recalling.prompt = "how do we run the tests with nextest?".into();
     recalling.model = ModelFixture::Scripted {
@@ -486,8 +486,8 @@ fn a_memory_corrected_after_its_session_went_quiet_is_still_found() {
 // agent is never asked.
 #[test]
 fn a_draft_the_budget_has_no_room_for_is_a_skeleton_and_costs_nothing() {
-    let prod = tempfile::tempdir().unwrap();
-    let eval = tempfile::tempdir().unwrap();
+    let prod = crate::scratch::tempdir().unwrap();
+    let eval = crate::scratch::tempdir().unwrap();
     let production = Arc::new(production(prod.path(), 3));
     let exports = exports(eval.path());
     mining::mine(&production, &exports, clock().as_ref()).unwrap();
@@ -568,8 +568,8 @@ impl Clock for Interleaved {
 // findings are kept.
 #[test]
 fn a_session_deleted_while_a_pass_reads_it_leaves_no_finding_of_it() {
-    let prod = tempfile::tempdir().unwrap();
-    let state = tempfile::tempdir().unwrap();
+    let prod = crate::scratch::tempdir().unwrap();
+    let state = crate::scratch::tempdir().unwrap();
     let production = production(prod.path(), 2);
     let eval_dir = state.path().join(mining::EVAL_DIR);
     let exports = exports(&eval_dir);

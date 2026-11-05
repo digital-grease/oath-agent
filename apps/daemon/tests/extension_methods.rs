@@ -24,7 +24,7 @@ fn write(path: &Path, content: &str) {
 }
 
 struct Lab {
-    _dir: tempfile::TempDir,
+    _dir: crate::common::Scratch,
     project: std::path::PathBuf,
     host: ExtensionHost,
     db: Arc<Database>,
@@ -42,7 +42,7 @@ impl Lab {
     /// The same, with `extra` files written first, each by its path within
     /// the lab's root, `{project}` and `{root}` in its content replaced.
     fn with(extra: &[(&str, &str)]) -> Self {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::common::tempdir().unwrap();
         let root = std::fs::canonicalize(dir.path()).unwrap();
         let project = root.join("repo");
         for (path, content) in extra {

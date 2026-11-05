@@ -49,7 +49,7 @@ pub(crate) const PNG: &[u8] = &[
 pub(crate) const CLOUD: &str = "https://api.example/v1/messages";
 
 pub(crate) struct Lab {
-    pub(crate) dir: tempfile::TempDir,
+    pub(crate) dir: crate::scratch::Scratch,
     pub(crate) db: Arc<Database>,
     pub(crate) writer: Arc<EventWriter>,
     artifacts: Arc<dyn ArtifactStore>,
@@ -58,7 +58,7 @@ pub(crate) struct Lab {
 
 impl Lab {
     pub(crate) fn new() -> Self {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::scratch::tempdir().unwrap();
         std::fs::create_dir_all(dir.path().join("workspace")).unwrap();
         std::fs::create_dir_all(dir.path().join("config")).unwrap();
         std::fs::write(dir.path().join("workspace/notes.txt"), "a note\n").unwrap();

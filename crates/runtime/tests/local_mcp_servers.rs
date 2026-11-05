@@ -105,7 +105,7 @@ for line in sys.stdin:
 "#;
 
 struct Lab {
-    _dir: tempfile::TempDir,
+    _dir: crate::scratch::Scratch,
     root: PathBuf,
     db: Arc<Database>,
     writer: Arc<EventWriter>,
@@ -124,7 +124,7 @@ impl Lab {
             Path::new("/usr/bin/python3").exists(),
             "these tests run their server with /usr/bin/python3"
         );
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::scratch::tempdir().unwrap();
         let root = std::fs::canonicalize(dir.path()).unwrap();
         std::fs::create_dir_all(root.join("workspace")).unwrap();
         std::fs::write(root.join("workspace/present.txt"), "here").unwrap();

@@ -51,7 +51,7 @@ fn text(message: &str) -> serde_json::Value {
 // their terminal, a digest not current refused.
 #[test]
 fn a_person_accepts_an_instruction_file_an_agent_rewrote_at_their_terminal() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::scratch::tempdir().unwrap();
     let project = dir.path().join("project");
     std::fs::create_dir_all(&project).unwrap();
     std::fs::create_dir_all(dir.path().join("run")).unwrap();

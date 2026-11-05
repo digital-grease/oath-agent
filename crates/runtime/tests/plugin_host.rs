@@ -135,7 +135,7 @@ log("input closed")
 "#;
 
 struct Lab {
-    _dir: tempfile::TempDir,
+    _dir: crate::scratch::Scratch,
     root: PathBuf,
     db: Arc<Database>,
     writer: Arc<EventWriter>,
@@ -155,7 +155,7 @@ impl Lab {
             Path::new("/usr/bin/python3").exists(),
             "these tests run their exporter with /usr/bin/python3"
         );
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::scratch::tempdir().unwrap();
         let root = std::fs::canonicalize(dir.path()).unwrap();
         std::fs::write(root.join("secret.txt"), "the host's").unwrap();
         let db = Arc::new(Database::open(DatabaseConfig::new(root.join("state.db"))).unwrap());
@@ -1752,7 +1752,7 @@ async fn a_python_plugins_environment_linked_to_the_cache_is_made_again_before_i
     oath_runtime::python::install(&shared)
         .expect("the managed Python runtime provisions (needs uv, and the network once)");
     // A data directory of its own, beside the shared runtime and its cache.
-    let root = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let root = crate::scratch::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
     let data = root.path().join("data");
     std::fs::create_dir_all(&data).unwrap();
     std::os::unix::fs::symlink(shared.join("python"), data.join("python")).unwrap();

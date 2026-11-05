@@ -950,7 +950,7 @@ fn a_host_without_a_delegated_cgroup_runs_nothing_and_records_it() {
     // subtree is found once a process, so the host here is this binary run
     // again as the helper above, with no session bus.
     bubblewrap();
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::common::tempdir().unwrap();
     let report = dir.path().join("report");
     let output = std::process::Command::new(std::env::current_exe().unwrap())
         .args([

@@ -44,8 +44,8 @@ const SMALLER_BUDGET: &str = "schema_version = 1\n\
 
 #[test]
 fn the_policy_in_effect_is_shown_with_its_bounds_and_a_bad_file_is_set_aside() {
-    let data = tempfile::tempdir().unwrap();
-    let config = tempfile::tempdir().unwrap();
+    let data = crate::scratch::tempdir().unwrap();
+    let config = crate::scratch::tempdir().unwrap();
     let shown = ok(&oath(data.path(), config.path(), &["eval", "policy"]));
     assert!(shown.starts_with("harness policy version 1"), "{shown}");
     assert!(shown.contains("built in"), "{shown}");
@@ -91,8 +91,8 @@ fn the_policy_in_effect_is_shown_with_its_bounds_and_a_bad_file_is_set_aside() {
 // person's file.
 #[test]
 fn a_tried_table_is_promoted_into_the_persons_harness_file() {
-    let data = tempfile::tempdir().unwrap();
-    let config = tempfile::tempdir().unwrap();
+    let data = crate::scratch::tempdir().unwrap();
+    let config = crate::scratch::tempdir().unwrap();
     let corpus = corpus();
     let corpus = corpus.to_str().unwrap();
     let tried = data.path().join("smaller-budget.toml");

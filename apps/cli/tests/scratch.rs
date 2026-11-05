@@ -1,0 +1,154 @@
+//! What a test leaves behind: nothing.
+//!
+//! A test's temporary directory can come to hold a tree the host made
+//! read-only, an explorer's `SNAPSHOT_RO` view among them, or a directory a
+//! sandboxed process made unreadable; removing the directory cannot enter
+//! either, and `tempfile` says nothing when its removal fails, so the tree
+//! outlives the test. [`Scratch`] makes every directory under it writable
+//! again before it is removed, through the host's own handle walk
+//! (`oath_execution::isolation::make_removable`, through
+//! `oath_runtime::make_removable`), which follows no link out
+//! of it, and says on standard error what it could not remove.
+//!
+//! A test that starts a daemon or a host as a process of its own holds it
+//! in a [`Started`], which ends it and waits for it when dropped, so a
+//! failed assertion leaves nothing running.
+//!
+//! One file, shared by each of this crate's test binaries.
+
+// Shared by test binaries that each use part of it.
+#![allow(
+    dead_code,
+    reason = "each test binary uses a different part of this module"
+)]
+
+use std::path::Path;
+use std::process::{Child, Output};
+use std::time::{Duration, Instant};
+
+/// A temporary directory, removed whole when dropped, read-only trees
+/// under it included.
+#[derive(Debug)]
+pub(crate) struct Scratch(Option<tempfile::TempDir>);
+
+impl Scratch {
+    pub(crate) fn new() -> Self {
+        Self(Some(tempfile::tempdir().expect("a temporary directory")))
+    }
+
+    pub(crate) fn path(&self) -> &Path {
+        self.0.as_ref().expect("held until dropped").path()
+    }
+}
+
+impl Default for Scratch {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl AsRef<Path> for Scratch {
+    fn as_ref(&self) -> &Path {
+        self.path()
+    }
+}
+
+/// A [`Scratch`] in the system's temporary directory, as
+/// `tempfile::tempdir` makes one: what every fixture of this binary makes
+/// its directory with.
+///
+/// # Errors
+///
+/// When the directory cannot be made.
+pub(crate) fn tempdir() -> std::io::Result<Scratch> {
+    tempfile::tempdir().map(|dir| Scratch(Some(dir)))
+}
+
+/// A [`Scratch`] in `dir`, as `tempfile::tempdir_in` makes one.
+///
+/// # Errors
+///
+/// When the directory cannot be made.
+pub(crate) fn tempdir_in(dir: impl AsRef<Path>) -> std::io::Result<Scratch> {
+    tempfile::tempdir_in(dir).map(|made| Scratch(Some(made)))
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        use std::io::Write as _;
+        let Some(dir) = self.0.take() else { return };
+        let path = dir.path().to_owned();
+        if let Err(error) = oath_runtime::make_removable(&path) {
+            let _ = writeln!(
+                std::io::stderr(),
+                "{} could not be made writable to remove: {error}",
+                path.display()
+            );
+        }
+        if let Err(error) = dir.close() {
+            let _ = writeln!(
+                std::io::stderr(),
+                "{} was not removed whole: {error}",
+                path.display()
+            );
+        }
+    }
+}
+
+/// A process the test started, ended with `SIGTERM` and waited for when
+/// dropped, killed if it has not ended within thirty seconds.
+#[derive(Debug)]
+pub(crate) struct Started(Option<Child>);
+
+impl Started {
+    pub(crate) const fn new(child: Child) -> Self {
+        Self(Some(child))
+    }
+
+    pub(crate) fn id(&self) -> u32 {
+        self.0.as_ref().map_or(0, Child::id)
+    }
+
+    pub(crate) fn child(&mut self) -> &mut Child {
+        self.0.as_mut().expect("held until dropped")
+    }
+
+    /// The process, no longer ended on drop: the test waits for it itself.
+    pub(crate) fn into_child(mut self) -> Child {
+        self.0.take().expect("held until dropped")
+    }
+
+    /// Wait for the process to end by itself, and what it printed.
+    pub(crate) fn wait_with_output(self) -> Output {
+        self.into_child()
+            .wait_with_output()
+            .expect("wait for the process")
+    }
+}
+
+impl Drop for Started {
+    fn drop(&mut self) {
+        let Some(mut child) = self.0.take() else {
+            return;
+        };
+        // One the test already waited for is never signalled: its number
+        // may be another process's by now.
+        if !matches!(child.try_wait(), Ok(None)) {
+            return;
+        }
+        if let Ok(pid) = i32::try_from(child.id())
+            && let Some(pid) = rustix::process::Pid::from_raw(pid)
+        {
+            let _ = rustix::process::kill_process(pid, rustix::process::Signal::TERM);
+        }
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while child.try_wait().ok().flatten().is_none() {
+            if Instant::now() > deadline {
+                let _ = child.kill();
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let _ = child.wait();
+    }
+}

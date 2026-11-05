@@ -45,7 +45,7 @@ fn run_ids(stdout: &str) -> Vec<String> {
 // not is a regression this test reports.
 #[test]
 fn the_project_corpus_search_set_passes_through_the_installed_binary() {
-    let data = tempfile::tempdir().unwrap();
+    let data = crate::scratch::tempdir().unwrap();
     let corpus = corpus();
     let listed = ok(&oath(
         data.path(),
@@ -77,7 +77,7 @@ fn the_project_corpus_search_set_passes_through_the_installed_binary() {
 // indistinguishable from nothing to a reader without the run-scoped token.
 #[test]
 fn a_held_out_case_runs_only_for_a_named_purpose_and_is_listed_to_no_one() {
-    let data = tempfile::tempdir().unwrap();
+    let data = crate::scratch::tempdir().unwrap();
     let corpus = corpus();
     let out = ok(&oath(
         data.path(),
@@ -109,7 +109,7 @@ fn a_held_out_case_runs_only_for_a_named_purpose_and_is_listed_to_no_one() {
 // is opened rather than the first reused.
 #[test]
 fn the_same_seed_makes_the_same_runs_in_a_new_lab() {
-    let data = tempfile::tempdir().unwrap();
+    let data = crate::scratch::tempdir().unwrap();
     let corpus = corpus();
     let args = [
         "eval",
@@ -132,8 +132,8 @@ fn the_same_seed_makes_the_same_runs_in_a_new_lab() {
 // scored by the person, whose latest score decides it for a reader at FULL.
 #[test]
 fn runs_are_shown_compared_and_scored_from_the_evaluation_store() {
-    let data = tempfile::tempdir().unwrap();
-    let corpus = tempfile::tempdir().unwrap();
+    let data = crate::scratch::tempdir().unwrap();
+    let corpus = crate::scratch::tempdir().unwrap();
     std::fs::create_dir_all(corpus.path().join("search")).unwrap();
     std::fs::write(
         corpus.path().join("search/rubric.toml"),
@@ -235,7 +235,7 @@ fn experiment_id(stdout: &str) -> String {
 // is refused.
 #[test]
 fn an_ablation_runs_in_pairs_and_waits_for_its_held_out_set() {
-    let data = tempfile::tempdir().unwrap();
+    let data = crate::scratch::tempdir().unwrap();
     let corpus = corpus();
     let corpus = corpus.to_str().unwrap();
     let out = ok(&oath(
@@ -351,8 +351,8 @@ fn oath_configured(data: &Path, config: &Path, arguments: &[&str]) -> Output {
 // the other eligible route, and the study is listed.
 #[test]
 fn a_live_run_and_its_routing_regret_through_the_installed_binary() {
-    let data = tempfile::tempdir().unwrap();
-    let config = tempfile::tempdir().unwrap();
+    let data = crate::scratch::tempdir().unwrap();
+    let config = crate::scratch::tempdir().unwrap();
     let oath_dir = config.path().join("oath");
     std::fs::create_dir_all(&oath_dir).unwrap();
     let script = |name: &str, text: &str| {
@@ -382,7 +382,7 @@ fn a_live_run_and_its_routing_regret_through_the_installed_binary() {
         ),
     )
     .unwrap();
-    let corpus = tempfile::tempdir().unwrap();
+    let corpus = crate::scratch::tempdir().unwrap();
     std::fs::create_dir_all(corpus.path().join("search")).unwrap();
     std::fs::write(
         corpus.path().join("search/greet.toml"),
@@ -482,7 +482,7 @@ cite = ["hello"]
 // source removed.
 #[test]
 fn a_forgotten_lab_keeps_its_runs_as_metadata_and_nothing_they_said() {
-    let data = tempfile::tempdir().unwrap();
+    let data = crate::scratch::tempdir().unwrap();
     let corpus = corpus();
     let ran = ok(&oath(
         data.path(),

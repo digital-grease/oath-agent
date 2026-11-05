@@ -248,7 +248,7 @@ pub(crate) fn configuration(server: &Path, extra: &str) -> String {
 // ── The lab ────────────────────────────────────────────────────────────────
 
 pub(crate) struct Lab {
-    _dir: tempfile::TempDir,
+    _dir: crate::scratch::Scratch,
     pub(crate) root: PathBuf,
     pub(crate) db: Arc<Database>,
     pub(crate) writer: Arc<EventWriter>,
@@ -270,7 +270,7 @@ impl Lab {
             Path::new("/usr/bin/python3").exists(),
             "these tests run their server with /usr/bin/python3"
         );
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::scratch::tempdir().unwrap();
         let root = std::fs::canonicalize(dir.path()).unwrap();
         std::fs::create_dir_all(root.join("workspace")).unwrap();
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();

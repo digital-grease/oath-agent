@@ -136,7 +136,7 @@ fn block_on<F: std::future::Future>(future: F) -> F::Output {
 
 /// Run `case` under `variant` in a lab of its own, with its records.
 fn run(case: &EvalCase, variant: &HarnessVariant) -> (EvalRunRecord, SourceRecords) {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::scratch::tempdir().unwrap();
     let lab = Lab::open(
         dir.path(),
         Arc::new(FixedClock::new(Timestamp::UNIX_EPOCH, 1_000_000)),
@@ -201,7 +201,7 @@ fn a_variants_policy_reaches_every_compilation_and_every_recall() {
 // once is a confound and refused before it runs.
 #[test]
 fn a_candidate_changing_two_tables_is_refused_as_a_confound() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::scratch::tempdir().unwrap();
     let experiments = experiments(dir.path());
     let corpus = corpus();
     let mut both = smaller_budget();
@@ -284,8 +284,8 @@ fn now() -> Timestamp {
 // effect; a host then runs under it, and the promotion is recorded once.
 #[test]
 fn a_table_promoted_after_every_gate_passed_is_what_a_host_runs_next() {
-    let dir = tempfile::tempdir().unwrap();
-    let config = tempfile::tempdir().unwrap();
+    let dir = crate::scratch::tempdir().unwrap();
+    let config = crate::scratch::tempdir().unwrap();
     let experiments = experiments(dir.path());
     let corpus = corpus();
     let targets = targets(config.path());
@@ -307,7 +307,7 @@ fn a_table_promoted_after_every_gate_passed_is_what_a_host_runs_next() {
     );
     assert!(!targets.harness.user.as_ref().unwrap().exists());
 
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::scratch::tempdir().unwrap();
     let experiments = self::experiments(dir.path());
     let manifest = concluded(&experiments, smaller_budget());
     let promoted = promote(
@@ -367,8 +367,8 @@ fn a_table_promoted_after_every_gate_passed_is_what_a_host_runs_next() {
 // off in a lab is never promoted into a person's configuration.
 #[test]
 fn a_stale_baseline_or_a_subsystem_switch_is_not_promoted() {
-    let dir = tempfile::tempdir().unwrap();
-    let config = tempfile::tempdir().unwrap();
+    let dir = crate::scratch::tempdir().unwrap();
+    let config = crate::scratch::tempdir().unwrap();
     let experiments = experiments(dir.path());
     let targets = targets(config.path());
     let manifest = concluded(&experiments, smaller_budget());
@@ -396,7 +396,7 @@ fn a_stale_baseline_or_a_subsystem_switch_is_not_promoted() {
     );
     assert!(!targets.harness.user.as_ref().unwrap().exists());
 
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::scratch::tempdir().unwrap();
     let experiments = self::experiments(dir.path());
     let ablation = baseline().without(Subsystem::Memory, "no-memory");
     let manifest = concluded(&experiments, ablation);

@@ -178,7 +178,7 @@ for line in sys.stdin:
 "#;
 
 pub(crate) struct Lab {
-    _dir: tempfile::TempDir,
+    _dir: crate::scratch::Scratch,
     pub(crate) root: PathBuf,
     pub(crate) db: Arc<Database>,
     pub(crate) writer: Arc<EventWriter>,
@@ -193,7 +193,7 @@ impl Lab {
     /// asking to read it.
     pub(crate) async fn new() -> Self {
         let (port, called) = tracker().await;
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::scratch::tempdir().unwrap();
         let root = std::fs::canonicalize(dir.path()).unwrap();
         std::fs::create_dir_all(root.join("workspace/sub")).unwrap();
         std::fs::write(root.join("workspace/sub/a.txt"), "a\n").unwrap();

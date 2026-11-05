@@ -41,7 +41,7 @@ const ROOT: &str = "schema_version = 1\nname = \"root\"\nversion = 2\n\
     instructions = \"Plan before you act, and say the plan.\"\n";
 
 struct Lab {
-    dir: tempfile::TempDir,
+    dir: crate::scratch::Scratch,
     db: Arc<Database>,
     writer: Arc<EventWriter>,
     artifacts: Arc<dyn ArtifactStore>,
@@ -50,7 +50,7 @@ struct Lab {
 
 impl Lab {
     fn new() -> Self {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::scratch::tempdir().unwrap();
         std::fs::create_dir_all(dir.path().join("workspace/src")).unwrap();
         std::fs::write(dir.path().join("workspace/src/lib.rs"), "pub fn add() {}\n").unwrap();
         std::fs::create_dir_all(dir.path().join("profiles")).unwrap();
@@ -364,7 +364,7 @@ fn lab_in(dir: &Path) -> EvalLab {
 #[test]
 fn a_variant_tries_a_profile_version_no_one_adopted() {
     let proposed = oath_runtime::profiles::parse(ROOT, None).unwrap();
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::scratch::tempdir().unwrap();
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()

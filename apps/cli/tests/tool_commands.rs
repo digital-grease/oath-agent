@@ -55,8 +55,8 @@ fn digest(byte: char) -> String {
 /// a listing, with its tools as a server that changed one since its tools
 /// were accepted, and listed another after, left them: `get_issue` changed,
 /// `close_issue` new, `list_issues` as accepted.
-fn lab() -> tempfile::TempDir {
-    let dir = tempfile::tempdir().unwrap();
+fn lab() -> crate::scratch::Scratch {
+    let dir = crate::scratch::tempdir().unwrap();
     for sub in ["config/oath/integrations", "state", "run", "workspace"] {
         std::fs::create_dir_all(dir.path().join(sub)).unwrap();
     }

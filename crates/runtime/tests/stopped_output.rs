@@ -56,7 +56,7 @@ fn texts(body: &str) -> String {
 /// Run one prompt against `turns` on a host whose model is a live adapter's
 /// at a loopback server, Python run when `python`; every request's body.
 async fn sent(turns: &[Value], python: bool) -> Vec<String> {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::scratch::tempdir().unwrap();
     std::fs::create_dir_all(dir.path().join("workspace/src")).unwrap();
     std::fs::write(dir.path().join("workspace/src/lib.rs"), "pub fn one() {}\n").unwrap();
     let config = dir.path().join("config");

@@ -22,7 +22,7 @@ use oath_store::repository::{context, inference, session as session_repo};
 use oath_store::{Database, DatabaseConfig, EventQuery, EventStore, EventWriter};
 
 struct Harness {
-    _dir: tempfile::TempDir,
+    _dir: crate::scratch::Scratch,
     db: Arc<Database>,
     writer: Arc<EventWriter>,
     artifacts: Arc<dyn ArtifactStore>,
@@ -37,7 +37,7 @@ impl Harness {
 
     /// A runtime whose model follows `script`.
     fn with(script: Vec<serde_json::Value>) -> Self {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::scratch::tempdir().unwrap();
         let workspace = dir.path().join("workspace");
         std::fs::create_dir_all(workspace.join("src")).unwrap();
         std::fs::write(workspace.join("src/lib.rs"), "fn one() {}\n").unwrap();
@@ -498,7 +498,7 @@ fn conversation(newer: &[usize]) -> Vec<String> {
 /// `window` tokens, which keeps each body it is sent, as a live model reads
 /// it after the split every adapter renders through.
 struct Live {
-    dir: tempfile::TempDir,
+    dir: crate::scratch::Scratch,
     db: Arc<Database>,
     writer: Arc<EventWriter>,
     artifacts: Arc<dyn ArtifactStore>,
@@ -507,7 +507,7 @@ struct Live {
 
 impl Live {
     async fn new(window: u64) -> Self {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::scratch::tempdir().unwrap();
         let workspace = dir.path().join("workspace");
         std::fs::create_dir_all(workspace.join("src")).unwrap();
         std::fs::write(workspace.join("src/lib.rs"), "fn one() {}\n").unwrap();
@@ -1177,7 +1177,7 @@ fn corpus_case(id: &str) -> oath_telemetry::eval::EvalCase {
 }
 
 async fn run_case(case: &oath_telemetry::eval::EvalCase) -> oath_telemetry::eval::EvalRunRecord {
-    let root = tempfile::tempdir().unwrap();
+    let root = crate::scratch::tempdir().unwrap();
     let lab = oath_runtime::eval::Lab::open(
         root.path(),
         Arc::new(FixedClock::new(Timestamp::UNIX_EPOCH, 1_000_000)),

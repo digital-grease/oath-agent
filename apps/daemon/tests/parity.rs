@@ -210,7 +210,7 @@ async fn one_daemon_serves_many_sessions() {
 
 /// Run the scenario with the runtime in this process.
 async fn run_embedded() -> Record {
-    let dir = tempfile::tempdir().expect("temp dir");
+    let dir = crate::common::tempdir().expect("temp dir");
     let data_dir = dir.path().join("data");
     let workspace = dir.path().join("workspace");
     std::fs::create_dir_all(&data_dir).unwrap();

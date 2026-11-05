@@ -14,12 +14,12 @@ use oath_store::{Database, DatabaseConfig, EventQuery, EventStore as _, SqliteEv
 
 /// A data directory, a project and the managed Python runtime.
 struct Lab {
-    dir: tempfile::TempDir,
+    dir: crate::scratch::Scratch,
 }
 
 impl Lab {
     fn new() -> Self {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::scratch::tempdir().unwrap();
         for sub in ["data", "repo", "run", "state", "config"] {
             std::fs::create_dir_all(dir.path().join(sub)).unwrap();
         }
