@@ -5854,6 +5854,20 @@ impl TurnRunner<'_> {
         match self.checkpoint(handle, turn_id, progress, &all, recent.tail_start) {
             Ok(Some((checkpoint, body))) => {
                 fragments.push(crate::checkpoint::fragment(&checkpoint, &body, &all));
+                // The person's words the checkpoint covers, whole within a
+                // budget at P2, those still in the tail left to it. A stored
+                // message read back is bounded by the budget; one that cannot
+                // be read is described.
+                if let Some(requests) = crate::checkpoint::requests_fragment(
+                    &checkpoint,
+                    &body,
+                    &all,
+                    recent.tail_start,
+                    Some(handle.trigger_event),
+                    &|artifact, most| self.artifacts.range(artifact, 0, most).ok(),
+                ) {
+                    fragments.push(requests);
+                }
             }
             Ok(None) => {}
             Err(error) => {

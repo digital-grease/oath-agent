@@ -9,14 +9,20 @@
 //! so purging the history a checkpoint covers reaches what it shows.
 //!
 //! A checkpoint's successor is assembled from it, the records, and the events
-//! since it: its lists are carried forward and added to, never summarized
-//! again.
+//! since it: its lists are carried forward and added to, never summarized again.
+//!
+//! The person's words a checkpoint covers are no longer cut to an excerpt in it:
+//! [`requests_fragment`] reads them from the ledger by identity and hands them to
+//! `oath_cognition::context::requests`, which keeps them whole within a budget at
+//! P2, and the checkpoint's own request list is a pointer to that fragment. Nothing
+//! is migrated: the body held requests by identity before and still does.
 
 use oath_cognition::context::FragmentSource;
+use oath_cognition::context::requests::{self, Request, Words};
 use oath_core::checkpoint::{CheckpointBody, CheckpointHandle, ContextCheckpoint};
 use oath_core::context::{ContextAuthority, ContextPriority, Fidelity, FragmentKind, SemanticRole};
 use oath_core::event::{ContentRef, DomainEvent, EventEnvelope, GlobalSeq};
-use oath_core::ids::{EventId, MemoryId, OperationId};
+use oath_core::ids::{ArtifactId, EventId, MemoryId, OperationId};
 use oath_core::task::{Task, TaskConstraint, TaskState};
 
 /// How many messages before the transcript tail no checkpoint covers it takes
@@ -25,13 +31,6 @@ use oath_core::task::{Task, TaskConstraint, TaskState};
 /// **Provisional**: enough that a short exchange does not make a checkpoint
 /// every turn, few enough that what leaves the tail is soon covered.
 pub const CHECKPOINT_AFTER_MESSAGES: usize = 10;
-
-/// How much of a request a checkpoint shows. **Provisional**: enough to
-/// recognize it and find it with `history.read`.
-pub const REQUEST_CHARS: usize = 200;
-
-/// How many of the latest requests a `COMPACT` rendering lists.
-pub const COMPACT_REQUESTS: usize = 5;
 
 /// Whether a checkpoint is due before a compilation, and through which event.
 ///
@@ -172,22 +171,24 @@ pub fn assemble(
 /// lowest standing, since it is navigation and the records it repeats are
 /// rendered beside it with their own.
 ///
-/// `events` are the session's, from which a request's words and a failure's
-/// gist are read; one purged or missing is shown by identity alone.
+/// `events` are the session's, from which a failure's gist is read; one
+/// purged or missing is shown by identity alone. The person's requests are
+/// not listed here: each rendering points to [`requests_fragment`]'s, which
+/// holds their words.
 #[must_use]
 pub fn fragment(
     checkpoint: &ContextCheckpoint,
     body: &CheckpointBody,
     events: &[EventEnvelope],
 ) -> FragmentSource {
-    let by_id: std::collections::HashMap<EventId, &EventEnvelope> =
-        events.iter().map(|event| (event.id, event)).collect();
-    let request = |id: &EventId| match by_id.get(id).map(|e| &e.payload) {
-        Some(DomainEvent::UserMessageReceived(message)) => {
-            format!("{id}: {}", opening(&content_text(&message.content)))
-        }
-        _ => id.to_string(),
-    };
+    let requests = (!body.requests.is_empty()).then(|| {
+        format!(
+            "{} of the person's messages; their words are in {}, or in the transcript tail \
+             for those still in it",
+            body.requests.len(),
+            requests::source_ref(checkpoint.id)
+        )
+    });
     let failure = |operation: &OperationId| {
         let gist = events
             .iter()
@@ -206,8 +207,8 @@ pub fn fragment(
     let header = format!(
         "Checkpoint {} covers this session's history up to its transcript tail. It is \
          navigation, not evidence: the task's records shown beside it are what is true. \
-         history.search finds what it names, and history.read reads on from any request it \
-         lists.",
+         history.search finds what it names, and history.read reads on from any of the \
+         person's messages it points to.",
         checkpoint.sequence
     );
 
@@ -233,11 +234,7 @@ pub fn fragment(
         "failures",
         &body.known_failures.iter().map(failure).collect::<Vec<_>>(),
     );
-    section(
-        &mut full,
-        "requests",
-        &body.requests.iter().map(request).collect::<Vec<_>>(),
-    );
+    section(&mut full, "requests", requests.as_slice());
     section(
         &mut full,
         "operations and processes",
@@ -264,15 +261,7 @@ pub fn fragment(
     section(&mut compact, "pending", &body.pending_work);
     section(&mut compact, "unresolved", &body.unresolved);
     section(&mut compact, "files changed", &body.files_changed);
-    let latest: Vec<String> = body
-        .requests
-        .iter()
-        .rev()
-        .take(COMPACT_REQUESTS)
-        .rev()
-        .map(request)
-        .collect();
-    section(&mut compact, "latest requests", &latest);
+    section(&mut compact, "requests", requests.as_slice());
     compact.push_str(&format!(
         "and {} request(s), {} operation(s) and process(es), {} failure(s), {} memory(ies) and {} \
          artifact(s) in all\n",
@@ -353,18 +342,79 @@ fn argument_path(arguments: &str) -> Option<String> {
         .map(str::to_owned)
 }
 
-fn content_text(content: &ContentRef) -> String {
-    match content {
-        ContentRef::Inline { text, .. } => text.clone(),
-        ContentRef::Artifact { digest_text, .. } => digest_text.clone(),
-    }
+/// The fragment of the person's words `checkpoint` covers, or nothing if
+/// none is outside the transcript tail (`oath_cognition::context::requests`).
+///
+/// `events` are those the compilation's recent past was read from, and
+/// `tail_start` the index among them of the transcript tail's first message:
+/// a message at or after it is in the verbatim tail and is not repeated, and
+/// `trigger`, the message that started the turn, is its P1 instruction. Each
+/// message's words are read from the ledger by its identity, its own content
+/// alone: never an MCP prompt's answer, which is the server's, nor what an
+/// editor attached, which is evidence. A message stored as an artifact for
+/// its size is read back through `read`, its first bytes at most: enough for the
+/// budget, and one longer than the budget could ever hold whole, or one that cannot be
+/// read, is described by its event's digest. A message not among `events` is shown by
+/// identity alone.
+#[must_use]
+pub fn requests_fragment(
+    checkpoint: &ContextCheckpoint,
+    body: &CheckpointBody,
+    events: &[EventEnvelope],
+    tail_start: usize,
+    trigger: Option<EventId>,
+    read: &dyn Fn(ArtifactId, u64) -> Option<Vec<u8>>,
+) -> Option<FragmentSource> {
+    let position: std::collections::HashMap<EventId, usize> = events
+        .iter()
+        .enumerate()
+        .map(|(index, event)| (event.id, index))
+        .collect();
+    let covered: Vec<Request> = body
+        .requests
+        .iter()
+        .filter(|id| Some(**id) != trigger)
+        .filter(|id| position.get(*id).is_none_or(|index| *index < tail_start))
+        .filter_map(|id| {
+            let words = match position.get(id).map(|index| &events[*index].payload) {
+                Some(DomainEvent::UserMessageReceived(message)) => {
+                    match words_of(&message.content, read) {
+                        // A message with no words of its own, an MCP prompt
+                        // invoked with nothing said, has nothing to keep.
+                        Words::Recorded(text) if text.trim().is_empty() => return None,
+                        words => words,
+                    }
+                }
+                _ => Words::Gone,
+            };
+            Some(Request {
+                event_id: *id,
+                words,
+            })
+        })
+        .collect();
+    requests::fragment(checkpoint.id, &covered)
 }
 
-fn opening(text: &str) -> String {
-    let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    if flat.chars().count() <= REQUEST_CHARS {
-        flat
-    } else {
-        format!("{}…", flat.chars().take(REQUEST_CHARS).collect::<String>())
+/// The most bytes of a stored message read for the budget: four for each of
+/// its characters, the most any character takes in UTF-8, and one more to
+/// tell a message that is longer.
+const MOST_READ: u64 = requests::BUDGET_CHARS as u64 * 4 + 1;
+
+/// What the ledger holds of a message's words.
+fn words_of(content: &ContentRef, read: &dyn Fn(ArtifactId, u64) -> Option<Vec<u8>>) -> Words {
+    match content {
+        ContentRef::Inline { text, .. } => Words::Recorded(text.clone()),
+        ContentRef::Artifact {
+            artifact_id,
+            digest_text,
+            ..
+        } => match read(*artifact_id, MOST_READ) {
+            Some(bytes) if (bytes.len() as u64) < MOST_READ => match String::from_utf8(bytes) {
+                Ok(text) => Words::Recorded(text),
+                Err(_) => Words::Opening(digest_text.clone()),
+            },
+            _ => Words::Opening(digest_text.clone()),
+        },
     }
 }

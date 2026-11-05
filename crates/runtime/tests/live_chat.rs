@@ -172,6 +172,17 @@ pub(crate) fn holds_hidden(body: &str) -> bool {
         || body.chars().any(oath_core::text::is_stripped)
 }
 
+/// A body's text as the model reads it: every string in it, decoded, one to
+/// a line, so a test finds the words a fragment rendered rather than their
+/// JSON escape.
+pub(crate) fn sent_text(body: &str) -> String {
+    let mut texts = String::new();
+    if let Ok(value) = serde_json::from_str::<Value>(body) {
+        collect(&value, &mut texts);
+    }
+    texts
+}
+
 fn collect(value: &Value, out: &mut String) {
     match value {
         Value::String(text) => {

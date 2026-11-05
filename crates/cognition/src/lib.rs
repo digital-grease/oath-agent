@@ -72,6 +72,13 @@
 //!   `SENSITIVE` or `SECRET_ADJACENT` requires a route that stays on the
 //!   host.
 //!
+//! # Scope
+//!
+//! * [`context`]: the person's earlier words a checkpoint covers, one P2
+//!   fragment at the transcript's standing, newest first and each whole
+//!   within a budget, the rest as excerpts with their identities, and a
+//!   cheaper rendering for a route too small for them.
+//!
 //! # What is deliberately absent
 //!
 //! Context checkpoints are assembled by the runtime, which holds the records

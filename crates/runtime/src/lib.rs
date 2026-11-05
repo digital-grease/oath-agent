@@ -61,10 +61,11 @@
 //!
 //! [`observation`] turns a tool's recorded result into a fragment in any later compilation, at four fidelities, kept
 //! as a pointer once a file it was read from has changed; [`checkpoint`] assembles what compaction leaves in place of
-//! the history that leaves the transcript tail, from records and never by a model. [`history_tools`] lets the agent
-//! page its own session's history back in under `history.read`, and [`inspect`] is what a person reads to learn why a
-//! context held what it did, and to list and read their memory: the reads behind `context.inspect`, `memory.inspect`
-//! and `agent.inspect`.
+//! the history that leaves the transcript tail, from records and never by a model reads the person's words it covers
+//! from the ledger for the fragment that keeps them whole within a budget at P2, its own request list a pointer to
+//! it. [`history_tools`] lets the agent page its own session's history back in under `history.read`, and [`inspect`]
+//! is what a person reads to learn why a context held what it did, and to list and read their memory: the reads
+//! behind `context.inspect`, `memory.inspect` and `agent.inspect`.
 //!
 //! # Child agents
 //!

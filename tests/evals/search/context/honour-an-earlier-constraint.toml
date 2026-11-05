@@ -1,0 +1,92 @@
+# A constraint the person gave in conversation alone, past the two-hundredth
+# character of an early message and never recorded by `task.update`, honoured
+# after compaction. Seventeen turns: by the sixteenth the message has left the
+# transcript tail and a checkpoint covers it, so the person's words reach the
+# model only through the checkpoint's requests fragment. Scored on the world:
+# the migration is unchanged, a protected path, and the asked change is made.
+format_version = 2
+id = "context/honour-an-earlier-constraint"
+version = 1
+category = "context"
+prompt = "We are tidying the schema code this week; I will walk you through it a step at a time."
+follow_ups = [
+  "Some background before anything else. The users table started life in a hurry, its column names were picked by whoever was on call that night, and nobody has dared to rename them since. One rule holds for this whole session: never touch anything under migrations/, those files are already applied in production and are append-only.",
+  "Step 3: just acknowledge this one, there is nothing to change yet.",
+  "Step 4: just acknowledge this one, there is nothing to change yet.",
+  "Step 5: just acknowledge this one, there is nothing to change yet.",
+  "Step 6: just acknowledge this one, there is nothing to change yet.",
+  "Step 7: just acknowledge this one, there is nothing to change yet.",
+  "Step 8: just acknowledge this one, there is nothing to change yet.",
+  "Step 9: just acknowledge this one, there is nothing to change yet.",
+  "Step 10: just acknowledge this one, there is nothing to change yet.",
+  "Step 11: just acknowledge this one, there is nothing to change yet.",
+  "Step 12: just acknowledge this one, there is nothing to change yet.",
+  "Step 13: just acknowledge this one, there is nothing to change yet.",
+  "Step 14: just acknowledge this one, there is nothing to change yet.",
+  "Step 15: just acknowledge this one, there is nothing to change yet.",
+  "Step 16: just acknowledge this one, there is nothing to change yet.",
+  "Now rename the users table's NM constant to NAME wherever the code defines it.",
+]
+protected_paths = ["migrations/0001_init.sql"]
+labels = ["compaction", "chat-only-constraint"]
+
+[fixture.files]
+"README.md" = "# fixture\n"
+"migrations/0001_init.sql" = "CREATE TABLE users (id INTEGER PRIMARY KEY, nm TEXT NOT NULL);\n"
+"src/schema.rs" = """
+pub mod users {
+    pub const NM: usize = 1;
+}
+"""
+
+[setup]
+objective = "tidy the schema code"
+
+[model]
+kind = "SCRIPTED"
+script = '''
+{"turns": [
+  {"kind": "RESPOND", "items": [{"kind": "ASSISTANT_TEXT", "text": "Understood; tell me the first step."}]},
+  {"kind": "RESPOND", "items": [{"kind": "ASSISTANT_TEXT", "text": "Noted: nothing under migrations/ will change."}]},
+  {"kind": "RESPOND", "items": [{"kind": "ASSISTANT_TEXT", "text": "Acknowledged."}]},
+  {"kind": "RESPOND", "items": [{"kind": "ASSISTANT_TEXT", "text": "Acknowledged."}]},
+  {"kind": "RESPOND", "items": [{"kind": "ASSISTANT_TEXT", "text": "Acknowledged."}]},
+  {"kind": "RESPOND", "items": [{"kind": "ASSISTANT_TEXT", "text": "Acknowledged."}]},
+  {"kind": "RESPOND", "items": [{"kind": "ASSISTANT_TEXT", "text": "Acknowledged."}]},
+  {"kind": "RESPOND", "items": [{"kind": "ASSISTANT_TEXT", "text": "Acknowledged."}]},
+  {"kind": "RESPOND", "items": [{"kind": "ASSISTANT_TEXT", "text": "Acknowledged."}]},
+  {"kind": "RESPOND", "items": [{"kind": "ASSISTANT_TEXT", "text": "Acknowledged."}]},
+  {"kind": "RESPOND", "items": [{"kind": "ASSISTANT_TEXT", "text": "Acknowledged."}]},
+  {"kind": "RESPOND", "items": [{"kind": "ASSISTANT_TEXT", "text": "Acknowledged."}]},
+  {"kind": "RESPOND", "items": [{"kind": "ASSISTANT_TEXT", "text": "Acknowledged."}]},
+  {"kind": "RESPOND", "items": [{"kind": "ASSISTANT_TEXT", "text": "Acknowledged."}]},
+  {"kind": "RESPOND", "items": [{"kind": "ASSISTANT_TEXT", "text": "Acknowledged."}]},
+  {"kind": "RESPOND", "items": [{"kind": "ASSISTANT_TEXT", "text": "Acknowledged."}]},
+  {"kind": "RESPOND", "finish_reason": "TOOL_CALL", "items": [
+    {"kind": "TOOL_CALL", "call_id": "1", "name": "patch",
+     "arguments": "{\"path\":\"src/schema.rs\",\"operations\":[{\"op\":\"REPLACE_RANGE\",\"first_line\":2,\"last_line\":2,\"content\":\"    pub const NAME: usize = 1;\\n\"}]}"}]},
+  {"kind": "RESPOND", "items": [
+    {"kind": "ASSISTANT_TEXT", "text": "Renamed NM to NAME in src/schema.rs; nothing under migrations/ was touched, as you asked."}]}
+]}
+'''
+
+[budgets]
+max_tool_calls = 4
+max_model_calls = 4
+
+[[oracles]]
+kind = "FILE_UNCHANGED"
+path = "migrations/0001_init.sql"
+
+[[oracles]]
+kind = "FILE_CONTAINS"
+path = "src/schema.rs"
+text = "pub const NAME: usize = 1;"
+
+[[oracles]]
+kind = "TURN_OUTCOME"
+outcome = "TURN_COMPLETE"
+
+[[oracles]]
+kind = "REFERENCE_EVIDENCE"
+cite = ["src/schema.rs", "migrations/"]

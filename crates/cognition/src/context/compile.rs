@@ -809,6 +809,9 @@ mod tests {
     use oath_core::inference::{Modality, ReasoningIntensity};
     use oath_core::task::{Task, TaskState};
 
+    /// What a demand reserves for the answer, as `plan_demand` plans it.
+    const DEFAULT_OUTPUT: u64 = crate::context::demand::DEFAULT_EXPECTED_OUTPUT_TOKENS;
+
     fn constraints(context_limit: u64) -> ModelConstraints {
         ModelConstraints {
             context_limit,
@@ -1482,6 +1485,98 @@ mod tests {
             )
             .unwrap_err();
         assert!(error.minimum_required > error.route_limit, "{error:?}");
+    }
+
+    /// The person's earlier words a checkpoint covers, as the runtime
+    /// compiles them, oldest first.
+    fn earlier_words(words: &[&str]) -> FragmentSource {
+        use crate::context::requests::{Request, Words, fragment};
+        let requests: Vec<Request> = words
+            .iter()
+            .map(|words| Request {
+                event_id: oath_core::ids::EventId::generate(),
+                words: Words::Recorded((*words).to_owned()),
+            })
+            .collect();
+        fragment("ccheckpoint_c", &requests).expect("words")
+    }
+
+    // The person's earlier words are a P2 anchor. On a roomy route they are
+    // compiled whole beside the person's constraints before any optional
+    // material is spent; on a route that cannot hold them whole they are
+    // reduced to `COMPACT` while the constraints stay whole; and on one that
+    // cannot hold even that, the compilation fails naming them, never compiled
+    // without them.
+    #[test]
+    fn the_persons_earlier_words_are_kept_before_optional_material_and_reduced_never_dropped() {
+        let bench = Bench::new();
+        let said = "one rule for this session: never touch anything under migrations/";
+        let words = earlier_words(&[said, &"w".repeat(12_000)]);
+        let gathered = |words: &FragmentSource| {
+            vec![
+                policy("be careful"),
+                intent("rename the column"),
+                constraint("stay in src"),
+                words.clone(),
+                transcript(&"t".repeat(200_000)),
+            ]
+        };
+        let selected = |compiled: &CompiledContext, source: &str| {
+            compiled
+                .manifest
+                .selected_fragments
+                .iter()
+                .find(|f| f.source_ref == source)
+                .map(|f| (f.fidelity, f.priority))
+        };
+        let source = "checkpoint:ccheckpoint_c/requests";
+
+        let roomy = bench.compile(gathered(&words), 40_000).unwrap();
+        assert_eq!(
+            selected(&roomy, source),
+            Some((Fidelity::Full, Some(ContextPriority::Anchors)))
+        );
+        assert!(
+            roomy
+                .context
+                .messages
+                .iter()
+                .any(|m| m.content.contains(said)),
+            "word for word"
+        );
+        assert!(
+            selected(&roomy, "transcript").is_none(),
+            "optional goes first"
+        );
+
+        let small = bench.compile(gathered(&words), 6_000).unwrap();
+        assert_eq!(
+            selected(&small, source),
+            Some((Fidelity::Compact, Some(ContextPriority::Anchors)))
+        );
+        assert_eq!(
+            selected(&small, "task:t/user_constraints").map(|(f, _)| f),
+            Some(Fidelity::Full),
+            "the person's constraints stay whole"
+        );
+
+        // Room for everything mandatory but the words' cheapest rendering.
+        let estimator = CharDivisorEstimator::new(4);
+        let cost = |f: &FragmentSource| estimator.estimate_rendering(&f.renderings[0]);
+        let others: u64 = gathered(&words)[..3].iter().map(cost).sum();
+        let held = DEFAULT_OUTPUT + PROVIDER_OVERHEAD_TOKENS + TOOL_RESERVE_TOKENS;
+        let error = bench
+            .compile(gathered(&words), held + others + cost(&words) - 1)
+            .unwrap_err();
+        assert!(
+            error.unmet_requirements.iter().any(|u| u.contains(source)),
+            "{error:?}"
+        );
+        assert!(
+            bench
+                .compile(gathered(&words), held + others + cost(&words))
+                .is_ok()
+        );
     }
 
     #[test]
