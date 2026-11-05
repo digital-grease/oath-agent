@@ -61,6 +61,10 @@
 //! person's packages for a folder's kernels, run at their terminal alone. `oath
 //! session prompt --mcp-prompt`, a person's MCP prompt and its arguments, and
 //! `oath instructions accept`, a person's acceptance of an instruction file.
+//! `oath approval show`, one of the person's questions and everything its call
+//! sends, from a daemon serving or the store; `oath session show` prints what
+//! each question's call sends beneath it, bounded, and every listing a person
+//! reviews before giving text standing names what it holds that no person can.
 //!
 //! `__egress-forwarder` is the hidden subcommand an egress forwarder runs as
 //! inside a sandbox (one installed executable).
@@ -865,6 +869,13 @@ enum ApprovalCommand {
         #[arg(value_enum)]
         answer: Answer,
     },
+    /// Show one of your approval requests and everything its call sends,
+    /// which `oath session show` bounds: every character you could not see
+    /// written as its escape, each line behind the gutter.
+    Show {
+        /// The request.
+        approval: oath_core::ids::ApprovalRequestId,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -1595,6 +1606,57 @@ fn run(cli: &Cli) -> Result<(), CliError> {
             Err(CliError::SchemaDrift {
                 count: differences.len(),
             })
+        }
+
+        // A read, from the daemon serving or the store, as `oath session show`
+        // reads each.
+        Command::Approval(ApprovalCommand::Show { approval }) => {
+            let approval_id = *approval;
+            let inspected = match &remote {
+                Some(endpoint) => {
+                    let response = block_on_client(endpoint, |client| async move {
+                        client
+                            .call(Request::ApprovalInspect(
+                                oath_protocol::command::ApprovalInspectParams { approval_id },
+                            ))
+                            .await
+                    })?;
+                    match response {
+                        Response::ApprovalInspect(result) => *result,
+                        other => {
+                            return Err(CliError::UnexpectedResponse {
+                                method: other.method().as_str(),
+                            });
+                        }
+                    }
+                }
+                None => {
+                    let data_dir =
+                        paths::data_dir(cli.data_dir.clone()).ok_or(CliError::NoDataDirectory)?;
+                    let db = Arc::new(open_database(cli)?);
+                    let clock: Arc<dyn oath_core::time::Clock> = Arc::new(SystemClock);
+                    let artifacts = LocalCasArtifactStore::open(
+                        paths::artifact_root(&data_dir),
+                        Arc::clone(&db),
+                        clock,
+                    )
+                    .map_err(CliError::Store)?;
+                    let events = SqliteEventStore::new(
+                        Arc::clone(&db),
+                        Arc::new(oath_core::event::UpcasterRegistry::builtin()),
+                    );
+                    oath_daemon::inspect::approval(
+                        &db,
+                        &events,
+                        &artifacts,
+                        oath_core::principal::LOCAL_USER,
+                        approval_id,
+                    )
+                    .map_err(CliError::Daemon)?
+                }
+            };
+            print_approval_whole(&inspected);
+            Ok(())
         }
 
         Command::Approval(_)
@@ -2426,8 +2488,21 @@ fn run(cli: &Cli) -> Result<(), CliError> {
             println!("extension {}", installed.extension.id);
             println!(
                 "skill     {}/{} {}",
-                identity.publisher, identity.name, identity.version
+                oath_core::text::reveal(&identity.publisher),
+                oath_core::text::reveal(&identity.name),
+                oath_core::text::reveal(&identity.version)
             );
+            // What its `SKILL.md` holds that no person can see, named before
+            // anyone enables it.
+            let invisible = std::fs::read(path.join("SKILL.md"))
+                .map(|bytes| oath_core::text::invisible_in(&String::from_utf8_lossy(&bytes)))
+                .unwrap_or_default();
+            if !invisible.is_empty() {
+                println!(
+                    "holds     characters you cannot see: {}; they never reach a model",
+                    oath_core::text::code_points(&invisible)
+                );
+            }
             println!("digest    {}", identity.digest);
             println!("source    {:?}", installed.extension.source);
             if !installed.newly {
@@ -2930,35 +3005,19 @@ fn run(cli: &Cli) -> Result<(), CliError> {
                 }
                 None => println!("task      none"),
             }
-            let reader = db.reader().map_err(CliError::Store)?;
+            // Each question as the snapshot projects it, the extension that
+            // asked, its taint with its source and what its call sends.
+            let events = SqliteEventStore::new(
+                Arc::clone(&db),
+                Arc::new(oath_core::event::UpcasterRegistry::builtin()),
+            );
             for request in &pending {
-                let extension = request
-                    .extension_id
-                    .map(|id| oath_store::repository::extension::get(&reader, id))
-                    .transpose()
-                    .map_err(CliError::Store)?
-                    .flatten();
-                // The taint it is asked for, with its source.
-                let taint = request
-                    .taint
-                    .map(|kind| oath_store::repository::taint::get(&reader, request.task_id, kind))
-                    .transpose()
-                    .map_err(CliError::Store)?
-                    .flatten();
-                let source = taint
-                    .as_ref()
-                    .map(|t| oath_store::repository::extension::get(&reader, t.integration_id))
-                    .transpose()
-                    .map_err(CliError::Store)?
-                    .flatten();
                 print_pending(
-                    &oath_protocol::dto::PendingApproval::from_domain_with(
-                        request,
-                        extension.as_ref(),
-                    )
-                    .with_taint(request, taint.as_ref(), source.as_ref()),
+                    &oath_daemon::snapshot::pending_approval(&db, &events, request)
+                        .map_err(CliError::Daemon)?,
                 );
             }
+            let reader = db.reader().map_err(CliError::Store)?;
             // The questions its agent asked you, and its processes still
             // running.
             for asked in
@@ -3196,10 +3255,12 @@ fn run(cli: &Cli) -> Result<(), CliError> {
                     operation
                         .started_at
                         .map_or_else(|| "never started".to_owned(), |at| at.to_rfc3339()),
-                    oath_runtime::interruption::described(
+                    // A call's words, every character no person can see
+                    // shown as its escape.
+                    oath_core::text::reveal(&oath_runtime::interruption::described(
                         operation.tool.as_deref().unwrap_or(&operation.kind),
                         operation.target.as_deref(),
-                    ),
+                    )),
                 );
                 if let Some(session) = operation.session_id {
                     println!("    session {session}");
@@ -3264,9 +3325,26 @@ fn run(cli: &Cli) -> Result<(), CliError> {
 /// Print the snapshot defines. One question waiting for an answer: what `oath
 /// approval resolve` names, and what it asks.
 fn print_pending(pending: &oath_protocol::dto::PendingApproval) {
+    print_approval_question(pending);
+    // What its call sends, behind the gutter and bounded, with the command
+    // that prints it whole.
+    if let Some(arguments) = &pending.arguments {
+        for line in oath_tui::render::sends(arguments, &pending.approval_id.to_string()) {
+            println!("{line}");
+        }
+    }
+}
+
+/// A question, and what it asks, every character no person can see written
+/// as its escape.
+fn print_approval_question(pending: &oath_protocol::dto::PendingApproval) {
+    use oath_core::text::reveal;
     println!(
         "approval  {} {} on {}: {}",
-        pending.approval_id, pending.capability, pending.resource, pending.reason
+        pending.approval_id,
+        reveal(&pending.capability),
+        reveal(&pending.resource),
+        reveal(&pending.reason)
     );
     if let Some(extension) = &pending.extension {
         let class = match extension.class {
@@ -3290,6 +3368,36 @@ fn print_pending(pending: &oath_protocol::dto::PendingApproval) {
     }
 }
 
+/// One approval whole, as `oath approval show` prints it: the question, whether
+/// it still waits, and everything its call sends, escaped behind the gutter;
+/// what an answer leaves out past its bound is counted, never silently cut.
+fn print_approval_whole(inspected: &oath_protocol::command::ApprovalInspectResult) {
+    print_approval_question(&inspected.approval);
+    if !inspected.pending {
+        println!("          answered or ended: it no longer waits");
+    }
+    match &inspected.sends {
+        None => println!("  sends nothing: it stalls no call"),
+        Some(sends) => {
+            println!("  sends:");
+            for line in oath_tui::render::sends_whole(&sends.text) {
+                println!("{line}");
+            }
+            if sends.omitted > 0 {
+                println!(
+                    "  … {} more byte(s) of {} not shown{}",
+                    sends.omitted,
+                    sends.size,
+                    sends
+                        .artifact_id
+                        .map(|artifact| format!(": they are in artifact {artifact}"))
+                        .unwrap_or_default()
+                );
+            }
+        }
+    }
+}
+
 /// A task's taint in one line, as the command line shows it: the private
 /// integration it read from, by name where known, and how it reached the task.
 fn describe_taint(taint: &oath_protocol::dto::TaskTaintSummary) -> String {
@@ -3308,11 +3416,34 @@ fn describe_taint(taint: &oath_protocol::dto::TaskTaintSummary) -> String {
 /// An instruction file an agent may have changed, as the CLI shows it: its
 /// path and digest, never its text, and how to accept it.
 fn print_unaccepted(unaccepted: &oath_protocol::dto::UnacceptedInstruction) {
+    use oath_core::text::reveal;
     println!(
         "changed   {} ({}), not followed: changed while an agent could have written it; \
          accept it with `oath instructions accept {} --folder {}`",
-        unaccepted.path, unaccepted.digest, unaccepted.path, unaccepted.folder
+        reveal(&unaccepted.path),
+        unaccepted.digest,
+        reveal(&unaccepted.path),
+        reveal(&unaccepted.folder)
     );
+    // What it holds that no person can see, named before it is accepted.
+    if !unaccepted.invisible.is_empty() {
+        println!(
+            "          it holds characters you cannot see: {}; they never reach a model, and \
+             reading it you see them escaped",
+            named_code_points(&unaccepted.invisible)
+        );
+    }
+}
+
+/// Code points as `oath_core::text::code_points` names them, the rest
+/// counted past its bound.
+fn named_code_points(points: &[String]) -> String {
+    let shown = oath_core::text::NAMED_CODE_POINTS;
+    let mut named: Vec<String> = points.iter().take(shown).cloned().collect();
+    if points.len() > shown {
+        named.push(format!("{} more", points.len() - shown));
+    }
+    named.join(", ")
 }
 
 /// A pin, as the CLI shows it: what it holds the session to, and who set
@@ -4830,6 +4961,15 @@ fn print_authority_response(response: &Response) {
                 println!("nothing to accept: every instruction file of the folder is followed");
             }
             for accepted in &result.accepted {
+                // What it holds that no person can see, said first.
+                if !accepted.invisible.is_empty() {
+                    println!(
+                        "note      {} holds characters you cannot see: {}; they never reach a \
+                         model",
+                        oath_core::text::reveal(&accepted.path),
+                        named_code_points(&accepted.invisible)
+                    );
+                }
                 println!(
                     "{} {} {}",
                     if accepted.recorded {
@@ -4837,7 +4977,7 @@ fn print_authority_response(response: &Response) {
                     } else {
                         "unchanged"
                     },
-                    accepted.path,
+                    oath_core::text::reveal(&accepted.path),
                     accepted.digest
                 );
             }
@@ -5248,18 +5388,29 @@ fn local_extensions(cli: &Cli) -> Result<oath_runtime::extensions::ExtensionHost
 }
 
 fn print_extension(entry: &oath_protocol::command::ExtensionEntry) {
+    // What a person reads before enabling it is a file's or a server's
+    // words: every character no person can see written as its escape, and
+    // a file holding any named.
+    use oath_core::text::reveal;
     println!("extension {}", entry.extension_id);
     println!(
         "  {:?} {}/{} {} ({:?}, {:?}){}",
         entry.class,
-        entry.publisher,
-        entry.name,
-        entry.version,
+        reveal(&entry.publisher),
+        reveal(&entry.name),
+        reveal(&entry.version),
         entry.source,
         entry.status,
         if entry.takes_part { ", takes part" } else { "" }
     );
-    println!("  shown as  {}", entry.shown_as);
+    println!("  shown as  {}", reveal(&entry.shown_as));
+    if !entry.invisible.is_empty() {
+        println!(
+            "  holds     characters you cannot see: {}; shown escaped here, and they never \
+             reach a model",
+            named_code_points(&entry.invisible)
+        );
+    }
     println!("  digest    {}", entry.digest);
     if let Some(workspace) = entry.workspace_id {
         println!("  project   {workspace}");
@@ -5273,25 +5424,29 @@ fn print_extension(entry: &oath_protocol::command::ExtensionEntry) {
     if let Some(launch) = &entry.launch {
         println!(
             "  runs      {} in {}",
-            launch.command.join(" "),
-            launch.directory.as_deref().unwrap_or("its private home")
+            reveal(&launch.command.join(" ")),
+            reveal(launch.directory.as_deref().unwrap_or("its private home"))
         );
     }
     if let Some(declared) = &entry.declared {
         print_declared(declared, "  ");
     }
     if let Some(agent) = &entry.remote_agent {
-        println!("  card at   {}", agent.card_url);
+        println!("  card at   {}", reveal(&agent.card_url));
         match &agent.card {
             Some(card) => {
-                println!("  agent     {} {}", card.name, card.version);
+                println!(
+                    "  agent     {} {}",
+                    reveal(&card.name),
+                    reveal(&card.version)
+                );
                 if !card.description.is_empty() {
-                    println!("            {}", card.description);
+                    println!("            {}", reveal(&card.description));
                 }
                 println!(
                     "  sends to  {} (A2A {}{})",
-                    card.endpoint,
-                    card.protocol_version,
+                    reveal(&card.endpoint),
+                    reveal(&card.protocol_version),
                     if card.streaming { ", streams" } else { "" }
                 );
                 println!("  card      {}, read {}", card.digest, card.fetched_at);
@@ -5334,7 +5489,7 @@ fn print_extension(entry: &oath_protocol::command::ExtensionEntry) {
     for tool in &entry.tools {
         println!(
             "  tool      {} ({:?}){}",
-            tool.local_name,
+            reveal(&tool.local_name),
             tool.classification,
             if tool.available {
                 ""
@@ -5394,6 +5549,16 @@ fn print_extension_response(response: &Response) {
             }
         }
         Response::ExtensionEnable(result) | Response::ExtensionDisable(result) => {
+            // Said first, before what it enabled.
+            if matches!(response, Response::ExtensionEnable(_))
+                && !result.extension.invisible.is_empty()
+            {
+                println!(
+                    "note      its file holds characters you cannot see: {}; they never reach a \
+                     model",
+                    named_code_points(&result.extension.invisible)
+                );
+            }
             print_extension(&result.extension);
             if let Some(why) = &result.lock_failure {
                 eprintln!("the project's extensions lock was not written: {why}");
@@ -5402,7 +5567,11 @@ fn print_extension_response(response: &Response) {
         Response::ExtensionFetchCard(result) => {
             print_extension(&result.extension);
             for skill in &result.skills {
-                println!("  skill     {}: {}", skill.name, skill.description);
+                println!(
+                    "  skill     {}: {}",
+                    oath_core::text::reveal(&skill.name),
+                    oath_core::text::reveal(&skill.description)
+                );
             }
             let shown = u32::try_from(result.skills.len()).unwrap_or(u32::MAX);
             if result.skill_count > shown {

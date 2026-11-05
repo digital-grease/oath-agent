@@ -138,6 +138,12 @@ pub struct Found {
     pub identity: ExtensionIdentity,
     /// What it is.
     pub kind: FoundKind,
+    /// The characters the file a person reviews before it takes part holds
+    /// that no person can see or that reorder what they see, each once: an
+    /// integration's configuration file and a skill's `SKILL.md`; none for
+    /// a plugin or an editor's server, whose words no file of a project
+    /// holds. Listed with their code points; they never reach a model.
+    pub invisible: Vec<char>,
 }
 
 /// A refusal, with where it was met, shown as [`Found::display`] is.
@@ -280,6 +286,7 @@ fn read_host_dir(
                 display,
                 identity: plugin.identity.clone(),
                 kind: FoundKind::Plugin(Box::new(plugin)),
+                invisible: Vec::new(),
             }),
             Err(refusal) => discovery.refused.push(Refused {
                 source,
@@ -353,10 +360,10 @@ fn read_project(root: &ProjectRoot, supported: &BTreeSet<Capability>, discovery:
                 };
                 let result = read_file(&path, integration::MAX_CONFIG_BYTES, true)
                     .and_then(|bytes| integration_of(stem, &bytes, &publisher, &display, discovery))
-                    .and_then(|(identity, name, config)| match config {
+                    .and_then(|(identity, name, config, invisible)| match config {
                         integration::Configured::Mcp(mcp) => {
                             check_project_paths(&mcp, &root.host_path)?;
-                            Ok((identity, name, integration::Configured::Mcp(mcp)))
+                            Ok((identity, name, integration::Configured::Mcp(mcp), invisible))
                         }
                         integration::Configured::A2a(_) => Err(Refusal::Integration(
                             "a project does not name a remote agent; the person's configuration \
@@ -494,7 +501,15 @@ fn integration_of(
     publisher: &str,
     display: &str,
     discovery: &mut Discovery,
-) -> Result<(ExtensionIdentity, String, integration::Configured), Refusal> {
+) -> Result<
+    (
+        ExtensionIdentity,
+        String,
+        integration::Configured,
+        Vec<char>,
+    ),
+    Refusal,
+> {
     if !integration::valid_name(stem) {
         return Err(Refusal::Integration(
             "an integration's file name is lowercase letters, digits and single hyphens".into(),
@@ -523,13 +538,15 @@ fn integration_of(
         },
         stem.to_owned(),
         read.config,
+        oath_core::text::invisible_in(text),
     ))
 }
 
-/// A key named in a warning: printable and short, since it is a file's text.
+/// A key named in a warning: printable and short, since it is a file's
+/// text, every character no person can see written as its escape
+/// ([`oath_core::text::reveal`]).
 fn escape(key: &str) -> String {
-    let escaped: String = key.chars().flat_map(char::escape_default).collect();
-    escaped.chars().take(64).collect()
+    oath_core::text::reveal(key).chars().take(64).collect()
 }
 
 /// A project's integration names only paths of its own: its `directory`
@@ -597,6 +614,10 @@ fn push_skill(
             session_id: None,
             display,
             identity: skill.identity.clone(),
+            invisible: oath_core::text::invisible_in(&format!(
+                "{}\n{}",
+                skill.description, skill.body
+            )),
             kind: FoundKind::Skill(Box::new(skill)),
         }),
         Err(refusal) => discovery.refused.push(Refused {
@@ -613,16 +634,25 @@ fn push_integration(
     workspace_id: Option<WorkspaceId>,
     path: &Path,
     display: String,
-    result: Result<(ExtensionIdentity, String, integration::Configured), Refusal>,
+    result: Result<
+        (
+            ExtensionIdentity,
+            String,
+            integration::Configured,
+            Vec<char>,
+        ),
+        Refusal,
+    >,
 ) {
     match result {
-        Ok((identity, name, config)) => discovery.found.push(Found {
+        Ok((identity, name, config, invisible)) => discovery.found.push(Found {
             source,
             location: canonical_location(path),
             workspace_id,
             session_id: None,
             display,
             identity,
+            invisible,
             kind: match config {
                 integration::Configured::Mcp(config) => FoundKind::Integration {
                     name,

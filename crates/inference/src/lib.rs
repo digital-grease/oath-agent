@@ -95,6 +95,17 @@
 //! that requires a local route, saying so, and every live adapter confines a
 //! call carrying one to this host's network, wherever its deployment's name
 //! resolves now.
+//!
+//! # What no person can see
+//!
+//! The one split every live adapter renders through removes every character no
+//! person can see or that reorders what they see, by
+//! `oath_core::text::strip_invisible`: from every fragment's text, the system's
+//! included, every tool's description and every string of its schema, each
+//! fragment and tool that lost any saying `[N invisible characters removed]`.
+//! One boundary for every source, so a history reloaded from the store or
+//! compacted is stripped again. What the host recorded is not changed, and the
+//! scripted model is given the compiled context, the host's records, as before.
 
 #![forbid(unsafe_code)]
 

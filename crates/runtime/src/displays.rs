@@ -291,6 +291,11 @@ fn lines(displays: &Displays) -> Vec<String> {
 
 /// `text` on one line, its runs of whitespace and control characters each
 /// one space, cut to at most `limit` bytes, quoted.
+///
+/// Its other characters no person can see are kept, not escaped here: a model
+/// reads these lines, and the split every adapter renders through strips them
+/// with its note, where an escape would spell a tag character's letter; a
+/// client shows a display revealed.
 fn one_line(text: &str, limit: usize) -> String {
     let mut flat = String::new();
     let mut space = false;

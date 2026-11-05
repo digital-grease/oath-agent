@@ -835,6 +835,23 @@
         "method",
         "params"
       ]
+    },
+    {
+      "description": "See [`ApprovalInspectParams`].",
+      "type": "object",
+      "properties": {
+        "method": {
+          "type": "string",
+          "const": "approval.inspect"
+        },
+        "params": {
+          "$ref": "#/$defs/ApprovalInspectParams"
+        }
+      },
+      "required": [
+        "method",
+        "params"
+      ]
     }
   ],
   "$defs": {
@@ -2414,6 +2431,19 @@
       },
       "required": [
         "root"
+      ]
+    },
+    "ApprovalInspectParams": {
+      "description": "Parameters for [`Method::ApprovalInspect`].",
+      "type": "object",
+      "properties": {
+        "approval_id": {
+          "description": "The approval, as a question names it.",
+          "$ref": "#/$defs/ApprovalRequestId"
+        }
+      },
+      "required": [
+        "approval_id"
       ]
     }
   }

@@ -7,6 +7,7 @@
 //! element naming its semantic role. Each adapter puts the two parts where its
 //! API keeps them.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 
 use base64::Engine as _;
@@ -26,8 +27,9 @@ const MAX_ERROR_MESSAGE_BYTES: usize = 512;
 /// A compiled context, split into what has system standing and the one user
 /// input that carries everything else.
 pub(crate) struct Rendered<'r> {
-    /// The system policy and the agent contract, in order.
-    pub system: Vec<&'r str>,
+    /// The system policy and the agent contract, in order, each with the
+    /// characters no person can see removed ([`visible_to_a_person`]).
+    pub system: Vec<Cow<'r, str>>,
     /// Every other fragment, each wrapped in its role's element, in parts:
     /// text, and an image after the text of the result that showed it.
     pub user: Vec<Part>,
@@ -90,22 +92,26 @@ pub(crate) fn split<'r>(
     constraints: &ModelConstraints,
     images: Images,
 ) -> Result<Rendered<'r>, ProviderError> {
-    let mut system: Vec<&str> = Vec::new();
+    let mut system: Vec<Cow<'r, str>> = Vec::new();
     let mut user: Vec<Part> = Vec::new();
     let mut text = String::new();
     for message in &request.context.messages {
+        // Every fragment's text, whatever its source and however it reached
+        // the context: compiled now, reloaded from the store or condensed
+        // by a compaction.
+        let content = visible_to_a_person(&message.content);
         match message.role {
             SemanticRole::SystemPolicy | SemanticRole::AgentContract
                 if message.attachments.is_empty() =>
             {
-                system.push(&message.content);
+                system.push(content);
             }
             role => {
                 let label = role_label(role);
                 if !text.is_empty() || !user.is_empty() {
                     text.push_str("\n\n");
                 }
-                text.push_str(&format!("<{label}>\n{}\n</{label}>", message.content));
+                text.push_str(&format!("<{label}>\n{content}\n</{label}>"));
                 for attachment in &message.attachments {
                     let image = image_part(request, constraints, attachment, images)?;
                     user.push(Part::Text(std::mem::take(&mut text)));
@@ -124,6 +130,58 @@ pub(crate) fn split<'r>(
         ));
     }
     Ok(Rendered { system, user })
+}
+
+/// `text` as a model is sent it: every character a person cannot see or
+/// that reorders what they see removed, `oath_core::text::strip_invisible`,
+/// and, when any was, a line in the host's words saying how many, so the
+/// model and a person reading the same text agree on what it held. The one
+/// place a model's input is stripped: every adapter renders through [`split`]
+/// and [`tool_names`], so a source added later cannot be missed. What is
+/// recorded stays as received: the ledger and the artifacts are evidence, and
+/// this is what is sent.
+pub(crate) fn visible_to_a_person(text: &str) -> Cow<'_, str> {
+    match oath_core::text::strip_invisible(text) {
+        (kept, 0) => kept,
+        (kept, removed) => Cow::Owned(format!("{kept}\n{}", removed_note(removed))),
+    }
+}
+
+/// The host's note that `removed` characters were stripped from a text.
+pub(crate) fn removed_note(removed: usize) -> String {
+    if removed == 1 {
+        "[1 invisible character removed]".to_owned()
+    } else {
+        format!("[{removed} invisible characters removed]")
+    }
+}
+
+/// `schema` with every string in it, each key and each value, stripped as
+/// [`visible_to_a_person`] strips text, and how many characters were
+/// removed: a tool's schema is a third party's text too, its descriptions
+/// and its names alike.
+fn stripped_schema(schema: &serde_json::Value) -> (serde_json::Value, usize) {
+    use serde_json::Value;
+    fn strip(text: &str, removed: &mut usize) -> String {
+        let (kept, count) = oath_core::text::strip_invisible(text);
+        *removed += count;
+        kept.into_owned()
+    }
+    fn walk(value: &Value, removed: &mut usize) -> Value {
+        match value {
+            Value::String(text) => Value::String(strip(text, removed)),
+            Value::Array(items) => Value::Array(items.iter().map(|v| walk(v, removed)).collect()),
+            Value::Object(map) => Value::Object(
+                map.iter()
+                    .map(|(key, v)| (strip(key, removed), walk(v, removed)))
+                    .collect(),
+            ),
+            other => other.clone(),
+        }
+    }
+    let mut removed = 0;
+    let walked = walk(schema, &mut removed);
+    (walked, removed)
 }
 
 /// The part an attachment becomes, checked: an image this deployment takes,
@@ -234,8 +292,13 @@ pub(crate) fn role_label(role: SemanticRole) -> &'static str {
 }
 
 /// The offered tools, each under the name it is rendered as, and the map from
-/// those names back to the catalogue's.
-pub(crate) type Named<'r> = (Vec<(String, &'r ToolDescriptor)>, HashMap<String, String>);
+/// those names back to the catalogue's. Each tool's description and every
+/// string of its schema has had what no person can see removed, the
+/// description saying how many characters were.
+pub(crate) type Named<'r> = (
+    Vec<(String, Cow<'r, ToolDescriptor>)>,
+    HashMap<String, String>,
+);
 
 /// Each offered tool under the name a provider's API accepts, and the map
 /// from those names back to the catalogue's.
@@ -282,9 +345,30 @@ pub(crate) fn tool_names(request: &InferenceRequest) -> Result<Named<'_>, Provid
                 ),
             ));
         }
-        tools.push((rendered, tool));
+        tools.push((rendered, stripped_tool(tool)));
     }
     Ok((tools, names))
+}
+
+/// `tool` as a model is sent it: its description and every string of its
+/// schema stripped, the description ending with the host's note of how many
+/// characters were removed from either; borrowed when none was.
+fn stripped_tool(tool: &ToolDescriptor) -> Cow<'_, ToolDescriptor> {
+    let (description, in_description) = oath_core::text::strip_invisible(&tool.description);
+    let (input_schema, in_schema) = stripped_schema(&tool.input_schema);
+    let removed = in_description + in_schema;
+    if removed == 0 {
+        return Cow::Borrowed(tool);
+    }
+    Cow::Owned(ToolDescriptor {
+        name: tool.name.clone(),
+        description: if description.is_empty() {
+            removed_note(removed)
+        } else {
+            format!("{description} {}", removed_note(removed))
+        },
+        input_schema,
+    })
 }
 
 /// A provider's message, bounded to what is kept.

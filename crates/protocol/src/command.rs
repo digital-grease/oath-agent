@@ -254,6 +254,11 @@ pub enum Method {
     /// is not the file's content now is refused. The person's act on authority.
     #[serde(rename = "instructions.accept")]
     InstructionsAccept,
+    /// Read one of the person's approvals whole: the question as the
+    /// snapshot shows it, and everything its call sends, which a question
+    /// bounds. A read.
+    #[serde(rename = "approval.inspect")]
+    ApprovalInspect,
 }
 
 impl Method {
@@ -313,6 +318,7 @@ impl Method {
             Self::IntegrationSignIn => "integration.sign_in",
             Self::IntegrationSignInDecline => "integration.sign_in.decline",
             Self::InstructionsAccept => "instructions.accept",
+            Self::ApprovalInspect => "approval.inspect",
         }
     }
 
@@ -372,6 +378,7 @@ impl Method {
             Self::IntegrationSignIn,
             Self::IntegrationSignInDecline,
             Self::InstructionsAccept,
+            Self::ApprovalInspect,
         ]
     }
 
@@ -433,6 +440,7 @@ impl Method {
                 | Self::IntegrationSignIn
                 | Self::IntegrationSignInDecline
                 | Self::InstructionsAccept
+                | Self::ApprovalInspect
         )
     }
 }
@@ -1468,6 +1476,12 @@ pub struct ExtensionEntry {
     /// installing it; absent when it declares nothing. Each launch still asks.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub declared: Option<ExtensionDeclaredEntry>,
+    /// The characters a project's integration file, or a skill's
+    /// `SKILL.md`, holds that no person can see or that reorder what they
+    /// see, each once, as code points (`U+202E`), for a person to be told
+    /// before enabling it; absent when it holds none. They never reach a model.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub invisible: Vec<String>,
 }
 
 /// What an extension declares its launched process may reach and hold, as
@@ -2239,6 +2253,11 @@ pub struct AcceptedInstruction {
     /// Whether this acceptance recorded it; false when it was accepted at
     /// that digest already.
     pub recorded: bool,
+    /// The characters the content accepted holds that no person can see or
+    /// that reorder what they see, each once, as code points, so the person
+    /// is told what they accepted holds; absent when it holds none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub invisible: Vec<String>,
 }
 
 /// Result of [`Method::InstructionsAccept`]: each file accepted.
@@ -2246,6 +2265,60 @@ pub struct AcceptedInstruction {
 pub struct InstructionsAcceptResult {
     /// The files, by path.
     pub accepted: Vec<AcceptedInstruction>,
+}
+
+/// Parameters for [`Method::ApprovalInspect`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct ApprovalInspectParams {
+    /// The approval, as a question names it.
+    pub approval_id: oath_core::ids::ApprovalRequestId,
+}
+
+/// Result of [`Method::ApprovalInspect`]: the question, and what its call
+/// sends whole.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct ApprovalInspectResult {
+    /// The question, as the snapshot's pending approval shows it, with
+    /// `arguments` joined.
+    pub approval: crate::dto::PendingApproval,
+    /// Whether it still waits for an answer.
+    pub pending: bool,
+    /// Everything its call sends, read from the artifact it is stored in
+    /// when it was not recorded inline; absent for a question that stalls
+    /// no call.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sends: Option<ApprovalSends>,
+}
+
+/// What a question's call sends, whole up to [`ApprovalSends::MAX_BYTES`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct ApprovalSends {
+    /// The arguments, as recorded.
+    pub text: String,
+    /// How many bytes they are.
+    pub size: u64,
+    /// How many of those bytes `text` leaves out: zero when it is whole.
+    /// Never silently cut.
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub omitted: u64,
+    /// The artifact they are stored in, when they were not inline.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artifact_id: Option<oath_core::ids::ArtifactId>,
+}
+
+impl ApprovalSends {
+    /// The most of a call's arguments one answer carries.
+    ///
+    /// **Provisional.** A model's call is far smaller, and an answer is one
+    /// frame of [`crate::transport::MAX_FRAME_BYTES`], which escaping can
+    /// multiply text by six: a quarter of a frame is what is sure to fit.
+    /// What is past it is counted in `omitted`, with the artifact named.
+    pub const MAX_BYTES: usize = 256 * 1024;
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)] // serde's signature
+const fn is_zero_u64(value: &u64) -> bool {
+    *value == 0
 }
 
 /// Result of [`Method::KernelRestart`]: what the restart did.
@@ -2431,6 +2504,9 @@ pub enum Request {
     /// See [`InstructionsAcceptParams`].
     #[serde(rename = "instructions.accept")]
     InstructionsAccept(InstructionsAcceptParams),
+    /// See [`ApprovalInspectParams`].
+    #[serde(rename = "approval.inspect")]
+    ApprovalInspect(ApprovalInspectParams),
 }
 
 impl Request {
@@ -2487,6 +2563,7 @@ impl Request {
             Self::IntegrationSignIn(_) => Method::IntegrationSignIn,
             Self::IntegrationSignInDecline(_) => Method::IntegrationSignInDecline,
             Self::InstructionsAccept(_) => Method::InstructionsAccept,
+            Self::ApprovalInspect(_) => Method::ApprovalInspect,
         }
     }
 
@@ -2707,6 +2784,9 @@ pub enum Response {
     /// See [`InstructionsAcceptResult`].
     #[serde(rename = "instructions.accept")]
     InstructionsAccept(InstructionsAcceptResult),
+    /// See [`ApprovalInspectResult`].
+    #[serde(rename = "approval.inspect")]
+    ApprovalInspect(Box<ApprovalInspectResult>),
 }
 
 impl Response {
@@ -2763,6 +2843,7 @@ impl Response {
             Self::IntegrationSignIn(_) => Method::IntegrationSignIn,
             Self::IntegrationSignInDecline(_) => Method::IntegrationSignInDecline,
             Self::InstructionsAccept(_) => Method::InstructionsAccept,
+            Self::ApprovalInspect(_) => Method::ApprovalInspect,
         }
     }
 }

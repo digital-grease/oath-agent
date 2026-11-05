@@ -369,7 +369,11 @@ async fn offered_prompts(client: &Client) -> Vec<String> {
         Ok(_) => return vec!["(the host answered something else)".to_owned()],
         Err(error) => return vec![format!("(refused: {error})")],
     };
-    let one_line = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
+    // A server's words on one line, every character no person can see
+    // written as its escape.
+    let one_line = |text: &str| {
+        oath_core::text::reveal(&text.split_whitespace().collect::<Vec<_>>().join(" ")).into_owned()
+    };
     let mut lines = Vec::new();
     for entry in entries.iter().filter(|entry| entry.takes_part) {
         for prompt in &entry.prompts {
@@ -392,9 +396,9 @@ async fn offered_prompts(client: &Client) -> Vec<String> {
                 .unwrap_or_default();
             lines.push(format!(
                 "/mcp.{}.{} {}{about}",
-                entry.name,
-                prompt.name,
-                arguments.join(" ")
+                one_line(&entry.name),
+                one_line(&prompt.name),
+                one_line(&arguments.join(" "))
             ));
         }
     }
@@ -446,9 +450,19 @@ async fn accept(
             .accepted
             .iter()
             .map(|a| {
+                // What it holds that no person can see, named.
+                let holds = if a.invisible.is_empty() {
+                    String::new()
+                } else {
+                    format!(
+                        "; it holds characters you cannot see, {}, which never reach a model",
+                        a.invisible.join(", ")
+                    )
+                };
                 format!(
-                    "(accepted {} at {}: it is followed from the next turn)",
-                    a.path, a.digest
+                    "(accepted {} at {}: it is followed from the next turn{holds})",
+                    oath_core::text::reveal(&a.path),
+                    a.digest
                 )
             })
             .collect(),

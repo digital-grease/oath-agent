@@ -694,7 +694,7 @@
           ]
         },
         "arguments": {
-          "description": "What the call it stalls sends: the arguments its `tool.call.requested`\nrecorded, joined by its operation, so a person answers what will actually be\nsent and not a tool's name alone. Absent for a request that stalls no\noperation, and, as built in the milestone's, for every request: joins them\nwhere a snapshot or a frame is projected.",
+          "description": "What the call it stalls sends: the arguments its `tool.call.requested`\nrecorded, joined by its operation, so a person answers what will actually be\nsent and not a tool's name alone. Joined wherever a snapshot or an\n`approval.requested` frame is projected ([`Self::with_arguments`],\n[`crate::event_body::join_arguments`]); absent for a request that stalls no\noperation, and for one whose call the ledger does not hold.",
           "anyOf": [
             {
               "$ref": "#/$defs/ApprovalArguments"
@@ -1434,6 +1434,13 @@
         "read_at": {
           "description": "When it was last read.",
           "$ref": "#/$defs/Timestamp"
+        },
+        "invisible": {
+          "description": "The characters it holds that no person can see or that reorder what they\nsee, each once, as code points (`U+202E`), so a person reviewing it before\naccepting is told; absent when it holds none. They are shown escaped\nwherever it is shown, and never reach a model.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
         }
       },
       "required": [

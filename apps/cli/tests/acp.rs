@@ -624,6 +624,75 @@ async fn an_editor_answers_a_question_and_sees_the_patch_as_a_diff() {
     host.stop().await;
 }
 
+// The editor adapter is unchanged by a question's `arguments`. Its permission
+// request names the tool call it stalls, whose `rawInput` is the operation's
+// arguments as the ledger recorded them, which is how an editor shows what the
+// call sends.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_editors_permission_request_names_the_call_whose_raw_input_is_what_it_sends() {
+    let host = Host::start(&patches_notes()).await;
+    let folder = host.folder("asking", true).await;
+    let mut editor = Editor::start(&host.endpoint);
+    editor.initialize().await;
+    let session = editor.open(&folder).await;
+    let prompt = editor
+        .ask(
+            "session/prompt",
+            json!({ "sessionId": session, "prompt": [{ "type": "text", "text": "say goodbye" }] }),
+        )
+        .await;
+    let asked = editor
+        .until(|m| m["method"] == "session/request_permission")
+        .await;
+    let tool_call = asked["params"]["toolCall"]["toolCallId"]
+        .as_str()
+        .expect("the request names its tool call")
+        .to_owned();
+    let shown = editor
+        .held
+        .iter()
+        .find(|m| {
+            m["method"] == "session/update"
+                && m["params"]["update"]["sessionUpdate"] == "tool_call"
+                && m["params"]["update"]["toolCallId"] == tool_call.as_str()
+        })
+        .cloned()
+        .expect("the tool call was shown before the question");
+    let operation: oath_core::ids::OperationId = tool_call.parse().unwrap();
+    let db = oath_store::Database::open(oath_store::DatabaseConfig::new(
+        oath_store::paths::database_path(&host.dir.path().join("data")),
+    ))
+    .unwrap();
+    let id = oath_store::repository::operation::request_event(&db.reader().unwrap(), operation)
+        .unwrap()
+        .expect("its call was recorded");
+    let recorded = oath_store::SqliteEventStore::new(
+        Arc::new(db),
+        Arc::new(oath_core::event::UpcasterRegistry::builtin()),
+    );
+    let recorded = oath_store::EventStore::read_one(&recorded, id)
+        .unwrap()
+        .unwrap();
+    let oath_core::event::DomainEvent::ToolCallRequested(requested) = recorded.payload else {
+        panic!("not a call")
+    };
+    let oath_core::event::ContentRef::Inline { text, .. } = &requested.arguments else {
+        panic!("recorded inline")
+    };
+    assert_eq!(
+        shown["params"]["update"]["rawInput"],
+        serde_json::from_str::<Value>(text).unwrap()
+    );
+    editor
+        .send(json!({ "jsonrpc": "2.0", "id": asked["id"],
+                      "result": { "outcome": { "outcome": "selected", "optionId": "deny" } } }))
+        .await;
+    let mut seen = Vec::new();
+    let _ = editor.answer(prompt, &mut seen).await;
+    editor.close().await;
+    host.stop().await;
+}
+
 // An answer that does not settle the question, one the adapter did not offer or
 // one the host refuses, leaves it put to the editor again rather than waiting
 // with no prompt, and the person's next answer goes on.

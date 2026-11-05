@@ -8017,18 +8017,10 @@ fn question_reason(
             )
         }
         ("workspace.protected_path_write", ResourceScope::WorkspacePath { path, .. }) => {
-            // A control character, which a path may hold, as its escape, so
-            // the reason stays one line.
-            let path: String = path
-                .chars()
-                .map(|c| {
-                    if c.is_control() {
-                        c.escape_default().to_string()
-                    } else {
-                        c.to_string()
-                    }
-                })
-                .collect();
+            // A control character, which a path may hold, and every character
+            // no person can see, as its escape, so the reason stays one line
+            // and hides nothing.
+            let path = oath_core::text::reveal(path);
             // An editor's settings say what they are: a person's editor runs
             // them when the folder is opened.
             if oath_execution::protected::editor_configuration(&path).is_some() {
@@ -8045,16 +8037,7 @@ fn question_reason(
         }
         // A secret path's read, by a file tool or by the process a call starts.
         ("workspace.secret_path_read", ResourceScope::WorkspacePath { path, .. }) => {
-            let path: String = path
-                .chars()
-                .map(|c| {
-                    if c.is_control() {
-                        c.escape_default().to_string()
-                    } else {
-                        c.to_string()
-                    }
-                })
-                .collect();
+            let path = oath_core::text::reveal(path);
             let reader = if tool.starts_with("`exec`") || tool.starts_with("`process.start`") {
                 format!("{tool} asks that {process} read")
             } else {

@@ -803,6 +803,23 @@
         "method",
         "result"
       ]
+    },
+    {
+      "description": "See [`ApprovalInspectResult`].",
+      "type": "object",
+      "properties": {
+        "method": {
+          "type": "string",
+          "const": "approval.inspect"
+        },
+        "result": {
+          "$ref": "#/$defs/ApprovalInspectResult"
+        }
+      },
+      "required": [
+        "method",
+        "result"
+      ]
     }
   ],
   "$defs": {
@@ -1615,7 +1632,7 @@
           ]
         },
         "arguments": {
-          "description": "What the call it stalls sends: the arguments its `tool.call.requested`\nrecorded, joined by its operation, so a person answers what will actually be\nsent and not a tool's name alone. Absent for a request that stalls no\noperation, and, as built in the milestone's, for every request: joins them\nwhere a snapshot or a frame is projected.",
+          "description": "What the call it stalls sends: the arguments its `tool.call.requested`\nrecorded, joined by its operation, so a person answers what will actually be\nsent and not a tool's name alone. Joined wherever a snapshot or an\n`approval.requested` frame is projected ([`Self::with_arguments`],\n[`crate::event_body::join_arguments`]); absent for a request that stalls no\noperation, and for one whose call the ledger does not hold.",
           "anyOf": [
             {
               "$ref": "#/$defs/ApprovalArguments"
@@ -2355,6 +2372,13 @@
         "read_at": {
           "description": "When it was last read.",
           "$ref": "#/$defs/Timestamp"
+        },
+        "invisible": {
+          "description": "The characters it holds that no person can see or that reorder what they\nsee, each once, as code points (`U+202E`), so a person reviewing it before\naccepting is told; absent when it holds none. They are shown escaped\nwherever it is shown, and never reach a model.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
         }
       },
       "required": [
@@ -5633,6 +5657,13 @@
               "type": "null"
             }
           ]
+        },
+        "invisible": {
+          "description": "The characters a project's integration file, or a skill's `SKILL.md`, holds\nthat no person can see or that reorder what they see, each once, as code\npoints (`U+202E`), for a person to be told before enabling it; absent when\nit holds none. They never reach a model.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
         }
       },
       "required": [
@@ -6329,12 +6360,85 @@
         "recorded": {
           "description": "Whether this acceptance recorded it; false when it was accepted at\nthat digest already.",
           "type": "boolean"
+        },
+        "invisible": {
+          "description": "The characters the content accepted holds that no person can see or that\nreorder what they see, each once, as code points, so the person is told what\nthey accepted holds; absent when it holds none.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
         }
       },
       "required": [
         "path",
         "digest",
         "recorded"
+      ]
+    },
+    "ApprovalInspectResult": {
+      "description": "Result of [`Method::ApprovalInspect`]: the question, and what its call sends\nwhole.",
+      "type": "object",
+      "properties": {
+        "approval": {
+          "description": "The question, as the snapshot's pending approval shows it, with\n`arguments` joined.",
+          "$ref": "#/$defs/PendingApproval"
+        },
+        "pending": {
+          "description": "Whether it still waits for an answer.",
+          "type": "boolean"
+        },
+        "sends": {
+          "description": "Everything its call sends, read from the artifact it is stored in\nwhen it was not recorded inline; absent for a question that stalls\nno call.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ApprovalSends"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "approval",
+        "pending"
+      ]
+    },
+    "ApprovalSends": {
+      "description": "What a question's call sends, whole up to [`ApprovalSends::MAX_BYTES`].",
+      "type": "object",
+      "properties": {
+        "text": {
+          "description": "The arguments, as recorded.",
+          "type": "string"
+        },
+        "size": {
+          "description": "How many bytes they are.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "omitted": {
+          "description": "How many of those bytes `text` leaves out: zero when it is whole.\nNever silently cut.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "artifact_id": {
+          "description": "The artifact they are stored in, when they were not inline.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ArtifactId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "text",
+        "size"
       ]
     }
   }

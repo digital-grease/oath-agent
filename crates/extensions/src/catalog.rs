@@ -53,6 +53,11 @@ pub enum CatalogEntry {
 /// A description as one line, cut to [`MAX_DESCRIPTION_CHARS`]: every line
 /// break and control character written as a space, so a third party's text
 /// cannot start a line of its own in the agent's context.
+///
+/// Its other characters no person can see are kept, not escaped here: this is
+/// what a model reads, and an escape would spell a tag character's letter
+/// there, past the strip and the note of the split every adapter renders
+/// through; a person shown the catalog is shown it revealed.
 #[must_use]
 pub fn one_line(text: &str) -> String {
     let flat: String = text

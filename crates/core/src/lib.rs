@@ -65,7 +65,12 @@
 //! error saying what the system would. Its sixth added [`public_suffix`]: the public suffix list, its
 //! ICANN and private sections vendored beside it and embedded at compile time, and a matcher of its
 //! rules, wildcards and exceptions, by which [`egress`] refuses a wildcard destination on a public
-//! suffix wherever one is parsed, naming it, and honours none stored before.
+//! suffix wherever one is parsed, naming it, and honours none stored before. Its seventh added [`text`]:
+//! the one table of the characters a person cannot see or that reorder what they see, and the two
+//! functions that read it, [`text::reveal`], every one of them and every control character written as
+//! its escape for a person, and [`text::strip_invisible`], the same removed for a model, the tab and the
+//! line breaks kept; and [`text::shorten_path`], a path bounded for a message from its middle, its
+//! file's name whole.
 
 #![forbid(unsafe_code)]
 
@@ -103,6 +108,7 @@ pub mod sensitivity;
 pub mod session;
 pub mod task;
 pub mod testing;
+pub mod text;
 pub mod time;
 pub mod workspace;
 

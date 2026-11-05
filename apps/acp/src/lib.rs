@@ -27,6 +27,11 @@
 //!   for one is asked as it is held, saying so, and withdrawn once its held
 //!   calls start, fail or are cancelled.
 //!
+//! A question's permission request is unchanged by the arguments joins to it:
+//! it names the tool call whose `rawInput` is the call's recorded arguments,
+//! and a title's quote and the name the host records write or leave out every
+//! character no person can see by the table `oath_core::text` keeps.
+//!
 //! It never calls the editor's file or terminal methods: the agent keeps its
 //! own tools, under the host's one privilege system, and it has no more reach
 //! into the host than the shell has.

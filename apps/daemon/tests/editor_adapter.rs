@@ -192,6 +192,51 @@ async fn a_waiting_question_names_its_call_in_the_snapshot() {
         asked.data["operation_id"]
     );
     assert_eq!(serde_json::json!(waiting.agent_id), asked.data["agent_id"]);
+    // The snapshot's question and its frame each say what its call sends,
+    // joined by its operation; and `approval.inspect` reads it whole, the
+    // question as the snapshot shows it.
+    let recorded = "{\"path\":\"notes.txt\"}";
+    assert_eq!(
+        waiting.arguments,
+        Some(oath_protocol::dto::ApprovalArguments::Inline {
+            text: recorded.to_owned()
+        })
+    );
+    assert_eq!(
+        asked.data["arguments"],
+        serde_json::json!({ "text": recorded })
+    );
+    let Response::ApprovalInspect(inspected) = later
+        .call(Request::ApprovalInspect(
+            oath_protocol::command::ApprovalInspectParams {
+                approval_id: waiting.approval_id,
+            },
+        ))
+        .await
+        .unwrap()
+    else {
+        panic!("not an inspection")
+    };
+    assert!(inspected.pending);
+    assert_eq!(&inspected.approval, waiting);
+    let sends = inspected.sends.expect("what its call sends");
+    assert_eq!(sends.text, recorded);
+    assert_eq!(sends.size, recorded.len() as u64);
+    assert_eq!(sends.omitted, 0);
+    // One the host does not hold is answered as not found.
+    let unknown = later
+        .call(Request::ApprovalInspect(
+            oath_protocol::command::ApprovalInspectParams {
+                approval_id: oath_core::ids::ApprovalRequestId::generate(),
+            },
+        ))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&unknown, oath_protocol::client::ClientError::Server(e)
+            if e.code == oath_protocol::ProtocolErrorCode::NotFound),
+        "{unknown:?}"
+    );
     harness.stop().await;
 }
 
@@ -218,5 +263,126 @@ async fn the_models_a_session_may_be_pinned_to_are_listed_by_name() {
         .map(String::as_str)
         .collect();
     assert_eq!(keys, ["name", "family", "version"]);
+    harness.stop().await;
+}
+
+// A call whose arguments were too large to record inline is asked about by its
+// artifact and preview, on the frame and in the snapshot alike, and
+// `approval.inspect` reads it whole from the artifact; a question of another
+// principal's is answered as one the host does not hold.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stored_calls_question_names_its_artifact_and_is_read_whole() {
+    let content = "x".repeat(oath_core::event::MAX_INLINE_CONTENT_BYTES + 100);
+    let arguments = serde_json::json!({
+        "path": "big.txt",
+        "operations": [{ "op": "CREATE_FILE", "content": content }]
+    })
+    .to_string();
+    let script = serde_json::json!({ "turns": [
+        { "kind": "RESPOND", "finish_reason": "TOOL_CALL",
+          "items": [{ "kind": "TOOL_CALL", "call_id": "1", "name": "patch",
+                      "arguments": arguments }] },
+        { "kind": "RESPOND", "finish_reason": "STOP",
+          "items": [{ "kind": "ASSISTANT_TEXT", "text": "wrote it" }] }
+    ]})
+    .to_string();
+    let harness = Harness::start_reading_projects(&script).await;
+    let folder = harness.data_dir().parent().unwrap().join("asking");
+    std::fs::create_dir_all(folder.join(".oath/policies")).unwrap();
+    std::fs::write(
+        folder.join(".oath/policies/ask.toml"),
+        "schema_version = 1\n[[rule]]\neffect = \"require_approval\"\n\
+         capability = \"filesystem.create\"\n",
+    )
+    .unwrap();
+    let (client, mut events) = harness.client().await;
+    client
+        .call(Request::WorkspaceTrust(WorkspaceTrustParams {
+            path: folder.to_str().unwrap().to_owned(),
+        }))
+        .await
+        .unwrap();
+    let session_id = session(&client, Some(&folder)).await;
+    attach(&client, session_id, None).await;
+    prompt(&client, session_id, "write big.txt").await;
+    let asked = wait_for(&mut events, |frame| {
+        frame.session_id == Some(session_id) && frame.event.as_str() == "approval.requested"
+    })
+    .await;
+    let artifact = asked.data["arguments"]["artifact_id"].clone();
+    assert!(artifact.is_string(), "{:?}", asked.data);
+    assert!(asked.data["arguments"]["preview"].is_string());
+
+    let (later, _later_events) = harness.client().await;
+    let snapshot = attach(&later, session_id, None).await;
+    let [waiting] = snapshot.pending_approvals.as_slice() else {
+        panic!("{:?}", snapshot.pending_approvals)
+    };
+    let Some(oath_protocol::dto::ApprovalArguments::Stored { artifact_id, .. }) =
+        &waiting.arguments
+    else {
+        panic!("{:?}", waiting.arguments)
+    };
+    assert_eq!(serde_json::json!(artifact_id), artifact);
+    let Response::ApprovalInspect(inspected) = later
+        .call(Request::ApprovalInspect(
+            oath_protocol::command::ApprovalInspectParams {
+                approval_id: waiting.approval_id,
+            },
+        ))
+        .await
+        .unwrap()
+    else {
+        panic!("not an inspection")
+    };
+    let sends = inspected.sends.expect("what its call sends");
+    assert_eq!(sends.text, arguments, "read whole from its artifact");
+    assert_eq!(sends.size, arguments.len() as u64);
+    assert_eq!(sends.omitted, 0);
+    assert_eq!(sends.artifact_id, Some(*artifact_id));
+
+    // Another principal's question is answered as one the host does not
+    // hold, by the function the socket and the command line share.
+    let db = std::sync::Arc::new(
+        oath_store::Database::open(oath_store::DatabaseConfig::new(
+            oath_store::paths::database_path(&harness.data_dir()),
+        ))
+        .unwrap(),
+    );
+    let ledger = oath_store::SqliteEventStore::new(
+        std::sync::Arc::clone(&db),
+        std::sync::Arc::new(oath_core::event::UpcasterRegistry::builtin()),
+    );
+    let artifacts = oath_store::artifact::LocalCasArtifactStore::open(
+        oath_store::paths::artifact_root(&harness.data_dir()),
+        std::sync::Arc::clone(&db),
+        std::sync::Arc::new(oath_core::time::SystemClock),
+    )
+    .unwrap();
+    let theirs = oath_daemon::inspect::approval(
+        &db,
+        &ledger,
+        &artifacts,
+        oath_core::ids::PrincipalId::generate(),
+        waiting.approval_id,
+    );
+    assert!(
+        matches!(
+            theirs,
+            Err(oath_daemon::DaemonError::Store(
+                oath_store::StoreError::NotFound { .. }
+            ))
+        ),
+        "{theirs:?}"
+    );
+    let mine = oath_daemon::inspect::approval(
+        &db,
+        &ledger,
+        &artifacts,
+        oath_core::principal::LOCAL_USER,
+        waiting.approval_id,
+    )
+    .unwrap();
+    assert_eq!(mine.sends.unwrap().text, arguments);
     harness.stop().await;
 }

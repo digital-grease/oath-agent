@@ -205,6 +205,7 @@ pub fn offered(session_id: SessionId, server: Server) -> Result<Offered, Refusal
                 name: server.name,
                 config: Box::new(config),
             },
+            invisible: Vec::new(),
         },
         headers,
     })

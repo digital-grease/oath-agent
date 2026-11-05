@@ -371,7 +371,7 @@ fn policy_files(source: &Source) -> RuntimeResult<Vec<PathBuf>> {
     let fail = |reason: &str| {
         RuntimeError::Configuration(format!(
             "policy directory {}: {reason}",
-            shown(&source.dir.display().to_string())
+            shown_path(&source.dir.display().to_string())
         ))
     };
     if let Some((root, relative)) = &source.project {
@@ -438,7 +438,7 @@ fn project_policy_files(
     let fail = |reason: &str| {
         RuntimeError::Configuration(format!(
             "policy directory {}: {reason}",
-            shown(&source.dir.display().to_string())
+            shown_path(&source.dir.display().to_string())
         ))
     };
     let config = relative.split('/').next().unwrap_or(relative);
@@ -543,7 +543,7 @@ fn parse_file(
     protected: &mut Vec<String>,
     (secret, exempt): (&mut Vec<String>, &mut Vec<String>),
 ) -> RuntimeResult<Vec<PolicyRule>> {
-    let shown = shown(&path.display().to_string());
+    let shown = shown_path(&path.display().to_string());
     let fail = |line: Option<usize>, reason: &str| {
         RuntimeError::Configuration(match line {
             Some(line) => format!("policy file {shown}, line {line}: {reason}"),
@@ -805,17 +805,26 @@ fn constraints(
 /// short enough that a repository cannot fill a terminal with one.
 const MAX_SHOWN_CHARS: usize = 80;
 
-/// `text` as an error or a warning may show it: escaped, so that a control
-/// character or a line break from a repository's file cannot reach a terminal
-/// or forge a log line, and shortened.
+/// `text`, a key, as an error or a warning may show it: escaped, so that a
+/// control character, a line break or a character no person can see from a
+/// repository's file cannot reach a terminal, forge a log line or hide
+/// ([`oath_core::text::reveal`]), and shortened from its end.
 fn shown(text: &str) -> String {
-    let escaped: String = text.escape_debug().collect();
+    let escaped = oath_core::text::reveal(text);
     if escaped.chars().count() <= MAX_SHOWN_CHARS {
-        return escaped;
+        return escaped.into_owned();
     }
     let mut short: String = escaped.chars().take(MAX_SHOWN_CHARS).collect();
     short.push('…');
     short
+}
+
+/// `path` as an error or a warning may show it: escaped as [`shown`]
+/// escapes a key, and shortened from its middle within the same bound, its
+/// file's name kept whole (`/home/…/policies/bad.toml`), since the name is
+/// the part a person acts on.
+fn shown_path(path: &str) -> String {
+    oath_core::text::shorten_path(&oath_core::text::reveal(path), MAX_SHOWN_CHARS)
 }
 
 /// What a rule's `integration` and `tool` keys scope it to.

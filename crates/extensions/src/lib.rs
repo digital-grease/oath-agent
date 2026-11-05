@@ -33,7 +33,9 @@
 //!   where material is read from and never holding it;
 //! - [`discovery`]: the system's, the person's and a trusted project's
 //!   directories, read through no-follow handles, with a project's paths
-//!   kept within it and names shared across sources refused;
+//!   kept within it and names shared across sources refused; each found
+//!   integration's file and skill's `SKILL.md` naming the characters it holds
+//!   that no person can see (`Found::invisible`);
 //! - [`mod@sync`]: what was found, recorded with its events;
 //! - [`catalog`]: the catalog fragment, its search over integrations' tools
 //!   and resources, skills and executable skills' exports, and their bounds;

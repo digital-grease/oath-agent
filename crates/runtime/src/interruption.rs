@@ -86,8 +86,12 @@ pub fn target_of(arguments: &serde_json::Value) -> Option<String> {
             .chain(args)
             .collect::<Vec<_>>()
             .join(" ")
+    } else if let Some(path) = ["path", "to"].into_iter().find_map(text) {
+        // A path is shortened from its middle, its file's name whole, as a
+        // refusal's is.
+        return Some(oath_core::text::shorten_path(path, TARGET_CHARS));
     } else {
-        ["path", "to", "agent_id", "process_id", "changeset_id"]
+        ["agent_id", "process_id", "changeset_id"]
             .into_iter()
             .find_map(text)?
             .to_owned()
@@ -284,9 +288,15 @@ mod tests {
         );
         assert_eq!(target_of(&serde_json::json!({ "query": "x" })), None);
         let long = "a".repeat(400);
-        let cut = target_of(&serde_json::json!({ "path": long })).unwrap();
+        let cut = target_of(&serde_json::json!({ "program": long })).unwrap();
         assert_eq!(cut.chars().count(), TARGET_CHARS + 1);
         assert!(cut.ends_with('…'));
+        // A long path keeps its file's name, shortened from its middle within
+        // the bound.
+        let deep = format!("{}/notes.txt", "d/".repeat(200));
+        let cut = target_of(&serde_json::json!({ "path": deep })).unwrap();
+        assert!(cut.ends_with("/notes.txt") && cut.contains('…'), "{cut}");
+        assert!(cut.chars().count() <= TARGET_CHARS, "{cut}");
         assert_eq!(described("exec", Some("ls")), "exec (ls)");
         assert_eq!(described("memory.note", None), "memory.note");
     }

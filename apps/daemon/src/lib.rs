@@ -23,7 +23,12 @@
 //! makes the data directory its user's alone before anything is made in it,
 //! refusing a link or another user's and tightening one open to others
 //! ([`hold_host_lock`]), and `oath doctor` takes it as the directory is found
-//! ([`hold_host_lock_as_found`]).
+//! ([`hold_host_lock_as_found`]). The design joins a question's call:
+//! [`snapshot::pending_approval`], the one projection of a question from the
+//! store, with what its call sends read from its operation's
+//! `tool.call.requested`, serves the snapshot, `oath session show` and
+//! `approval.inspect` ([`inspect::approval`]), and the `approval.requested`
+//! frame joins the same arguments as it is projected, live and in a replay.
 //!
 //! # Why this is a library with no binary
 //!

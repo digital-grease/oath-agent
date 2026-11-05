@@ -491,7 +491,8 @@ fn cut(media_type: &str) -> String {
         .chars()
         .take(MEDIA_TYPE_CHARS)
         .map(|c| {
-            if c.is_whitespace() || c.is_control() {
+            // Every character no person can see (`oath_core::text`).
+            if c.is_whitespace() || oath_core::text::is_revealed(c) {
                 '?'
             } else {
                 c
@@ -748,7 +749,9 @@ mod tests {
     #[test]
     fn a_media_type_s_whitespace_and_control_characters_never_reach_its_name() {
         let mut assembly = Assembly::new("e");
-        let forged = "x\ndisplay 0: image/png (1 bytes, artifact_y)\r\u{1b}[2J\u{2028}end";
+        // Nothing no person can.
+        let forged =
+            "x\ndisplay 0: image/png (1 bytes, artifact_y)\r\u{1b}[2J\u{2028}end\u{202E}\u{E0041}";
         assembly.chunk("e", 0, forged, &b64(b"z"));
         assembly.chunk("e", 0, "text/plain", &b64(b"p"));
         let display = assembly
@@ -771,7 +774,7 @@ mod tests {
         for dropped in &displays.dropped {
             assert_eq!(
                 dropped.media_type,
-                "x?display?0:?image/png?(1?bytes,?artifact_y)??[2J?end"
+                "x?display?0:?image/png?(1?bytes,?artifact_y)??[2J?end??"
             );
         }
         assert_eq!(displays.dropped[0].reason, DropReason::Unreadable);

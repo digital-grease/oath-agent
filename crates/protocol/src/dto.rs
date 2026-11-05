@@ -1076,10 +1076,11 @@ pub struct PendingApproval {
     pub taint: Option<TaskTaintSummary>,
     /// What the call it stalls sends: the arguments its
     /// `tool.call.requested` recorded, joined by its operation, so a person
-    /// answers what will actually be sent and not a tool's name alone. Absent
-    /// for a request that stalls no operation, and, as built in the
-    /// milestone's, for every request: joins them where a snapshot or a frame
-    /// is projected.
+    /// answers what will actually be sent and not a tool's name alone. Joined
+    /// wherever a snapshot or an `approval.requested` frame is projected
+    /// ([`Self::with_arguments`], [`crate::event_body::join_arguments`]);
+    /// absent for a request that stalls no operation, and for one whose call
+    /// the ledger does not hold.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub arguments: Option<ApprovalArguments>,
 }
@@ -1105,6 +1106,20 @@ pub enum ApprovalArguments {
 }
 
 impl ApprovalArguments {
+    /// What the call of the operation a question stalls sends: `requested`,
+    /// when it is that operation's `tool.call.requested`; nothing for a
+    /// question that stalls no operation or a record of another. The one join,
+    /// for a snapshot's question and a frame's.
+    #[must_use]
+    pub fn joined(
+        operation_id: Option<oath_core::ids::OperationId>,
+        requested: Option<&oath_core::event::ToolCallRequested>,
+    ) -> Option<Self> {
+        requested
+            .filter(|requested| operation_id == Some(requested.operation_id))
+            .map(|requested| Self::from_content(&requested.arguments))
+    }
+
     /// The arguments `reference` holds, as a client is shown them.
     #[must_use]
     pub fn from_content(reference: &oath_core::event::ContentRef) -> Self {
@@ -1215,9 +1230,7 @@ impl PendingApproval {
         request: &ApprovalRequest,
         requested: Option<&oath_core::event::ToolCallRequested>,
     ) -> Self {
-        self.arguments = requested
-            .filter(|requested| request.operation_id == Some(requested.operation_id))
-            .map(|requested| ApprovalArguments::from_content(&requested.arguments));
+        self.arguments = ApprovalArguments::joined(request.operation_id, requested);
         self
     }
 
@@ -1260,13 +1273,14 @@ pub fn describe_resource(
         } => {
             let integration = extension
                 .filter(|e| e.id == *integration_id)
-                .map_or_else(|| integration_id.to_string(), |e| e.identity.name.clone());
+                .map_or_else(|| integration_id.to_string(), |e| visible(&e.identity.name));
             // A resource's URI and a prompt's name are a server's words: each
             // line break or control character shown escaped, so a question
-            // reads as one line whatever the server named.
+            // reads as one line whatever the server named each character no
+            // person can see, a tool's name among them.
             match item {
                 Some(IntegrationItem::Tool(tool)) => {
-                    format!("tool {tool} of integration {integration}")
+                    format!("tool {} of integration {integration}", visible(tool))
                 }
                 Some(IntegrationItem::Resource(uri)) => {
                     format!("resource {} of integration {integration}", visible(uri))
@@ -1299,18 +1313,12 @@ pub fn describe_resource(
 }
 
 /// `text` as a person may be shown it on one line: a control character,
-/// which a path may hold, written as its escape, so it cannot end the line
-/// a question is on or make another look like the host's.
+/// which a path may hold, and every character no person can see or that
+/// reorders what they see, written as its escape
+/// ([`oath_core::text::reveal`]), so it cannot end the line a question is on,
+/// hide part of it, or make another look like the host's.
 fn visible(text: &str) -> String {
-    text.chars()
-        .map(|c| {
-            if c.is_control() {
-                c.escape_default().to_string()
-            } else {
-                c.to_string()
-            }
-        })
-        .collect()
+    oath_core::text::reveal(text).into_owned()
 }
 
 /// How much a question puts at stake (risk, in the protocol's own spelling).
@@ -2123,6 +2131,96 @@ mod tests {
         );
     }
 
+    // `approval.requested`'s frame joins what its call sends by its operation,
+    // as the snapshot does, inline or stored; a record of another operation, a
+    // question stalling none and every other event's body are left as they are.
+    #[test]
+    fn a_questions_frame_names_what_its_call_sends_and_only_its_own_operations() {
+        let operation = oath_core::ids::OperationId::generate();
+        let mut asked = request(ResourceScope::Nothing, None);
+        asked.operation_id = Some(operation);
+        let event = oath_core::event::DomainEvent::ApprovalRequested(
+            oath_core::event::ApprovalRequested::from(&asked),
+        );
+        let requested = |operation_id, arguments| oath_core::event::ToolCallRequested {
+            operation_id,
+            tool_name: "exec".into(),
+            arguments,
+        };
+        let inline = requested(
+            operation,
+            oath_core::event::ContentRef::inline(r#"{"argv":["ls"]}"#).unwrap(),
+        );
+        let mut body = crate::event_body(&event).unwrap();
+        crate::join_approval_arguments(&event, &mut body, Some(&inline));
+        assert_eq!(
+            body["arguments"],
+            serde_json::json!({ "text": r#"{"argv":["ls"]}"# })
+        );
+        let artifact = ArtifactId::generate();
+        let stored = requested(
+            operation,
+            oath_core::event::ContentRef::artifact(artifact, "a preview").unwrap(),
+        );
+        let mut body = crate::event_body(&event).unwrap();
+        crate::join_approval_arguments(&event, &mut body, Some(&stored));
+        assert_eq!(
+            body["arguments"],
+            serde_json::json!({ "artifact_id": artifact, "preview": "a preview" })
+        );
+        let another = requested(
+            oath_core::ids::OperationId::generate(),
+            oath_core::event::ContentRef::inline("{}").unwrap(),
+        );
+        let mut body = crate::event_body(&event).unwrap();
+        crate::join_approval_arguments(&event, &mut body, Some(&another));
+        assert!(body.get("arguments").is_none(), "{body}");
+        let none = request(ResourceScope::Nothing, None);
+        let unstalled = oath_core::event::DomainEvent::ApprovalRequested(
+            oath_core::event::ApprovalRequested::from(&none),
+        );
+        let mut body = crate::event_body(&unstalled).unwrap();
+        crate::join_approval_arguments(&unstalled, &mut body, Some(&inline));
+        assert!(body.get("arguments").is_none(), "{body}");
+        let other = oath_core::event::DomainEvent::ToolCallRequested(inline.clone());
+        let mut body = crate::event_body(&other).unwrap();
+        let before = body.clone();
+        crate::join_approval_arguments(&other, &mut body, Some(&inline));
+        assert_eq!(body, before);
+    }
+
+    // A question's resource shows every character no person can see as its
+    // escape: a bidirectional override, a zero-width space and a tag character
+    // in a path, a resource's URI and a tool's name.
+    #[test]
+    fn a_questions_resource_shows_hidden_characters_as_their_escapes() {
+        let workspace = oath_core::ids::WorkspaceId::generate();
+        let hidden = "a\u{202E}b\u{200B}c\u{E0041}";
+        let path = describe_resource(
+            &ResourceScope::workspace_path(workspace, &format!(".vscode/{hidden}")).unwrap(),
+            None,
+        );
+        assert!(
+            path.contains(".vscode/a\\u{202E}b\\u{200B}c\\u{E0041}"),
+            "{path}"
+        );
+        for item in [
+            IntegrationItem::Tool(format!("close{hidden}")),
+            IntegrationItem::Resource(format!("tracker://{hidden}")),
+            IntegrationItem::Prompt(format!("triage{hidden}")),
+        ] {
+            let shown = describe_resource(
+                &ResourceScope::Integration {
+                    integration_id: oath_core::ids::ExtensionId::generate(),
+                    item: Some(item),
+                },
+                None,
+            );
+            assert!(shown.contains("a\\u{202E}b\\u{200B}c\\u{E0041}"), "{shown}");
+            assert!(!shown.chars().any(oath_core::text::is_revealed), "{shown}");
+        }
+    }
+
     // A question over scopes names what it would approve, the destinations, the
     // binding, the protected path, and never "another resource"; a path cannot
     // break the line it is shown on.
@@ -2578,6 +2676,7 @@ mod tests {
             path: "docs/AGENTS.md".into(),
             digest: "blake3:abc".into(),
             read_at: Timestamp::UNIX_EPOCH,
+            invisible: Vec::new(),
         };
         let json = serde_json::to_value(&file).unwrap();
         let mut fields: Vec<&String> = json.as_object().unwrap().keys().collect();
@@ -3178,6 +3277,12 @@ pub struct UnacceptedInstruction {
     pub digest: String,
     /// When it was last read.
     pub read_at: Timestamp,
+    /// The characters it holds that no person can see or that reorder what
+    /// they see, each once, as code points (`U+202E`), so a person reviewing
+    /// it before accepting is told; absent when it holds none. They are shown
+    /// escaped wherever it is shown, and never reach a model.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub invisible: Vec<String>,
 }
 
 /// A scope question waiting for the person: what they asked to be remembered,

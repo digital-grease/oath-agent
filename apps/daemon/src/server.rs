@@ -2004,7 +2004,8 @@ impl Daemon {
             inspection @ (Request::ContextInspect(_)
             | Request::MemoryInspect(_)
             | Request::AgentInspect(_)
-            | Request::ChangesetInspect(_)) => Ok((
+            | Request::ChangesetInspect(_)
+            | Request::ApprovalInspect(_)) => Ok((
                 crate::inspect::answer_inspect_request(
                     &self.db,
                     self.events.as_ref(),
@@ -2565,7 +2566,7 @@ impl Daemon {
                         // and let go of it.
                         if let DomainEvent::SessionDeleted(deleted) = &envelope.payload {
                             if attached.remove(&deleted.session_id).is_some()
-                                && let Some(mut frame) = frame_for(&envelope)
+                                && let Some(mut frame) = frame_for(&self.db, self.events.as_ref(), &envelope)
                             {
                                 frame.session_id = Some(deleted.session_id);
                                 connection.send_frame(&frame).await;
@@ -2591,7 +2592,7 @@ impl Daemon {
                         while let Ok(delta) = transient.try_recv() {
                             send_delta(&connection, &attached, &delta).await;
                         }
-                        if let Some(frame) = frame_for(&envelope) {
+                        if let Some(frame) = frame_for(&self.db, self.events.as_ref(), &envelope) {
                             connection.send_frame(&frame).await;
                         }
                         attached.insert(session_id, envelope.global_seq);
@@ -2651,7 +2652,7 @@ impl Daemon {
             };
             let count = batch.len();
             for envelope in batch {
-                if let Some(mut frame) = frame_for(&envelope) {
+                if let Some(mut frame) = frame_for(&self.db, self.events.as_ref(), &envelope) {
                     // A frame names the session whose history it is
                     // delivered as, so an editor holding the parent open too
                     // routes it to the fork it asked for.
@@ -2886,18 +2887,43 @@ async fn send_delta(
     }
 }
 
-/// The wire frame for a durable event, if it has a public name.
-fn frame_for(envelope: &EventEnvelope) -> Option<EventFrame> {
+/// The wire frame for a durable event, if it has a public name. A question
+/// says what the call it stalls sends: `approval.requested`'s frame joins
+/// its operation's recorded arguments, read from `db` and `events`, as the
+/// snapshot's pending approval does.
+fn frame_for(
+    db: &Database,
+    events: &dyn EventStore,
+    envelope: &EventEnvelope,
+) -> Option<EventFrame> {
     let event = public_name(&envelope.payload)?;
     // An exposed event with no body projection is a defect, not a frame to send
     // with an empty object in it: `{}` would tell a client the event carried
     // nothing, which is a claim rather than an absence. The registry check in
     // `scripts/check_specification_conformance.py` makes this unreachable, and
     // it says so out loud rather than degrading quietly if it ever is not.
-    let Some(data) = oath_protocol::event_envelope_body(envelope) else {
+    let Some(mut data) = oath_protocol::event_envelope_body(envelope) else {
         tracing::error!(%event, "an exposed event has no wire body; dropping the frame");
         return None;
     };
+    if let DomainEvent::ApprovalRequested(asked) = &envelope.payload
+        && let Some(operation) = asked.operation_id
+    {
+        // A question whose call cannot be read is still sent, saying less:
+        // withholding it would leave a person nothing to answer.
+        match crate::snapshot::requested_call(db, events, operation) {
+            Ok(requested) => {
+                oath_protocol::join_approval_arguments(
+                    &envelope.payload,
+                    &mut data,
+                    requested.as_ref(),
+                );
+            }
+            Err(error) => {
+                tracing::warn!(%error, "a question's call could not be read for its frame");
+            }
+        }
+    }
     Some(EventFrame {
         protocol: ProtocolVersion::CURRENT.major,
         // A durable event, so it carries a cursor: that is how a client tells a
@@ -3244,6 +3270,11 @@ pub fn answer_authority_request(
                             path: a.path,
                             digest: a.digest.to_string(),
                             recorded: a.recorded,
+                            invisible: a
+                                .invisible
+                                .into_iter()
+                                .map(oath_core::text::code_point)
+                                .collect(),
                         })
                         .collect(),
                 },
@@ -3613,6 +3644,11 @@ fn extension_entry(
             .collect(),
         resources: u32::try_from(listed.resources).unwrap_or(u32::MAX),
         declared: listed.declared.map(declared_entry),
+        invisible: listed
+            .invisible
+            .into_iter()
+            .map(oath_core::text::code_point)
+            .collect(),
         remote_agent: listed
             .remote_agent
             .map(|agent| oath_protocol::command::RemoteAgentEntry {

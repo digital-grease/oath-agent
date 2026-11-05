@@ -105,7 +105,10 @@
 //! a project's through the no-follow directory handles its instruction files are read with, as [`recovery`] reads a
 //! patch's files through the file tools' resolver each file's `secret_paths`, from every layer, and a system's or the
 //! person's `secret_paths_exempt`, a project's refused, which [`roots`] hands every launcher, walker and file tool
-//! over the root.
+//! over the root. A refusal of a policy file shortens a long path from its middle, its file's name whole, and reveals
+//! what no person can; an instruction file's acceptance and [`instructions::invisible_in_file`] name the characters
+//! of the set a file holds, and an extension's listing those of its file ([`extensions`]), for a person reviewing it;
+//! and a question's reason shows a path's hidden characters as their escapes.
 //!
 //! A process holds grants and secret references of its own, which `exec` and `process.start` ask for it alone
 //! ([`tools`]); among them a secret path's read, which its sandbox then leaves unmasked, and `inspect.file` asks a

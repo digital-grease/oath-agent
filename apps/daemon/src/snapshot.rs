@@ -134,33 +134,8 @@ pub fn build(
             &reader, session_id,
         )?
         .iter()
-        .map(|request| {
-            // The extension that asked, named by its identity.
-            let extension = request
-                .extension_id
-                .map(|id| oath_store::repository::extension::get(&reader, id))
-                .transpose()?
-                .flatten();
-            // The taint it is asked for, with its source.
-            let taint = request
-                .taint
-                .map(|kind| oath_store::repository::taint::get(&reader, request.task_id, kind))
-                .transpose()?
-                .flatten();
-            let source = taint
-                .as_ref()
-                .map(|taint| oath_store::repository::extension::get(&reader, taint.integration_id))
-                .transpose()?
-                .flatten();
-            Ok(
-                PendingApproval::from_domain_with(request, extension.as_ref()).with_taint(
-                    request,
-                    taint.as_ref(),
-                    source.as_ref(),
-                ),
-            )
-        })
-        .collect::<Result<_, oath_store::StoreError>>()?,
+        .map(|request| pending_approval(db, events, request))
+        .collect::<DaemonResult<_>>()?,
         pending_memory_questions: pending_memory_questions(db, session_id)?,
         unread_results: oath_runtime::inspect::unread_results(db, events, session_id)?
             .iter()
@@ -213,6 +188,71 @@ pub fn build(
     })
 }
 
+/// One question as a client is shown it: the extension that asked, by its
+/// identity, the taint it is asked for, with its source, and what its call
+/// sends, its operation's recorded arguments joined. The one projection of a
+/// question from the store: the snapshot's, `oath session show`'s and
+/// `approval.inspect`'s.
+///
+/// # Errors
+///
+/// Returns the store's error if a record cannot be read.
+pub fn pending_approval(
+    db: &Database,
+    events: &dyn EventStore,
+    request: &oath_core::capability::ApprovalRequest,
+) -> DaemonResult<PendingApproval> {
+    let reader = db.reader()?;
+    let extension = request
+        .extension_id
+        .map(|id| oath_store::repository::extension::get(&reader, id))
+        .transpose()?
+        .flatten();
+    let taint = request
+        .taint
+        .map(|kind| oath_store::repository::taint::get(&reader, request.task_id, kind))
+        .transpose()?
+        .flatten();
+    let source = taint
+        .as_ref()
+        .map(|taint| oath_store::repository::extension::get(&reader, taint.integration_id))
+        .transpose()?
+        .flatten();
+    drop(reader);
+    let requested = request
+        .operation_id
+        .map(|operation| requested_call(db, events, operation))
+        .transpose()?
+        .flatten();
+    Ok(
+        PendingApproval::from_domain_with(request, extension.as_ref())
+            .with_taint(request, taint.as_ref(), source.as_ref())
+            .with_arguments(request, requested.as_ref()),
+    )
+}
+
+/// The `tool.call.requested` of `operation_id`, which holds what its call
+/// sends, if the ledger records one: an operation no call asked for, a
+/// person's publish, has none.
+///
+/// # Errors
+///
+/// Returns the store's error if the ledger cannot be read.
+pub fn requested_call(
+    db: &Database,
+    events: &dyn EventStore,
+    operation_id: oath_core::ids::OperationId,
+) -> DaemonResult<Option<oath_core::event::ToolCallRequested>> {
+    let Some(id) = oath_store::repository::operation::request_event(&db.reader()?, operation_id)?
+    else {
+        return Ok(None);
+    };
+    Ok(events.read_one(id)?.and_then(|event| match event.payload {
+        DomainEvent::ToolCallRequested(requested) => Some(requested),
+        _ => None,
+    }))
+}
+
 /// The session's scope questions still waiting for the person, each with
 /// what they asked to be remembered.
 fn pending_memory_questions(
@@ -255,6 +295,16 @@ pub fn unaccepted_instructions(
     Ok(oath_runtime::instructions::unaccepted(db, clock, &root)?
         .into_iter()
         .map(|file| oath_protocol::dto::UnacceptedInstruction {
+            // What it holds that no person can see, named for the person
+            // who reviews it before accepting.
+            invisible: oath_runtime::instructions::invisible_in_file(
+                std::path::Path::new(&folder),
+                &file.path,
+                &file.digest,
+            )
+            .into_iter()
+            .map(oath_core::text::code_point)
+            .collect(),
             folder: folder.clone(),
             path: file.path,
             digest: file.digest.to_string(),

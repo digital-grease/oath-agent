@@ -243,12 +243,20 @@ pub(crate) fn describe(tool: &str, arguments: Option<&Value>, cwd: &Path) -> Des
     }
 }
 
-/// At most [`TITLE_QUOTE_CHARS`] of `text`, on one line.
+/// At most [`TITLE_QUOTE_CHARS`] of `text`, on one line, every character
+/// no person can see written as its escape.
 fn quote(text: &str) -> String {
-    let line: String = text
+    let spaced: String = text
         .chars()
-        .map(|c| if c.is_control() { ' ' } else { c })
+        .map(|c| {
+            if c.is_whitespace() && c.is_control() {
+                ' '
+            } else {
+                c
+            }
+        })
         .collect();
+    let line = oath_core::text::reveal(&spaced).into_owned();
     if line.chars().count() > TITLE_QUOTE_CHARS {
         let mut cut: String = line.chars().take(TITLE_QUOTE_CHARS).collect();
         cut.push('…');
@@ -612,6 +620,13 @@ mod tests {
         );
         assert_eq!(run.title, "Run `cargo test evil`");
         assert_eq!(run.kind, ToolKind::Execute);
+        // What no person can see in a quote is shown as its escape.
+        let hidden = describe(
+            "exec",
+            Some(&serde_json::json!({ "argv": ["rm", "a\u{202E}b\u{E0041}\u{1b}[2J"] })),
+            Path::new("/p"),
+        );
+        assert_eq!(hidden.title, "Run `rm a\\u{202E}b\\u{E0041}\\u{1B}[2J`");
         let edit = describe(
             "patch",
             Some(

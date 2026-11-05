@@ -337,6 +337,13 @@ fn canonicalize(value: &Value) -> Value {
 /// `text` as a person may be shown it: trimmed, every control character a
 /// space, cut to `limit` characters. A card is a stranger's words, printed
 /// to a terminal.
+///
+/// Its other characters no person can see are kept as received, not
+/// escaped here: a card's words reach a model as well as a person, and an
+/// escape written into them would spell a tag character's letter where the
+/// model reads it, past the strip the split every adapter renders through
+/// applies. Each display reveals them (`oath_core::text::reveal`), and that
+/// split strips them.
 #[must_use]
 pub fn shown(text: &str, limit: usize) -> String {
     let plain: String = text

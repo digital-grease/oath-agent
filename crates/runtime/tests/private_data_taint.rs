@@ -383,6 +383,13 @@ async fn a_private_results_taint_is_recorded_with_it_and_each_write_after_is_ask
         "{}",
         questions[3].reason
     );
+    // Each names the call whose recorded arguments are what it sends, an MCP
+    // write's and a tainted send's alike.
+    let sends = |q| crate::question_arguments::sends(&lab.db, &lab.writer, q);
+    assert_eq!(sends(&questions[0]), Some(json!({"id": 1})));
+    assert_eq!(sends(&questions[1]), Some(json!({"id": 2})));
+    assert_eq!(sends(&questions[3]), Some(json!({"id": 4})));
+    assert_eq!(sends(&questions[4]), Some(json!({"id": 5})));
     assert_eq!(
         count(&tracker_seen, "tools/call"),
         4,

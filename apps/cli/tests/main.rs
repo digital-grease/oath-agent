@@ -4,6 +4,7 @@
 
 mod acp;
 mod agent_commands;
+mod approval_commands;
 mod authority_commands;
 mod changeset_commands;
 mod daemon_client;

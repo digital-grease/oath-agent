@@ -54,7 +54,15 @@
 //! message's frame; and the acceptance of an integration's tools and a change of
 //! account withheld. Its fifth made the client socket's directory its user's alone:
 //! made `0700`, a link or another user's refused, never chmodded through a link
-//! ([`transport`]).
+//! ([`transport`]). Its seventh joined the arguments: one rule,
+//! [`dto::ApprovalArguments::joined`], for the snapshot's question and
+//! `approval.requested`'s frame ([`event_body::join_arguments`]), which the daemon
+//! calls with what it reads from the ledger; added `approval.inspect`, a person's
+//! read of one of their questions and everything its call sends, bounded to
+//! [`command::ApprovalSends::MAX_BYTES`] with the rest counted; and `invisible`
+//! beside an unaccepted instruction file, an accepted one and an extension's entry,
+//! the code points of what each holds that no person can see. A question's resource
+//! shows those characters as their escapes.
 
 #![forbid(unsafe_code)]
 
@@ -80,6 +88,7 @@ pub use envelope::{
 pub use error::ProtocolErrorCode;
 pub use event_body::body as event_body;
 pub use event_body::envelope_body as event_envelope_body;
+pub use event_body::join_arguments as join_approval_arguments;
 pub use event_body::transient_body;
 pub use event_name::public_name;
 pub use transport::{Endpoint, TransportError};

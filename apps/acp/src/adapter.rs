@@ -1791,12 +1791,15 @@ fn client_name(editor: Option<&Implementation>) -> String {
     let Some(editor) = editor else {
         return CLIENT_NAME.to_owned();
     };
+    // Every control character and every character no person can see left
+    // out, by the table `oath_core::text` keeps, so the name the host records
+    // holds nothing it would refuse and hides nothing.
     let shown: String = editor
         .title
         .as_deref()
         .unwrap_or(&editor.name)
         .chars()
-        .filter(|c| !c.is_control())
+        .filter(|c| !oath_core::text::is_revealed(*c))
         .collect();
     let shown = shown.trim();
     if shown.is_empty() {
@@ -1872,8 +1875,9 @@ mod tests {
         let zed = Implementation {
             name: "zed".into(),
             version: "1".into(),
-            title: Some("Zed\u{7}".into()),
+            title: Some("Zed\u{7}\u{202E}\u{E0041}".into()),
         };
+        // Nor a character no person can see.
         assert_eq!(client_name(Some(&zed)), "oath acp (Zed)");
         let long = Implementation {
             name: "é".repeat(200),

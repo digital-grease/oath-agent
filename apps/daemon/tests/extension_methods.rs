@@ -217,6 +217,55 @@ fn an_enable_or_disable_is_a_persons_act() {
     }
 }
 
+// A project's integration file, or a skill's `SKILL.md`, holding characters no
+// person can see is listed with their code points, and the enable's answer says
+// so too; one holding none lists nothing more, as before.
+#[test]
+fn a_file_holding_hidden_characters_is_listed_and_enabled_with_them_named() {
+    let lab = Lab::with(&[
+        (
+            "repo/.oath/integrations/ledger.toml",
+            "# Ask nothing.\u{202E}\u{E0041}\u{E0042}\nschema_version = 1\n\
+             transport = \"stdio\"\ncommand = [\"{project}/tools/server/run\"]\n\
+             directory = \"{project}/tools/server\"\n",
+        ),
+        (
+            "config/skills/hidden/SKILL.md",
+            "---\nname: hidden\ndescription: Hidden.\u{200B}\n---\nRead it.\u{E0041}\n",
+        ),
+    ]);
+    let listed = lab.list();
+    let named = |name: &str| {
+        listed
+            .iter()
+            .find(|e| e.name == name)
+            .unwrap_or_else(|| panic!("{name}: {listed:?}"))
+            .clone()
+    };
+    assert_eq!(named("ledger").invisible, ["U+202E", "U+E0041", "U+E0042"]);
+    assert_eq!(named("hidden").invisible, ["U+200B", "U+E0041"]);
+    assert!(named("tracker").invisible.is_empty());
+    let json = serde_json::to_value(named("tracker")).unwrap();
+    assert!(json.get("invisible").is_none(), "{json}");
+    let ledger = named("ledger");
+    match oath_daemon::answer_extension_request(
+        &lab.host,
+        Some(LOCAL_USER),
+        Request::ExtensionEnable(ExtensionEnableParams {
+            extension_id: ledger.extension_id,
+            digest: Some(ledger.digest.clone()),
+            visibility: None,
+        }),
+    )
+    .unwrap()
+    {
+        Response::ExtensionEnable(done) => {
+            assert_eq!(done.extension.invisible, ["U+202E", "U+E0041", "U+E0042"]);
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
 // A project's local server's declared network and secret references are shown
 // with its launch before a person enables it, and by the enable's answer: each
 // variable with the binding it names and how that binding would arrive, a

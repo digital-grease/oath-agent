@@ -1698,6 +1698,7 @@ mod tests {
             path: "AGENTS.md".to_owned(),
             digest: digest.to_owned(),
             read_at: oath_core::time::Timestamp::UNIX_EPOCH,
+            invisible: Vec::new(),
         };
         session.seed_instructions(&[file("blake3:one")]);
         let asks = session.unpresented_instructions();

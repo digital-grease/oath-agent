@@ -41,6 +41,7 @@ impl Lab {
             "user",
             "project/.oath/policies",
             "other/.oath/policies",
+            &format!("{DEEP_PROJECT}/.oath/policies"),
         ] {
             std::fs::create_dir_all(dir.path().join(sub)).unwrap();
         }
@@ -430,13 +431,49 @@ fn constraints_narrow_what_an_allow_mints() {
     assert!(rule.constraints.read_only);
 }
 
+/// A project whose policy file's path is longer than a refusal shows one,
+/// so a refusal shortens it.
+const DEEP_PROJECT: &str = "deep/a-directory-whose-name-is-long-enough-to-matter/\
+                            another-directory-that-is-also-long/project";
+
+/// The refusal of a project's `bad.toml` holding `text`: read in a project
+/// at a short path and in one at a path a refusal shortens, each refused,
+/// so what a caller asserts of the message, its file's name first, holds at
+/// any path length. The longer's message.
 fn refusal(lab: &Lab, text: &str) -> String {
-    lab.write("project/.oath/policies/bad.toml", text);
-    let root = lab.root("project");
-    match lab.load(&root) {
-        Err(RuntimeError::Configuration(message)) => message,
-        other => panic!("{text:?} was not refused: {other:?}"),
+    let mut messages = Vec::new();
+    for project in ["project", DEEP_PROJECT] {
+        lab.write(&format!("{project}/.oath/policies/bad.toml"), text);
+        let root = lab.root(project);
+        match lab.load(&root) {
+            Err(RuntimeError::Configuration(message)) => messages.push(message),
+            other => panic!("{text:?} was not refused in {project}: {other:?}"),
+        }
+        std::fs::remove_file(lab.path(&format!("{project}/.oath/policies/bad.toml"))).unwrap();
     }
+    assert!(messages[0].contains("bad.toml"), "{}", messages[0]);
+    messages.pop().unwrap()
+}
+
+// A refusal that shortens a long path does so from its middle, its file's name
+// whole and the bound unchanged, where it once cut the end and lost the name.
+#[test]
+fn a_refusal_shortens_a_long_path_from_its_middle_and_keeps_the_files_name() {
+    let lab = Lab::new();
+    let whole = lab
+        .path(&format!("{DEEP_PROJECT}/.oath/policies/bad.toml"))
+        .display()
+        .to_string();
+    assert!(whole.chars().count() > 80, "{whole}");
+    let message = refusal(&lab, "schema_version = 2\n");
+    let shown = message
+        .strip_prefix("policy file ")
+        .and_then(|rest| rest.split(": ").next())
+        .unwrap_or_else(|| panic!("{message}"));
+    assert!(shown.ends_with("/policies/bad.toml"), "{message}");
+    assert!(shown.contains('…'), "{message}");
+    assert!(shown.chars().count() <= 80, "{message}");
+    assert!(!message.contains(&whole), "{message}");
 }
 
 #[test]

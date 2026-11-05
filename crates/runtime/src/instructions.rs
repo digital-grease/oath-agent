@@ -731,6 +731,10 @@ pub struct Accepted {
     /// Whether this acceptance recorded it; false when it was accepted at
     /// that digest already.
     pub recorded: bool,
+    /// The characters the content accepted holds that no person can see or
+    /// that reorder what they see, each once, read from the bytes the
+    /// acceptance compared, so the person is told what they accepted holds.
+    pub invisible: Vec<char>,
 }
 
 /// A person's acceptance of the instruction file at `path` in the folder
@@ -817,7 +821,7 @@ pub fn accept(
                         "the host has not read {path} as an instruction file of this folder"
                     ))
                 })?;
-            let now = match oath_execution::isolation::read_project_file(
+            let (now, invisible) = match oath_execution::isolation::read_project_file(
                 &folder.host_path,
                 &path,
                 MAX_INSTRUCTION_FILE_BYTES,
@@ -825,7 +829,10 @@ pub fn accept(
                 Ok(oath_execution::isolation::Bounded::File {
                     content: Some(bytes),
                     ..
-                }) => oath_store::artifact::content_digest(&bytes),
+                }) => (
+                    oath_store::artifact::content_digest(&bytes),
+                    oath_core::text::invisible_in(&String::from_utf8_lossy(&bytes)),
+                ),
                 Ok(oath_execution::isolation::Bounded::File { content: None, .. }) => {
                     return Err(RuntimeError::Refused(format!(
                         "{path} is larger than an instruction file is shown whole, so there is \
@@ -855,6 +862,7 @@ pub fn accept(
                         path: path.clone(),
                         digest: now,
                         recorded: false,
+                        invisible,
                     },
                     Vec::new(),
                 ));
@@ -865,6 +873,7 @@ pub fn accept(
                     path: path.clone(),
                     digest: now,
                     recorded: true,
+                    invisible,
                 },
                 vec![commit],
             ))
@@ -872,6 +881,29 @@ pub fn accept(
         out.push(accepted_now);
     }
     Ok(out)
+}
+
+/// The characters the instruction file at `path` in `folder` holds that no
+/// person can see or that reorder what they see, each once, when its
+/// content now is `digest`, the content the host held back: what a listing
+/// of a held-back file names, so a person reviewing it before accepting is
+/// told. Read through the folder's handles, as an acceptance reads it. None for
+/// a file whose content is another now, which an acceptance at `digest`
+/// refuses, or which cannot be read whole.
+///
+/// Placed on what exists now: the milestone's the content as read, from which a
+/// listing names them instead.
+#[must_use]
+pub fn invisible_in_file(folder: &Path, path: &str, digest: &ContentDigest) -> Vec<char> {
+    match oath_execution::isolation::read_project_file(folder, path, MAX_INSTRUCTION_FILE_BYTES) {
+        Ok(oath_execution::isolation::Bounded::File {
+            content: Some(bytes),
+            ..
+        }) if oath_store::artifact::content_digest(&bytes) == *digest => {
+            oath_core::text::invisible_in(&String::from_utf8_lossy(&bytes))
+        }
+        _ => Vec::new(),
+    }
 }
 
 /// The instruction files of the folder `root` not accepted, by path, while

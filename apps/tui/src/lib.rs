@@ -35,7 +35,10 @@
 //! command, its address printed and nothing opened; a person's MCP prompt
 //! invoked as `/mcp.<integration>.<prompt>` and listed by `:prompts`. A call
 //! held for a sign-in shown as it is held, one from Python saying so, and a
-//! decline as what it ended.
+//! decline as what it ended. What a question's call sends, beneath it, behind a
+//! fixed gutter, bounded with the command that prints it whole
+//! ([`render::sends`]); and every character no person can see in what it prints
+//! of a question, a message, a display or a listing written as its escape.
 
 #![forbid(unsafe_code)]
 

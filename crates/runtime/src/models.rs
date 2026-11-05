@@ -503,7 +503,7 @@ fn plan_shorthand(source: &ModelSource, role: Role) -> RuntimeResult<Planned> {
                     return Err(RuntimeError::Configuration(format!(
                         "`{}` is not a model's name: it is lowercase letters, digits, `-`, \
                          `.` and `_`",
-                        deployment.model.escape_debug()
+                        oath_core::text::reveal(&deployment.model)
                     )));
                 }
                 (

@@ -291,6 +291,11 @@
           "description": "Accept a project instruction file an agent of this host may have changed, at\nthe digest the person saw, so it is followed again; or every such file of a\nfolder, each at the digest recorded. A digest that is not the file's content\nnow is refused. The person's act on authority.",
           "type": "string",
           "const": "instructions.accept"
+        },
+        {
+          "description": "Read one of the person's approvals whole: the question as the snapshot shows\nit, and everything its call sends, which a question bounds. A read.",
+          "type": "string",
+          "const": "approval.inspect"
         }
       ]
     }

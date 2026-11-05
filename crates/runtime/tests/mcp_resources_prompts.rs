@@ -291,6 +291,29 @@ impl Lab {
         .unwrap()
     }
 
+    /// A runtime whose model is the deployment the person's `models.toml`
+    /// in this lab's configuration declares, a live adapter's, its root
+    /// granted `grants`: what [`crate::live_chat`] serves.
+    pub(crate) fn runtime_live(&self, grants: Vec<&str>) -> InProcessSessionRuntime {
+        let config = RuntimeConfig::new(self.dir.path().join("workspace"), ModelSource::Configured)
+            .granting(grants)
+            .unwrap()
+            .with_extension_directories(ExtensionDirectories {
+                system: None,
+                user: Some(self.dir.path().join("config")),
+                project: false,
+            });
+        InProcessSessionRuntime::with_credential_resolver(
+            Arc::clone(&self.db),
+            Arc::clone(&self.writer),
+            Arc::clone(&self.artifacts),
+            self.clock.clone(),
+            config,
+            Arc::new(Unused),
+        )
+        .unwrap()
+    }
+
     pub(crate) fn events(&self, session: SessionId) -> Vec<EventEnvelope> {
         oath_store::SqliteEventStore::from_writer(&self.writer)
             .read(&EventQuery::for_session(session))

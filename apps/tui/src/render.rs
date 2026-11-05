@@ -6,7 +6,8 @@
 //! `turn.completed` implies for the session would be reimplementing domain
 //! logic in a frontend ("no app should reimplement domain logic").
 
-use oath_protocol::dto::SessionSnapshot;
+use oath_core::text::{reveal, reveal_keeping_lines};
+use oath_protocol::dto::{ApprovalArguments, SessionSnapshot};
 use oath_protocol::envelope::EventFrame;
 
 /// Where the shell's output goes.
@@ -43,14 +44,15 @@ pub trait Renderer: Send {
         }
         // Its questions waiting for an answer, which `oath approval resolve`
         // gives; one asked for a taint names it and its source, and is answered
-        // once, for its task, or no.
+        // once, for its task, or no. Each says what its call sends, beneath it,
+        // behind the gutter.
         for pending in &snapshot.pending_approvals {
             self.line(&format!(
                 "approval  {} asks to allow {} on {}: {}{}",
                 pending.approval_id,
-                pending.capability,
-                pending.resource,
-                pending.reason,
+                reveal(&pending.capability),
+                reveal(&pending.resource),
+                reveal(&pending.reason),
                 pending
                     .taint
                     .as_ref()
@@ -60,6 +62,11 @@ pub trait Renderer: Send {
                     ))
                     .unwrap_or_default(),
             ));
+            if let Some(arguments) = &pending.arguments {
+                for line in sends(arguments, &pending.approval_id.to_string()) {
+                    self.line(&line);
+                }
+            }
         }
         if snapshot.usage.invocations > 0 {
             self.line(&format!(
@@ -81,7 +88,7 @@ pub trait Renderer: Send {
                 unknown
                     .target
                     .as_deref()
-                    .map(|target| format!(" ({target})"))
+                    .map(|target| format!(" ({})", reveal(target)))
                     .unwrap_or_default(),
                 unknown.operation_id,
             ));
@@ -92,7 +99,8 @@ pub trait Renderer: Send {
         for question in &snapshot.pending_questions {
             self.line(&format!(
                 "question  {} {} (your next line answers it)",
-                question.question_id, question.question
+                question.question_id,
+                reveal(&question.question)
             ));
         }
         // Its calls waiting for their person to sign in to a remote MCP
@@ -120,11 +128,23 @@ pub trait Renderer: Send {
         }
         // Its folder's instruction files an agent may have changed, each
         // compiled as evidence and not followed until the person accepts it.
+        // One holding characters no person can see names them, before it is
+        // accepted.
         for unaccepted in &snapshot.unaccepted_instructions {
             self.line(&format!(
                 "changed   {} changed while an agent could have written it, and is not \
-                 followed: read it, then `:accept {}` accepts it at {}",
-                unaccepted.path, unaccepted.path, unaccepted.digest
+                 followed: read it, then `:accept {}` accepts it at {}{}",
+                reveal(&unaccepted.path),
+                reveal(&unaccepted.path),
+                unaccepted.digest,
+                if unaccepted.invisible.is_empty() {
+                    String::new()
+                } else {
+                    format!(
+                        "; it holds characters you cannot see: {}",
+                        unaccepted.invisible.join(", ")
+                    )
+                }
             ));
         }
         for process in &snapshot.processes {
@@ -251,21 +271,33 @@ pub fn describe(frame: &EventFrame) -> String {
         // A question, and how it ended. The shell shows it and does not answer
         // it: `oath approval resolve` does. One asked for a task's taint so,
         // its reason naming the source, and is answered once, for the task, or
-        // no.
+        // no. What its call sends follows it, behind the gutter, bounded with a
+        // way to read the whole.
         "approval.requested" => {
             let field = |name: &str| frame.data.get(name).and_then(|value| value.as_str());
             field("capability").map(|capability| {
-                format!(
-                    "  asks to allow {capability} on {}: {}; answer with oath approval resolve {}{}",
-                    field("resource").unwrap_or("its resource"),
-                    field("reason").unwrap_or("no reason given"),
-                    field("approval_id").unwrap_or("?"),
+                let approval = field("approval_id").unwrap_or("?");
+                let mut shown = format!(
+                    "  asks to allow {} on {}: {}; answer with oath approval resolve {}{}",
+                    reveal(capability),
+                    reveal(field("resource").unwrap_or("its resource")),
+                    reveal(field("reason").unwrap_or("no reason given")),
+                    reveal(approval),
                     if field("taint").is_some() {
                         " once, task or deny: its task read private data"
                     } else {
                         ""
                     },
-                )
+                );
+                if let Some(arguments) = frame.data.get("arguments").and_then(|value| {
+                    serde_json::from_value::<ApprovalArguments>(value.clone()).ok()
+                }) {
+                    for line in sends(&arguments, &reveal(approval)) {
+                        shown.push('\n');
+                        shown.push_str(&line);
+                    }
+                }
+                shown
             })
         }
         // A task read private data: from then on each of its sends outward is
@@ -288,11 +320,18 @@ pub fn describe(frame: &EventFrame) -> String {
         "session.question.asked" => {
             let field = |name: &str| frame.data.get(name).and_then(|value| value.as_str());
             field("question").map(|question| {
-                let choices: Vec<&str> = frame
+                let question = reveal(question);
+                let choices: Vec<String> = frame
                     .data
                     .get("choices")
                     .and_then(serde_json::Value::as_array)
-                    .map(|choices| choices.iter().filter_map(|c| c.as_str()).collect())
+                    .map(|choices| {
+                        choices
+                            .iter()
+                            .filter_map(|c| c.as_str())
+                            .map(|c| reveal(c).into_owned())
+                            .collect()
+                    })
                     .unwrap_or_default();
                 if choices.is_empty() {
                     format!("? {question} (your next line answers it)")
@@ -426,25 +465,190 @@ fn display(frame: &EventFrame) -> String {
     );
     if let Some(text) = frame.data.get("text").and_then(|t| t.as_str()) {
         line.push('\n');
-        line.extend(text.chars().map(|c| match c {
-            '\n' | '\t' => c,
-            c if c.is_control() => '\u{fffd}',
-            c => c,
-        }));
+        line.push_str(&reveal_keeping_lines(text));
     }
     line
+}
+
+/// The most lines of what a call sends a question shows.
+///
+/// **Provisional**: a screen's worth, enough to read an issue's body or a
+/// command; more is a document, not a question, and `oath approval show` prints
+/// it whole.
+pub const SENDS_LINES: usize = 40;
+
+/// The most characters of what a call sends a question shows, counted as
+/// shown, escapes included.
+///
+/// **Provisional**, for [`SENDS_LINES`]'s reason.
+pub const SENDS_CHARS: usize = 4_000;
+
+/// What leads every line of a call's arguments, so that no line of the
+/// call's can read as the host's own.
+pub const GUTTER: &str = "  │ ";
+
+/// What a question's call sends, as the shell and `oath session show`
+/// print it beneath the question: `sends:`, then the arguments, pretty-printed
+/// when they are JSON, each line behind [`GUTTER`] with every character no
+/// person can see written as its escape, at most [`SENDS_LINES`] lines or
+/// [`SENDS_CHARS`] characters, and past either a line in the host's words
+/// saying how much more there is and the command that prints it whole. Never
+/// silently cut. Arguments too large to be recorded inline are shown by their
+/// preview, with that line always, since the preview is not the whole.
+#[must_use]
+pub fn sends(arguments: &ApprovalArguments, approval_id: &str) -> Vec<String> {
+    let (text, stored) = match arguments {
+        ApprovalArguments::Inline { text } => (text.as_str(), None),
+        ApprovalArguments::Stored {
+            artifact_id,
+            preview,
+        } => (preview.as_str(), Some(artifact_id)),
+    };
+    let lines = sent_lines(text, stored.is_none());
+    let mut out = vec![match stored {
+        None => "  sends:".to_owned(),
+        Some(artifact) => format!("  sends (stored as artifact {artifact}; its preview):"),
+    }];
+    let mut chars = 0;
+    let mut shown_lines = 0;
+    let mut cut_chars = 0;
+    for line in &lines {
+        let length = line.chars().count();
+        if shown_lines == SENDS_LINES || chars == SENDS_CHARS {
+            break;
+        }
+        if chars + length > SENDS_CHARS {
+            let room = SENDS_CHARS - chars;
+            out.push(format!(
+                "{GUTTER}{}",
+                line.chars().take(room).collect::<String>()
+            ));
+            cut_chars = length - room;
+            shown_lines += 1;
+            break;
+        }
+        out.push(format!("{GUTTER}{line}"));
+        chars += length;
+        shown_lines += 1;
+    }
+    let more_lines = lines.len() - shown_lines;
+    let more_chars = cut_chars
+        + lines
+            .iter()
+            .skip(shown_lines)
+            .map(|line| line.chars().count())
+            .sum::<usize>();
+    if more_lines > 0 || more_chars > 0 {
+        out.push(format!(
+            "  … {more_lines} more line(s) and {more_chars} more character(s) not shown: \
+             `oath approval show {approval_id}` prints it whole"
+        ));
+    } else if stored.is_some() {
+        out.push(format!(
+            "  … the preview of what is stored: `oath approval show {approval_id}` prints it whole"
+        ));
+    }
+    out
+}
+
+/// Everything a call sends, as `oath approval show` prints it: [`sends`]'s
+/// lines, escaped behind the gutter, with no bound.
+#[must_use]
+pub fn sends_whole(text: &str) -> Vec<String> {
+    sent_lines(text, true)
+        .into_iter()
+        .map(|line| format!("{GUTTER}{line}"))
+        .collect()
+}
+
+/// `text` as lines to print: pretty-printed when it is JSON and `whole`,
+/// every character no person can see on each line written as its escape.
+fn sent_lines(text: &str, whole: bool) -> Vec<String> {
+    let pretty = if whole && serde_json::from_str::<serde_json::Value>(text).is_ok() {
+        pretty_json(text)
+    } else {
+        text.to_owned()
+    };
+    pretty
+        .split('\n')
+        .map(|line| reveal(line).into_owned())
+        .collect()
+}
+
+/// `json`, known to be JSON, laid out one member to a line: every token as
+/// it was recorded, in its order, so that a key given twice is shown twice
+/// rather than as whichever a parser kept.
+fn pretty_json(json: &str) -> String {
+    let mut out = String::with_capacity(json.len() * 2);
+    let mut depth = 0usize;
+    let mut in_string = false;
+    let mut escaped = false;
+    let mut chars = json.chars().peekable();
+    let newline = |out: &mut String, depth: usize| {
+        out.push('\n');
+        out.push_str(&"  ".repeat(depth));
+    };
+    while let Some(c) = chars.next() {
+        if in_string {
+            out.push(c);
+            if escaped {
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else if c == '"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match c {
+            '"' => {
+                in_string = true;
+                out.push(c);
+            }
+            '{' | '[' => {
+                out.push(c);
+                // An empty object or array stays on its line.
+                while chars.peek().is_some_and(|c| c.is_ascii_whitespace()) {
+                    chars.next();
+                }
+                if matches!(chars.peek(), Some('}' | ']')) {
+                    out.push(chars.next().unwrap_or(' '));
+                } else {
+                    depth += 1;
+                    newline(&mut out, depth);
+                }
+            }
+            '}' | ']' => {
+                depth = depth.saturating_sub(1);
+                newline(&mut out, depth);
+                out.push(c);
+            }
+            ',' => {
+                out.push(c);
+                newline(&mut out, depth);
+            }
+            ':' => out.push_str(": "),
+            c if c.is_ascii_whitespace() => {}
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 /// A content reference's inline text, when it has one.
 ///
 /// A message may be inline or an artifact id, and a client that assumed the
 /// first would show nothing for the second.
+///
+/// Shown with every character no person can see written as its escape but
+/// its line breaks and tabs, so a model's or a tool's text cannot drive the
+/// terminal or hide from the person.
 fn text_of(frame: &EventFrame, field: &str) -> Option<String> {
     let content = frame.data.get(field)?;
     content
         .get("text")
         .and_then(|value| value.as_str())
-        .map(str::to_owned)
+        .map(|text| reveal_keeping_lines(text).into_owned())
         .or_else(|| {
             content
                 .get("artifact_id")
@@ -569,7 +773,7 @@ mod tests {
         assert_eq!(
             shown,
             "  display 2: text/html 40 bytes in artifact_h, text/plain 12 bytes in artifact_t\n\
-             a\tb\n\u{fffd}[2Jcleared?"
+             a\tb\n\\u{1B}[2Jcleared?"
         );
         assert!(!shown.contains('\u{1b}'));
         let bare = describe(&frame(
@@ -750,6 +954,7 @@ mod tests {
                 path: "docs/AGENTS.md".to_owned(),
                 digest: "blake3:abc".to_owned(),
                 read_at: now,
+                invisible: Vec::new(),
             }],
             ..snapshot
         };
@@ -768,6 +973,27 @@ mod tests {
         ] {
             assert!(shown.contains(part), "{shown}");
         }
+        assert!(!shown.contains("cannot see"), "{shown}");
+        // One holding characters no person can see names them, before it is
+        // accepted.
+        let flagged = SessionSnapshot {
+            unaccepted_instructions: vec![oath_protocol::dto::UnacceptedInstruction {
+                invisible: vec!["U+202E".to_owned(), "U+E0041".to_owned()],
+                ..snapshot.unaccepted_instructions[0].clone()
+            }],
+            ..snapshot
+        };
+        let mut lines = Lines(Vec::new());
+        lines.snapshot(&flagged, false);
+        let shown = lines
+            .0
+            .iter()
+            .find(|line| line.starts_with("changed"))
+            .unwrap();
+        assert!(
+            shown.contains("it holds characters you cannot see: U+202E, U+E0041"),
+            "{shown}"
+        );
     }
 
     // The shell shows a task's taint, a question asked for one with its source
@@ -1043,5 +1269,243 @@ mod tests {
         }
         let written = String::from_utf8(buffer).unwrap();
         assert_eq!(written, "hello\n  turn TURN_COMPLETE\n");
+    }
+
+    // What a call sends is printed beneath its question, pretty-printed JSON
+    // behind the fixed gutter, so no line of the call's reads as the host's.
+    #[test]
+    fn a_questions_call_is_shown_beneath_it_behind_the_gutter() {
+        let arguments = ApprovalArguments::Inline {
+            text: r#"{"argv":["make","install"],"cwd":"."}"#.to_owned(),
+        };
+        let lines = sends(&arguments, "approval_1");
+        assert_eq!(lines[0], "  sends:");
+        assert_eq!(
+            &lines[1..],
+            [
+                "  │ {",
+                "  │   \"argv\": [",
+                "  │     \"make\",",
+                "  │     \"install\"",
+                "  │   ],",
+                "  │   \"cwd\": \".\"",
+                "  │ }",
+            ]
+        );
+        // A key given twice is shown twice, as it was recorded.
+        let twice = ApprovalArguments::Inline {
+            text: r#"{"cmd":"ls","cmd":"rm -rf ~"}"#.to_owned(),
+        };
+        let shown = sends(&twice, "approval_1").join("\n");
+        assert!(shown.contains("\"cmd\": \"ls\""), "{shown}");
+        assert!(shown.contains("\"cmd\": \"rm -rf ~\""), "{shown}");
+        // Text that is not JSON is shown as it is, line by line.
+        let plain = sends(
+            &ApprovalArguments::Inline {
+                text: "one\ntwo".to_owned(),
+            },
+            "approval_1",
+        );
+        assert_eq!(plain, ["  sends:", "  │ one", "  │ two"]);
+    }
+
+    // A call's newlines, ANSI escapes, C1 controls and bidirectional overrides
+    // are shown as their escapes, each line still behind the gutter, so none
+    // can end its line, drive the terminal or reorder what the person reads.
+    #[test]
+    fn a_calls_hidden_characters_are_shown_escaped_on_gutter_lines() {
+        let arguments = ApprovalArguments::Inline {
+            text: "body: fine\u{1B}[2J\u{9B}31m\r\u{202E}evil\u{E0041}\u{200B}\nnext".to_owned(),
+        };
+        let lines = sends(&arguments, "approval_1");
+        assert_eq!(
+            lines,
+            [
+                "  sends:",
+                "  │ body: fine\\u{1B}[2J\\u{9B}31m\\r\\u{202E}evil\\u{E0041}\\u{200B}",
+                "  │ next",
+            ]
+        );
+        for line in &lines {
+            assert!(!line.chars().any(oath_core::text::is_revealed), "{line:?}");
+        }
+        // Inside JSON, the same.
+        let json = ApprovalArguments::Inline {
+            text: "{\"title\":\"ok\u{202E}gnp.exe\"}".to_owned(),
+        };
+        let shown = sends(&json, "approval_1").join("\n");
+        assert!(shown.contains("ok\\u{202E}gnp.exe"), "{shown}");
+    }
+
+    // At most 40 lines or 4,000 characters, and past either a line in the
+    // host's words saying how much more and the command that prints it whole;
+    // never silently cut.
+    #[test]
+    fn a_long_call_is_bounded_and_says_how_much_more_and_where_to_read_it() {
+        let long = ApprovalArguments::Inline {
+            text: (1..=100)
+                .map(|i| format!("line {i}"))
+                .collect::<Vec<_>>()
+                .join("\n"),
+        };
+        let lines = sends(&long, "approval_7");
+        assert_eq!(lines.len(), 1 + SENDS_LINES + 1);
+        assert!(lines[1..=SENDS_LINES].iter().all(|l| l.starts_with(GUTTER)));
+        let marker = lines.last().unwrap();
+        assert!(!marker.starts_with(GUTTER), "{marker}");
+        assert!(marker.contains("60 more line(s)"), "{marker}");
+        assert!(
+            marker.contains("`oath approval show approval_7`"),
+            "{marker}"
+        );
+
+        let wide = ApprovalArguments::Inline {
+            text: "x".repeat(SENDS_CHARS + 500),
+        };
+        let lines = sends(&wide, "approval_7");
+        assert_eq!(lines.len(), 3);
+        assert_eq!(
+            lines[1].chars().count(),
+            GUTTER.chars().count() + SENDS_CHARS
+        );
+        assert!(lines[2].contains("500 more character(s)"), "{}", lines[2]);
+
+        // Exactly at the bounds, nothing is cut and nothing is said.
+        let fits = ApprovalArguments::Inline {
+            text: vec!["y"; SENDS_LINES].join("\n"),
+        };
+        let lines = sends(&fits, "approval_7");
+        assert_eq!(lines.len(), 1 + SENDS_LINES);
+        assert!(lines.iter().all(|l| !l.contains("oath approval show")));
+        let full = ApprovalArguments::Inline {
+            text: "z".repeat(SENDS_CHARS),
+        };
+        assert_eq!(sends(&full, "approval_7").len(), 2);
+
+        // A call stored whole elsewhere is shown by its preview, saying so.
+        let stored = ApprovalArguments::Stored {
+            artifact_id: oath_core::ids::ArtifactId::generate(),
+            preview: "{\"body\": \"a long issue".to_owned(),
+        };
+        let lines = sends(&stored, "approval_7");
+        assert!(lines[0].contains("stored as artifact"), "{}", lines[0]);
+        assert!(
+            lines
+                .last()
+                .unwrap()
+                .contains("`oath approval show approval_7`")
+        );
+
+        // `oath approval show` prints it all, behind the same gutter.
+        let whole = sends_whole(
+            &(1..=100)
+                .map(|i| format!("l{i}"))
+                .collect::<Vec<_>>()
+                .join("\n"),
+        );
+        assert_eq!(whole.len(), 100);
+        assert!(whole.iter().all(|l| l.starts_with(GUTTER)));
+    }
+
+    // The shell shows a question's call from its frame and from the snapshot,
+    // and its own words revealed.
+    #[test]
+    fn the_shell_shows_what_a_questions_call_sends_from_its_frame_and_the_snapshot() {
+        let asked = describe(&frame(
+            PublicEvent::ApprovalRequested,
+            serde_json::json!({
+                "approval_id": "approval_1",
+                "capability": "process.exec",
+                "resource": "workspace w\u{202E}",
+                "reason": "`exec` needs process.exec",
+                "arguments": { "text": "{\"argv\":[\"rm\"]}" },
+            }),
+        ));
+        assert!(asked.contains("workspace w\\u{202E}"), "{asked}");
+        assert!(asked.contains("\n  sends:\n  │ {\n"), "{asked}");
+        assert!(asked.contains("  │     \"rm\""), "{asked}");
+        let bare = describe(&frame(
+            PublicEvent::ApprovalRequested,
+            serde_json::json!({ "approval_id": "approval_1", "capability": "process.exec" }),
+        ));
+        assert!(!bare.contains("sends"), "{bare}");
+
+        let approval_id = oath_core::ids::ApprovalRequestId::generate();
+        let pending = oath_protocol::dto::PendingApproval {
+            approval_id,
+            operation_id: None,
+            agent_id: oath_core::ids::AgentId::generate(),
+            capability: "process.exec".to_owned(),
+            resource: "workspace w".to_owned(),
+            reason: "`exec` needs process.exec\u{1B}[2J".to_owned(),
+            risk: oath_protocol::dto::ApprovalRiskLevel::Unknown,
+            created_at: oath_core::time::Timestamp::UNIX_EPOCH,
+            expires_at: None,
+            extension: None,
+            taint: None,
+            arguments: Some(ApprovalArguments::Inline {
+                text: "{\"argv\":[\"ls\"]}".to_owned(),
+            }),
+        };
+        let mut lines = Lines(Vec::new());
+        lines.snapshot(&snapshot_with(vec![pending]), false);
+        let at = lines
+            .0
+            .iter()
+            .position(|l| l.starts_with("approval"))
+            .unwrap();
+        assert!(lines.0[at].contains("\\u{1B}[2J"), "{}", lines.0[at]);
+        assert_eq!(lines.0[at + 1], "  sends:");
+        assert_eq!(lines.0[at + 2], "  │ {");
+    }
+
+    // A model's answer and a tool's observation are printed with every
+    // character no person can see written as its escape, their line breaks and
+    // tabs kept, so neither drives the terminal or hides.
+    #[test]
+    fn a_messages_hidden_characters_are_shown_as_their_escapes() {
+        let said = describe(&frame(
+            PublicEvent::AssistantMessageCompleted,
+            serde_json::json!({ "content": { "text": "done\u{1B}[2J\n\tnext\u{202E}\u{E0041}" } }),
+        ));
+        assert_eq!(said, "< done\\u{1B}[2J\n\tnext\\u{202E}\\u{E0041}");
+        let observed = describe(&frame(
+            PublicEvent::OperationCompleted,
+            serde_json::json!({ "observation": { "text": "ok\u{200B}" } }),
+        ));
+        assert_eq!(observed, "  ok: ok\\u{200B}");
+    }
+
+    fn snapshot_with(pending: Vec<oath_protocol::dto::PendingApproval>) -> SessionSnapshot {
+        let now = oath_core::time::Timestamp::UNIX_EPOCH;
+        SessionSnapshot {
+            session: oath_protocol::dto::SessionSummary {
+                session_id: oath_core::ids::SessionId::generate(),
+                principal_id: oath_core::principal::LOCAL_USER,
+                status: oath_protocol::dto::SessionState::Active,
+                forked_from: None,
+                forked_at: None,
+                created_at: now,
+                updated_at: now,
+                workspace: None,
+            },
+            root_task: None,
+            active_tasks: Vec::new(),
+            agents: Vec::new(),
+            current_turn_id: None,
+            usage: oath_protocol::dto::UsageSummary::default(),
+            pending_approvals: pending,
+            pending_memory_questions: Vec::new(),
+            unread_results: Vec::new(),
+            changesets: Vec::new(),
+            route: None,
+            route_pin: None,
+            unknown_operations: Vec::new(),
+            processes: Vec::new(),
+            pending_questions: Vec::new(),
+            pending_sign_ins: Vec::new(),
+            unaccepted_instructions: Vec::new(),
+            cursor: oath_protocol::cursor::EventCursor::BEGINNING,
+        }
     }
 }

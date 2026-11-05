@@ -81,6 +81,27 @@ pub fn envelope_body(envelope: &oath_core::event::EventEnvelope) -> Option<Value
     Some(data)
 }
 
+/// `body`, `event`'s frame's, with what the call it is about sends, when
+/// `event` is an `approval.requested` that stalls an operation and
+/// `requested` is that operation's `tool.call.requested`: its `arguments`,
+/// as the snapshot's pending approval carries them, so the question a client
+/// is sent says what will actually be sent. The event's own payload is
+/// unchanged, the ledger already holding the arguments; the caller reads
+/// `requested` from it, since this function reads nothing. Any other event's
+/// body, and a record of another operation, are left as they are.
+pub fn join_arguments(
+    event: &DomainEvent,
+    body: &mut Value,
+    requested: Option<&oath_core::event::ToolCallRequested>,
+) {
+    if let DomainEvent::ApprovalRequested(asked) = event
+        && let Some(arguments) =
+            crate::dto::ApprovalArguments::joined(asked.operation_id, requested)
+    {
+        body["arguments"] = serde_json::to_value(arguments).unwrap_or(Value::Null);
+    }
+}
+
 /// The body of the wire frame for `event`, or `None` if it has no projection.
 ///
 /// `None` rather than an empty object. An empty object is a body, and sending

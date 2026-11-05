@@ -2053,6 +2053,11 @@ pub struct Listed {
     /// secret references, resolved for a person to read before enabling or
     /// installing it; `None` when it declares nothing.
     pub declared: Option<DeclaredReach>,
+    /// The characters its integration file or its `SKILL.md`, as found,
+    /// holds that no person can see or that reorder what they see, each
+    /// once, for a person to be told before enabling it; none for one not found
+    /// where it was recorded.
+    pub invisible: Vec<char>,
 }
 
 /// What an extension's declaration asks for at each launch, resolved
@@ -2591,7 +2596,14 @@ impl ExtensionHost {
                 Some(declaration) => Some(resolve_declared(&self.db, &declaration)?),
                 None => None,
             };
+            // What its file holds that no person can see, named for the
+            // person who enables it.
+            let invisible = found
+                .get(&record.id)
+                .map(|f| f.invisible.clone())
+                .unwrap_or_default();
             out.push(Listed {
+                invisible,
                 declared,
                 prompts,
                 resources,

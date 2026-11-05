@@ -11,7 +11,7 @@ use std::sync::Arc;
 use oath_core::ids::PrincipalId;
 use oath_core::memory::{EvidenceRef, Memory, RetentionTier, ScopeBinding};
 use oath_protocol::command::{
-    AgentInspectParams, AgentInspectResult, ContextBudget, ContextCheckpointView,
+    AgentInspectParams, AgentInspectResult, ApprovalSends, ContextBudget, ContextCheckpointView,
     ContextExclusionView, ContextFragmentView, ContextInspectParams, ContextInspectResult,
     MemoryCurationView, MemoryDetailView, MemoryEvidenceView, MemoryInspectParams,
     MemoryInspectResult, MemoryRelationView, MemoryScopeBinding, MemoryView, RecallComponents,
@@ -82,10 +82,79 @@ pub fn answer_inspect_request(
                 &found,
             ))))
         }
+        Request::ApprovalInspect(params) => Ok(Response::ApprovalInspect(Box::new(approval(
+            db,
+            events,
+            artifacts.as_ref(),
+            by,
+            params.approval_id,
+        )?))),
         other => Err(DaemonError::InvalidParams(format!(
             "`{}` is not an inspection",
             other.method().as_str()
         ))),
+    }
+}
+
+/// `approval.inspect`: one of `by`'s questions, as the snapshot shows it, and
+/// what its call sends whole, read from the artifact it is stored in when it
+/// was not recorded inline, up to [`ApprovalSends::MAX_BYTES`], the rest
+/// counted. Answered for the daemon and for `oath approval show` in process
+/// alike. A question of another principal's is answered as one the host does
+/// not hold, so the answer says nothing of it.
+///
+/// # Errors
+///
+/// Returns the store's not-found for a question not `by`'s or not known, and
+/// the store's error otherwise.
+pub fn approval(
+    db: &Database,
+    events: &dyn EventStore,
+    artifacts: &dyn ArtifactStore,
+    by: PrincipalId,
+    approval_id: oath_core::ids::ApprovalRequestId,
+) -> DaemonResult<oath_protocol::command::ApprovalInspectResult> {
+    let not_found = || {
+        DaemonError::Store(oath_store::StoreError::NotFound {
+            entity: "approval",
+            id: approval_id.to_string(),
+        })
+    };
+    let request = oath_store::repository::approval::get(&db.reader()?, approval_id)?
+        .filter(|request| request.principal_id == by)
+        .ok_or_else(not_found)?;
+    let shown = crate::snapshot::pending_approval(db, events, &request)?;
+    let sends = match &shown.arguments {
+        None => None,
+        Some(oath_protocol::dto::ApprovalArguments::Inline { text }) => {
+            Some(sends(text.as_bytes(), None))
+        }
+        Some(oath_protocol::dto::ApprovalArguments::Stored { artifact_id, .. }) => {
+            Some(sends(&artifacts.get(*artifact_id)?, Some(*artifact_id)))
+        }
+    };
+    Ok(oath_protocol::command::ApprovalInspectResult {
+        pending: request.status == oath_core::capability::ApprovalStatus::Pending,
+        approval: shown,
+        sends,
+    })
+}
+
+/// `bytes`, a call's arguments, as an answer carries them: the first
+/// [`ApprovalSends::MAX_BYTES`] as text, cut on a character's boundary, and
+/// how many bytes past that are left out.
+fn sends(bytes: &[u8], artifact_id: Option<oath_core::ids::ArtifactId>) -> ApprovalSends {
+    let mut end = bytes.len().min(ApprovalSends::MAX_BYTES);
+    if end < bytes.len() {
+        while end > 0 && bytes[end] & 0xC0 == 0x80 {
+            end -= 1;
+        }
+    }
+    ApprovalSends {
+        text: String::from_utf8_lossy(&bytes[..end]).into_owned(),
+        size: bytes.len() as u64,
+        omitted: (bytes.len() - end) as u64,
+        artifact_id,
     }
 }
 
@@ -393,5 +462,30 @@ pub(crate) fn changeset_result(
             })
             .collect(),
         reviewed_revision: changeset.reviewed_revision.clone(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // What an answer carries of a call's arguments is whole up to its bound,
+    // cut on a character's boundary past it, and the bytes left out are
+    // counted, never silently dropped.
+    #[test]
+    fn a_calls_arguments_are_whole_to_the_bound_and_the_rest_counted() {
+        let whole = sends(b"{\"argv\":[\"ls\"]}", None);
+        assert_eq!(whole.text, "{\"argv\":[\"ls\"]}");
+        assert_eq!(whole.omitted, 0);
+        assert_eq!(whole.size, 15);
+
+        let mut long = "é".repeat(ApprovalSends::MAX_BYTES / 2 + 10).into_bytes();
+        long.insert(0, b'x');
+        let cut = sends(&long, Some(oath_core::ids::ArtifactId::generate()));
+        assert!(cut.text.len() <= ApprovalSends::MAX_BYTES);
+        assert_eq!(cut.size, long.len() as u64);
+        assert_eq!(cut.omitted, (long.len() - cut.text.len()) as u64);
+        assert!(cut.omitted > 0);
+        assert!(!cut.text.contains('\u{FFFD}'), "cut on a boundary");
     }
 }
