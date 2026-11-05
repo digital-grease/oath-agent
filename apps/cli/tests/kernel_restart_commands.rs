@@ -45,7 +45,7 @@ impl Lab {
     }
 
     fn oath(&self, arguments: &[&str]) -> Output {
-        Command::new(env!("CARGO_BIN_EXE_oath"))
+        crate::scratch::oath_command()
             .arg("--data-dir")
             .arg(self.path("data"))
             .env("XDG_CONFIG_HOME", self.path("config"))
@@ -126,7 +126,7 @@ impl Lab {
     /// Serve the lab over `turns`, and wait until the daemon listens.
     fn daemon(&self, turns: &[serde_json::Value]) -> Daemon {
         let script = self.script("daemon.json", turns);
-        let child = Command::new(env!("CARGO_BIN_EXE_oath"))
+        let child = crate::scratch::oath_command()
             .arg("--data-dir")
             .arg(self.path("data"))
             .env("XDG_CONFIG_HOME", self.path("config"))

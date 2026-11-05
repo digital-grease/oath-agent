@@ -26,6 +26,19 @@ use std::path::Path;
 use std::process::{Child, Output};
 use std::time::{Duration, Instant};
 
+/// The installed executable, as every test runs it: its floor of free
+/// space read as ample (`oath_runtime::disk::AMPLE_FOR_TESTS_VARIABLE`, which
+/// only a build with the `test-disk-floor` feature reads, as this crate's
+/// tests build it), so whether a test's turns run does not depend on how
+/// full the machine's temporary filesystem is. The floor itself is tested
+/// in-process, in `oath-runtime`'s `disk_floor`, with stand-ins for the free
+/// space.
+pub(crate) fn oath_command() -> std::process::Command {
+    let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_oath"));
+    command.env(oath_runtime::disk::AMPLE_FOR_TESTS_VARIABLE, "1");
+    command
+}
+
 /// A temporary directory, removed whole when dropped, read-only trees
 /// under it included.
 #[derive(Debug)]

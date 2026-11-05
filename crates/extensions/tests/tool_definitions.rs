@@ -645,3 +645,75 @@ fn every_held_back_tool_is_accepted_at_the_digest_of_the_set_shown() {
     let none = accept(&catalog::held_back_digest(&[])).unwrap();
     assert!(none.tools.is_empty());
 }
+
+// (S5): accepting every held-back tool of a server listing as many tools as a
+// listing holds, each with a long name, commits whole, every tool accepted and
+// each named with its digest, the acceptance told by as many
+// `integration.tools.accepted` as it takes, each within what the event writer
+// takes.
+#[test]
+fn accepting_every_held_back_tool_of_a_full_listing_names_each_within_the_event_bound() {
+    let lab = lab();
+    let github = integration(&lab, "github", config(&[], &[]));
+    // First listed with no tools, so every tool it lists later is held back.
+    record(&lab, &github, &[]);
+    let names: Vec<String> = (0..oath_extensions::mcp::client::MAX_TOOLS)
+        .map(|i| format!("t{i:04}{}", "x".repeat(48)))
+        .collect();
+    let tools: Vec<ListedTool> = names.iter().map(|n| listed(n)).collect();
+    let recorded = record(&lab, &github, &tools);
+    assert!(recorded.refused.is_empty(), "{:?}", recorded.refused);
+    assert_eq!(recorded.held_back.len(), names.len());
+    let held: Vec<IntegrationTool> = extension::tools(&lab.db.reader().unwrap(), github.id, true)
+        .unwrap()
+        .into_iter()
+        .filter(IntegrationTool::held_back)
+        .collect();
+    let accepted = catalog::accept(
+        &lab.db,
+        &lab.writer,
+        lab.clock.as_ref(),
+        github.id,
+        None,
+        &catalog::held_back_digest(&held),
+        LOCAL_USER,
+    )
+    .unwrap();
+    assert_eq!(accepted.tools.len(), names.len());
+    assert!(accepted.tools.iter().all(|(_, recorded)| *recorded));
+    let now: std::collections::BTreeMap<String, IntegrationTool> =
+        extension::tools(&lab.db.reader().unwrap(), github.id, true)
+            .unwrap()
+            .into_iter()
+            .map(|t| (t.remote_name.clone(), t))
+            .collect();
+    assert_eq!(now.len(), names.len());
+    assert!(now.values().all(|t| !t.held_back()));
+    let events: Vec<_> = SqliteEventStore::from_writer(&lab.writer)
+        .read(&EventQuery::for_stream(StreamRef::extension(github.id)))
+        .unwrap()
+        .into_iter()
+        .filter_map(|e| match e.payload {
+            DomainEvent::IntegrationToolsAccepted(a) => Some(a),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        events.len(),
+        names
+            .len()
+            .div_ceil(oath_core::event::IntegrationToolsAccepted::MAX_TOOLS_NAMED)
+    );
+    let mut named = Vec::new();
+    for event in &events {
+        assert!(event.tools.len() <= oath_core::event::IntegrationToolsAccepted::MAX_TOOLS_NAMED);
+        assert_eq!(event.accepted_by, LOCAL_USER);
+        let size = serde_json::to_string(event).unwrap().len();
+        assert!(size <= oath_store::event::MAX_EVENT_PAYLOAD_BYTES, "{size}");
+        for tool in &event.tools {
+            assert_eq!(Some(&tool.digest), now[&tool.tool].accepted_digest.as_ref());
+            named.push(tool.tool.clone());
+        }
+    }
+    assert_eq!(named, names, "every tool named once, in name order");
+}

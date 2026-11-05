@@ -61,7 +61,9 @@ pub enum MountSource {
     PythonRuntime,
     /// An extension's own files, always read-only: a local MCP server's
     /// install directory, an executable skill's package, or an active
-    /// declarative skill's directory.
+    /// declarative skill's directory; and, each file of a trusted project's
+    /// local server's program as its launch's check digested it, a copy bound
+    /// over the file's place.
     ExtensionPackage,
     /// An executable skill's environment, always read-only.
     ExtensionEnvironment,

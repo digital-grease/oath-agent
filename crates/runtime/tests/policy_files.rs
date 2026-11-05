@@ -733,6 +733,7 @@ fn a_runtime_hands_its_policy_warnings_to_the_host() {
             script: "{\"turns\":[]}".to_owned(),
         },
     )
+    .with_disk_floor(oath_runtime::disk::DiskFloor::ample_for_tests())
     .with_policy_directories(lab.directories());
     let runtime = oath_runtime::InProcessSessionRuntime::new(
         Arc::clone(&lab.db),

@@ -2110,7 +2110,7 @@ fn run(cli: &Cli) -> Result<(), CliError> {
                 println!("run `oath session resume {session}` to let its turn go on");
                 return Ok(());
             }
-            let outcome = run_turn_telling(&runtime, |cancellation| {
+            let outcome = run_turn_telling(cli, &runtime, |cancellation| {
                 SessionRuntime::resume(&runtime, *session, cancellation)
             })?;
             report_turn(&outcome, *session, cli)
@@ -2945,7 +2945,7 @@ fn run(cli: &Cli) -> Result<(), CliError> {
             // sign-in, waits inside its execution, and so does this command,
             // saying so.
             let instruction = instruction.clone().unwrap_or_default();
-            let outcome = run_turn_telling(&runtime, |cancellation| async {
+            let outcome = run_turn_telling(cli, &runtime, |cancellation| async {
                 match invoked {
                     // The person at their terminal invokes it, as the
                     // session's person.
@@ -3042,7 +3042,7 @@ fn run(cli: &Cli) -> Result<(), CliError> {
             refuse_if_a_daemon_is_serving(cli)?;
             let runtime = build_runtime(cli, run)?;
             // As the person: a paused session is resumed first.
-            let outcome = run_turn_telling(&runtime, |cancellation| {
+            let outcome = run_turn_telling(cli, &runtime, |cancellation| {
                 runtime.resume_as(oath_core::principal::LOCAL_USER, *session, cancellation)
             })?;
             match outcome {
@@ -3631,12 +3631,7 @@ fn print_unaccepted(unaccepted: &oath_protocol::dto::UnacceptedInstruction) {
 /// Code points as `oath_core::text::code_points` names them, the rest
 /// counted past its bound.
 fn named_code_points(points: &[String]) -> String {
-    let shown = oath_core::text::NAMED_CODE_POINTS;
-    let mut named: Vec<String> = points.iter().take(shown).cloned().collect();
-    if points.len() > shown {
-        named.push(format!("{} more", points.len() - shown));
-    }
-    named.join(", ")
+    oath_core::text::named_code_points(points)
 }
 
 /// A pin, as the CLI shows it: what it holds the session to, and who set
@@ -4336,6 +4331,7 @@ fn run_then_shut_down<T>(
 /// waits on and ends a call held for a sign-in unsent; a second ends the
 /// command at once, as an interrupted process ends.
 fn run_turn_telling<T, Fut>(
+    cli: &Cli,
     runtime: &InProcessSessionRuntime,
     turn: impl FnOnce(Cancellation) -> Fut,
 ) -> Result<T, CliError>
@@ -4355,7 +4351,12 @@ where
             tokio::select! {
                 outcome = &mut turn => break outcome,
                 question = heard.recv(), if listening => match question {
-                    Ok(question) => print_waiting(&question),
+                    Ok(question) => {
+                        let sends = waiting_call(cli, &question).map(|pending| pending.arguments);
+                        for line in waiting_lines(&question, sends) {
+                            println!("{line}");
+                        }
+                    }
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => listening = false,
                 },
@@ -4385,10 +4386,45 @@ where
     .map_err(CliError::Runtime)
 }
 
-/// Say a question an execution's call waits on, and the answers the host
-/// takes for it, each an `oath approval resolve` line another terminal can
-/// run.
-fn print_waiting(question: &oath_runtime::waits::WaitingQuestion) {
+/// What a question an execution's call waits on asks its person, as
+/// `oath session show` projects it from the store, with what its call sends.
+/// The question is committed before it is told, so the store holds it; one that
+/// cannot be read is said so, never withheld.
+fn waiting_call(
+    cli: &Cli,
+    question: &oath_runtime::waits::WaitingQuestion,
+) -> Result<oath_protocol::dto::PendingApproval, String> {
+    let data_dir = paths::data_dir(cli.data_dir.clone()).ok_or("no data directory")?;
+    // The command opened this store already and said what its opening
+    // found; it is not said twice.
+    let db = Arc::new(
+        Database::open(DatabaseConfig::new(paths::database_path(&data_dir)))
+            .map_err(|e| e.to_string())?,
+    );
+    let request = oath_store::repository::approval::get(
+        &db.reader().map_err(|e| e.to_string())?,
+        question.approval_id,
+    )
+    .map_err(|e| e.to_string())?
+    .ok_or("the question is not in the store")?;
+    let events = SqliteEventStore::new(
+        Arc::clone(&db),
+        Arc::new(oath_core::event::UpcasterRegistry::builtin()),
+    );
+    oath_daemon::snapshot::pending_approval(&db, &events, &request).map_err(|e| e.to_string())
+}
+
+/// What the terminal says of a question an execution's call waits on, and
+/// the answers the host takes for it, each an `oath approval resolve` line
+/// another terminal can run: its reason revealed, and what its call sends
+/// behind the gutter, bounded, with the command that prints it whole, as every
+/// other question the command line shows. `sends` is what the store holds of
+/// the call's arguments, or why it could not be read, which is said, the
+/// question still asked.
+fn waiting_lines(
+    question: &oath_runtime::waits::WaitingQuestion,
+    sends: Result<Option<oath_protocol::dto::ApprovalArguments>, String>,
+) -> Vec<String> {
     use oath_core::capability::ApprovalResolution as Resolution;
     let asked: Option<oath_core::capability::Capability> = question.capability.parse().ok();
     let offered: Vec<&str> = [
@@ -4406,15 +4442,31 @@ fn print_waiting(question: &oath_runtime::waits::WaitingQuestion) {
     })
     .map(|(word, _)| word)
     .collect();
-    println!();
-    println!("waiting   approval {}", question.approval_id);
-    println!("{}", question.reason);
-    println!(
+    let mut lines = vec![
+        String::new(),
+        format!("waiting   approval {}", question.approval_id),
+        oath_core::text::reveal(&question.reason).into_owned(),
+    ];
+    match sends {
+        Ok(Some(arguments)) => lines.extend(oath_tui::render::sends(
+            &arguments,
+            &question.approval_id.to_string(),
+        )),
+        Ok(None) => {}
+        Err(error) => lines.push(format!(
+            "  what its call sends could not be read here ({}); \
+             `oath approval show {}` prints it",
+            oath_core::text::reveal(&error),
+            question.approval_id
+        )),
+    }
+    lines.push(format!(
         "the code waits for the answer; answer it from another terminal with \
          `oath approval resolve {} <{}>`, or press Ctrl-C to cancel the turn",
         question.approval_id,
         offered.join("|")
-    );
+    ));
+    lines
 }
 
 /// Say a sign-in an execution's call waits on: the integration, that
@@ -6170,6 +6222,54 @@ enum CliError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // A question code waits on says, at the terminal, what its call sends
+    // behind the gutter and its reason revealed; one whose call cannot be read
+    // says so, names `oath approval show`, and is still asked.
+    #[test]
+    fn a_question_code_waits_on_says_what_its_call_sends_and_reveals_its_reason() {
+        let question = oath_runtime::waits::WaitingQuestion {
+            session_id: SessionId::generate(),
+            approval_id: oath_core::ids::ApprovalRequestId::generate(),
+            operation_id: oath_core::ids::OperationId::generate(),
+            tool: "exec".to_owned(),
+            capability: "process.exec".to_owned(),
+            reason: "`exec\u{202E}` from Python needs process.exec".to_owned(),
+            taint: None,
+        };
+        let lines = waiting_lines(
+            &question,
+            Ok(Some(oath_protocol::dto::ApprovalArguments::Inline {
+                text: "{\"argv\":[\"rm\",\"-rf\"]}".to_owned(),
+            })),
+        );
+        assert!(lines.contains(&"  sends:".to_owned()), "{lines:?}");
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.starts_with(oath_tui::render::GUTTER) && l.contains("rm")),
+            "{lines:?}"
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains("`exec\\u{202E}` from Python")),
+            "{lines:?}"
+        );
+        assert!(!lines.iter().any(|l| l.contains('\u{202E}')), "{lines:?}");
+        let unread = waiting_lines(&question, Err("the store is busy".to_owned()));
+        assert!(
+            unread.iter().any(|l| l.contains("could not be read here")
+                && l.contains(&format!("oath approval show {}", question.approval_id))),
+            "{unread:?}"
+        );
+        assert!(
+            unread
+                .last()
+                .is_some_and(|l| l.contains("oath approval resolve")),
+            "still asked: {unread:?}"
+        );
+    }
     use clap::CommandFactory;
 
     #[test]

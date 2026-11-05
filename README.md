@@ -459,6 +459,13 @@ $ cargo nextest run -p oath-execution --features fault-injection --test handle_r
 $ cargo nextest run -p oath-runtime --features fault-injection --test handle_races
 ```
 
+So is the order in which the artifact store makes a blob durable before
+the record that names it:
+
+```console
+$ cargo nextest run -p oath-store --features fault-injection --test artifact_durability
+```
+
 `just check` runs everything CI runs.
 
 ## Milestone records

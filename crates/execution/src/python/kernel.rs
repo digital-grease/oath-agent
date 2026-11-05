@@ -23,10 +23,12 @@
 //! words a task's is. What such a thread writes to Python's own streams the
 //! kernel stamps with its execution, and the host drops it wherever it reads
 //! it, counting its lines for the next execution's result
-//! ([`Execution::late_output_dropped`]). What is written to a descriptor
-//! directly, by a subprocess or native code, cannot be attributed and is the
-//! running execution's (residual). An execution's result names the host calls
-//! it made that failed ([`Execution::failed_calls`]).
+//! ([`Execution::late_output_dropped`]). What it displays the kernel sends only
+//! as an empty frame naming its execution, which the display assembly refuses
+//! and counts as naming another execution, nothing of it kept. What is written
+//! to a descriptor directly, by a subprocess or native code, cannot be
+//! attributed and is the running execution's (residual). An execution's result
+//! names the host calls it made that failed ([`Execution::failed_calls`]).
 
 use std::time::Duration;
 

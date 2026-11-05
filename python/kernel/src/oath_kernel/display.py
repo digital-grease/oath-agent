@@ -98,12 +98,37 @@ class Displays:
     def publish(self, data, metadata=None):
         """Send one display: `data` maps a media type to a representation, as
         IPython's formatters give it, and `metadata` is what they said of
-        it. Nothing is sent between executions, which have none to name."""
+        it. Nothing is sent between executions, which have none to name.
+
+        A display from a thread an ended execution started, while a later one
+        runs, is that thread's and never the running execution's
+        the sweep): it takes none of the running execution's numbers or
+        bytes, and only an empty `display_data` naming the thread's own
+        execution is sent, which the host refuses and counts in the running
+        execution's result as a frame naming another execution. A thread
+        made in no execution, one native code started, displays as the
+        running execution, as what it prints is."""
         if not isinstance(data, dict) or not data:
             return
+        import oath._channel as host
+
+        made_in = host.made_in()
         with self._lock:
             execution_id = self._execution
             if execution_id is None:
+                return
+            if made_in is not None and made_in != execution_id:
+                self._channel.send_all(
+                    [
+                        {
+                            "type": "display_data",
+                            "execution_id": made_in,
+                            "index": 0,
+                            "representations": [],
+                            "dropped": [],
+                        }
+                    ]
+                )
                 return
             if self._next >= MAX_DISPLAYS:
                 self._past_count += 1

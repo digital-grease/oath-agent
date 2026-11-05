@@ -23,12 +23,16 @@
 //!
 //! Its `FULL` rendering holds the messages, newest first, each whole, under
 //! the host's [`HEADING`], until the next whole message would pass
-//! [`BUDGET_CHARS`]; that one and every older one are listed under
-//! [`EARLIER_HEADING`], each cut to [`EXCERPT_CHARS`] with its identity for
-//! `history.read`. A message is never cut inside the budget. Its `COMPACT`
-//! rendering is the excerpts a checkpoint showed before, the latest
-//! [`COMPACT_REQUESTS`] and a count, offered for a route whose input budget
-//! cannot hold the `FULL`, so compilation degrades rather than fails.
+//! [`BUDGET_CHARS`]; the newest [`EARLIER_REQUESTS`] of that one and the
+//! older ones are listed under [`EARLIER_HEADING`], each cut to
+//! [`EXCERPT_CHARS`] with its identity for `history.read`, and the rest
+//! counted, with how to find them. A message is never cut inside the
+//! budget, and the rendering is bounded by the budget and a constant
+//! whatever the number of messages a checkpoint covers, as a mandatory P2
+//! fragment must be. Its `COMPACT` rendering is the excerpts a checkpoint
+//! showed before, the latest [`COMPACT_REQUESTS`] and a count, offered for a
+//! route whose input budget cannot hold the `FULL`, so compilation degrades
+//! rather than fails.
 //!
 //! # Whose words
 //!
@@ -57,6 +61,18 @@ pub const EXCERPT_CHARS: usize = 200;
 /// How many of the latest messages the `COMPACT` rendering lists, as a
 /// checkpoint's `COMPACT` rendering listed them before this fragment.
 pub const COMPACT_REQUESTS: usize = 5;
+
+/// How many of the messages the budget could not hold whole the `FULL`
+/// rendering lists as excerpts, newest first, before it counts the rest.
+///
+/// **Provisional**: as many as the `COMPACT` rendering lists, enough to
+/// recognize what was said just before the whole run; the rest are counted, and
+/// found with `history.search`. Without a bound the list grew with every
+/// message a session's person sent, since a checkpoint's requests only grow,
+/// and a mandatory P2 fragment that grows without bound takes the room of the
+/// transcript tail on a route that holds it, or falls to `COMPACT` on one that
+/// could have held the whole messages.
+pub const EARLIER_REQUESTS: usize = COMPACT_REQUESTS;
 
 /// The host's heading over the person's words (exactly).
 pub const HEADING: &str =
@@ -141,9 +157,18 @@ pub fn fragment(
     if !earlier.is_empty() {
         full.push_str(EARLIER_HEADING);
         full.push('\n');
-        for line in &earlier {
+        for line in earlier.iter().take(EARLIER_REQUESTS) {
             full.push_str(line);
             full.push('\n');
+        }
+        // The rest counted, never listed: the rendering stays within the
+        // budget and a constant.
+        if earlier.len() > EARLIER_REQUESTS {
+            full.push_str(&format!(
+                "and {} earlier message(s) of the person's; history.search finds them, and \
+                 history.read reads any whole from its identity\n",
+                earlier.len() - EARLIER_REQUESTS
+            ));
         }
     }
 
@@ -318,6 +343,50 @@ mod tests {
         let text = full_of(&fragment("c", std::slice::from_ref(&over)).unwrap()).to_owned();
         assert!(text.contains(EARLIER_HEADING), "{}", text.len());
         assert!(!text.contains(&"o".repeat(EXCERPT_CHARS + 1)));
+    }
+
+    // However many messages a checkpoint covers, the `FULL` rendering is
+    // bounded by the budget and a constant: the newest past the whole run
+    // listed as excerpts, at most `EARLIER_REQUESTS`, and the rest counted with
+    // how to find them.
+    #[test]
+    fn the_full_rendering_is_bounded_however_many_messages_it_covers() {
+        let requests: Vec<Request> = (0..1_000)
+            .map(|i| said(&format!("message {i} {}", "w".repeat(290))))
+            .collect();
+        let text = full_of(&fragment("c", &requests).unwrap()).to_owned();
+        let (whole, earlier) = text.split_once(EARLIER_HEADING).expect("an earlier list");
+        // Each whole line is its words and an identity's few dozen
+        // characters; each excerpt line the same past its 200.
+        let line_overhead = 64;
+        let whole_lines = whole.lines().count();
+        assert!(
+            whole.chars().count() <= HEADING.len() + BUDGET_CHARS + whole_lines * line_overhead,
+            "{}",
+            whole.chars().count()
+        );
+        let listed = earlier.lines().filter(|l| l.starts_with("  - ")).count();
+        assert_eq!(listed, EARLIER_REQUESTS, "{earlier}");
+        assert!(
+            earlier.chars().count() <= (EARLIER_REQUESTS + 2) * (EXCERPT_CHARS + line_overhead),
+            "{}",
+            earlier.chars().count()
+        );
+        let counted = 1_000 - (whole_lines - 1) - EARLIER_REQUESTS;
+        assert!(
+            text.trim_end().ends_with(&format!(
+                "and {counted} earlier message(s) of the person's; history.search finds them, \
+                 and history.read reads any whole from its identity"
+            )),
+            "{text}"
+        );
+        // The newest past the run are the ones listed, newest first.
+        let newest_listed = requests[1_000 - whole_lines].event_id.to_string();
+        assert!(earlier.contains(&newest_listed), "{earlier}");
+        assert!(!earlier.contains(&requests[0].event_id.to_string()));
+        // Within the bound nothing is counted.
+        let few = full_of(&fragment("c", &requests[..55]).unwrap()).to_owned();
+        assert!(!few.contains("earlier message(s)"), "{few}");
     }
 
     // The budget counts characters, not bytes, so a message in another script

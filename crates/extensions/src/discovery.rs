@@ -39,6 +39,7 @@ use oath_core::extension::{
 };
 use oath_core::ids::WorkspaceId;
 use oath_core::remote_agent::RemoteAgentConfig;
+use oath_execution::isolation::program::KeptProgram;
 use oath_execution::package::{PackageLimits, read_package, read_package_no_link};
 
 use crate::credentials::{self, Declarations};
@@ -625,9 +626,12 @@ fn lexical(path: &Path) -> Option<std::path::PathBuf> {
 /// handles and hashed: the file `command[0]` resolves to
 /// when it lies in the project; each argument naming a path in the
 /// integration's `directory`, the script an interpreter runs, judged as
-/// written and never through a link; and each file a `pin` glob names under
-/// the `directory`. A command under `/usr` is not digested. Empty for a
-/// remote integration, which runs nothing here.
+/// written and never through a link; each argument naming a path of the
+/// project through the sandbox's workspace, `/workspace/<path>`, when the
+/// integration asks for the workspace, since that is the project's file the
+/// interpreter opens there; and each file a `pin` glob names under the
+/// `directory`. A command under `/usr` is not digested. Empty for a remote
+/// integration, which runs nothing here.
 ///
 /// # Errors
 ///
@@ -639,69 +643,159 @@ pub fn project_program(
     config: &IntegrationConfig,
     root: &Path,
 ) -> Result<Vec<ProgramFile>, Refusal> {
-    use oath_execution::isolation::program::{Named, program_files};
-    if config.transport != IntegrationTransport::Stdio {
+    let Some(program) = ProgramNames::of(config, root)? else {
         return Ok(Vec::new());
-    }
-    let refused =
-        |why: String| Refusal::Integration(format!("its program cannot be pinned: {why}"));
-    let root = std::fs::canonicalize(root)
-        .map_err(|_| Refusal::Integration("the project's root does not resolve".into()))?;
-    let within = |path: &Path| {
-        path.strip_prefix(&root)
-            .ok()
-            .filter(|p| !p.as_os_str().is_empty())
-            .map(|p| p.to_string_lossy().into_owned())
     };
-    let directory = config
-        .directory
-        .as_deref()
-        .map(std::fs::canonicalize)
-        .transpose()
-        .map_err(|_| Refusal::Integration("a path it names does not resolve".into()))?;
-    let mut named = Vec::new();
-    let program = std::fs::canonicalize(config.command.first().map_or("", String::as_str))
-        .map_err(|_| Refusal::Integration("a path it names does not resolve".into()))?;
-    if !program.starts_with("/usr/")
-        && let Some(path) = within(&program)
+    oath_execution::isolation::program::program_files(
+        &program.root,
+        &program.named,
+        program.directory.as_deref(),
+        &config.pin,
+    )
+    .map_err(|why| program_refused(why.to_string()))
+}
+
+/// As [`project_program`], each file kept as it was hashed, for a launch to
+/// run what was digested and nothing a process put there since
+/// ([`oath_execution::isolation::program::program_files_kept`]).
+///
+/// # Errors
+///
+/// As [`project_program`], and a copy that cannot be written.
+pub fn project_program_kept(
+    config: &IntegrationConfig,
+    root: &Path,
+) -> Result<(Vec<ProgramFile>, KeptProgram), Refusal> {
+    let Some(program) = ProgramNames::of(config, root)? else {
+        return Ok((Vec::new(), KeptProgram::default()));
+    };
+    oath_execution::isolation::program::program_files_kept(
+        &program.root,
+        &program.named,
+        program.directory.as_deref(),
+        &config.pin,
+        None,
+    )
+    .map_err(|why| program_refused(why.to_string()))
+}
+
+fn program_refused(why: String) -> Refusal {
+    Refusal::Integration(format!("its program cannot be pinned: {why}"))
+}
+
+/// The paths of the project, relative to its root, that each argument of a
+/// project's integration names through the sandbox's workspace,
+/// `/workspace/<path>`, resolved as written and never climbing out: what
+/// the interpreter a server runs opens of the project there. None for an
+/// integration that asks for no workspace, whose sandbox shows none.
+#[must_use]
+pub fn workspace_arguments(config: &IntegrationConfig) -> Vec<String> {
+    if config.transport != IntegrationTransport::Stdio
+        || config.workspace == oath_core::extension::WorkspaceRequest::None
     {
-        named.push(Named {
-            path,
-            required: true,
-        });
+        return Vec::new();
     }
-    if let Some(directory) = &directory {
-        for argument in config.command.iter().skip(1) {
-            let written = Path::new(argument);
-            let candidate = if written.is_absolute() {
-                lexical(written)
-            } else {
-                lexical(&directory.join(written))
-            };
-            if let Some(candidate) = candidate.filter(|c| c.starts_with(directory))
-                && let Some(path) = within(&candidate)
-            {
-                named.push(Named {
-                    path,
-                    required: false,
-                });
+    let workspace = Path::new(oath_execution::sandbox::WORKSPACE_TARGET);
+    config
+        .command
+        .iter()
+        .skip(1)
+        .filter_map(|argument| lexical(Path::new(argument)))
+        .filter_map(|path| {
+            path.strip_prefix(workspace)
+                .ok()
+                .filter(|p| !p.as_os_str().is_empty())
+                .map(|p| p.to_string_lossy().into_owned())
+        })
+        .collect()
+}
+
+/// What a project's integration's program names, as [`project_program`]
+/// reads it.
+struct ProgramNames {
+    /// The project's root, canonical.
+    root: PathBuf,
+    /// The program and its arguments' files, relative to the root.
+    named: Vec<oath_execution::isolation::program::Named>,
+    /// The integration's `directory`, relative to the root.
+    directory: Option<String>,
+}
+
+impl ProgramNames {
+    /// What `config`'s program names in the project at `root`, or `None` for
+    /// a remote integration, which runs nothing here.
+    fn of(config: &IntegrationConfig, root: &Path) -> Result<Option<Self>, Refusal> {
+        use oath_execution::isolation::program::Named;
+        if config.transport != IntegrationTransport::Stdio {
+            return Ok(None);
+        }
+        let root = std::fs::canonicalize(root)
+            .map_err(|_| Refusal::Integration("the project's root does not resolve".into()))?;
+        let within = |path: &Path| {
+            path.strip_prefix(&root)
+                .ok()
+                .filter(|p| !p.as_os_str().is_empty())
+                .map(|p| p.to_string_lossy().into_owned())
+        };
+        let directory = config
+            .directory
+            .as_deref()
+            .map(std::fs::canonicalize)
+            .transpose()
+            .map_err(|_| Refusal::Integration("a path it names does not resolve".into()))?;
+        let mut named = Vec::new();
+        let program = std::fs::canonicalize(config.command.first().map_or("", String::as_str))
+            .map_err(|_| Refusal::Integration("a path it names does not resolve".into()))?;
+        if !program.starts_with("/usr/")
+            && let Some(path) = within(&program)
+        {
+            named.push(Named {
+                path,
+                required: true,
+            });
+        }
+        if let Some(directory) = &directory {
+            for argument in config.command.iter().skip(1) {
+                let written = Path::new(argument);
+                let candidate = if written.is_absolute() {
+                    lexical(written)
+                } else {
+                    lexical(&directory.join(written))
+                };
+                if let Some(candidate) = candidate.filter(|c| c.starts_with(directory))
+                    && let Some(path) = within(&candidate)
+                {
+                    named.push(Named {
+                        path,
+                        required: false,
+                    });
+                }
             }
         }
-    }
-    if !config.pin.is_empty() && directory.is_none() {
-        return Err(refused(
-            "`pin` names files under the integration's `directory`, and it names none".into(),
-        ));
-    }
-    let relative = directory.as_deref().and_then(|d| {
-        if d == root {
-            Some(String::new())
-        } else {
-            within(d)
+        for path in workspace_arguments(config) {
+            named.push(Named {
+                path,
+                required: false,
+            });
         }
-    });
-    program_files(&root, &named, relative.as_deref(), &config.pin)
-        .map_err(|why| refused(why.to_string()))
+        if !config.pin.is_empty() && directory.is_none() {
+            return Err(program_refused(
+                "`pin` names files under the integration's `directory`, and it names none".into(),
+            ));
+        }
+        let relative = directory.as_deref().and_then(|d| {
+            if d == root {
+                Some(String::new())
+            } else {
+                within(d)
+            }
+        });
+        Ok(Some(Self {
+            root,
+            named,
+            directory: relative,
+        }))
+    }
 }
 
 /// A project's integration's program changed since a person enabled it
@@ -725,6 +819,11 @@ pub struct ProgramChanged {
 /// handles and digested, a change by a person and one by a sandboxed
 /// process alike.
 ///
+/// The program is kept as it was digested ([`project_program_kept`]): what
+/// is returned is what the launch runs, each file's copy bound over its
+/// place, so a file a process swaps after this check is never what the
+/// server reads.
+///
 /// # Errors
 ///
 /// Returns [`ProgramChanged`] naming what changed, or a [`Refusal`] for a
@@ -735,7 +834,7 @@ pub fn check_project_program(
     location: &str,
     kept: &[ProgramFile],
     enabled: Option<&ContentDigest>,
-) -> Result<Result<(), ProgramChanged>, Refusal> {
+) -> Result<Result<KeptProgram, ProgramChanged>, Refusal> {
     let canonical = std::fs::canonicalize(root)
         .map_err(|_| Refusal::Integration("the project's root does not resolve".into()))?;
     let file = Path::new(location)
@@ -757,9 +856,9 @@ pub fn check_project_program(
             }));
         }
     };
-    let program = project_program(config, &canonical)?;
+    let (program, copies) = project_program_kept(config, &canonical)?;
     if enabled == Some(&program_digest(&bytes, &program)) {
-        return Ok(Ok(()));
+        return Ok(Ok(copies));
     }
     let mut changed: Vec<String> = program
         .iter()

@@ -30,13 +30,16 @@ in a copy of the context of the thread that started it, and every thread pool's
 work item in its submitter's, so a thread or a task carries the execution that
 started it: one an ended execution left running is refused when it calls the
 host, raising `HostError`, and what it prints is dropped, the next execution's
-result counting its lines. An execution's result names the host calls that
-failed, so a refusal the code caught and went past is still said.
-`oath.proc.run` of a command past its timeout raises as before, its message's
-first line unchanged and the command's summary, where it stopped, after it.
-`handles.py` holds the handles a saved namespace keeps by identity,
-`ArtifactRef`, `ProcessHandle`, `MemoryRef`, `AgentHandle`, `TaskRef` and
-`ChangeSetRef`, which the host validates before a restore.
+result counting its lines. What it displays is never a later execution's
+display either: the kernel sends only an empty frame naming the thread's own
+execution, which the host refuses and counts in the running execution's result.
+An execution's result names the host calls that failed, so a refusal the code
+caught and went past is still said. `oath.proc.run` of a command past its
+timeout raises as before, its message's first line unchanged and the command's
+summary, where it stopped, after it. `handles.py` holds the handles a saved
+namespace keeps by identity, `ArtifactRef`, `ProcessHandle`, `MemoryRef`,
+`AgentHandle`, `TaskRef` and `ChangeSetRef`, which the host validates before a
+restore.
 
 `runtime-sdk/` also holds the skill runner (`oath/skill_runner.py`), which an
 executable skill's invocation runs.

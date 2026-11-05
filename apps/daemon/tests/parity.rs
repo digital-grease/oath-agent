@@ -235,6 +235,7 @@ async fn run_embedded() -> Record {
             script: ANSWERS.to_owned(),
         },
     )
+    .with_disk_floor(oath_runtime::disk::DiskFloor::ample_for_tests())
     .granting(
         tool_capabilities()
             .into_iter()

@@ -40,7 +40,9 @@
 //!   the files its `pin` names ([`discovery::project_program`],
 //!   `Found::program`), checked again before every launch
 //!   ([`discovery::check_project_program`]), a change disabling it and naming
-//!   the file;
+//!   the file, a script an argument names through the sandbox's workspace
+//!   covered too ([`discovery::workspace_arguments`]), and the launch's check
+//!   keeping the program as it digested it, for the launch to run;
 //! - [`mod@sync`]: what was found, recorded with its events;
 //! - [`catalog`]: the catalog fragment, its search over integrations' tools
 //!   and resources, skills and executable skills' exports, and their bounds;

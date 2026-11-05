@@ -16,6 +16,15 @@
 //! could change without the digest changing; and so does anything that is
 //! not a regular file where a file is needed.
 //!
+//! What a launch runs is what was digested ([`program_files_kept`]): each
+//! file copied, as it is hashed, from the very handle hashed, into a
+//! directory of the host's own that no sandbox can write, so the digest is
+//! of the copy; the launch binds each copy read-only over the file's place
+//! in the server's sandbox. A process with the folder writable that swaps
+//! a file after it was hashed, before the interpreter opens it or at any
+//! time while the server runs, changes nothing the server reads of its
+//! program.
+//!
 //! **Residual, recorded**: what the program loads that no rule here names, a
 //! dependency installed in the project, is not covered; `pin` is how a person
 //! covers it.
@@ -94,21 +103,96 @@ pub enum ProgramRefused {
     },
 }
 
-/// What is left of a program's bounds.
-#[derive(Debug)]
-struct Counted {
-    files: Vec<ProgramFile>,
-    bytes: u64,
+/// A program's files as they were digested, each a copy of the bytes
+/// hashed, read-only, in a directory of the host's own, `0700`, removed when
+/// this is dropped ([`program_files_kept`]): what a launch binds over each
+/// file's place, so the server runs what was checked and nothing a process
+/// put there since. Held for as long as the server runs.
+#[derive(Debug, Default)]
+pub struct KeptProgram {
+    dir: Option<tempfile::TempDir>,
+    files: std::collections::BTreeMap<String, std::path::PathBuf>,
 }
 
-impl Counted {
+impl KeptProgram {
+    /// Each file, by its path relative to the project's root, with where
+    /// its copy is on the host, in path order.
+    pub fn files(&self) -> impl Iterator<Item = (&str, &Path)> {
+        self.files
+            .iter()
+            .map(|(path, copy)| (path.as_str(), copy.as_path()))
+    }
+
+    /// Whether it keeps no file: a program that names nothing of the project.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.files.is_empty()
+    }
+
+    /// Where the copies are, when any was made.
+    #[must_use]
+    pub fn dir(&self) -> Option<&Path> {
+        self.dir.as_ref().map(tempfile::TempDir::path)
+    }
+
+    /// A new file for the copy of the file at `path`, written only by this
+    /// host: `None` when one was made for `path` already, whose copy, the
+    /// first hashed, is the one kept, as the first digest is.
+    fn create(
+        &mut self,
+        path: &str,
+        within: Option<&Path>,
+    ) -> std::io::Result<Option<(std::fs::File, std::path::PathBuf)>> {
+        use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+        if self.files.contains_key(path) {
+            return Ok(None);
+        }
+        if self.dir.is_none() {
+            let mut builder = tempfile::Builder::new();
+            builder
+                .prefix("oath-program-")
+                .permissions(std::fs::Permissions::from_mode(0o700));
+            self.dir = Some(match within {
+                Some(within) => builder.tempdir_in(within)?,
+                None => builder.tempdir()?,
+            });
+        }
+        let dir = self
+            .dir
+            .as_ref()
+            .map_or(Path::new(""), tempfile::TempDir::path);
+        let copy = dir.join(format!("file-{}", self.files.len()));
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&copy)?;
+        self.files.insert(path.to_owned(), copy.clone());
+        Ok(Some((file, copy)))
+    }
+}
+
+/// What is left of a program's bounds, and where its copies go when they
+/// are kept.
+#[derive(Debug)]
+struct Counted<'k> {
+    files: Vec<ProgramFile>,
+    bytes: u64,
+    kept: Option<(&'k mut KeptProgram, Option<&'k Path>)>,
+}
+
+impl Counted<'_> {
     /// Hash `file`, `size` bytes of it, as the file at `path`, within the
-    /// program's bounds and the walk's time.
+    /// program's bounds and the walk's time; and, when the program is kept,
+    /// copy those very bytes as they are hashed, read-only with the
+    /// original's execute bits (`mode`), so a program in the project still
+    /// runs.
     fn hash(
         &mut self,
         path: String,
         file: std::fs::File,
         size: u64,
+        mode: u32,
         budget: &mut Budget,
     ) -> Result<(), ProgramRefused> {
         if self.files.len() >= MAX_PROGRAM_FILES {
@@ -118,21 +202,67 @@ impl Counted {
         if self.bytes > MAX_PROGRAM_BYTES {
             return Err(ProgramRefused::TooLarge);
         }
-        let digest = hash_within(file, size, || budget.in_time())
-            .map_err(|error| ProgramRefused::Unreadable {
-                path: path.clone(),
-                error,
-            })?
-            .ok_or_else(|| {
-                ProgramRefused::Partial(
-                    budget
-                        .stopped()
-                        .unwrap_or(walk::Partial::Time(Bounds::HOST.time)),
-                )
-            })?;
+        let unreadable = |error: std::io::Error| ProgramRefused::Unreadable {
+            path: path.clone(),
+            error,
+        };
+        let copy = match &mut self.kept {
+            Some((kept, within)) => kept.create(&path, *within).map_err(unreadable)?,
+            None => None,
+        };
+        let hashed = match copy {
+            Some((mut out, copy)) => {
+                let digest =
+                    copy_within(file, size, &mut out, || budget.in_time()).map_err(unreadable)?;
+                if digest.is_some() {
+                    use std::os::unix::fs::PermissionsExt as _;
+                    out.sync_all().map_err(unreadable)?;
+                    std::fs::set_permissions(
+                        &copy,
+                        std::fs::Permissions::from_mode(0o444 | (mode & 0o111)),
+                    )
+                    .map_err(unreadable)?;
+                }
+                digest
+            }
+            None => hash_within(file, size, || budget.in_time()).map_err(unreadable)?,
+        };
+        let digest = hashed.ok_or_else(|| {
+            ProgramRefused::Partial(
+                budget
+                    .stopped()
+                    .unwrap_or(walk::Partial::Time(Bounds::HOST.time)),
+            )
+        })?;
         self.files.push(ProgramFile { path, digest });
         Ok(())
     }
+}
+
+/// Copy `size` bytes of `file` to `out`, hashing what is written, while
+/// `go_on` says to: the digest of the copy, or `None` when stopped.
+fn copy_within(
+    file: std::fs::File,
+    size: u64,
+    out: &mut std::fs::File,
+    mut go_on: impl FnMut() -> bool,
+) -> std::io::Result<Option<oath_core::artifact::ContentDigest>> {
+    use std::io::{Read as _, Write as _};
+    let mut reader = file.take(size);
+    let mut hasher = blake3::Hasher::new();
+    let mut buffer = vec![0u8; 64 * 1024];
+    loop {
+        if !go_on() {
+            return Ok(None);
+        }
+        let read = reader.read(&mut buffer)?;
+        if read == 0 {
+            break;
+        }
+        out.write_all(&buffer[..read])?;
+        hasher.update(&buffer[..read]);
+    }
+    Ok(Some(super::manifest::digest(hasher.finalize())))
 }
 
 /// The files of a project's server's program in the folder at `root`, each
@@ -156,16 +286,46 @@ pub fn program_files(
     directory: Option<&str>,
     pins: &[String],
 ) -> Result<Vec<ProgramFile>, ProgramRefused> {
-    within(root, named, directory, pins, Bounds::HOST)
+    within(root, named, directory, pins, Bounds::HOST, None)
 }
 
-/// As [`program_files`], its walk within `bounds`.
+/// As [`program_files`], each file also kept as it was hashed: a copy of
+/// the bytes digested, read-only, in a new directory of the host's own
+/// within `copies_in`, or the system's temporary directory, for a launch to
+/// bind over each file's place. The digests are of the copies.
+///
+/// # Errors
+///
+/// As [`program_files`], and a copy that cannot be written, which refuses
+/// rather than launching what was not kept.
+pub fn program_files_kept(
+    root: &Path,
+    named: &[Named],
+    directory: Option<&str>,
+    pins: &[String],
+    copies_in: Option<&Path>,
+) -> Result<(Vec<ProgramFile>, KeptProgram), ProgramRefused> {
+    let mut kept = KeptProgram::default();
+    let files = within(
+        root,
+        named,
+        directory,
+        pins,
+        Bounds::HOST,
+        Some((&mut kept, copies_in)),
+    )?;
+    Ok((files, kept))
+}
+
+/// As [`program_files`], its walk within `bounds`, its copies kept where
+/// `kept` says.
 fn within(
     root: &Path,
     named: &[Named],
     directory: Option<&str>,
     pins: &[String],
     bounds: Bounds,
+    kept: Option<(&mut KeptProgram, Option<&Path>)>,
 ) -> Result<Vec<ProgramFile>, ProgramRefused> {
     let unreadable = |path: &str| {
         let path = path.to_owned();
@@ -176,6 +336,7 @@ fn within(
     let mut counted = Counted {
         files: Vec::new(),
         bytes: 0,
+        kept,
     };
     for name in named {
         read_named(&tree, name, &mut counted, &mut budget)?;
@@ -221,7 +382,7 @@ fn within(
 fn read_named(
     tree: &Tree,
     name: &Named,
-    counted: &mut Counted,
+    counted: &mut Counted<'_>,
     budget: &mut Budget,
 ) -> Result<(), ProgramRefused> {
     let path = name.path.as_str();
@@ -276,21 +437,21 @@ fn read_named(
                 return Err(ProgramRefused::NotAFile(path.to_owned()));
             };
             let size = u64::try_from(stat.st_size).unwrap_or(u64::MAX);
-            counted.hash(path.to_owned(), file, size, budget)
+            counted.hash(path.to_owned(), file, size, stat.st_mode, budget)
         }
         _ => Err(ProgramRefused::NotAFile(path.to_owned())),
     }
 }
 
 /// The walk of a program's directory for what its `pin` globs name.
-struct Pinning<'a> {
+struct Pinning<'a, 'k> {
     directory: &'a str,
     pins: &'a [String],
-    counted: &'a mut Counted,
+    counted: &'a mut Counted<'k>,
     refused: Option<ProgramRefused>,
 }
 
-impl Pinning<'_> {
+impl Pinning<'_, '_> {
     /// Whether a pin names `shown`, relative to the directory.
     fn pinned(&self, shown: &Path) -> bool {
         let shown = shown.to_string_lossy();
@@ -317,7 +478,7 @@ impl Pinning<'_> {
     }
 }
 
-impl Visitor for Pinning<'_> {
+impl Visitor for Pinning<'_, '_> {
     fn admit(&mut self, _name: &OsStr, _shown: &Path) -> Admit {
         Admit::Judge
     }
@@ -338,7 +499,7 @@ impl Visitor for Pinning<'_> {
             return Err(self.refuse(ProgramRefused::NotAFile(path)));
         };
         let size = u64::try_from(stat.st_size).unwrap_or(u64::MAX);
-        match self.counted.hash(path, file, size, budget) {
+        match self.counted.hash(path, file, size, stat.st_mode, budget) {
             Ok(()) => Ok(()),
             Err(refused) => Err(self.refuse(refused)),
         }
@@ -447,6 +608,57 @@ mod tests {
         assert!(!changed("srv/src/a.py"));
     }
 
+    // (S12): a program kept as it is digested is a copy of the very bytes
+    // hashed, each once, read-only with the original's execute bits, in a
+    // private directory removed with it; a change to the folder afterwards
+    // changes no copy.
+    #[test]
+    fn a_kept_program_is_a_copy_of_what_was_hashed() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = folder();
+        std::fs::set_permissions(
+            dir.path().join("srv/run"),
+            std::fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
+        let named = [
+            named("srv/run", true),
+            named("srv/server.py", false),
+            named("srv/src/a.py", false),
+        ];
+        let pins = ["src/**/*.py".to_owned()];
+        let digested = program_files(dir.path(), &named, Some("srv"), &pins).unwrap();
+        let (files, kept) =
+            program_files_kept(dir.path(), &named, Some("srv"), &pins, None).unwrap();
+        assert_eq!(files, digested, "the digests are the same as unkept");
+        let copies: Vec<(&str, &Path)> = kept.files().collect();
+        assert_eq!(
+            copies.iter().map(|(p, _)| *p).collect::<Vec<_>>(),
+            paths(&files),
+            "each file kept once"
+        );
+        let private = kept.dir().unwrap().to_path_buf();
+        assert_eq!(
+            std::fs::metadata(&private).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        for (path, copy) in &copies {
+            assert_eq!(
+                std::fs::read(copy).unwrap(),
+                std::fs::read(dir.path().join(path)).unwrap(),
+                "{path}"
+            );
+            let mode = std::fs::metadata(copy).unwrap().permissions().mode() & 0o777;
+            let expected = if *path == "srv/run" { 0o555 } else { 0o444 };
+            assert_eq!(mode, expected, "{path}");
+        }
+        std::fs::write(dir.path().join("srv/server.py"), "print(2)\n").unwrap();
+        let (_, copy) = copies.iter().find(|(p, _)| *p == "srv/server.py").unwrap();
+        assert_eq!(std::fs::read(copy).unwrap(), b"print(1)\n");
+        drop(kept);
+        assert!(!private.exists(), "removed with it");
+    }
+
     // A link among them refuses: the program, an argument, a directory on the
     // way, or a file a pin names; a link no pin names is passed over and never
     // followed.
@@ -536,7 +748,8 @@ mod tests {
                 &[],
                 Some("srv"),
                 &["**/*.py".to_owned()],
-                bounds
+                bounds,
+                None
             ),
             Err(ProgramRefused::Partial(walk::Partial::Entries(2)))
         ));

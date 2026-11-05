@@ -494,6 +494,7 @@ async fn a_session_never_works_in_the_folder_that_holds_the_daemons_socket() {
             script: r#"{ "turns": [] }"#.to_owned(),
         },
     )
+    .with_disk_floor(oath_runtime::disk::DiskFloor::ample_for_tests())
     .with_state_dir(&data_dir);
     let config = oath_daemon::DaemonConfig::new(
         oath_protocol::transport::Endpoint::unix(sockets.path().join("s")),

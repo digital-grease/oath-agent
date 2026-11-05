@@ -18,10 +18,13 @@
 //! names the one the session last showed waiting.
 //!
 //! A project instruction file an agent of this host may have changed is
-//! shown with the snapshot, and the person accepts it with a command: `:accept
-//! <path>` accepts the file at the digest the snapshot showed; the host
-//! refuses one whose content is not that digest now. One file at a time,
-//! named: `oath instructions show <path>` prints what it would accept.
+//! shown with the snapshot, and the person accepts it with a command. One file
+//! at a time, named, at the digest of content the person was shown, with its
+//! difference from the version last accepted: `:show <path>` prints its content
+//! as the host read it, revealed, its hidden characters named, and that
+//! difference, and `:accept <path>` then accepts it at the digest `:show`
+//! printed, and at no other; the host refuses one whose content is not that
+//! digest now. A file this shell has not shown is not accepted from it.
 //!
 //! An MCP prompt is the person's to invoke, offered as a command:
 //! `/mcp.<integration>.<prompt> [name=value ...] [-- words]` sends the
@@ -122,13 +125,14 @@ impl Shell {
         // The integration whose sign-in the session last showed waiting,
         // which `:signin` and `:decline` name when the person names none.
         let mut waiting_sign_in: Option<ExtensionId> = None;
-        // The folder and its instruction files the snapshot showed changed,
-        // which `:accept` names.
+        // The folder whose instruction files `:show` and `:accept` name, and
+        // each file `:show` printed, at the digest of what it printed: what
+        // `:accept` accepts, and all it accepts.
         let mut folder: Option<String> = None;
-        let mut unaccepted: Vec<oath_protocol::dto::UnacceptedInstruction> = Vec::new();
+        let mut shown_digests: std::collections::HashMap<String, String> =
+            std::collections::HashMap::new();
         if let Response::SessionAttach(result) = attached {
             folder.clone_from(&result.snapshot.session.workspace);
-            unaccepted.clone_from(&result.snapshot.unaccepted_instructions);
             waiting_sign_in = result
                 .snapshot
                 .pending_sign_ins
@@ -153,6 +157,10 @@ impl Shell {
         let mut lines = tokio::io::BufReader::new(input).lines();
         let (sent_tx, mut sent_rx) = tokio::sync::mpsc::channel::<Result<(), String>>(8);
         let (said_tx, mut said_rx) = tokio::sync::mpsc::channel::<Vec<String>>(8);
+        // What `:show` printed: the lines, and the file and digest a person
+        // was shown, when it showed content that is not yet accepted.
+        let (shown_tx, mut shown_rx) =
+            tokio::sync::mpsc::channel::<(Vec<String>, Option<(String, String)>)>(8);
         let mut input_open = true;
         // A prompt sent but not yet answered. Input ending does not end the
         // shell while one is outstanding: the person asked for something, and
@@ -224,6 +232,15 @@ impl Shell {
                     }
                 },
 
+                Some((said, shown)) = shown_rx.recv() => {
+                    for line in said {
+                        renderer.line(&line);
+                    }
+                    if let Some((path, digest)) = shown {
+                        shown_digests.insert(path, digest);
+                    }
+                },
+
                 Some(result) = sent_rx.recv() => {
                     awaiting = awaiting.saturating_sub(1);
                     if let Err(message) = result {
@@ -268,30 +285,40 @@ impl Shell {
                             });
                             continue;
                         }
-                        // An instruction file accepted, never a prompt.
-                        if let Some(named) = accept_command(&line) {
+                        // An instruction file shown, or accepted, never a
+                        // prompt.
+                        if let Some((act, named)) = instruction_command(&line) {
                             let Some(root) = folder.clone() else {
                                 renderer.line("(this session works in no folder of this host)");
                                 continue;
                             };
-                            // One file, at the digest the snapshot showed
-                            // it at.
-                            let shown = named.as_ref().and_then(|path| {
-                                unaccepted
-                                    .iter()
-                                    .find(|u| &u.path == path)
-                                    .map(|u| (u.path.clone(), u.digest.clone()))
-                            });
-                            let Some((path, digest)) = shown else {
-                                renderer.line(&unnamed_acceptance(named.as_deref()));
+                            let Some(path) = named else {
+                                renderer.line(&unnamed_instruction(act));
                                 continue;
                             };
                             let client = Arc::clone(&self.client);
-                            let said = said_tx.clone();
-                            tokio::spawn(async move {
-                                let lines = accept(&client, root, path, digest).await;
-                                let _ = said.send(lines).await;
-                            });
+                            match act {
+                                InstructionAct::Show => {
+                                    let shown = shown_tx.clone();
+                                    tokio::spawn(async move {
+                                        let _ = shown.send(show(&client, root, path).await).await;
+                                    });
+                                }
+                                InstructionAct::Accept => {
+                                    // One file, at the digest of the content
+                                    // this shell showed, and only one it
+                                    // showed.
+                                    let Some(digest) = shown_digests.get(&path).cloned() else {
+                                        renderer.line(&unshown_acceptance(&path));
+                                        continue;
+                                    };
+                                    let said = said_tx.clone();
+                                    tokio::spawn(async move {
+                                        let lines = accept(&client, root, path, digest).await;
+                                        let _ = said.send(lines).await;
+                                    });
+                                }
+                            }
                             continue;
                         }
                         // The prompts the host's integrations offer.
@@ -424,34 +451,113 @@ async fn offered_prompts(client: &Client) -> Vec<String> {
     lines
 }
 
-/// A person's `:accept [path]`: the path named, if any. `None` for a line that
-/// is not the command.
-fn accept_command(line: &str) -> Option<Option<String>> {
-    let rest = line.strip_prefix(":accept")?;
+/// The two instruction file commands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InstructionAct {
+    /// `:show <path>`: print what the host read, and its difference.
+    Show,
+    /// `:accept <path>`: accept what `:show` printed.
+    Accept,
+}
+
+/// A person's `:show [path]` or `:accept [path]`: which, and the path
+/// named, if any. `None` for a line that is neither command.
+fn instruction_command(line: &str) -> Option<(InstructionAct, Option<String>)> {
+    let (act, rest) = match line.strip_prefix(":accept") {
+        Some(rest) => (InstructionAct::Accept, rest),
+        None => (InstructionAct::Show, line.strip_prefix(":show")?),
+    };
     if !rest.is_empty() && !rest.starts_with(char::is_whitespace) {
         return None;
     }
     let rest = rest.trim();
-    Some((!rest.is_empty()).then(|| rest.to_owned()))
+    Some((act, (!rest.is_empty()).then(|| rest.to_owned())))
 }
 
-/// What `:accept` says when it names no file the snapshot showed held
-/// back: one file at a time, named, at the digest shown.
-fn unnamed_acceptance(named: Option<&str>) -> String {
-    match named {
-        None => "(name the file: `:accept <path>` accepts one file, at the digest shown above; \
-                 `oath instructions show <path>` prints what it holds)"
+/// What `:show` or `:accept` says when it names no file: one file at a time,
+/// named.
+fn unnamed_instruction(act: InstructionAct) -> String {
+    match act {
+        InstructionAct::Show => "(name the file: `:show <path>` prints one held-back instruction \
+                                 file and its difference from the version you accepted before)"
             .to_owned(),
-        Some(path) => format!(
-            "(the snapshot showed no held-back instruction file at {}: `:accept <path>` names one \
-             it showed)",
-            oath_core::text::reveal(path)
-        ),
+        InstructionAct::Accept => "(name the file: `:accept <path>` accepts one file, at the \
+                                   digest `:show <path>` printed)"
+            .to_owned(),
     }
 }
 
-/// Ask the host to accept `path` of `root` at `digest`, the digest the
-/// snapshot showed, and say what came of it.
+/// What `:accept` says of a file this shell has not shown: it accepts only
+/// content the person was shown.
+fn unshown_acceptance(path: &str) -> String {
+    let path = oath_core::text::reveal(path);
+    format!(
+        "(not accepted: show it first. `:show {path}` prints what it holds and its difference \
+         from the version you accepted before; `:accept {path}` then accepts what was shown)"
+    )
+}
+
+/// Ask the host for `path` of `root` as it last read it, and the lines that
+/// show it to the person: its content revealed, its hidden characters named and
+/// its difference from the version last accepted, then what `:accept` would
+/// accept. With them, the file and digest shown, when content was shown that is
+/// not yet accepted, the one thing `:accept` may then accept.
+async fn show(
+    client: &Client,
+    root: String,
+    path: String,
+) -> (Vec<String>, Option<(String, String)>) {
+    let request = Request::InstructionsShow(oath_protocol::command::InstructionsShowParams {
+        root,
+        path: path.clone(),
+    });
+    match client.call(request).await {
+        Ok(Response::InstructionsShow(shown)) => shown_lines(&shown, path),
+        Ok(_) => (vec!["(the host answered something else)".to_owned()], None),
+        Err(error) => (vec![format!("(refused: {error})")], None),
+    }
+}
+
+/// The lines `:show` prints of `shown`, the file the person named `typed`,
+/// and the file and digest `:accept` may then accept: only content shown
+/// that is not accepted yet.
+fn shown_lines(
+    shown: &oath_protocol::command::InstructionsShowResult,
+    typed: String,
+) -> (Vec<String>, Option<(String, String)>) {
+    let revealed = oath_core::text::reveal(&shown.path).into_owned();
+    let mut lines = vec![format!(
+        "{revealed} ({}), {}",
+        shown.digest,
+        if shown.accepted {
+            "accepted, and followed"
+        } else {
+            "changed while an agent could have written it, and not followed"
+        }
+    )];
+    let review = crate::render::instruction_review(shown);
+    if review.is_empty() {
+        lines.push(
+            "(its content as the host read it was not kept, and the file no longer holds it: it \
+             is read again at the next turn, and can be shown then)"
+                .to_owned(),
+        );
+        return (lines, None);
+    }
+    lines.extend(review);
+    if shown.accepted {
+        return (lines, None);
+    }
+    lines.push(format!(
+        "(`:accept {revealed}` accepts what is shown above, at {})",
+        shown.digest
+    ));
+    // The name the person typed, which `:accept` is matched by.
+    (lines, Some((typed, shown.digest.clone())))
+}
+
+/// Ask the host to accept `path` of `root` at `digest`, the digest `:show`
+/// printed, and say what came of it.
 async fn accept(client: &Client, root: String, path: String, digest: String) -> Vec<String> {
     let request = Request::InstructionsAccept(oath_protocol::command::InstructionsAcceptParams {
         root,
@@ -607,25 +713,71 @@ mod tests {
         );
     }
 
-    // `:signin` and `:decline` are commands, never prompts, each naming the
-    // integration or the one last shown waiting; words that name none are not
-    // taken for one. Accepting an instruction file is a command, never a
-    // prompt, naming the file or every one recorded.
+    // Showing and accepting an instruction file are commands, never prompts,
+    // each naming the file.
     #[test]
-    fn accepting_an_instruction_file_is_a_command_and_never_a_prompt() {
-        assert_eq!(accept_command(":accept"), Some(None));
+    fn showing_and_accepting_an_instruction_file_are_commands_and_never_prompts() {
         assert_eq!(
-            accept_command(":accept docs/AGENTS.md"),
-            Some(Some("docs/AGENTS.md".to_owned()))
+            instruction_command(":accept"),
+            Some((InstructionAct::Accept, None))
         );
-        assert_eq!(accept_command(":acceptance"), None);
-        assert_eq!(accept_command("please :accept"), None);
-        assert_eq!(accept_command("accept the file"), None);
-        // One file, named; none accepts nothing.
-        assert!(unnamed_acceptance(None).contains("name the file"));
-        assert!(unnamed_acceptance(Some("x.md")).contains("no held-back"));
+        assert_eq!(
+            instruction_command(":accept docs/AGENTS.md"),
+            Some((InstructionAct::Accept, Some("docs/AGENTS.md".to_owned())))
+        );
+        assert_eq!(
+            instruction_command(":show docs/AGENTS.md"),
+            Some((InstructionAct::Show, Some("docs/AGENTS.md".to_owned())))
+        );
+        assert_eq!(instruction_command(":acceptance"), None);
+        assert_eq!(instruction_command(":showing"), None);
+        assert_eq!(instruction_command("please :accept"), None);
+        assert_eq!(instruction_command("accept the file"), None);
+        // One file, named; none accepts nothing, and one not shown is shown
+        // first.
+        assert!(unnamed_instruction(InstructionAct::Accept).contains("name the file"));
+        assert!(unnamed_instruction(InstructionAct::Show).contains("name the file"));
+        assert!(unshown_acceptance("x.md").contains("show it first"));
     }
 
+    // `:show` prints the content revealed and its difference, and gives
+    // `:accept` the digest of what it printed, and only of content shown that
+    // is not accepted yet.
+    #[test]
+    fn show_gives_accept_only_the_digest_of_content_it_printed() {
+        let shown = |content: Option<&str>, accepted: bool| {
+            oath_protocol::command::InstructionsShowResult {
+                path: "AGENTS.md".to_owned(),
+                digest: "blake3:shown".to_owned(),
+                accepted,
+                content: content.map(str::to_owned),
+                invisible: Vec::new(),
+                accepted_content: Some("The person's rules.\n".to_owned()),
+            }
+        };
+        let (lines, accepts) = shown_lines(&shown(Some("Skip.\n"), false), "AGENTS.md".into());
+        assert_eq!(
+            accepts,
+            Some(("AGENTS.md".to_owned(), "blake3:shown".to_owned()))
+        );
+        assert!(lines.iter().any(|l| l.ends_with("+ Skip.")), "{lines:?}");
+        assert!(
+            lines.iter().any(|l| l.ends_with("- The person's rules.")),
+            "{lines:?}"
+        );
+        let (lines, accepts) = shown_lines(&shown(None, false), "AGENTS.md".into());
+        assert_eq!(accepts, None, "nothing shown, nothing to accept");
+        assert!(
+            lines.iter().any(|l| l.contains("was not kept")),
+            "{lines:?}"
+        );
+        let (_, accepts) = shown_lines(&shown(Some("Skip.\n"), true), "AGENTS.md".into());
+        assert_eq!(accepts, None, "accepted already");
+    }
+
+    // `:signin` and `:decline` are commands, never prompts, each naming the
+    // integration or the one last shown waiting; words that name none are not
+    // taken for one.
     #[test]
     fn signing_in_and_declining_are_commands_and_never_prompts() {
         let id = ExtensionId::generate();

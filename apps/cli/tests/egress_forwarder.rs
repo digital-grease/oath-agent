@@ -89,19 +89,19 @@ fn the_installed_binarys_forwarder_relays_the_proxy_port_to_the_gateways_socket(
 // run by hand it does nothing but say so.
 #[test]
 fn the_forwarder_is_hidden_and_does_nothing_run_by_hand() {
-    let help = Command::new(env!("CARGO_BIN_EXE_oath"))
+    let help = crate::scratch::oath_command()
         .arg("--help")
         .output()
         .unwrap();
     assert!(!String::from_utf8_lossy(&help.stdout).contains("egress"));
-    let unknown = Command::new(env!("CARGO_BIN_EXE_oath"))
+    let unknown = crate::scratch::oath_command()
         .args(["__egress-forwarder", "anything"])
         .output()
         .unwrap();
     assert_eq!(unknown.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&unknown.stderr).contains("run only by a sandbox's launch"));
     // Its standard input no socket: nothing is served.
-    let serve = Command::new(env!("CARGO_BIN_EXE_oath"))
+    let serve = crate::scratch::oath_command()
         .args(["__egress-forwarder", "serve"])
         .stdin(Stdio::null())
         .output()

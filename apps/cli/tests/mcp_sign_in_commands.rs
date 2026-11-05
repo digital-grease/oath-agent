@@ -52,7 +52,7 @@ impl Env {
     }
 
     fn command(&self) -> Command {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_oath"));
+        let mut command = crate::scratch::oath_command();
         command
             .current_dir(self.dir.path().join("workspace"))
             .arg("--data-dir")

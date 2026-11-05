@@ -6,7 +6,7 @@
 //! its own process, so what one remembers the next finds in the store.
 
 use std::path::Path;
-use std::process::{Command, Output, Stdio};
+use std::process::{Output, Stdio};
 
 const ANSWER: &str = r#"{
   "turns": [
@@ -16,7 +16,7 @@ const ANSWER: &str = r#"{
 }"#;
 
 fn oath(dir: &Path, arguments: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_oath"))
+    crate::scratch::oath_command()
         .arg("--data-dir")
         .arg(dir.join("data"))
         .env("XDG_CONFIG_HOME", dir.join("config"))

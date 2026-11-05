@@ -83,6 +83,7 @@ impl Lab {
                 script: serde_json::json!({ "turns": turns }).to_string(),
             },
         )
+        .with_disk_floor(oath_runtime::disk::DiskFloor::ample_for_tests())
         .granting(tool_capabilities())
         .unwrap()
         // Beside the workspace, never above it: no session works within
@@ -1570,6 +1571,45 @@ fn the_notice_names_a_call_whose_arguments_were_held_apart_by_its_target() {
         words.contains("inspect.file (src/long.rs): CANCELLED"),
         "{words}"
     );
+}
+
+// A call whose path the model made longer than an event holds, with no `/` in
+// it, is settled at the next start like any other: the reason recovery records
+// names its target within the target's bound, so neither that start nor any
+// later one is refused.
+#[test]
+fn a_call_naming_a_path_longer_than_an_event_holds_is_settled_at_the_next_start() {
+    let lab = Lab::new();
+    let (_, session) = lab.talked(1, &[]);
+    let turn = lab.running_turn(&session);
+    let named = "A".repeat(70_000);
+    let (operation_id, _) = lab.call(
+        &session,
+        turn,
+        "inspect.file",
+        serde_json::json!({ "path": named }),
+        RecoveryStrategy::SafeRetry,
+        Reached::Requested,
+    );
+    lab.start(HostKind::Embedded);
+    assert_eq!(
+        lab.operation(operation_id).status,
+        OperationStatus::Cancelled
+    );
+    match &lab.settled_by(operation_id).payload {
+        DomainEvent::OperationCancelled(cancelled) => {
+            assert!(cancelled.reason.len() < 1024, "{}", cancelled.reason.len());
+            assert!(
+                cancelled.reason.contains("inspect.file (…AAA"),
+                "{}",
+                cancelled.reason
+            );
+        }
+        other => panic!("{other:?}"),
+    }
+    // Settled once: a later start finds nothing to settle.
+    let (_, again) = lab.start(HostKind::Embedded);
+    assert_eq!(again.completed, None);
 }
 
 // A task whose turns have been interrupted three times in a row is not

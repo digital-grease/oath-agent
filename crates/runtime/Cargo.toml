@@ -21,6 +21,11 @@ fault-injection = ["oath-core/fault-injection", "oath-store/fault-injection", "o
 # A fake ChatGPT issuer for the command line's tests; never in a build that
 # serves a person.
 test-issuer = ["oath-inference/test-issuer"]
+# A host built from `RuntimeConfig::new` reads its floor of free space as
+# ample when `OATH_TEST_DISK_AMPLE` is set, so the command line's tests of
+# the installed executable do not depend on the machine's free space; never in a
+# build that serves a person.
+test-disk-floor = []
 
 [dependencies]
 blake3 = { workspace = true }

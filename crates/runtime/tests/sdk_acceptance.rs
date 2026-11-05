@@ -846,6 +846,7 @@ async fn an_executable_skills_runner_refuses_every_call_but_fs_and_artifacts() {
             .to_string(),
         },
     )
+    .with_disk_floor(oath_runtime::disk::DiskFloor::ample_for_tests())
     .granting(grants)
     .unwrap()
     .with_python(python)
@@ -1329,6 +1330,7 @@ fn the_model_reads_a_displays_line_and_sees_its_image_once_when_it_asks() {
                 lab.dir.path().join("workspace"),
                 anthropic(url, &[Modality::Text, Modality::Image]),
             )
+            .with_disk_floor(oath_runtime::disk::DiskFloor::ample_for_tests())
             .granting(lab.grants())
             .unwrap(),
             std::sync::Arc::new(FixedKey),

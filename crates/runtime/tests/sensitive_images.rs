@@ -85,6 +85,7 @@ impl Lab {
 
     fn config(&self, model: ModelSource) -> RuntimeConfig {
         RuntimeConfig::new(self.dir.path().join("workspace"), model)
+            .with_disk_floor(oath_runtime::disk::DiskFloor::ample_for_tests())
             .granting(tool_capabilities())
             .unwrap()
             .with_extension_directories(ExtensionDirectories {

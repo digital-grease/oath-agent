@@ -144,7 +144,7 @@ fn the_command_line_invokes_a_prompt_as_the_person() {
     let script = dir.path().join("script.json");
     std::fs::write(&script, answering(&["triaged it"])).unwrap();
     let oath = |arguments: &[&str]| {
-        std::process::Command::new(env!("CARGO_BIN_EXE_oath"))
+        crate::scratch::oath_command()
             .current_dir(dir.path().join("workspace"))
             .arg("--data-dir")
             .arg(dir.path().join("data"))

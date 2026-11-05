@@ -1075,9 +1075,12 @@ impl Adapter {
 
     /// Ask the editor whether to accept an instruction file of the session's
     /// folder that an agent may have changed, as it is asked an approval,
-    /// against a tool call of its own. Accepting asks the host to accept it at
-    /// the digest the snapshot gave, which the host refuses if the file has
-    /// changed since.
+    /// against a tool call of its own. The host is asked first what it read
+    /// (`instructions.show`), and the request shows it: its content revealed,
+    /// the characters no person can see named, and its difference from the
+    /// version last accepted; accepting asks the host to accept it at the
+    /// digest of that content, which the host refuses if the file has changed.
+    /// A file whose content cannot be shown is not offered for acceptance here.
     async fn present_instruction(
         self: &Arc<Self>,
         client: &Arc<Client>,
@@ -1086,6 +1089,29 @@ impl Adapter {
     ) {
         self.update(session_id, session::instruction_call(&ask))
             .await;
+        let shown = match client
+            .call(Request::InstructionsShow(
+                oath_protocol::command::InstructionsShowParams {
+                    root: ask.folder.clone(),
+                    path: ask.path.clone(),
+                },
+            ))
+            .await
+        {
+            Ok(Response::InstructionsShow(shown)) => Ok(*shown),
+            Ok(_) => Err("the host answered something else".to_owned()),
+            Err(error) => Err(error.to_string()),
+        };
+        let (ask, review) = match session::instruction_offer(ask, shown) {
+            session::InstructionOffer::Ask(ask, review) => (ask, review),
+            session::InstructionOffer::Settled(ask, status, text) => {
+                self.instruction_settled(session_id, &ask, status, text)
+                    .await;
+                return;
+            }
+        };
+        let mut content = vec![ToolCallContent::text(ask.text())];
+        content.extend(review);
         let (_request, answer) = self
             .peer
             .request(
@@ -1094,9 +1120,9 @@ impl Adapter {
                     session_id: session_id.to_string(),
                     tool_call: PermissionToolCall {
                         tool_call_id: ask.tool_call_id(),
-                        title: format!("Accept {}?", ask.path),
+                        title: ask.title(),
                         status: ToolCallStatus::Pending,
-                        content: vec![ToolCallContent::text(ask.text())],
+                        content,
                     },
                     options: translate::instruction_options(),
                 }),
@@ -1109,6 +1135,25 @@ impl Adapter {
             me.instruction_answered(&client, session_id, ask, answered)
                 .await;
         });
+    }
+
+    /// End an instruction file's tool call with `text`.
+    async fn instruction_settled(
+        &self,
+        session_id: SessionId,
+        ask: &session::InstructionAsk,
+        status: ToolCallStatus,
+        text: String,
+    ) {
+        self.update(
+            session_id,
+            SessionUpdate::ToolCallUpdate(ToolCallUpdate {
+                tool_call_id: ask.tool_call_id(),
+                status: Some(status),
+                content: Some(vec![ToolCallContent::text(text)]),
+            }),
+        )
+        .await;
     }
 
     /// The editor accepted an instruction file, left it for now, or
@@ -1139,13 +1184,29 @@ impl Adapter {
                 ))
                 .await
             {
-                Ok(Response::InstructionsAccept(_)) => (
-                    ToolCallStatus::Completed,
-                    format!(
-                        "Accepted: {} is followed again from the agent's next turn.",
-                        ask.path
-                    ),
-                ),
+                // What it holds that no person can see said first, before
+                // what was accepted.
+                Ok(Response::InstructionsAccept(result)) => {
+                    let invisible = result
+                        .accepted
+                        .first()
+                        .map_or(&ask.invisible, |accepted| &accepted.invisible);
+                    let holds = if invisible.is_empty() {
+                        String::new()
+                    } else {
+                        format!(
+                            "It holds characters you cannot see: {}; none reaches a model.\n",
+                            oath_core::text::named_code_points(invisible)
+                        )
+                    };
+                    (
+                        ToolCallStatus::Completed,
+                        format!(
+                            "{holds}Accepted: {} is followed again from the agent's next turn.",
+                            ask.shown_path()
+                        ),
+                    )
+                }
                 Ok(_) => return,
                 Err(error) => (
                     ToolCallStatus::Failed,
@@ -1154,18 +1215,11 @@ impl Adapter {
             },
             _ => (
                 ToolCallStatus::Failed,
-                format!("{} stays unfollowed until you accept it.", ask.path),
+                format!("{} stays unfollowed until you accept it.", ask.shown_path()),
             ),
         };
-        self.update(
-            session_id,
-            SessionUpdate::ToolCallUpdate(ToolCallUpdate {
-                tool_call_id: ask.tool_call_id(),
-                status: Some(status),
-                content: Some(vec![ToolCallContent::text(text)]),
-            }),
-        )
-        .await;
+        self.instruction_settled(session_id, &ask, status, text)
+            .await;
     }
 
     /// Ask the editor whether to start a waiting call's sign-in or decline

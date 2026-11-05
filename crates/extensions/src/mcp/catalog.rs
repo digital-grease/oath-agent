@@ -580,9 +580,11 @@ pub struct Accepted {
 /// shown; or, with no `tool`, every tool of it held back, at `digest`, the
 /// digest of that set ([`held_back_digest`]) as shown. Recorded by
 /// `integration.tools.accepted`, attributed to the person, with each tool's
-/// definition kept as the one accepted. A person's standing answers, scoped by
-/// the tool's name, then cover it again: they have looked at it. Accepting a
-/// tool already accepted at `digest` records nothing.
+/// definition kept as the one accepted: one event for each
+/// [`IntegrationToolsAccepted::MAX_TOOLS_NAMED`] tools, in name order, all
+/// committed together. A person's standing answers, scoped by the tool's name,
+/// then cover it again: they have looked at it. Accepting a tool already
+/// accepted at `digest` records nothing.
 ///
 /// # Errors
 ///
@@ -664,23 +666,34 @@ pub fn accept(
             tools: Vec::new(),
         });
     }
-    let committed = writer.commit(
-        NewEvent::builder(
-            StreamRef::extension(extension_id),
-            clock.now(),
-            DomainEvent::IntegrationToolsAccepted(IntegrationToolsAccepted {
-                extension_id,
-                tools: accepted.clone(),
-                accepted_by: by,
-            }),
-        )
-        .principal(by)
-        .build(),
-        vec![StateMutation::AcceptIntegrationTools {
-            extension_id,
-            tools: accepted.clone(),
-        }],
-    );
+    // One event names at most `MAX_TOOLS_NAMED` tools, so accepting every
+    // held-back tool of a large server stays within what the event writer
+    // takes; every share commits with the mutation accepting it, in one
+    // transaction, so the acceptance is whole or nothing.
+    let at = clock.now();
+    let batch = accepted
+        .chunks(IntegrationToolsAccepted::MAX_TOOLS_NAMED)
+        .map(|share| {
+            (
+                NewEvent::builder(
+                    StreamRef::extension(extension_id),
+                    at,
+                    DomainEvent::IntegrationToolsAccepted(IntegrationToolsAccepted {
+                        extension_id,
+                        tools: share.to_vec(),
+                        accepted_by: by,
+                    }),
+                )
+                .principal(by)
+                .build(),
+                vec![StateMutation::AcceptIntegrationTools {
+                    extension_id,
+                    tools: share.to_vec(),
+                }],
+            )
+        })
+        .collect();
+    let committed = writer.commit_all(batch);
     match committed {
         Ok(_) => Ok(Accepted {
             integration: integration.name,

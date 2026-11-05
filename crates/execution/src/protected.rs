@@ -587,6 +587,26 @@ const HELD_DIRECTORIES: usize = 16;
 /// again at once, before it is left for a later one.
 const WALK_ATTEMPTS: usize = 3;
 
+/// How deep, in directories below a `.git`'s or a repository's `modules`,
+/// the launch walk looks for the repositories git keeps for submodules, to
+/// judge each one's configuration. Past it, `modules` is masked whole.
+///
+/// **Provisional**: as many as the walk holds descriptors for
+/// ([`HELD_DIRECTORIES`]), since this walk holds one for each directory on
+/// its way. A submodule's repository is one directory deep for each part
+/// of its name and each level of nesting, which no project takes to
+/// sixteen.
+const MODULES_DEPTH: usize = HELD_DIRECTORIES;
+
+/// How many entries, in all, the launch walk lists below one `modules` to
+/// find its repositories. Past it, `modules` is masked whole.
+///
+/// **Provisional**: a submodule's repository lists a dozen names and its
+/// `objects` and `refs` are not entered, so ten thousand is several
+/// hundred submodules, far past any project, and bounds the time the walk
+/// spends there whatever a `.git` holds.
+const MODULES_ENTRIES: usize = 10_000;
+
 /// How many fresh names a path renamed in its own directory is tried under
 /// before it is left in place.
 const RENAME_ATTEMPTS: usize = 8;
@@ -847,9 +867,11 @@ impl<'a> Walk<'a> {
             } else {
                 // Found whole from its parent, as a `.git` is, and not
                 // entered; at launch, git's own sockets in it masked, as in
-                // a `.git`.
+                // a `.git`, and its configuration and its submodules' judged
+                // for a credential, as a `.git`'s are.
                 if self.judges_secrets() {
                     self.git_sockets_on_top()?;
+                    self.repository_on_top(true)?;
                 }
                 let frame = self.frames.pop().expect("a directory on top");
                 self.leave(&frame);
@@ -863,6 +885,16 @@ impl<'a> Walk<'a> {
                 self.path.truncate(len);
                 return Ok(());
             }
+        }
+        // A directory git takes as a repository that is entered, under a
+        // read-only mount or within a directory bound read-only already: its
+        // configuration judged for a credential, as a `.git`'s is; its
+        // submodules' repositories are met as the walk enters them.
+        if !protects
+            && self.judges_secrets()
+            && holds_git_directory(entries.iter().map(|(name, _)| name.as_os_str()))
+        {
+            self.repository_on_top(false)?;
         }
         for (name, listed) in entries {
             self.entry(name, listed)?;
@@ -1249,15 +1281,12 @@ impl<'a> Walk<'a> {
     }
 
     /// At launch, the `.git` named `name` in the directory on top, at the
-    /// walk's path: when it is a directory holding a `config` that is a
-    /// regular file, that file read through handles, never following a
-    /// link and never blocking, bounded, and judged for a credential
-    /// ([`crate::secret_paths::judge_git_config`]). One that holds one is
-    /// shown to the sandbox as a copy without it, or masked whole when no
-    /// copy can be made or it cannot be read.
+    /// walk's path: when it is a directory, its configuration judged for a
+    /// credential ([`Self::configuration_in`]), and each repository git
+    /// keeps within it for a submodule ([`Self::modules_in`]), into whose
+    /// configuration git writes a superproject's credential when the
+    /// submodule's URL is relative to it.
     fn git_config(&mut self, name: &OsStr) -> Result<(), WalkRefusal> {
-        use crate::secret_paths::{GitConfig, MAX_GIT_CONFIG_BYTES, judge_git_config};
-        use std::io::Read as _;
         let opened = {
             let fd = self
                 .frames
@@ -1270,7 +1299,158 @@ impl<'a> Walk<'a> {
         let Ok(git) = opened else {
             return Ok(());
         };
-        let config = match rustix::fs::openat(&git, c"config", CONFIG, Mode::empty()) {
+        self.configuration_in(&git)?;
+        self.modules_in(&git)
+    }
+
+    /// At launch, the directory on top, one git takes as a repository
+    /// without a `.git`: its configuration judged for a credential, as a
+    /// `.git`'s is, and, when `modules` is, its submodules' repositories. Its
+    /// configuration is left to the entries' own judgment where a secret glob
+    /// names it, which masks it whole.
+    fn repository_on_top(&mut self, modules: bool) -> Result<(), WalkRefusal> {
+        let duplicate = {
+            let fd = self
+                .frames
+                .last()
+                .and_then(|f| f.fd.as_ref())
+                .expect("the top directory is held");
+            rustix::fs::openat(fd, c".", DIRECTORY, Mode::empty())
+        };
+        let Ok(dir) = duplicate else {
+            return Ok(());
+        };
+        let config = if self.path.is_empty() {
+            "config".to_owned()
+        } else {
+            format!("{}/config", self.path)
+        };
+        if modules || !self.judge.is_secret(&config) {
+            self.configuration_in(&dir)?;
+        }
+        if modules {
+            self.modules_in(&dir)?;
+        }
+        Ok(())
+    }
+
+    /// At launch, the `modules` directory of the `.git` or repository held
+    /// as `git`, at the walk's path: each repository git keeps there for a
+    /// submodule, at any depth, since a submodule's name may hold a `/` and
+    /// a submodule's own are kept in its repository's `modules`, has its
+    /// configuration judged as a `.git`'s is. Walked through handles that
+    /// follow no link, at most [`MODULES_DEPTH`] directories deep and
+    /// [`MODULES_ENTRIES`] entries listed, a repository's own directories
+    /// but `modules` never entered. Past a bound, or where a directory in
+    /// it cannot be read or its name is not UTF-8, `modules` is masked
+    /// whole: a credential in it cannot be ruled out.
+    fn modules_in(&mut self, git: &OwnedFd) -> Result<(), WalkRefusal> {
+        let name = OsStr::new("modules");
+        let modules = match rustix::fs::openat(git, name, DIRECTORY, Mode::empty()) {
+            Ok(modules) => Some(modules),
+            // None, a link or no directory: nothing git keeps there.
+            Err(rustix::io::Errno::NOENT | rustix::io::Errno::LOOP | rustix::io::Errno::NOTDIR) => {
+                return Ok(());
+            }
+            Err(_) => None,
+        };
+        let len = self.push_name(name);
+        let before = self.found.len();
+        let mut left = MODULES_ENTRIES;
+        let judged = match &modules {
+            Some(modules) => self.repositories_in(modules, 0, &mut left),
+            None => Ok(false),
+        };
+        let result = match judged {
+            Ok(true) => Ok(()),
+            Ok(false) => {
+                // Masked whole, and nothing within it apart.
+                self.found.truncate(before);
+                let stat = match &modules {
+                    Some(modules) => rustix::fs::fstat(modules),
+                    None => rustix::fs::statat(git, name, AtFlags::SYMLINK_NOFOLLOW),
+                };
+                let identity = stat.map_or((0, 0), |stat| identity(&stat));
+                self.found_secret(name, FoundType::Directory, identity, 1, None)
+            }
+            Err(refusal) => Err(refusal),
+        };
+        self.path.truncate(len);
+        result
+    }
+
+    /// The repositories in `dir`, at the walk's path, `depth` directories
+    /// below a `modules`, `left` the entries still to list: `false` past a
+    /// bound or where one cannot be judged ([`Self::modules_in`]).
+    fn repositories_in(
+        &mut self,
+        dir: &OwnedFd,
+        depth: usize,
+        left: &mut usize,
+    ) -> Result<bool, WalkRefusal> {
+        if depth > MODULES_DEPTH || self.path.len() > MAX_WALKED_PATH_BYTES {
+            return Ok(false);
+        }
+        let Some(entries) = read_entries_within(dir, left) else {
+            return Ok(false);
+        };
+        if holds_git_directory(entries.iter().map(|(name, _)| name.as_os_str())) {
+            self.configuration_in(dir)?;
+            let name = OsStr::new("modules");
+            return match rustix::fs::openat(dir, name, DIRECTORY, Mode::empty()) {
+                Ok(modules) => {
+                    let len = self.push_name(name);
+                    let judged = self.repositories_in(&modules, depth + 1, left);
+                    self.path.truncate(len);
+                    judged
+                }
+                Err(
+                    rustix::io::Errno::NOENT | rustix::io::Errno::LOOP | rustix::io::Errno::NOTDIR,
+                ) => Ok(true),
+                Err(_) => Ok(false),
+            };
+        }
+        for (name, listed) in entries {
+            let directory = match listed {
+                FileType::Directory => true,
+                FileType::Unknown => rustix::fs::statat(dir, &name, AtFlags::SYMLINK_NOFOLLOW)
+                    .is_ok_and(|stat| FileType::from_raw_mode(stat.st_mode) == FileType::Directory),
+                _ => false,
+            };
+            if !directory {
+                continue;
+            }
+            if name.to_str().is_none() {
+                return Ok(false);
+            }
+            let child = match rustix::fs::openat(dir, &name, DIRECTORY, Mode::empty()) {
+                Ok(child) => child,
+                Err(
+                    rustix::io::Errno::NOENT | rustix::io::Errno::LOOP | rustix::io::Errno::NOTDIR,
+                ) => continue,
+                Err(_) => return Ok(false),
+            };
+            let len = self.push_name(&name);
+            let judged = self.repositories_in(&child, depth + 1, left);
+            self.path.truncate(len);
+            if !judged? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// At launch, the directory held as `dir`, at the walk's path, a `.git`
+    /// or one git takes as a repository: when it holds a `config` that is a
+    /// regular file, that file read through handles, never following a
+    /// link and never blocking, bounded, and judged for a credential
+    /// ([`crate::secret_paths::judge_git_config`]). One that holds one is
+    /// shown to the sandbox as a copy without it, or masked whole when no
+    /// copy can be made or it cannot be read.
+    fn configuration_in(&mut self, git: &OwnedFd) -> Result<(), WalkRefusal> {
+        use crate::secret_paths::{GitConfig, MAX_GIT_CONFIG_BYTES, judge_git_config};
+        use std::io::Read as _;
+        let config = match rustix::fs::openat(git, c"config", CONFIG, Mode::empty()) {
             Ok(config) => Some(config),
             // None, or a link, which reaches a file judged at its own path.
             Err(rustix::io::Errno::NOENT | rustix::io::Errno::LOOP) => return Ok(()),
@@ -1807,6 +1987,26 @@ impl Opened {
             Searchable::Short(errno) => Self::Failed(errno),
         }
     }
+}
+
+/// As [`read_entries`], `left` the entries the listing may still hold,
+/// spent by each: `None` once they are spent, or where the directory cannot
+/// be listed.
+fn read_entries_within(fd: &OwnedFd, left: &mut usize) -> Option<Vec<(OsString, FileType)>> {
+    let mut entries = Vec::new();
+    for entry in rustix::fs::Dir::read_from(fd).ok()? {
+        let entry = entry.ok()?;
+        let name = entry.file_name();
+        if name == c"." || name == c".." {
+            continue;
+        }
+        *left = left.checked_sub(1)?;
+        entries.push((
+            OsStr::from_bytes(name.to_bytes()).to_owned(),
+            entry.file_type(),
+        ));
+    }
+    Some(entries)
 }
 
 /// The entries of the directory `fd` holds, but `.` and `..`, each with the
@@ -2768,6 +2968,168 @@ mod tests {
                 assert!(!copy.contains("pw"), "{copy}");
             }
         }
+    }
+
+    /// A configuration whose remote carries a password.
+    const CREDENTIAL: &str = "[remote \"origin\"]\n\turl = https://u:pw@example.com/r.git\n";
+
+    /// Make `dir` a repository git keeps without a `.git`, its `config`
+    /// `config`.
+    fn repository_at(dir: &Path, config: &str) {
+        std::fs::create_dir_all(dir.join("objects")).unwrap();
+        std::fs::create_dir_all(dir.join("refs/heads")).unwrap();
+        std::fs::write(dir.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        std::fs::write(dir.join("config"), config).unwrap();
+    }
+
+    /// The masks over the paths of `found`, each a redacted copy without
+    /// the password.
+    fn redacted(found: &[(String, MaskKind)]) -> Vec<&str> {
+        for (path, kind) in found {
+            let MaskKind::Redacted(copy) = kind else {
+                panic!("{path}: {kind:?}");
+            };
+            assert!(copy.contains("https://u@example.com/r.git"), "{copy}");
+            assert!(!copy.contains("pw"), "{copy}");
+        }
+        found.iter().map(|(path, _)| path.as_str()).collect()
+    }
+
+    // Git writes a superproject's credential into a submodule's repository
+    // under `.git/modules` when its URL is relative, so each one's
+    // configuration, a name with a `/` in it and a submodule's own submodules
+    // among them, the root's `.git` and a nested one's, is shown as a copy
+    // without it under either mount; a clean one is left as it is.
+    #[test]
+    fn a_submodules_configuration_holding_a_credential_is_redacted_under_either_mount() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(root.path().join(".git")).unwrap();
+        std::fs::create_dir_all(root.path().join("sub/.git")).unwrap();
+        for module in [
+            ".git/modules/lib",
+            ".git/modules/a/b",
+            ".git/modules/lib/modules/inner",
+            "sub/.git/modules/x",
+        ] {
+            repository_at(&root.path().join(module), CREDENTIAL);
+        }
+        repository_at(
+            &root.path().join(".git/modules/clean"),
+            "[remote \"origin\"]\n\turl = https://example.com/r.git\n",
+        );
+        for writable in [true, false] {
+            let found = masked(root.path(), &Protection::fixed(), writable);
+            assert_eq!(
+                redacted(&found),
+                [
+                    ".git/modules/a/b/config",
+                    ".git/modules/lib/config",
+                    ".git/modules/lib/modules/inner/config",
+                    "sub/.git/modules/x/config",
+                ],
+                "writable: {writable}"
+            );
+        }
+    }
+
+    // A directory git takes as a repository without a `.git`, a bare one, has
+    // its configuration and its submodules' judged as a `.git`'s are: under a
+    // writable mount, which binds it whole and does not enter it, and under a
+    // read-only one, which enters it, the root's own among them.
+    #[test]
+    fn a_bare_repositorys_configuration_holding_a_credential_is_redacted_under_either_mount() {
+        let root = tempfile::tempdir().unwrap();
+        repository_at(&root.path().join("vendor/repo.git"), CREDENTIAL);
+        repository_at(&root.path().join("vendor/repo.git/modules/lib"), CREDENTIAL);
+        repository_at(
+            &root.path().join("vendor/clean.git"),
+            "[core]\n\tbare = true\n",
+        );
+        for writable in [true, false] {
+            let found = masked(root.path(), &Protection::fixed(), writable);
+            assert_eq!(
+                redacted(&found),
+                [
+                    "vendor/repo.git/config",
+                    "vendor/repo.git/modules/lib/config"
+                ],
+                "writable: {writable}"
+            );
+        }
+        let writable = launch_walk(root.path(), &Protection::fixed(), &context(), true).unwrap();
+        assert_eq!(writable.bound(), ["vendor/clean.git", "vendor/repo.git"]);
+        // A root that is one, read-only: its own configuration.
+        let bare = tempfile::tempdir().unwrap();
+        repository_at(bare.path(), CREDENTIAL);
+        let found = masked(bare.path(), &Protection::fixed(), false);
+        assert_eq!(redacted(&found), ["config"]);
+        // One a secret glob names is masked whole by it, once.
+        let classified = ClassifiedPaths::none();
+        classified.replace_secrets(vec!["vendor/repo.git/config".to_owned()], Vec::new());
+        let found = masked(root.path(), &Protection::classified(classified), false);
+        assert_eq!(
+            found
+                .iter()
+                .filter(|(path, _)| path == "vendor/repo.git/config")
+                .map(|(_, kind)| kind.clone())
+                .collect::<Vec<_>>(),
+            [MaskKind::SecretFile]
+        );
+    }
+
+    // A `modules` the walk cannot judge within its bounds, deeper than it
+    // looks, holding more entries than it lists, or naming a directory a spec
+    // cannot, is masked whole, nothing within it apart, so no credential in it
+    // is shown.
+    #[test]
+    fn a_modules_past_the_walks_bounds_is_masked_whole() {
+        use std::os::unix::ffi::OsStrExt as _;
+        // The bound is passed below a repository whose configuration was
+        // judged first, which a mask over `modules` must not leave beside it.
+        let deep = tempfile::tempdir().unwrap();
+        repository_at(&deep.path().join(".git/modules/lib"), CREDENTIAL);
+        let mut nested = deep.path().join(".git/modules/lib/modules");
+        for _ in 0..=MODULES_DEPTH {
+            nested.push("d");
+        }
+        repository_at(&nested, CREDENTIAL);
+        let wide = tempfile::tempdir().unwrap();
+        repository_at(&wide.path().join(".git/modules/lib"), CREDENTIAL);
+        let many = wide.path().join(".git/modules/many");
+        std::fs::create_dir_all(&many).unwrap();
+        for index in 0..MODULES_ENTRIES {
+            std::fs::write(many.join(index.to_string()), "").unwrap();
+        }
+        let unnamed = tempfile::tempdir().unwrap();
+        repository_at(
+            &unnamed
+                .path()
+                .join(".git/modules")
+                .join(OsStr::from_bytes(b"\xff")),
+            CREDENTIAL,
+        );
+        for root in [&deep, &wide, &unnamed] {
+            for writable in [true, false] {
+                assert_eq!(
+                    masked(root.path(), &Protection::fixed(), writable),
+                    [(".git/modules".to_owned(), MaskKind::SecretDirectory)],
+                    "{}",
+                    root.path().display()
+                );
+            }
+        }
+        // One the host cannot open is masked whole too, its mode given
+        // back before anything is asserted, so its directory is removed.
+        let locked = tempfile::tempdir().unwrap();
+        repository_at(&locked.path().join(".git/modules/lib"), CREDENTIAL);
+        let modules = locked.path().join(".git/modules");
+        set_mode(&modules, 0o000);
+        let found = masked(locked.path(), &Protection::fixed(), false);
+        set_mode(&modules, 0o755);
+        assert_eq!(
+            found,
+            [(".git/modules".to_owned(), MaskKind::SecretDirectory)]
+        );
     }
 
     // A `.git/config` is read through a handle that follows no link and never

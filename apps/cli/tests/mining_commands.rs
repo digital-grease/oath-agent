@@ -4,10 +4,10 @@
 //! waits.
 
 use std::path::Path;
-use std::process::{Command, Output};
+use std::process::Output;
 
 fn oath(data: &Path, config: &Path, arguments: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_oath"))
+    crate::scratch::oath_command()
         .arg("--data-dir")
         .arg(data)
         .args(arguments)

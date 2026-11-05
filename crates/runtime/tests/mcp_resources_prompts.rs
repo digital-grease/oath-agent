@@ -76,6 +76,10 @@ pub(crate) struct Script {
     /// answer then comes with `notifications/tools/list_changed`, so its
     /// client lists it again.
     pub(crate) relisted: Option<Vec<Value>>,
+    /// What it lists from its second `tools/list` on, when set, with no
+    /// notification: the server changed between one connection's listing and
+    /// the next's (its sweep).
+    pub(crate) listed_later: Option<Vec<Value>>,
 }
 
 impl Script {
@@ -118,6 +122,7 @@ impl Script {
                        "inputSchema": {"type": "object", "properties": {"id": {"type": "integer"}}}}),
             ],
             relisted: None,
+            listed_later: None,
         }
     }
 }
@@ -183,7 +188,12 @@ pub(crate) async fn server(script: Script) -> (u16, Seen) {
                         "instructions": script.instructions,
                     }))),
                     "tools/list" => {
-                        Some(answer(json!({"tools": listing.lock().unwrap().0.clone()})))
+                        let mut held = listing.lock().unwrap();
+                        let tools = held.0.clone();
+                        if let Some(later) = &script.listed_later {
+                            held.0 = later.clone();
+                        }
+                        Some(answer(json!({"tools": tools})))
                     }
                     "resources/list" => Some(answer(json!({"resources": script.resources}))),
                     "resources/templates/list" => {
@@ -299,6 +309,7 @@ impl Lab {
                 script: json!({ "turns": turns }).to_string(),
             },
         )
+        .with_disk_floor(oath_runtime::disk::DiskFloor::ample_for_tests())
         .granting(grants)
         .unwrap()
         .with_extension_directories(ExtensionDirectories {
@@ -334,6 +345,7 @@ impl Lab {
                 script: json!({ "turns": turns }).to_string(),
             },
         )
+        .with_disk_floor(oath_runtime::disk::DiskFloor::ample_for_tests())
         .granting(grants)
         .unwrap()
         .with_extension_directories(ExtensionDirectories {
@@ -362,6 +374,7 @@ impl Lab {
     /// granted `grants`: what [`crate::live_chat`] serves.
     pub(crate) fn runtime_live(&self, grants: Vec<&str>) -> InProcessSessionRuntime {
         let config = RuntimeConfig::new(self.dir.path().join("workspace"), ModelSource::Configured)
+            .with_disk_floor(oath_runtime::disk::DiskFloor::ample_for_tests())
             .granting(grants)
             .unwrap()
             .with_extension_directories(ExtensionDirectories {

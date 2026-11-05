@@ -537,6 +537,166 @@ fn inspect_search_leaves_secret_paths_out_and_counts_them() {
     );
 }
 
+/// A remote whose URL carries a password, as a configuration holds one.
+const CREDENTIAL_CONFIG: &str =
+    "[remote \"origin\"]\n\turl = https://alice:s3cr3t-pw@example.com/a.git\n";
+
+/// The same remote, with no credential.
+const CLEAN_CONFIG: &str = "[remote \"origin\"]\n\turl = https://example.com/a.git\n";
+
+/// Make `relative` a directory git takes as a repository without a `.git`:
+/// a `HEAD`, with `objects` and `refs`.
+fn repository(lab: &Lab, relative: &str) {
+    lab.write(&format!("{relative}/HEAD"), "ref: refs/heads/main\n");
+    for dir in ["objects", "refs"] {
+        std::fs::create_dir_all(lab.workspace.join(relative).join(dir)).unwrap();
+    }
+}
+
+/// A search for `query` from `root` holding only `filesystem.read`.
+fn search_for(
+    lab: &Lab,
+    query: &str,
+    root: Option<&str>,
+) -> oath_execution::capability::filesystem::SearchResults {
+    let fs = lab.filesystem();
+    let authorization = fs.authorize_read(&lab.context()).unwrap();
+    runtime()
+        .block_on(fs.search_authorized(
+            authorization,
+            &SearchRequest {
+                query: query.into(),
+                root: root.map(str::to_owned),
+                glob: None,
+                limit: None,
+            },
+        ))
+        .unwrap()
+}
+
+// A repository's configuration that holds a credential is a secret path to the
+// file tools, judged from what it holds: `inspect.file` asks its read for the
+// root's `.git/config`, a nested repository's, a submodule's under
+// `.git/modules` and a bare repository's, for a password in a remote's URL and
+// for an `extraheader` naming `Authorization`, and reads it once answered; a
+// clean one, and a `config` that is no repository's, read as before.
+#[test]
+fn inspect_file_of_a_repository_configuration_holding_a_credential_asks() {
+    let lab = Lab::new();
+    lab.write(".git/config", CREDENTIAL_CONFIG);
+    lab.write(
+        "sub/.git/config",
+        "[http]\n\textraheader = AUTHORIZATION: bearer s3cr3t-token\n",
+    );
+    repository(&lab, ".git/modules/lib");
+    lab.write(".git/modules/lib/config", CREDENTIAL_CONFIG);
+    repository(&lab, "vendor/repo.git");
+    lab.write("vendor/repo.git/config", CREDENTIAL_CONFIG);
+    lab.write("clean/.git/config", CLEAN_CONFIG);
+    lab.write("notes/config", CREDENTIAL_CONFIG);
+    // One the host cannot read is judged to hold one, failing closed.
+    lab.write("locked/.git/config", CLEAN_CONFIG);
+    std::fs::set_permissions(
+        lab.workspace.join("locked/.git/config"),
+        std::os::unix::fs::PermissionsExt::from_mode(0o000),
+    )
+    .unwrap();
+    for path in [
+        ".git/config",
+        "sub/.git/config",
+        ".git/modules/lib/config",
+        "vendor/repo.git/config",
+        "locked/.git/config",
+    ] {
+        let refused = lab.read(path).unwrap_err();
+        assert_eq!(asked(&refused).as_deref(), Some(path), "{refused:?}");
+    }
+    assert!(
+        lab.read("clean/.git/config")
+            .unwrap()
+            .contains("example.com")
+    );
+    assert!(lab.read("notes/config").unwrap().contains("s3cr3t-pw"));
+    lab.approve_secret_read(".git/config");
+    assert!(lab.read(".git/config").unwrap().contains("s3cr3t-pw"));
+    assert!(asked(&lab.read(".git/modules/lib/config").unwrap_err()).is_some());
+}
+
+// A clean configuration authorized for reading, given a credential before the
+// read, is not handed back: the effect judges again from the bytes it read.
+#[test]
+fn a_configuration_given_a_credential_after_its_read_was_authorized_reads_nothing() {
+    let lab = Lab::new();
+    lab.write(".git/config", CLEAN_CONFIG);
+    let fs = lab.filesystem();
+    let authorization = fs
+        .authorize_read_file(&lab.context(), ".git/config")
+        .unwrap();
+    std::fs::write(lab.workspace.join(".git/config"), CREDENTIAL_CONFIG).unwrap();
+    let refused = runtime()
+        .block_on(fs.read_authorized(
+            authorization,
+            &ReadRequest {
+                path: ".git/config".into(),
+                first_line: None,
+                last_line: None,
+            },
+        ))
+        .unwrap_err();
+    assert!(
+        matches!(refused, CapabilityError::NotAuthorized { ref capability } if capability.to_string() == "workspace.secret_path_read"),
+        "{refused:?}"
+    );
+}
+
+// `inspect.search` leaves a repository's configuration holding a credential out
+// and counts it, searches a clean one, and searches it once its read is held
+// standing.
+#[test]
+fn inspect_search_leaves_a_repository_configuration_holding_a_credential_out() {
+    let lab = Lab::new();
+    std::fs::remove_file(lab.workspace.join(".env")).unwrap();
+    lab.write(".git/config", CREDENTIAL_CONFIG);
+    repository(&lab, "vendor/repo.git");
+    lab.write("vendor/repo.git/config", CREDENTIAL_CONFIG);
+    lab.write("clean/.git/config", CLEAN_CONFIG);
+    // A link to one is judged at the configuration it reaches.
+    std::os::unix::fs::symlink(".git/config", lab.workspace.join("remote")).unwrap();
+    let results = search_for(&lab, "example.com", None);
+    let paths: Vec<&str> = results.hits.iter().map(|h| h.path.as_str()).collect();
+    assert_eq!(paths, ["clean/.git/config"]);
+    assert_eq!(results.secret_paths_left_out, 3);
+    lab.approve_secret_read(".git/config");
+    let results = search_for(&lab, "s3cr3t", None);
+    let paths: Vec<&str> = results.hits.iter().map(|h| h.path.as_str()).collect();
+    assert_eq!(paths, [".git/config", "remote"]);
+    assert_eq!(results.secret_paths_left_out, 1);
+}
+
+// A file `inspect.search` reaches under a linked directory is judged by where
+// it is as well as by the link's name, so a secret a directory names,
+// `**/.kube/config`, is left out and counted whether the link is met before its
+// target or the search starts at the link's side, and is searched once its read
+// is held standing.
+#[test]
+fn inspect_search_judges_a_file_under_a_linked_directory_by_where_it_is() {
+    let lab = Lab::new();
+    lab.write("zzz/.kube/config", "token: KUBESECRET\n");
+    std::fs::create_dir_all(lab.workspace.join("aaa")).unwrap();
+    std::os::unix::fs::symlink("../zzz/.kube", lab.workspace.join("aaa/lnk")).unwrap();
+    for (root, left_out) in [(None, 2), (Some("aaa"), 1)] {
+        let results = search_for(&lab, "KUBESECRET", root);
+        assert!(results.hits.is_empty(), "{root:?}: {:?}", results.hits);
+        // The kubeconfig, and `.env` from the start.
+        assert_eq!(results.secret_paths_left_out, left_out, "{root:?}");
+    }
+    lab.approve_secret_read("zzz/.kube/config");
+    let results = search_for(&lab, "KUBESECRET", Some("aaa"));
+    let paths: Vec<&str> = results.hits.iter().map(|h| h.path.as_str()).collect();
+    assert_eq!(paths, ["aaa/lnk/config"]);
+    assert_eq!(results.secret_paths_left_out, 0);
+}
+
 // A patch of an existing secret path asks its read, since a patch reads what it
 // changes and stores its diff; deleting one does too; creating one does not.
 #[test]
@@ -805,6 +965,52 @@ fn git_remote_in_the_sandbox_names_the_remote_without_its_password() {
             .contains("s3cr3t-password"),
         "the host's own file is unchanged"
     );
+}
+
+// The same credential in a submodule's repository under `.git/modules`, where
+// git writes a superproject's when the submodule's URL is relative, and in a
+// bare repository's configuration, is read in the sandbox without it under
+// either mount, `git remote -v` naming the remote and its user alone.
+#[test]
+fn a_submodules_and_a_bare_repositorys_configuration_are_read_in_the_sandbox_without_their_credential()
+ {
+    let lab = Lab::new();
+    let git = |args: &[&str]| {
+        let status = std::process::Command::new("git")
+            .args(args)
+            .current_dir(&lab.workspace)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_SYSTEM", "/dev/null")
+            .output()
+            .unwrap();
+        assert!(status.status.success(), "{status:?}");
+    };
+    let url = "https://alice:s3cr3t-password@example.com/team/lib.git";
+    git(&["init", "-q"]);
+    for repository in [".git/modules/lib", "vendor/repo.git"] {
+        git(&["init", "-q", "--bare", repository]);
+        git(&["-C", repository, "remote", "add", "origin", url]);
+    }
+    for grants in [FULL, READ_ONLY] {
+        let outcome = lab
+            .exec(
+                grants,
+                &[],
+                "cat .git/modules/lib/config vendor/repo.git/config; \
+                 git -c safe.directory='*' -C vendor/repo.git remote -v",
+            )
+            .unwrap();
+        assert!(outcome.succeeded(), "{}", outcome.summary);
+        let printed = stdout(&outcome);
+        assert!(!printed.contains("s3cr3t"), "{printed}");
+        assert_eq!(
+            printed
+                .matches("https://alice@example.com/team/lib.git")
+                .count(),
+            4,
+            "{printed}"
+        );
+    }
 }
 
 // A long-running process's masks' files, in a directory of its own, are held

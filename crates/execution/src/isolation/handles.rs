@@ -840,6 +840,25 @@ impl Resolved<'_> {
         }
     }
 
+    /// Whether the path names a regular file that is a repository's
+    /// configuration ([`repository_configuration`]), judged from the
+    /// directory the resolution reached and what its walk found in it.
+    pub(crate) fn repository_configuration(&self) -> bool {
+        let Some(leaf) = self.leaf_name() else {
+            return false;
+        };
+        self.regular_file().is_some()
+            && leaf
+                .to_str()
+                .is_some_and(|name| name.eq_ignore_ascii_case("config"))
+            && (self
+                .names
+                .last()
+                .and_then(|name| name.to_str())
+                .is_some_and(oath_core::workspace::is_git_name)
+                || holds_repository(self.repository.last().copied().unwrap_or(0)))
+    }
+
     /// The first directory, relative to the root (`.` for the root itself),
     /// that writing the path would leave a directory git takes as a
     /// repository while changing something within it, judged from what this
@@ -1054,6 +1073,31 @@ impl Resolved<'_> {
         }
         rustix::fs::unlinkat(&self.last, leaf, AtFlags::empty()).map_err(Unresolved::from)
     }
+}
+
+/// Whether a directory in which `found` of git's repository names stand,
+/// a bit each in [`REPOSITORY_NAMES`]' order, is one git takes as a
+/// repository: a `HEAD`, with `objects` and `refs`, or with a `commondir`.
+const fn holds_repository(found: u8) -> bool {
+    found & 1 != 0 && ((found & 0b10 != 0 && found & 0b100 != 0) || found & 0b1000 != 0)
+}
+
+/// Whether the file `name`, in the directory `dir` whose own name is
+/// `directory`, is a repository's configuration: a `config`, in any ASCII
+/// case, in a `.git` or in a directory git takes as a repository, a bare
+/// one or a submodule's under `.git/modules` among them. One that holds a
+/// credential is a secret path, judged from what it holds.
+pub(crate) fn repository_configuration(
+    name: &OsStr,
+    directory: Option<&OsStr>,
+    dir: &OwnedFd,
+) -> bool {
+    name.to_str()
+        .is_some_and(|name| name.eq_ignore_ascii_case("config"))
+        && (directory
+            .and_then(OsStr::to_str)
+            .is_some_and(oath_core::workspace::is_git_name)
+            || holds_repository(repository_names(dir)))
 }
 
 /// Which of git's repository names stand in `dir`, a bit each in

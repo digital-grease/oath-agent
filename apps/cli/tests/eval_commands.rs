@@ -4,10 +4,10 @@
 //! and scored from the evaluation store.
 
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::Output;
 
 fn oath(data: &Path, arguments: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_oath"))
+    crate::scratch::oath_command()
         .arg("--data-dir")
         .arg(data)
         .args(arguments)
@@ -337,7 +337,7 @@ fn an_ablation_runs_in_pairs_and_waits_for_its_held_out_set() {
 
 /// `oath` reading its configuration from `config`.
 fn oath_configured(data: &Path, config: &Path, arguments: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_oath"))
+    crate::scratch::oath_command()
         .arg("--data-dir")
         .arg(data)
         .args(arguments)

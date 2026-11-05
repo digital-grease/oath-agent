@@ -88,8 +88,20 @@ pub fn target_of(arguments: &serde_json::Value) -> Option<String> {
             .join(" ")
     } else if let Some(path) = ["path", "to"].into_iter().find_map(text) {
         // A path is shortened from its middle, its file's name whole, as a
-        // refusal's is.
-        return Some(oath_core::text::shorten_path(path, TARGET_CHARS));
+        // refusal's is. A name the model chose is no filesystem's, bounded by
+        // nothing, and may have no `/` at all, so what is left past the bound
+        // is cut from its start, keeping its end: the target is never longer
+        // than the bound, whatever the arguments held.
+        let shortened = oath_core::text::shorten_path(path, TARGET_CHARS);
+        let length = shortened.chars().count();
+        if length <= TARGET_CHARS {
+            return Some(shortened);
+        }
+        let kept: String = shortened
+            .chars()
+            .skip(length - (TARGET_CHARS - 1))
+            .collect();
+        return Some(format!("…{kept}"));
     } else {
         ["agent_id", "process_id", "changeset_id"]
             .into_iter()
@@ -298,6 +310,24 @@ mod tests {
         assert!(cut.ends_with("/notes.txt") && cut.contains('…'), "{cut}");
         assert!(cut.chars().count() <= TARGET_CHARS, "{cut}");
         assert_eq!(described("exec", Some("ls")), "exec (ls)");
+    }
+
+    // A path the model chose is bounded by nothing, so a target is never longer
+    // than its bound, whether the path has no `/` or a last component longer
+    // than the bound, its end kept: the reason recovery records for the call
+    // holds it, and a reason past the event's bounds would stop the host from
+    // starting again.
+    #[test]
+    fn a_calls_target_is_bounded_whatever_path_the_model_named() {
+        let bare = "A".repeat(70_000);
+        let named = format!("src/{}.rs", "B".repeat(70_000));
+        for (key, path) in [("path", &bare), ("to", &named)] {
+            let target = target_of(&serde_json::json!({ key: path })).unwrap();
+            assert!(target.chars().count() <= TARGET_CHARS, "{key}");
+            assert!(target.starts_with('…'), "{target}");
+        }
+        let target = target_of(&serde_json::json!({ "path": named })).unwrap();
+        assert!(target.ends_with("BBB.rs"), "{target}");
         assert_eq!(described("memory.note", None), "memory.note");
     }
 }

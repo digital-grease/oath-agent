@@ -247,6 +247,7 @@ impl Lab {
                 script: json!({ "turns": turns }).to_string(),
             },
         )
+        .with_disk_floor(oath_runtime::disk::DiskFloor::ample_for_tests())
         .granting(vec!["integration.catalog.read"])
         .unwrap()
         .with_extension_directories(self.directories())
@@ -279,6 +280,7 @@ impl Lab {
                 script: json!({ "turns": turns }).to_string(),
             },
         )
+        .with_disk_floor(oath_runtime::disk::DiskFloor::ample_for_tests())
         .granting(
             oath_runtime::tool_capabilities()
                 .into_iter()

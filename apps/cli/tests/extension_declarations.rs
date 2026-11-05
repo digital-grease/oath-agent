@@ -5,7 +5,7 @@
 //! binding's among them, and never a credential. (`oath extension install`
 //! prints a skill's the same way, through the same printer.)
 
-use std::process::{Command, Output};
+use std::process::Output;
 
 fn ok(output: &Output) -> String {
     assert!(
@@ -39,7 +39,7 @@ fn a_servers_declaration_is_listed_with_the_destinations_it_resolves_to() {
          OTHER = \"absent\"\n",
     )
     .unwrap();
-    let listed = ok(&Command::new(env!("CARGO_BIN_EXE_oath"))
+    let listed = ok(&crate::scratch::oath_command()
         .current_dir(dir.path().join("workspace"))
         .arg("--data-dir")
         .arg(dir.path().join("data"))
@@ -80,7 +80,7 @@ fn a_listing_names_what_a_file_holds_that_no_person_can_see() {
         "schema_version = 1\ntransport = \"stdio\"\ncommand = [\"/usr/bin/true\"]\n",
     )
     .unwrap();
-    let listed = ok(&Command::new(env!("CARGO_BIN_EXE_oath"))
+    let listed = ok(&crate::scratch::oath_command()
         .current_dir(dir.path().join("workspace"))
         .arg("--data-dir")
         .arg(dir.path().join("data"))

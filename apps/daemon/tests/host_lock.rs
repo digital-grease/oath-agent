@@ -24,7 +24,8 @@ async fn a_second_host_over_one_data_directory_is_refused_until_the_first_stops(
                 ModelSource::Scripted {
                     script: "{\"turns\":[]}".into(),
                 },
-            ),
+            )
+            .with_disk_floor(oath_runtime::disk::DiskFloor::ample_for_tests()),
         )
     };
     match Daemon::open(&config()) {

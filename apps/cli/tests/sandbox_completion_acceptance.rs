@@ -28,7 +28,7 @@
 use std::collections::BTreeSet;
 use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
+use std::process::{Output, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -78,7 +78,7 @@ impl Lab {
     }
 
     fn oath(&self, arguments: &[&str]) -> Output {
-        Command::new(env!("CARGO_BIN_EXE_oath"))
+        crate::scratch::oath_command()
             .arg("--data-dir")
             .arg(self.path("data"))
             .env("XDG_CONFIG_HOME", self.path("config"))

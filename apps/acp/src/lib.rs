@@ -28,6 +28,14 @@
 //!   calls start, fail or are cancelled.
 //! - A message the provider cut off at its output limit is followed, in the
 //!   same message, by a note saying so.
+//! - A held-back instruction file is put to the editor as the host read it
+//!   (`instructions.show`): the characters no person can see in it named in
+//!   the request's title and before its words, its content revealed and its
+//!   difference from the version last accepted, each fenced; accepting it
+//!   accepts that content's digest, which the host refuses for a file
+//!   changed since, and the answer names its hidden characters again. A
+//!   file whose content cannot be shown is not offered for acceptance there
+//!   (and its sweep).
 //!
 //! A question's permission request is unchanged by the arguments joins to it:
 //! it names the tool call whose `rawInput` is the call's recorded arguments,

@@ -76,8 +76,9 @@
 //!
 //! * [`context`]: the person's earlier words a checkpoint covers, one P2
 //!   fragment at the transcript's standing, newest first and each whole
-//!   within a budget, the rest as excerpts with their identities, and a
-//!   cheaper rendering for a route too small for them.
+//!   within a budget, the newest few of the rest as excerpts with their
+//!   identities and the others counted, so the fragment is bounded however
+//!   long the session, and a cheaper rendering for a route too small for them.
 //!
 //! # What is deliberately absent
 //!

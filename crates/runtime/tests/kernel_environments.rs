@@ -112,6 +112,7 @@ impl Lab {
                 script: serde_json::json!({ "turns": turns }).to_string(),
             },
         )
+        .with_disk_floor(oath_runtime::disk::DiskFloor::ample_for_tests())
         .granting(tool_capabilities())
         .unwrap()
         .with_python(&self.data);
@@ -1089,7 +1090,7 @@ fn a_runtime_linked_to_uvs_cache_is_made_again_before_a_kernel_starts_on_it() {
             script: serde_json::json!({ "turns": [python("1", "import linked\nlinked.LINKED + 1"), text("done")] })
                 .to_string(),
         },
-    )
+    ).with_disk_floor(oath_runtime::disk::DiskFloor::ample_for_tests())
     .granting(tool_capabilities())
     .unwrap()
     .with_python(&data);

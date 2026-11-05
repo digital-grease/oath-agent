@@ -49,14 +49,52 @@ impl Default for DiskFloor {
     }
 }
 
+/// Free space read as more than any floor, whatever the disk holds: the
+/// stand-in a test host whose disk is not under test is given, so whether
+/// its turns run does not depend on how full the machine's temporary
+/// filesystem is. Never a host's: a host reads `statvfs` ([`Statvfs`]).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct AmpleForTests;
+
+impl FreeSpace for AmpleForTests {
+    fn available(&self, _dir: &Path) -> std::io::Result<u64> {
+        Ok(u64::MAX)
+    }
+}
+
+/// The variable that, in a build with the `test-disk-floor` feature alone,
+/// gives a host built from [`crate::RuntimeConfig::new`] the
+/// [`DiskFloor::ample_for_tests`] floor: how a test that runs the installed
+/// executable keeps its turns from depending on the machine's free space.
+/// A build without the feature, every build that serves a person, never
+/// reads it.
+pub const AMPLE_FOR_TESTS_VARIABLE: &str = "OATH_TEST_DISK_AMPLE";
+
 impl DiskFloor {
     /// The host's: [`oath_store::paths::DISK_FLOOR_BYTES`], read by
-    /// `statvfs`.
+    /// `statvfs`. In a build with the `test-disk-floor` feature, a process
+    /// whose environment names [`AMPLE_FOR_TESTS_VARIABLE`] is given
+    /// [`Self::ample_for_tests`] instead.
     #[must_use]
     pub fn host() -> Self {
+        #[cfg(feature = "test-disk-floor")]
+        if std::env::var_os(AMPLE_FOR_TESTS_VARIABLE).is_some() {
+            return Self::ample_for_tests();
+        }
         Self {
             bytes: oath_store::paths::DISK_FLOOR_BYTES,
             free: Arc::new(Statvfs),
+        }
+    }
+
+    /// The host's floor over [`AmpleForTests`]: what a test host whose disk
+    /// is not under test is given. The floor itself is tested with stand-ins
+    /// that report a given free space.
+    #[must_use]
+    pub fn ample_for_tests() -> Self {
+        Self {
+            bytes: oath_store::paths::DISK_FLOOR_BYTES,
+            free: Arc::new(AmpleForTests),
         }
     }
 

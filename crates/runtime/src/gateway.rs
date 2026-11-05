@@ -296,6 +296,26 @@ struct Local {
     own: Vec<GrantId>,
     /// Its place among the session's local servers, given up with it.
     _seat: Seat,
+    /// A project's server's program as it was digested before its launch,
+    /// each file's copy bound over its place, kept while it runs; empty for any
+    /// other server.
+    _program: oath_execution::isolation::program::KeptProgram,
+}
+
+/// What a local server is started with, each path canonical
+/// ([`McpGateway::local_paths`]).
+struct LocalPaths {
+    /// Its program.
+    program: String,
+    /// Its `directory`, mounted at its own path.
+    directory: Option<PathBuf>,
+    /// A project's server's program as it was digested, and each copy's
+    /// place inside the sandbox: within its `directory`, at the file's own
+    /// path; and through the workspace, for a file an argument names there,
+    /// at `/workspace/<path>`, bound only where the workspace is shown.
+    kept: oath_execution::isolation::program::KeptProgram,
+    within_directory: Vec<(String, PathBuf)>,
+    through_workspace: Vec<(String, PathBuf)>,
 }
 
 /// A session's connection to one integration.
@@ -789,7 +809,13 @@ impl McpGateway {
                 })?
             }
         };
-        let (program, directory) = self.local_paths(extension, config)?;
+        let LocalPaths {
+            program,
+            directory,
+            kept,
+            within_directory,
+            through_workspace,
+        } = self.local_paths(extension, config)?;
         let plan = self.plan(context, extension.id, config)?;
         let grants = self.mint(context, extension.id, &plan)?;
         // The server's process belongs to the session's root agent and task,
@@ -812,12 +838,30 @@ impl McpGateway {
         let directory_text = directory.as_ref().map(|d| d.to_string_lossy().into_owned());
         // Mounted at its own path, so the server's argv needs no rewriting;
         // under `/usr` it is already shown.
-        let extensions = directory_text
+        let mut extensions: Vec<ExtensionMount> = directory_text
             .iter()
             .zip(directory.iter())
             .filter(|(text, _)| !text.starts_with("/usr/"))
             .map(|(text, dir)| ExtensionMount::package(text.clone(), dir.clone()))
             .collect();
+        // Each file of a project's server's program as it was digested,
+        // read-only over its place, after its directory so each lies over
+        // what it covers: the server runs what was checked, never what a
+        // process with the folder writable put there. Through the workspace
+        // only where the sandbox shows it, laid beneath its masks, so a secret
+        // path stays masked whatever names it.
+        extensions.extend(
+            within_directory
+                .into_iter()
+                .map(|(target, copy)| ExtensionMount::package(target, copy)),
+        );
+        if plan.access != WorkspaceAccess::Hidden {
+            extensions.extend(
+                through_workspace
+                    .into_iter()
+                    .map(|(target, copy)| ExtensionMount::package(target, copy)),
+            );
+        }
         let workspace_root = launcher.roots.path(context.workspace_id).ok_or_else(|| {
             CapabilityError::ProcessFailed {
                 detail: "the session's workspace is not open on this host".to_owned(),
@@ -900,6 +944,7 @@ impl McpGateway {
                     granted,
                     own,
                     _seat: seat,
+                    _program: kept,
                 }),
                 generation,
             }),
@@ -941,7 +986,8 @@ impl McpGateway {
         &self,
         extension: &Extension,
         config: &IntegrationConfig,
-    ) -> Result<(String, Option<PathBuf>), CapabilityError> {
+    ) -> Result<LocalPaths, CapabilityError> {
+        let mut verified = None;
         if extension.source == ExtensionSource::Project {
             let root = extension
                 .workspace_id
@@ -969,7 +1015,10 @@ impl McpGateway {
                 extension.enabled_digest.as_ref(),
             );
             let why = match checked {
-                Ok(Ok(())) => None,
+                Ok(Ok(kept)) => {
+                    verified = Some((std::path::PathBuf::from(&root), kept));
+                    None
+                }
                 Ok(Err(changed)) => Some(changed.to_string()),
                 Err(refusal) => Some(format!(
                     "its program can no longer be pinned ({refusal}), so it is disabled"
@@ -1018,7 +1067,34 @@ impl McpGateway {
                  /usr, so its sandbox would not show it",
             ));
         }
-        Ok((program.to_string_lossy().into_owned(), directory))
+        let mut paths = LocalPaths {
+            program: program.to_string_lossy().into_owned(),
+            directory,
+            kept: oath_execution::isolation::program::KeptProgram::default(),
+            within_directory: Vec::new(),
+            through_workspace: Vec::new(),
+        };
+        if let Some((root, kept)) = verified {
+            let root = std::fs::canonicalize(&root)
+                .map_err(|_| unsupported("the integration's project is not known"))?;
+            let through = oath_extensions::discovery::workspace_arguments(config);
+            for (path, copy) in kept.files() {
+                let at = root.join(path);
+                if paths.directory.as_ref().is_some_and(|d| at.starts_with(d)) {
+                    paths
+                        .within_directory
+                        .push((at.to_string_lossy().into_owned(), copy.to_path_buf()));
+                }
+                if through.iter().any(|named| named == path) {
+                    paths.through_workspace.push((
+                        format!("{}/{path}", oath_execution::sandbox::WORKSPACE_TARGET),
+                        copy.to_path_buf(),
+                    ));
+                }
+            }
+            paths.kept = kept;
+        }
+        Ok(paths)
     }
 
     /// The view a local server is to have, and what holds each capability

@@ -204,6 +204,7 @@ impl Lab {
 
     fn runtime(&self) -> InProcessSessionRuntime {
         let config = RuntimeConfig::new(self.dir.path().join("workspace"), ModelSource::Configured)
+            .with_disk_floor(oath_runtime::disk::DiskFloor::ample_for_tests())
             .granting(tool_capabilities())
             .unwrap()
             .with_extension_directories(ExtensionDirectories {

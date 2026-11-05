@@ -1,4 +1,5 @@
-//! Characters a person cannot see, and paths shortened for display.
+//! Characters a person cannot see, paths shortened for display, and the
+//! difference a person reviews between two versions of a text.
 //!
 //! One table, [`INVISIBLE`], names every character outside Unicode's `Cc`
 //! that a person cannot see or that reorders what they see: the
@@ -252,6 +253,106 @@ pub fn shorten_path(path: &str, max_chars: usize) -> String {
     }
 }
 
+/// Code points as the host names them (`U+202E`), named as a person reads
+/// them: at most [`NAMED_CODE_POINTS`], then how many more.
+#[must_use]
+pub fn named_code_points(points: &[String]) -> String {
+    let mut named: Vec<String> = points.iter().take(NAMED_CODE_POINTS).cloned().collect();
+    if points.len() > NAMED_CODE_POINTS {
+        named.push(format!("{} more", points.len() - NAMED_CODE_POINTS));
+    }
+    named.join(", ")
+}
+
+/// The most line pairs [`line_diff`] compares; past it the whole of each
+/// side is shown removed and added. **Provisional**: an instruction file is
+/// shown whole up to 32 KiB, and a comparison of every line with every other
+/// costs their product, so a bound keeps a file of many short lines from making
+/// a review slow; four million pairs is two thousand lines a side, far more
+/// than an instruction file holds.
+pub const MAX_DIFF_PAIRS: usize = 4_000_000;
+
+/// One line of a difference: kept, removed or added.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LineChange<'a> {
+    /// In both.
+    Kept(&'a str),
+    /// Only in the earlier version.
+    Removed(&'a str),
+    /// Only in the later version.
+    Added(&'a str),
+}
+
+/// The lines that differ between `before` and `after`, a longest common
+/// subsequence of their lines kept, in order: the difference every client
+/// shows a person before they accept an instruction file. Past
+/// [`MAX_DIFF_PAIRS`], every line of `before` removed and every line of `after`
+/// added: whole, never a difference that hides a line.
+#[must_use]
+pub fn line_diff<'a>(before: &'a str, after: &'a str) -> Vec<LineChange<'a>> {
+    let old: Vec<&str> = before.lines().collect();
+    let new: Vec<&str> = after.lines().collect();
+    if old.len().saturating_mul(new.len()) > MAX_DIFF_PAIRS {
+        return old
+            .iter()
+            .map(|l| LineChange::Removed(l))
+            .chain(new.iter().map(|l| LineChange::Added(l)))
+            .collect();
+    }
+    // lengths[i][j]: the common subsequence of old[i..] and new[j..].
+    let width = new.len() + 1;
+    let mut lengths = vec![0u32; (old.len() + 1) * width];
+    for i in (0..old.len()).rev() {
+        for j in (0..new.len()).rev() {
+            lengths[i * width + j] = if old[i] == new[j] {
+                lengths[(i + 1) * width + j + 1] + 1
+            } else {
+                lengths[(i + 1) * width + j].max(lengths[i * width + j + 1])
+            };
+        }
+    }
+    let (mut i, mut j) = (0, 0);
+    let mut out = Vec::new();
+    while i < old.len() && j < new.len() {
+        if old[i] == new[j] {
+            out.push(LineChange::Kept(old[i]));
+            i += 1;
+            j += 1;
+        } else if lengths[(i + 1) * width + j] >= lengths[i * width + j + 1] {
+            out.push(LineChange::Removed(old[i]));
+            i += 1;
+        } else {
+            out.push(LineChange::Added(new[j]));
+            j += 1;
+        }
+    }
+    out.extend(old[i..].iter().map(|l| LineChange::Removed(l)));
+    out.extend(new[j..].iter().map(|l| LineChange::Added(l)));
+    out
+}
+
+/// The difference between `before` and `after` as a person reads it, each
+/// side revealed first ([`reveal_keeping_lines`]): one line per line
+/// removed, `- ` and the line, or added, `+ `, in order, or one saying no
+/// line differs. A client puts each behind its own gutter.
+#[must_use]
+pub fn difference_lines(before: &str, after: &str) -> Vec<String> {
+    let before = reveal_keeping_lines(before);
+    let after = reveal_keeping_lines(after);
+    let changes = line_diff(&before, &after);
+    if changes.iter().all(|c| matches!(c, LineChange::Kept(_))) {
+        return vec!["(no line differs)".to_owned()];
+    }
+    changes
+        .into_iter()
+        .filter_map(|change| match change {
+            LineChange::Kept(_) => None,
+            LineChange::Removed(line) => Some(format!("- {line}")),
+            LineChange::Added(line) => Some(format!("+ {line}")),
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -372,5 +473,74 @@ mod tests {
         );
         // A name with no directory is the name.
         assert_eq!(shorten_path(&"x".repeat(90), 10), "x".repeat(90));
+    }
+
+    // The difference keeps what both share and names each line removed and
+    // added, in order.
+    #[test]
+    fn a_difference_names_each_line_removed_and_added_in_order() {
+        let before = "# Rules\nbe brief\nrun the tests\n";
+        let after = "# Rules\nrun the tests\nnever push\n";
+        assert_eq!(
+            line_diff(before, after),
+            [
+                LineChange::Kept("# Rules"),
+                LineChange::Removed("be brief"),
+                LineChange::Kept("run the tests"),
+                LineChange::Added("never push"),
+            ]
+        );
+        assert!(
+            line_diff("same\n", "same\n")
+                .iter()
+                .all(|c| matches!(c, LineChange::Kept(_)))
+        );
+        assert_eq!(
+            difference_lines(before, after),
+            ["- be brief", "+ never push"]
+        );
+        assert_eq!(difference_lines("same\n", "same\n"), ["(no line differs)"]);
+        // Each side revealed: a line holding a hidden character reads as
+        // changed, its escape shown.
+        assert_eq!(
+            difference_lines("a\n", "a\u{E0041}\n"),
+            ["- a", "+ a\\u{E0041}"]
+        );
+    }
+
+    // Provisional: past its bound the difference is whole, every line removed
+    // and added, never one that hides a line.
+    #[test]
+    fn a_difference_past_its_bound_is_shown_whole() {
+        // Two thousand and one lines a side, one of them changed: within
+        // the bound only the one would differ.
+        let before: String = (0..2_001).map(|n| format!("line {n}\n")).collect();
+        let after = before.replace("line 7\n", "line seven\n");
+        let changes = line_diff(&before, &after);
+        assert_eq!(changes.len(), 4_002);
+        assert!(changes.iter().all(|c| !matches!(c, LineChange::Kept(_))));
+        assert!(matches!(changes[0], LineChange::Removed("line 0")));
+        assert!(matches!(changes[2_001], LineChange::Added("line 0")));
+        let near: String = (0..100).map(|n| format!("line {n}\n")).collect();
+        let edited = near.replace("line 7\n", "line seven\n");
+        let changed = line_diff(&near, &edited);
+        assert_eq!(
+            changed
+                .iter()
+                .filter(|c| !matches!(c, LineChange::Kept(_)))
+                .count(),
+            2
+        );
+    }
+
+    // Code points the host names are named at most eight, then counted.
+    #[test]
+    fn named_code_points_are_bounded_and_counted() {
+        let points: Vec<String> = (0..10).map(|n| format!("U+E00{n:02X}")).collect();
+        let named = named_code_points(&points);
+        assert!(named.starts_with("U+E0000, U+E0001"), "{named}");
+        assert!(named.ends_with("U+E0007, 2 more"), "{named}");
+        assert!(!named.contains("U+E0008"), "{named}");
+        assert_eq!(named_code_points(&points[..1]), "U+E0000");
     }
 }

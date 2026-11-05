@@ -10,7 +10,7 @@
 
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Output, Stdio};
+use std::process::{Child, Output, Stdio};
 
 /// A daemon running in its own process, with a socket and a data directory.
 struct Running {
@@ -39,7 +39,7 @@ impl Running {
         std::fs::create_dir_all(dir.path().join("ws")).unwrap();
         std::fs::write(dir.path().join("m.json"), SCRIPT).unwrap();
 
-        let mut command = Command::new(env!("CARGO_BIN_EXE_oath"));
+        let mut command = crate::scratch::oath_command();
         command.env("XDG_RUNTIME_DIR", dir.path());
         command.arg("--data-dir").arg(dir.path().join("data"));
         if !by_default {
@@ -102,7 +102,7 @@ impl Drop for Running {
 }
 
 fn run(data: &Path, socket: Option<&Path>, arguments: &[&str]) -> Output {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_oath"));
+    let mut command = crate::scratch::oath_command();
     command.arg("--data-dir").arg(data);
     if let Some(socket) = socket {
         command.arg("--socket").arg(socket);
@@ -192,7 +192,7 @@ fn an_embedded_write_is_refused_while_a_daemon_is_serving() {
     // Two hosts writing one session is two supervisors for one agent, and the
     // daemon's clients would be told about only half of it.
     let running = Running::start_on_the_default_socket();
-    let refused = Command::new(env!("CARGO_BIN_EXE_oath"))
+    let refused = crate::scratch::oath_command()
         .env("XDG_RUNTIME_DIR", running.dir.path())
         .arg("--data-dir")
         .arg(running.data())
@@ -212,7 +212,7 @@ fn an_embedded_write_is_refused_while_a_daemon_is_serving() {
 
     // The same command through the daemon is fine, which is what the refusal
     // tells the person to do.
-    let through = Command::new(env!("CARGO_BIN_EXE_oath"))
+    let through = crate::scratch::oath_command()
         .env("XDG_RUNTIME_DIR", running.dir.path())
         .arg("--data-dir")
         .arg(running.data())
@@ -296,7 +296,7 @@ fn from_start_replays_history_rather_than_starting_at_the_snapshot() {
 /// test cannot control. This waits for the thing itself, with a deadline that
 /// only bounds a hang.
 fn attach(running: &Running, arguments: &[&str], until: &str) -> String {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_oath"));
+    let mut command = crate::scratch::oath_command();
     command.arg("--data-dir").arg(running.data());
     command.arg("--socket").arg(running.socket());
     let mut child = command

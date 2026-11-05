@@ -297,6 +297,7 @@ impl Lab {
                 script: json!({ "turns": turns }).to_string(),
             },
         )
+        .with_disk_floor(oath_runtime::disk::DiskFloor::ample_for_tests())
         .granting(tool_capabilities())
         .unwrap()
         .with_state_dir(self.dir.path().join("state"))
@@ -330,6 +331,7 @@ impl Lab {
                 script: json!({ "turns": turns }).to_string(),
             },
         )
+        .with_disk_floor(oath_runtime::disk::DiskFloor::ample_for_tests())
         .granting(tool_capabilities())
         .unwrap()
         .with_state_dir(self.dir.path().join("state"))
@@ -360,6 +362,7 @@ impl Lab {
     /// [`crate::live_chat`] serves it.
     fn runtime_live(&self) -> InProcessSessionRuntime {
         let config = RuntimeConfig::new(self.dir.path().join("workspace"), ModelSource::Configured)
+            .with_disk_floor(oath_runtime::disk::DiskFloor::ample_for_tests())
             .granting(tool_capabilities())
             .unwrap()
             .with_state_dir(self.dir.path().join("state"))

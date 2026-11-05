@@ -511,15 +511,40 @@ impl ExtensionMount {
 /// `spec` with `extensions` laid over it, each read-only, after everything
 /// else so that each lies over what it covers. The spec names each by its
 /// target and source only; where it is on the host is a binding.
+///
+/// One within the workspace, a project's server's program file as it was
+/// digested, bound over its place there, is laid after the workspace and its
+/// protected paths and beneath every mask, so a secret path, a socket or a FIFO
+/// stays masked whatever an extension's file says.
 #[must_use]
 pub fn with_extensions(mut spec: SandboxSpec, extensions: &[ExtensionMount]) -> SandboxSpec {
+    let workspace = format!("{WORKSPACE_TARGET}/");
+    let mut beneath = spec
+        .mounts
+        .iter()
+        .rposition(|m| {
+            matches!(
+                m.source,
+                MountSource::Workspace
+                    | MountSource::GitMetadata
+                    | MountSource::PolicyConfiguration
+                    | MountSource::ProtectedPath
+            )
+        })
+        .map_or(spec.mounts.len(), |at| at + 1);
     for mount in extensions {
-        spec.mounts.push(SandboxMount {
+        let laid = SandboxMount {
             target: mount.target.clone(),
             source: mount.source,
             host_path: None,
             access: MountAccess::ReadOnly,
-        });
+        };
+        if mount.target.starts_with(&workspace) {
+            spec.mounts.insert(beneath, laid);
+            beneath += 1;
+        } else {
+            spec.mounts.push(laid);
+        }
     }
     spec
 }
@@ -1438,6 +1463,67 @@ mod tests {
                 assert_eq!(mount.access, MountAccess::ReadOnly);
             }
         }
+    }
+
+    // (S12): a project's server's program file bound through the workspace lies
+    // over the workspace and beneath every mask, so a mask over the same place
+    // still covers it; any other extension mount still lies over the rest.
+    #[test]
+    fn an_extension_file_within_the_workspace_lies_beneath_its_masks() {
+        let root = tempfile::tempdir().unwrap();
+        let fifo = std::ffi::CString::new(
+            root.path()
+                .join("pipe")
+                .as_os_str()
+                .as_encoded_bytes()
+                .to_vec(),
+        )
+        .unwrap();
+        rustix::fs::mkfifoat(
+            rustix::fs::CWD,
+            fifo.as_c_str(),
+            rustix::fs::Mode::from_raw_mode(0o600),
+        )
+        .unwrap();
+        let context = crate::capability::CapabilityContext {
+            principal_id: oath_core::ids::PrincipalId::generate(),
+            agent_id: oath_core::ids::AgentId::generate(),
+            task_id: oath_core::ids::TaskId::generate(),
+            session_id: oath_core::ids::SessionId::generate(),
+            workspace_id: oath_core::ids::WorkspaceId::generate(),
+            operation: None,
+        };
+        let launch = crate::protected::launch_walk(
+            root.path(),
+            &crate::protected::Protection::fixed(),
+            &context,
+            false,
+        )
+        .unwrap();
+        let spec = with_extensions(
+            with_masked(
+                derive_spec(WorkspaceAccess::ReadOnly, false, &layout()),
+                &launch,
+            ),
+            &[
+                ExtensionMount::package("/workspace/pipe", "/copies/file-0"),
+                ExtensionMount::package("/srv/server", "/srv/server"),
+            ],
+        );
+        let at = |source: MountSource, target: &str| {
+            spec.mounts
+                .iter()
+                .position(|m| m.source == source && m.target == target)
+                .unwrap()
+        };
+        let copy = at(MountSource::ExtensionPackage, "/workspace/pipe");
+        assert!(copy > at(MountSource::Workspace, WORKSPACE_TARGET));
+        assert!(copy < at(MountSource::ChannelMask, "/workspace/pipe"));
+        assert_eq!(
+            spec.mounts.last().unwrap().target,
+            "/srv/server",
+            "laid over the rest"
+        );
     }
 
     #[test]

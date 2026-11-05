@@ -136,6 +136,7 @@ impl Lab {
         resolver: Arc<dyn CredentialResolver>,
     ) -> Result<InProcessSessionRuntime, RuntimeError> {
         let mut config = RuntimeConfig::new(self.dir.path().join("work"), model)
+            .with_disk_floor(oath_runtime::disk::DiskFloor::ample_for_tests())
             .granting(tool_capabilities())
             .unwrap()
             .with_extension_directories(ExtensionDirectories {

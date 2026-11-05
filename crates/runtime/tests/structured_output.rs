@@ -67,6 +67,7 @@ impl Harness {
         );
         let script = serde_json::json!({ "turns": turns, "structured_output": native }).to_string();
         let config = RuntimeConfig::new(&workspace, ModelSource::Scripted { script })
+            .with_disk_floor(oath_runtime::disk::DiskFloor::ample_for_tests())
             .granting(tool_capabilities())
             .unwrap();
         let runtime = InProcessSessionRuntime::new(

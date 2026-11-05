@@ -131,12 +131,17 @@ pub trait Renderer: Send {
         // One holding characters no person can see names them, before it is
         // accepted.
         for unaccepted in &snapshot.unaccepted_instructions {
+            // Accepted only once shown: `:show` prints its content and its
+            // difference from the version last accepted, and `:accept`
+            // accepts what it printed.
             self.line(&format!(
                 "changed   {} changed while an agent could have written it, and is not \
-                 followed: read it, then `:accept {}` accepts it at {}{}",
-                reveal(&unaccepted.path),
+                 followed (it is at {}): `:show {}` prints it and its difference from the \
+                 version you accepted before, then `:accept {}` accepts what was shown{}",
                 reveal(&unaccepted.path),
                 unaccepted.digest,
+                reveal(&unaccepted.path),
+                reveal(&unaccepted.path),
                 if unaccepted.invisible.is_empty() {
                     String::new()
                 } else {
@@ -579,6 +584,50 @@ pub fn sends(arguments: &ApprovalArguments, approval_id: &str) -> Vec<String> {
         out.push(format!(
             "  … the preview of what is stored: `oath approval show {approval_id}` prints it whole"
         ));
+    }
+    out
+}
+
+/// A held-back instruction file as a person reads it before accepting it,
+/// in the shell's `:show` and `oath instructions show` alike: its content as
+/// the host read it behind [`GUTTER`], revealed, every character no person can
+/// see named by its code point, and, for a file not accepted, its difference
+/// from the version last accepted, or that none was kept. Empty when the host
+/// kept no content to show: then there is nothing a person could accept from
+/// what they were shown.
+#[must_use]
+pub fn instruction_review(shown: &oath_protocol::command::InstructionsShowResult) -> Vec<String> {
+    let Some(content) = &shown.content else {
+        return Vec::new();
+    };
+    let mut out = vec!["as the host read it:".to_owned()];
+    out.extend(
+        reveal_keeping_lines(content)
+            .lines()
+            .map(|line| format!("{GUTTER}{line}")),
+    );
+    if !shown.invisible.is_empty() {
+        out.push(format!(
+            "it holds characters you cannot see: {}; above, each is written as its escape, and \
+             none reaches a model",
+            oath_core::text::named_code_points(&shown.invisible)
+        ));
+    }
+    if shown.accepted {
+        return out;
+    }
+    match &shown.accepted_content {
+        Some(before) => {
+            out.push(
+                "its difference from the version last accepted (- removed, + added):".to_owned(),
+            );
+            out.extend(
+                oath_core::text::difference_lines(before, content)
+                    .into_iter()
+                    .map(|line| format!("{GUTTER}{line}")),
+            );
+        }
+        None => out.push("no version of it accepted before was kept to compare with".to_owned()),
     }
     out
 }
@@ -1048,6 +1097,7 @@ mod tests {
         for part in [
             "docs/AGENTS.md",
             "not followed",
+            ":show docs/AGENTS.md",
             ":accept docs/AGENTS.md",
             "blake3:abc",
         ] {

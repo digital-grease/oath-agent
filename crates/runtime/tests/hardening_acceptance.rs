@@ -331,6 +331,7 @@ async fn a_childs_command_reads_no_secret_and_reaches_no_channel_of_the_folder()
     })
     .to_string();
     let config = RuntimeConfig::new(folder.path.clone(), ModelSource::Scripted { script })
+        .with_disk_floor(oath_runtime::disk::DiskFloor::ample_for_tests())
         .granting(tool_capabilities())
         .unwrap()
         .with_state_dir(store.root.join("state"));
@@ -433,6 +434,7 @@ async fn a_skills_own_code_reads_no_secret_and_reaches_no_channel_of_the_folder(
     ]})
     .to_string();
     let config = RuntimeConfig::new(folder.path.clone(), ModelSource::Scripted { script })
+        .with_disk_floor(oath_runtime::disk::DiskFloor::ample_for_tests())
         .granting([
             "integration.catalog.read",
             "integration.skill.invoke",

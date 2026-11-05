@@ -33,7 +33,7 @@ impl Lab {
     }
 
     fn command(&self, socket: Option<&Path>, arguments: &[&str]) -> Command {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_oath"));
+        let mut command = crate::scratch::oath_command();
         command
             .arg("--data-dir")
             .arg(self.path("data"))

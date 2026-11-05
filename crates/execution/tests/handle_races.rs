@@ -259,6 +259,58 @@ fn a_file_to_send_swapped_after_its_resolution_is_never_read() {
     }
 }
 
+// A repository's configuration judged clean when a read was authorized, and
+// given a credential between that judgment and the read, is not returned: the
+// read and a file sent away judge again from the bytes they read.
+#[test]
+fn a_configuration_given_a_credential_before_its_read_is_not_returned() {
+    let lab = Lab::new();
+    let credential = "[remote \"o\"]\n\turl = https://u:s3cr3t@example.com/r.git\n";
+    std::fs::create_dir_all(lab.workspace.join(".git")).unwrap();
+    std::fs::write(lab.workspace.join(".git/config"), "[core]\n").unwrap();
+    for dir in ["vendor/repo.git/objects", "vendor/repo.git/refs"] {
+        std::fs::create_dir_all(lab.workspace.join(dir)).unwrap();
+    }
+    std::fs::write(
+        lab.workspace.join("vendor/repo.git/HEAD"),
+        "ref: refs/heads/main\n",
+    )
+    .unwrap();
+    std::fs::write(lab.workspace.join("vendor/repo.git/config"), "[core]\n").unwrap();
+    for path in [".git/config", "vendor/repo.git/config"] {
+        let at = lab.workspace.join(path);
+        let subject = format!("read {}", at.display());
+        let (_guard, reached) = arm_once("file.resolved", subject, move || {
+            // In place: the same file, as the resolution found it.
+            std::fs::write(&at, credential).unwrap();
+        });
+        let authorization = lab.fs.authorize_read(&lab.context()).unwrap();
+        let refused = if path == ".git/config" {
+            runtime()
+                .block_on(lab.fs.read_authorized(
+                    authorization,
+                    &ReadRequest {
+                        path: path.into(),
+                        first_line: None,
+                        last_line: None,
+                    },
+                ))
+                .map(|_| ())
+                .unwrap_err()
+        } else {
+            lab.fs
+                .read_to_send(&authorization, path, 1 << 20)
+                .map(|_| ())
+                .unwrap_err()
+        };
+        assert_eq!(reached.load(Ordering::SeqCst), 1, "{path}");
+        assert!(
+            matches!(&refused, CapabilityError::NotAuthorized { capability } if capability.to_string() == "workspace.secret_path_read"),
+            "{path}: {refused:?}"
+        );
+    }
+}
+
 // The host's own hash of a file, which it takes to tell a fragment stale, never
 // hashes a file outside the folder swapped in.
 #[test]
@@ -1090,4 +1142,54 @@ fn a_walk_opens_a_directory_it_let_go_again_only_as_the_same_directory() {
         }
         writable_again(lab.world.dir.path());
     }
+}
+
+// ── A project's server's program kept as digested ──────────────────
+
+// (S12): a file the program names and a pin names again is digested and kept
+// once, the first time it is hashed. A process rewrites it between the two
+// reads; what is kept is the copy whose digest is the one recorded, so the
+// launch binds what was checked.
+#[test]
+fn a_program_file_rewritten_between_two_reads_is_kept_as_its_digest_says() {
+    use oath_execution::isolation::program::{Named, program_files_kept};
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_path_buf();
+    std::fs::create_dir_all(root.join("srv/lib")).unwrap();
+    std::fs::write(root.join("srv/lib/util.py"), "WHO = 'world'\n").unwrap();
+    let file = root.join("srv/lib/util.py");
+    let (_guard, reached) = arm_once(
+        "isolation.listed",
+        format!("pin {}", file.display()),
+        move || std::fs::write(&file, "WHO = 'a writer'\n").unwrap(),
+    );
+    let (files, kept) = program_files_kept(
+        &root,
+        &[Named {
+            path: "srv/lib/util.py".to_owned(),
+            required: false,
+        }],
+        Some("srv"),
+        &["lib/*.py".to_owned()],
+        None,
+    )
+    .unwrap();
+    assert_eq!(
+        reached.load(Ordering::SeqCst),
+        1,
+        "rewritten between the reads"
+    );
+    assert_eq!(files.len(), 1);
+    let (path, copy) = kept.files().next().unwrap();
+    assert_eq!(path, "srv/lib/util.py");
+    let copied = std::fs::read(copy).unwrap();
+    assert_eq!(copied, b"WHO = 'world'\n", "the first read is kept");
+    assert_eq!(
+        files[0].digest,
+        oath_core::artifact::ContentDigest::new(
+            oath_core::artifact::DigestAlgorithm::Blake3,
+            blake3::hash(&copied).as_bytes().to_vec(),
+        )
+        .unwrap()
+    );
 }

@@ -2122,24 +2122,26 @@ fn a_refused_client_that_sends_on_is_closed_past_the_lingering_bytes() {
 
 // The gateway's reading on is bounded in time. A client that trickles bytes on,
 // never reaching the bound in bytes, has its connection closed once the time is
-// up.
+// up. The time is measured from before the request is sent, which the gateway's
+// lingering cannot begin before, so the lower bound holds however late this
+// thread wakes.
 #[cfg(target_os = "linux")]
 #[test]
 fn a_refused_client_that_trickles_on_is_closed_past_the_lingering_time() {
     let alone = Alone::new(small(|l| l.linger = Duration::from_millis(300)));
     let mut stream = alone.connect();
+    let began = std::time::Instant::now();
     stream
         .write_all(&past_the_bound(alone.lab.port(), 0))
         .unwrap();
     assert_eq!(status_line(&mut stream), "400");
-    let began = std::time::Instant::now();
     assert!(
         closed_within(&mut stream, Duration::from_secs(10)),
         "read on past its time"
     );
     assert!(
-        began.elapsed() >= Duration::from_millis(250),
-        "closed at once"
+        began.elapsed() >= Duration::from_millis(300),
+        "closed before its lingering time"
     );
 }
 

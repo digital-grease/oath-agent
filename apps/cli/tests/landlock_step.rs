@@ -111,13 +111,13 @@ fn the_installed_binarys_step_refuses_a_socket_made_outside_and_runs_the_command
 // runs nothing.
 #[test]
 fn the_step_is_hidden_and_refuses_without_its_words() {
-    let help = Command::new(env!("CARGO_BIN_EXE_oath"))
+    let help = crate::scratch::oath_command()
         .arg("--help")
         .output()
         .unwrap();
     assert!(!String::from_utf8_lossy(&help.stdout).contains("landlock"));
     for words in [vec![], vec!["restrict"], vec!["restrict", "0"]] {
-        let refused = Command::new(env!("CARGO_BIN_EXE_oath"))
+        let refused = crate::scratch::oath_command()
             .arg(oath_runtime::LANDLOCK_SUBCOMMAND)
             .args(&words)
             .output()
@@ -154,7 +154,7 @@ fn a_host_the_command_line_starts_restricts_its_sandboxes_where_the_kernel_offer
     let script = dir.path().join("run.json");
     std::fs::write(&script, RUN_SCRIPT).unwrap();
     let oath = |arguments: &[&str]| {
-        let output = Command::new(env!("CARGO_BIN_EXE_oath"))
+        let output = crate::scratch::oath_command()
             .arg("--data-dir")
             .arg(&data)
             .env("XDG_CONFIG_HOME", dir.path().join("config"))

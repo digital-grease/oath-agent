@@ -82,6 +82,7 @@ async fn closing_the_shell_leaves_the_session_running_and_reopening_it_catches_u
             script: SCRIPT.to_owned(),
         },
     )
+    .with_disk_floor(oath_runtime::disk::DiskFloor::ample_for_tests())
     .granting(
         tool_capabilities()
             .into_iter()
@@ -273,6 +274,7 @@ async fn a_shell_that_missed_frames_holds_its_position_before_the_gap() {
             script: SCRIPT.to_owned(),
         },
     )
+    .with_disk_floor(oath_runtime::disk::DiskFloor::ample_for_tests())
     .granting(
         tool_capabilities()
             .into_iter()

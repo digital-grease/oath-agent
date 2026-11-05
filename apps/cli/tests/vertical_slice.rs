@@ -17,11 +17,11 @@
 //! after the restart.
 
 use std::path::Path;
-use std::process::{Command, Output};
+use std::process::Output;
 
 /// Run the installed executable against `data`, returning its output.
 fn oath(data: &Path, arguments: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_oath"))
+    crate::scratch::oath_command()
         .arg("--data-dir")
         .arg(data)
         .args(arguments)

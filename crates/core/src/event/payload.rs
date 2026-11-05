@@ -3251,6 +3251,23 @@ pub struct IntegrationToolsAccepted {
     pub accepted_by: PrincipalId,
 }
 
+impl IntegrationToolsAccepted {
+    /// The most tools one `integration.tools.accepted` names. An acceptance
+    /// of more, every held-back tool of a large server at once, is recorded
+    /// by as many events as it takes, each naming its share in name order
+    /// with the mutation that accepts that share, all in one transaction, so
+    /// every tool and digest accepted is still named and a definition changed
+    /// since it was shown refuses the whole acceptance.
+    ///
+    /// **Provisional**, for [`IntegrationCatalogUpdated::MAX_CHANGED_NAMED`]'s
+    /// reason: a remote name is at most the 64 characters its local name
+    /// allows and so at most 256 bytes, and a digest is 71, so 64 tools are
+    /// at most about 22 KiB, a third of the 64 KiB the event writer refuses
+    /// past, while a listing may hold 1,000 tools, whose one event would pass
+    /// it.
+    pub const MAX_TOOLS_NAMED: usize = 64;
+}
+
 /// A person signed in to a remote MCP server as another account than its
 /// last sign-in recorded, or where either names none, and every answer and
 /// grant a person gave for it was withdrawn.

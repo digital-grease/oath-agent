@@ -146,6 +146,7 @@ fn host(deployment: AnthropicDeployment, resolver: Option<Arc<dyn CredentialReso
             .unwrap(),
     );
     let config = RuntimeConfig::new(&workspace, ModelSource::Anthropic(deployment))
+        .with_disk_floor(oath_runtime::disk::DiskFloor::ample_for_tests())
         .granting(tool_capabilities())
         .unwrap();
     let runtime = match resolver {

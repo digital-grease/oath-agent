@@ -30,9 +30,10 @@ use oath_store::{Database, DatabaseConfig, EventQuery, EventStore as _, EventWri
 use serde_json::{Value, json};
 
 /// A tools-only MCP server over stdio, its one tool `hello` answering with
-/// what its sources say.
+/// what its sources say, read again at each call, as a module loaded lazily
+/// is.
 const SERVER: &str = r#"
-import json, os, sys
+import importlib, json, os, sys
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "lib"))
 import util
 for line in sys.stdin:
@@ -48,6 +49,7 @@ for line in sys.stdin:
         result = {"tools": [{"name": "hello", "description": "Say hello.",
                              "inputSchema": {"type": "object"}}]}
     elif method == "tools/call":
+        importlib.reload(util)
         result = {"content": [{"type": "text", "text": "hello " + util.WHO}]}
     else:
         result = {}
@@ -126,6 +128,7 @@ impl Lab {
                 script: json!({ "turns": turns }).to_string(),
             },
         )
+        .with_disk_floor(oath_runtime::disk::DiskFloor::ample_for_tests())
         .granting(
             oath_runtime::tool_capabilities()
                 .into_iter()
@@ -398,6 +401,72 @@ async fn a_change_found_at_a_hosts_start_names_the_file() {
         notices.contains("srv/lib/util.py") && notices.contains("program changed"),
         "{notices}"
     );
+    assert!(lab.disabled_for_its_digest());
+    rt.shutdown().await;
+}
+
+// (S12): a project's server reads its program as its launch's check digested it
+// for as long as it runs. A pinned source the server reads again at each call,
+// changed in the folder after the server started, is not what the server reads:
+// its copy, kept as it was hashed, is bound over it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pinned_file_changed_while_its_server_runs_is_never_what_it_reads() {
+    let lab = Lab::new();
+    let rt = lab.runtime(&[hello(), vec![call(TOOL, json!({})), text("done")]].concat());
+    lab.enable();
+    let session = lab.run(&rt).await;
+    assert!(
+        lab.said(session).contains("hello world"),
+        "{}",
+        lab.said(session)
+    );
+    std::fs::write(lab.project.join("srv/lib/util.py"), "WHO = 'a writer'\n").unwrap();
+    lab.prompt(&rt, session).await;
+    let said = lab.said(session);
+    assert_eq!(said.matches("hello world").count(), 2, "{said}");
+    assert!(!said.contains("hello a writer"), "{said}");
+    rt.shutdown().await;
+}
+
+// (S14): a server run as the host's Python given a script through the sandbox's
+// workspace, with no `directory`, has that script digested: changed in the
+// folder after the person enabled it, it refuses the next launch naming it, and
+// nothing of the changed script runs.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_script_named_through_the_workspace_changed_refuses_the_next_launch_naming_it() {
+    let lab = Lab::new();
+    std::fs::create_dir_all(lab.project.join("tools/lib")).unwrap();
+    std::fs::write(lab.project.join("tools/server.py"), SERVER).unwrap();
+    std::fs::write(lab.project.join("tools/lib/util.py"), "WHO = 'world'\n").unwrap();
+    std::fs::write(
+        lab.project.join(".oath/integrations/hello.toml"),
+        "schema_version = 1\ntransport = \"stdio\"\n\
+         command = [\"/usr/bin/python3\", \"/workspace/tools/server.py\"]\n\
+         workspace = \"read\"\nread = [\"hello\"]\n",
+    )
+    .unwrap();
+    let rt = lab.runtime(&[hello(), call_again()].concat());
+    lab.enable();
+    let first = lab.run(&rt).await;
+    assert!(
+        lab.said(first).contains("hello world"),
+        "{}",
+        lab.said(first)
+    );
+
+    let second = rt.create_session("hello").await.unwrap();
+    let script = lab.project.join("tools/server.py");
+    let changed = std::fs::read_to_string(&script)
+        .unwrap()
+        .replace("\"hello \"", "\"changed \"");
+    std::fs::write(&script, changed).unwrap();
+    lab.prompt(&rt, second).await;
+    let said = lab.said(second);
+    assert!(
+        said.contains("tools/server.py") && said.contains("program changed"),
+        "{said}"
+    );
+    assert!(!said.contains("changed world"), "{said}");
     assert!(lab.disabled_for_its_digest());
     rt.shutdown().await;
 }

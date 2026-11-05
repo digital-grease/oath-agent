@@ -67,6 +67,7 @@ impl Lab {
                 script: serde_json::json!({ "turns": turns }).to_string(),
             },
         )
+        .with_disk_floor(oath_runtime::disk::DiskFloor::ample_for_tests())
         .granting(capabilities)
         .unwrap();
         if extensions {
@@ -493,6 +494,7 @@ async fn trusting_the_root_finds_its_skills_without_a_restart() {
                 script: serde_json::json!({ "turns": turns }).to_string(),
             },
         )
+        .with_disk_floor(oath_runtime::disk::DiskFloor::ample_for_tests())
         .granting(GRANTS.to_vec())
         .unwrap()
         .with_extension_directories(ExtensionDirectories {

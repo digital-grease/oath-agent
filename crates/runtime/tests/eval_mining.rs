@@ -372,6 +372,7 @@ fn history_mine_is_granted_by_the_host_alone() {
             script: "{\"turns\":[]}".into(),
         },
     )
+    .with_disk_floor(oath_runtime::disk::DiskFloor::ample_for_tests())
     .granting(["history.mine"]);
     assert!(
         matches!(&refused, Err(oath_runtime::RuntimeError::Configuration(why)) if why.contains("only by the host")),

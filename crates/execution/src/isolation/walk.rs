@@ -173,6 +173,22 @@ impl Budget {
         true
     }
 
+    /// Whether a directory's listing may hold `listed` names: `false`, the
+    /// walk stopped, past the entries, once it holds more than the walk has
+    /// entries left to judge, or past the time. One more than are left is held,
+    /// so a listing that would pass the bound is told from one that only
+    /// reaches it.
+    fn listing(&mut self, listed: usize) -> bool {
+        if !self.in_time() {
+            return false;
+        }
+        if listed as u64 > self.entries {
+            self.stopped = Some(Partial::Entries(self.bounds.entries));
+            return false;
+        }
+        true
+    }
+
     /// Whether the walk is within its time: `false`, the walk stopped.
     pub(crate) fn in_time(&mut self) -> bool {
         if self.stopped.is_some() {
@@ -201,7 +217,9 @@ pub(crate) enum Admit {
 
 /// What a walk does with what it finds. Every path a visitor is given is
 /// relative to the tree's root, as the walk reached it: through a linked
-/// directory, where the walk follows one, by the link's name.
+/// directory, where the walk follows one, by the link's name. A file's and
+/// a link's path through real directories is given beside it
+/// ([`Visitor::file_at`], [`Visitor::link`]).
 pub(crate) trait Visitor {
     /// Whether to judge the entry `name` at `shown`.
     fn admit(&mut self, _name: &OsStr, _shown: &Path) -> Admit {
@@ -241,6 +259,21 @@ pub(crate) trait Visitor {
         shown: &Path,
         budget: &mut Budget,
     ) -> std::io::Result<()>;
+
+    /// As [`Self::file`], with `real`, the file's path from the root
+    /// through real directories, which differs from `shown` under a linked
+    /// directory: for a visitor that judges a file by where it is, not by
+    /// the name of the link it was reached through.
+    fn file_at(
+        &mut self,
+        dir: &OwnedFd,
+        name: &OsStr,
+        shown: &Path,
+        _real: &Path,
+        budget: &mut Budget,
+    ) -> std::io::Result<()> {
+        self.file(dir, name, shown, budget)
+    }
 
     /// An entry judged a link, `name` in `dir`, at `real` through real
     /// directories: where the visitor follows it to a directory inside the
@@ -415,7 +448,9 @@ fn list(
     let _ = (what, tree);
     let top = frames.last_mut().expect("a directory on top");
     let fd = top.fd.as_ref().expect("the top directory is held");
-    let mut names = read_names(fd).map_err(|error| at(&top.shown, error))?;
+    // A listing past the walk's bounds has stopped the walk, and nothing of
+    // it is judged: each entry's first charge below says so.
+    let mut names = read_names(fd, budget).map_err(|error| at(&top.shown, error))?;
     names.sort();
     let mut pending = Vec::new();
     for name in names {
@@ -444,7 +479,7 @@ fn list(
         oath_core::failpoint!("isolation.listed", at = tree.subject(what, &real));
         match FileType::from_raw_mode(stat.st_mode) {
             FileType::Directory => pending.push(Pending::Child(name)),
-            FileType::RegularFile => visitor.file(fd, &name, &shown, budget)?,
+            FileType::RegularFile => visitor.file_at(fd, &name, &shown, &real, budget)?,
             FileType::Symlink => {
                 if let Some(real) = visitor.link(fd, &name, &shown, &real, budget)? {
                     pending.push(Pending::Linked { real, shown });
@@ -506,10 +541,19 @@ fn reopen(tree: &Tree, frame: &Frame, child: &OwnedFd) -> std::io::Result<OwnedF
     }
 }
 
-/// Every name in the directory `fd`, but `.` and `..`.
-fn read_names(fd: &OwnedFd) -> std::io::Result<Vec<OsString>> {
+/// Every name in the directory `fd`, but `.` and `..`, read within
+/// `budget`: the time checked at each name read, and the listing stopped
+/// once it holds one more name than the walk has entries left to judge, the
+/// budget then saying why. A process that can write the folder can make a
+/// directory of millions of empty files, which cost it no disk; without
+/// this, each walk would list and sort every one of them, in memory and in
+/// time past its bounds, before its bound on entries applied.
+fn read_names(fd: &OwnedFd, budget: &mut Budget) -> std::io::Result<Vec<OsString>> {
     let mut names = Vec::new();
     for entry in rustix::fs::Dir::read_from(fd)? {
+        if !budget.listing(names.len()) {
+            break;
+        }
         let entry = entry?;
         let name = entry.file_name();
         if name == c"." || name == c".." {
@@ -517,6 +561,8 @@ fn read_names(fd: &OwnedFd) -> std::io::Result<Vec<OsString>> {
         }
         names.push(OsStr::from_bytes(name.to_bytes()).to_owned());
     }
+    #[cfg(test)]
+    tests::LISTED.with(|listed| listed.set(listed.get().max(names.len())));
     Ok(names)
 }
 
@@ -594,4 +640,92 @@ pub(crate) fn path_handle(
         return Ok(None);
     }
     Ok(Some((handle, stat.st_mode & 0o7777)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    thread_local! {
+        /// The most names one listing held, on this thread.
+        pub(super) static LISTED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    /// Counts the files it is given, and nothing else.
+    struct Counting(u64);
+
+    impl Visitor for Counting {
+        fn file(
+            &mut self,
+            _dir: &OwnedFd,
+            _name: &OsStr,
+            _shown: &Path,
+            _budget: &mut Budget,
+        ) -> std::io::Result<()> {
+            self.0 += 1;
+            Ok(())
+        }
+
+        fn other(&mut self, _shown: &Path) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// Walk `root` within `bounds`: why it stopped, the files it was given,
+    /// and the most names one listing held.
+    fn walked(root: &Path, bounds: Bounds) -> (Option<Partial>, u64, usize) {
+        LISTED.with(|listed| listed.set(0));
+        let tree = Tree::open(root).unwrap();
+        let start = rustix::fs::openat(tree.root(), c".", DIRECTORY, Mode::empty()).unwrap();
+        let mut budget = Budget::new(bounds);
+        let mut counting = Counting(0);
+        walk(
+            "scan",
+            &tree,
+            start,
+            PathBuf::new(),
+            PathBuf::new(),
+            false,
+            &mut budget,
+            &mut counting,
+        )
+        .unwrap();
+        (
+            budget.stopped(),
+            counting.0,
+            LISTED.with(std::cell::Cell::get),
+        )
+    }
+
+    // One directory's listing is bounded as the walk is, so a directory of a
+    // thousand files, under a bound of ten entries, is never held whole: the
+    // listing stops at one name past the bound and the walk says it is partial,
+    // and one whose time is already spent stops before it holds a name.
+    #[test]
+    fn a_directory_larger_than_the_walks_entries_is_never_listed_whole() {
+        let root = tempfile::tempdir().unwrap();
+        let wide = root.path().join("wide");
+        std::fs::create_dir(&wide).unwrap();
+        for index in 0..1000 {
+            std::fs::write(wide.join(format!("{index:04}")), "").unwrap();
+        }
+        let few = Bounds {
+            entries: 10,
+            ..Bounds::HOST
+        };
+        let (stopped, files, listed) = walked(root.path(), few);
+        assert_eq!(stopped, Some(Partial::Entries(10)));
+        assert_eq!(files, 0, "nothing of a listing past the bound is judged");
+        assert!(listed <= 10, "held {listed} names");
+        let spent = Bounds {
+            time: Duration::ZERO,
+            ..Bounds::HOST
+        };
+        let (stopped, files, listed) = walked(&wide, spent);
+        assert_eq!(stopped, Some(Partial::Time(Duration::ZERO)));
+        assert_eq!((files, listed), (0, 0));
+        // Within its bounds the directory is walked whole.
+        let (stopped, files, listed) = walked(root.path(), Bounds::HOST);
+        assert_eq!((stopped, files, listed), (None, 1000, 1000));
+    }
 }

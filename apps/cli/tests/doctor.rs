@@ -8,7 +8,7 @@
 //! under `--strict`. A store it cannot look at exits 2.
 
 use std::path::PathBuf;
-use std::process::{Command, Output};
+use std::process::Output;
 use std::sync::Arc;
 
 use oath_core::capability::{
@@ -51,7 +51,7 @@ impl Scenario {
     }
 
     fn oath(&self, arguments: &[&str]) -> Output {
-        Command::new(env!("CARGO_BIN_EXE_oath"))
+        crate::scratch::oath_command()
             .arg("--data-dir")
             .arg(self.data())
             // Configuration is read from where this test says, not from the

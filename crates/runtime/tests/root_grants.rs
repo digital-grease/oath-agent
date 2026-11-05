@@ -64,6 +64,7 @@ impl Lab {
                 script: "{\"turns\":[]}".into(),
             },
         )
+        .with_disk_floor(oath_runtime::disk::DiskFloor::ample_for_tests())
         .granting(capabilities)
         .unwrap();
         InProcessSessionRuntime::new(

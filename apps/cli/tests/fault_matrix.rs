@@ -147,7 +147,7 @@ impl Lab {
     fn command(&self, arguments: &[&str], failpoint: Option<&str>) -> Command {
         let process = self.processes.get();
         self.processes.set(process + 1);
-        let mut command = Command::new(env!("CARGO_BIN_EXE_oath"));
+        let mut command = crate::scratch::oath_command();
         command
             .arg("--data-dir")
             .arg(self.data())
@@ -3440,7 +3440,7 @@ impl Lab {
         self.processes.set(process + 1);
         let script = self.script(turns);
         let said = self.dir.path().join(format!("daemon-{process}.stderr"));
-        let mut command = Command::new(env!("CARGO_BIN_EXE_oath"));
+        let mut command = crate::scratch::oath_command();
         command
             .arg("--data-dir")
             .arg(self.data())
@@ -3852,7 +3852,7 @@ impl Lab {
         let process = self.processes.get();
         self.processes.set(process + 1);
         let script = self.script(turns);
-        let child = Command::new(env!("CARGO_BIN_EXE_oath"))
+        let child = crate::scratch::oath_command()
             .arg("--data-dir")
             .arg(self.data())
             .env("XDG_CONFIG_HOME", self.dir.path().join("config"))
@@ -5544,7 +5544,7 @@ fn a_pause_that_reaches_a_running_turn_survives_its_host_killed_before_the_wait(
     // The prompt is answered once its turn stops, which is the daemon's
     // abort here: it runs beside the test, which pauses the session meanwhile.
     let mut prompting = Started::new(
-        Command::new(env!("CARGO_BIN_EXE_oath"))
+        crate::scratch::oath_command()
             .arg("--data-dir")
             .arg(lab.data())
             .env("XDG_CONFIG_HOME", lab.dir.path().join("config"))
@@ -5664,7 +5664,7 @@ fn a_kernel_restart_killed_between_its_interrupt_and_the_kernels_end_is_settled_
     // The prompt is answered once its turn stops, which is the daemon's
     // abort here: it runs beside the test, which restarts the kernel.
     let mut prompting = Started::new(
-        Command::new(env!("CARGO_BIN_EXE_oath"))
+        crate::scratch::oath_command()
             .arg("--data-dir")
             .arg(lab.data())
             .env("XDG_CONFIG_HOME", lab.dir.path().join("config"))

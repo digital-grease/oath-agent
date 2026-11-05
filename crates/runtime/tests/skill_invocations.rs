@@ -226,6 +226,7 @@ impl Lab {
                 script: json!({ "turns": turns }).to_string(),
             },
         )
+        .with_disk_floor(oath_runtime::disk::DiskFloor::ample_for_tests())
         .granting(grants.iter().copied())
         .unwrap()
         .with_python(&self.data)
@@ -803,6 +804,7 @@ async fn a_childs_invocation_of_a_handed_export_never_sees_the_persons_folder() 
             script: json!({ "turns": turns, "structured_output": true }).to_string(),
         },
     )
+    .with_disk_floor(oath_runtime::disk::DiskFloor::ample_for_tests())
     .granting(grants)
     .unwrap()
     .with_python(python_data())

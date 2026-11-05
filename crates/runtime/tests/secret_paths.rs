@@ -149,6 +149,7 @@ impl Lab {
                 script: json!({ "turns": turns }).to_string(),
             },
         )
+        .with_disk_floor(oath_runtime::disk::DiskFloor::ample_for_tests())
         .granting(grants)
         .unwrap()
         .with_python(python_data())
@@ -321,6 +322,52 @@ async fn the_policy_files_extend_and_narrow_the_secret_paths_a_read_asks_about()
         "{}",
         pending.reason
     );
+    assert!(
+        pending.reason.contains("looks like it holds a secret"),
+        "{}",
+        pending.reason
+    );
+    host.shutdown().await;
+}
+
+// The model's `inspect.file` of a `.git/config` whose remote carries a password
+// is asked about, the question naming it and saying it looks like it holds a
+// secret, and a search for the password finds nothing and says it left a file
+// out; nothing the session recorded holds the password.
+#[tokio::test(flavor = "multi_thread")]
+async fn inspect_file_of_a_git_config_holding_a_credential_is_asked_about() {
+    let lab = Lab::new();
+    std::fs::create_dir_all(lab.workspace().join(".git")).unwrap();
+    std::fs::write(
+        lab.workspace().join(".git/config"),
+        "[remote \"origin\"]\n\turl = https://alice:s3cr3t-pw@example.com/a.git\n",
+    )
+    .unwrap();
+    std::fs::remove_file(lab.workspace().join(".env")).unwrap();
+    let host = lab.host(&[
+        call("inspect.search", json!({ "query": "s3cr3t-pw" })),
+        call("inspect.file", json!({ "path": ".git/config" })),
+        text("done"),
+    ]);
+    let session = host.create_session("read").await.unwrap();
+    let waited = host
+        .prompt(session, "read", Cancellation::new())
+        .await
+        .unwrap();
+    assert_eq!(waited.outcome, LoopOutcome::Waiting);
+    let results = lab.results(session);
+    assert!(!results.contains("s3cr3t"), "{results}");
+    // The configuration, and the project's `config/app.secret`.
+    assert!(
+        results.contains("2 secret-looking file(s) left out"),
+        "{results}"
+    );
+    let pending = approval::list_pending_for_session(&lab.db.reader().unwrap(), session)
+        .unwrap()
+        .pop()
+        .expect("the read is asked about");
+    assert_eq!(pending.capability.to_string(), "workspace.secret_path_read");
+    assert!(pending.reason.contains(".git/config"), "{}", pending.reason);
     assert!(
         pending.reason.contains("looks like it holds a secret"),
         "{}",

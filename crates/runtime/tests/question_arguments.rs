@@ -80,6 +80,7 @@ async fn an_execs_question_names_the_call_whose_arguments_are_its_command() {
             script: json!({ "turns": [call("exec", argv.clone()), text("done")] }).to_string(),
         },
     )
+    .with_disk_floor(oath_runtime::disk::DiskFloor::ample_for_tests())
     .granting(tool_capabilities())
     .unwrap()
     .with_policy_directories(PolicyDirectories {

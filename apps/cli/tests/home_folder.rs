@@ -7,7 +7,7 @@
 //! temporary directory, so nothing here reaches the machine's state.
 
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
+use std::process::{Output, Stdio};
 
 struct Lab {
     dir: crate::scratch::Scratch,
@@ -28,7 +28,7 @@ impl Lab {
 
     /// `oath` run in `cwd`, with this lab's home and directories.
     fn oath(&self, cwd: &Path, arguments: &[&str]) -> Output {
-        Command::new(env!("CARGO_BIN_EXE_oath"))
+        crate::scratch::oath_command()
             .current_dir(cwd)
             .arg("--data-dir")
             .arg(self.path("data"))

@@ -271,6 +271,7 @@ impl Harness {
                 script: script.to_owned(),
             },
         )
+        .with_disk_floor(oath_runtime::disk::DiskFloor::ample_for_tests())
         .granting(
             tool_capabilities()
                 .into_iter()
@@ -407,6 +408,7 @@ impl Harness {
                 script: script.to_owned(),
             },
         )
+        .with_disk_floor(oath_runtime::disk::DiskFloor::ample_for_tests())
         .granting(
             tool_capabilities()
                 .into_iter()

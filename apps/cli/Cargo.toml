@@ -61,8 +61,9 @@ base64 = { workspace = true }
 # repositories, which write only as this build does.
 rusqlite = { workspace = true }
 tempfile = { workspace = true }
-# The fake ChatGPT issuer the account commands sign in against.
-oath-runtime = { workspace = true, features = ["test-issuer"] }
+# The fake ChatGPT issuer the account commands sign in against, and a floor
+# of free space the tests' executable reads as ample when told.
+oath-runtime = { workspace = true, features = ["test-issuer", "test-disk-floor"] }
 
 # The fault injection matrix: the real binary, killed at named failpoints,
 # needs them compiled in (item 19), so a plain `cargo test --workspace` skips

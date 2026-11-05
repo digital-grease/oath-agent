@@ -75,7 +75,7 @@ impl Lab {
     }
 
     pub(crate) fn oath(&self, arguments: &[&str]) -> Output {
-        Command::new(env!("CARGO_BIN_EXE_oath"))
+        crate::scratch::oath_command()
             .arg("--data-dir")
             .arg(self.data())
             .env("XDG_CONFIG_HOME", self.path("config"))
@@ -140,7 +140,7 @@ impl Lab {
 
     fn daemon(&self, turns: &[Value]) -> Daemon {
         let script = self.script("daemon.json", turns);
-        let child = Command::new(env!("CARGO_BIN_EXE_oath"))
+        let child = crate::scratch::oath_command()
             .arg("--data-dir")
             .arg(self.data())
             .env("XDG_CONFIG_HOME", self.path("config"))

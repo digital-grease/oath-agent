@@ -95,6 +95,7 @@ impl Harness {
                 script: script.to_owned(),
             },
         )
+        .with_disk_floor(oath_runtime::disk::DiskFloor::ample_for_tests())
         .granting(capabilities)
         .expect("valid capabilities")
         .with_limits(limits)
@@ -141,6 +142,7 @@ impl Harness {
                 script: script.to_owned(),
             },
         )
+        .with_disk_floor(oath_runtime::disk::DiskFloor::ample_for_tests())
         .granting(tool_capabilities())
         .expect("valid capabilities")
         // A retry waits nothing here; the chain's timing is its own test's.

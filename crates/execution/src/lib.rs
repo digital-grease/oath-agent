@@ -44,20 +44,22 @@
 //!   ended, and `exec`'s failure carries its outcome, a kernel that stops answering keeps what it had received, and an
 //!   environment linked to `uv`'s cache is found and made again before it is given ([`python::cache_links`]); since its third
 //!   every launch that mounts a workspace, read-only or writable, masks each secret path its process was not granted, an empty
-//!   read-only file or directory, and shows a `.git/config` holding a credential as a copy without it ([`sandbox::MaskFiles`]);
-//!   and since its fourth the same walk masks every socket and FIFO it finds, git's own sockets in a `.git` among them
-//!   (`CHANNEL_MASK`), and where the kernel offers Landlock's restriction on connecting to a named socket (its ninth ABI, Linux
-//!   7.1) a step inside each sandbox applies it before the command, the host's start having probed for it, and every spec says
-//!   whether it was applied ([`sandbox::landlock`]); and since its fifth every sandbox's cgroup is made in one shared child of
-//!   the host's subtree, [`sandbox::cgroup::SANDBOXES`], bounded to three quarters of the machine and 4,096 tasks, the host's
-//!   leaf asking for 256 MiB of `memory.min`, every sandboxed process's `oom_score_adj` raised to [`sandbox::OOM_SCORE_ADJ`] by
-//!   the trampoline, recovery's walk reading the shared child; the filter's program and a process's secrets mapped onto the
-//!   launcher's descriptors 3 and 4 by `command-fds`, since a non-dumpable host's `/proc` is closed to its children; and every
-//!   launch forked from one long-lived thread, so `--die-with-parent` never ends a sandbox with the thread that asked for it;
+//!   read-only file or directory, and shows a `.git/config` holding a credential as a copy without it ([`sandbox::MaskFiles`]),
+//!   each submodule's repository's under `.git/modules` and a bare repository's the same way; and since its fourth the same
+//!   walk masks every socket and FIFO it finds, git's own sockets in a `.git` among them (`CHANNEL_MASK`), and where the kernel
+//!   offers Landlock's restriction on connecting to a named socket (its ninth ABI, Linux 7.1) a step inside each sandbox
+//!   applies it before the command, the host's start having probed for it, and every spec says whether it was applied
+//!   ([`sandbox::landlock`]); and since its fifth every sandbox's cgroup is made in one shared child of the host's subtree,
+//!   [`sandbox::cgroup::SANDBOXES`], bounded to three quarters of the machine and 4,096 tasks, the host's leaf asking for 256
+//!   MiB of `memory.min`, every sandboxed process's `oom_score_adj` raised to [`sandbox::OOM_SCORE_ADJ`] by the trampoline,
+//!   recovery's walk reading the shared child; the filter's program and a process's secrets mapped onto the launcher's
+//!   descriptors 3 and 4 by `command-fds`, since a non-dumpable host's `/proc` is closed to its children; and every launch
+//!   forked from one long-lived thread, so `--die-with-parent` never ends a sandbox with the thread that asked for it;
 //! * [`secret_paths`]: secret paths, a protected class for reading, the built-in list, what policy files add and exempt, the
 //!   matcher in any case and in an 8.3 short form, the judge a walk applies, and a `.git/config`'s credentials found and
-//!   removed; `workspace.secret_path_read` is supported, the file tools asking it, a search leaving out what is not held
-//!   standing, a process asking it among its own grants, and copies, manifests and change sets never carrying one;
+//!   removed, any repository's configuration holding one a secret path to the file tools; `workspace.secret_path_read` is
+//!   supported, the file tools asking it, a search leaving out what is not held standing, a process asking it among its own
+//!   grants, and copies, manifests and change sets never carrying one;
 //! * [`protected`] and [`reserved`]: the walks that bind a workspace's protected paths read-only and quarantine one a process
 //!   made, and the directories no sandbox's root may hold an editor's settings, `.vscode`, `.zed`, `.idea`, `.devcontainer` and
 //!   `*.code-workspace` at any depth, are a fourth fixed kind treated as a classified path is: the file tools ask
@@ -80,12 +82,14 @@
 //!   publish journal and the recovery a host runs before it serves, a change set's verification views, and publishing through
 //!   directory handles under a lock per target; the handle resolver every file tool resolves a path with, following a link
 //!   inside the folder itself and acting through the handles its one walk held, and [`isolation::walk`], the one walk of a tree
-//!   a process can write, through handles and bounded in bytes, entries and time, on which a revision scan, a copy view, a
-//!   verifier's copy, a snapshot's modes, a search and a publish's judgement run [`isolation::program`], a project's local
-//!   server's program read through the same handles and hashed, its program, its scripts and what its `pin` names, a link
-//!   refusing [`isolation::make_removable`], the same walk giving every directory of a tree its owner's bits back, which a
-//!   view's removal and every test binary's fixtures run before a tree is removed, so a read-only snapshot or a directory a
-//!   process made unreadable is never left behind;
+//!   a process can write, through handles and bounded in bytes, entries and time, a directory's listing included, on which a
+//!   revision scan, a copy view, a verifier's copy, a snapshot's modes, a search and a publish's judgement run
+//!   [`isolation::program`], a project's local server's program read through the same handles and hashed, its program, its
+//!   scripts and what its `pin` names, a link refusing kept as hashed ([`isolation::program::program_files_kept`]), a copy of
+//!   the bytes digested that a launch binds over each file's place, a workspace's beneath its masks
+//!   ([`sandbox::with_extensions`]); [`isolation::make_removable`], the same walk giving every directory of a tree its owner's
+//!   bits back, which a view's removal and every test binary's fixtures run before a tree is removed, so a read-only snapshot
+//!   or a directory a process made unreadable is never left behind;
 //! * [`package`] — an extension's package, read through the same no-follow
 //!   directory handles, so a link in it is refused rather than followed, as a project's instruction file is too;
 //! * [`credential`] — the host's credential resolver, over the Secret Service

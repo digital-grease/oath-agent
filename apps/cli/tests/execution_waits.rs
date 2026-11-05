@@ -66,7 +66,7 @@ impl Lab {
     }
 
     pub(crate) fn command(&self, arguments: &[&str]) -> Command {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_oath"));
+        let mut command = crate::scratch::oath_command();
         command
             .arg("--data-dir")
             .arg(self.path("data"))
@@ -300,6 +300,108 @@ fn a_command_line_host_says_its_code_waits_and_takes_the_answer_from_another_ter
         said.lock().unwrap()
     );
     assert_eq!(lab.read_and_waited(), (OperationStatus::Completed, false));
+}
+
+// A question a call from an execution's code waits on, told at the command
+// line's terminal, says what its call sends as every other question does:
+// behind the gutter, a newline and a bidirectional override written as escapes,
+// and past the bound a line naming `oath approval show`, which prints it whole.
+#[test]
+fn a_question_code_waits_on_at_the_terminal_shows_what_its_call_sends() {
+    let lab = Lab::new();
+    let session = lab.session();
+    let search = serde_json::json!({
+        "kind": "RESPOND", "finish_reason": "TOOL_CALL",
+        "items": [{ "kind": "TOOL_CALL", "call_id": "1", "name": "python.execute",
+                    "arguments": serde_json::json!({
+                        "code": "import oath\nq = 'first\\n\\u202esecond' + 'y' * 5000\n\
+                                 try:\n    await oath.fs.search(q)\n\
+                                 except oath.CapabilityDenied:\n    print('refused')"
+                    }).to_string() }]
+    });
+    let done = serde_json::json!({
+        "kind": "RESPOND", "finish_reason": "STOP",
+        "items": [{ "kind": "ASSISTANT_TEXT", "text": "searched nothing" }]
+    });
+    let script = lab.path("sends.json");
+    std::fs::write(
+        &script,
+        serde_json::json!({ "turns": [search, done] }).to_string(),
+    )
+    .unwrap();
+    let mut prompting = Started::new(
+        lab.command(&[
+            "session",
+            "prompt",
+            &session.to_string(),
+            "search the files",
+            "--workspace",
+            &lab.repo(),
+            "--model-script",
+            &script.display().to_string(),
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap(),
+    );
+    let said = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let reading = {
+        let said = Arc::clone(&said);
+        let stdout = prompting.child().stdout.take().unwrap();
+        std::thread::spawn(move || {
+            for line in std::io::BufReader::new(stdout).lines() {
+                said.lock().unwrap().push(line.unwrap());
+            }
+        })
+    };
+    let question = lab.question();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    let resolve_line = format!("`oath approval resolve {question} <");
+    while !said
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|line| line.contains(&resolve_line))
+    {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "it never said how to answer: {:?}",
+            said.lock().unwrap()
+        );
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    {
+        let lines = said.lock().unwrap();
+        let asked = lines
+            .iter()
+            .position(|line| line == &format!("waiting   approval {question}"))
+            .unwrap_or_else(|| panic!("{lines:?}"));
+        let shown = &lines[asked..];
+        assert!(shown.iter().any(|line| line == "  sends:"), "{shown:?}");
+        let call = shown
+            .iter()
+            .find(|line| line.starts_with("  \u{2502} ") && line.contains("first"))
+            .unwrap_or_else(|| panic!("no gutter line holds the query: {shown:?}"));
+        assert!(call.contains("first\\n\\u{202E}second"), "{call}");
+        assert!(!call.contains('\u{202E}'), "{call}");
+        assert!(
+            shown.iter().any(|line| line.starts_with("  \u{2026} ")
+                && line.contains(&format!("`oath approval show {question}` prints it whole"))),
+            "past the bound, it says how to read it whole: {shown:?}"
+        );
+    }
+    succeed(
+        lab.oath(&["approval", "resolve", &question.to_string(), "deny"]),
+        "resolve",
+    );
+    let ended = prompting.wait_with_output();
+    reading.join().unwrap();
+    assert!(
+        ended.status.success(),
+        "{}",
+        String::from_utf8_lossy(&ended.stderr)
+    );
 }
 
 // ("Hosts"): a daemon wakes a call from Python from the answer its approval

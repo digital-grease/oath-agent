@@ -60,7 +60,8 @@ impl World {
             Arc::clone(&writer),
             Arc::clone(&artifacts),
             Arc::clone(&clock),
-            RuntimeConfig::new(&workspace, ModelSource::Scripted { script: answers(1) }),
+            RuntimeConfig::new(&workspace, ModelSource::Scripted { script: answers(1) })
+                .with_disk_floor(oath_runtime::disk::DiskFloor::ample_for_tests()),
         )
         .map_err(|e| BenchError::from_cause("a runtime", e))?;
         let session_id = rt
@@ -127,7 +128,8 @@ impl Served {
             ModelSource::Scripted {
                 script: script.to_owned(),
             },
-        );
+        )
+        .with_disk_floor(oath_runtime::disk::DiskFloor::ample_for_tests());
         let config = DaemonConfig::new(endpoint.clone(), data, runtime);
         let daemon: Arc<Daemon> =
             Daemon::open(&config).map_err(|e| BenchError::from_cause("the daemon", e))?;

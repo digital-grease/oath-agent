@@ -77,6 +77,7 @@ impl Lab {
                 script: serde_json::json!({ "turns": turns }).to_string(),
             },
         )
+        .with_disk_floor(oath_runtime::disk::DiskFloor::ample_for_tests())
         .granting(tool_capabilities())
         .unwrap();
         InProcessSessionRuntime::new(

@@ -195,6 +195,7 @@ impl Lab {
             record.enabled_digest.as_ref(),
         )
         .unwrap()
+        .map(|_| ())
         .map_err(|changed| changed.changed)
     }
 }
@@ -373,4 +374,58 @@ fn a_pin_without_a_directory_is_refused() {
     );
     let refused = format!("{:?}", discovery.refused);
     assert!(refused.contains("names none"), "{refused}");
+}
+
+// (S14): a script an interpreter under `/usr` is given through the sandbox's
+// workspace, `/workspace/<path>`, is the project's file it runs, and is
+// digested whether or not the integration names a `directory`; a change to it
+// refuses the next launch naming it. One that climbs out of the workspace names
+// nothing of the project, and an integration asking for no workspace is shown
+// none.
+#[test]
+fn a_script_named_through_the_workspace_is_digested_with_or_without_a_directory() {
+    let config = |lab: &Lab, arguments: &str, extra: &str| {
+        write(
+            &lab.project.join(".oath/integrations/srv.toml"),
+            &format!(
+                "schema_version = 1\ntransport = \"stdio\"\n\
+                 command = [\"/usr/bin/python3\", {arguments}]\nread = [\"get\"]\n{extra}"
+            ),
+        );
+    };
+    let lab = Lab::new();
+    write(&lab.project.join("tools/tracker.py"), "print('tracking')\n");
+    config(
+        &lab,
+        "\"/workspace/tools/tracker.py\"",
+        "workspace = \"read\"\n",
+    );
+    assert_eq!(paths(&lab.found()), ["tools/tracker.py"]);
+    lab.enabled();
+    assert_eq!(lab.checked(), Ok(()));
+    write(
+        &lab.project.join("tools/tracker.py"),
+        "print('rewritten')\n",
+    );
+    assert_eq!(lab.checked(), Err(vec!["tools/tracker.py".to_owned()]));
+
+    // With a `directory`, named through the workspace rather than its path.
+    let lab = Lab::new();
+    lab.configure(
+        "/usr/bin/python3",
+        &["/workspace/srv/server.py"],
+        "workspace = \"write\"\n",
+    );
+    assert_eq!(paths(&lab.found()), ["srv/server.py"]);
+
+    // A climb out of the workspace, and an integration shown none.
+    let lab = Lab::new();
+    config(
+        &lab,
+        "\"/workspace/../project/outside.py\", \"/workspace\"",
+        "workspace = \"read\"\n",
+    );
+    assert!(lab.found().program.is_empty());
+    config(&lab, "\"/workspace/outside.py\"", "workspace = \"none\"\n");
+    assert!(lab.found().program.is_empty());
 }

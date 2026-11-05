@@ -6,10 +6,10 @@
 //! user by being that user's process.
 
 use std::path::Path;
-use std::process::{Command, Output};
+use std::process::Output;
 
 fn oath(dir: &Path, arguments: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_oath"))
+    crate::scratch::oath_command()
         .arg("--data-dir")
         .arg(dir.join("data"))
         // Policy files are read from where this test says, not from the

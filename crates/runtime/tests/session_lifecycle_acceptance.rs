@@ -116,6 +116,7 @@ impl Lab {
                     .to_string(),
             },
         )
+        .with_disk_floor(oath_runtime::disk::DiskFloor::ample_for_tests())
         .granting(tool_capabilities())
         .unwrap()
         .with_state_dir(self.state_dir())

@@ -7,7 +7,6 @@
 //! workspace, and the inherited one is not among them.
 
 use std::os::fd::AsRawFd;
-use std::process::Command;
 
 use rustix::io::{FdFlags, fcntl_dupfd_cloexec, fcntl_setfd};
 
@@ -34,7 +33,7 @@ fn a_descriptor_the_binary_inherits_never_reaches_the_sandbox() {
     std::fs::write(&script, LIST_SCRIPT).unwrap();
 
     let oath = |arguments: &[&str]| {
-        let output = Command::new(env!("CARGO_BIN_EXE_oath"))
+        let output = crate::scratch::oath_command()
             .arg("--data-dir")
             .arg(&data)
             .args(arguments)

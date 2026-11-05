@@ -465,6 +465,7 @@ impl Seeded {
                 script: script(turns),
             },
         )
+        .with_disk_floor(oath_runtime::disk::DiskFloor::ample_for_tests())
         .granting(oath_runtime::tool_capabilities())
         .unwrap()
         .with_state_dir(dir.join("state"));

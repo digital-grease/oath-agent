@@ -59,6 +59,7 @@ impl Harness {
                 script: serde_json::json!({ "turns": script }).to_string(),
             },
         )
+        .with_disk_floor(oath_runtime::disk::DiskFloor::ample_for_tests())
         .granting(tool_capabilities())
         .unwrap();
         let runtime = InProcessSessionRuntime::new(
@@ -544,6 +545,7 @@ impl Live {
 
     fn runtime(&self) -> InProcessSessionRuntime {
         let config = RuntimeConfig::new(self.dir.path().join("workspace"), ModelSource::Configured)
+            .with_disk_floor(oath_runtime::disk::DiskFloor::ample_for_tests())
             .granting(tool_capabilities())
             .unwrap()
             .with_extension_directories(oath_runtime::extensions::ExtensionDirectories {

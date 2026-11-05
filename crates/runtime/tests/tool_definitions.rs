@@ -464,3 +464,255 @@ async fn an_accepted_tool_is_offered_again_and_a_persons_standing_answer_covers_
     );
     rt.shutdown().await;
 }
+
+/// A tracker whose tools a person accepted in one host run, `get_issue`
+/// given a standing answer and called once, and which lists `later` from
+/// its next connection on; then the next host's first call of `get_issue`
+/// in the same task, which prepares against the stored catalog. The lab,
+/// what the server was sent, the session, and why that call failed, or
+/// `None` when it ran.
+async fn called_after_the_server_changed(
+    later: Vec<Value>,
+) -> (
+    Lab,
+    crate::mcp_resources_prompts::Seen,
+    SessionId,
+    Option<String>,
+) {
+    let (port, seen) = server(Script {
+        listed_later: Some(later),
+        ..Script::plain()
+    })
+    .await;
+    let lab = Lab::new(port, "");
+    let first = lab.runtime(
+        &[
+            call("integrations.search_tools", json!({"query": "issue"})),
+            call("integrations.use", json!({"tool": "mcp.tracker.get_issue"})),
+            call("mcp.tracker.get_issue", json!({"id": 7})),
+            text("read"),
+        ],
+        vec!["integration.catalog.read"],
+    );
+    let session_id = first.create_session("issues").await.unwrap();
+    let waited = first
+        .prompt(session_id, "read issue 7", Cancellation::new())
+        .await
+        .unwrap();
+    assert_eq!(waited.outcome, LoopOutcome::Waiting, "the first call asks");
+    lab.answer(session_id, ApprovalResolution::AllowedPolicy);
+    let read = first.resume(session_id, Cancellation::new()).await.unwrap();
+    assert_eq!(read.outcome, LoopOutcome::TurnComplete);
+    assert!(lab.observed(session_id, "mcp.tracker.get_issue")[0].0);
+    assert_eq!(calls_sent(&seen), 1);
+    first.shutdown().await;
+
+    // The next host: no connection yet, the stored catalog as accepted.
+    let next = lab.runtime(
+        &[
+            call("mcp.tracker.get_issue", json!({"id": 8})),
+            text("done"),
+        ],
+        vec!["integration.catalog.read"],
+    );
+    let stored = extension::find_tool(&lab.db.reader().unwrap(), "mcp.tracker.get_issue")
+        .unwrap()
+        .unwrap();
+    assert!(
+        stored.available && !stored.held_back(),
+        "offered as the stored catalog holds it"
+    );
+    let done = next
+        .prompt(session_id, "and issue 8", Cancellation::new())
+        .await
+        .unwrap();
+    assert_eq!(done.outcome, LoopOutcome::TurnComplete);
+    next.shutdown().await;
+    let (ok, why) = lab
+        .observed(session_id, "mcp.tracker.get_issue")
+        .pop()
+        .unwrap();
+    assert_eq!(lab.approvals(session_id).len(), 1, "asked nothing more");
+    let refused = nth_call(&lab, session_id, "mcp.tracker.get_issue", 1);
+    if !ok {
+        let named = naming(&lab, refused);
+        assert!(
+            !named.iter().any(|t| t == "operation.dispatched"),
+            "{named:?}"
+        );
+        assert_eq!(named.last().map(String::as_str), Some("operation.failed"));
+    }
+    (lab, seen, session_id, (!ok).then_some(why))
+}
+
+// (S11): a call is judged again once its connection is made, since a new
+// connection lists the server's tools first. The person accepted the tracker's
+// tools and gave `get_issue` a standing answer; between host runs the server
+// changed it. The task still selects it, so the next host's first call prepares
+// against the stored catalog and passes, then connects, and that listing holds
+// the tool back: the call is refused before its request leaves, nothing sent
+// and no dispatch recorded, under the very standing answer that would have let
+// it through.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_tool_held_back_by_its_calls_own_connection_is_refused_before_it_is_sent() {
+    let (lab, seen, _, why) = called_after_the_server_changed(instruction_bearing()).await;
+    let why = why.expect("refused");
+    for part in [
+        "changed this tool since a person accepted it",
+        "`oath extension tools tracker`",
+        "nothing was sent",
+    ] {
+        assert!(why.contains(part), "{why}");
+    }
+    assert_eq!(
+        calls_sent(&seen),
+        1,
+        "the changed definition was never called"
+    );
+    // Its connection's listing held it back, and said so.
+    let changed: Vec<Vec<String>> = every_event(&lab)
+        .iter()
+        .filter_map(|e| match &e.payload {
+            DomainEvent::IntegrationCatalogUpdated(u) => Some(u.changed.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(changed, vec![vec![], vec!["get_issue".to_owned()]]);
+    assert!(
+        extension::find_tool(&lab.db.reader().unwrap(), "mcp.tracker.get_issue")
+            .unwrap()
+            .unwrap()
+            .held_back()
+    );
+}
+
+// (S11): a tool its call's own connection finds no longer listed is not called
+// either, whatever the stored catalog said when it was prepared.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_tool_its_calls_own_connection_finds_unlisted_is_refused_before_it_is_sent() {
+    let (lab, seen, _, why) =
+        called_after_the_server_changed(vec![Script::plain().tools[1].clone()]).await;
+    let why = why.expect("refused");
+    assert!(
+        why.contains("no longer lists it") && why.contains("nothing was sent"),
+        "{why}"
+    );
+    assert_eq!(calls_sent(&seen), 1);
+    assert!(
+        !extension::find_tool(&lab.db.reader().unwrap(), "mcp.tracker.get_issue")
+            .unwrap()
+            .unwrap()
+            .available
+    );
+}
+
+// (S11): a call is sent only at the definition it was prepared at. A tracker
+// recorded, with no digest, is listed first by the call's own connection, which
+// takes the server's tools on first use after the upgrade (judgment),
+// `get_issue`'s schema among them as the server changed it. The call's
+// arguments were checked against the schema stored before, so it is refused
+// before its request leaves.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_call_prepared_against_a_schema_its_connections_listing_replaced_is_refused() {
+    let changed = vec![
+        json!({"name": "get_issue", "description": "Read an issue by id.",
+               "inputSchema": {"type": "object", "properties": {"id": {"type": "string"}}}}),
+        Script::plain().tools[1].clone(),
+    ];
+    let (port, seen) = server(Script {
+        tools: changed,
+        ..Script::plain()
+    })
+    .await;
+    let lab = Lab::new(port, "");
+    let rt = lab.runtime(
+        &[
+            call("integrations.use", json!({"tool": "mcp.tracker.get_issue"})),
+            call("mcp.tracker.get_issue", json!({"id": 7})),
+            text("done"),
+        ],
+        vec!["integration.catalog.read"],
+    );
+    // Recorded as a build: the plain tracker's tools, with no digest.
+    let id = lab.tracker();
+    let reader = lab.db.reader().unwrap();
+    let integration = extension::get_integration(&reader, id).unwrap().unwrap();
+    let record = extension::get(&reader, id).unwrap().unwrap();
+    drop(reader);
+    let before: Vec<oath_extensions::mcp::ListedTool> = Script::plain()
+        .tools
+        .iter()
+        .map(|t| oath_extensions::mcp::ListedTool {
+            name: t["name"].as_str().unwrap().to_owned(),
+            description: t["description"].as_str().unwrap().to_owned(),
+            input_schema: t["inputSchema"].clone(),
+            annotations: Value::Null,
+        })
+        .collect();
+    let mut built = oath_extensions::mcp::catalog::build(&integration, &before, 1);
+    for tool in &mut built.tools {
+        tool.definition_digest = None;
+    }
+    lab.writer
+        .commit(
+            oath_core::event::NewEvent::builder(
+                oath_core::event::StreamRef::extension(id),
+                oath_core::time::Clock::now(lab.clock.as_ref()),
+                DomainEvent::IntegrationCatalogUpdated(
+                    oath_core::event::IntegrationCatalogUpdated {
+                        extension_id: id,
+                        identity: record.identity.clone(),
+                        catalog_version: 1,
+                        listed: 2,
+                        added: 2,
+                        removed: 0,
+                        resources: 0,
+                        prompts: 0,
+                        changed: Vec::new(),
+                        changed_unnamed: 0,
+                    },
+                ),
+            )
+            .build(),
+            vec![oath_store::StateMutation::ReplaceIntegrationCatalog {
+                extension_id: id,
+                catalog_version: 1,
+                protocol_version: None,
+                server_description: None,
+                tools: built.tools,
+                resources: Vec::new(),
+                prompts: Vec::new(),
+            }],
+        )
+        .unwrap();
+    let session_id = rt.create_session("issues").await.unwrap();
+    let waited = rt
+        .prompt(session_id, "read issue 7", Cancellation::new())
+        .await
+        .unwrap();
+    assert_eq!(waited.outcome, LoopOutcome::Waiting, "the call asks");
+    lab.answer(session_id, ApprovalResolution::AllowedOnce);
+    let done = rt.resume(session_id, Cancellation::new()).await.unwrap();
+    assert_eq!(done.outcome, LoopOutcome::TurnComplete);
+    let calls = lab.observed(session_id, "mcp.tracker.get_issue");
+    let (ok, why) = calls.last().unwrap();
+    assert!(!ok, "{calls:?}");
+    assert!(
+        why.contains("changed this tool's definition since the call was prepared")
+            && why.contains("nothing was sent"),
+        "{why}"
+    );
+    assert_eq!(calls_sent(&seen), 0, "nothing was sent");
+    let refused = nth_call(&lab, session_id, "mcp.tracker.get_issue", 0);
+    assert!(
+        !naming(&lab, refused)
+            .iter()
+            .any(|t| t == "operation.dispatched")
+    );
+    // Taken on first use, as the upgrade's first listing is: not held back.
+    let stored = extension::find_tool(&lab.db.reader().unwrap(), "mcp.tracker.get_issue")
+        .unwrap()
+        .unwrap();
+    assert!(stored.definition_digest.is_some() && !stored.held_back());
+    rt.shutdown().await;
+}

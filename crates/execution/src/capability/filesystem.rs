@@ -539,7 +539,9 @@ impl LocalFilesystem {
     /// resolved, when either is or lies within a secret path; and, when neither
     /// is, a regular file with more than one name another of which is, by its
     /// own path, judged so too when the folder is too large to look through for
-    /// one, since that cannot be ruled out.
+    /// one, since that cannot be ruled out. A repository's configuration that
+    /// holds a credential is one by its resolved path, judged from what it
+    /// holds.
     fn secrets_reached(&self, tree: &Tree, named: &str, resolved: &Resolved<'_>) -> Vec<String> {
         let rules = self.classified.secrets().rules();
         let mut reached: Vec<String> = Vec::new();
@@ -550,6 +552,10 @@ impl LocalFilesystem {
             if rules.is_secret(&candidate) && !reached.contains(&candidate) {
                 reached.push(candidate);
             }
+        }
+        let relative = resolved.relative();
+        if !reached.contains(&relative) && configuration_holds_credential(resolved) {
+            reached.push(relative);
         }
         if reached.is_empty()
             && let Some(identity) = resolved.linked_file()
@@ -642,6 +648,25 @@ impl LocalFilesystem {
         Ok(())
     }
 
+    /// Refuse unless `authorization` covers reading `resolved` when it is a
+    /// repository's configuration whose `text`, as the effect read it, holds
+    /// a credential: judged from the bytes returned, so one given a
+    /// credential since it was authorized is not handed back without its
+    /// read.
+    fn require_credential_read(
+        authorization: &Authorization,
+        resolved: &Resolved<'_>,
+        text: &str,
+    ) -> CapabilityResult<()> {
+        if resolved.repository_configuration()
+            && crate::secret_paths::judge_git_config(text.as_bytes())
+                != crate::secret_paths::GitConfig::Clean
+        {
+            authorization.require_secret(&resolved.relative())?;
+        }
+        Ok(())
+    }
+
     /// The same capability over a child's view: `root` is the view's
     /// directory, and every authorization it asks for names the view.
     #[must_use]
@@ -719,6 +744,23 @@ impl LocalFilesystem {
         #[allow(clippy::useless_conversion)]
         let links = u64::from(stat.st_nlink);
         Ok((text, identity(&stat), links))
+    }
+}
+
+/// Whether `resolved` names a repository's configuration that holds a
+/// credential, a secret path judged from its content: read through the
+/// resolution's own handle, without following a link and without blocking,
+/// bounded, and judged as the launch walk judges one. One that is no longer the
+/// file resolved, or cannot be read, is judged to hold one, failing closed.
+fn configuration_holds_credential(resolved: &Resolved<'_>) -> bool {
+    if !resolved.repository_configuration() {
+        return false;
+    }
+    match resolved.open_read() {
+        Ok(Some((file, _))) => crate::secret_paths::configuration_holds_credential(file),
+        // No regular file now: nothing a read of it returns.
+        Ok(None) => false,
+        Err(_) => true,
     }
 }
 
@@ -1024,6 +1066,7 @@ impl FilesystemCapability for LocalFilesystem {
         // Never a secret path unasked.
         self.require_secrets(authorization, &tree, path, &resolved)?;
         let (text, _, _) = self.read_resolved(&resolved, path)?;
+        Self::require_credential_read(authorization, &resolved, &text)?;
         if text.len() as u64 > max_bytes {
             return Err(CapabilityError::UnsupportedOperation {
                 detail: format!(
@@ -1050,6 +1093,7 @@ impl FilesystemCapability for LocalFilesystem {
         // A secret path is read only under its own read.
         self.require_secrets(&authorization, &tree, &request.path, &resolved)?;
         let (text, _, _) = self.read_resolved(&resolved, &request.path)?;
+        Self::require_credential_read(&authorization, &resolved, &text)?;
         let all = split_lines(&text);
         let total_lines = all.len() as u64;
 
@@ -1497,11 +1541,13 @@ impl Searching<'_> {
     /// Search the file at `shown`, reached as `reached` through a link,
     /// which `open` opens, as a read opens one: judged a regular file on its
     /// handle, bounded, and UTF-8; and left out, counted, when it is a
-    /// secret path whose read is not held standing.
+    /// secret path whose read is not held standing, a repository's
+    /// `configuration` among them when what it holds is a credential.
     fn search(
         &mut self,
         shown: &Path,
         reached: Option<&str>,
+        configuration: bool,
         open: impl FnOnce() -> Option<(std::fs::File, rustix::fs::Stat)>,
         budget: &mut Budget,
     ) {
@@ -1547,6 +1593,16 @@ impl Searching<'_> {
         let Ok(text) = text_of(file, &stat, &relative) else {
             return;
         };
+        // A repository's configuration holding a credential, judged from
+        // the bytes read, by the path a grant names.
+        if configuration
+            && crate::secret_paths::judge_git_config(text.as_bytes())
+                != crate::secret_paths::GitConfig::Clean
+            && !(self.held)(reached.unwrap_or(&relative))
+        {
+            self.left_out += 1;
+            return;
+        }
         let hits_before = self.hits.len();
         for (index, line) in text.lines().enumerate() {
             if !line.contains(&self.request.query) {
@@ -1579,9 +1635,31 @@ impl walk::Visitor for Searching<'_> {
         shown: &Path,
         budget: &mut Budget,
     ) -> std::io::Result<()> {
+        self.file_at(dir, name, shown, shown, budget)
+    }
+
+    fn file_at(
+        &mut self,
+        dir: &OwnedFd,
+        name: &OsStr,
+        shown: &Path,
+        real: &Path,
+        budget: &mut Budget,
+    ) -> std::io::Result<()> {
+        // Under a linked directory a file is judged by where it is too, not
+        // only by the link's name: a secret rule that names a directory,
+        // `**/.kube/config` or a policy file's `vault`, would otherwise miss
+        // it.
+        let reached = (real != shown).then(|| crate::isolation::manifest::written(real));
+        let configuration = crate::isolation::handles::repository_configuration(
+            name,
+            real.parent().and_then(Path::file_name),
+            dir,
+        );
         self.search(
             shown,
-            None,
+            reached.as_deref(),
+            configuration,
             || walk::open_regular(dir, name).ok().flatten(),
             budget,
         );
@@ -1615,6 +1693,7 @@ impl walk::Visitor for Searching<'_> {
             self.search(
                 shown,
                 Some(&reached),
+                resolved.repository_configuration(),
                 || resolved.open_read().ok().flatten(),
                 budget,
             );

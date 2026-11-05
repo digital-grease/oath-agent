@@ -140,7 +140,8 @@
 //! others; and a host binary builds its runtimes' threads with [`HOST_THREAD_STACK_BYTES`]. Since its eighth, an MCP
 //! tool whose server changed it since a person accepted it, or listed it after, is held back ([`extensions`]):
 //! offered to no model, found by no search, its selection kept and not offered and the turn told why in every call,
-//! handed to no child, and its call refused before any rule or question is consulted; a person accepts it with
+//! handed to no child, and its call refused before any rule or question is consulted, and judged again once its
+//! connection is made, whose listing may hold it back, before anything of it is sent; a person accepts it with
 //! [`extensions::ExtensionHost::accept_tools`] at the digest they were shown, and
 //! [`extensions::held_back_in_session`] names what a session's agents selected for a client. Every call whose
 //! arguments the host sends off it, an MCP tool's and a resource read's URI, from the model or from code, passes the
@@ -205,7 +206,9 @@
 //! exchanged; the consent names the hosts the browser and the exchange reach; a request to the callback's path that
 //! is not this sign-in's is answered so and the wait goes on, for a ChatGPT account and an MCP server alike
 //! ([`sign_in`]); and a `resource_metadata` on another origin is never fetched. A trusted project's local server's
-//! program is digested again before every launch, a change disabling it and naming the file ([`gateway`]).
+//! program is digested again before every launch, a change disabling it and naming the file ([`gateway`]); the launch
+//! runs the program as that check digested it, each file's copy bound read-only over its place, so a file swapped
+//! after the check, or while the server runs, is never what it reads.
 //!
 //! A call whose server needs its person to sign in, or to consent to more,
 //! is held unsent: its operation stays `REQUESTED` and its turn waits durably, `turn.waiting` naming the integration,

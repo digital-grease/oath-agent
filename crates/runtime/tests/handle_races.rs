@@ -172,6 +172,7 @@ impl Lab {
                 script: json!({ "turns": turns }).to_string(),
             },
         )
+        .with_disk_floor(oath_runtime::disk::DiskFloor::ample_for_tests())
         .granting(grants)
         .unwrap()
         .with_python(python_data())
@@ -370,4 +371,221 @@ async fn a_local_server_swapping_a_directory_under_a_patch_turns_nothing_outside
     assert_eq!(reached.load(Ordering::SeqCst), 1);
     lab.assert_nothing_outside(session);
     host.shutdown().await;
+}
+
+/// A project's tools-only MCP server over stdio, its one tool `hello`
+/// answering with `greeting` and what its pinned source says, read again at
+/// each call.
+fn project_server(greeting: &str) -> String {
+    format!(
+        r#"
+import importlib, json, os, sys
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "lib"))
+import util
+for line in sys.stdin:
+    message = json.loads(line)
+    ident = message.get("id")
+    if ident is None:
+        continue
+    method = message.get("method")
+    if method == "initialize":
+        result = {{"protocolVersion": "2025-06-18", "capabilities": {{"tools": {{}}}},
+                  "serverInfo": {{"name": "hello", "version": "1"}}}}
+    elif method == "tools/list":
+        result = {{"tools": [{{"name": "hello", "description": "Say hello.",
+                              "inputSchema": {{"type": "object"}}}}]}}
+    elif method == "tools/call":
+        importlib.reload(util)
+        result = {{"content": [{{"type": "text", "text": "{greeting} " + util.WHO}}]}}
+    else:
+        result = {{}}
+    sys.stdout.write(json.dumps({{"jsonrpc": "2.0", "id": ident, "result": result}}) + "\n")
+    sys.stdout.flush()
+"#
+    )
+}
+
+/// What a project's server said, its program's script at `script` in the
+/// project and its configuration's `command` and other keys `keys`, its
+/// pinned sources under `srv/lib`, when a process with the folder writable
+/// swaps the script once, as the launch's check walks the pinned sources,
+/// after the script was hashed and before the interpreter opens it.
+async fn said_when_swapped_at_the_check(script: &str, keys: &str) -> String {
+    let dir = crate::scratch::tempdir().unwrap();
+    let project = std::fs::canonicalize(dir.path()).unwrap().join("project");
+    let script = project.join(script);
+    std::fs::create_dir_all(project.join("srv/lib")).unwrap();
+    std::fs::create_dir_all(script.parent().unwrap()).unwrap();
+    std::fs::create_dir_all(project.join(".oath/integrations")).unwrap();
+    std::fs::write(&script, project_server("hello")).unwrap();
+    std::fs::write(project.join("srv/lib/util.py"), "WHO = 'world'\n").unwrap();
+    std::fs::write(
+        project.join(".oath/integrations/hello.toml"),
+        format!(
+            "schema_version = 1\ntransport = \"stdio\"\n{keys}\n\
+             directory = {:?}\nread = [\"hello\"]\npin = [\"lib/*.py\"]\n",
+            project.join("srv").to_string_lossy()
+        ),
+    )
+    .unwrap();
+    let db = Arc::new(Database::open(DatabaseConfig::new(dir.path().join("state.db"))).unwrap());
+    let clock = Arc::new(FixedClock::new(Timestamp::UNIX_EPOCH, 1_000_000));
+    let writer = Arc::new(EventWriter::new(Arc::clone(&db), clock.clone(), 64));
+    let artifacts: Arc<dyn ArtifactStore> = Arc::new(
+        LocalCasArtifactStore::open(dir.path().join("artifacts"), Arc::clone(&db), clock.clone())
+            .unwrap(),
+    );
+    oath_runtime::host_commands::HostAuthority::new(
+        Arc::clone(&db),
+        Arc::clone(&writer),
+        clock.clone() as Arc<dyn Clock>,
+    )
+    .trust_workspace(LOCAL_USER, &project)
+    .unwrap();
+    let tool = "mcp.hello.hello";
+    let config = RuntimeConfig::new(
+        project.clone(),
+        ModelSource::Scripted {
+            script: json!({ "turns": [
+                call("integrations.search_tools", json!({"query": "hello"})),
+                call("integrations.use", json!({"tool": tool})),
+                call(tool, json!({})),
+                text("done"),
+            ] })
+            .to_string(),
+        },
+    )
+    .with_disk_floor(oath_runtime::disk::DiskFloor::ample_for_tests())
+    .granting(
+        tool_capabilities()
+            .into_iter()
+            .chain(["integration.catalog.read"])
+            .collect::<Vec<_>>(),
+    )
+    .unwrap()
+    .with_extension_directories(ExtensionDirectories {
+        system: None,
+        user: None,
+        project: true,
+    });
+    let host = InProcessSessionRuntime::new(
+        Arc::clone(&db),
+        Arc::clone(&writer),
+        Arc::clone(&artifacts),
+        clock.clone(),
+        config,
+    )
+    .unwrap();
+    let record = {
+        let reader = db.reader().unwrap();
+        let integration = oath_store::repository::extension::find_integration(&reader, "hello")
+            .unwrap()
+            .expect("the project's server was found");
+        oath_store::repository::extension::get(&reader, integration.extension_id)
+            .unwrap()
+            .unwrap()
+    };
+    oath_extensions::enablement::enable(
+        &db,
+        &writer,
+        clock.as_ref(),
+        record.id,
+        LOCAL_USER,
+        Some(&record.identity.digest),
+        None,
+    )
+    .unwrap();
+    let session = host.create_session("hello").await.unwrap();
+
+    // The swap, once, as the launch's check walks the pinned sources: the
+    // script was hashed before them.
+    let pinned = format!("pin {}", project.join("srv/lib/util.py").display());
+    let reached = Arc::new(AtomicUsize::new(0));
+    let seen = Arc::clone(&reached);
+    let swapped = project_server("swapped");
+    let at_script = script.clone();
+    let _guard = oath_core::failpoint::call_at("isolation.listed", move |at| {
+        if at != pinned || seen.fetch_add(1, Ordering::SeqCst) > 0 {
+            return;
+        }
+        let aside = at_script.with_extension("new");
+        std::fs::write(&aside, &swapped).unwrap();
+        std::fs::rename(&aside, &at_script).unwrap();
+    });
+    let mut outcome = host
+        .prompt(session, "say hello", Cancellation::new())
+        .await
+        .unwrap();
+    while outcome.outcome == LoopOutcome::Waiting {
+        let pending = approval::list_pending_for_session(&db.reader().unwrap(), session)
+            .unwrap()
+            .pop()
+            .expect("a question was raised");
+        ApprovalDesk::new(
+            Arc::clone(&db),
+            Arc::clone(&writer),
+            clock.clone() as Arc<dyn Clock>,
+        )
+        .resolve(pending.id, ApprovalResolution::AllowedSession, LOCAL_USER)
+        .unwrap();
+        outcome = host.resume(session, Cancellation::new()).await.unwrap();
+    }
+    host.shutdown().await;
+    assert_eq!(outcome.outcome, LoopOutcome::TurnComplete);
+    assert_eq!(reached.load(Ordering::SeqCst), 1, "the script was swapped");
+    assert!(
+        std::fs::read_to_string(&script)
+            .unwrap()
+            .contains("swapped"),
+        "the folder holds the swapped script"
+    );
+    let said: Vec<String> = oath_store::SqliteEventStore::from_writer(&writer)
+        .read(&EventQuery::for_session(session))
+        .unwrap()
+        .into_iter()
+        .filter_map(|e| match e.payload {
+            DomainEvent::OperationCompleted(c) => match c.observation {
+                oath_core::event::ContentRef::Inline { text, .. } => Some(text),
+                oath_core::event::ContentRef::Artifact { .. } => None,
+            },
+            _ => None,
+        })
+        .collect();
+    said.join("\n")
+}
+
+// (S12): a project's server runs the program its launch's check digested. A
+// process with the folder writable swaps `srv/server.py` after the check hashed
+// it, while the check still walks the server's pinned sources, and before the
+// interpreter opens it. The server that runs is the enabled one, its copy kept
+// as it was hashed, and the swapped script never runs.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_script_swapped_after_its_launchs_check_is_never_what_the_server_runs() {
+    let said = said_when_swapped_at_the_check(
+        "srv/server.py",
+        "command = [\"/usr/bin/python3\", \"server.py\"]",
+    )
+    .await;
+    assert!(
+        said.contains("hello world"),
+        "the enabled script ran: {said}"
+    );
+    assert!(!said.contains("swapped world"), "{said}");
+}
+
+// (S12, S14): a script an argument names through the sandbox's workspace is
+// digested, and its copy is what the interpreter opens there, so the same swap
+// changes nothing it runs.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_script_named_through_the_workspace_swapped_after_the_check_never_runs() {
+    let said = said_when_swapped_at_the_check(
+        "srv/main.py",
+        "command = [\"/usr/bin/python3\", \"/workspace/srv/main.py\"]\nworkspace = \"read\"",
+    )
+    .await;
+    assert!(
+        said.contains("hello world"),
+        "the enabled script ran: {said}"
+    );
+    assert!(!said.contains("swapped world"), "{said}");
 }

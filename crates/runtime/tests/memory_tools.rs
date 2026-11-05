@@ -94,6 +94,7 @@ impl Lab {
                 script: script.to_string(),
             },
         )
+        .with_disk_floor(oath_runtime::disk::DiskFloor::ample_for_tests())
         .granting(capabilities)
         .unwrap();
         InProcessSessionRuntime::new(
@@ -423,6 +424,7 @@ async fn a_memory_tools_operation_is_not_citable_evidence() {
             script: script.to_string(),
         },
     )
+    .with_disk_floor(oath_runtime::disk::DiskFloor::ample_for_tests())
     .granting(tool_capabilities())
     .unwrap();
     let rt = InProcessSessionRuntime::new(

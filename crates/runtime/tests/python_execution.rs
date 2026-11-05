@@ -75,6 +75,7 @@ impl Lab {
                 script: serde_json::json!({ "turns": turns }).to_string(),
             },
         )
+        .with_disk_floor(oath_runtime::disk::DiskFloor::ample_for_tests())
         .granting(grants)
         .unwrap()
     }
@@ -598,6 +599,61 @@ fn an_earlier_cells_thread_is_refused_and_its_print_is_dropped_and_counted_in_th
     assert_eq!(
         calls, ["python.execute"; 3],
         "the thread's call was never an operation"
+    );
+}
+
+// A thread the first cell starts displays while the second cell runs. The
+// display is not the second cell's: none of it is recorded, it takes none of
+// the second cell's numbers, whose own display is still its first, and the
+// second cell's result says a display frame naming another execution was
+// refused.
+#[test]
+fn an_earlier_cells_thread_displays_nothing_as_the_next() {
+    let lab = Lab::new();
+    let runtime = lab.runtime(&[
+        python(
+            "1",
+            "import threading\nfrom IPython.display import display\n\
+             go, finished = threading.Event(), threading.Event()\n\
+             def late():\n    go.wait(30)\n    \
+             display({'text/plain': 'from the thread'}, raw=True)\n    finished.set()\n\
+             threading.Thread(target=late, daemon=True).start()",
+        ),
+        python(
+            "2",
+            "from IPython.display import display\ngo.set()\nfinished.wait(30)\n\
+             display({'text/plain': 'cell two'}, raw=True)\n'done'",
+        ),
+        text("done"),
+    ]);
+    let session_id = hosted(&runtime, async {
+        let session_id = runtime.create_session("threads").await.unwrap();
+        runtime
+            .prompt(session_id, "run them", Cancellation::new())
+            .await
+            .unwrap();
+        session_id
+    });
+    let displays: Vec<(u32, Option<String>)> = lab
+        .events(session_id)
+        .into_iter()
+        .filter_map(|e| match e.payload {
+            DomainEvent::KernelDisplayProduced(display) => Some((display.index, display.text)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(displays, [(0, Some("cell two".to_owned()))]);
+    let said: Vec<String> = lab
+        .observations(session_id)
+        .into_iter()
+        .filter(|o| o.contains("kernel kernel_"))
+        .collect();
+    assert_eq!(said.len(), 2, "{said:?}");
+    assert!(!said[1].contains("from the thread"), "{}", said[1]);
+    assert!(
+        said[1].contains("1 display frame(s) naming another execution refused"),
+        "{}",
+        said[1]
     );
 }
 

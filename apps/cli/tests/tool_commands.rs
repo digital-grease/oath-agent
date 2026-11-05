@@ -10,10 +10,10 @@
 //! commands that show and accept it.
 
 use std::path::Path;
-use std::process::{Command, Output};
+use std::process::Output;
 
 fn oath(dir: &Path, arguments: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_oath"))
+    crate::scratch::oath_command()
         .current_dir(dir.join("workspace"))
         .arg("--data-dir")
         .arg(dir.join("data"))

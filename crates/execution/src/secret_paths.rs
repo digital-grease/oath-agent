@@ -13,7 +13,10 @@
 //! restricts. An exemption takes a built-in entry away and never an added one,
 //! and is matched in any case but never by a short name, which stands for more
 //! than one long name. A `.git/config` that holds a credential is one too,
-//! judged from its content ([`judge_git_config`]).
+//! judged from its content ([`judge_git_config`]): to the file tools, as to the
+//! launch walk, any repository's configuration, a `config` in a `.git`, in a
+//! submodule's repository under `.git/modules` or in a directory git takes as a
+//! repository without a `.git`.
 //!
 //! # What reading one does
 //!
@@ -396,6 +399,26 @@ pub fn judge_git_config(bytes: &[u8]) -> GitConfig {
     redact_git_config(text).map_or(GitConfig::Clean, GitConfig::Redacted)
 }
 
+/// Whether the repository configuration `file`, opened through a handle
+/// without following a link and without blocking, holds a credential, as
+/// [`judge_git_config`] judges one from at most [`MAX_GIT_CONFIG_BYTES`]
+/// and one byte of it: what makes it a secret path to the file tools. One that
+/// cannot be read is judged to hold one, as the launch walk masks it whole: a
+/// credential in it cannot be ruled out.
+#[must_use]
+pub fn configuration_holds_credential(file: std::fs::File) -> bool {
+    use std::io::Read as _;
+    let mut bytes = Vec::new();
+    if file
+        .take(MAX_GIT_CONFIG_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .is_err()
+    {
+        return true;
+    }
+    judge_git_config(&bytes) != GitConfig::Clean
+}
+
 /// `text` with every credential removed, or `None` when it holds none.
 fn redact_git_config(text: &str) -> Option<String> {
     let mut out = String::with_capacity(text.len());
@@ -484,6 +507,30 @@ fn without_userinfo(line: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // To the file tools a repository's configuration holds a credential when it
+    // does, when it is larger than the host reads to judge one, and when it
+    // cannot be read, each failing closed; a clean one does not.
+    #[test]
+    fn a_configuration_too_large_or_unreadable_is_judged_to_hold_a_credential() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config");
+        let judged = |content: &[u8]| {
+            std::fs::write(&path, content).unwrap();
+            configuration_holds_credential(std::fs::File::open(&path).unwrap())
+        };
+        assert!(!judged(b"[core]\n\tbare = false\n"));
+        assert!(judged(
+            b"[remote \"o\"]\n\turl = https://u:pw@example.com/r\n"
+        ));
+        let mut large = b"# clean\n".to_vec();
+        large.resize(usize::try_from(MAX_GIT_CONFIG_BYTES).unwrap() + 1, b'\n');
+        assert!(judged(&large));
+        // Opened to write alone: no byte of it can be read.
+        assert!(configuration_holds_credential(
+            std::fs::File::create(&path).unwrap()
+        ));
+    }
 
     fn secret(relative: &str) -> bool {
         SecretRules::built_in().is_secret(relative)

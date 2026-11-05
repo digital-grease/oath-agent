@@ -40,8 +40,11 @@
 //! ([`render::sends`]); and every character no person can see in what it prints
 //! of a question, a message, a display or a listing written as its escape. A
 //! selected tool its server changed since the person accepted it, named with its
-//! integration and the commands that show and accept it. `:accept <path>` names
-//! one held-back instruction file, accepted at the digest the snapshot showed. A
+//! integration and the commands that show and accept it. `:show <path>` prints
+//! one held-back instruction file as the host read it, revealed, its hidden
+//! characters named and its difference from the version last accepted
+//! ([`render::instruction_review`]), and `:accept <path>` accepts it at the
+//! digest `:show` printed, and a file this shell has not shown not at all. A
 //! message the provider cut off at its output limit is shown as said, followed
 //! by [`render::CUT_OFF_MARK`].
 

@@ -1579,6 +1579,47 @@ mod tests {
         );
     }
 
+    // A long session's earlier words, however many messages the checkpoint
+    // covers, are compiled whole within the budget on a route that holds the
+    // budget, the newest first: the list past the whole run is bounded, so it
+    // never pushes the rendering past such a route and down to `COMPACT`, which
+    // would cut the newest message at its two hundredth character.
+    #[test]
+    fn a_long_sessions_earlier_words_reach_a_route_that_holds_the_budget_whole() {
+        let bench = Bench::new();
+        let newest = format!(
+            "{} and never touch anything under migrations/",
+            "context ".repeat(40)
+        );
+        let older: Vec<String> = (0..1_000)
+            .map(|i| format!("message {i} {}", "w".repeat(290)))
+            .collect();
+        let mut all: Vec<&str> = older.iter().map(String::as_str).collect();
+        all.push(&newest);
+        let words = earlier_words(&all);
+        let compiled = bench
+            .compile(
+                vec![policy("be careful"), intent("rename the column"), words],
+                32_000,
+            )
+            .unwrap();
+        let chosen = compiled
+            .manifest
+            .selected_fragments
+            .iter()
+            .find(|f| f.source_ref == "checkpoint:ccheckpoint_c/requests")
+            .map(|f| f.fidelity);
+        assert_eq!(chosen, Some(Fidelity::Full));
+        assert!(
+            compiled
+                .context
+                .messages
+                .iter()
+                .any(|m| m.content.contains("never touch anything under migrations/")),
+            "the newest message whole"
+        );
+    }
+
     #[test]
     fn mandatory_material_is_never_silently_dropped() {
         // And 13. The alternative — quietly compiling without the user's

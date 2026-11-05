@@ -5,7 +5,7 @@
 //! this is the other host. Each command is its own process.
 
 use std::path::Path;
-use std::process::{Command, Output, Stdio};
+use std::process::{Output, Stdio};
 
 use oath_core::mining::{MiningFindingEntry, MiningQuery, MiningRunEntry};
 
@@ -17,7 +17,7 @@ const ANSWERS: &str = r#"{
 }"#;
 
 fn oath(dir: &Path, arguments: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_oath"))
+    crate::scratch::oath_command()
         .arg("--data-dir")
         .arg(dir.join("data"))
         .env("XDG_CONFIG_HOME", dir.join("config"))

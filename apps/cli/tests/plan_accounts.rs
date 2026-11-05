@@ -40,7 +40,7 @@ impl Env {
     }
 
     fn command(&self) -> Command {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_oath"));
+        let mut command = crate::scratch::oath_command();
         command
             .arg("--data-dir")
             .arg(self.dir.path().join("data"))

@@ -1760,6 +1760,12 @@ impl ExtensionHost {
                 crate::gateway::Launching::Call(authorization),
             )
             .await?;
+        // A new connection lists the server's tools before anything is sent,
+        // and that listing may hold this tool back; so may a listing made
+        // since the call was prepared, a sign-in's included. Judged again
+        // here, before its request leaves, so a definition no person
+        // accepted is never called.
+        self.still_as_prepared(&call)?;
         // Its request leaves the host next, once there is a connection to
         // write it.
         mark.dispatched(Vec::new())?;
@@ -1779,6 +1785,51 @@ impl ExtensionHost {
         // The service answered, and its answer is not yet recorded.
         oath_core::failpoint!("mcp.response_received");
         Ok(self.answered(context, call, outcome)?)
+    }
+
+    /// Refuse `call` unless its tool, as the catalog holds it now, is still
+    /// listed, not held back, and at the definition it was prepared at, whose
+    /// schema its arguments were checked against. Asked after the call's
+    /// connection is made, whose listing may have held it back, and before
+    /// anything of it is sent, so a call refused here was never sent.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CapabilityError::UnsupportedOperation`] for a tool held
+    /// back, with the held-back refusal, or at another definition than the
+    /// one prepared, and [`CapabilityError::NotFound`] for one no longer
+    /// listed.
+    fn still_as_prepared(&self, call: &ToolCall) -> CapabilityResult<()> {
+        let now = extension_repo::find_tool(&self.db.reader()?, &call.tool.local_name)?
+            .filter(|tool| tool.available && tool.extension_id == call.tool.extension_id)
+            .ok_or_else(|| CapabilityError::NotFound {
+                detail: "the tool's server no longer lists it; nothing was sent".to_owned(),
+            })?;
+        if now.held_back() {
+            return Err(CapabilityError::UnsupportedOperation {
+                detail: held_back_refused(&call.name, &call.tool.remote_name),
+            });
+        }
+        // Not at the definition prepared: accepted again since at another,
+        // or, for a row recorded with no digest, taken on first use by the
+        // listing after the upgrade (judgment). Its arguments were checked
+        // against a schema that is no longer the tool's, and the model chose it
+        // by words no longer its.
+        let changed = match (&call.tool.definition_digest, &now.definition_digest) {
+            (Some(prepared), Some(now)) => prepared != now,
+            _ => {
+                now.description != call.tool.description
+                    || now.input_schema != call.tool.input_schema
+            }
+        };
+        if changed {
+            return Err(CapabilityError::UnsupportedOperation {
+                detail: "the server changed this tool's definition since the call was prepared, \
+                         so its arguments were checked against another schema; nothing was sent"
+                    .to_owned(),
+            });
+        }
+        Ok(())
     }
 
     /// The result of `call`, which its server answered with `outcome`.

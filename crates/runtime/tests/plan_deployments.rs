@@ -159,6 +159,7 @@ impl Lab {
 
     fn config(&self, plan_endpoint: &str) -> RuntimeConfig {
         RuntimeConfig::new(self.dir.path().join("work"), ModelSource::Configured)
+            .with_disk_floor(oath_runtime::disk::DiskFloor::ample_for_tests())
             .granting(tool_capabilities())
             .unwrap()
             .with_extension_directories(ExtensionDirectories {

@@ -71,6 +71,7 @@ async fn sent(turns: &[Value], python: bool) -> Vec<String> {
     );
     let mut runtime_config =
         RuntimeConfig::new(dir.path().join("workspace"), ModelSource::Configured)
+            .with_disk_floor(oath_runtime::disk::DiskFloor::ample_for_tests())
             .granting(tool_capabilities())
             .unwrap()
             .with_extension_directories(ExtensionDirectories {
