@@ -20,73 +20,83 @@ Model        = replaceable reasoning engine
 
 ## Status
 
-**Complete**, of what left open. An agent works one task in one workspace, end
-to end and durably, under capabilities and a Linux sandbox; a client reaches it
-over a socket without owning any of it; and a person answers its questions,
-trusts its workspaces and writes its policy, as the user the socket says they
-are. It keeps state in a persistent Python kernel, remembers what a person
-tells it and what it learns, within the scope each applies to, and works in a
-context compiled for each call: bounded, explained, and compacted as a session
-grows, with nothing lost that the ledger holds. It hands typed tasks to child
-agents, with less authority and a share of its budget, several at once: a child
-that writes does so in its own overlay, and what it changed reaches the
-workspace only as a change set a verifier child has passed and a person has
-approved publishing. It uses the skills and MCP servers a person has
-configured, shown a bounded catalog and selecting only what it needs, each
-server and executable skill in a sandbox of its own with no more authority than
-its caller's. It routes each call among the models and deployments a person has
-configured, local or in the cloud, under policy that can keep it on this host's
-network, and falls back when a route fails without losing the session. A host
-killed at any point starts again from what it recorded: it settles everything
-its predecessor left by what the store, the files and the journals show, never
-sending an effect twice, says plainly when an outcome cannot be known, and
-continues the interrupted task without asking a person again what they had
-already answered. A person runs plugins that export its trace without being
-able to stop or reach past the host, works with it from an editor that speaks
-ACP, and lets it hand a task to a remote agent over A2A, whose answer it keeps
-as that agent's claim and never as fact. Its harness is measured as well as
-built: a corpus of cases runs sealed or live in balanced pairs, each metric
-from what was recorded or said to be unknown; experiments switch a subsystem
-off or try one bounded change and are gated before a person promotes anything;
-an eval agent drafts cases from the failures that recur in a person's own
-sessions, reading only their metadata; and nothing it learns changes how it
-runs until that person adopts it. And a person who pays for ChatGPT signs in
-with that account and serves OpenAI deployments on their plan rather than per
-token, its tokens kept where only they can read them, and a plan's limit never
-quietly moving the work to a model billed per token. A person pauses a session,
-which stops its spending and nothing else, archives it, forks it from its
-latest checkpoint into a session of its own with fresh authority, or deletes it
-and everything it held; and a turn waits, across a restart, on a background
-process or on the person's answer to its question. Every process it runs, a
-command, a kernel, a skill, an MCP server or a plugin, runs under a syscall
-filter in a cgroup of its own with memory, task and CPU bounds, and a host's
-death leaves none running; a process cannot change a nested repository or a
-path a policy protects, and one it creates is set aside and recorded; and a
-process reaches the network only through a gateway on the host, to the
-destinations it was granted, holding a stand-in the gateway swaps for the real
-credential at that credential's own destinations alone. Code in a session's
-kernel reaches memory, history, child agents, extensions, change sets and its
-task through the same tools and checks the model's own calls go through; a call
-from code that needs a person's approval waits for their answer, and a person
-restarts a kernel, sees what its code displays, shows the model an image of it
-when the model asks, and adds the packages that code imports, which no agent
-can. A person signs in to a remote MCP server whose authorization server it
-names, from a terminal, the shell or an editor, and a call that needs the
-sign-in waits for it and is sent once; an agent reads a server's resources and
-a person invokes its prompts, each kept as the server's words; a server a
-person marks private taints the task that reads from it, after which every send
-outward asks them; a trusted folder's `AGENTS.md` directs the agent, and one an
-agent may have changed waits for its person; a child is handed exactly the
-skills and tools its delegation names; and a local server or a skill reaches
-only the destinations and secrets it declared. The constraints a person set,
-the terms they gave a task and what they refused when asked, stand above a
-trusted folder's instruction files in every call of that task, and nothing an
-agent or a repository writes reaches their standing; an instruction file is
-held back only when an agent's patch wrote it, through any link; a call from
-code waits for its person's sign-in as the model's does; an image from a source
-the person marks private reaches only a model on this host's network; a client
-reads only the artifacts of the sessions it attached; and what nothing
-references is collected when a host starts.
+**Complete**, security and correctness hardening. An agent works one task in
+one workspace, end to end and durably, under capabilities and a Linux sandbox;
+a client reaches it over a socket without owning any of it; and a person
+answers its questions, trusts its workspaces and writes its policy, as the user
+the socket says they are. It keeps state in a persistent Python kernel,
+remembers what a person tells it and what it learns, within the scope each
+applies to, and works in a context compiled for each call: bounded, explained,
+and compacted as a session grows, with nothing lost that the ledger holds. It
+hands typed tasks to child agents, with less authority and a share of its
+budget, several at once: a child that writes does so in its own overlay, and
+what it changed reaches the workspace only as a change set a verifier child has
+passed and a person has approved publishing. It uses the skills and MCP servers
+a person has configured, shown a bounded catalog and selecting only what it
+needs, each server and executable skill in a sandbox of its own with no more
+authority than its caller's. It routes each call among the models and
+deployments a person has configured, local or in the cloud, under policy that
+can keep it on this host's network, and falls back when a route fails without
+losing the session. A host killed at any point starts again from what it
+recorded: it settles everything its predecessor left by what the store, the
+files and the journals show, never sending an effect twice, says plainly when
+an outcome cannot be known, and continues the interrupted task without asking a
+person again what they had already answered. A person runs plugins that export
+its trace without being able to stop or reach past the host, works with it from
+an editor that speaks ACP, and lets it hand a task to a remote agent over A2A,
+whose answer it keeps as that agent's claim and never as fact. Its harness is
+measured as well as built: a corpus of cases runs sealed or live in balanced
+pairs, each metric from what was recorded or said to be unknown; experiments
+switch a subsystem off or try one bounded change and are gated before a person
+promotes anything; an eval agent drafts cases from the failures that recur in a
+person's own sessions, reading only their metadata; and nothing it learns
+changes how it runs until that person adopts it. And a person who pays for
+ChatGPT signs in with that account and serves OpenAI deployments on their plan
+rather than per token, its tokens kept where only they can read them, and a
+plan's limit never quietly moving the work to a model billed per token. A
+person pauses a session, which stops its spending and nothing else, archives
+it, forks it from its latest checkpoint into a session of its own with fresh
+authority, or deletes it and everything it held; and a turn waits, across a
+restart, on a background process or on the person's answer to its question.
+Every process it runs, a command, a kernel, a skill, an MCP server or a plugin,
+runs under a syscall filter in a cgroup of its own with memory, task and CPU
+bounds, and a host's death leaves none running; a process cannot change a
+nested repository or a path a policy protects, and one it creates is set aside
+and recorded; and a process reaches the network only through a gateway on the
+host, to the destinations it was granted, holding a stand-in the gateway swaps
+for the real credential at that credential's own destinations alone. Code in a
+session's kernel reaches memory, history, child agents, extensions, change sets
+and its task through the same tools and checks the model's own calls go
+through; a call from code that needs a person's approval waits for their
+answer, and a person restarts a kernel, sees what its code displays, shows the
+model an image of it when the model asks, and adds the packages that code
+imports, which no agent can. A person signs in to a remote MCP server whose
+authorization server it names, from a terminal, the shell or an editor, and a
+call that needs the sign-in waits for it and is sent once; an agent reads a
+server's resources and a person invokes its prompts, each kept as the server's
+words; a server a person marks private taints the task that reads from it,
+after which every send outward asks them; a trusted folder's `AGENTS.md`
+directs the agent, and one an agent may have changed waits for its person; a
+child is handed exactly the skills and tools its delegation names; and a local
+server or a skill reaches only the destinations and secrets it declared. The
+constraints a person set, the terms they gave a task and what they refused when
+asked, stand above a trusted folder's instruction files in every call of that
+task, and nothing an agent or a repository writes reaches their standing; an
+instruction file is held back only when an agent's patch wrote it, through any
+link; a call from code waits for its person's sign-in as the model's does; an
+image from a source the person marks private reaches only a model on this
+host's network; a client reads only the artifacts of the sessions it attached;
+and what nothing references is collected when a host starts. Files shaped like
+credentials are read only when a person allows it and are masked in every
+sandbox; a socket in the folder, an editor's settings and the host's own files
+are out of a process's reach; the file tools act on exactly the path they
+authorized; and an approval shows what a call sends, with no hidden character
+kept from the person. A tool redefined after it was accepted, a project
+server's program changed since it was enabled, and a different account at a
+remote server each ask the person again. An answer cut off, an empty answer or
+a stalled stream is never taken for a finished one; a command past its timeout
+keeps what it printed; and a person's earlier words reach the model whole after
+a long session is condensed.
 
 A milestone is complete only after two sweeps: an adversarial review whose
 findings survive independent refutation, and a documentation adherence check:
@@ -232,6 +242,25 @@ What works today:
   compiled at the project's standing once the folder is trusted; skills and MCP
   tools handed to a child by name; and `network` and `env` declared by a local
   server or a skill, granted at each launch;
+- security and correctness hardening: one resolver for every workspace path,
+  walking from the folder's handle and never following a link out of it, and
+  bounded walkers for the host's scans; secret-looking files, a `.git/config`
+  holding a credential among them, a protected class for reading, asked before
+  a tool reads one and masked in every sandbox mount; sockets and FIFOs in a
+  mounted folder masked, and Landlock's socket restriction applied where the
+  kernel offers it; `.vscode`, `.idea` and the other editor settings protected;
+  a wildcard grant on a public suffix refused; an approval showing what its
+  call sends, every hidden character made visible; a tool's definition accepted
+  by digest and asked again when it changes, its schema bounded and secrets
+  screened from what a call sends; a different account at a remote server
+  resetting what the person approved for it, the sign-in's `iss` and hosts
+  checked; a project server run from copies of the files its digest covers; an
+  instruction file shown with its difference before `oath instructions accept`
+  takes it at that digest; an answer cut off or empty continued once and then
+  failed, a stalled stream ended by its own bounds, and a local server's silent
+  truncation caught; a command's output kept past its timeout; an earlier
+  execution's threads kept to their own execution; and a person's earlier words
+  compiled whole after compaction;
 - A person's constraints, the terms they gave a task and what they refused when
   asked, compiled as a fragment of their own above a trusted folder's
   instruction files and below their current words, each constraint's origin
@@ -470,6 +499,11 @@ $ cargo nextest run -p oath-store --features fault-injection --test artifact_dur
 
 ## Milestone records
 
+- Security and correctness hardening: the file tools acting on what they
+  authorized, secret-looking files, sockets and editor settings, approvals that
+  hide nothing, tool definitions and project programs held to what was
+  accepted, a server's account, cut-off and stalled answers, output kept past a
+  timeout, a person's earlier words, and what its sweep found.
 - A person's constraints above a trusted project's files, a patch's resolved
   target, a call from code waiting for its sign-in, sensitive images kept on
   the host, `artifact.get` scoped to attached sessions, unreferenced artifacts
