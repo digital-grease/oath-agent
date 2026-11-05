@@ -259,6 +259,12 @@ pub enum Method {
     /// bounds. A read.
     #[serde(rename = "approval.inspect")]
     ApprovalInspect,
+    /// Accept an MCP integration's held-back tools, changed or listed since
+    /// a person accepted its tools, at the digest the person was shown: one
+    /// tool's definition's, or the digest of every one held back. Refused when
+    /// what was shown changed since. The person's act on authority.
+    #[serde(rename = "integration.tools.accept")]
+    IntegrationToolsAccept,
 }
 
 impl Method {
@@ -319,6 +325,7 @@ impl Method {
             Self::IntegrationSignInDecline => "integration.sign_in.decline",
             Self::InstructionsAccept => "instructions.accept",
             Self::ApprovalInspect => "approval.inspect",
+            Self::IntegrationToolsAccept => "integration.tools.accept",
         }
     }
 
@@ -379,6 +386,7 @@ impl Method {
             Self::IntegrationSignInDecline,
             Self::InstructionsAccept,
             Self::ApprovalInspect,
+            Self::IntegrationToolsAccept,
         ]
     }
 
@@ -441,6 +449,7 @@ impl Method {
                 | Self::IntegrationSignInDecline
                 | Self::InstructionsAccept
                 | Self::ApprovalInspect
+                | Self::IntegrationToolsAccept
         )
     }
 }
@@ -1447,6 +1456,11 @@ pub struct ExtensionEntry {
     pub launch: Option<ExtensionLaunch>,
     /// An integration's tools.
     pub tools: Vec<IntegrationToolEntry>,
+    /// The digest of the set of its tools held back, which a person accepts
+    /// every one of at once (`integration.tools.accept` with no tool).
+    /// Additive, and absent when none is held back.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub held_back_digest: Option<String>,
     /// The session an editor's server is for.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_id: Option<SessionId>,
@@ -1678,6 +1692,44 @@ pub struct IntegrationToolEntry {
     pub classification: ToolEffect,
     /// Whether the server still lists it.
     pub available: bool,
+    /// The digest of its definition as its server last listed it, which a
+    /// person accepts it at. Additive, and absent for a tool last listed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub definition_digest: Option<String>,
+    /// Held back: its server changed it since a person accepted it, or
+    /// listed it after its integration's tools were accepted; offered to no
+    /// model and called by none until a person accepts it, with what it was
+    /// and what it is now. Additive, and absent for a tool not held back.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub held_back: Option<HeldBackDefinition>,
+}
+
+/// A held-back tool's definition as it is now and as it was accepted, for a
+/// person deciding whether to accept it. Its text is its server's, shown
+/// revealed: a client escapes each character no person can.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct HeldBackDefinition {
+    /// Its input schema as stored for a model now; its description now is
+    /// the entry's.
+    pub input_schema: serde_json::Value,
+    /// The definition a person accepted, absent for a tool listed after its
+    /// integration's tools were first accepted, which none has.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accepted: Option<AcceptedDefinition>,
+    /// The characters its description or schema holds now that no person
+    /// can see or that reorder what they see, each once, as code points;
+    /// absent when it holds none. They never reach a model.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub invisible: Vec<String>,
+}
+
+/// A tool's definition as a person accepted it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct AcceptedDefinition {
+    /// Its description.
+    pub description: String,
+    /// Its input schema.
+    pub input_schema: serde_json::Value,
 }
 
 /// Parameters for [`Method::ExtensionEnable`].
@@ -2267,6 +2319,46 @@ pub struct InstructionsAcceptResult {
     pub accepted: Vec<AcceptedInstruction>,
 }
 
+/// Parameters for [`Method::IntegrationToolsAccept`].
+///
+/// The person's act on authority: the held-back tool `tool` of the MCP
+/// integration `integration_id`, at `digest`, its definition's digest as shown;
+/// or, with no `tool`, every tool of the integration held back, at `digest`,
+/// the digest of that set as `extension.list` shows it
+/// (`ExtensionEntry::held_back_digest`). Refused when what was shown changed
+/// since, nothing accepted.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct IntegrationToolsAcceptParams {
+    /// The integration, by its extension.
+    pub integration_id: ExtensionId,
+    /// The tool, by its server's name; every one held back when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool: Option<String>,
+    /// The digest the person was shown.
+    pub digest: String,
+}
+
+/// One tool an acceptance names.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct AcceptedToolEntry {
+    /// The tool, by its server's name.
+    pub tool: String,
+    /// The digest of the definition accepted.
+    pub digest: String,
+    /// Whether this acceptance recorded it; false when it was accepted at
+    /// that digest already.
+    pub recorded: bool,
+}
+
+/// Result of [`Method::IntegrationToolsAccept`]: each tool accepted.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct IntegrationToolsAcceptResult {
+    /// The integration, by its configured name.
+    pub integration: String,
+    /// The tools, by name; none when nothing was held back.
+    pub accepted: Vec<AcceptedToolEntry>,
+}
+
 /// Parameters for [`Method::ApprovalInspect`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct ApprovalInspectParams {
@@ -2507,6 +2599,9 @@ pub enum Request {
     /// See [`ApprovalInspectParams`].
     #[serde(rename = "approval.inspect")]
     ApprovalInspect(ApprovalInspectParams),
+    /// See [`IntegrationToolsAcceptParams`].
+    #[serde(rename = "integration.tools.accept")]
+    IntegrationToolsAccept(IntegrationToolsAcceptParams),
 }
 
 impl Request {
@@ -2564,6 +2659,7 @@ impl Request {
             Self::IntegrationSignInDecline(_) => Method::IntegrationSignInDecline,
             Self::InstructionsAccept(_) => Method::InstructionsAccept,
             Self::ApprovalInspect(_) => Method::ApprovalInspect,
+            Self::IntegrationToolsAccept(_) => Method::IntegrationToolsAccept,
         }
     }
 
@@ -2626,6 +2722,10 @@ impl Request {
                 // Accepting an instruction file makes its words direct the
                 // agents of its folder.
                 | Self::InstructionsAccept(_)
+                // Accepting a tool's definition offers it to the models of
+                // every session again, and lets a person's standing answers
+                // for it cover it.
+                | Self::IntegrationToolsAccept(_)
         )
     }
 }
@@ -2787,6 +2887,9 @@ pub enum Response {
     /// See [`ApprovalInspectResult`].
     #[serde(rename = "approval.inspect")]
     ApprovalInspect(Box<ApprovalInspectResult>),
+    /// See [`IntegrationToolsAcceptResult`].
+    #[serde(rename = "integration.tools.accept")]
+    IntegrationToolsAccept(IntegrationToolsAcceptResult),
 }
 
 impl Response {
@@ -2844,6 +2947,7 @@ impl Response {
             Self::IntegrationSignInDecline(_) => Method::IntegrationSignInDecline,
             Self::InstructionsAccept(_) => Method::InstructionsAccept,
             Self::ApprovalInspect(_) => Method::ApprovalInspect,
+            Self::IntegrationToolsAccept(_) => Method::IntegrationToolsAccept,
         }
     }
 }
@@ -3085,6 +3189,38 @@ mod tests {
         assert_eq!(serde_json::from_value::<Request>(json).unwrap(), request);
         assert!(Method::all().contains(&Method::InstructionsAccept));
         assert!(Method::InstructionsAccept.has_typed_shape());
+    }
+
+    // Accepting an integration's held-back tools is the person's act on
+    // authority, under its wire name, naming the integration, the digest shown,
+    // and a tool or none; a listing's additions are absent for what has none,
+    // so an older client reads every entry it read before.
+    #[test]
+    fn accepting_held_back_tools_is_the_persons_act_with_its_wire_name() {
+        let request = Request::IntegrationToolsAccept(IntegrationToolsAcceptParams {
+            integration_id: ExtensionId::generate(),
+            tool: None,
+            digest: "blake3:00".into(),
+        });
+        assert_eq!(request.method().as_str(), "integration.tools.accept");
+        assert!(request.acts_on_authority());
+        let json = serde_json::to_value(&request).unwrap();
+        assert_eq!(json["method"], "integration.tools.accept");
+        assert!(json["params"].get("tool").is_none());
+        assert_eq!(serde_json::from_value::<Request>(json).unwrap(), request);
+        assert!(Method::all().contains(&Method::IntegrationToolsAccept));
+        assert!(Method::IntegrationToolsAccept.has_typed_shape());
+
+        let older = serde_json::json!({
+            "local_name": "mcp.github.list",
+            "remote_name": "list",
+            "description": "List.",
+            "classification": "READ",
+            "available": true,
+        });
+        let entry: IntegrationToolEntry = serde_json::from_value(older.clone()).unwrap();
+        assert_eq!(entry.held_back, None);
+        assert_eq!(serde_json::to_value(&entry).unwrap(), older);
     }
 
     #[test]

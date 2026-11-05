@@ -299,6 +299,15 @@ pub const MIGRATIONS: &[Migration] = &[
         sql: include_str!("migrations/0041_hardening.sql"),
         rebuilds_tables: false,
     },
+    // Tool definitions: the definition a person accepted a tool at, kept so a
+    // changed one is shown beside it. Its own number rather than an amendment
+    // of 0041, whose checksum a development store that applied it has recorded.
+    Migration {
+        version: 42,
+        name: "tool_acceptance",
+        sql: include_str!("migrations/0042_tool_acceptance.sql"),
+        rebuilds_tables: false,
+    },
 ];
 
 /// Every migration of the evaluation store, `eval.db`, in ascending version
@@ -2327,5 +2336,110 @@ mod tests {
             })
             .unwrap();
         assert_eq!(broken, 0);
+    }
+
+    #[test]
+    fn migration_0042_keeps_every_tool_and_gives_it_no_accepted_definition() {
+        // The definition a person accepted a tool at is kept beside the one
+        // listed, `NULL` on every row found, which the first listing after the
+        // upgrade writes with its accepted digest; every other column of every
+        // tool is kept, and an accepted schema is JSON.
+        let connection = connection();
+        connection
+            .execute_batch(
+                "CREATE TABLE schema_migrations (
+                     version    INTEGER PRIMARY KEY,
+                     name       TEXT    NOT NULL,
+                     checksum   TEXT    NOT NULL,
+                     applied_at TEXT    NOT NULL
+                 ) STRICT;",
+            )
+            .unwrap();
+        let apply = |below: i64, from: i64| {
+            for migration in MIGRATIONS
+                .iter()
+                .filter(|m| m.version >= from && m.version < below)
+            {
+                if migration.rebuilds_tables {
+                    connection
+                        .pragma_update(None, "foreign_keys", "OFF")
+                        .unwrap();
+                }
+                apply_one(&connection, migration, &checksum(migration.sql)).unwrap();
+                if migration.rebuilds_tables {
+                    connection
+                        .pragma_update(None, "foreign_keys", "ON")
+                        .unwrap();
+                }
+            }
+        };
+        apply(42, 0);
+        connection
+            .execute_batch(
+                r#"INSERT INTO extensions (id, class, publisher, name, version, digest, source,
+                       location, status, created_at, updated_at)
+                   VALUES ('ext_mcp', 'EXTERNAL_INTEGRATION', 'acme', 'github', '1', 'blake3:11',
+                           'USER', '/u/github', 'AVAILABLE', '2026-01-01T00:00:00Z',
+                           '2026-01-01T00:00:00Z');
+                   INSERT INTO integrations (extension_id, name, protocol, config)
+                   VALUES ('ext_mcp', 'github', 'MCP', '{}');
+                   INSERT INTO integration_tools (extension_id, remote_name, local_name,
+                       description, input_schema, classification, catalog_version, available,
+                       definition_digest, accepted_digest)
+                   VALUES ('ext_mcp', 'create_issue', 'mcp.github.create_issue', 'Create one.',
+                           '{"type":"object"}', 'WRITE', 1, 1, 'blake3:44', 'blake3:44');"#,
+            )
+            .unwrap();
+        let rows = |columns: &str| -> Vec<Vec<String>> {
+            let mut statement = connection
+                .prepare(&format!("SELECT {columns} FROM integration_tools"))
+                .unwrap();
+            let count = statement.column_count();
+            statement
+                .query_map([], |row| {
+                    (0..count)
+                        .map(|i| {
+                            row.get::<_, rusqlite::types::Value>(i)
+                                .map(|value| format!("{value:?}"))
+                        })
+                        .collect::<Result<Vec<_>, _>>()
+                })
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap()
+        };
+        let before = rows("*");
+        apply(43, 42);
+        assert_eq!(
+            rows(
+                "extension_id, remote_name, local_name, description, input_schema, annotations, \
+                 classification, catalog_version, available, definition_digest, accepted_digest"
+            ),
+            before,
+            "every other column of every tool kept"
+        );
+        let nulls: (Option<String>, Option<String>) = connection
+            .query_row(
+                "SELECT accepted_description, accepted_input_schema FROM integration_tools",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(nulls, (None, None), "nothing accepted was kept before");
+        assert!(
+            connection
+                .execute(
+                    "UPDATE integration_tools SET accepted_input_schema = 'not json'",
+                    [],
+                )
+                .is_err()
+        );
+        connection
+            .execute(
+                "UPDATE integration_tools SET accepted_description = 'Create one.', \
+                 accepted_input_schema = '{\"type\":\"object\"}'",
+                [],
+            )
+            .unwrap();
     }
 }

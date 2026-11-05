@@ -50,7 +50,9 @@ const REMOTE_AGENT_COLUMNS: &str = "extension_id, name, config, catalog_version,
                                     card_agent_version, card_description, card_endpoint, \
                                     card_tenant, card_streaming, card_fetched_at";
 const TOOL_COLUMNS: &str = "extension_id, remote_name, local_name, description, input_schema, \
-                            annotations, classification, catalog_version, available";
+                            annotations, classification, catalog_version, available, \
+                            definition_digest, accepted_digest, accepted_description, \
+                            accepted_input_schema";
 const SELECTION_COLUMNS: &str =
     "agent_id, task_id, extension_id, local_name, selected_at, last_used_at";
 const ACTIVATION_COLUMNS: &str = "agent_id, task_id, extension_id, digest, reference, activated_at";
@@ -337,15 +339,45 @@ pub(crate) fn replace_catalog(
             }
             .into());
         }
+        // What was accepted is kept unless the listing accepts it: only a
+        // first listing does, and a person's acceptance is its own
+        // mutation, so a listing never undoes one that committed while it
+        // was read. The three are written together.
+        let accepted = match (&tool.accepted_digest, &tool.accepted) {
+            (Some(digest), Some(definition)) => Some((
+                digest.to_string(),
+                definition.description.clone(),
+                json_to_sql(TOOLS, "accepted_input_schema", &definition.input_schema)?,
+            )),
+            (None, None) => None,
+            _ => {
+                return Err(oath_core::error::DomainError::Malformed {
+                    field: "integration_tool.accepted",
+                    reason: "a tool's accepted digest and definition are written together",
+                }
+                .into());
+            }
+        };
+        let (accepted_digest, accepted_description, accepted_schema) = match accepted {
+            Some((digest, description, schema)) => (Some(digest), Some(description), Some(schema)),
+            None => (None, None, None),
+        };
         tx.execute(
             &format!(
                 "INSERT INTO integration_tools ({TOOL_COLUMNS})
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 1)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 1, ?9, ?10, ?11, ?12)
                  ON CONFLICT(extension_id, remote_name) DO UPDATE SET
                     local_name = excluded.local_name, description = excluded.description,
                     input_schema = excluded.input_schema, annotations = excluded.annotations,
                     classification = excluded.classification,
-                    catalog_version = excluded.catalog_version, available = 1"
+                    catalog_version = excluded.catalog_version, available = 1,
+                    definition_digest = excluded.definition_digest,
+                    accepted_digest = CASE WHEN excluded.accepted_digest IS NULL
+                        THEN accepted_digest ELSE excluded.accepted_digest END,
+                    accepted_description = CASE WHEN excluded.accepted_digest IS NULL
+                        THEN accepted_description ELSE excluded.accepted_description END,
+                    accepted_input_schema = CASE WHEN excluded.accepted_digest IS NULL
+                        THEN accepted_input_schema ELSE excluded.accepted_input_schema END"
             ),
             params![
                 &id,
@@ -356,6 +388,10 @@ pub(crate) fn replace_catalog(
                 json_to_sql(TOOLS, "annotations", &tool.annotations)?,
                 enum_to_sql(&tool.classification)?,
                 version,
+                tool.definition_digest.as_ref().map(ToString::to_string),
+                accepted_digest,
+                accepted_description,
+                accepted_schema,
             ],
         )
         .map_err(|e| classify_insert_error("integration tool", tool.local_name.clone(), e))?;
@@ -496,6 +532,57 @@ pub(crate) fn drop_selection(
          WHERE agent_id = ?1 AND task_id = ?2 AND local_name = ?3",
         params![agent_id.to_string(), task_id.to_string(), local_name],
     )?;
+    Ok(())
+}
+
+/// Accept `tools` of `extension_id`'s integration, each at its digest, which
+/// must be the digest of the definition its server last listed: the
+/// definition is kept as the one accepted. Commits with
+/// `integration.tools.accepted`.
+///
+/// # Errors
+///
+/// Returns [`StoreError::InvalidTransition`] for a tool whose definition is
+/// no longer the one accepted, a listing having changed it since it was
+/// shown, so no acceptance commits for a definition a person never saw, and
+/// [`StoreError::NotFound`] for a tool the integration never listed.
+pub(crate) fn accept_tools(
+    tx: &Transaction<'_>,
+    extension_id: ExtensionId,
+    tools: &[oath_core::event::AcceptedTool],
+) -> StoreResult<()> {
+    let id = extension_id.to_string();
+    for tool in tools {
+        let changed = tx.execute(
+            "UPDATE integration_tools SET accepted_digest = definition_digest,
+                    accepted_description = description, accepted_input_schema = input_schema
+             WHERE extension_id = ?1 AND remote_name = ?2 AND definition_digest = ?3",
+            params![&id, tool.tool, tool.digest.to_string()],
+        )?;
+        if changed == 1 {
+            continue;
+        }
+        let listed: Option<Option<String>> = tx
+            .query_row(
+                "SELECT definition_digest FROM integration_tools
+                 WHERE extension_id = ?1 AND remote_name = ?2",
+                params![&id, tool.tool],
+                |row| row.get(0),
+            )
+            .optional()?;
+        return Err(match listed {
+            None => StoreError::NotFound {
+                entity: "integration tool",
+                id: format!("{id}/{}", tool.tool),
+            },
+            Some(listed) => StoreError::InvalidTransition {
+                entity: "integration tool",
+                id: format!("{id}/{}", tool.tool),
+                actual: format!("listed at {}", listed.as_deref().unwrap_or("no digest")),
+                target: "accepted at the digest listed",
+            },
+        });
+    }
     Ok(())
 }
 
@@ -851,6 +938,32 @@ pub fn selections(
     Ok(out)
 }
 
+/// Every selection of every task of `session_id`, by local name, the
+/// distinct tools the session's agents selected: what a client is told is held
+/// back.
+///
+/// # Errors
+///
+/// Returns [`StoreError::CorruptRow`] if a stored value cannot be decoded.
+pub fn session_selections(
+    connection: &Connection,
+    session_id: SessionId,
+) -> StoreResult<Vec<IntegrationSelection>> {
+    let mut statement = connection.prepare(
+        "SELECT s.agent_id, s.task_id, s.extension_id, s.local_name, s.selected_at,
+                s.last_used_at
+         FROM integration_selections s JOIN tasks t ON t.id = s.task_id
+         WHERE t.session_id = ?1
+         ORDER BY s.local_name, s.selected_at",
+    )?;
+    let mut rows = statement.query([session_id.to_string()])?;
+    let mut out = Vec::new();
+    while let Some(row) = rows.next()? {
+        out.push(selection_from_row(row)?);
+    }
+    Ok(out)
+}
+
 /// An agent's activations for its task, oldest first: each skill, then the
 /// files of it loaded.
 ///
@@ -989,6 +1102,19 @@ fn tool_from_row(row: &rusqlite::Row<'_>) -> StoreResult<IntegrationTool> {
         classification: enum_from_sql(TOOLS, "classification", &column::<String>(row, 6)?)?,
         catalog_version: u64_from_sql(TOOLS, "catalog_version", column::<i64>(row, 7)?)?,
         available: column::<i64>(row, 8)? == 1,
+        definition_digest: opt_text(row, 9)?
+            .map(|raw| digest_from_sql(TOOLS, "definition_digest", &raw))
+            .transpose()?,
+        accepted_digest: opt_text(row, 10)?
+            .map(|raw| digest_from_sql(TOOLS, "accepted_digest", &raw))
+            .transpose()?,
+        accepted: match (opt_text(row, 11)?, opt_text(row, 12)?) {
+            (Some(description), Some(schema)) => Some(oath_core::extension::ToolDefinition {
+                description,
+                input_schema: json_from_sql(TOOLS, "accepted_input_schema", &schema)?,
+            }),
+            _ => None,
+        },
     })
 }
 

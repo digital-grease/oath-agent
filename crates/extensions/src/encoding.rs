@@ -1,4 +1,27 @@
-//! Encodings an extension's wire uses.
+//! Encodings an extension's wire uses, and the canonical form a digest of
+//! one of its JSON documents is taken over.
+
+/// `value` with every object's keys sorted, at every level: the form a
+/// digest of a server's JSON is taken over, so a server that reorders its
+/// keys changes no digest and any change of a value does. A remote agent's
+/// card and an MCP tool's definition are both digested over it.
+#[must_use]
+pub fn canonical(value: &serde_json::Value) -> serde_json::Value {
+    use serde_json::Value;
+    match value {
+        Value::Object(map) => {
+            let mut keys: Vec<&String> = map.keys().collect();
+            keys.sort();
+            Value::Object(
+                keys.into_iter()
+                    .map(|k| (k.clone(), canonical(&map[k])))
+                    .collect(),
+            )
+        }
+        Value::Array(items) => Value::Array(items.iter().map(canonical).collect()),
+        other => other.clone(),
+    }
+}
 
 /// Standard base64, padded, strictly: anything else is `None`. An MCP
 /// server's media and a plugin's exported body are decoded before they are
@@ -62,6 +85,21 @@ pub fn encode_base64(bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // A reorder of keys at any depth is the same document; an array's order is
+    // not.
+    #[test]
+    fn the_canonical_form_sorts_keys_at_every_level_and_keeps_arrays_in_order() {
+        let a = serde_json::json!({"b": 1, "a": {"y": [2, 1], "x": null}});
+        let b = serde_json::json!({"a": {"x": null, "y": [2, 1]}, "b": 1});
+        let bytes = |v: &serde_json::Value| serde_json::to_vec(&canonical(v)).unwrap();
+        assert_eq!(bytes(&a), bytes(&b));
+        assert_eq!(bytes(&a), br#"{"a":{"x":null,"y":[2,1]},"b":1}"#);
+        assert_ne!(
+            bytes(&a),
+            bytes(&serde_json::json!({"b": 1, "a": {"y": [1, 2], "x": null}}))
+        );
+    }
 
     #[test]
     fn base64_is_decoded_strictly() {

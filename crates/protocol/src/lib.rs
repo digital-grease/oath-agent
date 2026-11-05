@@ -62,7 +62,12 @@
 //! [`command::ApprovalSends::MAX_BYTES`] with the rest counted; and `invisible`
 //! beside an unaccepted instruction file, an accepted one and an extension's entry,
 //! the code points of what each holds that no person can see. A question's resource
-//! shows those characters as their escapes.
+//! shows those characters as their escapes. Its eighth added
+//! `integration.tools.accept`, a person's acceptance of an integration's held-back
+//! tools at the digest shown, an act on authority; an integration tool entry's
+//! `definition_digest` and `held_back`, what it is now and what was accepted, and an
+//! entry's `held_back_digest`; and the snapshot's `held_back_tools`
+//! ([`dto::HeldBackTool`]).
 
 #![forbid(unsafe_code)]
 

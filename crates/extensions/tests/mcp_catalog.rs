@@ -19,14 +19,14 @@ use oath_store::{
     StateMutation,
 };
 
-struct Lab {
+pub(crate) struct Lab {
     _dir: tempfile::TempDir,
-    db: Arc<Database>,
-    writer: EventWriter,
-    clock: Arc<FixedClock>,
+    pub(crate) db: Arc<Database>,
+    pub(crate) writer: EventWriter,
+    pub(crate) clock: Arc<FixedClock>,
 }
 
-fn lab() -> Lab {
+pub(crate) fn lab() -> Lab {
     let dir = tempfile::tempdir().unwrap();
     let db = Arc::new(Database::open(DatabaseConfig::new(dir.path().join("state.db"))).unwrap());
     let clock = Arc::new(FixedClock::new(Timestamp::UNIX_EPOCH, 1_000_000));
@@ -39,7 +39,7 @@ fn lab() -> Lab {
     }
 }
 
-fn config(read: &[&str], exclude: &[&str]) -> IntegrationConfig {
+pub(crate) fn config(read: &[&str], exclude: &[&str]) -> IntegrationConfig {
     IntegrationConfig {
         transport: IntegrationTransport::Stdio,
         command: vec!["/usr/bin/true".into()],
@@ -59,7 +59,7 @@ fn config(read: &[&str], exclude: &[&str]) -> IntegrationConfig {
     }
 }
 
-fn integration(lab: &Lab, name: &str, config: IntegrationConfig) -> Extension {
+pub(crate) fn integration(lab: &Lab, name: &str, config: IntegrationConfig) -> Extension {
     integration_at(
         lab,
         name,
@@ -124,7 +124,7 @@ fn integration_at(
     extension
 }
 
-fn listed(name: &str) -> ListedTool {
+pub(crate) fn listed(name: &str) -> ListedTool {
     ListedTool {
         name: name.into(),
         description: format!("{name} does a thing"),
@@ -134,7 +134,7 @@ fn listed(name: &str) -> ListedTool {
     }
 }
 
-fn server() -> ServerInfo {
+pub(crate) fn server() -> ServerInfo {
     ServerInfo {
         protocol_version: "2025-06-18".into(),
         offered: oath_extensions::mcp::Offered {
@@ -199,7 +199,7 @@ fn a_catalog_offers_what_its_configuration_passes_and_refuses_the_rest() {
     assert_eq!(built.listed, 6);
 }
 
-fn catalog_events(lab: &Lab, extension: &Extension) -> Vec<Value> {
+pub(crate) fn catalog_events(lab: &Lab, extension: &Extension) -> Vec<Value> {
     SqliteEventStore::from_writer(&lab.writer)
         .read(&EventQuery::for_stream(StreamRef::extension(extension.id)))
         .unwrap()

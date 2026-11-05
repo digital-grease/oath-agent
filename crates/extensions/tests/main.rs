@@ -10,3 +10,4 @@ mod mcp_resources;
 mod plugins;
 mod remote_agents;
 mod skill_install;
+mod tool_definitions;

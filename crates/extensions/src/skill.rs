@@ -407,7 +407,9 @@ fn identifier(part: &str) -> bool {
 }
 
 /// A schema file, within the package, at most [`MAX_SCHEMA_BYTES`], parsed
-/// as a JSON object.
+/// as a JSON object, and walked as an MCP tool's is before it is kept for a
+/// model ([`crate::schema::walk`]): one breaking a rule cutting cannot meet
+/// refuses the skill.
 fn schema(package: &Package, path: &str) -> Result<serde_json::Value, Refusal> {
     if path.starts_with('/')
         || path
@@ -429,7 +431,7 @@ fn schema(package: &Package, path: &str) -> Result<serde_json::Value, Refusal> {
     if !value.is_object() {
         return Err(Refusal::Manifest("a schema is a JSON object"));
     }
-    Ok(value)
+    crate::schema::walk(&value).map_err(|refusal| Refusal::Manifest(refusal.message()))
 }
 
 /// `requirements.txt` is hash-locked: every requirement carries `--hash=`, and
@@ -632,6 +634,47 @@ mod tests {
         assert_eq!(
             manifest.exports[0].capability_ceiling,
             ["filesystem.read".parse::<Capability>().unwrap()]
+        );
+    }
+
+    // An export's schemas pass the walk an MCP tool's does, installed from a
+    // package the person enabled or not: what cutting meets is kept cut, an
+    // example is dropped, and one cutting cannot bound refuses the skill.
+    #[test]
+    fn an_exports_schemas_pass_the_walk_an_mcp_tools_do() {
+        let with = |input: &str| {
+            let mut files = vec![
+                (
+                    "SKILL.md",
+                    "---\nname: release-audit\ndescription: Audit a release.\n---\n",
+                ),
+                ("skill.toml", MANIFEST),
+                ("requirements.txt", REQUIREMENTS),
+                ("release_audit.py", "def audit(x): return x\n"),
+                ("schemas/out.json", "{\"type\": \"object\"}"),
+            ];
+            files.push(("schemas/in.json", input));
+            read("release-audit", &package(&files), "user", &supported())
+        };
+        let long = "word ".repeat(100);
+        let skill = with(&format!(
+            "{{\"type\": \"object\", \"examples\": [{{\"x\": 1}}], \"properties\": \
+             {{\"x\": {{\"type\": \"integer\", \"description\": \"{long}\"}}}}}}"
+        ))
+        .unwrap();
+        let schema = &skill.manifest.unwrap().exports[0].input_schema;
+        assert!(schema.get("examples").is_none());
+        assert!(
+            schema["properties"]["x"]["description"]
+                .as_str()
+                .unwrap()
+                .chars()
+                .count()
+                <= 200
+        );
+        assert!(
+            with("{\"type\": \"object\", \"properties\": {\"two words\": {}}}").is_err(),
+            "a property name cutting cannot meet"
         );
     }
 

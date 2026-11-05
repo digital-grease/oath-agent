@@ -147,6 +147,23 @@ pub trait Renderer: Send {
                 }
             ));
         }
+        // The tools its agents selected that their server changed since the
+        // person accepted them, offered to no model until the person
+        // accepts each: the integration and the commands that show and
+        // accept it.
+        for held in &snapshot.held_back_tools {
+            self.line(&format!(
+                "held back {} of integration {}: its server changed it since you accepted it, \
+                 and it is not offered; `oath extension tools {}` shows it, `oath extension tools \
+                 accept {} {} --digest {}` accepts it",
+                reveal(&held.local_name),
+                reveal(&held.integration),
+                reveal(&held.integration),
+                reveal(&held.integration),
+                reveal(&held.tool),
+                held.digest,
+            ));
+        }
         for process in &snapshot.processes {
             self.line(&format!(
                 "process   {} started by {} at {}",
@@ -825,6 +842,7 @@ mod tests {
             pending_questions: Vec::new(),
             pending_sign_ins: Vec::new(),
             unaccepted_instructions: Vec::new(),
+            held_back_tools: Vec::new(),
             cursor: oath_protocol::cursor::EventCursor::BEGINNING,
         };
         let mut lines = Lines(Vec::new());
@@ -881,6 +899,37 @@ mod tests {
         ));
         assert!(waiting.contains(":signin"), "{waiting}");
         assert!(waiting.contains(&integration.to_string()), "{waiting}");
+
+        // A selected tool its server changed since the person accepted it is
+        // shown with its integration and the commands that show and accept it,
+        // its names revealed.
+        let held = SessionSnapshot {
+            pending_sign_ins: Vec::new(),
+            held_back_tools: vec![oath_protocol::dto::HeldBackTool {
+                integration_id: integration,
+                integration: "tracker".to_owned(),
+                tool: "get\u{202E}issue".to_owned(),
+                local_name: "mcp.tracker.get_issue".to_owned(),
+                digest: "blake3:ab".to_owned(),
+            }],
+            ..snapshot.clone()
+        };
+        let mut lines = Lines(Vec::new());
+        lines.snapshot(&held, false);
+        let shown = lines
+            .0
+            .iter()
+            .find(|line| line.starts_with("held back"))
+            .expect("the held-back tool is shown");
+        for part in [
+            "mcp.tracker.get_issue",
+            "integration tracker",
+            "`oath extension tools tracker`",
+            "`oath extension tools accept tracker get\\u{202E}issue --digest blake3:ab`",
+        ] {
+            assert!(shown.contains(part), "{shown}");
+        }
+        assert!(!shown.contains('\u{202E}'), "{shown}");
 
         // A call from Python waiting for a sign-in is shown as the model's is,
         // with the commands that start and decline it, saying it comes from
@@ -1061,6 +1110,7 @@ mod tests {
             pending_questions: Vec::new(),
             pending_sign_ins: Vec::new(),
             unaccepted_instructions: Vec::new(),
+            held_back_tools: Vec::new(),
             cursor: oath_protocol::cursor::EventCursor::BEGINNING,
         };
         let mut lines = Lines(Vec::new());
@@ -1505,6 +1555,7 @@ mod tests {
             pending_questions: Vec::new(),
             pending_sign_ins: Vec::new(),
             unaccepted_instructions: Vec::new(),
+            held_back_tools: Vec::new(),
             cursor: oath_protocol::cursor::EventCursor::BEGINNING,
         }
     }

@@ -65,6 +65,18 @@ use oath_telemetry::trace::{
 use super::EvalError;
 use super::source::ReadOnlyStore;
 
+/// Content as it leaves the host by an evaluation's export: text with every
+/// match of the secret gate's patterns replaced, at every visibility, `FULL`
+/// included, after its digest was checked against the record; bytes that
+/// are not text as they are (`oath_core::secret::redact`). What is recorded
+/// stays as recorded.
+fn exported(bytes: &[u8]) -> Vec<u8> {
+    match std::str::from_utf8(bytes) {
+        Ok(text) => oath_core::secret::redact(text).into_owned().into_bytes(),
+        Err(_) => bytes.to_vec(),
+    }
+}
+
 /// Why content could not be read. No variant carries content.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum ContentError {
@@ -757,7 +769,9 @@ impl ExportDirectory {
     /// A bundle's existence grants nothing here. The handle must be one the
     /// bundle names; the reader's level must admit the content's classification
     /// as exported *and* as catalogued now; the source must still exist; and the
-    /// bytes must match the digest the bundle recorded.
+    /// bytes must match the digest the bundle recorded. What is returned is text
+    /// with every credential the secret gate's patterns know replaced, whatever
+    /// the reader's level.
     ///
     /// # Errors
     ///
@@ -796,7 +810,7 @@ impl ExportDirectory {
                     _ => return Err(ContentError::Integrity),
                 };
                 match content {
-                    ContentRef::Inline { text, .. } => Ok(text.clone().into_bytes()),
+                    ContentRef::Inline { text, .. } => Ok(exported(text.as_bytes())),
                     // The bundle recorded this as inline; the ledger now says
                     // otherwise. Report the mismatch rather than follow it.
                     ContentRef::Artifact { .. } => Err(ContentError::Integrity),
@@ -840,6 +854,7 @@ impl ExportDirectory {
                 }
                 store
                     .artifact_bytes(*artifact_id)
+                    .map(|bytes| exported(&bytes))
                     .map_err(|_| ContentError::Unavailable)
             }
         }

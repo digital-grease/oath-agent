@@ -220,7 +220,8 @@ pub fn read(bytes: &[u8]) -> Result<Card, CardError> {
     if !value.is_object() {
         return Err(refuse("it is not a JSON object"));
     }
-    let canonical = serde_json::to_vec(&canonicalize(&value)).expect("a value serializes");
+    let canonical =
+        serde_json::to_vec(&crate::encoding::canonical(&value)).expect("a value serializes");
     let wire: WireCard =
         serde_json::from_value(value).map_err(|_| refuse("its fields are not a card's"))?;
     let Some(interfaces) = wire.supported_interfaces else {
@@ -315,23 +316,6 @@ fn choose(interfaces: &[WireInterface]) -> Result<Interface, CardError> {
 fn major_minor(version: &str) -> bool {
     let mut parts = version.split('.');
     parts.next() == Some("1") && parts.next() == Some("0")
-}
-
-/// `value` with every object's keys sorted, at every level.
-fn canonicalize(value: &Value) -> Value {
-    match value {
-        Value::Object(map) => {
-            let mut keys: Vec<&String> = map.keys().collect();
-            keys.sort();
-            Value::Object(
-                keys.into_iter()
-                    .map(|k| (k.clone(), canonicalize(&map[k])))
-                    .collect(),
-            )
-        }
-        Value::Array(items) => Value::Array(items.iter().map(canonicalize).collect()),
-        other => other.clone(),
-    }
 }
 
 /// `text` as a person may be shown it: trimmed, every control character a

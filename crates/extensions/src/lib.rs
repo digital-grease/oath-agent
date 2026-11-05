@@ -48,7 +48,14 @@
 //!   recorded, with the URIs a resource template names; a resource read and a
 //!   prompt got as a tool is called, and a remote server's `401` and `403` read
 //!   as the refusals they are, definite even to a call, its credential supplied
-//!   at each request and renewed once ([`mcp::auth`]).
+//!   at each request and renewed once ([`mcp::auth`]); each tool's definition
+//!   digested over its canonical encoding ([`encoding::canonical`]), the first
+//!   listing accepted as it stands, a tool changed or listed since held back
+//!   and named, and a person's acceptance at the digest shown
+//!   ([`mcp::catalog::accept`]);
+//! - [`schema`]: a tool's input schema walked before it is stored for a model,
+//!   each string bounded, examples and comments dropped, and one cutting cannot
+//!   bound refused, for an MCP tool and an executable skill's export alike.
 //!
 //! # What adds
 //!
@@ -95,6 +102,7 @@ pub mod mcp;
 pub mod plugin;
 pub mod plugin_rpc;
 pub mod refusal;
+pub mod schema;
 pub mod skill;
 pub mod sync;
 

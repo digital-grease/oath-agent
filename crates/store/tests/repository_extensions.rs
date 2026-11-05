@@ -189,6 +189,9 @@ fn tool(extension_id: ExtensionId, integration: &str, remote: &str) -> Integrati
         classification: config().classify(remote),
         catalog_version: 0,
         available: true,
+        definition_digest: None,
+        accepted_digest: None,
+        accepted: None,
     }
 }
 
@@ -203,6 +206,7 @@ fn list_catalog(
         StreamRef::extension(extension.id),
         DomainEvent::IntegrationCatalogUpdated(IntegrationCatalogUpdated {
             changed: Vec::new(),
+            changed_unnamed: 0,
             prompts: 0,
             resources: 0,
             extension_id: extension.id,
@@ -1947,6 +1951,7 @@ fn list_at(
         StreamRef::extension(extension.id),
         DomainEvent::IntegrationCatalogUpdated(IntegrationCatalogUpdated {
             changed: Vec::new(),
+            changed_unnamed: 0,
             extension_id: extension.id,
             identity: extension.identity.clone(),
             catalog_version: version,
@@ -2119,4 +2124,170 @@ fn an_oauth_binding_round_trips_and_is_read_from_its_own_session_alone() {
     keyed.name = "github-key".into();
     keyed.credential_type = CredentialType::ApiKey;
     assert!(matches!(record(&keyed), Err(StoreError::Domain(_))));
+}
+
+// A listing writes a tool's definition digest every time, and what was accepted
+// only when it accepts it, its digest and definition together; a listing that
+// accepts nothing keeps what was accepted, so it never undoes a person's
+// acceptance that committed while it was read. One that names an accepted
+// digest without its definition, or the reverse, is refused.
+#[test]
+fn a_listing_keeps_what_was_accepted_unless_it_accepts_it() {
+    let h = Harness::new();
+    let github = integration(&h, "github");
+    let digest = |byte: u8| ContentDigest::new(DigestAlgorithm::Blake3, vec![byte; 32]).unwrap();
+    let definition = |description: &str| oath_core::extension::ToolDefinition {
+        description: description.into(),
+        input_schema: serde_json::json!({"type": "object"}),
+    };
+    let mut first = tool(github.id, "github", "search");
+    first.definition_digest = Some(digest(1));
+    first.accepted_digest = Some(digest(1));
+    first.accepted = Some(definition("search does a thing"));
+    list_catalog(&h, &github, 1, vec![first]).unwrap();
+    let read = || {
+        extension::find_tool(&h.db.reader().unwrap(), "mcp.github.search")
+            .unwrap()
+            .unwrap()
+    };
+    assert_eq!(read().accepted_digest, Some(digest(1)));
+    assert_eq!(read().accepted, Some(definition("search does a thing")));
+
+    let mut changed = tool(github.id, "github", "search");
+    changed.description = "search does another thing".into();
+    changed.definition_digest = Some(digest(2));
+    list_catalog(&h, &github, 2, vec![changed]).unwrap();
+    let kept = read();
+    assert_eq!(kept.definition_digest, Some(digest(2)));
+    assert_eq!(kept.accepted_digest, Some(digest(1)), "kept");
+    assert_eq!(
+        kept.accepted,
+        Some(definition("search does a thing")),
+        "kept"
+    );
+    assert!(kept.held_back());
+
+    for (accepted_digest, accepted) in [(Some(digest(3)), None), (None, Some(definition("half")))] {
+        let mut half = tool(github.id, "github", "search");
+        half.definition_digest = Some(digest(3));
+        half.accepted_digest = accepted_digest;
+        half.accepted = accepted;
+        assert!(matches!(
+            list_catalog(&h, &github, 3, vec![half]),
+            Err(StoreError::Domain(_))
+        ));
+    }
+    assert_eq!(read().accepted_digest, Some(digest(1)), "nothing written");
+}
+
+// An acceptance commits only at the digest its tool is listed at now, copying
+// the definition listed as the one accepted; one at a digest a listing has
+// replaced since is refused whole, its event with it, so no definition a person
+// never saw is accepted; a tool never listed is not found.
+#[test]
+fn an_acceptance_commits_only_at_the_digest_listed_now() {
+    let h = Harness::new();
+    let github = integration(&h, "github");
+    let digest = |byte: u8| ContentDigest::new(DigestAlgorithm::Blake3, vec![byte; 32]).unwrap();
+    let mut listed = tool(github.id, "github", "search");
+    listed.definition_digest = Some(digest(2));
+    list_catalog(&h, &github, 1, vec![listed]).unwrap();
+    let accept = |tool: &str, at: u8| {
+        commit(
+            &h,
+            StreamRef::extension(github.id),
+            DomainEvent::IntegrationToolsAccepted(oath_core::event::IntegrationToolsAccepted {
+                extension_id: github.id,
+                tools: vec![oath_core::event::AcceptedTool {
+                    tool: tool.into(),
+                    digest: digest(at),
+                }],
+                accepted_by: oath_core::principal::LOCAL_USER,
+            }),
+            vec![StateMutation::AcceptIntegrationTools {
+                extension_id: github.id,
+                tools: vec![oath_core::event::AcceptedTool {
+                    tool: tool.into(),
+                    digest: digest(at),
+                }],
+            }],
+        )
+    };
+    let accepted_events = || {
+        use oath_store::EventStore as _;
+        oath_store::SqliteEventStore::from_writer(&h.writer)
+            .read(&oath_store::EventQuery::for_stream(StreamRef::extension(
+                github.id,
+            )))
+            .unwrap()
+            .into_iter()
+            .filter(|e| matches!(e.payload, DomainEvent::IntegrationToolsAccepted(_)))
+            .count()
+    };
+    assert!(matches!(
+        accept("search", 1),
+        Err(StoreError::InvalidTransition { .. })
+    ));
+    assert!(matches!(
+        accept("never", 2),
+        Err(StoreError::NotFound { .. })
+    ));
+    assert_eq!(accepted_events(), 0, "refused whole, its event with it");
+    let tool = extension::find_tool(&h.db.reader().unwrap(), "mcp.github.search")
+        .unwrap()
+        .unwrap();
+    assert_eq!(tool.accepted_digest, None);
+    accept("search", 2).unwrap();
+    assert_eq!(accepted_events(), 1);
+    let tool = extension::find_tool(&h.db.reader().unwrap(), "mcp.github.search")
+        .unwrap()
+        .unwrap();
+    assert_eq!(tool.accepted_digest, Some(digest(2)));
+    assert!(!tool.held_back());
+    let accepted = tool.accepted.unwrap();
+    assert_eq!(accepted.description, tool.description);
+    assert_eq!(accepted.input_schema, tool.input_schema);
+}
+
+// The tools a session's agents selected, each with its selection, across every
+// task of the session and none of another's.
+#[test]
+fn a_sessions_selections_are_its_own_tasks() {
+    let h = Harness::new();
+    let github = integration(&h, "github");
+    list_catalog(&h, &github, 1, vec![tool(github.id, "github", "search")]).unwrap();
+    let mine = h.bootstrap();
+    let other = common::another(&h, &mine);
+    for boot in [&mine, &other] {
+        commit(
+            &h,
+            StreamRef::extension(github.id),
+            DomainEvent::IntegrationCatalogUpdated(IntegrationCatalogUpdated {
+                changed: Vec::new(),
+                changed_unnamed: 0,
+                prompts: 0,
+                resources: 0,
+                extension_id: github.id,
+                identity: github.identity.clone(),
+                catalog_version: 1,
+                listed: 0,
+                added: 0,
+                removed: 0,
+            }),
+            vec![StateMutation::RecordIntegrationSelection(Box::new(
+                oath_core::extension::IntegrationSelection {
+                    agent_id: boot.agent_id,
+                    task_id: boot.task_id,
+                    extension_id: github.id,
+                    local_name: "mcp.github.search".into(),
+                    selected_at: h.now(),
+                    last_used_at: h.now(),
+                },
+            ))],
+        )
+        .unwrap();
+    }
+    let selected = extension::session_selections(&h.db.reader().unwrap(), mine.session_id).unwrap();
+    assert_eq!(selected.len(), 1);
+    assert_eq!(selected[0].task_id, mine.task_id);
 }

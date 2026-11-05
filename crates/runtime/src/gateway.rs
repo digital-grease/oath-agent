@@ -1377,6 +1377,26 @@ impl McpGateway {
                 "an integration listed resources or prompts its catalog cannot hold"
             );
         }
+        // A tool refused, a schema the walk could not bound among them, is
+        // not recorded, and said so.
+        for (tool, refusal) in &recorded.refused {
+            tracing::warn!(
+                integration = %extension.identity.name,
+                tool = %oath_core::text::reveal(tool),
+                %refusal,
+                "an integration listed a tool its catalog refuses; it is not offered"
+            );
+        }
+        // What its server changed or listed since a person accepted its
+        // tools is offered to no model until a person accepts it.
+        if !recorded.held_back.is_empty() {
+            tracing::warn!(
+                integration = %extension.identity.name,
+                held_back = recorded.held_back.len(),
+                "an integration's tools changed since a person accepted them; they are held \
+                 back until `oath extension tools` accepts them"
+            );
+        }
         Ok(())
     }
 

@@ -1142,6 +1142,8 @@ impl Daemon {
                 // while the folder is trusted.
                 snapshot.unaccepted_instructions =
                     snapshot::unaccepted_instructions(&self.db, self.clock.as_ref(), session_id)?;
+                // The tools its agents selected that are held back.
+                snapshot.held_back_tools = snapshot::held_back_tools(&self.db, session_id)?;
                 // Replay is the conditional half, and the client must be able
                 // to read whether it was satisfiable rather than infer it from
                 // an empty replay, which is what a caught-up client sees.
@@ -1976,7 +1978,8 @@ impl Daemon {
 
             extension @ (Request::ExtensionList(_)
             | Request::ExtensionEnable(_)
-            | Request::ExtensionDisable(_)) => {
+            | Request::ExtensionDisable(_)
+            | Request::IntegrationToolsAccept(_)) => {
                 let host = self.runtime.extensions().ok_or_else(|| {
                     DaemonError::Runtime(oath_runtime::RuntimeError::Refused(
                         "this host reads no extensions".to_owned(),
@@ -3505,7 +3508,8 @@ pub fn answer_extension_request(
     request: Request,
 ) -> DaemonResult<Response> {
     use oath_protocol::command::{
-        ExtensionEnableParams, ExtensionEnablementResult, ExtensionListResult,
+        AcceptedToolEntry, ExtensionEnableParams, ExtensionEnablementResult, ExtensionListResult,
+        IntegrationToolsAcceptParams, IntegrationToolsAcceptResult,
     };
     let entry_of = |extension_id| -> DaemonResult<oath_protocol::command::ExtensionEntry> {
         host.listing()?
@@ -3559,6 +3563,33 @@ pub fn answer_extension_request(
                 },
             )))
         }
+        // A person accepting an integration's held-back tools at the digest
+        // they were shown.
+        Request::IntegrationToolsAccept(IntegrationToolsAcceptParams {
+            integration_id,
+            tool,
+            digest,
+        }) => {
+            let by = identified(principal)?;
+            let digest = digest
+                .parse()
+                .map_err(|_| DaemonError::InvalidParams(format!("`{digest}` is not a digest")))?;
+            let done = host.accept_tools(integration_id, tool.as_deref(), &digest, by)?;
+            Ok(Response::IntegrationToolsAccept(
+                IntegrationToolsAcceptResult {
+                    integration: done.integration,
+                    accepted: done
+                        .tools
+                        .into_iter()
+                        .map(|(tool, recorded)| AcceptedToolEntry {
+                            tool: tool.tool,
+                            digest: tool.digest.to_string(),
+                            recorded,
+                        })
+                        .collect(),
+                },
+            ))
+        }
         other => Err(DaemonError::MethodNotServed {
             method: other.method().as_str().to_owned(),
             arrival: arrival(other.method()),
@@ -3577,6 +3608,14 @@ fn extension_entry(
     };
     let record = listed.extension;
     let identity = record.identity;
+    // The tools held back, whose set a person accepts at once.
+    let held: Vec<&oath_core::extension::IntegrationTool> = listed
+        .tools
+        .iter()
+        .filter(|tool| tool.available && tool.held_back())
+        .collect();
+    let held_back_digest = (!held.is_empty())
+        .then(|| oath_runtime::extensions::held_back_digest(held.iter().copied()).to_string());
     Some(oath_protocol::command::ExtensionEntry {
         extension_id: record.id,
         class: ExtensionKind::try_from(identity.class).ok()?,
@@ -3599,14 +3638,40 @@ fn extension_entry(
         tools: listed
             .tools
             .into_iter()
-            .map(|tool| oath_protocol::command::IntegrationToolEntry {
-                local_name: tool.local_name,
-                remote_name: tool.remote_name,
-                description: tool.description,
-                classification: ToolEffect::from(tool.classification),
-                available: tool.available,
+            .map(|tool| {
+                // Held back, with what it was and what it is, for a person to
+                // read before accepting it.
+                let held_back = (tool.available && tool.held_back()).then(|| {
+                    let schema = serde_json::to_string(&tool.input_schema).unwrap_or_default();
+                    oath_protocol::command::HeldBackDefinition {
+                        invisible: oath_core::text::invisible_in(&format!(
+                            "{}{schema}",
+                            tool.description
+                        ))
+                        .into_iter()
+                        .map(oath_core::text::code_point)
+                        .collect(),
+                        input_schema: tool.input_schema.clone(),
+                        accepted: tool.accepted.clone().map(|accepted| {
+                            oath_protocol::command::AcceptedDefinition {
+                                description: accepted.description,
+                                input_schema: accepted.input_schema,
+                            }
+                        }),
+                    }
+                });
+                oath_protocol::command::IntegrationToolEntry {
+                    local_name: tool.local_name,
+                    remote_name: tool.remote_name,
+                    description: tool.description,
+                    classification: ToolEffect::from(tool.classification),
+                    available: tool.available,
+                    definition_digest: tool.definition_digest.map(|d| d.to_string()),
+                    held_back,
+                }
             })
             .collect(),
+        held_back_digest,
         session_id: record.session_id,
         url: listed.url,
         sign_in: listed

@@ -327,6 +327,15 @@ pub enum StateMutation {
         /// The tool's local name.
         local_name: String,
     },
+    /// Accept an integration's tools at the digests of the definitions a
+    /// person was shown, each still the one listed, its definition kept as
+    /// accepted. Commits with `integration.tools.accepted`.
+    AcceptIntegrationTools {
+        /// The integration.
+        extension_id: oath_core::ids::ExtensionId,
+        /// Each tool, by remote name, with the digest accepted.
+        tools: Vec<oath_core::event::AcceptedTool>,
+    },
     /// Record a skill's activation, or one of its files loaded. Commits with
     /// `skill.activated` or `skill.reference.loaded`.
     InsertSkillActivation(Box<oath_core::extension::SkillActivation>),
@@ -1857,6 +1866,10 @@ fn apply_mutation(
             task_id,
             local_name,
         } => extension::drop_selection(tx, *agent_id, *task_id, local_name)?,
+        StateMutation::AcceptIntegrationTools {
+            extension_id,
+            tools,
+        } => extension::accept_tools(tx, *extension_id, tools)?,
         StateMutation::InsertSkillActivation(a) => extension::insert_activation(tx, a)?,
         StateMutation::RecordCredentialBinding(b) => credential::record(tx, b)?,
         StateMutation::RevokeCredentialBinding(id) => credential::revoke(tx, *id)?,

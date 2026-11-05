@@ -426,6 +426,12 @@ pub struct Integration {
 }
 
 /// One tool of an integration's catalog.
+///
+/// A tool is offered only at a definition a person accepted: its
+/// `definition_digest` is the digest of what its server last listed, and its
+/// `accepted_digest` the one accepted. One whose two differ is
+/// [`Self::held_back`]: offered to no model, called by none, until a person
+/// accepts it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct IntegrationTool {
@@ -437,7 +443,8 @@ pub struct IntegrationTool {
     pub local_name: String,
     /// The server's description, cut.
     pub description: String,
-    /// Its input schema, as the server gave it.
+    /// Its input schema, as the server gave it, bounded as it is stored for
+    /// a model (walk).
     pub input_schema: serde_json::Value,
     /// The server's annotations: advisory, never a grant.
     pub annotations: serde_json::Value,
@@ -447,6 +454,49 @@ pub struct IntegrationTool {
     pub catalog_version: u64,
     /// Whether its server still lists it.
     pub available: bool,
+    /// The digest of its definition as its server last listed it: BLAKE3
+    /// over its remote name, its description and its input schema as the
+    /// server sent them, canonically encoded, its annotations left out. `None`
+    /// for a tool last listed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub definition_digest: Option<ContentDigest>,
+    /// The digest of the definition a person accepted it at, or the first
+    /// listing its integration ever recorded accepted as it stood. `None`
+    /// for a tool no one has accepted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accepted_digest: Option<ContentDigest>,
+    /// The definition accepted, as it was stored for a model then, so a
+    /// person deciding on a changed one is shown the two side by side.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accepted: Option<ToolDefinition>,
+}
+
+impl IntegrationTool {
+    /// Whether the tool is held back: its definition is not the one a person
+    /// accepted, because its server changed it since or listed it after its
+    /// integration's tools were first accepted. A tool last listed, with
+    /// neither digest, is not: it was offered as it stands, and the first
+    /// listing after the upgrade is accepted as it stands (judgment). One with
+    /// a digest accepted and none listed cannot be judged and is held back.
+    #[must_use]
+    pub fn held_back(&self) -> bool {
+        match (&self.definition_digest, &self.accepted_digest) {
+            (None, None) => false,
+            (Some(listed), Some(accepted)) => listed != accepted,
+            (Some(_), None) | (None, Some(_)) => true,
+        }
+    }
+}
+
+/// A tool's definition as it was stored for a model: its description, cut,
+/// and its input schema, bounded.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct ToolDefinition {
+    /// Its description.
+    pub description: String,
+    /// Its input schema.
+    pub input_schema: serde_json::Value,
 }
 
 /// One resource, or resource template, of an MCP integration's catalog.
@@ -761,6 +811,47 @@ pub fn valid_skill_name(name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // A tool is offered only at the definition a person accepted; one changed
+    // since, listed since, or that cannot be judged is held back, and one last
+    // listed before the milestone is not.
+    #[test]
+    fn a_tool_is_held_back_unless_its_definition_is_the_one_accepted() {
+        let digest = |byte: u8| {
+            Some(
+                ContentDigest::new(crate::artifact::DigestAlgorithm::Blake3, vec![byte; 32])
+                    .unwrap(),
+            )
+        };
+        let tool = |definition_digest, accepted_digest| IntegrationTool {
+            extension_id: ExtensionId::generate(),
+            remote_name: "list".into(),
+            local_name: "mcp.github.list".into(),
+            description: String::new(),
+            input_schema: serde_json::json!({}),
+            annotations: serde_json::Value::Null,
+            classification: ToolClassification::Read,
+            catalog_version: 1,
+            available: true,
+            definition_digest,
+            accepted_digest,
+            accepted: None,
+        };
+        assert!(!tool(digest(1), digest(1)).held_back());
+        assert!(
+            tool(digest(2), digest(1)).held_back(),
+            "changed since accepted"
+        );
+        assert!(
+            tool(digest(2), None).held_back(),
+            "listed since, never accepted"
+        );
+        assert!(tool(None, digest(1)).held_back(), "cannot be judged");
+        assert!(
+            !tool(None, None).held_back(),
+            "last listed before a later version"
+        );
+    }
 
     fn digest(byte: u8) -> ContentDigest {
         ContentDigest::new(crate::artifact::DigestAlgorithm::Blake3, vec![byte; 32]).unwrap()

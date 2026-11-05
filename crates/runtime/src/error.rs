@@ -72,6 +72,10 @@ pub enum RuntimeError {
     #[error(transparent)]
     Enablement(#[from] oath_extensions::enablement::EnablementError),
 
+    /// An integration's held-back tools could not be accepted.
+    #[error(transparent)]
+    ToolAcceptance(#[from] oath_extensions::mcp::catalog::AcceptError),
+
     /// An executable skill could not be installed.
     #[error(transparent)]
     Install(#[from] oath_extensions::install::InstallError),

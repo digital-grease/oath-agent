@@ -44,7 +44,12 @@
 //! `filesystem_unsafe`, the last a defect. Its sixth added doctor's
 //! `grant_public_suffix`, information: an active grant or a standing rule not
 //! withdrawn whose scope names a wildcard on a public suffix, which the broker
-//! no longer honours.
+//! no longer honours. Its eighth writes a tool's definition digest at every
+//! listing and what was accepted only when a listing accepts it, keeping what is
+//! stored otherwise, so a listing never undoes an acceptance; added migration
+//! 0042, the definition a person accepted kept beside the one listed; the
+//! mutation that accepts tools at the digest listed now, refusing its whole
+//! commit at any other; and the selections of a session's every task.
 //!
 //! # The shape of the thing
 //!

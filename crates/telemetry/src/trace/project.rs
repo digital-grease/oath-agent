@@ -67,6 +67,15 @@ pub struct SourceRecords {
     pub argument_fingerprints: BTreeMap<OperationId, String>,
 }
 
+/// `text` as a bundle carries it out of the host: every match of the secret
+/// gate's patterns replaced, at every visibility, `FULL` included
+/// (`oath_core::secret::redact`). A bundle's text is an operation's failure, a
+/// fragment's source and the reasons a fragment was selected or excluded;
+/// content is read live, through the same redaction.
+fn exported(text: &str) -> String {
+    oath_core::secret::redact(text).into_owned()
+}
+
 /// The caller may not discover this trace.
 ///
 /// One variant, no detail: an undiscoverable trace must look the same as one
@@ -725,7 +734,10 @@ impl<'a> Projection<'a> {
                     .expect("an operation's ending names it");
                 let id = envelope.id;
                 let sensitivity = envelope.sensitivity;
-                let error = error.to_owned();
+                // What leaves the host carries no credential the patterns
+                // know, at every visibility, `FULL` included; the ledger
+                // keeps what was recorded.
+                let error = exported(error);
                 if let Some(call) = self.tool_call_mut(operation_id) {
                     call.outcome = ToolOutcomeTrace::Failed {
                         event_id: id,
@@ -834,19 +846,19 @@ impl<'a> Projection<'a> {
                     semantic_role: f.semantic_role,
                     fidelity: f.fidelity,
                     token_cost: f.token_cost,
-                    source: Evidence::Present(f.source_ref.clone()),
-                    reason: Evidence::Present(f.reason.clone()),
+                    source: Evidence::Present(exported(&f.source_ref)),
+                    reason: Evidence::Present(exported(&f.reason)),
                 })
                 .collect(),
             excluded: manifest
                 .excluded_candidates
                 .iter()
                 .map(|e| ExcludedTrace {
-                    source: e.source_ref.clone().map_or(
+                    source: e.source_ref.as_deref().map_or(
                         Evidence::Unavailable(Unavailability::NotRecorded),
-                        Evidence::Present,
+                        |source| Evidence::Present(exported(source)),
                     ),
-                    reason: Evidence::Present(e.reason.clone()),
+                    reason: Evidence::Present(exported(&e.reason)),
                 })
                 .collect(),
         });
@@ -1129,6 +1141,101 @@ mod tests {
             Timestamp::UNIX_EPOCH,
         )
         .unwrap()
+    }
+
+    // A trace export carries no credential the secret gate's patterns know, at
+    // `FULL` too: an operation's failure, and a manifest's fragment sources and
+    // reasons, kept and left out, each redacted where the record keeps it
+    // whole.
+    #[test]
+    fn a_recorded_credential_is_redacted_from_a_trace_export_at_full() {
+        use oath_core::context::{
+            ContextAuthority, ExcludedCandidate, Fidelity, FragmentKind, Freshness,
+            SelectedFragment, SemanticRole,
+        };
+        use oath_core::event::ContextCompiled;
+        let token = format!("ghp_{}", "a1b2c3d4e5f6g7h8i9j0k1l2m3n4o5p6q7r8s9");
+        let world = DeterministicWorld::new(12);
+        let mut f = fixture();
+        if let DomainEvent::OperationFailed(failed) = &mut f.records.events[1].payload {
+            failed.error = format!("the server refused {token}");
+        }
+        f.records.events[1].sensitivity = Sensitivity::Normal;
+        let manifest_id: ContextManifestId = world.next_id();
+        let manifest = ContextManifest {
+            id: manifest_id,
+            session_id: f.records.session_id,
+            turn_id: None,
+            agent_id: None,
+            task_id: None,
+            context_demand_id: world.next_id(),
+            route_decision_id: world.next_id(),
+            model_constraints_fingerprint: "m".into(),
+            context_limit: 1000,
+            input_budget: 900,
+            output_reserve: 100,
+            selected_fragments: vec![SelectedFragment {
+                fragment_id: world.next_id(),
+                kind: FragmentKind::TaskState,
+                semantic_role: SemanticRole::TaskState,
+                source_ref: format!("tool:{token}"),
+                fidelity: Fidelity::Full,
+                token_cost: 10,
+                reason: format!("kept for {token}"),
+                context_authority: ContextAuthority::ExternalEvidence,
+                evidence_authority: None,
+                freshness: Freshness::Static,
+                priority: None,
+            }],
+            excluded_candidates: vec![ExcludedCandidate {
+                fragment_id: world.next_id(),
+                source_ref: Some(format!("tool:{token}")),
+                reason: format!("dropped {token}"),
+            }],
+            excluded_candidates_coverage: CandidateCoverage::Complete,
+            optional_budget: None,
+            created_at: Timestamp::UNIX_EPOCH,
+        };
+        f.records.events.push(envelope(
+            &world,
+            3,
+            f.records.session_id,
+            Sensitivity::Normal,
+            DomainEvent::ContextCompiled(ContextCompiled {
+                context_manifest_id: manifest_id,
+                selected_fragment_count: 1,
+                excluded_candidate_count: 1,
+                input_budget: 900,
+                output_reserve: 100,
+            }),
+        ));
+        f.records.high_water = GlobalSeq::new(3);
+        f.records.manifests.insert(manifest_id, manifest);
+        let full = at(&f, TraceVisibility::Full);
+        let text = serde_json::to_string(&full).unwrap();
+        assert!(!text.contains("ghp_") && !text.contains("a1b2c3"), "{text}");
+        let redacted = "[secret redacted: a GitHub token]";
+        assert_eq!(
+            error_of(&full),
+            &Evidence::Present(format!("the server refused {redacted}"))
+        );
+        let traced = &full.context.manifests[0];
+        assert_eq!(
+            traced.selected[0].source,
+            Evidence::Present(format!("tool:{redacted}"))
+        );
+        assert_eq!(
+            traced.selected[0].reason,
+            Evidence::Present(format!("kept for {redacted}"))
+        );
+        assert_eq!(
+            traced.excluded[0].source,
+            Evidence::Present(format!("tool:{redacted}"))
+        );
+        assert_eq!(
+            traced.excluded[0].reason,
+            Evidence::Present(format!("dropped {redacted}"))
+        );
     }
 
     #[test]

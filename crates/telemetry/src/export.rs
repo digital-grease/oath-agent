@@ -9,14 +9,15 @@
 //! usage, budgets and an exit code, are measures.
 //!
 //! What `SAFE` adds is a short list of named fields per event, each chosen
-//! here and cut to [`MAX_ATTRIBUTE_CHARS`]: a tool's name, an operation's
-//! kind and failure text, a route's deployment, a denial's reason, a
-//! program's path. Never a body: no message, no argument, no observation,
-//! no memory, no artifact. The bundle projection shows no body at `SAFE`
-//! either, and no event is yet classified above `NORMAL` when it is written, so
-//! a classification alone would not keep one. An event classified above what
-//! the visibility may emit ([`crate::TraceVisibility::may_emit`]) carries no
-//! attribute at all.
+//! here, every credential the secret gate's patterns know in it replaced
+//! (`oath_core::secret::redact`), and cut to [`MAX_ATTRIBUTE_CHARS`]: a tool's
+//! name, an operation's kind and failure text, a route's deployment, a denial's
+//! reason, a program's path. Never a body: no message, no argument, no
+//! observation, no memory, no artifact. The bundle projection shows no body at
+//! `SAFE` either, and no event is yet classified above `NORMAL` when it is
+//! written, so a classification alone would not keep one. An event classified
+//! above what the visibility may emit ([`crate::TraceVisibility::may_emit`])
+//! carries no attribute at all.
 //!
 //! Pure: what the store knows that an event does not, when a span began and
 //! whether an agent is a child, is asked of a [`SpanLookup`] the host
@@ -245,10 +246,12 @@ pub fn project_event(
         ExportVisibility::Metadata => TraceVisibility::Metadata,
         ExportVisibility::Safe => TraceVisibility::Safe,
     };
+    // Each value carries no credential the secret gate's patterns know,
+    // redacted before it is cut so no part of one is left past the cut.
     let attributes = if level.may_emit(envelope.sensitivity) {
         attributes_of(&envelope.payload)
             .into_iter()
-            .map(|(name, value)| (name.to_owned(), cut(&value)))
+            .map(|(name, value)| (name.to_owned(), cut(&oath_core::secret::redact(&value))))
             .collect()
     } else {
         BTreeMap::new()
@@ -682,6 +685,44 @@ mod tests {
         );
         let record = project_event(&failed, ExportVisibility::Safe, &NoLookup);
         assert_eq!(record.attributes["error"].len(), MAX_ATTRIBUTE_CHARS);
+    }
+
+    // A plugin's telemetry carries no credential the secret gate's patterns
+    // know, a failure's text holding one included, and none past the cut
+    // either: the value is redacted before it is cut.
+    #[test]
+    fn a_recorded_credential_is_redacted_from_a_plugins_telemetry() {
+        let token = format!("ghp_{}", "a1b2c3d4e5f6g7h8i9j0k1l2m3n4o5p6q7r8s9");
+        for error in [
+            format!("the server refused the token {token}"),
+            // Across the cut: what the cut leaves of it is no credential
+            // the gate would know, so it is redacted before it is cut.
+            format!("{} {token}", "x".repeat(MAX_ATTRIBUTE_CHARS - 12)),
+        ] {
+            let failed = envelope(
+                DomainEvent::OperationFailed(OperationFailed {
+                    operation_id: OperationId::generate(),
+                    status: OperationStatus::Failed,
+                    error,
+                }),
+                Sensitivity::Normal,
+            );
+            let record = project_event(&failed, ExportVisibility::Safe, &NoLookup);
+            let text = serde_json::to_string(&record).unwrap();
+            assert!(!text.contains("ghp_") && !text.contains("a1b2c3"), "{text}");
+        }
+        let failed = envelope(
+            DomainEvent::OperationFailed(OperationFailed {
+                operation_id: OperationId::generate(),
+                status: OperationStatus::Failed,
+                error: format!("the server refused the token {token}"),
+            }),
+            Sensitivity::Normal,
+        );
+        assert_eq!(
+            project_event(&failed, ExportVisibility::Safe, &NoLookup).attributes["error"],
+            "the server refused the token [secret redacted: a GitHub token]"
+        );
     }
 
     // A sensitivity label flows into the export; an event classified above what

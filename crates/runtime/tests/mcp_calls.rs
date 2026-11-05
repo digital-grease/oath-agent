@@ -716,3 +716,89 @@ async fn an_execution_that_read_an_mcp_result_is_never_a_direct_observation() {
     fragments("a later turn");
     rt.shutdown().await;
 }
+
+// Code is no way around the secret gate. A call `oath.integrations` makes, of a
+// tool and of a resource, whose arguments hold a credential is refused as the
+// model's is, before it is recorded or sent, the code told why by the kind it
+// can catch; and no part of the value reaches the ledger, which holds the code
+// that built it reversed. (The code drops its own variable before it ends: what
+// an execution's namespace holds is listed in its observation, the code's own
+// state on the host, which the gate does not judge.)
+#[tokio::test(flavor = "multi_thread")]
+async fn a_call_from_code_holding_a_credential_is_refused_before_it_is_recorded_or_sent() {
+    let (port, seen) = server().await;
+    let lab = Lab::new(port);
+    let python = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("oath-python");
+    oath_runtime::python::install(&python)
+        .expect("the managed Python runtime provisions (needs uv, and the network once)");
+    const BODY: &str = "a1b2c3d4e5f6g7h8i9j0k1l2m3n4o5p6q7r8s9";
+    let reversed: String = BODY.chars().rev().collect();
+    let code = format!(
+        "from oath import integrations\n\
+         from oath.errors import InvalidArguments\n\
+         t = 'ghp' + '_' + ''.join(reversed('{reversed}'))\n\
+         for name, send in [\n\
+         \x20   ('call', lambda: integrations.call('mcp.tracker.get_issue', id=8, token=t)),\n\
+         \x20   ('read', lambda: integrations.read_resource('tracker', 'tracker://x?t=' + t)),\n\
+         ]:\n\
+         \x20   try:\n\
+         \x20       await send()\n\
+         \x20       print('sent=' + name)\n\
+         \x20   except InvalidArguments as refused:\n\
+         \x20       print('refused=' + name + ': ' + str(refused))\n\
+         del t, send\n\
+         'checked'"
+    );
+    let rt = lab.runtime_with(
+        &[
+            call("integrations.search_tools", json!({"query": "issue"})),
+            call("integrations.use", json!({"tool": "mcp.tracker.get_issue"})),
+            call("python.execute", json!({"code": code})),
+            text("done"),
+        ],
+        vec!["integration.catalog.read", "process.exec"],
+        Some(python),
+    );
+    let session_id = rt.create_session("issues").await.unwrap();
+    let done = rt
+        .prompt(session_id, "check issue 8", Cancellation::new())
+        .await
+        .unwrap();
+    assert_eq!(done.outcome, LoopOutcome::TurnComplete, "nothing was asked");
+    let (ok, observation) = lab
+        .observed(session_id, "python.execute")
+        .pop()
+        .expect("the code ran");
+    assert!(ok, "{observation}");
+    for name in ["call", "read"] {
+        assert!(
+            observation.contains(&format!("refused={name}: ")),
+            "{observation}"
+        );
+        assert!(
+            !observation.contains(&format!("sent={name}")),
+            "{observation}"
+        );
+    }
+    assert!(observation.contains("a GitHub token"), "{observation}");
+    // The code's calls, recorded withheld, and refused.
+    for tool in ["mcp.tracker.get_issue", "integrations.read_resource"] {
+        let calls = lab.observed(session_id, tool);
+        assert_eq!(calls.len(), 1, "{tool}");
+        assert!(!calls[0].0, "{tool}: {:?}", calls[0]);
+    }
+    assert!(
+        !seen
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(m, _)| m == "tools/call" || m == "resources/read")
+    );
+    let ledger: String = lab
+        .all_events()
+        .iter()
+        .map(|e| serde_json::to_string(e).unwrap())
+        .collect();
+    assert!(!ledger.contains(BODY), "the value reached the ledger");
+    rt.shutdown().await;
+}

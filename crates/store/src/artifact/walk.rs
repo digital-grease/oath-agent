@@ -269,6 +269,11 @@ pub const NAMES_NO_ARTIFACT: &[(&str, &str, &str)] = &[
     ),
     ("integration_prompts", "arguments", "a prompt's arguments"),
     ("integration_resources", "media_type", "a media type"),
+    (
+        "integration_tools",
+        "accepted_input_schema",
+        "a tool's schema, as accepted",
+    ),
     ("integration_tools", "annotations", "a tool's annotations"),
     ("integration_tools", "input_schema", "a tool's schema"),
     ("integrations", "config", "an integration's configuration"),

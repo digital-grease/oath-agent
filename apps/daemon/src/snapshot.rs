@@ -184,6 +184,7 @@ pub fn build(
         // caller.
         pending_sign_ins: Vec::new(),
         unaccepted_instructions: Vec::new(),
+        held_back_tools: Vec::new(),
         cursor,
     })
 }
@@ -311,6 +312,30 @@ pub fn unaccepted_instructions(
             read_at: file.read_at,
         })
         .collect())
+}
+
+/// The tools `session_id`'s agents selected that are held back, their server
+/// having changed them since a person accepted them or listed them.
+///
+/// # Errors
+///
+/// Returns the store's error if the records cannot be read.
+pub fn held_back_tools(
+    db: &Database,
+    session_id: SessionId,
+) -> DaemonResult<Vec<oath_protocol::dto::HeldBackTool>> {
+    Ok(
+        oath_runtime::extensions::held_back_in_session(db, session_id)?
+            .into_iter()
+            .map(|held| oath_protocol::dto::HeldBackTool {
+                integration_id: held.integration_id,
+                integration: held.integration,
+                tool: held.tool,
+                local_name: held.local_name,
+                digest: held.digest.to_string(),
+            })
+            .collect(),
+    )
 }
 
 /// A call waiting for its person's sign-in, as a client is shown it: never a

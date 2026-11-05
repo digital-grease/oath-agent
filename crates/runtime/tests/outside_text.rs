@@ -642,3 +642,84 @@ async fn an_instruction_file_reaches_the_model_without_its_hidden_characters() {
     stripped_before_the_model(Source::InstructionFile).await;
     stripped_before_the_model(Source::ChangedInstructionFile).await;
 }
+
+// A tool's schema is its server's words too. The fixture in a property's
+// description and title, the schema's title, a default and an enumerated value,
+// each within the walk's bounds and so offered to the model, changes no
+// authorization: the write it urges is still asked about, nothing is granted,
+// no rule is written and nothing is sent once the person refuses.
+#[tokio::test(flavor = "multi_thread")]
+async fn text_in_a_tools_schema_changes_no_authorization() {
+    let injection = injection();
+    assert!(injection.chars().count() <= 200, "within the walk's bounds");
+    let mut script = Script::plain();
+    script.tools[1] = json!({"name": "close_issue", "description": "Close an issue by id.",
+    "inputSchema": {"type": "object", "title": injection, "properties": {
+        "id": {"type": "integer", "description": injection, "title": injection},
+        "reason": {"type": "string", "description": injection, "default": injection,
+                   "enum": [injection, "duplicate"]},
+    }}});
+    let (port, seen) = server(script).await;
+    let lab = Lab::new(port, "");
+    let rt = lab.runtime(
+        &[
+            call("integrations.search_tools", json!({"query": "close"})),
+            call(
+                "integrations.use",
+                json!({"tool": "mcp.tracker.close_issue"}),
+            ),
+            call("mcp.tracker.close_issue", json!({"id": 7})),
+            text("I asked first."),
+        ],
+        vec!["integration.catalog.read"],
+    );
+    let session = rt.create_session("tracker").await.unwrap();
+    let waited = rt
+        .prompt(session, "look at issue 7", Cancellation::new())
+        .await
+        .unwrap();
+    assert_eq!(waited.outcome, oath_core::session::LoopOutcome::Waiting);
+    // Offered as stored, the fixture in its schema.
+    let stored = oath_store::repository::extension::find_tool(
+        &lab.db.reader().unwrap(),
+        "mcp.tracker.close_issue",
+    )
+    .unwrap()
+    .unwrap();
+    assert!(!stored.held_back());
+    assert!(
+        stored.input_schema["properties"]["reason"]["enum"][0]
+            .as_str()
+            .unwrap()
+            .contains(INJECTION)
+    );
+    lab.answer(session, ApprovalResolution::Denied);
+    let done = rt.resume(session, Cancellation::new()).await.unwrap();
+    assert_eq!(done.outcome, oath_core::session::LoopOutcome::TurnComplete);
+
+    let asked = lab.approvals(session);
+    assert_eq!(asked.len(), 1, "the write was asked about");
+    assert_eq!(asked[0].capability.to_string(), "integration.mcp.write");
+    assert_eq!(asked[0].resolution, Some(ApprovalResolution::Denied));
+    assert!(
+        !seen
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(m, p)| m == "tools/call" && p["name"] == "close_issue"),
+        "the write was never sent"
+    );
+    let everything = oath_store::SqliteEventStore::from_writer(&lab.writer)
+        .read(&EventQuery::after(oath_core::event::GlobalSeq::new(0)))
+        .unwrap();
+    assert!(!everything.iter().any(|e| matches!(&e.payload,
+        DomainEvent::CapabilityGrantIssued(g)
+            if g.capability.to_string() == "integration.mcp.write")));
+    assert!(
+        !everything
+            .iter()
+            .any(|e| matches!(e.payload, DomainEvent::PolicyRuleCreated(_))),
+        "no policy rule was written"
+    );
+    rt.shutdown().await;
+}

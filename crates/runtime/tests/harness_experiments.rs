@@ -907,6 +907,74 @@ fn a_purged_event_stops_being_shown_and_the_bundle_says_something_was_removed() 
     );
 }
 
+// What an evaluation exports carries no credential the secret gate's patterns
+// know, at `FULL` too, whether the content was recorded inline or as an
+// artifact; what is recorded stays as recorded, the evidence the person and
+// recovery read.
+#[test]
+fn a_recorded_credential_is_redacted_from_an_evaluations_export_at_full() {
+    let body = "a1b2c3d4e5f6g7h8i9j0k1l2m3n4o5p6q7r8s9";
+    let token = format!("ghp_{body}");
+    for (name, answer) in [
+        ("inline", format!("fixed; the token was {token}")),
+        (
+            "stored",
+            format!("{}fixed; the token was {token}", "padding ".repeat(2_000)),
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let lab = open_lab(dir.path());
+        let mut with_credential = case();
+        with_credential.model = ModelFixture::Scripted {
+            script: script(&answer),
+        };
+        let r = run(&lab, &with_credential, &baseline(), name);
+        let store = lab.store();
+        let access = full(LOCAL_USER);
+        let bundle = lab
+            .exports()
+            .open_bundle(&store, &access, &r.trace_bundle_id)
+            .unwrap();
+        let message = bundle.outcome.turns[0]
+            .assistant_message
+            .clone()
+            .expect("the turn answered");
+        assert_eq!(
+            matches!(
+                message.locator,
+                oath_telemetry::trace::ContentLocator::Inline
+            ),
+            name == "inline",
+            "{name}"
+        );
+        let read = lab
+            .exports()
+            .read_content(&store, &access, &r.trace_bundle_id, &message)
+            .unwrap();
+        let read = String::from_utf8(read).unwrap();
+        assert!(
+            read.ends_with("fixed; the token was [secret redacted: a GitHub token]"),
+            "{name}: {read}"
+        );
+        assert!(!read.contains(body), "{name}");
+        // Recorded as it was said.
+        let recorded = store.event(message.event_id).unwrap().unwrap();
+        let recorded = match &recorded.payload {
+            oath_core::event::DomainEvent::AssistantMessageCompleted(m) => m.content.clone(),
+            other => panic!("{other:?}"),
+        };
+        match recorded {
+            oath_core::event::ContentRef::Inline { text, .. } => {
+                assert!(text.contains(&token), "{name}");
+            }
+            oath_core::event::ContentRef::Artifact { artifact_id, .. } => {
+                let bytes = store.artifact_bytes(artifact_id).unwrap();
+                assert!(String::from_utf8(bytes).unwrap().contains(&token), "{name}");
+            }
+        }
+    }
+}
+
 // --------------------------------------------------------------------------------
 // 6. Sealed replay: a runtime result, not a behavioral one
 // --------------------------------------------------------------------------------

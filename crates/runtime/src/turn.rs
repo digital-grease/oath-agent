@@ -1784,6 +1784,18 @@ impl TurnRunner<'_> {
             for notice in progress.notice.iter().rev() {
                 observations.insert(0, notice.clone());
             }
+            // The tools this agent selected that their server changed since
+            // a person accepted them, no longer offered, named in the host's
+            // words in every call while they are. A store that cannot be read
+            // costs the turn the notice, never the turn, and the tools stay
+            // unoffered.
+            if let Some(extensions) = self.catalog.extensions() {
+                match extensions.held_back_notice(handle.agent_id, progress.task.id) {
+                    Ok(Some(notice)) => observations.insert(0, notice),
+                    Ok(None) => {}
+                    Err(error) => tracing::warn!(%error, "held-back tools could not be read"),
+                }
+            }
             observations.extend(self.recall_for(handle, progress, instruction));
             // No call carries more image bytes than a provider takes in one
             // request: an image past the bound goes as its line, saying why.
@@ -2920,20 +2932,37 @@ impl TurnRunner<'_> {
         let operation_id: OperationId = self.writer.ids().next();
         let (arguments, input_ref) = if call.name == "memory.note" {
             note_arguments(self.artifacts, &call.arguments).map_err(StopReason::Host)?
-        } else if let Some(reason) = match call.name.as_str() {
-            "agents.message" => crate::working_memory::screen(&call.arguments),
+        } else if let Some(withheld) = match call.name.as_str() {
+            "agents.message" => crate::working_memory::screen(&call.arguments).map(|reason| {
+                format!("withheld: the message holds {reason}, so its words were not recorded")
+            }),
             // A delegation's words pass the secret gate before anything
             // records them, as a message's do.
-            crate::remote_tasks::TOOL => crate::remote_tasks::screen(&call.arguments),
+            crate::remote_tasks::TOOL => {
+                crate::remote_tasks::screen(&call.arguments).map(|reason| {
+                    format!("withheld: the message holds {reason}, so its words were not recorded")
+                })
+            }
+            // So do the arguments of every call the host itself sends off
+            // the host: an MCP tool's, a local server's included, and a
+            // resource read's URI, from the model and from code alike. A
+            // person's MCP prompt arguments are their own words and never a
+            // call; a `patch`'s content and an `exec`'s command stay on the
+            // host, and what a process sends is the egress gateway's.
+            name if name.starts_with("mcp.") || name == crate::resources::TOOL => {
+                crate::extensions::screen_sent(&call.arguments).map(|reason| {
+                    format!(
+                        "withheld: the call's arguments hold {reason}, so they were not recorded \
+                         and the call was not sent"
+                    )
+                })
+            }
             _ => None,
         } {
             // A message's words pass the secret gate before anything records
             // them, its call included; the tool then refuses it.
             (
-                ContentRef::inline(format!(
-                    "withheld: the message holds {reason}, so its words were not recorded"
-                ))
-                .map_err(|e| StopReason::Host(e.into()))?,
+                ContentRef::inline(withheld).map_err(|e| StopReason::Host(e.into()))?,
                 None,
             )
         } else {

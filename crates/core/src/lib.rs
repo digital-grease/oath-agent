@@ -70,7 +70,12 @@
 //! functions that read it, [`text::reveal`], every one of them and every control character written as
 //! its escape for a person, and [`text::strip_invisible`], the same removed for a model, the tab and the
 //! line breaks kept; and [`text::shorten_path`], a path bounded for a message from its middle, its
-//! file's name whole.
+//! file's name whole. Its eighth moved the secret gate's patterns into [`secret`]: [`secret::screen`],
+//! which refuses text holding credential material and names the pattern, and [`secret::redact`], which
+//! replaces each match with `[secret redacted: <pattern>]`, pure, so the memory gate, a call the host
+//! sends off it and every export share one list; and gave an MCP tool its definition's digest, the
+//! digest a person accepted and the definition accepted, [`extension::IntegrationTool::held_back`]
+//! saying whether its server changed or listed it.
 
 #![forbid(unsafe_code)]
 

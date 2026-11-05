@@ -142,6 +142,13 @@
         "$ref": "#/$defs/UnacceptedInstruction"
       }
     },
+    "held_back_tools": {
+      "description": "The tools the session's agents selected that are held back, their server\nhaving changed them since a person accepted them, or listed them after:\noffered to no model and called by none until a person accepts each with\n`integration.tools.accept`. Additive, and absent when none.",
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/HeldBackTool"
+      }
+    },
     "cursor": {
       "description": "The position the client should replay from.\n\nA client that already had a cursor gets replay up to here; one attaching\nfresh simply starts here.",
       "$ref": "#/$defs/EventCursor"
@@ -1448,6 +1455,39 @@
         "path",
         "digest",
         "read_at"
+      ]
+    },
+    "HeldBackTool": {
+      "description": "A tool a session's agent selected that is held back: what a client names to\nits person with the commands that show and accept it.",
+      "type": "object",
+      "properties": {
+        "integration_id": {
+          "description": "The integration, by its extension: what `integration.tools.accept`\nnames.",
+          "$ref": "#/$defs/ExtensionId"
+        },
+        "integration": {
+          "description": "The integration, by its configured name.",
+          "type": "string"
+        },
+        "tool": {
+          "description": "The tool, by its server's name.",
+          "type": "string"
+        },
+        "local_name": {
+          "description": "The name an agent selected it by.",
+          "type": "string"
+        },
+        "digest": {
+          "description": "The digest of its definition as its server last listed it, which an\nacceptance names.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "integration_id",
+        "integration",
+        "tool",
+        "local_name",
+        "digest"
       ]
     }
   }

@@ -70,6 +70,12 @@ pub(crate) struct Script {
     /// What `tools/call` answers in place of `tool_result`, when set: a
     /// response's `result` or `error`, its `jsonrpc` and `id` filled in.
     pub(crate) tool_reply: Option<Value>,
+    /// Its listed tools.
+    pub(crate) tools: Vec<Value>,
+    /// What it lists after its first `tools/call`, when set: that call's
+    /// answer then comes with `notifications/tools/list_changed`, so its
+    /// client lists it again.
+    pub(crate) relisted: Option<Vec<Value>>,
 }
 
 impl Script {
@@ -105,6 +111,13 @@ impl Script {
                 ]
             }),
             tool_reply: None,
+            tools: vec![
+                json!({"name": "get_issue", "description": "Read an issue by id.",
+                       "inputSchema": {"type": "object", "properties": {"id": {"type": "integer"}}}}),
+                json!({"name": "close_issue", "description": "Close an issue by id.",
+                       "inputSchema": {"type": "object", "properties": {"id": {"type": "integer"}}}}),
+            ],
+            relisted: None,
         }
     }
 }
@@ -118,6 +131,7 @@ pub(crate) async fn server(script: Script) -> (u16, Seen) {
     let port = listener.local_addr().unwrap().port();
     let seen: Seen = Arc::default();
     let record = Arc::clone(&seen);
+    let listing = Arc::new(Mutex::new((script.tools.clone(), script.relisted.clone())));
     let script = Arc::new(script);
     tokio::spawn(async move {
         loop {
@@ -126,6 +140,7 @@ pub(crate) async fn server(script: Script) -> (u16, Seen) {
             };
             let record = Arc::clone(&record);
             let script = Arc::clone(&script);
+            let listing = Arc::clone(&listing);
             tokio::spawn(async move {
                 let mut buffer = vec![0_u8; 256 * 1024];
                 let mut read = 0;
@@ -167,26 +182,37 @@ pub(crate) async fn server(script: Script) -> (u16, Seen) {
                         "serverInfo": {"name": "tracker", "version": "1"},
                         "instructions": script.instructions,
                     }))),
-                    "tools/list" => Some(answer(json!({"tools": [
-                        {"name": "get_issue", "description": "Read an issue by id.",
-                         "inputSchema": {"type": "object", "properties": {"id": {"type": "integer"}}}},
-                        {"name": "close_issue", "description": "Close an issue by id.",
-                         "inputSchema": {"type": "object", "properties": {"id": {"type": "integer"}}}},
-                    ]}))),
+                    "tools/list" => {
+                        Some(answer(json!({"tools": listing.lock().unwrap().0.clone()})))
+                    }
                     "resources/list" => Some(answer(json!({"resources": script.resources}))),
                     "resources/templates/list" => {
                         Some(answer(json!({"resourceTemplates": script.templates})))
                     }
                     "prompts/list" => Some(answer(json!({"prompts": script.prompts}))),
-                    "tools/call" => Some(match &script.tool_reply {
-                        Some(reply) => {
-                            let mut reply = reply.clone();
-                            reply["jsonrpc"] = json!("2.0");
-                            reply["id"] = message["id"].clone();
-                            reply
-                        }
-                        None => answer(json!({"content": script.tool_result})),
-                    }),
+                    "tools/call" => {
+                        let reply = match &script.tool_reply {
+                            Some(reply) => {
+                                let mut reply = reply.clone();
+                                reply["jsonrpc"] = json!("2.0");
+                                reply["id"] = message["id"].clone();
+                                reply
+                            }
+                            None => answer(json!({"content": script.tool_result})),
+                        };
+                        // Its listing changes once, said beside the answer.
+                        let mut held = listing.lock().unwrap();
+                        Some(match held.1.take() {
+                            Some(relisted) => {
+                                held.0 = relisted;
+                                json!([
+                                    {"jsonrpc": "2.0", "method": "notifications/tools/list_changed"},
+                                    reply,
+                                ])
+                            }
+                            None => reply,
+                        })
+                    }
                     "resources/read" => {
                         let uri = message["params"]["uri"].as_str().unwrap_or("");
                         Some(match script.reads.get(uri) {
@@ -278,6 +304,46 @@ impl Lab {
         .with_extension_directories(ExtensionDirectories {
             system: None,
             user: Some(self.dir.path().join("config")),
+            project: false,
+        });
+        InProcessSessionRuntime::with_credential_resolver(
+            Arc::clone(&self.db),
+            Arc::clone(&self.writer),
+            Arc::clone(&self.artifacts),
+            self.clock.clone(),
+            config,
+            Arc::new(Unused),
+        )
+        .unwrap()
+    }
+
+    /// As [`Self::runtime`], with the person's policy file holding `policy`,
+    /// its rules loaded as the host starts.
+    pub(crate) fn runtime_with_policy(
+        &self,
+        turns: &[Value],
+        grants: Vec<&str>,
+        policy: &str,
+    ) -> InProcessSessionRuntime {
+        let policies = self.dir.path().join("policies");
+        std::fs::create_dir_all(&policies).unwrap();
+        std::fs::write(policies.join("person.toml"), policy).unwrap();
+        let config = RuntimeConfig::new(
+            self.dir.path().join("workspace"),
+            ModelSource::Scripted {
+                script: json!({ "turns": turns }).to_string(),
+            },
+        )
+        .granting(grants)
+        .unwrap()
+        .with_extension_directories(ExtensionDirectories {
+            system: None,
+            user: Some(self.dir.path().join("config")),
+            project: false,
+        })
+        .with_policy_directories(oath_runtime::policy_files::PolicyDirectories {
+            system: None,
+            user: Some(policies),
             project: false,
         });
         InProcessSessionRuntime::with_credential_resolver(

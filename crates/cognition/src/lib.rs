@@ -34,7 +34,9 @@
 //! * [`memory`] — memory policy without storage or a model: the secret gate,
 //!   the "remember" phrase, confidence and evidence families, the rules
 //!   curator, and ranking. The ranking and confidence numbers are provisional
-//!   stay open.
+//!   stay open. The secret gate's patterns are `oath-core`'s
+//!   (`oath_core::secret::screen` and `redact`), which the gate calls, so a call
+//!   the host sends off it and every export are judged by the same list.
 //!
 //! # Scope
 //!

@@ -15,26 +15,35 @@
 //!
 //! # Harness experiments
 //!
-//! [`trace`], [`eval`] and [`compare`] are the pure half first slice: a
-//! versioned trace bundle, the evaluation records it is compared under, the
-//! case format and its oracles among them, and the comparison. [`metrics`] is:
-//! a run's memory, retrieval, context, tool, latency and duplicate-work
-//! metrics, decided from evidence the host reads. [`experiment`] is its
-//! controlled experiment: the manifest for, paired trials reported per case and
-//! as distributions, the reports, the release gates that block promotion, and
-//! the proposer's proposals. [`regret`] is routing regret over a run's eligible
-//! routes and its utility, measured in evaluation only. [`mining`] is the
-//! daemon's mining queries over one session's records, and which queries'
-//! findings recur. They take records as values and return values. Reading the
-//! store, running a case and writing an export directory are host work, and
-//! live in `oath_runtime::eval`, which can reach the store and this crate
-//! cannot.
+//! [`trace`], [`eval`] and [`compare`] are the pure half first slice: a versioned
+//! trace bundle, the evaluation records it is compared under, the case format and
+//! its oracles among them, and the comparison. [`metrics`] is: a run's memory,
+//! retrieval, context, tool, latency and duplicate-work metrics, decided from
+//! evidence the host reads. [`experiment`] is its controlled experiment: the
+//! manifest for, paired trials reported per case and as distributions, the reports,
+//! the release gates that block promotion, and the proposer's proposals. [`regret`]
+//! is routing regret over a run's eligible routes and its utility, measured in
+//! evaluation only. [`mining`] is the daemon's mining queries over one session's
+//! records, and which queries' findings recur. They take records as values and
+//! return values. Reading the store, running a case and writing an export directory
+//! are host work, and live in `oath_runtime::eval`, which can reach the store and
+//! this crate cannot.
 //!
 //! # Export
 //!
 //! [`export`] is the trace projection a runtime plugin's telemetry exporter
-//! is given: one record per ledger event, spans derived from lifecycle events,
-//! at `METADATA` or `SAFE` and never `FULL`.
+//! is given: one record per ledger event, spans derived from lifecycle events, at
+//! `METADATA` or `SAFE` and never `FULL`.
+//!
+//! # Secrets at the edge
+//!
+//! What leaves the host carries no credential the secret gate's patterns know. A
+//! plugin's export record's attributes and a trace bundle's text, an operation's
+//! failure and a fragment's source and reasons, pass through
+//! `oath_core::secret::redact` at every visibility, `FULL` included, each match
+//! replaced by `[secret redacted: <pattern>]`. What is recorded stays as recorded:
+//! redaction here is by content, beside [`redaction`]'s by classification, and both
+//! apply.
 
 #![forbid(unsafe_code)]
 

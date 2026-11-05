@@ -721,6 +721,41 @@ enum ExtensionCommand {
         /// The remote agent, as `oath extension list` shows it.
         extension: oath_core::ids::ExtensionId,
     },
+    /// An MCP integration's tools held back: changed by its server since
+    /// you accepted them, or listed after you did. None is offered to a
+    /// model or called until you accept it. Shows each with what it was and
+    /// what it is now, and the digest to accept it at.
+    ///
+    /// `oath extension tools accept <integration> [<tool>] --digest <d>`
+    /// accepts one tool at its definition's digest, or, with no tool, every
+    /// tool held back at the digest of that set, as this listing shows them.
+    #[command(args_conflicts_with_subcommands = true, subcommand_negates_reqs = true)]
+    Tools {
+        /// Accept what was shown.
+        #[command(subcommand)]
+        action: Option<ToolsAction>,
+        /// The integration, by its configured name.
+        #[arg(required = true)]
+        integration: Option<String>,
+    },
+}
+
+/// What `oath extension tools` does besides listing.
+#[derive(Debug, Subcommand)]
+enum ToolsAction {
+    /// Accept a held-back tool at the digest you were shown, or every tool
+    /// held back at the digest of that set. Refused when what you were shown
+    /// changed since.
+    Accept {
+        /// The integration, by its configured name.
+        integration: String,
+        /// The tool, by its server's name; every tool held back when absent.
+        tool: Option<String>,
+        /// The digest `oath extension tools` showed: the tool's, or that of
+        /// every tool held back.
+        #[arg(long)]
+        digest: String,
+    },
 }
 
 /// How much of the trace a runtime plugin may.
@@ -2545,6 +2580,63 @@ fn run(cli: &Cli) -> Result<(), CliError> {
             Ok(())
         }
 
+        // An integration's held-back tools, listed and accepted: the
+        // integration found by its name in the listing, through the daemon or
+        // in this process, as every extension command is.
+        Command::Extension(ExtensionCommand::Tools {
+            action,
+            integration,
+        }) => {
+            let call = |request: Request| -> Result<Response, CliError> {
+                match &remote {
+                    Some(endpoint) => {
+                        block_on_client(
+                            endpoint,
+                            |client| async move { client.call(request).await },
+                        )
+                    }
+                    None => {
+                        refuse_if_a_daemon_is_serving(cli)?;
+                        let host = local_extensions(cli)?;
+                        Ok(oath_daemon::answer_extension_request(
+                            &host,
+                            Some(oath_core::principal::LOCAL_USER),
+                            request,
+                        )?)
+                    }
+                }
+            };
+            let name = match action {
+                Some(ToolsAction::Accept { integration, .. }) => integration.clone(),
+                None => integration.clone().unwrap_or_default(),
+            };
+            let Response::ExtensionList(listed) = call(Request::ExtensionList(
+                oath_protocol::command::ExtensionListParams {},
+            ))?
+            else {
+                return Err(CliError::Usage(
+                    "the host answered the listing with something else".into(),
+                ));
+            };
+            let entry = integration_entry(&listed.extensions, &name)?;
+            match action {
+                None => print_held_back(entry),
+                Some(ToolsAction::Accept { tool, digest, .. }) => {
+                    let response = call(Request::IntegrationToolsAccept(
+                        oath_protocol::command::IntegrationToolsAcceptParams {
+                            integration_id: entry.extension_id,
+                            tool: tool.clone(),
+                            digest: digest.clone(),
+                        },
+                    ))?;
+                    if let Response::IntegrationToolsAccept(result) = response {
+                        print_tools_accepted(&result);
+                    }
+                }
+            }
+            Ok(())
+        }
+
         Command::Extension(command) => {
             let request = match command {
                 ExtensionCommand::List => {
@@ -2571,7 +2663,8 @@ fn run(cli: &Cli) -> Result<(), CliError> {
                 }
                 ExtensionCommand::Install { .. }
                 | ExtensionCommand::Login { .. }
-                | ExtensionCommand::Logout { .. } => unreachable!("answered above"),
+                | ExtensionCommand::Logout { .. }
+                | ExtensionCommand::Tools { .. } => unreachable!("answered above"),
             };
             let response = match &remote {
                 Some(endpoint) => {
@@ -3041,6 +3134,12 @@ fn run(cli: &Cli) -> Result<(), CliError> {
                     .map_err(CliError::Daemon)?
             {
                 print_unaccepted(&unaccepted);
+            }
+            // The tools its agents selected that are held back.
+            for held in
+                oath_daemon::snapshot::held_back_tools(&db, *session).map_err(CliError::Daemon)?
+            {
+                print_held_back_tool(&held);
             }
             // Its children, and what they returned that no turn has read.
             let reader = db.reader().map_err(CliError::Store)?;
@@ -3523,6 +3622,10 @@ fn print_snapshot(snapshot: &oath_protocol::dto::SessionSnapshot) {
     // followed until the person accepts it.
     for unaccepted in &snapshot.unaccepted_instructions {
         print_unaccepted(unaccepted);
+    }
+    // The tools its agents selected that are held back.
+    for held in &snapshot.held_back_tools {
+        print_held_back_tool(held);
     }
     for process in &snapshot.processes {
         print_process(process);
@@ -5488,13 +5591,18 @@ fn print_extension(entry: &oath_protocol::command::ExtensionEntry) {
     }
     for tool in &entry.tools {
         println!(
-            "  tool      {} ({:?}){}",
+            "  tool      {} ({:?}){}{}",
             reveal(&tool.local_name),
             tool.classification,
             if tool.available {
                 ""
             } else {
                 ", no longer listed"
+            },
+            if tool.held_back.is_some() {
+                ", held back until you accept it (`oath extension tools`)"
+            } else {
+                ""
             }
         );
     }
@@ -5536,6 +5644,147 @@ fn print_declared(declared: &oath_protocol::command::ExtensionDeclaredEntry, ind
             declared.destinations.join(", ")
         );
     }
+}
+
+/// The MCP integration configured as `name` in `extensions`: the one taking
+/// part, else the one found, else any of that name.
+fn integration_entry<'e>(
+    extensions: &'e [oath_protocol::command::ExtensionEntry],
+    name: &str,
+) -> Result<&'e oath_protocol::command::ExtensionEntry, CliError> {
+    let named: Vec<&oath_protocol::command::ExtensionEntry> = extensions
+        .iter()
+        .filter(|entry| entry.transport.is_some() && entry.name == name)
+        .collect();
+    named
+        .iter()
+        .find(|entry| entry.takes_part)
+        .or_else(|| named.iter().find(|entry| entry.found))
+        .or_else(|| named.first())
+        .copied()
+        .ok_or_else(|| CliError::Usage(format!("no MCP integration is named {name}")))
+}
+
+/// An integration's held-back tools, each with what it was and what it is,
+/// revealed behind the approval's gutter, and the digests to accept them at.
+fn print_held_back(entry: &oath_protocol::command::ExtensionEntry) {
+    use oath_core::text::reveal;
+    let name = reveal(&entry.name);
+    println!("integration {name} (extension {})", entry.extension_id);
+    let held: Vec<&oath_protocol::command::IntegrationToolEntry> = entry
+        .tools
+        .iter()
+        .filter(|tool| tool.held_back.is_some())
+        .collect();
+    if held.is_empty() {
+        println!("every tool it lists is accepted; none is held back");
+        return;
+    }
+    println!(
+        "held back {} tool(s): none is offered to a model or called until you accept it",
+        held.len()
+    );
+    for tool in held {
+        let Some(definition) = &tool.held_back else {
+            continue;
+        };
+        println!();
+        println!(
+            "tool      {} ({}), {}",
+            reveal(&tool.remote_name),
+            reveal(&tool.local_name),
+            if definition.accepted.is_some() {
+                "changed by its server since you accepted it"
+            } else {
+                "listed by its server after you accepted its tools"
+            }
+        );
+        let digest = tool.definition_digest.as_deref().unwrap_or("?");
+        println!("digest    {digest}");
+        if let Some(accepted) = &definition.accepted {
+            print_definition("accepted", &accepted.description, &accepted.input_schema);
+            if accepted.description == tool.description
+                && accepted.input_schema == definition.input_schema
+            {
+                println!(
+                    "          (what changed is past what a model is shown: cut from a \
+                     description, or an example or comment dropped from its schema)"
+                );
+            }
+        }
+        print_definition("now", &tool.description, &definition.input_schema);
+        if !definition.invisible.is_empty() {
+            println!(
+                "          it holds characters you cannot see: {}; they never reach a model",
+                named_code_points(&definition.invisible)
+            );
+        }
+        println!(
+            "accept it with `oath extension tools accept {name} {} --digest {digest}`",
+            reveal(&tool.remote_name)
+        );
+    }
+    if let Some(all) = &entry.held_back_digest {
+        println!();
+        println!("accept every one with `oath extension tools accept {name} --digest {all}`");
+    }
+}
+
+/// One definition of a tool, under `label`: its description and its schema,
+/// pretty-printed, each line behind the gutter, revealed.
+fn print_definition(label: &str, description: &str, schema: &serde_json::Value) {
+    const GUTTER: &str = "  │ ";
+    println!("{label}");
+    println!("  description");
+    for line in oath_core::text::reveal_keeping_lines(description).lines() {
+        println!("{GUTTER}{line}");
+    }
+    println!("  schema");
+    let pretty = serde_json::to_string_pretty(schema).unwrap_or_default();
+    for line in oath_core::text::reveal_keeping_lines(&pretty).lines() {
+        println!("{GUTTER}{line}");
+    }
+}
+
+/// What an acceptance accepted.
+fn print_tools_accepted(result: &oath_protocol::command::IntegrationToolsAcceptResult) {
+    use oath_core::text::reveal;
+    if result.accepted.is_empty() {
+        println!(
+            "nothing to accept: no tool of integration {} is held back",
+            reveal(&result.integration)
+        );
+    }
+    for tool in &result.accepted {
+        println!(
+            "accepted  {} of integration {} at {}{}",
+            reveal(&tool.tool),
+            reveal(&result.integration),
+            tool.digest,
+            if tool.recorded {
+                ""
+            } else {
+                " (accepted already)"
+            }
+        );
+    }
+}
+
+/// A tool a session's agent selected that is held back, with the commands that
+/// show and accept it.
+fn print_held_back_tool(held: &oath_protocol::dto::HeldBackTool) {
+    use oath_core::text::reveal;
+    println!(
+        "held back {} of integration {}: its server changed it since you accepted it, and it \
+         is not offered; `oath extension tools {}` shows it, `oath extension tools accept {} {} \
+         --digest {}` accepts it",
+        reveal(&held.local_name),
+        reveal(&held.integration),
+        reveal(&held.integration),
+        reveal(&held.integration),
+        reveal(&held.tool),
+        held.digest
+    );
 }
 
 fn print_extension_response(response: &Response) {

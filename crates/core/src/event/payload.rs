@@ -709,11 +709,29 @@ pub struct IntegrationCatalogUpdated {
     pub prompts: u32,
     /// The tools, by remote name, whose definition, their description or
     /// input schema as the server sent them, changed since the listing
-    /// before, beside the counts of those `added` and `removed`. Additive:
-    /// empty, and absent, for a listing that changed none, and for every
-    /// listing until the milestone's compares definitions by their digests.
+    /// before, beside the counts of those `added` and `removed`, in name order,
+    /// at most [`Self::MAX_CHANGED_NAMED`]. Additive: empty, and absent, for a
+    /// listing that changed none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub changed: Vec<String>,
+    /// How many more changed than `changed` names, so a listing that changed
+    /// more than it can name says so rather than reading as fewer. Additive:
+    /// 0, and absent, when `changed` names them all.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub changed_unnamed: u32,
+}
+
+impl IntegrationCatalogUpdated {
+    /// The most tools `changed` names.
+    ///
+    /// **Provisional** ('s note): a tool's remote name is a server's, at most
+    /// the 64 characters its local name allows and so at most 256 bytes, and
+    /// the event writer refuses a payload past 64 KiB, which would refuse the
+    /// listing itself. 64 names are at most 16 KiB, a quarter of the bound, and
+    /// more than a listing of a large server's tools changes at once in
+    /// practice; past them the rest are counted in `changed_unnamed`, and `oath
+    /// extension tools` lists each held back.
+    pub const MAX_CHANGED_NAMED: usize = 64;
 }
 
 /// A remote agent's card was read and differs from the one recorded before
@@ -3219,7 +3237,9 @@ pub struct AcceptedTool {
 ///
 /// On the integration's extension's stream, attributed to the person.
 /// Withheld from clients, as signing in is: the person who accepted is told by
-/// the command that did it. Payload only until the milestone's, which accepts.
+/// the command that did it. Emitted since the milestone's by a person's
+/// acceptance, committed with the mutation that accepts each tool only at the
+/// digest listed now.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct IntegrationToolsAccepted {
@@ -4643,6 +4663,7 @@ mod tests {
                 added: 3,
                 removed: 1,
                 changed: vec!["create_issue".into()],
+                changed_unnamed: 3,
             }),
             DomainEvent::IntegrationCardRecorded(IntegrationCardRecorded {
                 extension_id: crate::ids::ExtensionId::generate(),
@@ -5286,6 +5307,7 @@ mod tests {
             resources: 0,
             prompts: 0,
             changed: Vec::new(),
+            changed_unnamed: 0,
         };
         let older = serde_json::to_string(&listing).unwrap();
         assert!(!older.contains("changed"), "{older}");
@@ -5300,6 +5322,19 @@ mod tests {
             serde_json::to_value(&changed).unwrap()["changed"],
             serde_json::json!(["create_issue"])
         );
+        // A listing that changed more than it names counts the rest, absent
+        // when it names them all.
+        assert!(
+            serde_json::to_value(&changed)
+                .unwrap()
+                .get("changed_unnamed")
+                .is_none()
+        );
+        let more = IntegrationCatalogUpdated {
+            changed_unnamed: 3,
+            ..changed
+        };
+        assert_eq!(serde_json::to_value(&more).unwrap()["changed_unnamed"], 3);
     }
 
     // A patch's mark written no target and reads back with its own bytes; one

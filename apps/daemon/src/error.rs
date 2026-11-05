@@ -145,6 +145,23 @@ impl DaemonError {
                     ),
                 }
             }
+            // Why a person's acceptance of held-back tools did not happen,
+            // in words written for them.
+            Self::Runtime(oath_runtime::RuntimeError::ToolAcceptance(error)) => {
+                use oath_runtime::extensions::AcceptError;
+                match error {
+                    AcceptError::NotFound(_) | AcceptError::NoTool { .. } => {
+                        ProtocolError::new(ProtocolErrorCode::NotFound, error.to_string())
+                    }
+                    AcceptError::Changed { .. } => {
+                        ProtocolError::new(ProtocolErrorCode::Conflict, error.to_string())
+                    }
+                    _ => ProtocolError::new(
+                        ProtocolErrorCode::SessionUnavailable,
+                        "the host could not complete the request",
+                    ),
+                }
+            }
             Self::Store(oath_store::StoreError::NotFound { .. }) => {
                 ProtocolError::new(ProtocolErrorCode::NotFound, "not found")
             }

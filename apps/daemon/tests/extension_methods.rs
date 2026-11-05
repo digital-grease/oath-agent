@@ -27,6 +27,9 @@ struct Lab {
     _dir: tempfile::TempDir,
     project: std::path::PathBuf,
     host: ExtensionHost,
+    db: Arc<Database>,
+    writer: Arc<EventWriter>,
+    clock: Arc<FixedClock>,
 }
 
 impl Lab {
@@ -75,9 +78,9 @@ impl Lab {
                 .unwrap()
                 .id;
         let (host, notices) = ExtensionHost::load(
-            db,
-            writer,
-            clock,
+            Arc::clone(&db),
+            Arc::clone(&writer),
+            clock.clone(),
             ExtensionDirectories {
                 system: None,
                 user: Some(root.join("config")),
@@ -95,6 +98,9 @@ impl Lab {
             _dir: dir,
             project,
             host,
+            db,
+            writer,
+            clock,
         }
     }
 
@@ -342,4 +348,136 @@ fn a_listing_and_an_enable_show_a_servers_declaration_resolved() {
         other => panic!("{other:?}"),
     };
     assert_eq!(enabled.declared.as_ref(), Some(declared));
+}
+
+// A listing shows each tool held back with what it is now and what was
+// accepted, the characters no person can see named, and the digest of every one
+// held back; `integration.tools.accept` is the person's act on authority,
+// refused without an identified principal and, at a digest that is not what is
+// listed now, refused as changed since shown, a conflict that names the command
+// to look again; at the digest shown it is accepted, recorded once, and the
+// listing shows nothing held back.
+#[test]
+fn held_back_tools_are_listed_and_accepted_by_the_protocol_at_the_digest_shown() {
+    use oath_extensions::mcp::{ListedTool, ServerInfo};
+    use oath_protocol::command::IntegrationToolsAcceptParams;
+    use oath_protocol::error::ProtocolErrorCode;
+    let lab = Lab::new();
+    let tracker = lab
+        .list()
+        .into_iter()
+        .find(|e| e.name == "tracker")
+        .unwrap();
+    let record =
+        oath_store::repository::extension::get(&lab.db.reader().unwrap(), tracker.extension_id)
+            .unwrap()
+            .unwrap();
+    let server = ServerInfo {
+        protocol_version: "2025-06-18".into(),
+        offered: oath_extensions::mcp::Offered {
+            tools: true,
+            resources: false,
+            prompts: false,
+        },
+        name: "tracker".into(),
+        version: "1".into(),
+        description: None,
+    };
+    let tool = |name: &str, description: &str| ListedTool {
+        name: name.into(),
+        description: description.into(),
+        input_schema: serde_json::json!({"type": "object"}),
+        annotations: serde_json::Value::Null,
+    };
+    let list = |tools: &[ListedTool]| {
+        oath_extensions::mcp::catalog::record(
+            &lab.db,
+            &lab.writer,
+            lab.clock.as_ref(),
+            &record,
+            &server,
+            tools,
+        )
+        .unwrap()
+    };
+    list(&[tool("get_issue", "Read an issue.")]);
+    list(&[
+        tool("get_issue", "Read an issue.\u{E0041}"),
+        tool("close_issue", "Close an issue."),
+    ]);
+    let entry = lab
+        .list()
+        .into_iter()
+        .find(|e| e.name == "tracker")
+        .unwrap();
+    let held = |entry: &oath_protocol::command::ExtensionEntry, name: &str| {
+        entry
+            .tools
+            .iter()
+            .find(|t| t.remote_name == name)
+            .unwrap()
+            .clone()
+    };
+    let changed = held(&entry, "get_issue");
+    let definition = changed.held_back.clone().expect("held back");
+    assert_eq!(
+        definition.accepted.as_ref().unwrap().description,
+        "Read an issue."
+    );
+    assert_eq!(changed.description, "Read an issue.\u{E0041}");
+    assert_eq!(definition.invisible, ["U+E0041"]);
+    let added = held(&entry, "close_issue");
+    assert!(added.held_back.as_ref().unwrap().accepted.is_none());
+    let all = entry.held_back_digest.clone().expect("the set's digest");
+
+    let accept = |principal, tool: Option<&str>, digest: &str| {
+        oath_daemon::answer_extension_request(
+            &lab.host,
+            principal,
+            Request::IntegrationToolsAccept(IntegrationToolsAcceptParams {
+                integration_id: tracker.extension_id,
+                tool: tool.map(str::to_owned),
+                digest: digest.to_owned(),
+            }),
+        )
+    };
+    assert!(
+        accept(None, None, &all).is_err(),
+        "the person's act, never an unidentified connection's"
+    );
+    // The set's digest is no tool's definition's.
+    let stale = accept(Some(LOCAL_USER), Some("get_issue"), &all)
+        .unwrap_err()
+        .to_protocol();
+    assert_eq!(stale.code, ProtocolErrorCode::Conflict);
+    assert!(
+        stale.message.contains("`oath extension tools tracker`"),
+        "{}",
+        stale.message
+    );
+    match accept(Some(LOCAL_USER), None, &all).unwrap() {
+        Response::IntegrationToolsAccept(result) => {
+            assert_eq!(result.integration, "tracker");
+            let names: Vec<(&str, bool)> = result
+                .accepted
+                .iter()
+                .map(|t| (t.tool.as_str(), t.recorded))
+                .collect();
+            assert_eq!(names, [("close_issue", true), ("get_issue", true)]);
+            assert_eq!(
+                Some(result.accepted[1].digest.as_str()),
+                changed.definition_digest.as_deref()
+            );
+        }
+        other => panic!("{other:?}"),
+    }
+    let after = lab
+        .list()
+        .into_iter()
+        .find(|e| e.name == "tracker")
+        .unwrap();
+    assert!(after.tools.iter().all(|t| t.held_back.is_none()));
+    assert!(after.held_back_digest.is_none());
+    let json = serde_json::to_value(&after).unwrap();
+    assert!(json.get("held_back_digest").is_none(), "{json}");
 }

@@ -296,6 +296,11 @@
           "description": "Read one of the person's approvals whole: the question as the snapshot shows\nit, and everything its call sends, which a question bounds. A read.",
           "type": "string",
           "const": "approval.inspect"
+        },
+        {
+          "description": "Accept an MCP integration's held-back tools, changed or listed since a\nperson accepted its tools, at the digest the person was shown: one tool's\ndefinition's, or the digest of every one held back. Refused when what was\nshown changed since. The person's act on authority.",
+          "type": "string",
+          "const": "integration.tools.accept"
         }
       ]
     }

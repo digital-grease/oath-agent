@@ -852,6 +852,23 @@
         "method",
         "params"
       ]
+    },
+    {
+      "description": "See [`IntegrationToolsAcceptParams`].",
+      "type": "object",
+      "properties": {
+        "method": {
+          "type": "string",
+          "const": "integration.tools.accept"
+        },
+        "params": {
+          "$ref": "#/$defs/IntegrationToolsAcceptParams"
+        }
+      },
+      "required": [
+        "method",
+        "params"
+      ]
     }
   ],
   "$defs": {
@@ -2444,6 +2461,31 @@
       },
       "required": [
         "approval_id"
+      ]
+    },
+    "IntegrationToolsAcceptParams": {
+      "description": "Parameters for [`Method::IntegrationToolsAccept`].\n\nThe person's act on authority: the held-back tool `tool` of the MCP\nintegration `integration_id`, at `digest`, its definition's digest as shown;\nor, with no `tool`, every tool of the integration held back, at `digest`,\nthe digest of that set as `extension.list` shows it\n(`ExtensionEntry::held_back_digest`). Refused when what was shown changed\nsince, nothing accepted.",
+      "type": "object",
+      "properties": {
+        "integration_id": {
+          "description": "The integration, by its extension.",
+          "$ref": "#/$defs/ExtensionId"
+        },
+        "tool": {
+          "description": "The tool, by its server's name; every one held back when absent.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "digest": {
+          "description": "The digest the person was shown.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "integration_id",
+        "digest"
       ]
     }
   }

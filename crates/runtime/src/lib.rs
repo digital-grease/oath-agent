@@ -119,7 +119,16 @@
 //! too (`socket_restriction_unavailable`); and a question about an editor's settings' write says what they are. Since
 //! its fifth a turn reads the free space of the disk holding the store before it starts and at each iteration, below
 //! a floor refusing to start or ending `FAILED` ([`disk`]); [`doctor`] says a root of the host's directories open to
-//! others; and a host binary builds its runtimes' threads with [`HOST_THREAD_STACK_BYTES`].
+//! others; and a host binary builds its runtimes' threads with [`HOST_THREAD_STACK_BYTES`]. Since its eighth, an MCP
+//! tool whose server changed it since a person accepted it, or listed it after, is held back ([`extensions`]):
+//! offered to no model, found by no search, its selection kept and not offered and the turn told why in every call,
+//! handed to no child, and its call refused before any rule or question is consulted; a person accepts it with
+//! [`extensions::ExtensionHost::accept_tools`] at the digest they were shown, and
+//! [`extensions::held_back_in_session`] names what a session's agents selected for a client. Every call whose
+//! arguments the host sends off it, an MCP tool's and a resource read's URI, from the model or from code, passes the
+//! secret gate in the turn's `request_operation` before it is recorded ([`extensions::screen_sent`]), one holding a
+//! credential recorded as the host's sentence and refused; and content an evaluation exports is redacted at every
+//! visibility ([`eval`]).
 //!
 //! # Runtime plugins
 //!

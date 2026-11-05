@@ -918,6 +918,13 @@ pub struct SessionSnapshot {
     /// Additive, and absent when none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unaccepted_instructions: Vec<UnacceptedInstruction>,
+    /// The tools the session's agents selected that are held back, their
+    /// server having changed them since a person accepted them, or listed
+    /// them after: offered to no model and called by none until a person
+    /// accepts each with `integration.tools.accept`. Additive, and absent when
+    /// none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub held_back_tools: Vec<HeldBackTool>,
     /// The position the client should replay from.
     ///
     /// A client that already had a cursor gets replay up to here; one attaching
@@ -2601,6 +2608,7 @@ mod tests {
             pending_questions: Vec::new(),
             pending_sign_ins: Vec::new(),
             unaccepted_instructions: Vec::new(),
+            held_back_tools: Vec::new(),
             cursor: EventCursor::BEGINNING,
         };
         let json = serde_json::to_value(&snapshot).unwrap();
@@ -2632,6 +2640,7 @@ mod tests {
             pending_questions: Vec::new(),
             pending_sign_ins: Vec::new(),
             unaccepted_instructions: Vec::new(),
+            held_back_tools: Vec::new(),
             cursor: EventCursor::BEGINNING,
         };
         let mut json = serde_json::to_value(&snapshot).unwrap();
@@ -2667,6 +2676,7 @@ mod tests {
             pending_questions: Vec::new(),
             pending_sign_ins: Vec::new(),
             unaccepted_instructions: Vec::new(),
+            held_back_tools: Vec::new(),
             cursor: EventCursor::BEGINNING,
         };
         let json = serde_json::to_value(&snapshot).unwrap();
@@ -3283,6 +3293,24 @@ pub struct UnacceptedInstruction {
     /// escaped wherever it is shown, and never reach a model.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub invisible: Vec<String>,
+}
+
+/// A tool a session's agent selected that is held back: what a client names to
+/// its person with the commands that show and accept it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct HeldBackTool {
+    /// The integration, by its extension: what `integration.tools.accept`
+    /// names.
+    pub integration_id: oath_core::ids::ExtensionId,
+    /// The integration, by its configured name.
+    pub integration: String,
+    /// The tool, by its server's name.
+    pub tool: String,
+    /// The name an agent selected it by.
+    pub local_name: String,
+    /// The digest of its definition as its server last listed it, which an
+    /// acceptance names.
+    pub digest: String,
 }
 
 /// A scope question waiting for the person: what they asked to be remembered,

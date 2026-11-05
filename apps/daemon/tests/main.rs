@@ -17,6 +17,7 @@ mod editor_servers;
 mod editor_sessions;
 mod extension_methods;
 mod grant_sweep;
+mod held_back_tools;
 mod host_lock;
 mod interrupted_tasks;
 mod kernel_restart;

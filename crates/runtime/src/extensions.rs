@@ -30,6 +30,7 @@ use oath_extensions::FoundKind;
 use oath_extensions::catalog::{self, CatalogEntry, Searchable};
 pub use oath_extensions::editor::{Server as EditorServer, Transport as EditorTransport};
 pub use oath_extensions::enablement::EnablementError;
+pub use oath_extensions::mcp::catalog::{AcceptError, Accepted, held_back_digest};
 pub use oath_extensions::plugin::{Launch as PluginLaunch, Plugin as PluginManifest};
 pub use oath_extensions::{ExtensionDirectories, ProjectRoot};
 use oath_store::repository::extension as extension_repo;
@@ -267,6 +268,130 @@ fn invalid(detail: impl Into<String>) -> CapabilityError {
     CapabilityError::InvalidArguments {
         detail: detail.into(),
     }
+}
+
+/// A tool a session's agent selected that is held back
+/// ([`held_back_in_session`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HeldBackTool {
+    /// Its integration, by its extension.
+    pub integration_id: oath_core::ids::ExtensionId,
+    /// Its integration's configured name.
+    pub integration: String,
+    /// Its server's name for it.
+    pub tool: String,
+    /// The name its agent selected it by.
+    pub local_name: String,
+    /// The digest of its definition as its server last listed it.
+    pub digest: oath_core::artifact::ContentDigest,
+}
+
+/// The tools the agents of `session` selected that are held back, each
+/// once: what a client names to its person.
+///
+/// # Errors
+///
+/// Returns the store's error if the records cannot be read.
+pub fn held_back_in_session(db: &Database, session: SessionId) -> RuntimeResult<Vec<HeldBackTool>> {
+    let selections = extension_repo::session_selections(&db.reader()?, session)?;
+    held_back_among(db, &selections)
+}
+
+/// Of `selections`, the MCP tools held back, each once, in local name order.
+fn held_back_among(
+    db: &Database,
+    selections: &[oath_core::extension::IntegrationSelection],
+) -> RuntimeResult<Vec<HeldBackTool>> {
+    let reader = db.reader()?;
+    let reader = &reader;
+    let mut out: Vec<HeldBackTool> = Vec::new();
+    for selection in selections
+        .iter()
+        .filter(|s| s.local_name.starts_with("mcp."))
+    {
+        if out
+            .iter()
+            .any(|held| held.local_name == selection.local_name)
+        {
+            continue;
+        }
+        let Some(tool) = extension_repo::find_tool(reader, &selection.local_name)? else {
+            continue;
+        };
+        let (true, Some(digest)) = (
+            tool.available && tool.held_back(),
+            tool.definition_digest.clone(),
+        ) else {
+            continue;
+        };
+        let Some(integration) = extension_repo::get_integration(reader, tool.extension_id)? else {
+            continue;
+        };
+        out.push(HeldBackTool {
+            integration_id: tool.extension_id,
+            integration: integration.name,
+            tool: tool.remote_name,
+            local_name: tool.local_name,
+            digest,
+        });
+    }
+    out.sort_by(|a, b| a.local_name.cmp(&b.local_name));
+    Ok(out)
+}
+
+/// Why a call of the tool `tool` of the integration `integration` is
+/// refused while it is held back, in the host's words, naming the
+/// integration and the commands a person shows and accepts it.
+#[must_use]
+pub fn held_back_refused(integration: &str, tool: &str) -> String {
+    format!(
+        "the server changed this tool since a person accepted it, or listed it after \
+         integration {integration}'s tools were accepted, so it is neither offered nor called \
+         until a person accepts it: `oath extension tools {integration}` shows it, and `oath \
+         extension tools accept {integration} {tool} --digest <digest>` accepts it; nothing was \
+         sent"
+    )
+}
+
+/// The secret gate's reason for a call whose arguments the host itself sends
+/// off the host, an MCP tool's or a resource read's, naming the pattern and
+/// quoting nothing: the arguments as written, and every string the JSON holds,
+/// its keys included, decoded, so an escape cannot hide a credential from the
+/// gate. `None` when they hold none. No override: a server that needs a
+/// credential gets it from a binding, never from the model.
+#[must_use]
+pub fn screen_sent(arguments: &str) -> Option<&'static str> {
+    fn strings(value: &serde_json::Value) -> Option<&'static str> {
+        match value {
+            serde_json::Value::String(text) => {
+                oath_core::secret::screen(text).err().map(|r| r.reason)
+            }
+            serde_json::Value::Array(items) => items.iter().find_map(strings),
+            serde_json::Value::Object(map) => map.iter().find_map(|(key, value)| {
+                oath_core::secret::screen(key)
+                    .err()
+                    .map(|r| r.reason)
+                    .or_else(|| strings(value))
+            }),
+            _ => None,
+        }
+    }
+    if let Err(refused) = oath_core::secret::screen(arguments) {
+        return Some(refused.reason);
+    }
+    serde_json::from_str::<serde_json::Value>(arguments)
+        .ok()
+        .and_then(|value| strings(&value))
+}
+
+/// Why a call is refused for holding credential material, in the host's
+/// words, naming the pattern.
+fn credential_refused(reason: &str) -> CapabilityError {
+    invalid(format!(
+        "the call's arguments hold {reason}, so it was not sent and its arguments were not \
+         recorded: a server that needs a credential is given one by a binding in \
+         credentials.toml, never by a call's arguments"
+    ))
 }
 
 impl ExtensionToolRequest {
@@ -1173,6 +1298,16 @@ impl ExtensionHost {
                 detail: "the integration's configuration no longer offers that tool".to_owned(),
             });
         }
+        // A tool whose definition is not the one a person accepted is
+        // offered to no model, selected by none, handed to no child and
+        // called by none, refused here, before any rule or question is
+        // consulted, as a child's reach is: no standing answer covers a
+        // definition a person never accepted.
+        if tool.held_back() {
+            return Err(CapabilityError::UnsupportedOperation {
+                detail: held_back_refused(&name, &tool.remote_name),
+            });
+        }
         let mut tool = tool;
         tool.classification = config.classify(&tool.remote_name);
         Ok((record, name, config, tool))
@@ -1313,6 +1448,90 @@ impl ExtensionHost {
         Ok(out)
     }
 
+    /// The tools `agent` selected for `task` that are held back, their
+    /// server having changed them since a person accepted them or listed
+    /// them. Unselected while they are, being offered to no model and called by
+    /// none, and kept so that a person's acceptance gives them back as they
+    /// were selected.
+    ///
+    /// # Errors
+    ///
+    /// Returns the store's error if the records cannot be read.
+    pub fn held_back_selections(
+        &self,
+        agent: AgentId,
+        task: TaskId,
+    ) -> RuntimeResult<Vec<HeldBackTool>> {
+        let selections = extension_repo::selections(&self.db.reader()?, agent, task)?;
+        held_back_among(&self.db, &selections)
+    }
+
+    /// The notice a turn is given while its task holds selections of tools
+    /// held back ([`Self::held_back_selections`]), in the host's words, in
+    /// every call while they are: `None` when it holds none.
+    ///
+    /// # Errors
+    ///
+    /// Returns the store's error if the records cannot be read.
+    pub fn held_back_notice(
+        &self,
+        agent: AgentId,
+        task: TaskId,
+    ) -> RuntimeResult<Option<FragmentSource>> {
+        let held = self.held_back_selections(agent, task)?;
+        if held.is_empty() {
+            return Ok(None);
+        }
+        let lines: Vec<String> = held
+            .iter()
+            .map(|held| {
+                format!(
+                    "{}, which you selected, is no longer offered to you: {}",
+                    held.local_name,
+                    held_back_refused(&held.integration, &held.tool)
+                )
+            })
+            .collect();
+        Ok(Some(
+            FragmentSource::full(
+                FragmentKind::TaskState,
+                SemanticRole::TaskState,
+                ContextAuthority::ActiveTaskState,
+                ContextPriority::Anchors,
+                format!("task:{task}/held-back-tools"),
+                lines.join("\n"),
+            )
+            .stable(),
+        ))
+    }
+
+    /// Accept, as `by`, the held-back tool `tool` of the integration
+    /// `extension_id` at `digest`, or every one of it held back at the
+    /// digest of that set, as the person was shown
+    /// ([`oath_extensions::mcp::catalog::accept`]).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::RuntimeError::ToolAcceptance`] naming what stopped
+    /// it: what was shown has changed, or no such integration or tool.
+    pub fn accept_tools(
+        &self,
+        extension_id: oath_core::ids::ExtensionId,
+        tool: Option<&str>,
+        digest: &oath_core::artifact::ContentDigest,
+        by: oath_core::ids::PrincipalId,
+    ) -> RuntimeResult<oath_extensions::mcp::catalog::Accepted> {
+        Ok(oath_extensions::mcp::catalog::accept(
+            &self.db,
+            &self.writer,
+            self.clock.as_ref(),
+            extension_id,
+            tool,
+            digest,
+            by,
+        )?)
+    }
+
     /// How an interrupted call of `local_name` is recovered: a read tool is
     /// retried safely; anything else, or a tool not found, is ambiguous and
     /// never retried blindly.
@@ -1348,6 +1567,11 @@ impl ExtensionHost {
             return Err(CapabilityError::UnsupportedOperation {
                 detail: "this host reaches no MCP server".to_owned(),
             });
+        }
+        // What it would send holds no credential the gate knows, its call
+        // recorded withheld already.
+        if let Some(reason) = screen_sent(arguments) {
+            return Err(credential_refused(reason));
         }
         let selected =
             extension_repo::selections(&self.db.reader()?, context.agent_id, context.task_id)?
@@ -1615,7 +1839,12 @@ impl ExtensionHost {
         for (found, record) in self.taking_part()? {
             match &found.kind {
                 FoundKind::Integration { name, config } => {
-                    for tool in extension_repo::tools(&reader, record.id, true)? {
+                    // A held-back tool's words are its server's since a
+                    // person accepted them: no model reads them.
+                    for tool in extension_repo::tools(&reader, record.id, true)?
+                        .into_iter()
+                        .filter(|tool| !tool.held_back())
+                    {
                         items.push(Searchable::Tool {
                             local_name: tool.local_name,
                             integration: name.clone(),

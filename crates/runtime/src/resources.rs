@@ -96,6 +96,15 @@ impl ExtensionHost {
                 detail: "this host reaches no MCP server".to_owned(),
             });
         }
+        // A URI is sent to its server: it holds no credential the gate
+        // knows, its call recorded withheld already.
+        if let Some(reason) = crate::extensions::screen_sent(arguments) {
+            return Err(invalid(format!(
+                "the read's URI holds {reason}, so it was not sent and its arguments were not \
+                 recorded: a server that needs a credential is given one by a binding in \
+                 credentials.toml, never by a call's arguments"
+            )));
+        }
         let request: ReadRequest = serde_json::from_str(arguments)
             .map_err(|_| invalid(format!("{TOOL} takes an `integration` and a `uri`")))?;
         if request.uri.is_empty()
