@@ -152,12 +152,31 @@ fn sleeping(mark: &str) -> Vec<u32> {
         .collect()
 }
 
-fn ended(mut child: Child) {
-    let _ = rustix::process::kill_process(
-        rustix::process::Pid::from_child(&child),
-        rustix::process::Signal::TERM,
-    );
-    let _ = child.wait();
+/// A process the test started, ended with `SIGTERM` and waited for when
+/// dropped, so a failed assertion leaves no daemon or host running after it.
+struct Started(Option<Child>);
+
+impl Started {
+    fn id(&self) -> u32 {
+        self.0.as_ref().map_or(0, Child::id)
+    }
+
+    /// The process, no longer ended on drop: the test waits for it itself.
+    fn into_child(mut self) -> Child {
+        self.0.take().unwrap()
+    }
+}
+
+impl Drop for Started {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.0.take() {
+            let _ = rustix::process::kill_process(
+                rustix::process::Pid::from_child(&child),
+                rustix::process::Signal::TERM,
+            );
+            let _ = child.wait();
+        }
+    }
 }
 
 // A daemon, and a command that runs a turn as its own host, each hold a core
@@ -178,8 +197,8 @@ fn a_daemon_and_an_in_process_host_hold_no_core_bound_and_are_not_dumpable() {
     let socket = lab.path("daemon.sock");
     let repo = lab.path("repo").display().to_string();
     let script = lab.script(&["true"]);
-    let daemon = lab
-        .command(&[
+    let daemon = Started(Some(
+        lab.command(&[
             "--socket",
             socket.to_str().unwrap(),
             "daemon",
@@ -192,7 +211,8 @@ fn a_daemon_and_an_in_process_host_hold_no_core_bound_and_are_not_dumpable() {
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
-        .unwrap();
+        .unwrap(),
+    ));
     let pid = daemon.id();
     assert!(within(|| socket.exists()), "the daemon serves");
     for root in ["data", "state/oath", "run/oath"] {
@@ -200,13 +220,13 @@ fn a_daemon_and_an_in_process_host_hold_no_core_bound_and_are_not_dumpable() {
     }
     assert_eq!(core_bound(pid), ("0".to_owned(), "0".to_owned()));
     assert!(closed_to_its_user(pid), "the daemon is not dumpable");
-    ended(daemon);
+    drop(daemon);
 
     let session = lab.session();
     let mark = format!("{}.61", 4000 + std::process::id() % 1000);
     let script = lab.script(&["/bin/sh", "-c", &format!("exec sleep {mark}")]);
-    let host = lab
-        .command(&[
+    let host = Started(Some(
+        lab.command(&[
             "session",
             "prompt",
             &session,
@@ -219,7 +239,8 @@ fn a_daemon_and_an_in_process_host_hold_no_core_bound_and_are_not_dumpable() {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .unwrap();
+        .unwrap(),
+    ));
     let pid = host.id();
     assert!(
         within(|| sleeping(&mark).len() == 1),
@@ -240,7 +261,7 @@ fn a_daemon_and_an_in_process_host_hold_no_core_bound_and_are_not_dumpable() {
             rustix::process::Signal::KILL,
         );
     }
-    let output = host.wait_with_output().unwrap();
+    let output = host.into_child().wait_with_output().unwrap();
     assert!(
         output.status.success(),
         "{}{}",

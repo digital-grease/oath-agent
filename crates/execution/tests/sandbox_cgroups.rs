@@ -1102,11 +1102,44 @@ fn every_sandbox_is_made_in_the_shared_child_and_its_bounds_are_the_machines() {
     end(&runtime, spawned);
 }
 
+/// Poll a held process until it has written to its stdout, for at most sixty
+/// seconds, failing if it ends first.
+fn written(
+    runtime: &tokio::runtime::Runtime,
+    supervisor: &ProcessSupervisor,
+    lab: &Lab,
+    process_id: ProcessId,
+) {
+    runtime.block_on(async {
+        tokio::time::timeout(Duration::from_secs(60), async {
+            loop {
+                let report = supervisor
+                    .held()
+                    .report(process_id, lab.world.agent_id)
+                    .unwrap();
+                if report.stdout_total > 0 {
+                    return;
+                }
+                assert!(!report.status.is_terminal(), "it ended first: {report:?}");
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("the process wrote");
+    });
+}
+
 // Several sandboxes, each allocating toward its own bound and within it, are
 // held under the shared bound together: the kernel ends the excess sandbox
 // whole, recorded MEMORY, and the host is alive and answering, a new sandbox
 // running after. The shared bound is lowered for this test, so the machine's
 // memory is never taken for real.
+//
+// Two of the three fit under the shared bound and three do not, and the third
+// starts only once the first two hold their memory, so one kill is all the
+// bound needs. Three growing at once past a bound none but one fits under
+// asked the kernel for kill after kill, and under a loaded machine a slow
+// reap let one cascade onto the last of them.
 #[test]
 fn several_sandboxes_within_their_own_bounds_are_held_under_the_shared_one_and_the_host_goes_on() {
     let Some(subtree) = subtree_or_skip() else {
@@ -1122,12 +1155,17 @@ fn several_sandboxes_within_their_own_bounds_are_held_under_the_shared_one_and_t
     });
     let supervisor = lab.supervisor(shrunk);
     let runtime = runtime();
-    let script = "python3 -c 'import time; held = b\"x\" * (90 << 20); time.sleep(8)'";
+    let script = "python3 -c 'import time; held = b\"x\" * (50 << 20); \
+                  print(\"held\", flush=True); time.sleep(8)'";
     let started: Vec<ProcessId> = (0..3)
-        .map(|_| {
-            runtime
+        .map(|n| {
+            let id = runtime
                 .block_on(supervisor.start(lab.launch(&context, script)))
-                .unwrap()
+                .unwrap();
+            if n < 2 {
+                written(&runtime, &supervisor, &lab, id);
+            }
+            id
         })
         .collect();
     let reports: Vec<_> = started
