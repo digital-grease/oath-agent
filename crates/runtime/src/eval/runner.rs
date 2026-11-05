@@ -525,6 +525,9 @@ impl Lab {
         // an approval or a child no one in a lab will settle ends the run:
         // a later prompt would only queue behind it.
         let mut outcome = None;
+        // Which way the last turn's model gave no answer, where that ended
+        // it: counted as its own failure.
+        let mut answer_failure = None;
         for prompt in
             std::iter::once(execution.prompt).chain(execution.follow_ups.iter().map(String::as_str))
         {
@@ -532,6 +535,7 @@ impl Lab {
                 .prompt(session_id, prompt, Cancellation::new())
                 .await?;
             outcome = Some(turn.outcome);
+            answer_failure = turn.answer_failure;
             if turn.outcome == oath_core::session::LoopOutcome::Waiting {
                 break;
             }
@@ -612,6 +616,7 @@ impl Lab {
             ended_at,
             timing: self.timing,
             turn_outcome: Some(outcome),
+            answer_failure,
             oracle_results,
             critical_context: critical,
             failure_attribution,

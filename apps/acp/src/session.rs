@@ -895,6 +895,7 @@ impl Session {
                         _ => cursor.to_string(),
                     };
                     if show {
+                        let cut_off = body.cut_off.then(|| message_id.clone());
                         match body.content {
                             bodies::Content {
                                 artifact_id: Some(artifact),
@@ -914,6 +915,14 @@ impl Session {
                                     effects.push(Effect::Update(update));
                                 }
                             }
+                        }
+                        // An answer the provider cut off is marked after its
+                        // text, in the same message.
+                        if let Some(message_id) = cut_off {
+                            effects.push(Effect::Update(SessionUpdate::AgentMessageChunk {
+                                content: ContentBlock::text(CUT_OFF_MARK),
+                                message_id: Some(message_id),
+                            }));
                         }
                     }
                 }
@@ -1170,6 +1179,11 @@ impl Session {
 /// What remains of `text` to send after `streamed` was, as one message:
 /// the rest when the stream was its beginning, the whole of it as a
 /// message of its own when not.
+/// What follows an answer the provider cut off at its output limit, in the
+/// editor.
+pub(crate) const CUT_OFF_MARK: &str =
+    "\n\n(cut off at the output limit: none of its tool calls ran)";
+
 pub(crate) fn rest_of(text: &str, streamed: &str, message_id: String) -> Option<SessionUpdate> {
     let rest = text.strip_prefix(streamed).unwrap_or(text);
     (!rest.is_empty()).then(|| SessionUpdate::AgentMessageChunk {
@@ -1282,6 +1296,10 @@ mod bodies {
     #[derive(Debug, Deserialize)]
     pub(super) struct AssistantMessage {
         pub(super) content: Content,
+        /// Whether the provider cut it off at its output limit; absent when it
+        /// did not.
+        #[serde(default)]
+        pub(super) cut_off: bool,
     }
 
     #[derive(Debug, Deserialize)]
@@ -1532,6 +1550,47 @@ mod tests {
             json!({ "turn_id": turn, "status": "COMPLETED", "outcome": "TURN_COMPLETE" }),
         ));
         assert_eq!(rx.try_recv().unwrap(), Ok(StopReason::EndTurn));
+    }
+
+    // A message the provider cut off at its output limit is followed, in the
+    // same message, by a note saying so; one that was not is shown alone, as
+    // before.
+    #[test]
+    fn a_message_cut_off_is_marked_in_the_same_message() {
+        let (mut session, root) = session();
+        let text_of = |effect: &Effect| match effect {
+            Effect::Update(SessionUpdate::AgentMessageChunk {
+                content,
+                message_id,
+            }) => (
+                serde_json::to_value(content).unwrap()["text"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned(),
+                message_id.clone(),
+            ),
+            other => panic!("{other:?}"),
+        };
+        let cut = session.observe(&frame(
+            PublicEvent::AssistantMessageCompleted,
+            Some(1),
+            Some(root),
+            json!({ "content": { "text": "the first half" }, "cut_off": true }),
+        ));
+        assert_eq!(cut.len(), 2, "{cut:?}");
+        let (said, first) = text_of(&cut[0]);
+        let (mark, second) = text_of(&cut[1]);
+        assert_eq!(said, "the first half");
+        assert_eq!(mark, CUT_OFF_MARK);
+        assert_eq!(first, second, "one message");
+        let whole = session.observe(&frame(
+            PublicEvent::AssistantMessageCompleted,
+            Some(2),
+            Some(root),
+            json!({ "content": { "text": "the whole" } }),
+        ));
+        assert_eq!(whole.len(), 1, "{whole:?}");
+        assert_eq!(text_of(&whole[0]).0, "the whole");
     }
 
     // A prompt ends when the turn its own message started ends, and a turn that

@@ -106,6 +106,7 @@ pub struct AnthropicAdapter {
     resolver: Arc<dyn CredentialResolver>,
     transport: Arc<dyn HttpTransport>,
     inflight: Arc<Mutex<HashMap<InvocationId, tokio::sync::oneshot::Sender<()>>>>,
+    bounds: crate::sse::StreamBounds,
 }
 
 impl std::fmt::Debug for AnthropicAdapter {
@@ -130,7 +131,17 @@ impl AnthropicAdapter {
             resolver,
             transport,
             inflight: Arc::new(Mutex::new(HashMap::new())),
+            bounds: crate::sse::StreamBounds::default(),
         }
+    }
+
+    /// The same adapter, its streams held to `bounds` rather than
+    /// [`crate::sse::StreamBounds::default`]: a deployment's
+    /// `first_event_seconds` and `stall_seconds`.
+    #[must_use]
+    pub const fn with_stream_bounds(mut self, bounds: crate::sse::StreamBounds) -> Self {
+        self.bounds = bounds;
+        self
     }
 
     /// The deployment it serves.
@@ -490,12 +501,14 @@ impl MessagesStream {
             .iter()
             .map(|block| match block {
                 Block::Text(text) => json!({ "type": "text", "text": text }),
+                // The input as streamed, read by the code that reads a
+                // whole answer's: never guessed at here, so input cut off
+                // or never sent stays as it came.
                 Block::Tool { id, name, input } => json!({
                     "type": "tool_use",
                     "id": id,
                     "name": name,
-                    "input": serde_json::from_str::<Value>(if input.is_empty() { "{}" } else { input })
-                        .unwrap_or(Value::Null),
+                    STREAMED_INPUT: input,
                 }),
                 Block::Thinking => json!({ "type": "thinking" }),
             })
@@ -632,6 +645,11 @@ impl crate::sse::Assembler for MessagesStream {
     }
 }
 
+/// Where a streamed tool block's input is handed to [`normalize_answer`]:
+/// its text as it streamed, which a whole answer never carries, so the
+/// two are told apart.
+const STREAMED_INPUT: &str = "oath_streamed_input";
+
 /// The answer of a 200 response, once its usage has been read.
 fn normalize_answer(
     request: &InferenceRequest,
@@ -690,10 +708,21 @@ fn normalize_answer(
                         format!("the model called {rendered:?}, which was not offered"),
                     ));
                 };
+                // A streamed input is kept as it came, `{}` standing only for
+                // the empty input of a call the provider finished; a whole
+                // answer's is the provider's own object, and one it left out is
+                // never guessed at.
+                let finished = matches!(finish_reason, FinishReason::Stop | FinishReason::ToolCall);
+                let arguments = match (block[STREAMED_INPUT].as_str(), &block["input"]) {
+                    (Some(input), _) if finished && input.trim().is_empty() => "{}".to_owned(),
+                    (Some(input), _) => input.to_owned(),
+                    (None, Value::Null) => String::new(),
+                    (None, input) => input.to_string(),
+                };
                 calls.push(ToolCall {
                     call_id: block["id"].as_str().unwrap_or_default().to_owned(),
                     name: name.clone(),
-                    arguments: block["input"].to_string(),
+                    arguments,
                 });
             }
             // Private reasoning is not persisted; it never becomes an output
@@ -920,6 +949,7 @@ impl ProviderAdapter for AnthropicAdapter {
                 stop_reason: None,
             },
             self.deployment.timeout,
+            self.bounds,
             stopped,
             Box::new(move || {
                 inflight

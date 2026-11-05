@@ -491,7 +491,7 @@ impl Router {
             .iter()
             .enumerate()
             .filter_map(|(order, entry)| {
-                let constraints = entry.adapter.constraints();
+                let constraints = self.constraints_of(entry);
                 let local = self.is_local(entry);
                 if exclusion(entry, &constraints, request, minimum, local).is_some() {
                     return None;
@@ -538,6 +538,18 @@ impl Router {
     #[must_use]
     pub fn health(&self) -> &Arc<Health> {
         &self.health
+    }
+
+    /// What `entry` can do as this host routes and compiles for it: what
+    /// it declares, its window narrowed to the one it was seen to serve
+    /// where a call showed it cut a prompt short without saying so.
+    #[must_use]
+    pub fn constraints_of(&self, entry: &RegisteredDeployment) -> ModelConstraints {
+        let mut constraints = entry.adapter.constraints();
+        constraints.context_limit = self
+            .health
+            .context_limit(entry.id(), constraints.context_limit);
+        constraints
     }
 
     /// The deployments it may choose from.
@@ -617,7 +629,7 @@ impl Router {
         let hold_paid = self.holds_paid(request, minimum, now);
 
         for (order, entry) in self.registry.deployments().iter().enumerate() {
-            let constraints = entry.adapter.constraints();
+            let constraints = self.constraints_of(entry);
             let local = self.is_local(entry);
             if hold_paid && entry.billed_per_token(local) {
                 // Owner: a plan's limit never moves work to a deployment billed
@@ -1389,6 +1401,44 @@ mod tests {
         let mut d = demand(100, Vec::new());
         d.structured_output_required = true;
         d
+    }
+
+    // A deployment seen to serve a smaller window than it declares is routed
+    // for the one it serves, so a demand that needs more goes to a larger
+    // route, and its constraints say the narrower window to the compiler too.
+    #[test]
+    fn a_deployment_seen_to_serve_a_smaller_window_is_routed_for_it() {
+        let narrow = entry(constraints(32_000, true), 90);
+        let wide = entry(constraints(128_000, true), 50);
+        let (narrow_id, wide_id) = (narrow.id(), wide.id());
+        let router = Router::new(ModelRegistry::new(vec![narrow, wide]));
+        let chosen = |router: &Router| {
+            router
+                .select(
+                    RouteDecisionId::generate(),
+                    &intent(InferenceRequirements::default()),
+                    &demand(10_000, Vec::new()),
+                    Timestamp::UNIX_EPOCH,
+                )
+                .unwrap()
+        };
+        assert_eq!(chosen(&router).selected_deployment_id, narrow_id);
+        router.health().served_window(narrow_id, 32_000, 8_000);
+        let decision = chosen(&router);
+        assert_eq!(decision.selected_deployment_id, wide_id);
+        assert!(
+            decision
+                .exclusions
+                .iter()
+                .any(|e| e.deployment_id == narrow_id && e.reason.contains("context limit 8000")),
+            "{:?}",
+            decision.exclusions
+        );
+        let narrowed = router
+            .registry()
+            .get(narrow_id)
+            .map(|entry| router.constraints_of(entry).context_limit);
+        assert_eq!(narrowed, Some(8_000));
     }
 
     // A deployment serves only the workloads it names, and memory only where

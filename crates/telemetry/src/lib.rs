@@ -45,6 +45,12 @@
 //! redaction here is by content, beside [`redaction`]'s by classification, and both
 //! apply.
 
+//! # A model's answers
+//!
+//! A run's record names, beside a `FAILED` outcome, whether its model's answers
+//! were cut off or empty, [`eval::EvalRunRecord::answer_failure`], each a failure
+//! of its own and never a completed turn.
+
 #![forbid(unsafe_code)]
 
 pub mod compare;

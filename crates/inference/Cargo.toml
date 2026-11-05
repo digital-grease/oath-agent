@@ -49,7 +49,9 @@ tower-service = { workspace = true }
 tracing = { workspace = true }
 
 [dev-dependencies]
-tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+# `test-util` pauses time, so a stream's bounds are tested in full without a
+# test waiting out a real minute.
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "test-util"] }
 
 [[test]]
 name = "integration"

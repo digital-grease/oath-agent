@@ -709,13 +709,46 @@ pub fn answer_wait(
 /// The children a recorded join names and whether it is the host's own, at
 /// a turn's end. Arguments held apart in an artifact are a model's join of
 /// many children, never the host's.
+///
+/// The mark is what the host recorded of the join it made
+/// ([`RecordedJoin::host`]). A model's join whose arguments name
+/// `at_turn_end` is refused at its preparation, as naming a field the call
+/// does not take, so it never waits, and a join still held whose record
+/// says so is the host's.
 pub(crate) fn join_of(arguments: &oath_core::event::ContentRef) -> (Vec<AgentId>, bool) {
     match arguments {
         oath_core::event::ContentRef::Inline { text, .. } => {
-            serde_json::from_str::<crate::agents::JoinRequest>(text)
+            serde_json::from_str::<RecordedJoin>(text)
                 .map(|join| (join.agent_ids, join.at_turn_end))
                 .unwrap_or_default()
         }
         _ => (Vec::new(), false),
+    }
+}
+
+/// What a join's record holds: the children and remote tasks it names, and,
+/// for the host's own at a turn's end, that it is. A record written reads the
+/// same.
+#[derive(Debug, Clone, Default, serde::Deserialize, serde::Serialize)]
+pub(crate) struct RecordedJoin {
+    /// The children.
+    #[serde(default)]
+    pub(crate) agent_ids: Vec<AgentId>,
+    /// The remote tasks.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) remote_task_ids: Vec<oath_core::ids::RemoteTaskId>,
+    /// Whether the host made it, at the turn's end.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) at_turn_end: bool,
+}
+
+impl RecordedJoin {
+    /// The record of the host's own join of `join`'s targets.
+    pub(crate) fn host(join: &crate::agents::JoinRequest) -> Self {
+        Self {
+            agent_ids: join.agent_ids.clone(),
+            remote_task_ids: join.remote_task_ids.clone(),
+            at_turn_end: true,
+        }
     }
 }

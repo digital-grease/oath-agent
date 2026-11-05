@@ -2545,6 +2545,10 @@ async fn a_probe_records_what_it_found_and_a_failed_verification_is_withdrawn() 
         "the scripted model sends nothing anywhere"
     );
     assert!(
+        probed.window.is_none(),
+        "only a Chat Completions deployment is asked its window"
+    );
+    assert!(
         probed.report.checks.iter().all(|c| c.passed),
         "{:#?}",
         probed.report.checks
@@ -2766,6 +2770,48 @@ async fn a_probe_that_concludes_nothing_records_nothing() {
             .await,
         Err(RuntimeError::NotFound(_))
     ));
+}
+
+// `oath model probe` asks a Chat Completions deployment the window it serves,
+// its suite's run done, and reports what it served beside what it declares: the
+// word at the front of a prompt near its window never came back, and the count
+// it reported is the window. Reported, never recorded as a claim.
+#[tokio::test]
+async fn a_probe_reports_the_window_a_compatible_server_serves() {
+    let lab = Lab::new();
+    let mut cut = chat_answer("READY");
+    cut["usage"] = json!({ "prompt_tokens": 900, "completion_tokens": 1 });
+    let (url, seen) = loopback_server("/v1/chat/completions", vec![(200, cut)]).await;
+    lab.models(&format!(
+        "schema_version = 1\n[models.qwen]\nfamily = \"qwen\"\nversion = \"3\"\n\
+         context_limit = 32000\noutput_limit = 2048\n\
+         [deployments.box]\nmodel = \"qwen\"\nprovider = \"openai_compatible\"\n\
+         provider_model = \"qwen3:8b\"\nendpoint = \"{url}\"\n"
+    ));
+    let rt = lab.runtime();
+    let probed = rt
+        .probe(oath_core::principal::LOCAL_USER, "box")
+        .await
+        .unwrap();
+    let window = probed
+        .window
+        .expect("asked of a Chat Completions deployment");
+    assert_eq!(window.declared, 32_000);
+    assert!(!window.sentinel_returned);
+    assert_eq!(window.served(), Some(900));
+    let asked = seen.lock().unwrap().last().cloned().unwrap();
+    assert!(
+        asked.contains(oath_inference::probe::WINDOW_SENTINEL),
+        "the window's prompt was the last asked"
+    );
+    assert!(
+        probed
+            .recorded
+            .iter()
+            .all(|claim| !claim.capability.contains("window")),
+        "{:?}",
+        probed.recorded
+    );
 }
 
 // A probe obeys the routing policy the host's own layers set: a provider denied

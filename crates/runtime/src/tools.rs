@@ -1317,6 +1317,41 @@ impl ToolCatalog {
         context: &CapabilityContext,
         call: &ToolCall,
     ) -> Result<PreparedCall, Box<ToolOutcome>> {
+        self.prepare_as(operation_id, context, call, false)
+    }
+
+    /// As [`Self::prepare`], for a call the host itself makes when
+    /// `host_join`: its own join of a turn's running children at the turn's
+    /// end, which never returns early. That mark is the host's, set here on
+    /// the call it makes and never read from arguments, which a provider and
+    /// a model write.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::prepare`].
+    pub(crate) fn prepare_as(
+        &self,
+        operation_id: OperationId,
+        context: &CapabilityContext,
+        call: &ToolCall,
+        host_join: bool,
+    ) -> Result<PreparedCall, Box<ToolOutcome>> {
+        // A call runs with one complete JSON object for its arguments or not at
+        // all, whatever it calls, and is refused as a call of no tool is, the
+        // model told.
+        if !crate::action::arguments_complete(&call.arguments) {
+            return Err(Box::new(failure(
+                operation_id,
+                call,
+                &CapabilityError::InvalidArguments {
+                    detail: format!(
+                        "the call of `{}` is malformed: its arguments are not one complete JSON \
+                         object, so it was not run",
+                        call.name
+                    ),
+                },
+            )));
+        }
         let decided: Result<(Authorization, PreparedRequest), CapabilityError> = match call
             .name
             .as_str()
@@ -1425,13 +1460,11 @@ impl ToolCatalog {
             // children, or the caller's running ones.
             "agents.join" => match &self.agents {
                 Some((capability, host)) => parse::<crate::agents::JoinRequest>(&call.arguments)
-                    .and_then(|request| {
-                        // Only the host joins at a turn's end.
-                        if request.at_turn_end && call.call_id != HOST_JOIN {
-                            return Err(CapabilityError::InvalidArguments {
-                                detail: "agents.join takes agent_ids".to_owned(),
-                            });
-                        }
+                    .and_then(|mut request| {
+                        // Only the host joins at a turn's end, marked by the
+                        // host on the call it makes, never by its identity or
+                        // its arguments.
+                        request.at_turn_end = host_join;
                         let authorization = capability.authorize_spawn(context)?;
                         let targets = host.join_targets(
                             context.agent_id,
@@ -2889,10 +2922,6 @@ fn child_offered(mode: oath_core::workspace::WorkspaceMode, name: &str) -> bool 
         _ => !name.starts_with("process."),
     }
 }
-
-/// The call id of the host's own join at a turn's end, the only join that may
-/// say it is one.
-pub(crate) const HOST_JOIN: &str = "host-join";
 
 /// `process.wait`'s arguments.
 #[derive(Debug, Clone, serde::Deserialize)]

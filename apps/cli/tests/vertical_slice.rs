@@ -346,3 +346,83 @@ fn a_capability_outside_the_locked_namespaces_refuses_to_start() {
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.contains("git.commit"), "{stderr}");
 }
+
+/// An answer cut off at its output limit, then the whole of it.
+const CUT_THEN_WHOLE: &str = r#"{
+  "turns": [
+    { "kind": "RESPOND", "finish_reason": "LENGTH",
+      "items": [{ "kind": "ASSISTANT_TEXT", "text": "the first half" }] },
+    { "kind": "RESPOND", "finish_reason": "STOP",
+      "items": [{ "kind": "ASSISTANT_TEXT", "text": "the whole answer" }] }
+  ]
+}"#;
+
+/// Two answers cut off at the output limit, in a row.
+const CUT_TWICE: &str = r#"{
+  "turns": [
+    { "kind": "RESPOND", "finish_reason": "LENGTH",
+      "items": [{ "kind": "ASSISTANT_TEXT", "text": "half" }] },
+    { "kind": "RESPOND", "finish_reason": "LENGTH",
+      "items": [{ "kind": "ASSISTANT_TEXT", "text": "half again" }] }
+  ]
+}"#;
+
+// `oath session show` marks a session's last answer where the provider cut it
+// off at its output limit, and says nothing of one that was continued to its
+// end.
+#[test]
+fn session_show_marks_a_last_answer_cut_off() {
+    let scenario = Scenario::new();
+    let data = scenario.data();
+    std::fs::write(scenario.dir.path().join("cut.json"), CUT_THEN_WHOLE).unwrap();
+    std::fs::write(scenario.dir.path().join("twice.json"), CUT_TWICE).unwrap();
+    succeed(oath(&data, &["store", "init"]), "store init");
+    let session = succeed(
+        oath(
+            &data,
+            &[
+                "session",
+                "new",
+                "--objective",
+                "answer at length",
+                "--workspace",
+                &scenario.repo(),
+            ],
+        ),
+        "session new",
+    )
+    .trim()
+    .to_owned();
+    let prompt = |script: &str| {
+        oath(
+            &data,
+            &[
+                "session",
+                "prompt",
+                &session,
+                "tell me",
+                "--workspace",
+                &scenario.repo(),
+                "--model-script",
+                &scenario.script(script),
+            ],
+        )
+    };
+    let continued = stdout(&prompt("cut.json"));
+    assert!(continued.contains("the whole answer"), "{continued}");
+    let shown = succeed(oath(&data, &["session", "show", &session]), "session show");
+    assert!(!shown.contains("cut off at the output limit"), "{shown}");
+
+    let failed = prompt("twice.json");
+    let said = format!(
+        "{}{}",
+        stdout(&failed),
+        String::from_utf8_lossy(&failed.stderr)
+    );
+    assert!(said.contains("cut off at the output limit"), "{said}");
+    let shown = succeed(oath(&data, &["session", "show", &session]), "session show");
+    assert!(
+        shown.contains("answer    (cut off at the output limit: none of its tool calls ran)"),
+        "{shown}"
+    );
+}

@@ -1776,6 +1776,7 @@ mod tests {
                 ended_at: Timestamp::UNIX_EPOCH,
                 timing: Timing::Synthetic,
                 turn_outcome: None,
+                answer_failure: None,
                 oracle_results: vec![OracleResult {
                     oracle: Oracle::CriticalContextDelivered,
                     strength: OracleStrength::Structural,

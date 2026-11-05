@@ -11,13 +11,25 @@
 //!
 //! What streams is transient: text as it arrives. The completed result is
 //! the durable record, and is what [`StreamEvent::Completed`] carries.
+//!
+//! # A stream that goes quiet
+//!
+//! A stream has two bounds beside its deadline, [`StreamBounds`]: the first
+//! event, of any kind, a comment or a `ping` included, must arrive within
+//! [`FIRST_EVENT`] of the response's head; and the events that carry the
+//! answer, text, reasoning, a call's arguments, a usage or the event that ends
+//! it, everything but a comment and a `ping`, must come within [`STALL`] of
+//! each other, counted from the head until the first. Past either the call
+//! fails `TIMEOUT`, saying which bound and after how long, marked with the
+//! bound it passed, [`crate::error::StreamBound`], so the attempt chain retries
+//! it once.
 
 use std::time::Duration;
 
 use futures_util::StreamExt as _;
 
 use crate::contract::{InferenceResult, InferenceStream, StreamEvent};
-use crate::error::{ErrorClass, ProviderError};
+use crate::error::{ErrorClass, ProviderError, StreamBound};
 use crate::http::{MAX_RESPONSE_BYTES, StreamingResponse};
 
 /// The largest one event may be. **Provisional**: a provider's event is a
@@ -30,6 +42,54 @@ pub const MAX_EVENT_BYTES: usize = 1024 * 1024;
 /// tokens' worth, so a slow reader slows the read rather than the host's
 /// memory.
 pub const EVENTS_IN_FLIGHT: usize = 256;
+
+/// How long a stream waits for its first event, of any kind, from its
+/// response's head.
+///
+/// **Provisional**: a provider that answers and then says nothing for a
+/// minute is not answering.
+pub const FIRST_EVENT: Duration = Duration::from_secs(60);
+
+/// How long a stream waits between the events that carry its answer, a
+/// comment or a `ping` not counting.
+///
+/// **Provisional**: long enough for a reasoning model that streams its
+/// reasoning, while a provider that does not stream it sends keep-alives,
+/// which this bound does not count; the prior art settled near the same.
+pub const STALL: Duration = Duration::from_secs(300);
+
+/// A stream's two bounds beside its deadline: a deployment's
+/// `first_event_seconds` and `stall_seconds`, or [`FIRST_EVENT`] and [`STALL`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StreamBounds {
+    /// From the response's head to its first event of any kind.
+    pub first_event: Duration,
+    /// Between events that carry the answer.
+    pub stall: Duration,
+}
+
+impl Default for StreamBounds {
+    fn default() -> Self {
+        Self {
+            first_event: FIRST_EVENT,
+            stall: STALL,
+        }
+    }
+}
+
+/// Whether `event` is a keep-alive, which carries nothing of the answer: a
+/// `ping`, named by its `event:` field, as Anthropic's are, or by its
+/// data's `type`. A comment never reaches here, the reader counting it
+/// apart ([`SseReader::comments`]).
+#[must_use]
+pub fn is_keep_alive(event: &SseEvent) -> bool {
+    if event.event.as_deref() == Some("ping") {
+        return true;
+    }
+    event.data.contains("ping")
+        && serde_json::from_str::<serde_json::Value>(&event.data)
+            .is_ok_and(|data| data["type"] == "ping")
+}
 
 /// One server-sent event.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -48,6 +108,7 @@ pub struct SseReader {
     data: Vec<String>,
     held: usize,
     after_cr: bool,
+    comments: u64,
 }
 
 fn too_large() -> ProviderError {
@@ -91,6 +152,13 @@ impl SseReader {
         Ok(out)
     }
 
+    /// How many comment lines it has read: a keep-alive, which counts as
+    /// the stream's first event and never as one that carries the answer.
+    #[must_use]
+    pub const fn comments(&self) -> u64 {
+        self.comments
+    }
+
     /// The event a body that ended without a blank line leaves.
     pub fn finish(&mut self) -> Option<SseEvent> {
         let mut out = Vec::new();
@@ -118,6 +186,7 @@ impl SseReader {
         }
         let line = String::from_utf8_lossy(&line).into_owned();
         if line.starts_with(':') {
+            self.comments += 1;
             return;
         }
         let (field, value) = match line.split_once(':') {
@@ -205,38 +274,69 @@ pub(crate) fn cut_short() -> ProviderError {
     )
 }
 
-/// Run `response`'s body through `assembler` within `deadline`, sending each
-/// stream event as it is made and the answer last. The body is read only as
-/// fast as the stream is; dropping the stream stops the read, and so does
-/// `stop`. `finished` runs once the read has ended, however it ended.
+/// Run `response`'s body through `assembler` within `deadline` and its
+/// `bounds`, sending each stream event as it is made and the answer last.
+/// The body is read only as fast as the stream is; dropping the stream
+/// stops the read, and so does `stop`. `finished` runs once the read has
+/// ended, however it ended.
 pub(crate) fn drive<A: Assembler>(
     response: StreamingResponse,
     mut assembler: A,
     timeout: Duration,
+    bounds: StreamBounds,
     mut stop: tokio::sync::oneshot::Receiver<()>,
     finished: Box<dyn FnOnce() + Send>,
     reached: Option<oath_core::inference::PolicyTag>,
 ) -> InferenceStream {
     let (tx, rx) = tokio::sync::mpsc::channel(EVENTS_IN_FLIGHT);
-    let deadline = tokio::time::Instant::now() + timeout;
+    // The head has arrived: the deadline and both bounds count from here.
+    let head = tokio::time::Instant::now();
+    let deadline = head + timeout;
     tokio::spawn(async move {
         let finished = finished;
         let mut body = response.body;
         let mut reader = SseReader::default();
         let mut read = 0_usize;
+        // Whether any event, a keep-alive included, has arrived, and when
+        // the last that carries the answer did (the head, before one).
+        let mut heard = false;
+        let mut answering = head;
         let send = |item: Result<StreamEvent, ProviderError>| {
             let tx = tx.clone();
             async move { tx.send(item).await.is_ok() }
         };
         let failed = |error: ProviderError| error.with_reached(reached);
         let outcome: Result<InferenceResult, ProviderError> = 'read: loop {
+            // The nearer of the deadline and the bound now in force.
+            let (bound, since, limit) = if heard {
+                (StreamBound::Stall, answering, bounds.stall)
+            } else {
+                (StreamBound::FirstEvent, head, bounds.first_event)
+            };
+            let quiet_until = since + limit;
             let chunk = tokio::select! {
-                chunk = tokio::time::timeout_at(deadline, body.next()) => chunk,
+                chunk = tokio::time::timeout_at(deadline.min(quiet_until), body.next()) => chunk,
                 _ = &mut stop => {
                     break 'read Err(ProviderError::new(ErrorClass::Cancelled, "cancelled by the runtime"));
                 }
             };
+            let comments = reader.comments();
             let events = match chunk {
+                Err(_) if quiet_until < deadline => {
+                    let said = match bound {
+                        StreamBound::FirstEvent => format!(
+                            "the provider's stream sent nothing for {limit:?} after its response \
+                             began, the bound on its first event"
+                        ),
+                        StreamBound::Stall => format!(
+                            "the provider's stream sent nothing of its answer for {limit:?}, the \
+                             bound between its answer's events; a comment or a ping does not count"
+                        ),
+                    };
+                    break 'read Err(
+                        ProviderError::new(ErrorClass::Timeout, said).with_stall(bound)
+                    );
+                }
                 Err(_) => {
                     break 'read Err(ProviderError::new(
                         ErrorClass::Timeout,
@@ -276,6 +376,10 @@ pub(crate) fn drive<A: Assembler>(
                     }
                 }
             };
+            heard |= !events.is_empty() || reader.comments() > comments;
+            if events.iter().any(|event| !is_keep_alive(event)) {
+                answering = tokio::time::Instant::now();
+            }
             for event in events {
                 match assembler.event(event) {
                     Ok(Assembled { events, done }) => {
@@ -438,6 +542,7 @@ mod tests {
             response(Box::pin(body)),
             Echo,
             Duration::from_secs(5),
+            StreamBounds::default(),
             stopped,
             on_finish,
             None,
@@ -461,6 +566,7 @@ mod tests {
             response(Box::pin(futures_util::stream::pending())),
             Echo,
             Duration::from_secs(60),
+            StreamBounds::default(),
             stopped,
             on_finish,
             None,
@@ -477,6 +583,7 @@ mod tests {
             response(Box::pin(futures_util::stream::pending())),
             Echo,
             Duration::from_millis(50),
+            StreamBounds::default(),
             stopped,
             on_finish,
             None,
@@ -498,6 +605,7 @@ mod tests {
             )]))),
             Echo,
             Duration::from_secs(5),
+            StreamBounds::default(),
             stopped,
             on_finish,
             None,
@@ -521,6 +629,7 @@ mod tests {
             response(Box::pin(body)),
             Echo,
             Duration::from_secs(60),
+            StreamBounds::default(),
             stopped,
             on_finish,
             None,
@@ -532,6 +641,166 @@ mod tests {
             assert!(tokio::time::Instant::now() < deadline, "the read went on");
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
+    }
+
+    /// A body that sends `chunks`, each after its wait, then never ends.
+    fn paced(chunks: Vec<(Duration, &'static str)>) -> crate::http::BodyChunks {
+        Box::pin(
+            futures_util::stream::unfold(chunks.into_iter(), |mut chunks| async move {
+                let (wait, chunk) = chunks.next()?;
+                tokio::time::sleep(wait).await;
+                Some((Ok(chunk.as_bytes().to_vec()), chunks))
+            })
+            .chain(futures_util::stream::pending()),
+        )
+    }
+
+    async fn ended(
+        body: crate::http::BodyChunks,
+        bounds: StreamBounds,
+    ) -> (Vec<String>, ProviderError) {
+        let (_stop, stopped) = tokio::sync::oneshot::channel();
+        let (_, on_finish) = flag();
+        let mut stream = drive(
+            response(body),
+            Echo,
+            Duration::from_secs(3_600),
+            bounds,
+            stopped,
+            on_finish,
+            None,
+        );
+        let mut texts = Vec::new();
+        while let Some(event) = stream.next().await {
+            match event {
+                Ok(StreamEvent::TextDelta { text }) => texts.push(text),
+                Ok(_) => {}
+                Err(error) => return (texts, error),
+            }
+        }
+        panic!("the stream ended without failing");
+    }
+
+    // A head and then nothing ends at the first-event bound, `TIMEOUT`, saying
+    // which bound and after how long, long before the call's deadline. Time is
+    // paused, so the test waits out no real minute.
+    #[tokio::test(start_paused = true)]
+    async fn a_head_then_nothing_ends_at_the_first_event_bound() {
+        let began = tokio::time::Instant::now();
+        let (texts, error) = ended(
+            Box::pin(futures_util::stream::pending()),
+            StreamBounds::default(),
+        )
+        .await;
+        assert!(texts.is_empty());
+        assert_eq!(error.class, ErrorClass::Timeout);
+        assert_eq!(error.stalled, Some(StreamBound::FirstEvent));
+        assert!(error.message.contains("60s"), "{}", error.message);
+        assert_eq!(began.elapsed(), FIRST_EVENT);
+        assert!(error.message.contains("first event"), "{}", error.message);
+    }
+
+    // A comment is the stream's first event, and neither a comment nor a `ping`
+    // resets the bound between events of the answer: a stream of keep-alives
+    // alone ends at the stall bound, counted from the head.
+    #[tokio::test(start_paused = true)]
+    async fn keep_alives_alone_end_at_the_stall_bound() {
+        let began = tokio::time::Instant::now();
+        let every = Duration::from_secs(30);
+        let mut beats = Vec::new();
+        for i in 0..40 {
+            beats.push((
+                every,
+                if i % 2 == 0 {
+                    ": keep-alive\n\n"
+                } else {
+                    "event: ping\ndata: {\"type\":\"ping\"}\n\n"
+                },
+            ));
+        }
+        let (texts, error) = ended(paced(beats), StreamBounds::default()).await;
+        // The assembler is handed every ping, as an adapter is, which says
+        // nothing of it; the comments never reach it.
+        assert!(texts.iter().all(|text| text.contains("ping")), "{texts:?}");
+        assert_eq!(error.stalled, Some(StreamBound::Stall));
+        assert!(error.message.contains("300s"), "{}", error.message);
+        assert_eq!(began.elapsed(), STALL);
+    }
+
+    // Text resets the stall bound, and a stall after it ends the stream there:
+    // the text already sent was the stream's, never the answer, which never
+    // came.
+    #[tokio::test(start_paused = true)]
+    async fn a_stall_after_text_ends_the_stream_and_its_text_is_no_answer() {
+        let began = tokio::time::Instant::now();
+        let bounds = StreamBounds {
+            first_event: Duration::from_secs(5),
+            stall: Duration::from_secs(20),
+        };
+        let (texts, error) = ended(
+            paced(vec![
+                (Duration::from_secs(4), "data: one\n\n"),
+                (Duration::from_secs(15), "data: two\n\n"),
+                (Duration::from_secs(19), ": still here\n\n"),
+            ]),
+            bounds,
+        )
+        .await;
+        assert_eq!(texts, ["one", "two"]);
+        assert_eq!(error.class, ErrorClass::Timeout);
+        assert_eq!(error.stalled, Some(StreamBound::Stall));
+        assert!(error.message.contains("20s"), "{}", error.message);
+        // The last of the answer at 19 seconds, then 20 seconds of nothing
+        // but a comment.
+        assert_eq!(began.elapsed(), Duration::from_secs(39));
+    }
+
+    // A stream that keeps answering is held to its deadline alone, which is no
+    // stall and is retried as any timeout is.
+    #[tokio::test(start_paused = true)]
+    async fn a_stream_that_keeps_answering_meets_only_its_deadline() {
+        let (_stop, stopped) = tokio::sync::oneshot::channel();
+        let (_, on_finish) = flag();
+        let body = futures_util::stream::unfold(0_u64, |n| async move {
+            tokio::time::sleep(Duration::from_secs(10)).await;
+            Some((Ok(format!("data: {n}\n\n").into_bytes()), n + 1))
+        });
+        let began = tokio::time::Instant::now();
+        let mut stream = drive(
+            response(Box::pin(body)),
+            Echo,
+            Duration::from_secs(120),
+            StreamBounds::default(),
+            stopped,
+            on_finish,
+            None,
+        );
+        let error = loop {
+            match stream.next().await {
+                Some(Err(error)) => break error,
+                Some(Ok(_)) => {}
+                None => panic!("the stream ended without failing"),
+            }
+        };
+        assert_eq!(error.class, ErrorClass::Timeout);
+        assert_eq!(error.stalled, None, "a deadline is not a stall");
+        assert_eq!(began.elapsed(), Duration::from_secs(120));
+    }
+
+    #[test]
+    fn a_ping_is_a_keep_alive_by_its_name_or_its_type_and_nothing_else_is() {
+        let event = |name: Option<&str>, data: &str| SseEvent {
+            event: name.map(str::to_owned),
+            data: data.to_owned(),
+        };
+        assert!(is_keep_alive(&event(Some("ping"), "{}")));
+        assert!(is_keep_alive(&event(None, "{\"type\":\"ping\"}")));
+        assert!(!is_keep_alive(&event(
+            None,
+            "{\"type\":\"text\",\"text\":\"ping\"}"
+        )));
+        assert!(!is_keep_alive(&event(Some("message_delta"), "{}")));
+        assert!(!is_keep_alive(&event(None, "ping")));
     }
 
     #[test]

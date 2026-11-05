@@ -172,6 +172,38 @@ impl InterpretedOutput {
     pub fn has_answer(&self) -> bool {
         !self.assistant_text.trim().is_empty()
     }
+
+    /// Whether the model gave nothing at all: no text, whitespace alone
+    /// being none, no refusal, no call and no structured value.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        !self.has_answer()
+            && !self.has_actions()
+            && self.refusal.is_none()
+            && self.structured_output.is_none()
+    }
+}
+
+/// Whether a call's `arguments` are one complete JSON object, the only
+/// arguments a call is ever run: anything else, a call cut off, absent
+/// arguments, a list or a string, is malformed, never dispatched, and the model
+/// is told, as for a tool that does not exist.
+#[must_use]
+pub fn arguments_complete(arguments: &str) -> bool {
+    serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(arguments).is_ok()
+}
+
+/// Whether an answer that finished so was cut off before its end, so none
+/// of its calls may run and its text is not the turn's answer: at the output
+/// limit, or for a reason the provider gave that this build does not know or
+/// none at all, a Chat Completions stream that reached `[DONE]` with no finish
+/// among them. Read as cut off since nothing says the answer ended.
+#[must_use]
+pub const fn cut_off(finish_reason: oath_core::inference::FinishReason) -> bool {
+    matches!(
+        finish_reason,
+        oath_core::inference::FinishReason::Length | oath_core::inference::FinishReason::Unknown
+    )
 }
 
 /// A provider result that does not satisfy the normalized contract.
@@ -492,6 +524,67 @@ mod tests {
         .expect("a well-formed result");
         assert_eq!(interpreted.reasoning_summaries.len(), 1);
         assert_eq!(interpreted.assistant_text, "the answer");
+    }
+
+    // Only one complete JSON object is a call's arguments.
+    #[test]
+    fn only_one_complete_json_object_is_a_calls_arguments() {
+        for complete in ["{}", "{\"path\":\"a\"}", " { \"a\": [1, {}] } "] {
+            assert!(arguments_complete(complete), "{complete}");
+        }
+        for malformed in [
+            "",
+            " ",
+            "{",
+            "{\"path\":\"a",
+            "null",
+            "[]",
+            "\"{}\"",
+            "1",
+            "{} {}",
+        ] {
+            assert!(!arguments_complete(malformed), "{malformed:?}");
+        }
+    }
+
+    // At the output limit, and for a finish nothing says ended the answer, it
+    // was cut off; no other finish was.
+    #[test]
+    fn an_answer_at_its_limit_or_with_no_known_finish_was_cut_off() {
+        assert!(cut_off(FinishReason::Length));
+        assert!(cut_off(FinishReason::Unknown));
+        for finished in [
+            FinishReason::Stop,
+            FinishReason::ToolCall,
+            FinishReason::Refusal,
+            FinishReason::ContentFilter,
+        ] {
+            assert!(!cut_off(finished), "{finished:?}");
+        }
+    }
+
+    // Whitespace alone is no answer, and an answer with anything else in it is
+    // not empty.
+    #[test]
+    fn an_answer_of_whitespace_alone_is_empty() {
+        let empty = interpret(&result(vec![InferenceOutputItem::AssistantText {
+            text: " \n\t ".into(),
+        }]))
+        .unwrap();
+        assert!(empty.is_empty());
+        assert!(interpret(&result(Vec::new())).unwrap().is_empty());
+        for item in [
+            InferenceOutputItem::AssistantText { text: "a".into() },
+            InferenceOutputItem::ToolCall(call("inspect.file")),
+            InferenceOutputItem::Refusal {
+                message: String::new(),
+            },
+            InferenceOutputItem::StructuredOutput {
+                value: serde_json::json!({}),
+            },
+        ] {
+            assert!(!interpret(&result(vec![item])).unwrap().is_empty());
+        }
     }
 
     #[test]

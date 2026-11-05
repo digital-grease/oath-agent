@@ -61,6 +61,11 @@ pub struct Probed {
     pub recorded: Vec<CapabilityClaim>,
     /// The capabilities whose verification was withdrawn.
     pub withdrawn: Vec<String>,
+    /// For a Chat Completions deployment, the window probe's finding: the
+    /// window it serves beside the one it declares. Reported, never recorded:
+    /// what a probe records is its claims. Nothing for any other provider,
+    /// which refuses an overlong prompt rather than cutting it.
+    pub window: Option<oath_inference::probe::WindowReport>,
 }
 
 /// Probe the deployment `name` as `by` and record what was found.
@@ -84,6 +89,15 @@ pub async fn probe(
     let target = crate::models::probe_target(db, writer, clock, config, resolver, name)?;
     let confined = admitted(db, by, &target.deployment)?;
     let report = oath_inference::probe::run(target.adapter.as_ref(), confined).await?;
+    // The window a Chat Completions server serves, asked only now, when a
+    // person probes, since it spends a window's tokens; a run whose window call
+    // failed for availability concludes nothing, and records nothing, as any
+    // check's would.
+    let window = if target.deployment.provider == ProviderKind::OpenaiCompatible {
+        Some(oath_inference::probe::window(target.adapter.as_ref(), confined).await?)
+    } else {
+        None
+    };
     let (recorded, withdrawn) = record(db, writer, clock, by, &target.deployment, &report)?;
     Ok(Probed {
         deployment: target.deployment,
@@ -93,6 +107,7 @@ pub async fn probe(
         report,
         recorded,
         withdrawn,
+        window,
     })
 }
 

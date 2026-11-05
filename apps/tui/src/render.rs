@@ -230,9 +230,20 @@ pub fn describe(frame: &EventFrame) -> String {
                 None => said,
             }
         }
-        "session.assistant_message.completed" => {
-            text_of(frame, "content").map(|text| format!("< {text}"))
-        }
+        // An answer the provider cut off at its output limit is marked, its
+        // text kept as said.
+        "session.assistant_message.completed" => text_of(frame, "content").map(|text| {
+            if frame
+                .data
+                .get("cut_off")
+                .and_then(serde_json::Value::as_bool)
+                == Some(true)
+            {
+                format!("< {text}\n  {CUT_OFF_MARK}")
+            } else {
+                format!("< {text}")
+            }
+        }),
         "tool.call.requested" => frame
             .data
             .get("tool_name")
@@ -499,6 +510,10 @@ pub const SENDS_LINES: usize = 40;
 ///
 /// **Provisional**, for [`SENDS_LINES`]'s reason.
 pub const SENDS_CHARS: usize = 4_000;
+
+/// What follows an answer the provider cut off at its output limit, in the
+/// shell and in `oath session show`.
+pub const CUT_OFF_MARK: &str = "(cut off at the output limit: none of its tool calls ran)";
 
 /// What leads every line of a call's arguments, so that no line of the
 /// call's can read as the host's own.
@@ -768,6 +783,22 @@ mod tests {
             wordless.starts_with(">  invoked the MCP prompt triage"),
             "{wordless}"
         );
+    }
+
+    // A message the provider cut off at its output limit is shown as said and
+    // marked cut off; one that was not is shown as it always was.
+    #[test]
+    fn a_message_cut_off_is_marked_and_one_not_cut_off_is_as_before() {
+        let cut = describe(&frame(
+            PublicEvent::AssistantMessageCompleted,
+            serde_json::json!({ "content": {"text": "the first half"}, "cut_off": true }),
+        ));
+        assert_eq!(cut, format!("< the first half\n  {CUT_OFF_MARK}"));
+        let whole = describe(&frame(
+            PublicEvent::AssistantMessageCompleted,
+            serde_json::json!({ "content": {"text": "the whole"} }),
+        ));
+        assert_eq!(whole, "< the whole");
     }
 
     // A display reads as a line naming each representation and its artifact,

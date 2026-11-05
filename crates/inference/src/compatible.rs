@@ -89,6 +89,7 @@ pub struct CompatibleAdapter {
     resolver: Arc<dyn CredentialResolver>,
     transport: Arc<dyn HttpTransport>,
     inflight: Arc<Mutex<HashMap<InvocationId, tokio::sync::oneshot::Sender<()>>>>,
+    bounds: crate::sse::StreamBounds,
 }
 
 impl std::fmt::Debug for CompatibleAdapter {
@@ -113,7 +114,17 @@ impl CompatibleAdapter {
             resolver,
             transport,
             inflight: Arc::new(Mutex::new(HashMap::new())),
+            bounds: crate::sse::StreamBounds::default(),
         }
+    }
+
+    /// The same adapter, its streams held to `bounds` rather than
+    /// [`crate::sse::StreamBounds::default`]: a deployment's
+    /// `first_event_seconds` and `stall_seconds`.
+    #[must_use]
+    pub const fn with_stream_bounds(mut self, bounds: crate::sse::StreamBounds) -> Self {
+        self.bounds = bounds;
+        self
     }
 
     /// The deployment it serves.
@@ -320,8 +331,27 @@ fn normalize(
         )
     })?;
     let usage = usage_of(&body["usage"]);
-    normalize_answer(request, &body, names, schema_requested, request_id, usage)
-        .map_err(|error| error.with_usage(usage))
+    normalize_answer(
+        request,
+        &body,
+        names,
+        schema_requested,
+        request_id,
+        usage,
+        Ended::Whole,
+    )
+    .map_err(|error| error.with_usage(usage))
+}
+
+/// How an answer's message came to be read whole.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Ended {
+    /// A response body read whole: a server that names no finish finished.
+    Whole,
+    /// A stream that reached `[DONE]`: one that named no finish on the way
+    /// may have been cut anywhere, a call's arguments included, so its
+    /// finish is `UNKNOWN`, never `TOOL_CALL`.
+    Done,
 }
 
 /// The server's usage where it reports one, in [`Usage`]'s terms: cached
@@ -353,6 +383,7 @@ fn normalize_answer(
     schema_requested: bool,
     request_id: Option<String>,
     usage: Usage,
+    ended: Ended,
 ) -> Result<InferenceResult, ProviderError> {
     let Some(choice) = body["choices"].as_array().and_then(|c| c.first()) else {
         return Err(ProviderError::new(
@@ -363,12 +394,32 @@ fn normalize_answer(
     let message = &choice["message"];
     let text = message["content"].as_str().unwrap_or_default().to_owned();
     let refusal = message["refusal"].as_str().map(bounded);
-    let mut calls = Vec::new();
-    for call in message["tool_calls"]
+    let called = message["tool_calls"]
         .as_array()
         .map(Vec::as_slice)
-        .unwrap_or_default()
-    {
+        .unwrap_or_default();
+
+    // The finish is read before the calls are, so an answer cut off at its
+    // output limit says so whatever it called, and one a stream ended without a
+    // finish is never taken for a finished call.
+    let finish_reason = match (choice["finish_reason"].as_str(), &refusal) {
+        (_, Some(_)) => FinishReason::Refusal,
+        (Some("length"), None) => FinishReason::Length,
+        (Some("content_filter"), None) => FinishReason::ContentFilter,
+        (None, None) if ended == Ended::Done => FinishReason::Unknown,
+        (Some("stop" | "eos" | "tool_calls" | "function_call") | None, None)
+            if !called.is_empty() =>
+        {
+            FinishReason::ToolCall
+        }
+        (Some("stop" | "eos") | None, None) => FinishReason::Stop,
+        (Some("tool_calls" | "function_call"), None) => FinishReason::ToolCall,
+        (Some(_), None) => FinishReason::Unknown,
+    };
+    let finished = matches!(finish_reason, FinishReason::Stop | FinishReason::ToolCall);
+
+    let mut calls = Vec::new();
+    for call in called {
         let rendered = call["function"]["name"].as_str().unwrap_or_default();
         let Some(name) = names.get(rendered) else {
             return Err(ProviderError::new(
@@ -377,11 +428,17 @@ fn normalize_answer(
             ));
         };
         let arguments = match &call["function"]["arguments"] {
+            // Empty arguments are a finished call's way of calling a tool that
+            // takes none, and nothing else's.
+            Value::String(text) if finished && text.trim().is_empty() => "{}".to_owned(),
             Value::String(text) => text.clone(),
             // A server that sends the arguments as an object rather than a
             // string of one says the same thing.
             Value::Object(_) => call["function"]["arguments"].to_string(),
-            _ => "{}".to_owned(),
+            // Absent arguments are never guessed at: the call is malformed,
+            // and the loop says so to the model.
+            Value::Null => String::new(),
+            other => other.to_string(),
         };
         calls.push(ToolCall {
             call_id: call["id"].as_str().unwrap_or_default().to_owned(),
@@ -389,16 +446,6 @@ fn normalize_answer(
             arguments,
         });
     }
-
-    let finish_reason = match (choice["finish_reason"].as_str(), &refusal) {
-        (_, Some(_)) => FinishReason::Refusal,
-        (_, None) if !calls.is_empty() => FinishReason::ToolCall,
-        (Some("stop" | "eos") | None, None) => FinishReason::Stop,
-        (Some("length"), None) => FinishReason::Length,
-        (Some("tool_calls" | "function_call"), None) => FinishReason::ToolCall,
-        (Some("content_filter"), None) => FinishReason::ContentFilter,
-        (Some(_), None) => FinishReason::Unknown,
-    };
 
     let mut items = Vec::new();
     if schema_requested && finish_reason == FinishReason::Stop {
@@ -437,9 +484,20 @@ fn normalize_answer(
 /// A tool call as the stream builds it.
 #[derive(Debug, Default)]
 struct Call {
+    /// The `index` its deltas name it by, where they name one.
+    index: Option<u64>,
     id: String,
     name: String,
     arguments: String,
+}
+
+/// A streamed answer that cannot be read as one answer: two names for one
+/// call.
+fn malformed(detail: &str) -> ProviderError {
+    ProviderError::new(
+        ErrorClass::Unknown,
+        format!("the server's streamed answer is malformed: {detail}"),
+    )
 }
 
 /// The format's stream, rebuilt into its message (module docs).
@@ -452,16 +510,17 @@ struct ChatStream {
     id: Option<String>,
     content: String,
     refusal: Option<String>,
-    calls: std::collections::BTreeMap<u64, Call>,
+    /// The calls, in the order the stream began them.
+    calls: Vec<Call>,
     finish_reason: Option<String>,
     usage: Value,
 }
 
 impl ChatStream {
-    fn answer(&self) -> Result<InferenceResult, ProviderError> {
+    fn answer(&self, ended: Ended) -> Result<InferenceResult, ProviderError> {
         let calls: Vec<Value> = self
             .calls
-            .values()
+            .iter()
             .map(|call| {
                 json!({
                     "id": call.id,
@@ -490,9 +549,81 @@ impl ChatStream {
             self.schema_requested,
             self.request_id.clone(),
             usage,
+            ended,
         )
         .map_err(|error| error.with_usage(usage))
     }
+
+    /// The call a delta belongs: by its `index`; without one, by its call's
+    /// `id`; without either, the latest call. A call is begun where none is
+    /// found, and one whose `id` arrives after its first delta is given it.
+    fn call_for(&mut self, delta: &Value) -> &mut Call {
+        let index = delta["index"].as_u64();
+        let id = delta["id"].as_str().filter(|id| !id.is_empty());
+        let found = match (index, id) {
+            (Some(index), _) => self.calls.iter().position(|c| c.index == Some(index)),
+            (None, Some(id)) => self.calls.iter().position(|c| c.id == id).or_else(|| {
+                self.calls
+                    .last()
+                    .filter(|c| c.id.is_empty() && c.index.is_none())
+                    .map(|_| self.calls.len() - 1)
+            }),
+            (None, None) => self.calls.len().checked_sub(1),
+        };
+        let at = found.unwrap_or_else(|| {
+            self.calls.push(Call {
+                index,
+                ..Call::default()
+            });
+            self.calls.len() - 1
+        });
+        &mut self.calls[at]
+    }
+}
+
+/// An error a frame with no `choices` says, read from its status where it
+/// gives one: the format's `error`, a bare `message` with an `object` of
+/// `error`, a `code` or a `status`, or a `detail`. Nothing for a frame that
+/// says no error, a usage alone among them.
+fn frame_error(data: &Value) -> Option<ProviderError> {
+    let error = if data["error"].is_object() {
+        &data["error"]
+    } else {
+        data
+    };
+    let said = error["message"]
+        .as_str()
+        .or_else(|| data["error"].as_str())
+        .or_else(|| data["detail"].as_str());
+    let status = [&error["code"], &error["status"], &data["status"]]
+        .iter()
+        .find_map(|value| {
+            value
+                .as_u64()
+                .or_else(|| value.as_str().and_then(|code| code.parse().ok()))
+        })
+        .and_then(|status| u16::try_from(status).ok());
+    let is_error = data["error"].is_object()
+        || data["error"].is_string()
+        || data["object"] == "error"
+        || (said.is_some() && status.is_some_and(|status| status >= 400));
+    if !is_error {
+        return None;
+    }
+    let message = bounded(said.unwrap_or_default());
+    let overflow = says_overflow(&message);
+    let class = match status {
+        Some(status) if status >= 400 => status_class(status, overflow),
+        _ if overflow => ErrorClass::ContextOverflow,
+        _ => ErrorClass::ProviderInternal,
+    };
+    let mut normalized = ProviderError::new(class, message.clone());
+    if class == ErrorClass::ContextOverflow
+        && let Some(counted) = counted_prompt(&message, error)
+    {
+        normalized = normalized.with_reported_input_tokens(counted);
+    }
+    Some(normalized)
 }
 
 impl crate::sse::Assembler for ChatStream {
@@ -502,30 +633,18 @@ impl crate::sse::Assembler for ChatStream {
     ) -> Result<crate::sse::Assembled, ProviderError> {
         let mut out = crate::sse::Assembled::default();
         if event.data.trim() == "[DONE]" {
-            out.done = Some(self.answer()?);
+            // An answer that ends here without having named its finish may have
+            // been cut anywhere: `UNKNOWN`.
+            out.done = Some(self.answer(Ended::Done)?);
             return Ok(out);
         }
         let data: Value = serde_json::from_str(&event.data).map_err(|_| {
             ProviderError::new(ErrorClass::Unknown, "a streamed chunk that is not JSON")
         })?;
-        if data["error"].is_object() || data["error"].is_string() {
-            let error = if data["error"].is_object() {
-                &data["error"]
-            } else {
-                &data
-            };
-            let message = bounded(
-                error["message"]
-                    .as_str()
-                    .or_else(|| data["error"].as_str())
-                    .unwrap_or_default(),
-            );
-            let class = if says_overflow(&message) {
-                ErrorClass::ContextOverflow
-            } else {
-                ErrorClass::ProviderInternal
-            };
-            return Err(ProviderError::new(class, message).with_usage(usage_of(&self.usage)));
+        if (data.get("choices").is_none() || data["error"].is_object() || data["error"].is_string())
+            && let Some(error) = frame_error(&data)
+        {
+            return Err(error.with_usage(usage_of(&self.usage)));
         }
         if self.id.is_none() {
             self.id = data["id"].as_str().map(str::to_owned);
@@ -552,18 +671,23 @@ impl crate::sse::Assembler for ChatStream {
                 .get_or_insert_with(String::new)
                 .push_str(refusal);
         }
-        for call in delta["tool_calls"]
-            .as_array()
-            .map(Vec::as_slice)
-            .unwrap_or_default()
-        {
-            let index = call["index"].as_u64().unwrap_or(0);
-            let entry = self.calls.entry(index).or_default();
-            if let Some(id) = call["id"].as_str() {
-                entry.id = id.to_owned();
+        for call in delta["tool_calls"].as_array().cloned().unwrap_or_default() {
+            let entry = self.call_for(&call);
+            if let Some(id) = call["id"].as_str().filter(|id| !id.is_empty()) {
+                if entry.id.is_empty() {
+                    id.clone_into(&mut entry.id);
+                } else if entry.id != id {
+                    return Err(malformed("one call was given two ids"));
+                }
             }
-            if let Some(name) = call["function"]["name"].as_str() {
-                entry.name.push_str(name);
+            // A name is set once; a repeat of it is ignored, and another is
+            // two answers in one.
+            if let Some(name) = call["function"]["name"].as_str().filter(|n| !n.is_empty()) {
+                if entry.name.is_empty() {
+                    name.clone_into(&mut entry.name);
+                } else if entry.name != name {
+                    return Err(malformed("one call was given two names"));
+                }
             }
             if let Some(piece) = call["function"]["arguments"].as_str() {
                 entry.arguments.push_str(piece);
@@ -575,7 +699,10 @@ impl crate::sse::Assembler for ChatStream {
         }
         if let Some(reason) = choice["finish_reason"].as_str() {
             self.finish_reason = Some(reason.to_owned());
-            for call in self.calls.values() {
+            // A call is complete only where the answer finished; one cut off
+            // is the answer's to say, at its end.
+            let complete = !matches!(reason, "length" | "content_filter");
+            for call in self.calls.iter().filter(|_| complete) {
                 if let Some(name) = self.names.get(&call.name) {
                     out.events.push(StreamEvent::ToolCallCompleted(ToolCall {
                         call_id: call.id.clone(),
@@ -590,7 +717,7 @@ impl crate::sse::Assembler for ChatStream {
 
     fn ended(self) -> Result<InferenceResult, ProviderError> {
         if self.finish_reason.is_some() {
-            return self.answer();
+            return self.answer(Ended::Done);
         }
         Err(crate::sse::cut_short().with_usage(usage_of(&self.usage)))
     }
@@ -631,6 +758,24 @@ fn counted_prompt(message: &str, error: &Value) -> Option<u64> {
     })
 }
 
+/// The class of a failure with HTTP `status`, `overflow` saying whether its
+/// words name the window.
+const fn status_class(status: u16, overflow: bool) -> ErrorClass {
+    match status {
+        400 | 413 if overflow => ErrorClass::ContextOverflow,
+        401 => ErrorClass::Authentication,
+        403 => ErrorClass::Authorization,
+        408 | 504 => ErrorClass::Timeout,
+        429 => ErrorClass::RateLimit,
+        502 | 503 => ErrorClass::Overloaded,
+        500..=599 => ErrorClass::ProviderInternal,
+        // Every other 4xx is the request's, a 405 or a 415 from a server that
+        // will not take it as any other does.
+        400..=499 => ErrorClass::InvalidRequest,
+        _ => ErrorClass::Unknown,
+    }
+}
+
 /// An unsuccessful response, normalized. Servers differ in where they put the
 /// message: the format's `error.message`, a bare `message`, or a `detail`.
 fn error_from(response: &HttpResponse, request_id: Option<String>) -> ProviderError {
@@ -654,19 +799,7 @@ fn error_from(response: &HttpResponse, request_id: Option<String>) -> ProviderEr
         .to_owned();
     let overflow =
         says_overflow(&message) || code.contains("context") || code == "exceed_context_size_error";
-    let class = match response.status {
-        400 | 413 if overflow => ErrorClass::ContextOverflow,
-        401 => ErrorClass::Authentication,
-        403 => ErrorClass::Authorization,
-        408 | 504 => ErrorClass::Timeout,
-        429 => ErrorClass::RateLimit,
-        502 | 503 => ErrorClass::Overloaded,
-        500..=599 => ErrorClass::ProviderInternal,
-        // Every other 4xx is the request's, a 405 or a 415 from a server that
-        // will not take it as any other does.
-        400..=499 => ErrorClass::InvalidRequest,
-        _ => ErrorClass::Unknown,
-    };
+    let class = status_class(response.status, overflow);
     let mut normalized = ProviderError::new(
         class,
         format!(
@@ -807,11 +940,12 @@ impl ProviderAdapter for CompatibleAdapter {
                 id: None,
                 content: String::new(),
                 refusal: None,
-                calls: std::collections::BTreeMap::new(),
+                calls: Vec::new(),
                 finish_reason: None,
                 usage: Value::Null,
             },
             self.deployment.timeout,
+            self.bounds,
             stopped,
             Box::new(move || {
                 inflight

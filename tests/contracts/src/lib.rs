@@ -11,6 +11,13 @@
 //! called, a tool's result is answered from. So a check passes against it
 //! only if the adapter sent what the check asked, in its wire format's terms,
 //! and read the answer back as the contract says.
+//!
+//! A server may also write a wire format's raw answer piece by piece with its
+//! pauses, then close or go quiet ([`Server::start_frames`]), for an answer cut
+//! off, a partial call and a stalled stream, each adapter held to bounds of a
+//! fraction of a second ([`bounded`]); and a Chat Completions server may keep only
+//! the end of a long prompt, reporting the count it kept
+//! ([`Server::start_window`]), for a silent overflow and the window probe.
 
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -291,6 +298,200 @@ impl Server {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
+    }
+}
+
+/// One piece of a fixture's raw answer: bytes written as they are, or a wait before
+/// the next.
+#[derive(Debug, Clone)]
+pub enum Frame {
+    /// These bytes, written as one piece.
+    Bytes(String),
+    /// A pause of this long.
+    Wait(Duration),
+}
+
+impl Frame {
+    /// One server-sent event, `data:` its `data` and `event:` its `name`
+    /// where it has one.
+    #[must_use]
+    pub fn event(name: Option<&str>, data: &Value) -> Self {
+        let mut out = String::new();
+        if let Some(name) = name {
+            out.push_str(&format!("event: {name}\n"));
+        }
+        out.push_str(&format!("data: {data}\n\n"));
+        Self::Bytes(out)
+    }
+
+    /// Chat Completions' `data: [DONE]`.
+    #[must_use]
+    pub fn done() -> Self {
+        Self::Bytes("data: [DONE]\n\n".to_owned())
+    }
+
+    /// A comment, which a server sends to keep its connection alive.
+    #[must_use]
+    pub fn comment() -> Self {
+        Self::Bytes(": keep-alive\n\n".to_owned())
+    }
+}
+
+/// How a raw fixture's body ends once its frames are written.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Ending {
+    /// The connection closes: the body ends.
+    Close,
+    /// The connection is held open, and nothing more is sent: a server
+    /// that went quiet.
+    Hold,
+}
+
+impl Server {
+    /// A server for `wire` answering every request with `frames`, written
+    /// in order with their pauses under a `content_type` head with no
+    /// length, the body ending as `ending` says.
+    ///
+    /// # Panics
+    ///
+    /// If no loopback port can be bound.
+    pub async fn start_frames(
+        wire: Wire,
+        content_type: &'static str,
+        frames: Vec<Frame>,
+        ending: Ending,
+    ) -> Self {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind a loopback port");
+        let url = format!(
+            "http://{}{}",
+            listener.local_addr().expect("a bound address"),
+            wire.path()
+        );
+        let received = Arc::new(Mutex::new(Vec::new()));
+        let log = Arc::clone(&received);
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let log = Arc::clone(&log);
+                let frames = frames.clone();
+                tokio::spawn(async move {
+                    let Some(body) = read_request(&mut socket).await else {
+                        return;
+                    };
+                    log.lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .push(Received { body });
+                    let head = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: {content_type}\r\n\
+                         x-request-id: req_frames\r\nconnection: close\r\n\r\n"
+                    );
+                    if socket.write_all(head.as_bytes()).await.is_err() {
+                        return;
+                    }
+                    let _ = socket.flush().await;
+                    for frame in frames {
+                        match frame {
+                            Frame::Bytes(bytes) => {
+                                if socket.write_all(bytes.as_bytes()).await.is_err() {
+                                    return;
+                                }
+                                let _ = socket.flush().await;
+                            }
+                            Frame::Wait(wait) => tokio::time::sleep(wait).await,
+                        }
+                    }
+                    match ending {
+                        Ending::Close => {
+                            let _ = socket.shutdown().await;
+                        }
+                        // Held until the client goes, reading what it sends,
+                        // so a quiet server is quiet and never closed.
+                        Ending::Hold => {
+                            let mut sink = [0u8; 256];
+                            while socket.read(&mut sink).await.is_ok_and(|n| n > 0) {}
+                        }
+                    }
+                });
+            }
+        });
+        Self { url, received }
+    }
+}
+
+impl Server {
+    /// A Chat Completions server whose window is `window` tokens, counting
+    /// four bytes a token as a tokenizer of English does, that keeps only
+    /// the end of a longer prompt and says nothing of it, as some local
+    /// servers do. It answers with the word it was asked to remember where it
+    /// kept it, and reports the prompt it kept as its usage.
+    ///
+    /// # Panics
+    ///
+    /// If no loopback port can be bound.
+    pub async fn start_window(window: u64) -> Self {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind a loopback port");
+        let url = format!(
+            "http://{}{}",
+            listener.local_addr().expect("a bound address"),
+            Wire::ChatCompletions.path()
+        );
+        let received = Arc::new(Mutex::new(Vec::new()));
+        let log = Arc::clone(&received);
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let log = Arc::clone(&log);
+                tokio::spawn(async move {
+                    let Some(body) = read_request(&mut socket).await else {
+                        return;
+                    };
+                    let prompt: String = body["messages"]
+                        .as_array()
+                        .map(Vec::as_slice)
+                        .unwrap_or_default()
+                        .iter()
+                        .filter_map(|m| m["content"].as_str())
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    log.lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .push(Received { body });
+                    let tokens = (prompt.len() as u64).div_ceil(4);
+                    let kept = if tokens > window {
+                        let cut = prompt.len() - usize::try_from(window * 4).unwrap_or(0);
+                        let cut = (cut..prompt.len())
+                            .find(|i| prompt.is_char_boundary(*i))
+                            .unwrap_or(prompt.len());
+                        &prompt[cut..]
+                    } else {
+                        prompt.as_str()
+                    };
+                    let said = if kept.contains(oath_inference::probe::WINDOW_SENTINEL) {
+                        oath_inference::probe::WINDOW_SENTINEL
+                    } else {
+                        "I was given no word"
+                    };
+                    let reply = json!({
+                        "id": "chatcmpl-window", "object": "chat.completion",
+                        "choices": [{ "index": 0, "message": { "role": "assistant", "content": said },
+                                      "finish_reason": "stop" }],
+                        "usage": { "prompt_tokens": tokens.min(window), "completion_tokens": 3,
+                                   "total_tokens": tokens.min(window) + 3 }
+                    })
+                    .to_string();
+                    let head = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\n\
+                         content-length: {}\r\nconnection: close\r\n\r\n",
+                        reply.len()
+                    );
+                    let _ = socket.write_all(format!("{head}{reply}").as_bytes()).await;
+                    let _ = socket.shutdown().await;
+                });
+            }
+        });
+        Self { url, received }
     }
 }
 
@@ -863,6 +1064,72 @@ pub fn adapter(
             Arc::new(FixedKey),
             transport,
         )),
+    }
+}
+
+/// The adapter for `wire` at `url` with every capability open and its
+/// streams held to `bounds`, small enough that a test waits out no real
+/// minute.
+///
+/// # Panics
+///
+/// If the transport cannot be built.
+#[must_use]
+pub fn bounded(
+    wire: Wire,
+    url: &str,
+    bounds: oath_inference::sse::StreamBounds,
+) -> Arc<dyn ProviderAdapter> {
+    let transport = Arc::new(HyperTransport::new().expect("build the transport"));
+    let constraints = oath_inference::probe::probing_constraints(&declared(), wire.provider());
+    let binding = |provider: &str| {
+        CredentialBinding::for_provider(CredentialBindingId::generate(), provider, provider, None)
+    };
+    let timeout = Duration::from_secs(30);
+    match wire {
+        Wire::Messages => Arc::new(
+            AnthropicAdapter::new(
+                AnthropicDeployment {
+                    model: "contract-model".into(),
+                    endpoint: url.into(),
+                    constraints,
+                    binding: binding("anthropic"),
+                    timeout,
+                },
+                Arc::new(FixedKey),
+                transport,
+            )
+            .with_stream_bounds(bounds),
+        ),
+        Wire::Responses | Wire::ResponsesPlan => Arc::new(
+            OpenaiAdapter::new(
+                OpenaiDeployment {
+                    model: "contract-model".into(),
+                    endpoint: url.into(),
+                    constraints,
+                    binding: binding("openai"),
+                    timeout,
+                },
+                Arc::new(FixedKey),
+                transport,
+            )
+            .with_stream_bounds(bounds),
+        ),
+        Wire::ChatCompletions => Arc::new(
+            CompatibleAdapter::new(
+                CompatibleDeployment {
+                    model: "contract-model".into(),
+                    endpoint: url.into(),
+                    constraints,
+                    binding: Some(binding("local")),
+                    timeout,
+                    reach: Reach::Anywhere,
+                },
+                Arc::new(FixedKey),
+                transport,
+            )
+            .with_stream_bounds(bounds),
+        ),
     }
 }
 

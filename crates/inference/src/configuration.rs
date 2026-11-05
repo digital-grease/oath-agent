@@ -203,6 +203,12 @@ pub struct DeploymentDeclaration {
     pub capabilities: Capabilities,
     /// How long one call may take, if not the adapter's default.
     pub timeout: Option<Duration>,
+    /// How long a streamed answer may wait for its first event, if not
+    /// [`crate::sse::FIRST_EVENT`]: `first_event_seconds`.
+    pub first_event: Option<Duration>,
+    /// How long a streamed answer may wait between the events that carry
+    /// it, if not [`crate::sse::STALL`]: `stall_seconds`.
+    pub stall: Option<Duration>,
     /// The digest of its entry.
     pub digest: String,
 }
@@ -439,6 +445,8 @@ const DEPLOYMENT_KEYS: &[&str] = &[
     "structured_output",
     "reasoning",
     "timeout_seconds",
+    "first_event_seconds",
+    "stall_seconds",
 ];
 
 /// The fields of one entry, each read once, with what it is called in a
@@ -800,6 +808,13 @@ fn deployment(name: &str, table: &toml::Table) -> Result<DeploymentDeclaration> 
         timeout: entry
             .positive("timeout_seconds", MAX_TIMEOUT_SECONDS)?
             .map(Duration::from_secs),
+        // Bounded as the call's timeout is.
+        first_event: entry
+            .positive("first_event_seconds", MAX_TIMEOUT_SECONDS)?
+            .map(Duration::from_secs),
+        stall: entry
+            .positive("stall_seconds", MAX_TIMEOUT_SECONDS)?
+            .map(Duration::from_secs),
         digest: digest(table),
     })
 }
@@ -1006,6 +1021,34 @@ timeout_seconds = 120
             "[deployments.sonnet-direct]",
             &format!("{extra_model}\n[deployments.sonnet-direct]\n{extra_deployment}"),
         )
+    }
+
+    // A stream's two bounds are a deployment's to set, each bounded as its
+    // timeout is, and absent where it sets none.
+    #[test]
+    fn a_deployments_stream_bounds_are_read_and_bounded_like_its_timeout() {
+        let declared = read(&with("", "first_event_seconds = 30\nstall_seconds = 900\n")).unwrap();
+        let deployment = &declared.deployments[0];
+        assert_eq!(deployment.first_event, Some(Duration::from_secs(30)));
+        assert_eq!(deployment.stall, Some(Duration::from_secs(900)));
+        let plain = read(FILE).unwrap();
+        assert_eq!(plain.deployments[0].first_event, None);
+        assert_eq!(plain.deployments[0].stall, None);
+        for (key, value) in [
+            ("first_event_seconds", "0"),
+            ("stall_seconds", "0"),
+            ("first_event_seconds", "3601"),
+            ("stall_seconds", "3601"),
+            ("stall_seconds", "\"60\""),
+        ] {
+            let refused = read(&with("", &format!("{key} = {value}\n"))).unwrap_err();
+            assert!(
+                refused
+                    .to_string()
+                    .contains(&format!("`{key}` is a whole number from 1 to 3600")),
+                "{key} = {value}: {refused}"
+            );
+        }
     }
 
     // A model and a deployment, every field read.

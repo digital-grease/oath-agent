@@ -82,7 +82,7 @@ pub fn transcript_tail(
             },
             DomainEvent::AssistantMessageCompleted(message) => TranscriptEntry {
                 speaker: "assistant",
-                text: render_content(&message.content),
+                text: assistant_text(message),
             },
             _ => continue,
         };
@@ -92,6 +92,18 @@ pub fn transcript_tail(
         entries.drain(..entries.len() - TRANSCRIPT_TAIL_MESSAGES);
     }
     Ok(entries)
+}
+
+/// What the transcript says of an assistant message: its text, marked where
+/// the provider cut it off at its output limit, so the model reads it as
+/// the clients show it.
+fn assistant_text(message: &oath_core::event::AssistantMessageCompleted) -> String {
+    let text = render_content(&message.content);
+    if message.cut_off {
+        format!("{text}\n[this answer was cut off at the output limit; none of its tool calls ran]")
+    } else {
+        text
+    }
 }
 
 /// What the recent past holds for a compilation: the transcript tail, and the
@@ -156,7 +168,7 @@ pub fn recent_from(
             },
             DomainEvent::AssistantMessageCompleted(message) => TranscriptEntry {
                 speaker: "assistant",
-                text: render_content(&message.content),
+                text: assistant_text(message),
             },
             // A root's question to its person and their answer are said
             // between them, as a prompt and its reply are, and later turns
@@ -481,6 +493,24 @@ pub fn observation_fragment(source_ref: impl Into<String>, text: &str) -> Fragme
         SemanticRole::ToolObservation,
         ContextAuthority::ExternalEvidence,
         ContextPriority::WorkingSet,
+        source_ref,
+        text,
+    )
+    .with_evidence(oath_core::authority::EvidenceAuthority::ToolDirectObservation)
+}
+
+/// The host's note on the model's last answer, one it could not take: an
+/// observation of the host's in the recent tail's class, gathered last, so it
+/// follows the transcript that holds the answer and is appended at the end of
+/// what the compiled input carries of the past, the prefix cached from the call
+/// before kept.
+#[must_use]
+pub fn answer_note(source_ref: impl Into<String>, text: &str) -> FragmentSource {
+    FragmentSource::full(
+        FragmentKind::ToolObservation,
+        SemanticRole::ToolObservation,
+        ContextAuthority::ExternalEvidence,
+        ContextPriority::RecentTail,
         source_ref,
         text,
     )

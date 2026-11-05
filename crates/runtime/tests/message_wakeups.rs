@@ -770,6 +770,57 @@ async fn a_models_join_cannot_claim_to_be_the_hosts_own() {
     );
 }
 
+// The host's join is marked by the host on the call it makes, never by an
+// identity a provider supplies: a model's join under the call id the host once
+// used, `host-join`, saying `at_turn_end`, is refused as a model's join naming
+// a field it does not take, and is never the host's.
+#[tokio::test]
+async fn a_models_join_under_the_hosts_old_call_id_is_never_the_hosts_join() {
+    let (lab, session_id, named, _) = run_naming(None, |n| {
+        let mut turns = vec![
+            explore(),
+            serde_json::json!({
+                "kind": "RESPOND",
+                "finish_reason": "TOOL_CALL",
+                "items": [{ "kind": "TOOL_CALL", "call_id": "host-join", "name": "agents.join",
+                            "arguments": serde_json::json!({
+                                "agent_ids": [n.child.to_string()], "at_turn_end": true
+                            }).to_string() }]
+            }),
+            join(),
+        ];
+        turns.extend(complete(n.child_task));
+        turns.push(answer("done"));
+        turns
+    })
+    .await;
+    let events = lab.events(session_id);
+    let first = events
+        .iter()
+        .find_map(|e| match &e.payload {
+            DomainEvent::ToolCallRequested(r)
+                if r.tool_name == "agents.join" && e.agent_id == Some(named.root) =>
+            {
+                Some(r.operation_id)
+            }
+            _ => None,
+        })
+        .unwrap();
+    let refused = events
+        .iter()
+        .find_map(|e| match &e.payload {
+            DomainEvent::OperationFailed(f) if f.operation_id == first => Some(f.error.clone()),
+            _ => None,
+        })
+        .expect("refused");
+    assert!(refused.contains("at_turn_end"), "{refused}");
+    assert!(
+        !events.iter().any(|e| matches!(&e.payload,
+            DomainEvent::OperationStarted(s) if s.operation_id == first)),
+        "never run"
+    );
+}
+
 // A question asked, waiting for its answer, after the parent's model has
 // finished and the host's own join waits, is resolved unanswered at once:
 // nothing will answer it, and the child goes on rather than waiting for ever.

@@ -30,6 +30,12 @@
 //! estimate: an observation, as health is, never a claim recorded of the
 //! deployment.
 //!
+//! A Chat Completions deployment that reports far fewer input tokens than
+//! the host estimated it sent has cut the prompt short without saying so
+//! ([`silent_overflow`]): the window it was seen to serve is kept beside the
+//! estimate's correction, and [`Health::context_limit`] routes and compiles for
+//! it until the host restarts or its operator declares another.
+//!
 //! Where each deployment's last connection went, `LOCAL`, `LAN` or `CLOUD`,
 //! is kept beside its health, since the router reads it as it reads health.
 //! Unlike health it is the deployment's record: a change is recorded again, and
@@ -94,6 +100,40 @@ pub const PLAN_PAUSE: Duration = Duration::from_secs(600);
 /// before one trial. **Provisional**, and the same: a person who signs in
 /// again is served within it, with no restart.
 pub const PLAN_CREDENTIAL_HOLD: Duration = Duration::from_secs(600);
+
+/// The least estimate a silent overflow is judged at.
+///
+/// **Provisional**: a small prompt is left alone, since a server's own chat
+/// template can dominate it and make any count look far from the estimate.
+pub const SILENT_OVERFLOW_MIN_ESTIMATE: u64 = 2_000;
+
+/// The window a Chat Completions deployment served, where a completed call
+/// shows it cut the prompt short without saying so: the input it reported,
+/// where that is under half the host's `estimated` input and the estimate is
+/// above [`SILENT_OVERFLOW_MIN_ESTIMATE`]. Nothing for any other provider,
+/// which refuses an overlong prompt rather than cutting it, nor for a server
+/// that reports no usage.
+///
+/// **Provisional**, the half: the estimator counts characters, which errs
+/// high by well under a factor of two on code and prose.
+#[must_use]
+pub fn silent_overflow(
+    provider: oath_core::inference::ProviderKind,
+    estimated: u64,
+    usage: &oath_core::inference::Usage,
+) -> Option<u64> {
+    if provider != oath_core::inference::ProviderKind::OpenaiCompatible
+        || !usage.provider_reported
+        || estimated <= SILENT_OVERFLOW_MIN_ESTIMATE
+    {
+        return None;
+    }
+    let reported = usage
+        .input_tokens
+        .saturating_add(usage.cached_input_tokens.unwrap_or(0))
+        .saturating_add(usage.cache_write_tokens.unwrap_or(0));
+    (reported.saturating_mul(2) < estimated).then_some(reported)
+}
 
 /// What one call told the host about its deployment.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -234,6 +274,9 @@ struct Book {
     /// The largest ratio of a provider's count to the host's estimate an
     /// overflow showed, per deployment, as the count over the estimate.
     estimate_scale: BTreeMap<DeploymentId, (u64, u64)>,
+    /// The window each deployment was seen to serve where it cut a prompt
+    /// short without saying so, beside the limit declared when it did.
+    served: BTreeMap<DeploymentId, (u64, u64)>,
     /// The account each deployment served on a ChatGPT plan is on.
     plans: BTreeMap<DeploymentId, String>,
     /// Accounts whose plan reached its usage limit, until when.
@@ -560,6 +603,32 @@ impl Health {
         }
     }
 
+    /// Note that `deployment`, declaring a window of `declared`, served
+    /// only `served` input tokens of a prompt it cut short without saying
+    /// so ([`silent_overflow`]): its limit is lowered to the least it was seen
+    /// to serve, for as long as it declares `declared`.
+    pub fn served_window(&self, deployment: DeploymentId, declared: u64, served: u64) {
+        let mut book = self.book();
+        let lower = match book.served.get(&deployment) {
+            Some(&(was, known)) if was == declared => served.min(known),
+            _ => served,
+        };
+        book.served
+            .insert(deployment, (declared, lower.min(declared)));
+    }
+
+    /// The window `deployment` is routed and compiled for, when it declares
+    /// `declared`: the window it was seen to serve, where one was and it
+    /// declares the same as it did then; otherwise what it declares. A new
+    /// declaration is believed until a call shows otherwise again.
+    #[must_use]
+    pub fn context_limit(&self, deployment: DeploymentId, declared: u64) -> u64 {
+        match self.book().served.get(&deployment) {
+            Some(&(was, served)) if was == declared => served.min(declared),
+            _ => declared,
+        }
+    }
+
     /// What `deployment`'s estimates are to be scaled by, as a count over an
     /// estimate; nothing where no overflow corrected it.
     #[must_use]
@@ -649,6 +718,115 @@ mod tests {
             class,
             retry_after_ms: None,
         }
+    }
+
+    fn reported(input: u64, cached: Option<u64>) -> oath_core::inference::Usage {
+        oath_core::inference::Usage {
+            input_tokens: input,
+            output_tokens: 4,
+            reasoning_tokens: None,
+            cached_input_tokens: cached,
+            cache_write_tokens: None,
+            cost_micros: None,
+            provider_reported: true,
+            cost_source: None,
+        }
+    }
+
+    // A Chat Completions server reporting under half the input estimated, above
+    // 2,000 tokens, cut the prompt short; what it reported, cached input
+    // included, is the window it served.
+    #[test]
+    fn a_compatible_server_reporting_under_half_the_estimate_overflowed_silently() {
+        use oath_core::inference::ProviderKind;
+        let compatible = ProviderKind::OpenaiCompatible;
+        assert_eq!(
+            silent_overflow(compatible, 10_000, &reported(3_000, Some(1_000))),
+            Some(4_000)
+        );
+        assert_eq!(
+            silent_overflow(compatible, 10_000, &reported(4_999, None)),
+            Some(4_999)
+        );
+        // Within the estimator's tolerance: half is no overflow.
+        assert_eq!(
+            silent_overflow(compatible, 10_000, &reported(5_000, None)),
+            None
+        );
+        assert_eq!(
+            silent_overflow(compatible, 10_000, &reported(9_500, None)),
+            None
+        );
+    }
+
+    // A small prompt is left alone, a server's own template able to dominate
+    // it; a server reporting no usage says nothing.
+    #[test]
+    fn a_small_prompt_or_a_silent_server_is_never_judged() {
+        use oath_core::inference::ProviderKind;
+        let compatible = ProviderKind::OpenaiCompatible;
+        assert_eq!(
+            silent_overflow(
+                compatible,
+                SILENT_OVERFLOW_MIN_ESTIMATE,
+                &reported(10, None)
+            ),
+            None
+        );
+        assert_eq!(
+            silent_overflow(
+                compatible,
+                SILENT_OVERFLOW_MIN_ESTIMATE + 1,
+                &reported(10, None)
+            ),
+            Some(10)
+        );
+        let silent = oath_core::inference::Usage::default();
+        assert_eq!(silent_overflow(compatible, 100_000, &silent), None);
+    }
+
+    // Anthropic and Responses refuse an overlong prompt rather than cut it, and
+    // are not judged.
+    #[test]
+    fn anthropic_and_responses_are_never_judged_to_overflow_silently() {
+        use oath_core::inference::ProviderKind;
+        for provider in [
+            ProviderKind::Anthropic,
+            ProviderKind::Openai,
+            ProviderKind::Scripted,
+        ] {
+            assert_eq!(
+                silent_overflow(provider, 100_000, &reported(10, None)),
+                None,
+                "{provider:?}"
+            );
+        }
+    }
+
+    // The window served is what the deployment is routed and compiled for while
+    // it declares what it declared then, lowered again by a smaller one and
+    // never raised by a larger; a new declaration is believed afresh.
+    #[test]
+    fn a_served_window_narrows_the_limit_until_another_is_declared() {
+        let health = Health::new();
+        let d = DeploymentId::generate();
+        assert_eq!(health.context_limit(d, 32_000), 32_000);
+        health.served_window(d, 32_000, 8_000);
+        assert_eq!(health.context_limit(d, 32_000), 8_000);
+        health.served_window(d, 32_000, 12_000);
+        assert_eq!(health.context_limit(d, 32_000), 8_000, "never raised");
+        health.served_window(d, 32_000, 4_000);
+        assert_eq!(health.context_limit(d, 32_000), 4_000);
+        assert_eq!(
+            health.context_limit(d, 16_000),
+            16_000,
+            "a new declaration is believed"
+        );
+        assert_eq!(
+            Health::new().context_limit(d, 32_000),
+            32_000,
+            "a host restarted knows nothing of it"
+        );
     }
 
     // Three availability failures in a row open the circuit, which is held,

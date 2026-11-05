@@ -444,6 +444,26 @@ pub enum LoopOutcome {
     Interrupted,
 }
 
+/// Why a [`LoopOutcome::Failed`] turn's model gave no answer the loop could
+/// take: its answers cut off at their output limit twice in a row, or empty
+/// twice in a row.
+///
+/// Not an outcome: `LoopOutcome` is closed and does not change, the turn
+/// ending `FAILED` as for a provider's failure. Evaluation counts each as a
+/// failure of its own, never a completed turn, and reads it from the turn's
+/// ending in the run that saw it; nothing in `state.db` records it. A closed
+/// vocabulary.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum AnswerFailure {
+    /// The model's answers were cut off at the output limit, twice in a row.
+    CutOff,
+    /// The model gave no answer, no text, no call and no refusal, twice in a
+    /// row.
+    Empty,
+}
+
 impl LoopOutcome {
     /// The lifecycle state a turn ending this way reaches.
     ///

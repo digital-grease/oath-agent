@@ -26,6 +26,8 @@
 //!   command and run as the person's. A call from the agent's Python code held
 //!   for one is asked as it is held, saying so, and withdrawn once its held
 //!   calls start, fail or are cancelled.
+//! - A message the provider cut off at its output limit is followed, in the
+//!   same message, by a note saying so.
 //!
 //! A question's permission request is unchanged by the arguments joins to it:
 //! it names the tool call whose `rawInput` is the call's recorded arguments,

@@ -78,7 +78,9 @@
 //! saying whether its server changed or listed it. Its ninth gave an integration's configuration its
 //! `pin` and a stored integration its program, [`extension::ProgramFile`]; an instruction file its
 //! content as read and as accepted, `read_artifact_id` and `accepted_artifact_id`; and the failpoint
-//! `integration.account_changing`.
+//! `integration.account_changing`. Its tenth added [`session::AnswerFailure`], the two ways a `FAILED`
+//! turn's model gave no answer the loop could take, cut off or empty, which evaluation counts apart and
+//! `LoopOutcome` does not change for.
 
 #![forbid(unsafe_code)]
 

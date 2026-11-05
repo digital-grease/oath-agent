@@ -88,6 +88,10 @@ pub struct TurnOutcome {
     pub assistant_message: Option<String>,
     /// What went wrong, when something did.
     pub failure: Option<String>,
+    /// Why the model gave no answer the loop could take, when a `FAILED`
+    /// turn ended for that: its answers cut off, or empty, twice in a row.
+    /// Evaluation counts each apart.
+    pub answer_failure: Option<oath_core::session::AnswerFailure>,
     /// Model invocations made.
     pub model_calls: u64,
     /// Tool calls dispatched.
@@ -377,6 +381,43 @@ struct TurnProgress {
     /// for every turn once `TurnRunner::begin_instructions` has run, root or
     /// child; None only before it.
     instructions: Option<crate::instructions::Held>,
+    /// What the turn's answers that could not be taken came to, cut off or
+    /// empty.
+    answers: Answers,
+}
+
+/// How many continuations an answer cut off at its output limit is given,
+/// and how many nudges an empty one is, before a second in a row fails the
+/// turn.
+///
+/// **Provisional**: one continuation is enough for an answer that ran a
+/// little long, and no more is spent on one that cannot fit; one nudge,
+/// likewise, for a model that gave nothing.
+pub const MAX_ANSWER_RETRIES: u32 = 1;
+
+/// The host's words to a model whose last answer was cut off exactly.
+pub const CUT_OFF_OBSERVATION: &str = "Your last answer was cut off at the output limit. Its \
+     text was kept and marked; none of its tool calls ran. Continue, within the limit: make fewer \
+     or smaller calls, or write long content to a file in parts.";
+
+/// The host's words to a model whose last answer was empty exactly.
+pub const EMPTY_OBSERVATION: &str = "Your last answer was empty: no text and no tool calls. \
+     Answer the person, or say why you cannot.";
+
+/// A turn's answers that could not be taken.
+#[derive(Debug, Default)]
+struct Answers {
+    /// Answers cut off in a row, the latest included.
+    cut_off: u32,
+    /// Empty answers in a row, the latest included.
+    empty: u32,
+    /// The host's note for the next call, after the last of its answers:
+    /// appended at the end of the compiled input, so the cached prefix is
+    /// kept. Boxed: a turn's progress is moved through the deepest frames a
+    /// turn polls.
+    note: Option<Box<FragmentSource>>,
+    /// Why the turn failed, when it was for its answers.
+    failure: Option<oath_core::session::AnswerFailure>,
 }
 
 /// A task's `result_schema`, stored once per turn so every invocation can
@@ -560,6 +601,7 @@ impl TurnRunner<'_> {
             held_sign_ins: Vec::new(),
             view_route: None,
             instructions: None,
+            answers: Answers::default(),
         };
         progress.output_contract = self.output_contract(&progress.task)?;
         progress.notice = self.notices(handle, turn_id, &progress.task)?;
@@ -770,6 +812,10 @@ impl TurnRunner<'_> {
                 .first()
                 .map(|(_, id)| *id)
                 .filter(|_| outcome == LoopOutcome::Waiting),
+            answer_failure: progress
+                .answers
+                .failure
+                .filter(|_| outcome == LoopOutcome::Failed),
         })
     }
 
@@ -1363,6 +1409,7 @@ impl TurnRunner<'_> {
             held_sign_ins: Vec::new(),
             view_route: None,
             instructions: None,
+            answers: Answers::default(),
         };
         progress.output_contract = self.output_contract(&progress.task)?;
         // A resumed turn reads its folder's instruction files again: what it
@@ -1516,7 +1563,7 @@ impl TurnRunner<'_> {
         // The joins it held run now, against the children they waited for.
         let mut joins = held_joins.into_iter();
         if stop.is_none() {
-            for (operation_id, call) in joins.by_ref() {
+            for (operation_id, call, at_turn_end) in joins.by_ref() {
                 if self.cancellation.is_cancelled() {
                     progress
                         .held_joins
@@ -1532,7 +1579,7 @@ impl TurnRunner<'_> {
                         &mut budget,
                         operation_id,
                         &call,
-                        &CallOrigin::Model,
+                        CallOrigin::of_join(at_turn_end),
                     )
                     .await
                 {
@@ -1630,11 +1677,11 @@ impl TurnRunner<'_> {
                 .held
                 .extend(held.map(|call| (call.approval_id, call.operation_id)));
             // And the joins and waits not reached likewise.
-            progress
-                .held_joins
-                .extend(joins.map(|(operation_id, _)| {
+            progress.held_joins.extend(
+                joins.map(|(operation_id, _, _)| {
                     (operation_id, crate::agents::JoinTargets::default())
-                }));
+                }),
+            );
             progress
                 .held_waits
                 .extend(waits.map(|(operation_id, _)| (operation_id, Vec::new())));
@@ -1656,7 +1703,7 @@ impl TurnRunner<'_> {
             // A new wait carries the joins not reached, with the children
             // each waits for, so the next `turn.waiting` still names them and
             // the next resumption shows their results.
-            for (operation_id, call) in joins {
+            for (operation_id, call, _) in joins {
                 let targets = serde_json::from_str::<crate::agents::JoinRequest>(&call.arguments)
                     .map(|request| crate::agents::JoinTargets {
                         agents: request.agent_ids,
@@ -1819,6 +1866,11 @@ impl TurnRunner<'_> {
                     Ok(None) => {}
                     Err(error) => tracing::warn!(%error, "messages could not be read"),
                 }
+            }
+            // The host's note on an answer it could not take, after
+            // everything else gathered, so the cached prefix is kept.
+            if let Some(note) = &progress.answers.note {
+                observations.push(FragmentSource::clone(note));
             }
             let situation =
                 self.build_situation(handle, turn_id, &task, &state, observations, instruction);
@@ -2064,7 +2116,9 @@ impl TurnRunner<'_> {
                             .health()
                             .estimate_scale(route.selected_deployment_id),
                     );
-                let constraints = entry.adapter.constraints();
+                // Its window, narrowed to what it was seen to serve where a
+                // call showed it cut a prompt short.
+                let constraints = self.router.constraints_of(entry);
                 let mut compiler = Compiler::new(&route_estimator)
                     .with_ids(self.writer.ids().as_ref())
                     .with_policy(self.harness.context);
@@ -2389,6 +2443,13 @@ impl TurnRunner<'_> {
                 },
                 Some(progress.last_event),
             )?;
+            // A Chat Completions deployment that reports far fewer input tokens
+            // than were sent cut the prompt short without saying so, the policy
+            // and the task's state at its front lost. The answer is not acted
+            // on: the attempt fails as the overflow it was, the window it
+            // served kept for routing and compiling.
+            let answered =
+                self.silent_overflow(route.selected_deployment_id, estimated_input, answered);
             // A cancellation raised as the answer arrived wins over it: the
             // answer is not acted on, and its usage is still accounted for.
             if self.cancellation.is_cancelled() {
@@ -2521,7 +2582,10 @@ impl TurnRunner<'_> {
                             ));
                             continue;
                         }
-                        larger_than = larger_than.max(Some(adapter.constraints().context_limit));
+                        larger_than = larger_than.max(Some(self.router.health().context_limit(
+                            route.selected_deployment_id,
+                            adapter.constraints().context_limit,
+                        )));
                     }
 
                     // Everything else is the attempt chain's. Each attempt is a
@@ -2542,8 +2606,8 @@ impl TurnRunner<'_> {
                         )
                     });
                     *last = format!("{error} ({:?})", error.class);
-                    match chain.after(failed, error.class, error.retry_after_ms, self.retry_timing)
-                    {
+                    // A stalled stream is retried on its route once.
+                    match chain.after_error(failed, &error, self.retry_timing) {
                         oath_inference::chain::Next::Retry { wait } => {
                             if !wait.is_zero() {
                                 tokio::select! {
@@ -2581,10 +2645,13 @@ impl TurnRunner<'_> {
 
             // Interpreted before the invocation is closed, because the
             // mechanism it records is known only from the answer: it is set
-            // when a value was produced, and absent otherwise.
+            // when a value was produced, and absent otherwise. An answer cut
+            // off produced nothing, whatever it holds: it is continued before
+            // any output contract judges it.
             let interpretation = interpret(&result);
+            let cut_off = crate::action::cut_off(result.finish_reason);
             let produced = match (&interpretation, mechanism) {
-                (Ok(interpreted), Some(mechanism)) => produced(interpreted, mechanism),
+                (Ok(interpreted), Some(mechanism)) if !cut_off => produced(interpreted, mechanism),
                 _ => Produced::Nothing,
             };
             // Validated before the invocation is closed, because the mechanism
@@ -2619,6 +2686,16 @@ impl TurnRunner<'_> {
             let interpreted =
                 interpretation.map_err(|error| StopReason::Failed(error.to_string()))?;
 
+            // An answer cut off is never acted on and never the turn's answer.
+            // Its text is recorded as said and marked, its calls stay on its
+            // invocation, none of them run or made an operation, and the model
+            // is called once more with the host's note; a second in a row fails
+            // the turn. The note was this call's, and is given again only if
+            // this answer earns it.
+            if self.answer_untaken(handle, turn_id, progress, &interpreted, cut_off)? {
+                continue;
+            }
+
             // One host validation for both mechanisms, before any action in the
             // same answer runs. A value that fails it is never a deliverable,
             // the turn fails, and the invocation stays `COMPLETED`.
@@ -2631,33 +2708,13 @@ impl TurnRunner<'_> {
 
             if interpreted.has_answer() {
                 progress.assistant_message = Some(interpreted.assistant_text.clone());
-                progress.last_event = self
-                    .commit(
-                        NewEvent::builder(
-                            StreamRef::session(handle.session_id),
-                            self.clock.now(),
-                            DomainEvent::AssistantMessageCompleted(
-                                oath_core::event::AssistantMessageCompleted {
-                                    content: externalize(
-                                        self.artifacts,
-                                        &interpreted.assistant_text,
-                                        oath_core::artifact::ArtifactKind::Report,
-                                    )
-                                    .map_err(StopReason::Host)?,
-                                    // A cut-off answer is 's to read.
-                                    cut_off: false,
-                                },
-                            ),
-                        )
-                        .principal(handle.principal_id)
-                        .session(handle.session_id)
-                        .turn(turn_id)
-                        .task(progress.task.id)
-                        .agent(handle.agent_id)
-                        .caused_by(progress.last_event),
-                        Vec::new(),
-                    )?
-                    .id;
+                self.record_message(
+                    handle,
+                    turn_id,
+                    progress,
+                    &interpreted.assistant_text,
+                    false,
+                )?;
             }
 
             // A refusal is provider output, not a harness action. It ends the
@@ -2720,19 +2777,9 @@ impl TurnRunner<'_> {
                 // host joins them first, and the turn resumes with their
                 // results.
                 if let Some(running) = self.running_children(handle)? {
-                    let call = oath_inference::contract::ToolCall {
-                        call_id: crate::tools::HOST_JOIN.to_owned(),
-                        name: "agents.join".to_owned(),
-                        arguments: serde_json::to_string(&crate::agents::JoinRequest {
-                            agent_ids: running.agents,
-                            remote_task_ids: running.remote,
-                            at_turn_end: true,
-                        })
-                        .map_err(|e| StopReason::Failed(e.to_string()))?,
-                    };
                     budget.charge_tool_call().map_err(StopReason::Budget)?;
                     if self
-                        .run_tool(handle, turn_id, progress, budget, &call)
+                        .host_join(handle, turn_id, progress, budget, running)
                         .await?
                         .is_none()
                     {
@@ -2768,6 +2815,142 @@ impl TurnRunner<'_> {
                 .record_progress(acted.made_progress)
                 .map_err(StopReason::Budget)?;
         }
+    }
+
+    /// Whether the answer `interpreted` is one the loop does not take,
+    /// cut off at its output limit or empty, and calls the model again for,
+    /// its note for the next call set. A second in a row fails the turn, saying
+    /// why. A cut-off answer's text is recorded as its message, marked; its
+    /// calls are never run or made an operation. The note was the last call's,
+    /// and is given again only if this answer earns it.
+    fn answer_untaken(
+        &self,
+        handle: &SessionHandle,
+        turn_id: TurnId,
+        progress: &mut TurnProgress,
+        interpreted: &InterpretedOutput,
+        cut_off: bool,
+    ) -> Result<bool, StopReason> {
+        progress.answers.note = None;
+        if cut_off {
+            progress.answers.empty = 0;
+            progress.answers.cut_off += 1;
+            if interpreted.has_answer() {
+                self.record_message(handle, turn_id, progress, &interpreted.assistant_text, true)?;
+            }
+            if progress.answers.cut_off > MAX_ANSWER_RETRIES {
+                progress.answers.failure = Some(oath_core::session::AnswerFailure::CutOff);
+                return Err(StopReason::Failed(
+                    "the model's answers were cut off at the output limit, twice in a row; none \
+                     of their tool calls ran"
+                        .to_owned(),
+                ));
+            }
+            progress.answers.note = Some(Box::new(situation::answer_note(
+                "host.answer_cut_off",
+                CUT_OFF_OBSERVATION,
+            )));
+            return Ok(true);
+        }
+        progress.answers.cut_off = 0;
+        // An empty answer, whitespace alone included, is nudged once, and a
+        // second in a row fails the turn.
+        if interpreted.is_empty() {
+            progress.answers.empty += 1;
+            if progress.answers.empty > MAX_ANSWER_RETRIES {
+                progress.answers.failure = Some(oath_core::session::AnswerFailure::Empty);
+                return Err(StopReason::Failed(
+                    "the model gave no answer, twice in a row".to_owned(),
+                ));
+            }
+            progress.answers.note = Some(Box::new(situation::answer_note(
+                "host.answer_empty",
+                EMPTY_OBSERVATION,
+            )));
+            return Ok(true);
+        }
+        progress.answers.empty = 0;
+        Ok(false)
+    }
+
+    /// Record the model's `text` as its assistant message, `cut_off` where
+    /// the provider cut the answer off, so every client shows it so.
+    fn record_message(
+        &self,
+        handle: &SessionHandle,
+        turn_id: TurnId,
+        progress: &mut TurnProgress,
+        text: &str,
+        cut_off: bool,
+    ) -> Result<(), StopReason> {
+        progress.last_event = self
+            .commit(
+                NewEvent::builder(
+                    StreamRef::session(handle.session_id),
+                    self.clock.now(),
+                    DomainEvent::AssistantMessageCompleted(
+                        oath_core::event::AssistantMessageCompleted {
+                            content: externalize(
+                                self.artifacts,
+                                text,
+                                oath_core::artifact::ArtifactKind::Report,
+                            )
+                            .map_err(StopReason::Host)?,
+                            cut_off,
+                        },
+                    ),
+                )
+                .principal(handle.principal_id)
+                .session(handle.session_id)
+                .turn(turn_id)
+                .task(progress.task.id)
+                .agent(handle.agent_id)
+                .caused_by(progress.last_event),
+                Vec::new(),
+            )?
+            .id;
+        Ok(())
+    }
+
+    /// `result`, or, where it shows its Chat Completions deployment cut the
+    /// prompt short without saying so, the overflow that was: the window it
+    /// served noted for routing and compiling until the host restarts or
+    /// its operator declares another, and the person told what to change. Any
+    /// other provider refuses an overlong prompt, and is not judged.
+    fn silent_overflow(
+        &self,
+        deployment_id: DeploymentId,
+        estimated_input: u64,
+        answered: Result<InferenceResult, oath_inference::ProviderError>,
+    ) -> Result<InferenceResult, oath_inference::ProviderError> {
+        let result = answered?;
+        let Some(entry) = self.router.registry().get(deployment_id) else {
+            return Ok(result);
+        };
+        let Some(served) = oath_inference::health::silent_overflow(
+            entry.deployment.provider,
+            estimated_input,
+            &result.usage,
+        ) else {
+            return Ok(result);
+        };
+        let declared = entry.adapter.constraints().context_limit;
+        self.router
+            .health()
+            .served_window(deployment_id, declared, served);
+        let said = format!(
+            "deployment `{}` declares a window of {declared} tokens and served {served} of the \
+             {estimated_input} the host sent, so it cut the prompt short without saying so; set its \
+             `context_limit` in models.toml to the window its server serves, or raise the server's \
+             own context length",
+            oath_core::text::reveal(&entry.deployment.name)
+        );
+        tracing::warn!(deployment = %entry.deployment.name, declared, served, "{said}");
+        Err(
+            oath_inference::ProviderError::new(oath_inference::ErrorClass::ContextOverflow, said)
+                .with_usage(result.usage)
+                .with_reached(result.reached),
+        )
     }
 
     /// Carry out one iteration's actions.
@@ -2919,6 +3102,48 @@ impl TurnRunner<'_> {
         .await
     }
 
+    /// The host's own join of a turn's `running` children at its end,
+    /// which never returns early: marked so by the host on the call it makes
+    /// and in what it records of it, never by an identity or arguments a model
+    /// could write. `None` when it was held, as [`Self::run_tool`]'s is.
+    async fn host_join(
+        &self,
+        handle: &SessionHandle,
+        turn_id: TurnId,
+        progress: &mut TurnProgress,
+        budget: &mut TurnBudget,
+        running: crate::agents::JoinTargets,
+    ) -> Result<Option<ToolOutcome>, StopReason> {
+        let join = crate::agents::JoinRequest {
+            agent_ids: running.agents,
+            remote_task_ids: running.remote,
+            at_turn_end: false,
+        };
+        let call = oath_inference::contract::ToolCall {
+            call_id: "host".to_owned(),
+            name: "agents.join".to_owned(),
+            arguments: serde_json::to_string(&join)
+                .map_err(|e| StopReason::Failed(e.to_string()))?,
+        };
+        let record = crate::messages::RecordedJoin::host(&join);
+        let recorded =
+            serde_json::to_string(&record).map_err(|e| StopReason::Failed(e.to_string()))?;
+        let caused_by = progress.last_event;
+        let operation_id =
+            self.request_recorded(handle, turn_id, progress, &call, &recorded, caused_by)?;
+        // Marked by what the host recorded of it, as a resumption reads it.
+        self.authorize_and_run(
+            handle,
+            turn_id,
+            progress,
+            budget,
+            operation_id,
+            &call,
+            CallOrigin::of_join(record.at_turn_end),
+        )
+        .await
+    }
+
     /// Journal a call as requested, an operation in `REQUESTED`, caused by
     /// `caused_by`.
     fn request_operation(
@@ -2927,6 +3152,22 @@ impl TurnRunner<'_> {
         turn_id: TurnId,
         progress: &mut TurnProgress,
         call: &oath_inference::contract::ToolCall,
+        caused_by: EventId,
+    ) -> Result<OperationId, StopReason> {
+        self.request_recorded(handle, turn_id, progress, call, &call.arguments, caused_by)
+    }
+
+    /// As [`Self::request_operation`], recording `recorded` as the call's
+    /// arguments: what the host records of a call it makes itself, its own
+    /// join at a turn's end saying so, which a model's arguments are never
+    /// let say.
+    fn request_recorded(
+        &self,
+        handle: &SessionHandle,
+        turn_id: TurnId,
+        progress: &mut TurnProgress,
+        call: &oath_inference::contract::ToolCall,
+        recorded: &str,
         caused_by: EventId,
     ) -> Result<OperationId, StopReason> {
         let operation_id: OperationId = self.writer.ids().next();
@@ -2968,7 +3209,7 @@ impl TurnRunner<'_> {
         } else {
             let arguments = externalize(
                 self.artifacts,
-                &call.arguments,
+                recorded,
                 oath_core::artifact::ArtifactKind::Blob,
             )
             .map_err(StopReason::Host)?;
@@ -3079,7 +3320,12 @@ impl TurnRunner<'_> {
         // once it has waited (below).
         let mut joined: Option<crate::agents::JoinTargets> = None;
         let prepared = loop {
-            let mut prepared = match self.catalog.prepare(operation_id, &context, call) {
+            let mut prepared = match self.catalog.prepare_as(
+                operation_id,
+                &context,
+                call,
+                matches!(origin, CallOrigin::HostJoin),
+            ) {
                 Ok(prepared) => prepared,
                 Err(refused) => {
                     if let Some(asked) = &refused.approval_required {
@@ -4277,7 +4523,7 @@ impl TurnRunner<'_> {
     ) -> Result<Option<ToolOutcome>, StopReason> {
         let shown: Vec<oath_core::ids::AgentMessageId> = match origin {
             CallOrigin::Sdk { shown, .. } => shown.clone(),
-            CallOrigin::Model => Vec::new(),
+            CallOrigin::Model | CallOrigin::HostJoin => Vec::new(),
         };
         let mut stop = origin.stop(self);
         let watching = stop.clone();
@@ -6632,6 +6878,10 @@ enum CallOrigin {
     /// The model: its turn may wait, durably, for an answer, a child or a
     /// process.
     Model,
+    /// The host's own join of a turn's running children at the turn's end,
+    /// which never returns early: its turn waits for it as for the model's
+    /// join. The mark is the host's, on the call it makes.
+    HostJoin,
     /// An execution's code, through an SDK method, or a skill's runner: its
     /// turn never waits for it, and `stop` ends what the call started, and
     /// withdraws a question it waits on, when the execution's time runs out,
@@ -6657,9 +6907,21 @@ struct Inside {
 }
 
 impl CallOrigin {
+    /// The origin of a join whose record says `at_turn_end`: the host's
+    /// own where it does, the model's otherwise. One rule for the host's
+    /// join as it is made and as a resumption finds it held, the record
+    /// being the host's alone to write so.
+    const fn of_join(at_turn_end: bool) -> &'static Self {
+        if at_turn_end {
+            &Self::HostJoin
+        } else {
+            &Self::Model
+        }
+    }
+
     /// Whether the turn may hold the call for what it waits on.
     const fn can_wait(&self) -> bool {
-        matches!(self, Self::Model)
+        matches!(self, Self::Model | Self::HostJoin)
     }
 
     /// How the call waits inside its execution, if it can.
@@ -6677,7 +6939,7 @@ impl CallOrigin {
     /// the execution's own for code's.
     fn stop(&self, runner: &TurnRunner<'_>) -> tokio::sync::watch::Receiver<bool> {
         match self {
-            Self::Model => runner.cancellation.watch(),
+            Self::Model | Self::HostJoin => runner.cancellation.watch(),
             Self::Sdk { stop, .. } => stop.clone(),
         }
     }
@@ -7767,8 +8029,9 @@ pub(crate) struct Resumption {
     /// The calls it held, in the order it held them.
     pub(crate) held: Vec<HeldCall>,
     /// The joins it held, each with the children it waited for, which it now
-    /// runs against exactly those.
-    pub(crate) held_joins: Vec<(OperationId, oath_inference::contract::ToolCall)>,
+    /// runs against exactly those, and whether each is the host's own at the
+    /// turn's end, as the host recorded it.
+    pub(crate) held_joins: Vec<(OperationId, oath_inference::contract::ToolCall, bool)>,
     /// What became of the question it waited to have answered, when it
     /// waited for one.
     pub(crate) answer: Option<AwaitedAnswer>,

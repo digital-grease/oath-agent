@@ -41,7 +41,9 @@
 //! of a question, a message, a display or a listing written as its escape. A
 //! selected tool its server changed since the person accepted it, named with its
 //! integration and the commands that show and accept it. `:accept <path>` names
-//! one held-back instruction file, accepted at the digest the snapshot showed.
+//! one held-back instruction file, accepted at the digest the snapshot showed. A
+//! message the provider cut off at its output limit is shown as said, followed
+//! by [`render::CUT_OFF_MARK`].
 
 #![forbid(unsafe_code)]
 

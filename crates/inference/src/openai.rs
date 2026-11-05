@@ -125,6 +125,7 @@ pub struct OpenaiAdapter {
     access: Access,
     transport: Arc<dyn HttpTransport>,
     inflight: Arc<Mutex<HashMap<InvocationId, tokio::sync::oneshot::Sender<()>>>>,
+    bounds: crate::sse::StreamBounds,
 }
 
 impl std::fmt::Debug for OpenaiAdapter {
@@ -149,6 +150,7 @@ impl OpenaiAdapter {
             access: Access::Key(resolver),
             transport,
             inflight: Arc::new(Mutex::new(HashMap::new())),
+            bounds: crate::sse::StreamBounds::default(),
         }
     }
 
@@ -166,6 +168,7 @@ impl OpenaiAdapter {
             access: Access::Plan(plan),
             transport,
             inflight: Arc::new(Mutex::new(HashMap::new())),
+            bounds: crate::sse::StreamBounds::default(),
         }
     }
 
@@ -173,6 +176,15 @@ impl OpenaiAdapter {
     #[must_use]
     pub const fn on_a_plan(&self) -> bool {
         matches!(self.access, Access::Plan(_))
+    }
+
+    /// The same adapter, its streams held to `bounds` rather than
+    /// [`crate::sse::StreamBounds::default`]: a deployment's
+    /// `first_event_seconds` and `stall_seconds`.
+    #[must_use]
+    pub const fn with_stream_bounds(mut self, bounds: crate::sse::StreamBounds) -> Self {
+        self.bounds = bounds;
+        self
     }
 
     /// The deployment it serves.
@@ -588,6 +600,9 @@ fn normalize_answer(
 
     let mut texts: Vec<String> = Vec::new();
     let mut calls: Vec<ToolCall> = Vec::new();
+    // Which calls carried no arguments at all, in `calls`' order.
+    let mut absent: Vec<bool> = Vec::new();
+    let mut unfinished = false;
     let mut refusals: Vec<String> = Vec::new();
     for item in body["output"]
         .as_array()
@@ -618,6 +633,14 @@ fn normalize_answer(
                 }
             }
             "function_call" => {
+                // A call the provider has not marked completed may have been
+                // cut anywhere.
+                if item["status"]
+                    .as_str()
+                    .is_some_and(|status| status != "completed")
+                {
+                    unfinished = true;
+                }
                 let rendered = item["name"].as_str().unwrap_or_default();
                 // A plan's tools are offered in one namespace; a call in any
                 // other was not offered.
@@ -642,9 +665,12 @@ fn normalize_answer(
                 calls.push(ToolCall {
                     call_id: item["call_id"].as_str().unwrap_or_default().to_owned(),
                     name: name.clone(),
-                    // The provider sends a call's arguments as a JSON string.
-                    arguments: item["arguments"].as_str().unwrap_or("{}").to_owned(),
+                    // The provider sends a call's arguments as a JSON string;
+                    // empty ones are given `{}` below, once the finish says
+                    // the call was finished, and absent ones never are.
+                    arguments: item["arguments"].as_str().unwrap_or_default().to_owned(),
                 });
+                absent.push(item["arguments"].is_null());
             }
             // Private reasoning is not persisted; it never becomes an output
             // item.
@@ -660,12 +686,21 @@ fn normalize_answer(
 
     let finish_reason = match body["incomplete_details"]["reason"].as_str() {
         None if !refusals.is_empty() => FinishReason::Refusal,
+        // A call the provider has not finished is never taken for one it has.
+        None if unfinished => FinishReason::Unknown,
         None if !calls.is_empty() => FinishReason::ToolCall,
         None => FinishReason::Stop,
         Some("max_output_tokens") => FinishReason::Length,
         Some("content_filter") => FinishReason::ContentFilter,
         Some(_) => FinishReason::Unknown,
     };
+    if matches!(finish_reason, FinishReason::Stop | FinishReason::ToolCall) {
+        for (call, absent) in calls.iter_mut().zip(&absent) {
+            if !absent && call.arguments.trim().is_empty() {
+                "{}".clone_into(&mut call.arguments);
+            }
+        }
+    }
 
     let mut items: Vec<InferenceOutputItem> = Vec::new();
     let text = texts.join("");
@@ -802,7 +837,7 @@ impl crate::sse::Assembler for ResponsesStream {
                     out.events.push(StreamEvent::ToolCallCompleted(ToolCall {
                         call_id: item["call_id"].as_str().unwrap_or_default().to_owned(),
                         name: name.clone(),
-                        arguments: item["arguments"].as_str().unwrap_or("{}").to_owned(),
+                        arguments: item["arguments"].as_str().unwrap_or_default().to_owned(),
                     }));
                 }
             }
@@ -1057,6 +1092,7 @@ impl ProviderAdapter for OpenaiAdapter {
                 plan,
             },
             self.deployment.timeout,
+            self.bounds,
             stopped,
             Box::new(move || {
                 inflight

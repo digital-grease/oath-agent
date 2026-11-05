@@ -2128,6 +2128,7 @@ impl InProcessSessionRuntime {
                 status: TurnStatus::Failed,
                 assistant_message: None,
                 failure: None,
+                answer_failure: None,
                 model_calls: 0,
                 tool_calls: 0,
                 task_status: TaskStatus::Failed,
@@ -2328,6 +2329,7 @@ impl InProcessSessionRuntime {
                 status: TurnStatus::Cancelled,
                 assistant_message: None,
                 failure: None,
+                answer_failure: None,
                 model_calls: 0,
                 tool_calls: 0,
                 task_status: TaskStatus::Cancelled,
@@ -2411,6 +2413,7 @@ impl InProcessSessionRuntime {
                 status,
                 assistant_message: None,
                 failure: None,
+                answer_failure: None,
                 model_calls: 0,
                 tool_calls: 0,
                 task_status,
@@ -5230,6 +5233,7 @@ impl InProcessSessionRuntime {
             status: TurnStatus::Cancelled,
             assistant_message: None,
             failure: None,
+            answer_failure: None,
             model_calls,
             tool_calls: requested.len() as u64,
             task_status,
@@ -5503,19 +5507,17 @@ impl InProcessSessionRuntime {
                         held_joins.push((
                             requested.operation_id,
                             oath_inference::contract::ToolCall {
-                                call_id: if at_turn_end {
-                                    crate::tools::HOST_JOIN.to_owned()
-                                } else {
-                                    requested.operation_id.to_string()
-                                },
+                                call_id: requested.operation_id.to_string(),
                                 name: requested.tool_name.clone(),
                                 arguments: serde_json::to_string(&crate::agents::JoinRequest {
                                     agent_ids: waited_for.agents.clone(),
                                     remote_task_ids: waited_for.remote.clone(),
-                                    at_turn_end,
+                                    at_turn_end: false,
                                 })
                                 .map_err(|e| RuntimeError::Refused(e.to_string()))?,
                             },
+                            // The host's own, as it recorded the join it made.
+                            at_turn_end,
                         ));
                         continue;
                     }
@@ -6216,6 +6218,7 @@ fn paused_outcome(turn: &oath_core::session::Turn, task_status: TaskStatus) -> T
         status: TurnStatus::Waiting,
         assistant_message: None,
         failure: None,
+        answer_failure: None,
         model_calls: 0,
         tool_calls: 0,
         task_status,

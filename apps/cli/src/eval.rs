@@ -2135,10 +2135,14 @@ fn print_run(record: &EvalRunRecord) {
         );
     }
     println!(
-        "outcome {}",
+        "outcome {}{}",
         record
             .turn_outcome
-            .map_or_else(|| "none".to_owned(), |o| format!("{o:?}"))
+            .map_or_else(|| "none".to_owned(), |o| format!("{o:?}")),
+        // A failure of the model's answers, counted apart.
+        record
+            .answer_failure
+            .map_or_else(String::new, |failure| format!(" ({failure:?})"))
     );
     for (i, result) in record.oracle_results.iter().enumerate() {
         println!(

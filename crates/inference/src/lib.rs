@@ -102,6 +102,23 @@
 //! store or compacted is stripped again. What the host recorded is not changed, and
 //! the scripted model is given the compiled context, the host's records, as before.
 //!
+//! # The model's answers
+//!
+//! Every live adapter reads its provider's finish before its calls, reporting `LENGTH`
+//! wherever the provider stopped at its output limit, and gives no call `{}` but a
+//! finished one's empty arguments, so a call cut off keeps the arguments it came with;
+//! [`compatible`] files a streamed call's deltas by `index`, then its id, then the
+//! latest call, sets a name once, reads a frame with no `choices` for its error, and
+//! reports a stream that reached `[DONE]` with no finish `UNKNOWN`. [`sse`] holds a
+//! stream to two bounds beside its deadline, [`sse::StreamBounds`], its first event
+//! and the gap between its answer's events, a comment or a `ping` not counting; past
+//! either the call fails `TIMEOUT` marked [`error::StreamBound`], which [`chain`]
+//! retries on its route once. [`health::silent_overflow`] judges a Chat Completions
+//! server's reported input against the host's estimate, and
+//! [`health::Health::context_limit`] keeps the window one was seen to serve, which
+//! [`routing::Router::constraints_of`] routes and compiles for; [`probe::window`] is
+//! the window probe `oath model probe` runs for one.
+//!
 //! # Where a sign-in reaches
 //!
 //! [`oauth`] checks a callback's `iss` against the issuer asked before its code is

@@ -178,7 +178,7 @@ pub fn prepare_workspace(
             };
             let record = exports.open_run(&store, &access, &id)?;
             let mut text = format!(
-                "run {}\ncase {}@{}\nvariant {}, its policy version {}\noutcome {}\n",
+                "run {}\ncase {}@{}\nvariant {}, its policy version {}\noutcome {}{}\n",
                 entry.run_id,
                 record.case_id,
                 record.case_version,
@@ -186,7 +186,11 @@ pub fn prepare_workspace(
                 record.variant.policy_in_effect().version,
                 record
                     .turn_outcome
-                    .map_or_else(|| "unknown".to_owned(), |o| word(&o))
+                    .map_or_else(|| "unknown".to_owned(), |o| word(&o)),
+                // The model's answers' own failure, apart.
+                record
+                    .answer_failure
+                    .map_or_else(String::new, |failure| format!(" ({})", word(&failure)))
             );
             for result in &record.oracle_results {
                 text.push_str(&format!(

@@ -1236,6 +1236,13 @@ pub struct EvalRunRecord {
     pub timing: Timing,
     /// How the turn ended, if it did.
     pub turn_outcome: Option<LoopOutcome>,
+    /// For a turn that ended `FAILED` because its model gave no answer the
+    /// loop could take, which: answers cut off at their output limit, or
+    /// empty, each counted as a failure of its own and never a completed
+    /// turn. Absent otherwise, and from a record written before it was told,
+    /// which therefore reads and digests as it did.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answer_failure: Option<oath_core::session::AnswerFailure>,
     /// Every oracle's result.
     pub oracle_results: Vec<OracleResult>,
     /// The case's critical context, resolved to alignment keys.

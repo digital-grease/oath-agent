@@ -888,9 +888,21 @@ fn a_child_lent_to_a_join_from_code_parks_again_once_the_join_has_what_it_waits_
 // wake paused against the root's running slots, so no more run at once than the
 // root may run. A defect it would catch: the join's loop counting its slots
 // from none, starting three more beside the two paused, five at once.
+//
+// Run on a thread of the stack a host gives every thread that polls a turn
+// (`HOST_THREAD_STACK_BYTES`), as a host runs it: the test harness's 2 MiB
+// thread no longer holds this, the suite's deepest path, in a debug build
+// (its "As built"), and the test below holds the path to half the host's stack,
+// the bound a host keeps.
 #[test]
 fn a_join_from_code_in_a_woken_turn_counts_the_paused_children_against_its_slots() {
-    join_counting_the_paused_children();
+    std::thread::Builder::new()
+        .name("a-hosts-thread".to_owned())
+        .stack_size(oath_runtime::HOST_THREAD_STACK_BYTES)
+        .spawn(join_counting_the_paused_children)
+        .unwrap()
+        .join()
+        .expect("the join counted its paused children");
 }
 
 // 's "As built": the deepest path the suite has, the join above, runs within

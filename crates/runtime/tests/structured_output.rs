@@ -402,6 +402,90 @@ fn an_answer_with_nothing_to_parse_is_not_parseable() {
     );
 }
 
+/// An answer cut off at its output limit holding `items`.
+fn cut_off(items: serde_json::Value) -> serde_json::Value {
+    serde_json::json!({ "kind": "RESPOND", "finish_reason": "LENGTH", "items": items })
+}
+
+// A structured answer cut off is continued before the output contract judges
+// it, a value and a fallback route's text alike, so a value that then arrives
+// whole is the deliverable; nothing of the cut-off answer is judged, rejected
+// or recorded as produced.
+#[test]
+fn a_structured_answer_cut_off_is_continued_before_its_contract_is_judged() {
+    for (native, first) in [
+        // A value cut off is not the deliverable even where it would pass.
+        (
+            true,
+            cut_off(serde_json::json!([{ "kind": "STRUCTURED_OUTPUT", "value": { "count": 7 } }])),
+        ),
+        (
+            false,
+            cut_off(serde_json::json!([{ "kind": "ASSISTANT_TEXT", "text": "{\"count\": 3" }])),
+        ),
+    ] {
+        let second = if native {
+            structured(serde_json::json!({ "count": 3 }))
+        } else {
+            text("{\"count\": 3}")
+        };
+        let h = Harness::new(&[first, second], native);
+        if !native {
+            h.permit_fallback(PolicyLayer::User, true);
+        }
+        let session = h.open();
+        let outcome = h.run(session);
+        assert_eq!(
+            outcome.outcome,
+            LoopOutcome::TurnComplete,
+            "{native}: {:?}",
+            outcome.failure
+        );
+        assert!(
+            h.rejection().is_none(),
+            "{native}: the cut-off answer was never judged"
+        );
+        let delivered = h
+            .deliverable()
+            .expect("the continuation's value is delivered");
+        assert_eq!(
+            h.json_artifact(delivered.deliverable_ref),
+            serde_json::json!({ "count": 3 }),
+            "{native}: the continuation's value, not the cut-off one"
+        );
+        let invocations = h.invocations();
+        assert_eq!(invocations.len(), 2);
+        assert_eq!(invocations[0].structured_output_mechanism, None, "{native}");
+    }
+}
+
+// Only a second structured answer cut off fails the turn, saying so, and never
+// as a `MISSING` value.
+#[test]
+fn two_structured_answers_cut_off_fail_for_being_cut_off_and_never_as_missing() {
+    let h = Harness::new(
+        &[
+            cut_off(serde_json::json!([{ "kind": "STRUCTURED_OUTPUT", "value": { "count": 3 } }])),
+            cut_off(serde_json::json!([{ "kind": "STRUCTURED_OUTPUT", "value": { "count": 3 } }])),
+        ],
+        true,
+    );
+    let session = h.open();
+    let outcome = h.run(session);
+    assert_eq!(outcome.outcome, LoopOutcome::Failed);
+    assert!(
+        outcome
+            .failure
+            .as_deref()
+            .unwrap_or_default()
+            .contains("cut off"),
+        "{:?}",
+        outcome.failure
+    );
+    assert!(h.rejection().is_none(), "not a missing value");
+    assert!(h.deliverable().is_none());
+}
+
 #[test]
 fn a_schema_bearing_turn_that_finishes_without_a_value_fails_as_missing() {
     // Decided 2026-09-30.

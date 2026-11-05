@@ -68,7 +68,10 @@
 //! `oath instructions show`, an instruction file as the host read it, its hidden
 //! characters named and its difference from the version last accepted, and `oath
 //! instructions accept` of one file at the digest shown, both required; `oath
-//! extension login` saying what a sign-in as another account withdrew.
+//! extension login` saying what a sign-in as another account withdrew. `oath
+//! session show` marks a session's last answer where the provider cut it off at
+//! its output limit, and `oath model probe` prints the window a Chat Completions
+//! deployment serves beside the one it declares.
 //!
 //! `__egress-forwarder` is the hidden subcommand an egress forwarder runs as
 //! inside a sandbox (one installed executable).
@@ -3242,6 +3245,22 @@ fn run(cli: &Cli) -> Result<(), CliError> {
                     print_agent_result(&summary);
                 }
             }
+            // Its last answer, marked where the provider cut it off at its
+            // output limit.
+            let last_answer = events
+                .read(&EventQuery::for_session(*session))
+                .map_err(CliError::Store)?
+                .into_iter()
+                .rev()
+                .find_map(|event| match event.payload {
+                    oath_core::event::DomainEvent::AssistantMessageCompleted(message) => {
+                        Some(message.cut_off)
+                    }
+                    _ => None,
+                });
+            if last_answer == Some(true) {
+                println!("answer    {}", oath_tui::render::CUT_OFF_MARK);
+            }
             Ok(())
         }
 
@@ -4273,6 +4292,26 @@ fn print_probe(probed: &oath_runtime::probe::Probed) {
     }
     for capability in &probed.withdrawn {
         println!("withdrawn  {capability} verified");
+    }
+    // A Chat Completions server's window, served beside declared.
+    if let Some(window) = &probed.window {
+        match (window.served(), window.reported) {
+            (Some(served), _) => println!(
+                "window     FAIL declares {} tokens and serves {served}: the word at the \
+                 prompt's front did not come back. Set its context_limit in models.toml to \
+                 {served}, or raise its server's own context length",
+                window.declared
+            ),
+            (None, _) if window.sentinel_returned => println!(
+                "window     pass declares {} tokens and held a prompt of about {} whole",
+                window.declared, window.sent
+            ),
+            (None, _) => println!(
+                "window     FAIL declares {} tokens; the word at the prompt's front did not \
+                 come back, and the server reports no usage to say what it serves",
+                window.declared
+            ),
+        }
     }
 }
 

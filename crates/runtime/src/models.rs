@@ -564,11 +564,23 @@ fn plan_shorthand(source: &ModelSource, role: Role) -> RuntimeResult<Planned> {
                 reasoning: Some(constraints.supported_reasoning.clone()),
             },
             timeout: None,
+            first_event: None,
+            stall: None,
             digest: String::new(),
         },
         from_file: false,
         adapter,
     })
+}
+
+/// A deployment's stream bounds: what it declares, the adapters' defaults
+/// otherwise.
+fn stream_bounds(declared: &DeploymentDeclaration) -> oath_inference::sse::StreamBounds {
+    let default = oath_inference::sse::StreamBounds::default();
+    oath_inference::sse::StreamBounds {
+        first_event: declared.first_event.unwrap_or(default.first_event),
+        stall: declared.stall.unwrap_or(default.stall),
+    }
 }
 
 /// The scripted model a script describes, with the window and the schema
@@ -1110,26 +1122,29 @@ fn adapter(
         AdapterPlan::Configured => match deployment.provider {
             ProviderKind::Anthropic => {
                 let binding = binding.expect("a live deployment of Anthropic names its binding");
-                Ok(Arc::new(AnthropicAdapter::new(
-                    AnthropicDeployment {
-                        model: deployment.provider_model.clone(),
-                        endpoint: deployment.endpoint.clone(),
-                        constraints,
-                        binding: CredentialBinding {
-                            id: binding.id,
-                            name: binding.name,
-                            kind: CredentialKind::ApiKey,
-                            provider: ProviderKind::Anthropic.config_name().to_owned(),
-                            sources: binding.storage_ref,
+                Ok(Arc::new(
+                    AnthropicAdapter::new(
+                        AnthropicDeployment {
+                            model: deployment.provider_model.clone(),
+                            endpoint: deployment.endpoint.clone(),
+                            constraints,
+                            binding: CredentialBinding {
+                                id: binding.id,
+                                name: binding.name,
+                                kind: CredentialKind::ApiKey,
+                                provider: ProviderKind::Anthropic.config_name().to_owned(),
+                                sources: binding.storage_ref,
+                            },
+                            timeout: planned
+                                .deployment
+                                .timeout
+                                .unwrap_or(oath_inference::anthropic::DEFAULT_TIMEOUT),
                         },
-                        timeout: planned
-                            .deployment
-                            .timeout
-                            .unwrap_or(oath_inference::anthropic::DEFAULT_TIMEOUT),
-                    },
-                    Arc::clone(resolver),
-                    https()?,
-                )))
+                        Arc::clone(resolver),
+                        https()?,
+                    )
+                    .with_stream_bounds(stream_bounds(&planned.deployment)),
+                ))
             }
             ProviderKind::Openai => {
                 let binding = binding.expect("a live deployment of OpenAI names its binding");
@@ -1159,7 +1174,38 @@ fn adapter(
                         .clock
                         .clone()
                         .unwrap_or_else(|| Arc::new(oath_core::time::SystemClock));
-                    return Ok(Arc::new(OpenaiAdapter::on_plan(
+                    return Ok(Arc::new(
+                        OpenaiAdapter::on_plan(
+                            OpenaiDeployment {
+                                model: deployment.provider_model.clone(),
+                                endpoint: deployment.endpoint.clone(),
+                                constraints,
+                                binding: CredentialBinding {
+                                    id: binding.id,
+                                    name: binding.name,
+                                    kind: CredentialKind::Subscription,
+                                    provider: ProviderKind::Openai.config_name().to_owned(),
+                                    sources: binding.storage_ref.clone(),
+                                },
+                                timeout: planned
+                                    .deployment
+                                    .timeout
+                                    .unwrap_or(oath_inference::openai::DEFAULT_TIMEOUT),
+                            },
+                            Arc::new(crate::accounts::PlanAccount::new(
+                                store,
+                                account.clone(),
+                                plan.issuer.clone(),
+                                issuer_transport,
+                                clock,
+                            )),
+                            https()?,
+                        )
+                        .with_stream_bounds(stream_bounds(&planned.deployment)),
+                    ));
+                }
+                Ok(Arc::new(
+                    OpenaiAdapter::new(
                         OpenaiDeployment {
                             model: deployment.provider_model.clone(),
                             endpoint: deployment.endpoint.clone(),
@@ -1167,74 +1213,52 @@ fn adapter(
                             binding: CredentialBinding {
                                 id: binding.id,
                                 name: binding.name,
-                                kind: CredentialKind::Subscription,
+                                kind: CredentialKind::ApiKey,
                                 provider: ProviderKind::Openai.config_name().to_owned(),
-                                sources: binding.storage_ref.clone(),
+                                sources: binding.storage_ref,
                             },
                             timeout: planned
                                 .deployment
                                 .timeout
                                 .unwrap_or(oath_inference::openai::DEFAULT_TIMEOUT),
                         },
-                        Arc::new(crate::accounts::PlanAccount::new(
-                            store,
-                            account.clone(),
-                            plan.issuer.clone(),
-                            issuer_transport,
-                            clock,
-                        )),
+                        Arc::clone(resolver),
                         https()?,
-                    )));
-                }
-                Ok(Arc::new(OpenaiAdapter::new(
-                    OpenaiDeployment {
+                    )
+                    .with_stream_bounds(stream_bounds(&planned.deployment)),
+                ))
+            }
+            ProviderKind::OpenaiCompatible => Ok(Arc::new(
+                CompatibleAdapter::new(
+                    CompatibleDeployment {
                         model: deployment.provider_model.clone(),
                         endpoint: deployment.endpoint.clone(),
                         constraints,
-                        binding: CredentialBinding {
+                        // A server that asks for none names none.
+                        binding: binding.map(|binding| CredentialBinding {
                             id: binding.id,
                             name: binding.name,
                             kind: CredentialKind::ApiKey,
-                            provider: ProviderKind::Openai.config_name().to_owned(),
+                            provider: ProviderKind::OpenaiCompatible.config_name().to_owned(),
                             sources: binding.storage_ref,
-                        },
+                        }),
                         timeout: planned
                             .deployment
                             .timeout
-                            .unwrap_or(oath_inference::openai::DEFAULT_TIMEOUT),
+                            .unwrap_or(oath_inference::compatible::DEFAULT_TIMEOUT),
+                        // Confined to this host's network where its operator
+                        // said so, and then only may it use plain HTTP.
+                        reach: if planned.deployment.local_network {
+                            oath_inference::http::Reach::ThisNetwork { plain_http: true }
+                        } else {
+                            oath_inference::http::Reach::Anywhere
+                        },
                     },
                     Arc::clone(resolver),
                     https()?,
-                )))
-            }
-            ProviderKind::OpenaiCompatible => Ok(Arc::new(CompatibleAdapter::new(
-                CompatibleDeployment {
-                    model: deployment.provider_model.clone(),
-                    endpoint: deployment.endpoint.clone(),
-                    constraints,
-                    // A server that asks for none names none.
-                    binding: binding.map(|binding| CredentialBinding {
-                        id: binding.id,
-                        name: binding.name,
-                        kind: CredentialKind::ApiKey,
-                        provider: ProviderKind::OpenaiCompatible.config_name().to_owned(),
-                        sources: binding.storage_ref,
-                    }),
-                    timeout: planned
-                        .deployment
-                        .timeout
-                        .unwrap_or(oath_inference::compatible::DEFAULT_TIMEOUT),
-                    // Confined to this host's network where its operator said
-                    // so, and then only may it use plain HTTP.
-                    reach: if planned.deployment.local_network {
-                        oath_inference::http::Reach::ThisNetwork { plain_http: true }
-                    } else {
-                        oath_inference::http::Reach::Anywhere
-                    },
-                },
-                Arc::clone(resolver),
-                https()?,
-            ))),
+                )
+                .with_stream_bounds(stream_bounds(&planned.deployment)),
+            )),
             other => Err(RuntimeError::Configuration(format!(
                 "deployment `{}` is of {}, which this build has no adapter for yet",
                 deployment.name,

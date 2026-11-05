@@ -725,12 +725,8 @@ impl ModelCurator {
             // Its class alone: what the curator says of a failure becomes a
             // curation's reason, which never quotes a provider's words.
             *last_error = format!("{:?}", error.class);
-            match chain.after(
-                failed_route,
-                error.class,
-                error.retry_after_ms,
-                self.retry_timing,
-            ) {
+            // A stalled stream is retried on its route once.
+            match chain.after_error(failed_route, &error, self.retry_timing) {
                 Next::Retry { wait } => {
                     // Dropping the call, as a cancelled pass does, ends the
                     // wait with it.

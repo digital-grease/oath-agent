@@ -186,6 +186,23 @@ pub struct ProviderError {
     /// failed, as [`crate::contract::InferenceResult::reached`]: a provider
     /// that answered with an error was still reached there.
     pub reached: Option<oath_core::inference::PolicyTag>,
+    /// For a [`ErrorClass::Timeout`], the bound a streamed answer passed
+    /// when the provider went quiet, rather than its whole deadline: what the
+    /// attempt chain retries once rather than twice. How long it waited is in
+    /// [`Self::message`]; the bound alone is kept here, a byte, since this
+    /// error is carried by value through the deepest futures a turn polls.
+    pub stalled: Option<StreamBound>,
+}
+
+/// Which of a stream's two bounds it passed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum StreamBound {
+    /// Nothing at all arrived after the response's head.
+    FirstEvent,
+    /// Nothing that carries the answer arrived since the last that did:
+    /// comments and `ping` events do not count.
+    Stall,
 }
 
 impl ProviderError {
@@ -200,7 +217,15 @@ impl ProviderError {
             usage: None,
             reported_input_tokens: None,
             reached: None,
+            stalled: None,
         }
+    }
+
+    /// Mark this timeout as a stream's stall past `bound`.
+    #[must_use]
+    pub const fn with_stall(mut self, bound: StreamBound) -> Self {
+        self.stalled = Some(bound);
+        self
     }
 
     /// Attach the usage the provider reported for the refused answer.

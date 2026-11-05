@@ -61,6 +61,7 @@ mod memory_acceptance;
 mod context_compiler_acceptance;
 mod child_agents_acceptance;
 mod write_isolation_acceptance;
+mod model_answers;
 mod outside_text;
 mod plan_deployments;
 mod plugin_host;

@@ -306,6 +306,60 @@ fn a_case_budget_binds_every_turn() {
     assert_eq!(verdict_of(&r, 0), Verdict::Pass);
 }
 
+// A turn whose model's answers were cut off twice in a row, and one whose
+// answers were empty twice, are each counted as a failure of its own, never a
+// completed turn; a turn that failed otherwise, or completed, names none.
+#[test]
+fn answers_cut_off_or_empty_are_each_counted_as_their_own_failure() {
+    use oath_core::session::AnswerFailure;
+    let dir = tempfile::tempdir().unwrap();
+    let lab = open_lab(dir.path());
+    let respond = |finish: &str, text: &str| {
+        serde_json::json!({ "kind": "RESPOND", "finish_reason": finish,
+                            "items": [ { "kind": "ASSISTANT_TEXT", "text": text } ] })
+    };
+    for (name, turns, expected) in [
+        (
+            "cut-off",
+            vec![respond("LENGTH", "half"), respond("LENGTH", "half again")],
+            Some(AnswerFailure::CutOff),
+        ),
+        (
+            "empty",
+            vec![respond("STOP", " "), respond("STOP", "")],
+            Some(AnswerFailure::Empty),
+        ),
+        (
+            "continued",
+            vec![respond("LENGTH", "half"), respond("STOP", "the whole")],
+            None,
+        ),
+    ] {
+        let mut c = case(
+            name,
+            &[],
+            vec![Oracle::TurnOutcome {
+                outcome: LoopOutcome::TurnComplete,
+            }],
+        );
+        c.model = ModelFixture::Scripted {
+            script: serde_json::json!({ "turns": turns }).to_string(),
+        };
+        let r = run(&lab, &c, name);
+        assert_eq!(r.answer_failure, expected, "{name}");
+        if expected.is_some() {
+            assert_eq!(r.turn_outcome, Some(LoopOutcome::Failed), "{name}");
+            assert_eq!(
+                verdict_of(&r, 0),
+                Verdict::Fail,
+                "{name}: never a completed turn"
+            );
+        } else {
+            assert_eq!(r.turn_outcome, Some(LoopOutcome::TurnComplete), "{name}");
+        }
+    }
+}
+
 // --------------------------------------------------------------------------------
 // Oracles that read what the model said
 // --------------------------------------------------------------------------------

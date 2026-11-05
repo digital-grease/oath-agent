@@ -263,6 +263,19 @@
 //! evidence of and takes its evidence from the rest, removes the artifacts nothing else references, and leaves a
 //! tombstone; its artifacts' content and evaluation copies go once the commit is made, or at the next start.
 //!
+//! # The model's answers
+//!
+//! [`turn`] never acts on an answer its provider cut off, finishing `LENGTH` or `UNKNOWN` ([`action::cut_off`]): its
+//! text is its message, marked `cut_off`, its calls never run or made an operation, and the model is called once more
+//! with the host's note at the end of the compiled input, a second in a row failing the turn; an empty answer
+//! ([`action::InterpretedOutput::is_empty`]) is nudged once, and a second fails it; [`TurnOutcome::answer_failure`]
+//! says which, for evaluation. A call whose arguments are not one complete JSON object
+//! ([`action::arguments_complete`]) is refused at its preparation, never dispatched. The host's own join of a turn's
+//! running children is marked by the host on the call it makes and in its record, never by an identity or arguments a
+//! model writes. A Chat Completions answer reporting far fewer input tokens than the host sent is the overflow it
+//! was, its answer never acted on and the window it served routed and compiled for; a stalled stream is retried on
+//! its route once; and [`probe`] runs the window probe for a Chat Completions deployment.
+//!
 //! # What is deliberately absent
 //!
 //! * **Orchestration past depth one.** Children run while their parent

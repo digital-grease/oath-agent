@@ -1800,9 +1800,10 @@ pub struct JoinRequest {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub remote_task_ids: Vec<oath_core::ids::RemoteTaskId>,
     /// Whether this is the host's own join at a turn's end, which never
-    /// returns early. Only the host sets it; a model's join that does is
-    /// refused.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    /// returns early. Only the host sets it, on the call it makes; it is never
+    /// read from arguments, which a provider and a model write, and a model's
+    /// join that names it is refused as naming a field the call does not take.
+    #[serde(skip)]
     pub at_turn_end: bool,
 }
 

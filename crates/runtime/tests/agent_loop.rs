@@ -2304,3 +2304,324 @@ fn a_call_whose_input_passes_the_turns_ceiling_is_never_started() {
         .count();
     assert_eq!(started, 0, "the refused call was never started");
 }
+
+// --------------------------------------------------------------------------------
+// Answers the loop cannot take
+// --------------------------------------------------------------------------------
+
+/// A scripted answer of `items` the provider stopped for `finish`.
+fn finished(finish: &str, items: serde_json::Value) -> serde_json::Value {
+    serde_json::json!({ "kind": "RESPOND", "finish_reason": finish, "items": items })
+}
+
+/// An answer cut off at its output limit holding `items`.
+fn cut_off(items: serde_json::Value) -> serde_json::Value {
+    finished("LENGTH", items)
+}
+
+/// Each assistant message of `session`, as whether it was marked cut off.
+fn messages_cut_off(harness: &Harness, session: SessionId) -> Vec<bool> {
+    harness
+        .all_events()
+        .into_iter()
+        .filter(|envelope| envelope.session_id == Some(session))
+        .filter_map(|envelope| match envelope.payload {
+            DomainEvent::AssistantMessageCompleted(message) => Some(message.cut_off),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The source of each fragment each of `turn`'s compilations selected, by
+/// compilation.
+fn compiled_sources(harness: &Harness, turn: oath_core::ids::TurnId) -> Vec<Vec<String>> {
+    oath_store::repository::inference::list_manifests_for_turn(&harness.db.reader().unwrap(), turn)
+        .unwrap()
+        .into_iter()
+        .map(|manifest| {
+            manifest
+                .selected_fragments
+                .into_iter()
+                .map(|fragment| fragment.source_ref)
+                .collect()
+        })
+        .collect()
+}
+
+/// The names of the tools `session`'s model asked for that were journaled.
+fn requested_tools(harness: &Harness, session: SessionId) -> Vec<String> {
+    harness
+        .all_events()
+        .into_iter()
+        .filter(|envelope| envelope.session_id == Some(session))
+        .filter_map(|envelope| match envelope.payload {
+            DomainEvent::ToolCallRequested(requested) => Some(requested.tool_name),
+            _ => None,
+        })
+        .collect()
+}
+
+// An answer cut off at the output limit is continued once, the host's note in
+// the next call's context and nowhere before; its text is kept as its message,
+// marked, and is never the turn's answer; the continuation's is, unmarked.
+#[test]
+fn a_cut_off_text_is_continued_once_and_completed_its_first_message_marked() {
+    let h = Harness::with(&script(&[
+        cut_off(serde_json::json!([{ "kind": "ASSISTANT_TEXT", "text": "the first half" }])),
+        text("the whole answer"),
+    ]));
+    let session = open(&h, "answer at length");
+    let outcome = run(&h, session, "go");
+    assert_eq!(outcome.outcome, LoopOutcome::TurnComplete);
+    assert_eq!(
+        outcome.assistant_message.as_deref(),
+        Some("the whole answer")
+    );
+    assert_eq!(outcome.answer_failure, None);
+    assert_eq!(outcome.model_calls, 2);
+    assert_eq!(messages_cut_off(&h, session), [true, false]);
+    let compiled = compiled_sources(&h, outcome.turn_id);
+    assert_eq!(compiled.len(), 2);
+    assert!(!compiled[0].iter().any(|s| s == "host.answer_cut_off"));
+    assert_eq!(
+        compiled[1]
+            .iter()
+            .filter(|s| *s == "host.answer_cut_off")
+            .count(),
+        1,
+        "{:?}",
+        compiled[1]
+    );
+}
+
+// A cut-off answer's calls are never dispatched or made an operation, however
+// whole their arguments look; the continuation's are.
+#[test]
+fn a_cut_off_call_is_never_made_an_operation() {
+    let h = Harness::with(&script(&[
+        cut_off(serde_json::json!([{
+            "kind": "TOOL_CALL", "call_id": "1", "name": "patch",
+            "arguments": serde_json::json!({ "path": "src/lib.rs", "edits": [] }).to_string()
+        }])),
+        tool(
+            "2",
+            "inspect.file",
+            serde_json::json!({ "path": "src/lib.rs" }),
+        ),
+        text("read it"),
+    ]));
+    let session = open(&h, "fix it");
+    let outcome = run(&h, session, "go");
+    assert_eq!(outcome.outcome, LoopOutcome::TurnComplete);
+    assert_eq!(requested_tools(&h, session), ["inspect.file"]);
+    assert_eq!(
+        messages_cut_off(&h, session),
+        [false],
+        "the cut-off answer said nothing; the last did"
+    );
+    let compiled = compiled_sources(&h, outcome.turn_id);
+    assert_eq!(compiled.len(), 3);
+    assert!(compiled[1].iter().any(|s| s == "host.answer_cut_off"));
+    assert!(
+        !compiled[2].iter().any(|s| s == "host.answer_cut_off"),
+        "the note was the continuation's alone"
+    );
+}
+
+// A finish the provider gave that says nothing of the answer's end, or none at
+// all, is taken as cut off: its calls never run.
+#[test]
+fn an_answer_with_no_known_finish_is_taken_as_cut_off() {
+    let h = Harness::with(&script(&[
+        finished(
+            "UNKNOWN",
+            serde_json::json!([{
+                "kind": "TOOL_CALL", "call_id": "1", "name": "inspect.file",
+                "arguments": serde_json::json!({ "path": "src/lib.rs" }).to_string()
+            }]),
+        ),
+        text("done"),
+    ]));
+    let session = open(&h, "read");
+    let outcome = run(&h, session, "go");
+    assert_eq!(outcome.outcome, LoopOutcome::TurnComplete);
+    assert!(requested_tools(&h, session).is_empty());
+}
+
+// (**Provisional**, one continuation): a second answer cut off in a row ends
+// the turn `FAILED`, saying the model's answers were cut off at the output
+// limit, counted apart for evaluation; none of either's calls ran.
+#[test]
+fn two_cut_off_answers_in_a_row_fail_the_turn() {
+    let h = Harness::with(&script(&[
+        cut_off(serde_json::json!([{ "kind": "ASSISTANT_TEXT", "text": "half" }])),
+        cut_off(serde_json::json!([
+            { "kind": "ASSISTANT_TEXT", "text": "again" },
+            { "kind": "TOOL_CALL", "call_id": "1", "name": "inspect.file",
+              "arguments": "{\"path\": \"src/l" }
+        ])),
+        text("never asked"),
+    ]));
+    let session = open(&h, "answer at length");
+    let outcome = run(&h, session, "go");
+    assert_eq!(outcome.outcome, LoopOutcome::Failed);
+    assert_eq!(outcome.status, TurnStatus::Failed);
+    assert_eq!(
+        outcome.answer_failure,
+        Some(oath_core::session::AnswerFailure::CutOff)
+    );
+    let failure = outcome.failure.unwrap();
+    assert!(failure.contains("cut off at the output limit"), "{failure}");
+    assert_eq!(outcome.assistant_message, None, "neither is the answer");
+    assert_eq!(messages_cut_off(&h, session), [true, true]);
+    assert!(requested_tools(&h, session).is_empty());
+    assert_eq!(outcome.model_calls, 2);
+}
+
+// An answer that is not cut off clears the count, so two cut off with a
+// finished answer between are each continued.
+#[test]
+fn a_finished_answer_between_two_cut_off_ones_clears_the_count() {
+    let h = Harness::with(&script(&[
+        cut_off(serde_json::json!([{ "kind": "ASSISTANT_TEXT", "text": "half" }])),
+        tool(
+            "1",
+            "inspect.file",
+            serde_json::json!({ "path": "src/lib.rs" }),
+        ),
+        cut_off(serde_json::json!([{ "kind": "ASSISTANT_TEXT", "text": "half again" }])),
+        text("whole"),
+    ]));
+    let session = open(&h, "answer at length");
+    let outcome = run(&h, session, "go");
+    assert_eq!(outcome.outcome, LoopOutcome::TurnComplete);
+    assert_eq!(outcome.assistant_message.as_deref(), Some("whole"));
+}
+
+// (**Provisional**, one nudge): an empty answer, whitespace alone included, is
+// nudged once with the host's note, and the next answer is taken.
+#[test]
+fn an_empty_answer_is_nudged_once() {
+    let h = Harness::with(&script(&[
+        finished(
+            "STOP",
+            serde_json::json!([{ "kind": "ASSISTANT_TEXT", "text": " \n\t " }]),
+        ),
+        text("here it is"),
+    ]));
+    let session = open(&h, "say something");
+    let outcome = run(&h, session, "go");
+    assert_eq!(outcome.outcome, LoopOutcome::TurnComplete);
+    assert_eq!(outcome.assistant_message.as_deref(), Some("here it is"));
+    let compiled = compiled_sources(&h, outcome.turn_id);
+    assert!(!compiled[0].iter().any(|s| s == "host.answer_empty"));
+    assert!(compiled[1].iter().any(|s| s == "host.answer_empty"));
+    assert_eq!(
+        messages_cut_off(&h, session),
+        [false],
+        "the empty one recorded nothing"
+    );
+}
+
+// A second empty answer in a row ends the turn `FAILED`, saying the model gave
+// no answer, and never `TURN_COMPLETE`.
+#[test]
+fn two_empty_answers_in_a_row_fail_the_turn() {
+    let h = Harness::with(&script(&[
+        finished("STOP", serde_json::json!([])),
+        finished(
+            "STOP",
+            serde_json::json!([{ "kind": "ASSISTANT_TEXT", "text": "   " }]),
+        ),
+        text("never asked"),
+    ]));
+    let session = open(&h, "say something");
+    let outcome = run(&h, session, "go");
+    assert_eq!(outcome.outcome, LoopOutcome::Failed);
+    assert_eq!(
+        outcome.answer_failure,
+        Some(oath_core::session::AnswerFailure::Empty)
+    );
+    assert!(
+        outcome
+            .failure
+            .unwrap()
+            .contains("the model gave no answer"),
+    );
+    assert!(messages_cut_off(&h, session).is_empty());
+}
+
+// A call whose arguments are not one complete JSON object is never dispatched,
+// whatever its answer's finish: it is recorded as malformed, refused as a call
+// of no tool is, and the model told.
+#[test]
+fn a_malformed_call_is_never_dispatched_and_the_model_is_told() {
+    let h = Harness::with(&script(&[
+        finished(
+            "TOOL_CALL",
+            serde_json::json!([
+                { "kind": "TOOL_CALL", "call_id": "1", "name": "inspect.file",
+                  "arguments": "{\"path\": \"src/li" },
+                { "kind": "TOOL_CALL", "call_id": "2", "name": "inspect.file",
+                  "arguments": "" },
+                { "kind": "TOOL_CALL", "call_id": "3", "name": "inspect.file",
+                  "arguments": "[\"src/lib.rs\"]" }
+            ]),
+        ),
+        text("I will call it properly"),
+    ]));
+    let session = open(&h, "read");
+    let outcome = run(&h, session, "go");
+    assert_eq!(outcome.outcome, LoopOutcome::TurnComplete);
+    let events: Vec<_> = h
+        .all_events()
+        .into_iter()
+        .filter(|envelope| envelope.session_id == Some(session))
+        .collect();
+    let failed: Vec<String> = events
+        .iter()
+        .filter_map(|envelope| match &envelope.payload {
+            DomainEvent::OperationFailed(failed) => Some(failed.error.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(failed.len(), 3);
+    assert!(failed.iter().all(|e| e.contains("malformed")), "{failed:?}");
+    assert!(
+        !events.iter().any(|envelope| matches!(
+            envelope.payload,
+            DomainEvent::OperationStarted(_) | DomainEvent::OperationAuthorized(_)
+        )),
+        "never authorized, never started"
+    );
+}
+
+// An answer that is not empty clears the count of empty ones, a cut-off answer
+// among them, so an empty answer after it is nudged again.
+#[test]
+fn an_answer_between_two_empty_ones_clears_the_count() {
+    for between in [
+        tool(
+            "1",
+            "inspect.file",
+            serde_json::json!({ "path": "src/lib.rs" }),
+        ),
+        cut_off(serde_json::json!([{ "kind": "ASSISTANT_TEXT", "text": "half" }])),
+    ] {
+        let h = Harness::with(&script(&[
+            finished("STOP", serde_json::json!([])),
+            between,
+            finished("STOP", serde_json::json!([])),
+            text("here it is"),
+        ]));
+        let session = open(&h, "say something");
+        let outcome = run(&h, session, "go");
+        assert_eq!(
+            outcome.outcome,
+            LoopOutcome::TurnComplete,
+            "{:?}",
+            outcome.failure
+        );
+        assert_eq!(outcome.assistant_message.as_deref(), Some("here it is"));
+    }
+}

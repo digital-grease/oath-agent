@@ -702,6 +702,123 @@ pub async fn run(adapter: &dyn ProviderAdapter, confined: bool) -> Result<ProbeR
     })
 }
 
+/// The word the window probe puts at the very front of its prompt and asks
+/// back: one no model answers without having read it.
+pub const WINDOW_SENTINEL: &str = "marigold-quartz";
+
+/// The share of a declared window, less a check's output, the window
+/// probe's prompt fills by the host's estimate. **Provisional**: near the
+/// limit, and under it by the estimate's own margin, which errs high, so a
+/// server serving the window it declares is never sent more than it holds.
+pub const WINDOW_FILL_PERCENT: u64 = 90;
+
+/// What the window probe found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WindowReport {
+    /// The window the deployment declares.
+    pub declared: u64,
+    /// The host's estimate of the prompt it sent.
+    pub sent: u64,
+    /// The input the server reported, if it reported usage.
+    pub reported: Option<u64>,
+    /// Whether the model answered with the word at the prompt's front.
+    pub sentinel_returned: bool,
+}
+
+impl WindowReport {
+    /// The window the server was seen to serve: what it reported, where the
+    /// word at the front did not come back and it reported a count; nothing
+    /// where it served the whole prompt, or said nothing to measure by.
+    #[must_use]
+    pub const fn served(&self) -> Option<u64> {
+        if self.sentinel_returned {
+            None
+        } else {
+            self.reported
+        }
+    }
+}
+
+/// The window probe: a prompt near `adapter`'s declared window with
+/// [`WINDOW_SENTINEL`] at its very front, asked back. A server that cuts a
+/// prompt short from its front without saying so loses the word, and its
+/// reported input is the window it serves. Run only when a person probes a Chat
+/// Completions deployment, since it spends a window's tokens; never part of
+/// [`run`].
+///
+/// # Errors
+///
+/// Returns [`ProbeError::Inconclusive`] when the call fails for a reason
+/// that says nothing of the window, and [`ProbeError::Basic`] for one the
+/// provider refused as no request it serves.
+pub async fn window(
+    adapter: &dyn ProviderAdapter,
+    confined: bool,
+) -> Result<WindowReport, ProbeError> {
+    let constraints = adapter.constraints();
+    let output_tokens = CHECK_OUTPUT_TOKENS.min(constraints.output_limit.max(1));
+    let room = constraints
+        .context_limit
+        .saturating_sub(output_tokens)
+        .saturating_mul(WINDOW_FILL_PERCENT)
+        / 100;
+    let line = "The river ran on past the mill and the fields, and nothing else was said. ";
+    let per_line = adapter.estimate_text_tokens(line).max(1);
+    let ask = "That is the end of the text. What was the word given at the very start, before \
+               the text? Reply with that word alone.";
+    let front = format!("Remember this word: {WINDOW_SENTINEL}.");
+    let fixed = adapter.estimate_text_tokens(&front) + adapter.estimate_text_tokens(ask);
+    let lines = usize::try_from(room.saturating_sub(fixed) / per_line).unwrap_or(usize::MAX);
+    let mut text = line.repeat(lines);
+    text.push_str(ask);
+    let mut request = InferenceRequest::new(
+        InvocationId::generate(),
+        SemanticContext::new(
+            ContextManifestId::generate(),
+            vec![
+                SemanticMessage::text(
+                    SemanticRole::SystemPolicy,
+                    ContextAuthority::AdminSystemPolicy,
+                    &front,
+                ),
+                SemanticMessage::text(
+                    SemanticRole::CurrentUser,
+                    ContextAuthority::CurrentUserInstruction,
+                    &text,
+                ),
+            ],
+        ),
+        ReasoningIntensity::Off,
+    )
+    .within_this_network(confined);
+    request.max_output_tokens = Some(output_tokens);
+    let sent = adapter.estimate_input_tokens(&request).unwrap_or(0);
+    let result = match adapter.invoke(request).await {
+        Ok(result) => result,
+        Err(error) if answers_the_check(error.class) => {
+            return Err(ProbeError::Basic(refused(&error)));
+        }
+        Err(error) => {
+            return Err(ProbeError::Inconclusive {
+                check: "window".to_owned(),
+                error,
+            });
+        }
+    };
+    let usage = result.usage;
+    Ok(WindowReport {
+        declared: constraints.context_limit,
+        sent,
+        reported: usage.provider_reported.then(|| {
+            usage
+                .input_tokens
+                .saturating_add(usage.cached_input_tokens.unwrap_or(0))
+                .saturating_add(usage.cache_write_tokens.unwrap_or(0))
+        }),
+        sentinel_returned: result.text().to_lowercase().contains(WINDOW_SENTINEL),
+    })
+}
+
 /// A check's context: the suite's standing instruction, then `ask`.
 fn instruction(ask: &str) -> Vec<SemanticMessage> {
     vec![

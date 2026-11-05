@@ -13,6 +13,7 @@
 //! credential rejected    never the same route; the next step
 //! a parameter or a tool  never the same route, which would repeat it; the
 //!   schema rejected      deployment is out of the chain; the next step
+//! a stalled stream       the same route again once, then the next step
 //! a context overflow     the caller compacts first; one that
 //!                        reaches the chain gives the route up for a larger
 //! anything else          the chain stops: a refusal is an answer, a wrong
@@ -44,6 +45,15 @@ pub const MAX_ATTEMPTS: u32 = 6;
 /// How many times a failed route is tried again before the chain moves on.
 /// **Provisional**.
 pub const SAME_ROUTE_RETRIES: u32 = 2;
+
+/// How many times a route whose stream stalled is tried again before the
+/// chain moves on.
+///
+/// **Provisional**: a route that stalled twice in a row is the route's
+/// trouble, and a stall already cost a bound's wait, so a turn is held at
+/// most two bounds before the chain moves. The chain's other timeouts keep
+/// [`SAME_ROUTE_RETRIES`].
+pub const STALL_RETRIES: u32 = 1;
 
 /// How long a chain waits before trying a route again.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -201,13 +211,48 @@ impl Chain {
         retry_after_ms: Option<u64>,
         timing: RetryTiming,
     ) -> Next {
+        self.after_with(route, class, retry_after_ms, false, timing)
+    }
+
+    /// Record that `route` failed with `error`, and say what follows: as
+    /// [`Self::after`], a stalled stream retried on its route once rather
+    /// than twice ([`STALL_RETRIES`]).
+    pub fn after_error(
+        &mut self,
+        route: FailedRoute,
+        error: &crate::error::ProviderError,
+        timing: RetryTiming,
+    ) -> Next {
+        self.after_with(
+            route,
+            error.class,
+            error.retry_after_ms,
+            error.stalled.is_some(),
+            timing,
+        )
+    }
+
+    fn after_with(
+        &mut self,
+        route: FailedRoute,
+        class: ErrorClass,
+        retry_after_ms: Option<u64>,
+        stalled: bool,
+        timing: RetryTiming,
+    ) -> Next {
         self.attempts = self.attempts.saturating_add(1);
         self.failed = Some(route);
         let next = match (class, class.retryability()) {
             (_, Retryability::RetrySameRoute) => {
                 let retries = self.retries.entry(route.deployment_id).or_default();
                 let hint = retry_after_ms.map(Duration::from_millis);
+                let allowed = if stalled {
+                    STALL_RETRIES
+                } else {
+                    SAME_ROUTE_RETRIES
+                };
                 match timing.backoff.get(*retries as usize) {
+                    Some(_) if *retries >= allowed => Next::Fallback,
                     Some(backoff) if hint.is_none_or(|h| h <= timing.longest_wait) => {
                         *retries += 1;
                         Next::Retry {
@@ -292,6 +337,38 @@ mod tests {
             Next::Fallback
         );
         assert_eq!(chain.given_up(), [failed.deployment_id]);
+    }
+
+    // A stream that stalled is retried on its route once, then the chain moves
+    // on, where any other timeout is retried twice.
+    #[test]
+    fn a_stalled_stream_retries_its_route_once_then_falls_back() {
+        let timing = RetryTiming::default();
+        let stalled = crate::error::ProviderError::new(ErrorClass::Timeout, "quiet")
+            .with_stall(crate::error::StreamBound::Stall);
+        let mut chain = Chain::new();
+        let failed = route();
+        assert!(matches!(
+            chain.after_error(failed, &stalled, timing),
+            Next::Retry { .. }
+        ));
+        assert_eq!(chain.after_error(failed, &stalled, timing), Next::Fallback);
+        assert_eq!(chain.given_up(), [failed.deployment_id]);
+
+        let timeout = crate::error::ProviderError::new(ErrorClass::Timeout, "slow");
+        let mut chain = Chain::new();
+        assert!(matches!(
+            chain.after_error(failed, &timeout, timing),
+            Next::Retry { .. }
+        ));
+        assert!(
+            matches!(
+                chain.after_error(failed, &timeout, timing),
+                Next::Retry { .. }
+            ),
+            "another timeout keeps its second retry"
+        );
+        assert_eq!(chain.after_error(failed, &timeout, timing), Next::Fallback);
     }
 
     // A hint longer than the chain waits sends it to the next step rather than
