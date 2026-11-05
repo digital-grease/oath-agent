@@ -1854,6 +1854,13 @@ impl ToolCatalog {
                 let mut outcome = failure(operation_id, &call, &error);
                 outcome.taints = carried.taints;
                 outcome.artifacts = carried.artifacts;
+                // A command stopped part way: its failure's observation
+                // carries what it printed, and its reason, which is what
+                // an outcome left unknown keeps, the summary's tail.
+                if let Some((rendered, summary)) = carried.stopped {
+                    outcome.observation = truncate(&format!("{}\n{rendered}", outcome.observation));
+                    outcome.error = Some(truncate(&format!("{error}\n{summary}")));
+                }
                 outcome
             }
         }
@@ -2173,10 +2180,29 @@ impl ToolCatalog {
                 .with_value(&outcome))
             }
             PreparedRequest::Exec(request) => {
-                let outcome = self
+                let outcome = match self
                     .process
                     .exec_authorized(authorization, &request, cancel, mark)
-                    .await?;
+                    .await
+                {
+                    Ok(outcome) => outcome,
+                    Err(error) => {
+                        // Stopped at its timeout or by a cancellation: what
+                        // it printed until then goes with its failure, its
+                        // output's artifacts declared, so the model sees
+                        // where it stopped.
+                        if let Some(stopped) = error.stopped_outcome() {
+                            carried.artifacts.extend(
+                                [&stopped.stdout, &stopped.stderr]
+                                    .into_iter()
+                                    .filter_map(ResultPayload::artifact_id),
+                            );
+                            carried.stopped =
+                                Some((self.render_exec(stopped), stopped.summary.clone()));
+                        }
+                        return Err(error);
+                    }
+                };
                 let artifacts = [&outcome.stdout, &outcome.stderr]
                     .into_iter()
                     .filter_map(ResultPayload::artifact_id)
@@ -2970,11 +2996,15 @@ fn failure(operation_id: OperationId, call: &ToolCall, error: &CapabilityError) 
 
 /// What a failed call's answer still carried into its task: a private MCP
 /// server's error result, its words in the failure the agent reads
-/// ([`crate::extensions::CallFailure`]); empty for every other failure.
+/// ([`crate::extensions::CallFailure`]), and a stopped command's output; empty
+/// for every other failure.
 #[derive(Default)]
 struct Carried {
     taints: Vec<crate::taint::Tainting>,
     artifacts: Vec<ArtifactId>,
+    /// A command stopped at its timeout or by a cancellation: what it
+    /// printed until then, as its observation renders it, and its summary.
+    stopped: Option<(String, String)>,
 }
 
 struct Success {
@@ -3067,7 +3097,7 @@ fn parse<T: serde::de::DeserializeOwned>(arguments: &str) -> Result<T, Capabilit
 const fn outcome_status(error: &CapabilityError) -> OperationStatus {
     match error {
         CapabilityError::Timeout { .. }
-        | CapabilityError::Cancelled
+        | CapabilityError::Cancelled { .. }
         | CapabilityError::Interrupted { .. } => OperationStatus::Unknown,
         _ => OperationStatus::Failed,
     }

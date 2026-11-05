@@ -364,15 +364,21 @@ impl PluginHost {
                 None,
             ),
             Launch::Python { module } => {
+                // Each made again first, whole, when found linked to
+                // `uv`'s cache; one that cannot be is not given.
                 let runtime = ManagedPython::new(&self.data_dir)
-                    .installed()
+                    .installed_own()
+                    .map_err(|e| {
+                        format!("the managed Python runtime could not be made again: {e}")
+                    })?
                     .ok_or("the managed Python runtime is not installed")?;
                 let digest = manifest
                     .environment_digest
                     .as_ref()
                     .ok_or("a Python plugin names no environment")?;
                 let environment = SkillEnvironments::new(&self.data_dir)
-                    .installed(digest)
+                    .installed_own(digest)
+                    .map_err(|e| format!("its environment could not be made again: {e}"))?
                     .ok_or("its environment is not installed")?;
                 (
                     CommandLine {

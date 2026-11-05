@@ -30,7 +30,12 @@
 //! - each root of the host's data, state and runtime directories open to
 //!   another user, a link or another user's, which is information: a
 //!   host's start tightens one open to others and refuses the rest, and
-//!   doctor changes none.
+//!   doctor changes none;
+//! - the managed Python runtime, a folder's kernel environment or a skill's
+//!   environment holding files that are `uv`'s cache's own, made before
+//!   every install copied, which is information: the host makes it again,
+//!   whole, the next time it is used, and doctor changes nothing
+//!   (`environment_linked_to_cache`).
 //!
 //! Nothing here writes, and no event is recorded.
 
@@ -64,6 +69,7 @@ pub fn examine(
     grants(db, now, findings)?;
     orphaned_sandboxes(findings);
     kernel_environments(db, artifacts, state_dir, findings)?;
+    environments_linked_to_cache(db, artifacts, state_dir, findings)?;
     unreferenced_artifacts(db, now, findings)?;
     socket_restriction(oath_execution::sandbox::landlock::probe(), findings);
     host_roots(state_dir, findings);
@@ -98,6 +104,148 @@ pub fn host_roots(data_dir: &Path, findings: &mut Findings) {
         });
     }
     oath_store::doctor::host_roots(&roots, findings);
+}
+
+/// Every environment the host gives a kernel or a skill's runner whose
+/// files are `uv`'s cache's own: this build's managed runtime, each folder's
+/// current kernel environment made on this host, and each skill's environment
+/// made, each judged by [`oath_execution::python::cache_links::linking`], one
+/// that cannot be judged reported as linked; `environment_linked_to_cache`,
+/// information, naming the environment and what it serves. Nothing is changed.
+///
+/// # Errors
+///
+/// Returns the store's error when the folders' records cannot be read.
+pub fn environments_linked_to_cache(
+    db: &Database,
+    artifacts: &dyn ArtifactStore,
+    data_dir: &Path,
+    findings: &mut Findings,
+) -> RuntimeResult<()> {
+    use oath_execution::python::cache_links::{Linking, linking};
+    use oath_execution::python::kernel_env::{KernelEnvironments, OnHost};
+    use oath_execution::python::provision::ManagedPython;
+    use oath_execution::python::skill_env::SkillEnvironments;
+    let python = ManagedPython::new(data_dir);
+    let cache = python.cache();
+    let judged = |dir: &Path| match linking(dir, &cache) {
+        Ok(Linking::Own) => None,
+        Ok(found) => Some(found.to_string()),
+        Err(error) => Some(format!(
+            "whether its files are uv's cache's could not be read ({error}), so it is taken as \
+             linked"
+        )),
+    };
+    let mut linked = |subject: String, dir: &Path, serves: &str| {
+        if let Some(why) = judged(dir) {
+            findings.push(Finding::new(
+                FindingKind::EnvironmentLinkedToCache,
+                subject,
+                format!(
+                    "{why}, at {} (uv's cache is {}), as an environment made before every \
+                     install copied may be: a change to one of them would reach the cache and \
+                     every environment made from it after; it serves {serves}, and the host \
+                     makes it again, whole, the next time it is used",
+                    dir.display(),
+                    cache.display()
+                ),
+                None,
+            ));
+        }
+    };
+    if let Some(runtime) = python.installed() {
+        linked(
+            format!("the managed Python runtime {}", runtime.id),
+            &runtime.dir,
+            "every kernel and every skill's runner",
+        );
+    }
+    let environments = KernelEnvironments::new(data_dir);
+    let reader = db.reader()?;
+    for record in oath_store::repository::kernel_environment::list_current(&reader)? {
+        let (Some(digest), Some(lock)) = (&record.digest, record.lock_artifact_id) else {
+            continue;
+        };
+        let Ok(bytes) = artifacts.get(lock) else {
+            continue;
+        };
+        let OnHost::Made(made) = environments.on_host(digest, &bytes) else {
+            continue;
+        };
+        let folder = workspace_repo::get(&reader, record.workspace_id)?
+            .and_then(|root| root.host_path)
+            .unwrap_or_else(|| record.workspace_id.to_string());
+        linked(
+            format!("kernel environment {} of {folder}", record.id),
+            &made.dir,
+            &format!("the kernels of {folder}"),
+        );
+    }
+    let serving = skills_by_environment(db, data_dir)?;
+    for (name, dir) in SkillEnvironments::new(data_dir).made() {
+        let serves = serving.get(&name).map_or_else(
+            || "no skill or plugin installed now".to_owned(),
+            |names| names.join(", "),
+        );
+        linked(format!("skill environment {name}"), &dir, &serves);
+    }
+    Ok(())
+}
+
+/// The installed executable skills and runtime plugins whose environment
+/// each environment's name, its digest's hex, is, by their qualified names,
+/// read from each one's installed copy. One whose copy cannot be read is
+/// named by nothing.
+fn skills_by_environment(
+    db: &Database,
+    data_dir: &Path,
+) -> RuntimeResult<std::collections::BTreeMap<String, Vec<String>>> {
+    use oath_core::extension::ExtensionClass;
+    let supported: std::collections::BTreeSet<_> =
+        oath_execution::SupportedCapabilities::this_build()
+            .capabilities()
+            .cloned()
+            .collect();
+    let mut serving: std::collections::BTreeMap<String, Vec<String>> =
+        std::collections::BTreeMap::new();
+    for record in oath_store::repository::extension::list(&db.reader()?)? {
+        let Some(installed) = record.installed_identity else {
+            continue;
+        };
+        let package_dir = oath_extensions::install::package_dir(data_dir, &installed.digest);
+        let Ok(package) = oath_execution::package::read_package(
+            &package_dir,
+            oath_execution::package::PackageLimits::default(),
+        ) else {
+            continue;
+        };
+        let digest = match installed.class {
+            ExtensionClass::ExecutableSkill => oath_extensions::skill::read(
+                &installed.name,
+                &package,
+                &installed.publisher,
+                &supported,
+            )
+            .ok()
+            .and_then(|skill| skill.manifest.map(|manifest| manifest.environment_digest)),
+            ExtensionClass::RuntimePlugin => {
+                oath_extensions::plugin::read(&installed.name, &package, &installed.publisher)
+                    .ok()
+                    .and_then(|plugin| plugin.environment_digest)
+            }
+            _ => None,
+        };
+        if let Some(digest) = digest {
+            let text = digest.to_string();
+            let hex = text.rsplit(':').next().unwrap_or_default().to_owned();
+            serving.entry(hex).or_default().push(installed.qualified());
+        }
+    }
+    for names in serving.values_mut() {
+        names.sort();
+        names.dedup();
+    }
+    Ok(serving)
 }
 
 /// What `probe`, the running kernel's answer, says of Landlock's
@@ -516,6 +664,80 @@ fn grants(db: &Database, now: Timestamp, findings: &mut Findings) -> RuntimeResu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // This build's managed runtime holding a file that is `uv`'s cache's own
+    // inode is one finding, information, naming the runtime, what it serves,
+    // and the file; one holding files of its own is none; and doctor changes
+    // nothing.
+    #[test]
+    fn a_runtime_linked_to_uvs_cache_is_named_and_left_as_it_is() {
+        use oath_execution::python::provision::ManagedPython;
+        use std::os::unix::fs::MetadataExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        let python = data.join("python");
+        let runtime = python.join(ManagedPython::runtime_id());
+        std::fs::create_dir_all(runtime.join("site")).unwrap();
+        std::fs::write(runtime.join("COMPLETE"), "").unwrap();
+        std::fs::write(
+            runtime.join("MANIFEST"),
+            "interpreter=interpreters/cpython/bin/python3\n",
+        )
+        .unwrap();
+        let cached = python.join("cache/archive-v0/abc/module.py");
+        std::fs::create_dir_all(cached.parent().unwrap()).unwrap();
+        std::fs::write(&cached, "VALUE = 1\n").unwrap();
+        std::fs::write(runtime.join("site/own.py"), "OWN = 1\n").unwrap();
+        let db = Arc::new(
+            Database::open(oath_store::DatabaseConfig::new(dir.path().join("state.db"))).unwrap(),
+        );
+        let clock = Arc::new(oath_core::time::FixedClock::new(
+            oath_core::time::Timestamp::UNIX_EPOCH,
+            1_000,
+        ));
+        let artifacts = oath_store::artifact::LocalCasArtifactStore::open(
+            dir.path().join("artifacts"),
+            Arc::clone(&db),
+            clock,
+        )
+        .unwrap();
+        let judge = || {
+            let mut findings = Findings::default();
+            environments_linked_to_cache(&db, &artifacts, &data, &mut findings).unwrap();
+            findings.into_vec()
+        };
+        assert!(judge().is_empty(), "files of its own");
+        std::fs::hard_link(&cached, runtime.join("site/module.py")).unwrap();
+        let found = judge();
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(found[0].kind, FindingKind::EnvironmentLinkedToCache);
+        assert_eq!(
+            found[0].subject,
+            format!("the managed Python runtime {}", ManagedPython::runtime_id())
+        );
+        assert!(
+            found[0]
+                .detail
+                .contains("1 of its files are uv's cache's own, site/module.py the first by name")
+                && found[0]
+                    .detail
+                    .contains("it serves every kernel and every skill's runner"),
+            "{}",
+            found[0].detail
+        );
+        assert_eq!(
+            found[0].kind.weight(true),
+            oath_store::doctor::Weight::Information
+        );
+        assert_eq!(found[0].repair, None);
+        assert_eq!(
+            std::fs::metadata(runtime.join("site/module.py"))
+                .unwrap()
+                .ino(),
+            std::fs::metadata(&cached).unwrap().ino(),
+            "doctor changed nothing"
+        );
+    }
 
     // A kernel without Landlock's restriction on named sockets, as the probe
     // answers, is one finding, information, naming the ABI and the residual;

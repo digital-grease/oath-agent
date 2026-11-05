@@ -49,11 +49,14 @@
 //! stored otherwise, so a listing never undoes an acceptance; added migration
 //! 0042, the definition a person accepted kept beside the one listed; the
 //! mutation that accepts tools at the digest listed now, refusing its whole
-//! commit at any other; and the selections of a session's every task. Its ninth
-//! writes an instruction file's content as read and as accepted, which 0041
-//! added; added migration 0043, a project's local server's program kept beside
-//! its configuration as its digest covers it, each file and digest, so a launch
-//! refused for a change names the file; and
+//! commit at any other; and the selections of a session's every task. Its
+//! eleventh added doctor's `environment_linked_to_cache`, information: the
+//! managed runtime or an environment holding files that are `uv`'s cache's own,
+//! which the runtime's half reports and the host makes again at its next use.
+//! Its ninth writes an instruction file's content as read and as accepted, which
+//! 0041 added; added migration 0043, a project's local server's program kept
+//! beside its configuration as its digest covers it, each file and digest, so a
+//! launch refused for a change names the file; and
 //! [`repository::policy::list_in_force`], every rule not withdrawn, from which a
 //! sign-in as another account to a remote MCP server judges the standing answers
 //! given for it.

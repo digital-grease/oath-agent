@@ -12,7 +12,21 @@
 //! `interrupt`, which the kernel raises in the executing code as
 //! `KeyboardInterrupt`. A kernel that has not finished the execution
 //! [`INTERRUPT_GRACE`] later is unresponsive: the caller stops it and starts
-//! another.
+//! another, and what the execution had received until then is kept, partial
+//! ([`KernelError::Unresponsive`]).
+//!
+//! # An earlier execution's threads
+//!
+//! A host call is answered only while the execution that made it runs, and
+//! a thread carries the execution it was started in, as an asyncio task
+//! does: a call from one an ended execution left running is refused, in the
+//! words a task's is. What such a thread writes to Python's own streams the
+//! kernel stamps with its execution, and the host drops it wherever it reads
+//! it, counting its lines for the next execution's result
+//! ([`Execution::late_output_dropped`]). What is written to a descriptor
+//! directly, by a subprocess or native code, cannot be attributed and is the
+//! running execution's (residual). An execution's result names the host calls
+//! it made that failed ([`Execution::failed_calls`]).
 
 use std::time::Duration;
 
@@ -73,9 +87,15 @@ pub enum KernelError {
     /// does not speak.
     #[error("the kernel did not start: {0}")]
     DidNotStart(String),
-    /// It did not finish an interrupted execution in time.
+    /// It did not finish an interrupted execution in time, or a save or a
+    /// restore.
     #[error("the kernel did not answer an interrupt within {}s", INTERRUPT_GRACE.as_secs())]
-    Unresponsive,
+    Unresponsive {
+        /// What an execution had received before its kernel stopped
+        /// answering: its output, its displays and its calls so far, kept
+        /// and said to be partial. `None` for a save or a restore.
+        partial: Option<Box<Execution>>,
+    },
     /// It answered with something that was not the answer asked for.
     #[error("the kernel broke the protocol: {0}")]
     Protocol(String),
@@ -107,7 +127,9 @@ pub enum Interrupted {
 /// How an execution went.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Execution {
-    /// `ok`, `error` or `interrupted`, as the kernel said.
+    /// `ok`, `error` or `interrupted`, as the kernel said; `unresponsive`
+    /// for what [`KernelError::Unresponsive`] keeps of an execution whose
+    /// kernel stopped answering before it said.
     pub status: String,
     /// Why the host interrupted it, if it did.
     pub interrupted: Option<Interrupted>,
@@ -132,13 +154,81 @@ pub struct Execution {
     pub displays: Displays,
     /// The host calls it made that failed, each by its method and the
     /// first line of its error, so a refusal the code caught is not read as
-    /// success. Empty until the milestone's them.
+    /// success: the first [`MAX_FAILED_CALLS_NAMED`], in the order they failed.
     pub failed_calls: Vec<FailedCall>,
+    /// How many more of its host calls failed than
+    /// [`Execution::failed_calls`] names.
+    pub failed_calls_unnamed: u64,
     /// How many lines an earlier execution's thread wrote to Python's own
-    /// streams while this one ran, dropped rather than taken for this
-    /// one's output. Absent when none was, and on every execution until the
-    /// milestone's drops them.
+    /// streams, dropped rather than taken for any execution's output, since
+    /// the execution before this one ended. Absent when none was.
     pub late_output_dropped: Option<u64>,
+}
+
+impl Execution {
+    /// Name a host call that failed, `<service>.<method>` and its error's
+    /// first line, or count it past [`MAX_FAILED_CALLS_NAMED`].
+    fn call_failed(&mut self, service: &str, method: &str, error: &HostCallError) {
+        if self.failed_calls.len() >= MAX_FAILED_CALLS_NAMED {
+            self.failed_calls_unnamed += 1;
+            return;
+        }
+        let line = error.message.lines().next().unwrap_or_default();
+        let line = match line.char_indices().nth(FAILED_CALL_ERROR_CHARS) {
+            Some((end, _)) => format!("{}…", &line[..end]),
+            None => line.to_owned(),
+        };
+        self.failed_calls.push(FailedCall {
+            method: format!("{service}.{method}"),
+            error: line,
+        });
+    }
+}
+
+/// How many of an execution's failed host calls its result names, the rest
+/// counted.
+///
+/// **Provisional**: enough to see that a write was refused, and few enough that
+/// a loop of failing calls cannot crowd out the rest of the observation.
+pub const MAX_FAILED_CALLS_NAMED: usize = 8;
+
+/// How much of a failed call's first line its result keeps, in characters.
+///
+/// **Provisional**: a line's worth, which holds every refusal this host
+/// words; a longer one, an MCP server's own error text, is cut with a mark
+/// rather than let one call take the observation.
+pub const FAILED_CALL_ERROR_CHARS: usize = 200;
+
+/// What an earlier execution's thread wrote to Python's own streams, which
+/// the kernel stamps with the execution the thread was started in and the
+/// host drops wherever it reads it, counted by lines until the next
+/// execution's result says how many.
+#[derive(Debug, Default)]
+struct LateOutput {
+    /// Lines ended, on either stream.
+    lines: u64,
+    /// Whether the last of what was dropped on each stream, standard
+    /// output and standard error, ended part way through a line, which is
+    /// counted as one once it is said.
+    open: [bool; 2],
+}
+
+impl LateOutput {
+    fn dropped(&mut self, stream: usize, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        self.lines += text.matches('\n').count() as u64;
+        self.open[stream] = !text.ends_with('\n');
+    }
+
+    /// How many lines were dropped since this was last taken, none as
+    /// absent.
+    fn take(&mut self) -> Option<u64> {
+        let lines = self.lines + self.open.iter().filter(|open| **open).count() as u64;
+        *self = Self::default();
+        (lines > 0).then_some(lines)
+    }
 }
 
 /// A host call an execution made that failed, as its result names it.
@@ -333,6 +423,8 @@ pub struct Kernel {
     /// interrupt's grace, since the code hears an interrupt only once its
     /// call is answered ([`Self::host_call_answered_within`]).
     answering: tokio::sync::watch::Sender<bool>,
+    /// What an earlier execution's thread wrote, dropped and not yet said.
+    late: std::sync::Mutex<LateOutput>,
 }
 
 /// Lowers [`Kernel`]'s `answering` when dropped, however the answer ends.
@@ -412,6 +504,7 @@ impl Kernel {
             hello,
             restart: tokio::sync::watch::channel(false).0,
             answering: tokio::sync::watch::channel(false).0,
+            late: std::sync::Mutex::new(LateOutput::default()),
         })
     }
 
@@ -470,6 +563,34 @@ impl Kernel {
         Ok(self.writer.lock().await.write(frame).await?)
     }
 
+    /// Drop output a frame carries that names an execution other than
+    /// `running`, the one being read for, if any: an earlier execution's
+    /// thread's, counted as late; output naming no execution was written
+    /// between executions and is dropped uncounted.
+    fn drop_late(&self, frame: &FromKernel, running: Option<&str>) {
+        let (stream, made_in, text) = match frame {
+            FromKernel::Stdout { execution_id, text } => (0, execution_id, text),
+            FromKernel::Stderr { execution_id, text } => (1, execution_id, text),
+            _ => return,
+        };
+        if let Some(made_in) = made_in
+            && Some(made_in.as_str()) != running
+        {
+            self.late
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .dropped(stream, text);
+        }
+    }
+
+    /// The lines of late output dropped since the last execution said them.
+    fn take_late(&self) -> Option<u64> {
+        self.late
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+    }
+
     /// Run `code`, answering its host calls through `handler`, interrupting
     /// it past `timeout`, when `cancel` is raised, or when a person asks for
     /// the kernel to be restarted ([`Self::interrupt_for_restart`]).
@@ -506,6 +627,7 @@ impl Kernel {
             host_calls: 0,
             displays: Displays::default(),
             failed_calls: Vec::new(),
+            failed_calls_unnamed: 0,
             late_output_dropped: None,
         };
         // This execution's displays, put together as their frames arrive
@@ -542,7 +664,14 @@ impl Kernel {
                 frame = reader.read() => frame?,
                 () = limit => {
                     if grace_until.is_some() {
-                        return Err(KernelError::Unresponsive);
+                        // What it had received is kept, said to be partial
+                        // where it is told.
+                        execution.status = "unresponsive".to_owned();
+                        execution.displays = assembly.finish(0);
+                        execution.late_output_dropped = self.take_late();
+                        return Err(KernelError::Unresponsive {
+                            partial: Some(Box::new(execution)),
+                        });
                     }
                     execution.interrupted = Some(Interrupted::Timeout);
                     grace_until = Some(tokio::time::Instant::now() + INTERRUPT_GRACE);
@@ -580,7 +709,11 @@ impl Kernel {
                 } if ours(&id) => {
                     keep(&mut execution.stderr, &mut execution.stderr_total, &text);
                 }
-                FromKernel::Stdout { .. } | FromKernel::Stderr { .. } => {}
+                // An earlier execution's thread's, dropped and counted;
+                // what names none, dropped.
+                FromKernel::Stdout { .. } | FromKernel::Stderr { .. } => {
+                    self.drop_late(&frame, Some(execution_id));
+                }
                 FromKernel::ExecutionResult {
                     execution_id: id,
                     repr,
@@ -600,6 +733,7 @@ impl Kernel {
                     execution.status = status;
                     execution.catalog = catalog;
                     execution.displays = assembly.finish(displays_dropped);
+                    execution.late_output_dropped = self.take_late();
                     return Ok(execution);
                 }
                 // An earlier execution's, late.
@@ -696,6 +830,11 @@ impl Kernel {
                         // the execution's outcome is lost with it.
                         if lost {
                             return Err(KernelError::Channel(ChannelError::Closed));
+                        }
+                        // Named in its result, so a refusal the code caught
+                        // is not read as success.
+                        if let Err(error) = &answer {
+                            execution.call_failed(&service, &method, error);
                         }
                         answer
                     };
@@ -811,7 +950,7 @@ impl Kernel {
     ) -> Result<Saved, KernelError> {
         tokio::time::timeout(limit, self.snapshot_unbounded(max_bytes))
             .await
-            .map_err(|_| KernelError::Unresponsive)?
+            .map_err(|_| KernelError::Unresponsive { partial: None })?
     }
 
     async fn snapshot_unbounded(&self, max_bytes: u64) -> Result<Saved, KernelError> {
@@ -824,7 +963,8 @@ impl Kernel {
         let mut reader = self.reader.lock().await;
         let mut document = String::new();
         loop {
-            match reader.read().await? {
+            let frame = reader.read().await?;
+            match frame {
                 FromKernel::SnapshotChunk {
                     request_id: r,
                     data,
@@ -849,11 +989,13 @@ impl Kernel {
                         unlisted,
                     });
                 }
-                // Output a background subprocess wrote between executions,
-                // and what an execution sent late.
-                FromKernel::Stdout { .. }
-                | FromKernel::Stderr { .. }
-                | FromKernel::ExecutionStarted { .. }
+                // An earlier execution's thread's, counted as late; what a
+                // background subprocess wrote between executions.
+                FromKernel::Stdout { .. } | FromKernel::Stderr { .. } => {
+                    self.drop_late(&frame, None);
+                }
+                // What an execution sent late.
+                FromKernel::ExecutionStarted { .. }
                 | FromKernel::ExecutionResult { .. }
                 | FromKernel::ExecutionError { .. }
                 | FromKernel::ExecutionCompleted { .. }
@@ -900,7 +1042,7 @@ impl Kernel {
             self.restore_unbounded(document, valid_handles),
         )
         .await
-        .map_err(|_| KernelError::Unresponsive)?
+        .map_err(|_| KernelError::Unresponsive { partial: None })?
     }
 
     async fn restore_unbounded(
@@ -929,7 +1071,8 @@ impl Kernel {
         .await?;
         let mut reader = self.reader.lock().await;
         loop {
-            match reader.read().await? {
+            let frame = reader.read().await?;
+            match frame {
                 FromKernel::RestoreResult {
                     request_id: r,
                     restored,
@@ -942,7 +1085,10 @@ impl Kernel {
                         failure: error,
                     });
                 }
-                FromKernel::Stdout { .. } | FromKernel::Stderr { .. } => {}
+                // An earlier execution's thread's, counted as late.
+                FromKernel::Stdout { .. } | FromKernel::Stderr { .. } => {
+                    self.drop_late(&frame, None);
+                }
                 other => {
                     return Err(KernelError::Protocol(format!(
                         "unexpected during a restore: {other:?}"

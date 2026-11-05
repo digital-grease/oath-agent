@@ -242,6 +242,38 @@ impl ManagedPython {
         })
     }
 
+    /// This build's runtime as a kernel or a skill's runner is given it:
+    /// made again first, whole, from what it holds, when its files are
+    /// found to be `uv`'s cache's own, as a runtime made before every
+    /// install copied may hold ([`super::cache_links`]); `None` when it is not
+    /// installed. Doctor reads [`ManagedPython::installed`] and changes
+    /// nothing.
+    ///
+    /// Blocking: it walks the runtime, and copies it when it is made again.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProvisionError::Io`] when a runtime found linked could not
+    /// be made again, and then it is not given.
+    pub fn installed_own(&self) -> Result<Option<Runtime>, ProvisionError> {
+        let Some(runtime) = self.installed() else {
+            return Ok(None);
+        };
+        if let Some(why) = super::cache_links::to_make_again(&runtime.dir, &self.cache()) {
+            tracing::warn!(runtime = %runtime.id, %why,
+                "the managed Python runtime shares files with uv's cache; making it again");
+            super::cache_links::make_again(&runtime.dir, &self.root)?;
+        }
+        Ok(Some(runtime))
+    }
+
+    /// Where `uv`'s cache is kept, which every runtime and environment is
+    /// installed from.
+    #[must_use]
+    pub fn cache(&self) -> PathBuf {
+        self.root.join("cache")
+    }
+
     /// Install this build's runtime, or return it if it is installed.
     ///
     /// Blocking: it runs `uv`, which downloads. A caller on an asynchronous
@@ -409,14 +441,9 @@ impl ManagedPython {
     /// `uv`, with nothing of the host's environment but how it reaches the
     /// network, and everything it keeps under the data directory.
     fn uv(&self, uv: &Path, staging: &Path) -> Command {
-        let mut command = uv_command(uv, staging, &self.root.join("cache"));
+        let mut command = uv_command(uv, staging, &self.cache());
         command.env("UV_PYTHON_BIN_DIR", staging.join("bin"));
         command
-    }
-
-    /// The directory runtimes and their shared `uv` cache are kept in.
-    pub(crate) fn root(&self) -> &Path {
-        &self.root
     }
 }
 

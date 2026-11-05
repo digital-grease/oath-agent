@@ -438,9 +438,10 @@ mod kernel_client {
     }
 
     #[test]
-    fn a_kernel_that_ignores_an_interrupt_is_unresponsive() {
+    fn a_kernel_that_ignores_an_interrupt_is_unresponsive_and_what_it_had_printed_is_kept() {
         // A kernel that does not finish an interrupted run is replaced, not
-        // waited for forever.
+        // waited for forever. What the execution had received before then is
+        // kept, said to be partial.
         let runtime = runtime();
         let lab = Lab::new();
         rt().block_on(async {
@@ -449,13 +450,24 @@ mod kernel_client {
             let stubborn = kernel
                 .execute(
                     "e1",
-                    "while True:\n    try:\n        while True: pass\n    except KeyboardInterrupt:\n        pass",
+                    "import sys\nprint('before')\nprint('on stderr', file=sys.stderr)\n\
+                     while True:\n    try:\n        while True: pass\n    except KeyboardInterrupt:\n        pass",
                     Duration::from_millis(200),
                     None,
                     &mut echo,
                 )
                 .await;
-            assert!(matches!(stubborn, Err(KernelError::Unresponsive)), "{stubborn:?}");
+            let Err(KernelError::Unresponsive {
+                partial: Some(partial),
+            }) = &stubborn
+            else {
+                panic!("unresponsive, keeping what it had received: {stubborn:?}");
+            };
+            assert_eq!(partial.status, "unresponsive");
+            assert_eq!(partial.interrupted, Some(Interrupted::Timeout));
+            assert_eq!(partial.stdout, "before\n");
+            assert_eq!(partial.stdout_total, 7);
+            assert_eq!(partial.stderr, "on stderr\n");
             kernel.stop().await;
             assert!(kernel.has_ended());
         });
@@ -904,7 +916,10 @@ mod kernel_client {
             let hung = kernel
                 .snapshot_within(64 * 1024, Duration::from_secs(1))
                 .await;
-            assert!(matches!(hung, Err(KernelError::Unresponsive)), "{hung:?}");
+            assert!(
+                matches!(hung, Err(KernelError::Unresponsive { partial: None })),
+                "{hung:?}"
+            );
             kernel.stop().await;
         });
     }
@@ -1070,6 +1085,239 @@ mod kernel_client {
             kernel.shutdown(Duration::from_secs(5)).await;
         });
     }
+
+    // A thread carries the execution it was started in, as a task does. One an
+    // ended execution left running calls the host while a later one runs:
+    // refused, in the words a task's call is, and never handed to the later
+    // one's handler; what it prints to Python's own streams is not the later
+    // one's output, and the later one's result counts its lines as dropped.
+    #[test]
+    fn a_thread_an_ended_execution_left_is_refused_and_what_it_prints_is_dropped_and_counted() {
+        let runtime = runtime();
+        let lab = Lab::new();
+        rt().block_on(async {
+            let kernel = lab.kernel(&runtime).await;
+            let mut first = recorder();
+            let started = run(
+                &kernel,
+                "e1",
+                "import _thread, asyncio, subprocess, sys, threading\n\
+                 from oath import ProcessHandle\n\
+                 seen = []\n\
+                 go, finished, raw_done = threading.Event(), threading.Event(), threading.Event()\n\
+                 def late():\n    \
+                     go.wait(10)\n    \
+                     try:\n        \
+                         asyncio.run(ProcessHandle('from_the_thread').status())\n        \
+                         seen.append('done')\n    \
+                     except Exception as e:\n        \
+                         seen.append(str(e))\n    \
+                     print('from the thread')\n    \
+                     print('and again')\n    \
+                     sys.stdout.write('and no newline')\n    \
+                     finished.set()\n\
+                 def raw():\n    \
+                     go.wait(10)\n    \
+                     try:\n        \
+                         asyncio.run(ProcessHandle('from_a_raw_thread').status())\n    \
+                     except Exception:\n        \
+                         pass\n    \
+                     raw_done.set()\n\
+                 threading.Thread(target=late, daemon=True).start()\n\
+                 _thread.start_new_thread(raw, ())\n\
+                 subprocess.Popen(['/bin/sh', '-c', 'sleep 0.2; echo between executions'])",
+                &mut first,
+            )
+            .await;
+            assert_eq!(started.status, "ok", "{started:?}");
+            assert_eq!(started.late_output_dropped, None);
+            // What a subprocess writes between the two, to its descriptor,
+            // names no execution, and is dropped uncounted.
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            let mut second = recorder();
+            let next = run(
+                &kernel,
+                "e2",
+                "import time\ngo.set()\nfinished.wait(10)\nraw_done.wait(10)\ntime.sleep(0.2)\n\
+                 print('e2 itself')",
+                &mut second,
+            )
+            .await;
+            assert_eq!(next.status, "ok", "{next:?}");
+            assert_eq!(next.stdout, "e2 itself\n", "{next:?}");
+            assert_eq!(next.host_calls, 0);
+            assert!(next.failed_calls.is_empty(), "{next:?}");
+            // Two lines ended, and the rest of a third.
+            assert_eq!(next.late_output_dropped, Some(3), "{next:?}");
+            assert_eq!(
+                second.named,
+                Vec::<String>::new(),
+                "a thread of the first execution's, and one made in none, never acts as the \
+                 second's"
+            );
+            let said = run(&kernel, "e3", "seen", &mut recorder()).await;
+            assert_eq!(
+                said.result.as_deref(),
+                Some("['a host call is answered only while the execution that makes it runs']"),
+                "{said:?}"
+            );
+            assert_eq!(said.late_output_dropped, None, "said once");
+            kernel.shutdown(Duration::from_secs(5)).await;
+        });
+    }
+
+    // Judgment: a work item a thread pool is given carries its submitter's
+    // execution, since a pool's threads outlive the execution that made them; a
+    // pool an earlier execution made serves a later one as that one, and the
+    // earlier one as itself.
+    #[test]
+    fn a_pool_an_earlier_execution_made_serves_each_execution_as_itself() {
+        let runtime = runtime();
+        let lab = Lab::new();
+        rt().block_on(async {
+            let kernel = lab.kernel(&runtime).await;
+            let mut first = recorder();
+            let made = run(
+                &kernel,
+                "e1",
+                "import asyncio, concurrent.futures\n\
+                 from oath import ProcessHandle\n\
+                 pool = concurrent.futures.ThreadPoolExecutor(1)\n\
+                 pool.submit(lambda: asyncio.run(ProcessHandle('in_e1').status())).result()['status']",
+                &mut first,
+            )
+            .await;
+            assert_eq!(made.result.as_deref(), Some("'RUNNING'"), "{made:?}");
+            assert_eq!(first.named, ["in_e1"]);
+            let mut second = recorder();
+            let later = run(
+                &kernel,
+                "e2",
+                "pool.submit(lambda: asyncio.run(ProcessHandle('in_e2').status())).result()['status']",
+                &mut second,
+            )
+            .await;
+            assert_eq!(later.result.as_deref(), Some("'RUNNING'"), "{later:?}");
+            assert_eq!(second.named, ["in_e2"]);
+            kernel.shutdown(Duration::from_secs(5)).await;
+        });
+    }
+
+    // What an ended execution's thread prints while the host saves or restores
+    // the namespace, between executions, is dropped there too, and counted in
+    // the next execution's result.
+    #[test]
+    fn a_threads_output_read_while_a_namespace_is_saved_or_restored_is_counted_next() {
+        let runtime = runtime();
+        let lab = Lab::new();
+        rt().block_on(async {
+            let kernel = lab.kernel(&runtime).await;
+            run(
+                &kernel,
+                "e1",
+                "import os, threading, time\n\
+                 def late():\n    \
+                     for name in ('go1', 'go2'):\n        \
+                         while not os.path.exists('/workspace/' + name):\n            \
+                             time.sleep(0.02)\n        \
+                         print('printed before', name)\n\
+                 threading.Thread(target=late, daemon=True).start()",
+                &mut recorder(),
+            )
+            .await;
+            std::fs::write(lab.workspace.join("go1"), "").unwrap();
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            let saved = kernel.snapshot(1024 * 1024).await.unwrap();
+            std::fs::write(lab.workspace.join("go2"), "").unwrap();
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            kernel.restore(&saved.document, Vec::new()).await.unwrap();
+            let next = run(&kernel, "e2", "1", &mut recorder()).await;
+            assert_eq!(next.late_output_dropped, Some(2), "{next:?}");
+            kernel.shutdown(Duration::from_secs(5)).await;
+        });
+    }
+
+    /// Refuses every `fs.patch`, its error two lines; answers every other
+    /// call.
+    struct RefusesWrites;
+
+    #[async_trait::async_trait]
+    impl HostCallHandler for RefusesWrites {
+        async fn call(
+            &mut self,
+            service: &str,
+            method: &str,
+            _arguments: serde_json::Value,
+            _stop: tokio::sync::watch::Receiver<bool>,
+        ) -> Result<serde_json::Value, HostCallError> {
+            if (service, method) == ("fs", "patch") {
+                return Err(HostCallError {
+                    kind: "denied".into(),
+                    message: "no filesystem.write over src/lib.rs\nthe rest of it".into(),
+                });
+            }
+            if (service, method) == ("fs", "read") {
+                return Err(HostCallError {
+                    kind: "failed".into(),
+                    message: "x".repeat(300),
+                });
+            }
+            Ok(serde_json::json!({ "status": "RUNNING" }))
+        }
+    }
+
+    // An execution's result names the host calls that failed, each its method
+    // and its error's first line, the first eight in the order they failed and
+    // a count of the rest, so a refusal the code caught and went on past is not
+    // read as success.
+    #[test]
+    fn the_calls_that_failed_are_named_the_first_eight_and_the_rest_counted() {
+        assert_eq!(oath_execution::python::kernel::MAX_FAILED_CALLS_NAMED, 8);
+        let runtime = runtime();
+        let lab = Lab::new();
+        rt().block_on(async {
+            let kernel = lab.kernel(&runtime).await;
+            let ran = run(
+                &kernel,
+                "e1",
+                "from oath import fs, ProcessHandle\n\
+                 try:\n    \
+                     await fs.read('x')\n\
+                 except Exception:\n    \
+                     pass\n\
+                 for i in range(10):\n    \
+                     try:\n        \
+                         await fs.patch('src/lib.rs', [])\n    \
+                     except Exception:\n        \
+                         pass\n\
+                 await ProcessHandle('p').status()\n\
+                 'went on'",
+                &mut RefusesWrites,
+            )
+            .await;
+            assert_eq!(ran.status, "ok", "{ran:?}");
+            assert_eq!(ran.result.as_deref(), Some("'went on'"));
+            assert_eq!(ran.host_calls, 12);
+            assert_eq!(ran.failed_calls.len(), 8, "{ran:?}");
+            // A long first line is cut, marked, to the bound.
+            assert_eq!(ran.failed_calls[0].method, "fs.read");
+            assert_eq!(
+                ran.failed_calls[0].error,
+                format!(
+                    "{}…",
+                    "x".repeat(oath_execution::python::kernel::FAILED_CALL_ERROR_CHARS)
+                )
+            );
+            for call in &ran.failed_calls[1..] {
+                assert_eq!(call.method, "fs.patch");
+                assert_eq!(call.error, "no filesystem.write over src/lib.rs");
+            }
+            assert_eq!(ran.failed_calls_unnamed, 3);
+            let clean = run(&kernel, "e2", "1", &mut RefusesWrites).await;
+            assert!(clean.failed_calls.is_empty() && clean.failed_calls_unnamed == 0);
+            kernel.shutdown(Duration::from_secs(5)).await;
+        });
+    }
 }
 
 mod skill_runner {
@@ -1106,6 +1354,19 @@ def unjson():
 def sleeps():
     import time
     time.sleep(30)
+
+def threaded(path):
+    import asyncio, threading
+    found = {}
+    def read():
+        try:
+            found["read"] = asyncio.run(oath.fs.read(path=path))["text"]
+        except Exception as error:
+            found["refused"] = str(error)
+    thread = threading.Thread(target=read)
+    thread.start()
+    thread.join()
+    return found
 
 def isolated():
     try:
@@ -1262,6 +1523,21 @@ def isolated():
             Ok(serde_json::json!({"read": "hello from the host"}))
         );
         assert_eq!((read.host_calls, calls), (1, vec!["fs.read".to_owned()]));
+        // A thread the export starts carries its invocation, and its host call
+        // is the invocation's.
+        let (threaded, calls) = lab.invoke(
+            &runtime,
+            package.path(),
+            "audit",
+            "threaded",
+            serde_json::json!({"path": "notes.txt"}),
+            long,
+        );
+        assert_eq!(
+            threaded.outcome,
+            Ok(serde_json::json!({"read": "hello from the host"}))
+        );
+        assert_eq!(calls, vec!["fs.read".to_owned()]);
         drop(lab.world);
     }
 

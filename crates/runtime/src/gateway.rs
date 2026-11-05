@@ -400,6 +400,7 @@ fn failed(error: &McpError) -> CapabilityError {
         McpError::Timeout => CapabilityError::Timeout {
             after_ms: u64::try_from(oath_extensions::mcp::client::CALL_TIMEOUT.as_millis())
                 .unwrap_or(u64::MAX),
+            outcome: None,
         },
         // Sent, and the answer lost: what the server did is not known.
         McpError::Interrupted(_) => CapabilityError::Interrupted {

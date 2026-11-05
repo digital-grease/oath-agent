@@ -882,3 +882,291 @@ fn packages_changed_while_a_call_waits_take_the_next_execution_never_the_waiting
         "two kernels, no third"
     );
 }
+
+/// Every regular file under `dir` with another name, which a file `uv`
+/// linked to its cache has: the cache's.
+fn files_with_another_name(dir: &Path) -> Vec<PathBuf> {
+    use std::os::unix::fs::MetadataExt as _;
+    let mut found = Vec::new();
+    let mut pending = vec![dir.to_path_buf()];
+    while let Some(dir) = pending.pop() {
+        for entry in std::fs::read_dir(&dir).unwrap().flatten() {
+            let path = entry.path();
+            let metadata = std::fs::symlink_metadata(&path).unwrap();
+            if metadata.is_dir() {
+                pending.push(path);
+            } else if metadata.is_file() && metadata.nlink() > 1 {
+                found.push(path);
+            }
+        }
+    }
+    found
+}
+
+// A folder's environment installed with `uv`'s `--link-mode hardlink`, as every
+// install was before every install copied, on the filesystem the cache is on,
+// holds the cache's own inodes. `oath doctor` names it, information, with the
+// folder it serves, changing nothing; the next kernel to mount it makes it
+// again first, whole, through `place`, the old one set aside: it shares no
+// inode with the cache after, holds what it held, and the cache is left as it
+// is.
+#[test]
+fn an_environment_linked_to_uvs_cache_is_named_by_doctor_and_made_again_at_its_next_use() {
+    use oath_execution::python::cache_links::{Linking, linking};
+    use oath_execution::python::kernel_env::KernelEnvironments;
+    use oath_execution::python::provision::{ManagedPython, find_uv};
+    let lab = Lab::new();
+    let record = lab.add(&["alpha"]);
+    let digest = record.digest.clone().unwrap();
+    let environments = KernelEnvironments::new(&lab.data);
+    let dir = environments.dir_of(&digest);
+    let managed = ManagedPython::new(&lab.data);
+    let cache = managed.cache();
+    assert_eq!(linking(&dir, &cache).unwrap(), Linking::Own);
+
+    // Installed again over itself as `uv` installed before every install
+    // copied: linked to the cache, from the folder's wheels alone.
+    let runtime = managed.installed().unwrap();
+    let installed = std::process::Command::new(find_uv().unwrap())
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("HOME", lab.dir.path())
+        .env("UV_CACHE_DIR", &cache)
+        .env("UV_NO_CONFIG", "1")
+        .args([
+            "pip",
+            "install",
+            "--quiet",
+            "--reinstall",
+            "--require-hashes",
+            "--no-deps",
+            "--only-binary",
+            ":all:",
+            "--link-mode",
+            "hardlink",
+            "--no-index",
+            "--find-links",
+        ])
+        .arg(lab.wheels())
+        .arg("--python")
+        .arg(runtime.dir.join(&runtime.interpreter))
+        .arg("--target")
+        .arg(dir.join("site"))
+        .arg("-r")
+        .arg(dir.join("requirements.lock"))
+        .output()
+        .unwrap();
+    assert!(
+        installed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&installed.stderr)
+    );
+    let shared = files_with_another_name(&dir);
+    assert!(
+        !shared.is_empty(),
+        "uv linked nothing: the test tests nothing"
+    );
+    let Linking::Linked { files, .. } = linking(&dir, &cache).unwrap() else {
+        panic!("linked to the cache");
+    };
+    assert_eq!(files, shared.len() as u64);
+
+    // Doctor names it, as information, with the folder it serves.
+    let mut findings = oath_store::doctor::Findings::default();
+    oath_runtime::doctor::environments_linked_to_cache(
+        &lab.db,
+        lab.artifacts.as_ref(),
+        &lab.data,
+        &mut findings,
+    )
+    .unwrap();
+    let found = findings.into_vec();
+    let folder = std::fs::canonicalize(lab.folder()).unwrap();
+    let named: Vec<_> = found
+        .iter()
+        .filter(|f| f.kind == oath_store::doctor::FindingKind::EnvironmentLinkedToCache)
+        .collect();
+    assert_eq!(named.len(), 1, "{found:?}");
+    assert_eq!(
+        named[0].subject,
+        format!("kernel environment {} of {}", record.id, folder.display())
+    );
+    assert_eq!(named[0].kind.label(), "environment_linked_to_cache");
+    assert_eq!(
+        named[0].kind.weight(true),
+        oath_store::doctor::Weight::Information
+    );
+    assert!(
+        named[0]
+            .detail
+            .contains(&format!("the kernels of {}", folder.display()))
+            && named[0]
+                .detail
+                .contains("makes it again, whole, the next time it is used"),
+        "{}",
+        named[0].detail
+    );
+    assert!(
+        matches!(linking(&dir, &cache).unwrap(), Linking::Linked { files: after, .. } if after == files),
+        "doctor changed nothing"
+    );
+    let cached: Vec<(u64, u64)> = shared
+        .iter()
+        .map(|path| {
+            use std::os::unix::fs::MetadataExt as _;
+            let found = std::fs::metadata(path).unwrap();
+            (found.dev(), found.ino())
+        })
+        .collect();
+
+    // Its next use makes it again, whole.
+    let session_id = session(
+        &lab,
+        &[python("1", "import alpha\nalpha.WHERE"), text("done")],
+        1,
+    );
+    let seen = lab.observations(session_id).join("\n");
+    assert!(seen.contains("result: 'the folder'"), "{seen}");
+    assert!(
+        files_with_another_name(&dir).is_empty(),
+        "made again, it shares no inode with the cache"
+    );
+    assert_eq!(linking(&dir, &cache).unwrap(), Linking::Own);
+    assert!(dir.join("site/alpha/__init__.py").is_file());
+    let retired = environments.retired();
+    assert_eq!(retired.len(), 1, "the linked one set aside: {retired:?}");
+    // The cache's own files are where they were.
+    let mut still: Vec<(u64, u64)> = files_with_another_name(&retired[0])
+        .iter()
+        .map(|path| {
+            use std::os::unix::fs::MetadataExt as _;
+            let found = std::fs::metadata(path).unwrap();
+            (found.dev(), found.ino())
+        })
+        .collect();
+    still.sort_unstable();
+    let mut cached = cached;
+    cached.sort_unstable();
+    assert_eq!(still, cached, "the cache is left as it is");
+}
+
+// The managed runtime holding a file that is `uv`'s cache's own inode is made
+// again, whole, before a kernel starts on it, the old one set aside, and the
+// kernel starts and runs on the one made again.
+#[test]
+fn a_runtime_linked_to_uvs_cache_is_made_again_before_a_kernel_starts_on_it() {
+    use oath_execution::python::cache_links::{Linking, linking};
+    use oath_execution::python::provision::ManagedPython;
+    let lab = Lab::new();
+    let shared = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("oath-python");
+    let installed = ManagedPython::new(&shared).installed().unwrap();
+    // A data directory of its own, holding a copy of the shared runtime and
+    // a cache of its own, on the filesystem the shared runtime is on.
+    let root = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let data = root.path().join("data");
+    let runtime = data.join("python").join(&installed.id);
+    std::fs::create_dir_all(runtime.parent().unwrap()).unwrap();
+    let copied = std::process::Command::new("cp")
+        .args(["-a", "--reflink=auto"])
+        .arg(&installed.dir)
+        .arg(&runtime)
+        .status()
+        .unwrap();
+    assert!(copied.success());
+    let cache = ManagedPython::new(&data).cache();
+    let cached = cache.join("archive-v0/abc/linked.py");
+    std::fs::create_dir_all(cached.parent().unwrap()).unwrap();
+    std::fs::write(&cached, "LINKED = 1\n").unwrap();
+    std::fs::hard_link(&cached, runtime.join("site/linked.py")).unwrap();
+    assert!(matches!(
+        linking(&runtime, &cache).unwrap(),
+        Linking::Linked { files: 1, .. }
+    ));
+
+    let config = RuntimeConfig::new(
+        lab.folder(),
+        ModelSource::Scripted {
+            script: serde_json::json!({ "turns": [python("1", "import linked\nlinked.LINKED + 1"), text("done")] })
+                .to_string(),
+        },
+    )
+    .granting(tool_capabilities())
+    .unwrap()
+    .with_python(&data);
+    let host = InProcessSessionRuntime::new(
+        Arc::clone(&lab.db),
+        Arc::clone(&lab.writer),
+        Arc::clone(&lab.artifacts),
+        lab.clock.clone(),
+        config,
+    )
+    .unwrap();
+    let session_id = hosted(&host, async {
+        let session_id = host.create_session("linked").await.unwrap();
+        host.prompt(session_id, "go", Cancellation::new())
+            .await
+            .unwrap();
+        session_id
+    });
+    let seen = lab.observations(session_id).join("\n");
+    assert!(seen.contains("result: 2"), "the kernel ran on it: {seen}");
+    assert_eq!(linking(&runtime, &cache).unwrap(), Linking::Own);
+    assert!(files_with_another_name(&runtime).is_empty());
+    let set_aside: Vec<_> = std::fs::read_dir(data.join("python"))
+        .unwrap()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().starts_with(".retired-"))
+        .collect();
+    assert_eq!(set_aside.len(), 1, "{set_aside:?}");
+    assert!(cached.is_file(), "the cache is left as it is");
+}
+
+/// Gives a directory's mode back when dropped, however the test ends, so
+/// its temporary directory can be removed.
+struct ModeBack(PathBuf, u32);
+
+impl Drop for ModeBack {
+    fn drop(&mut self) {
+        use std::os::unix::fs::PermissionsExt as _;
+        let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(self.1));
+    }
+}
+
+// Failing closed: a folder's environment that cannot be judged, or made again,
+// before a kernel mounts it, is not mounted; the kernel starts with the
+// runtime's packages alone and its result says why.
+#[test]
+fn an_environment_that_cannot_be_made_again_is_not_mounted_and_the_result_says_so() {
+    use oath_execution::python::kernel_env::KernelEnvironments;
+    use std::os::unix::fs::PermissionsExt as _;
+    let lab = Lab::new();
+    let record = lab.add(&["alpha"]);
+    let dir = KernelEnvironments::new(&lab.data).dir_of(&record.digest.clone().unwrap());
+    let unreadable = dir.join("site/beta");
+    std::fs::set_permissions(&unreadable, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let _back = ModeBack(unreadable, 0o755);
+    let session_id = session(
+        &lab,
+        &[
+            python(
+                "1",
+                "try:\n    import alpha\n    said = 'mounted'\nexcept ImportError:\n    \
+                 said = 'not mounted'\nsaid",
+            ),
+            text("done"),
+        ],
+        1,
+    );
+    let seen = lab.observations(session_id).join("\n");
+    assert!(seen.contains("result: 'not mounted'"), "{seen}");
+    assert!(
+        seen.contains(
+            "their environment may share files with uv's cache, and could not be made again"
+        ),
+        "{seen}"
+    );
+    assert!(
+        KernelEnvironments::new(&lab.data).retired().is_empty(),
+        "nothing was put in its place"
+    );
+}

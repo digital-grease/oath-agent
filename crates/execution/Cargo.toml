@@ -80,6 +80,9 @@ zbus = { workspace = true }
 # This crate's own tests, with the egress gateway's test seam.
 oath-execution = { path = ".", features = ["egress-test-seam"] }
 tempfile = { workspace = true }
+# Paused time, so a stopped process's drain is shown at its bound without
+# waiting it out.
+tokio = { workspace = true, features = ["test-util"] }
 # What a launch logs, read back to show it never carries a secret's value.
 tracing-subscriber = { workspace = true }
 

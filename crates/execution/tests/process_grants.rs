@@ -1354,6 +1354,55 @@ fn a_revealed_value_is_in_the_granted_processs_exact_environment_and_scrubbed_fr
     assert!(!sandbox.spec.environment.contains(&VARIABLE.to_owned()));
 }
 
+// What a granted process printed before its timeout stopped it is kept, and
+// scrubbed of its value as any run's output is, raw and base64, in its output
+// and its summary.
+#[cfg(target_os = "linux")]
+#[test]
+fn what_a_granted_process_printed_before_its_timeout_is_kept_scrubbed_of_its_value() {
+    let lab = Lab::new();
+    let operation = lab.operation("exec");
+    let process = allowed_once(&lab, operation);
+    let marker = format!("{}.31", 40 + std::process::id() % 1000);
+    let error = runtime()
+        .block_on(async {
+            let mut request = exec(
+                &[
+                    "sh",
+                    "-c",
+                    &format!(
+                        "echo before; printf '%s' \"$API_TOKEN\"; echo; printf '%s' \
+                         \"$API_TOKEN\" | base64; printf '%s' \"$API_TOKEN\" >&2; sleep {marker}"
+                    ),
+                ],
+                reference(VARIABLE, BINDING),
+            );
+            request.timeout_ms = Some(1_000);
+            let authorization =
+                process.authorize_exec(&lab.context(operation), &request.elevation)?;
+            process
+                .exec_authorized(authorization, &request, None, &mut Unjournaled)
+                .await
+        })
+        .unwrap_err();
+    let Some(outcome) = error.stopped_outcome() else {
+        panic!("a timeout carrying its outcome: {error}");
+    };
+    assert!(outcome.timed_out, "{}", outcome.summary);
+    let out = text(&outcome.stdout);
+    let err = text(&outcome.stderr);
+    assert!(out.starts_with("before\n"), "{out}");
+    for (name, form) in [("raw", VALUE.to_owned()), ("base64", base64(VALUE))] {
+        assert!(!out.contains(&form), "{name} in stdout: {out}");
+        assert!(!err.contains(&form), "{name} in stderr: {err}");
+        assert!(!outcome.summary.contains(&form), "{name} in the summary");
+    }
+    assert!(
+        out.contains(&*String::from_utf8_lossy(oath_execution::scrub::REDACTED)),
+        "{out}"
+    );
+}
+
 // While the granted process runs, its value is on no command line of any
 // process of this host's user, and in the environment of the sandbox's own
 // processes alone: not bubblewrap's launcher's, not the trampoline's, and not a

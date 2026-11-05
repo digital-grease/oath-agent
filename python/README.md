@@ -24,7 +24,17 @@ runner. A join and `ProcessHandle.wait()` wait inside the execution too,
 counted against it. `oath.artifacts` has no `view`: `artifact.view`, which
 shows the model an image once, is the model's act alone (item 16), so code
 reads an artifact's lines and its own displays' lines, and the model views the
-image. `handles.py` holds the handles a saved namespace keeps by identity,
+image. A call names the execution its code runs in, and the host answers only a
+call naming the execution running. The kernel starts every `threading.Thread`
+in a copy of the context of the thread that started it, and every thread pool's
+work item in its submitter's, so a thread or a task carries the execution that
+started it: one an ended execution left running is refused when it calls the
+host, raising `HostError`, and what it prints is dropped, the next execution's
+result counting its lines. An execution's result names the host calls that
+failed, so a refusal the code caught and went past is still said.
+`oath.proc.run` of a command past its timeout raises as before, its message's
+first line unchanged and the command's summary, where it stopped, after it.
+`handles.py` holds the handles a saved namespace keeps by identity,
 `ArtifactRef`, `ProcessHandle`, `MemoryRef`, `AgentHandle`, `TaskRef` and
 `ChangeSetRef`, which the host validates before a restore.
 

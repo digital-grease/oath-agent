@@ -720,3 +720,172 @@ fn a_kernel_that_mounted_an_environment_keeps_reading_it_when_it_is_made_again()
     );
     drop(lab.world);
 }
+
+/// A runtime named as this build names its own, and a skill's environment,
+/// under `data`, each holding a file that is the cache's own inode, as `uv`
+/// linked them before every install copied; and the cache's file.
+fn linked_runtime_and_skill(data: &Path) -> (PathBuf, PathBuf, PathBuf) {
+    let python = data.join("python");
+    let cached = python.join("cache/archive-v0/abc/module.py");
+    std::fs::create_dir_all(cached.parent().unwrap()).unwrap();
+    std::fs::write(&cached, "VALUE = 'the wheel'\n").unwrap();
+    let runtime = python.join(ManagedPython::runtime_id());
+    std::fs::create_dir_all(runtime.join("site")).unwrap();
+    std::fs::write(runtime.join("COMPLETE"), "").unwrap();
+    std::fs::write(
+        runtime.join("MANIFEST"),
+        "version=3.13.15\ninterpreter=interpreters/cpython/bin/python3\n",
+    )
+    .unwrap();
+    std::fs::hard_link(&cached, runtime.join("site/module.py")).unwrap();
+    std::fs::write(runtime.join("site/own.py"), "OWN = 1\n").unwrap();
+    let skill = data.join("extensions/environments").join(SKILL_ENVIRONMENT);
+    std::fs::create_dir_all(skill.join("lib")).unwrap();
+    std::fs::write(skill.join("COMPLETE"), "").unwrap();
+    std::fs::hard_link(&cached, skill.join("lib/module.py")).unwrap();
+    std::os::unix::fs::symlink("/opt/oath/python/bin/python3", skill.join("python")).unwrap();
+    (runtime, skill, cached)
+}
+
+/// The name, its digest's hex, of the skill's environment
+/// [`linked_runtime_and_skill`] makes.
+const SKILL_ENVIRONMENT: &str = "6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b";
+
+// The runtime, and a skill's environment, whose files are `uv`'s cache's own
+// are made again, whole, from what they hold, when the host is given them: each
+// then shares no inode with the cache, holds what it held, its links among it,
+// and the old one is set aside, never removed, the cache's file left as it is;
+// one holding files of its own is given as it is.
+#[test]
+fn a_runtime_and_a_skills_environment_linked_to_the_cache_are_made_again_when_given() {
+    use oath_execution::python::skill_env::SkillEnvironments;
+    use std::os::unix::fs::MetadataExt as _;
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    let (runtime_dir, skill_dir, cached) = linked_runtime_and_skill(&data);
+    let cache_inode = std::fs::metadata(&cached).unwrap().ino();
+
+    let given = ManagedPython::new(&data).installed_own().unwrap().unwrap();
+    assert_eq!(given.dir, runtime_dir);
+    assert!(files_with_another_name(&runtime_dir).is_empty());
+    assert_eq!(
+        std::fs::read_to_string(runtime_dir.join("site/module.py")).unwrap(),
+        "VALUE = 'the wheel'\n"
+    );
+    assert!(runtime_dir.join("site/own.py").is_file());
+    assert!(runtime_dir.join("COMPLETE").is_file());
+    let set_aside: Vec<PathBuf> = std::fs::read_dir(data.join("python"))
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with(".retired-")
+        })
+        .collect();
+    assert_eq!(set_aside.len(), 1, "{set_aside:?}");
+    assert_eq!(
+        std::fs::metadata(set_aside[0].join("site/module.py"))
+            .unwrap()
+            .ino(),
+        cache_inode,
+        "the old one set aside whole"
+    );
+
+    let digest: oath_core::artifact::ContentDigest =
+        format!("blake3:{SKILL_ENVIRONMENT}").parse().unwrap();
+    let skills = SkillEnvironments::new(&data);
+    let made = skills.installed_own(&digest).unwrap().unwrap();
+    assert_eq!(made.dir, skill_dir);
+    assert!(files_with_another_name(&skill_dir).is_empty());
+    assert_eq!(
+        std::fs::read_link(skill_dir.join("python")).unwrap(),
+        Path::new("/opt/oath/python/bin/python3")
+    );
+    assert_eq!(std::fs::metadata(&cached).unwrap().ino(), cache_inode);
+    assert!(cached.is_file(), "the cache is left as it is");
+
+    // Given again, each is its own and is not made again.
+    let runtime_inode = std::fs::metadata(&runtime_dir).unwrap().ino();
+    let skill_inode = std::fs::metadata(&skill_dir).unwrap().ino();
+    ManagedPython::new(&data).installed_own().unwrap().unwrap();
+    skills.installed_own(&digest).unwrap().unwrap();
+    assert_eq!(
+        std::fs::metadata(&runtime_dir).unwrap().ino(),
+        runtime_inode
+    );
+    assert_eq!(std::fs::metadata(&skill_dir).unwrap().ino(), skill_inode);
+    let absent: oath_core::artifact::ContentDigest =
+        format!("blake3:{}", "00".repeat(32)).parse().unwrap();
+    assert!(skills.installed_own(&absent).unwrap().is_none());
+}
+
+// A folder's environment installed with `uv`'s `--link-mode hardlink`, on the
+// filesystem the cache is on, is not taken as made by a person's next add of
+// the same packages, which builds it afresh and exchanges it, the linked one
+// set aside, so it holds files of its own after.
+#[test]
+fn a_persons_add_makes_again_an_environment_linked_to_the_cache() {
+    use oath_execution::python::cache_links::{Linking, linking};
+    let runtime = runtime();
+    let folder = Folder::new();
+    Wheel::module("lambda", "1.0", &[("lambda_pkg/__init__.py", "V = 1\n")])
+        .write(&folder.wheels());
+    let environments = folder.environments();
+    let made = environments
+        .make(&runtime, &requirements(&["lambda"]), &folder.source())
+        .unwrap();
+    let dir = made.environment.dir.clone();
+    let cache = ManagedPython::new(&folder.data()).cache();
+    let installed =
+        std::process::Command::new(oath_execution::python::provision::find_uv().unwrap())
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("HOME", folder.dir.path())
+            .env("UV_CACHE_DIR", &cache)
+            .env("UV_NO_CONFIG", "1")
+            .args([
+                "pip",
+                "install",
+                "--quiet",
+                "--reinstall",
+                "--require-hashes",
+                "--no-deps",
+                "--only-binary",
+                ":all:",
+                "--link-mode",
+                "hardlink",
+                "--no-index",
+                "--find-links",
+            ])
+            .arg(folder.wheels())
+            .arg("--python")
+            .arg(runtime.dir.join(&runtime.interpreter))
+            .arg("--target")
+            .arg(dir.join("site"))
+            .arg("-r")
+            .arg(dir.join("requirements.lock"))
+            .output()
+            .unwrap();
+    assert!(
+        installed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&installed.stderr)
+    );
+    assert!(!files_with_another_name(&dir).is_empty(), "linked");
+    assert!(matches!(
+        linking(&dir, &cache).unwrap(),
+        Linking::Linked { .. }
+    ));
+
+    let again = environments
+        .make(&runtime, &requirements(&["lambda"]), &folder.source())
+        .unwrap();
+    assert!(again.newly, "built afresh, never taken as made");
+    assert_eq!(again.environment, made.environment);
+    assert!(files_with_another_name(&dir).is_empty());
+    assert_eq!(linking(&dir, &cache).unwrap(), Linking::Own);
+    assert_eq!(environments.retired().len(), 1, "the linked one set aside");
+}

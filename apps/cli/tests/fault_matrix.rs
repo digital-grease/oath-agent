@@ -652,6 +652,73 @@ fn dispatched_and_then_killed_a_command_is_unknown_and_never_run_again() {
     assert!(listed.contains(&exec.id.to_string()), "{listed}");
 }
 
+// Killed after a command past its timeout had its sandbox ended and its pipes
+// read, and before its output and its end were recorded, a host leaves nothing
+// of the command running; the next start records its process `LOST` as it
+// records any a dead host left, with no output, and settles the operation as it
+// settles an `exec` dispatched and never ended: `UNKNOWN`, and never run again.
+#[test]
+fn killed_once_a_commands_timeout_ended_it_its_process_is_lost_with_no_output() {
+    let lab = Lab::new();
+    let session = lab.session();
+    let marker = format!("{}.53", 50 + std::process::id() % 1000);
+    lab.prompt(
+        session,
+        &[
+            call(
+                "exec",
+                json!({ "argv": ["/bin/sh", "-c", format!("echo before; sleep {marker}")],
+                        "timeout_ms": 1_000 }),
+            ),
+            answer("done"),
+        ],
+        Some("exec.stopped"),
+    );
+    let sleeping = || {
+        let wanted = format!("sleep\0{marker}\0");
+        std::fs::read_dir("/proc").unwrap().flatten().any(|entry| {
+            std::fs::read(entry.path().join("cmdline"))
+                .is_ok_and(|cmdline| String::from_utf8_lossy(&cmdline) == wanted)
+        })
+    };
+    assert!(
+        !sleeping(),
+        "its sandbox was ended before the host was killed"
+    );
+    let exec = lab.operation("exec");
+    assert!(exec.dispatched_at.is_some(), "{exec:?}");
+    let reader = lab.db().reader().unwrap();
+    let recorded = oath_store::repository::process::list_for_operation(&reader, exec.id).unwrap();
+    assert_eq!(recorded.len(), 1);
+    assert_eq!(
+        recorded[0].status,
+        oath_core::process::ProcessStatus::Running,
+        "its end was not recorded"
+    );
+
+    lab.start_a_host();
+    let exec = lab.operation("exec");
+    assert_eq!(exec.status, OperationStatus::Unknown);
+    assert!(
+        exec.error.as_deref().unwrap().contains("did not retry it"),
+        "{exec:?}"
+    );
+    let reader = lab.db().reader().unwrap();
+    let processes = oath_store::repository::process::list_for_operation(&reader, exec.id).unwrap();
+    assert_eq!(processes.len(), 1);
+    let lost = &processes[0];
+    assert_eq!(
+        lost.status,
+        oath_core::process::ProcessStatus::Lost,
+        "{lost:?}"
+    );
+    assert_eq!(lost.exit_code, None);
+    assert_eq!(lost.stdout_artifact_id, None, "no output");
+    assert_eq!(lost.stderr_artifact_id, None, "no output");
+    assert_eq!(lab.operations("exec").len(), 1, "never run again");
+    assert!(!sleeping());
+}
+
 // Killed between the model's answer and its call's dispatch, the answer stands
 // and the call never ran.
 #[test]

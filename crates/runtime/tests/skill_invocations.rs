@@ -147,12 +147,36 @@ struct Lab {
     writer: Arc<EventWriter>,
     artifacts: Arc<dyn ArtifactStore>,
     clock: Arc<FixedClock>,
+    /// The host's data directory: the shared one every Python test
+    /// provisions, or one of the lab's own beside it.
+    data: PathBuf,
+    _data_root: Option<tempfile::TempDir>,
 }
 
 impl Lab {
     /// A lab with the skill installed by a person, as `oath extension
     /// install` installs it.
     fn new() -> Self {
+        Self::installed_in(None)
+    }
+
+    /// The same, its skill's environment made in a data directory of the
+    /// lab's own, whose runtime is the shared one, on the filesystem the
+    /// shared runtime and `uv`'s cache are on, so a test may change the
+    /// environment without reaching another test's.
+    fn with_own_data() -> Self {
+        let root = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+        let data = root.path().join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        std::os::unix::fs::symlink(python_data().join("python"), data.join("python")).unwrap();
+        Self::installed_in(Some((root, data)))
+    }
+
+    fn installed_in(own: Option<(tempfile::TempDir, PathBuf)>) -> Self {
+        let (data_root, data) = match own {
+            Some((root, data)) => (Some(root), data),
+            None => (None, python_data()),
+        };
         let dir = tempfile::tempdir().unwrap();
         let root = std::fs::canonicalize(dir.path()).unwrap();
         write(&root.join("workspace/notes.txt"), "one\ntwo\nthree\n");
@@ -171,12 +195,14 @@ impl Lab {
             writer,
             artifacts,
             clock,
+            data,
+            _data_root: data_root,
         };
         oath_runtime::extensions::install_extension(
             &lab.db,
             &lab.writer,
             lab.clock.as_ref(),
-            &python_data(),
+            &lab.data,
             &lab.directories(),
             &lab.root.join("config/skills/release-audit"),
             LOCAL_USER,
@@ -202,7 +228,7 @@ impl Lab {
         )
         .granting(grants.iter().copied())
         .unwrap()
-        .with_python(python_data())
+        .with_python(&self.data)
         .with_extension_directories(self.directories());
         InProcessSessionRuntime::new(
             Arc::clone(&self.db),
@@ -807,4 +833,87 @@ async fn a_childs_invocation_of_a_handed_export_never_sees_the_persons_folder() 
     assert!(result.contains("\"workspace_readable\":false"), "{result}");
     assert!(!result.contains("HOST-SECRET"), "{result}");
     rt.shutdown().await;
+}
+
+/// The first regular file under `dir`, by name, if it holds one.
+fn a_file_under(dir: &Path) -> Option<PathBuf> {
+    let mut entries: Vec<PathBuf> = std::fs::read_dir(dir)
+        .ok()?
+        .flatten()
+        .map(|entry| entry.path())
+        .collect();
+    entries.sort();
+    entries.into_iter().find_map(|path| {
+        let found = std::fs::symlink_metadata(&path).ok()?;
+        if found.is_file() {
+            Some(path)
+        } else if found.is_dir() {
+            a_file_under(&path)
+        } else {
+            None
+        }
+    })
+}
+
+// A skill's environment holding a file that is `uv`'s cache's own inode, as
+// `uv` linked one before every install copied, is named by `oath doctor`,
+// information, with the skill it serves; the skill's next invocation makes it
+// again first, whole, the old one set aside, and runs.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_skills_environment_linked_to_the_cache_is_named_and_made_again_at_its_next_use() {
+    use oath_execution::python::cache_links::{Linking, linking};
+    use oath_execution::python::skill_env::SkillEnvironments;
+    let lab = Lab::with_own_data();
+    let environments = SkillEnvironments::new(&lab.data);
+    let made = environments.made();
+    assert_eq!(made.len(), 1, "{made:?}");
+    let (name, dir) = made[0].clone();
+    let cache = oath_execution::python::provision::ManagedPython::new(&lab.data).cache();
+    let cached = a_file_under(&cache.join("archive-v0")).expect("uv's cache holds a file");
+    std::fs::hard_link(cached, dir.join("linked.py")).unwrap();
+    assert!(matches!(
+        linking(&dir, &cache).unwrap(),
+        Linking::Linked { files: 1, .. }
+    ));
+
+    let mut findings = oath_store::doctor::Findings::default();
+    oath_runtime::doctor::environments_linked_to_cache(
+        &lab.db,
+        lab.artifacts.as_ref(),
+        &lab.data,
+        &mut findings,
+    )
+    .unwrap();
+    let found = findings.into_vec();
+    let named: Vec<_> = found
+        .iter()
+        .filter(|f| f.kind == oath_store::doctor::FindingKind::EnvironmentLinkedToCache)
+        .collect();
+    assert_eq!(named.len(), 1, "{found:?}");
+    assert_eq!(named[0].subject, format!("skill environment {name}"));
+    assert!(
+        named[0]
+            .detail
+            .contains("it serves acme/release-audit@1.3.0"),
+        "{}",
+        named[0].detail
+    );
+
+    let mut turns =
+        select_and_call("skill.release_audit.count", json!({"path": "notes.txt"})).to_vec();
+    turns.push(text("done"));
+    let session_id = lab.run(&turns, CALLER).await;
+    let (ok, result) = lab
+        .observed(session_id, "skill.release_audit.count")
+        .pop()
+        .unwrap();
+    assert!(ok, "{result}");
+    assert_eq!(linking(&dir, &cache).unwrap(), Linking::Own);
+    assert!(dir.join("linked.py").is_file(), "it holds what it held");
+    let set_aside: Vec<_> = std::fs::read_dir(environments.root())
+        .unwrap()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().starts_with(".retired-"))
+        .collect();
+    assert_eq!(set_aside.len(), 1, "{set_aside:?}");
 }

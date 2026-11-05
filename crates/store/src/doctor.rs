@@ -172,6 +172,12 @@ pub enum FindingKind {
     /// a wildcard on a public suffix, `*.github.io:443`, stored refused one,
     /// which the broker no longer honours.
     GrantPublicSuffix,
+    /// The managed Python runtime, a folder's kernel environment or a
+    /// skill's environment holding files that are `uv`'s cache's own, made
+    /// before every install copied: a change to one would reach the cache and
+    /// every environment made from it after. The host makes it again, whole, the
+    /// next time it is used; doctor changes nothing.
+    EnvironmentLinkedToCache,
 }
 
 impl FindingKind {
@@ -219,6 +225,7 @@ impl FindingKind {
             Self::DiskSpaceLow => "disk_space_low",
             Self::FilesystemUnsafe => "filesystem_unsafe",
             Self::GrantPublicSuffix => "grant_public_suffix",
+            Self::EnvironmentLinkedToCache => "environment_linked_to_cache",
         }
     }
 
@@ -247,7 +254,9 @@ impl FindingKind {
     /// may as well be a network's, and doctor cannot tell which (settles it). A
     /// grant or a standing rule on a public suffix's wildcard is information:
     /// the broker already honours neither, and only the person can say which
-    /// host beneath the suffix they meant.
+    /// host beneath the suffix they meant. An environment linked to `uv`'s
+    /// cache is information: the host makes it again at its next use, and
+    /// nothing has changed it.
     #[must_use]
     pub const fn weight(self, strict: bool) -> Weight {
         match self {
@@ -268,7 +277,8 @@ impl FindingKind {
             | Self::SocketRestrictionUnavailable
             | Self::DataDirectoryExposed
             | Self::DiskSpaceLow
-            | Self::GrantPublicSuffix => Weight::Information,
+            | Self::GrantPublicSuffix
+            | Self::EnvironmentLinkedToCache => Weight::Information,
             _ => Weight::Defect,
         }
     }

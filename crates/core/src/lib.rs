@@ -80,7 +80,9 @@
 //! content as read and as accepted, `read_artifact_id` and `accepted_artifact_id`; and the failpoint
 //! `integration.account_changing`. Its tenth added [`session::AnswerFailure`], the two ways a `FAILED`
 //! turn's model gave no answer the loop could take, cut off or empty, which evaluation counts apart and
-//! `LoopOutcome` does not change for.
+//! `LoopOutcome` does not change for. Its eleventh added the failpoint `exec.stopped`, a command's
+//! sandbox ended for its timeout or a cancellation and its pipes read, its output and its end not yet
+//! recorded.
 
 #![forbid(unsafe_code)]
 

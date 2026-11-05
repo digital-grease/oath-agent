@@ -17,7 +17,10 @@
 //!    is then marked dispatched, through the caller's [`DispatchMark`], the
 //!    last commit before the spawn.
 //! 4. **Launch and wait**, draining both pipes, under the timeout. A timeout
-//!    ends the backend's process, which ends the whole sandbox.
+//!    ends the backend's process, which ends the whole sandbox, and each pipe
+//!    is then read to its end for at most [`STOPPED_DRAIN`] more, into the
+//!    buffers the capture kept across the stop: what it printed before it was
+//!    stopped is kept, bounded and scrubbed as any output is.
 //! 5. **Record the end** with `process.ended`, which also ends the sandbox.
 //!
 //! A launch that fails after registration is `FAILED`, not `sandbox.denied`:
@@ -59,6 +62,16 @@ use crate::sandbox::{
 /// 962 MiB to show the model two kilobytes. 4 MiB keeps a long build log whole
 /// and makes an unbounded producer survivable.
 pub const MAX_CAPTURED_OUTPUT_BYTES: usize = 4 * 1024 * 1024;
+
+/// How long a one-shot process's pipes are read on once the supervisor has
+/// ended its sandbox for a timeout or a cancellation.
+///
+/// **Provisional**: what the pipes still hold. Once the sandbox is ended
+/// nothing in it writes, and a pipe's buffer is read in microseconds; two
+/// seconds is far more than that on a loaded host, and short enough that a pipe
+/// something outside the sandbox held open, which would never end, costs the
+/// call no more than that.
+pub const STOPPED_DRAIN: Duration = Duration::from_secs(2);
 
 /// One process to run.
 pub struct Launch<'a> {
@@ -1411,28 +1424,48 @@ impl ProcessSupervisor {
             }
         };
         // What it prints is scrubbed of its secrets' values as it is read,
-        // before anything keeps it.
+        // before anything keeps it, into buffers the supervisor holds rather
+        // than the reading does, so a stop keeps what was read before it.
         let scrubber = launch.elevated.scrubber();
-        let waited = tokio::select! {
-            finished = tokio::time::timeout(launch.timeout, async {
-                tokio::join!(
-                    capture(stdout_pipe, MAX_CAPTURED_OUTPUT_BYTES, scrubber.clone()),
-                    capture(stderr_pipe, MAX_CAPTURED_OUTPUT_BYTES, scrubber.clone()),
-                    child.wait(),
-                )
-            }) => finished.map_err(|_| Stopped::Timeout),
-            () = cancelled => Err(Stopped::Cancelled),
+        let out = Captured::shared(MAX_CAPTURED_OUTPUT_BYTES, scrubber.clone());
+        let err = Captured::shared(MAX_CAPTURED_OUTPUT_BYTES, scrubber);
+        let mut reading = std::pin::pin!({
+            let (out, err) = (Arc::clone(&out), Arc::clone(&err));
+            async move {
+                tokio::join!(capture(stdout_pipe, out), capture(stderr_pipe, err));
+            }
+        });
+        // The reading, the wait, the timeout and a cancellation, each
+        // polled on its own, so the reading is never dropped part way
+        // while the wait is under way, and a stop knows whether it ended.
+        let mut read = false;
+        let mut exited = None;
+        let waited = {
+            let mut wait = std::pin::pin!(child.wait());
+            let mut deadline = std::pin::pin!(tokio::time::sleep(launch.timeout));
+            let mut cancelled = std::pin::pin!(cancelled);
+            loop {
+                if read && let Some(exited) = exited.take() {
+                    break Ok(exited);
+                }
+                tokio::select! {
+                    () = reading.as_mut(), if !read => read = true,
+                    waited = wait.as_mut(), if exited.is_none() => exited = Some(waited),
+                    () = deadline.as_mut() => break Err(Stopped::Timeout),
+                    () = cancelled.as_mut() => break Err(Stopped::Cancelled),
+                }
+            }
         };
 
         let mut stopped = None;
-        let (status, exit_code, (out, out_total), (err, err_total)) = match waited {
-            Ok((out, err, Ok(exit))) => match exit.code() {
-                Some(code) => (ProcessStatus::Exited, Some(code), out, err),
+        let (status, exit_code) = match waited {
+            Ok(Ok(exit)) => match exit.code() {
+                Some(code) => (ProcessStatus::Exited, Some(code)),
                 // Signalled, and not by the supervisor, which only signals on
-                // a timeout and does not reach this arm.
-                None => (ProcessStatus::Failed, None, out, err),
+                // a stop and does not reach this arm.
+                None => (ProcessStatus::Failed, None),
             },
-            Ok((_, _, Err(error))) => {
+            Ok(Err(error)) => {
                 tracing::warn!(%error, "a registered process could not be waited for");
                 self.walk_before_end(child, protected).await;
                 self.ended(context, process_id, empty_end(ProcessStatus::Failed));
@@ -1448,14 +1481,21 @@ impl ProcessSupervisor {
                 // supervisor's doing, so both are `CANCELLED`.
                 stopped = Some(why);
                 self.backend.stop(child).await;
-                (
-                    ProcessStatus::Cancelled,
-                    None,
-                    (Vec::new(), 0),
-                    (Vec::new(), 0),
-                )
+                // What the pipes still hold, read to their ends for at most
+                // `STOPPED_DRAIN` more: nothing in the sandbox writes now,
+                // and a pipe held open from outside it is given up on.
+                if !read {
+                    drain_stopped(reading.as_mut(), STOPPED_DRAIN).await;
+                }
+                // Its sandbox ended and its pipes read, its output and its
+                // end not yet recorded: a host stopped here leaves its process
+                // for the next start to end `LOST`, with no output.
+                oath_core::failpoint!("exec.stopped");
+                (ProcessStatus::Cancelled, None)
             }
         };
+        let (out, out_total) = take_captured(&out);
+        let (err, err_total) = take_captured(&err);
         let duration_ms = began.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
         // What its cgroup counted: a sandbox the kernel ended at its memory
         // bound, or one refused a task, says so.
@@ -1801,48 +1841,207 @@ const fn empty_end(status: ProcessStatus) -> ProcessEnd {
     }
 }
 
-/// Read a pipe to EOF, keeping at most `limit` bytes and counting the rest.
+/// One stream's capture: what the supervisor keeps of it, across a stop. The
+/// reading writes into it, and the supervisor takes from it once the reading
+/// has ended or been given up on, so what was read before a timeout or a
+/// cancellation is never lost with the reading.
+#[derive(Debug)]
+struct Captured {
+    kept: Vec<u8>,
+    total: u64,
+    limit: usize,
+    scrubber: crate::scrub::Scrubber,
+    /// The scrubber has given up what it held: the stream's end was read,
+    /// or the capture was taken.
+    finished: bool,
+}
+
+/// A capture the reading and the supervisor share.
+type SharedCapture = Arc<std::sync::Mutex<Captured>>;
+
+impl Captured {
+    fn shared(limit: usize, scrubber: crate::scrub::Scrubber) -> SharedCapture {
+        Arc::new(std::sync::Mutex::new(Self {
+            kept: Vec::new(),
+            total: 0,
+            limit,
+            scrubber,
+            finished: false,
+        }))
+    }
+
+    /// Keep `piece`, scrubbed, within the bound, counting it all.
+    fn read(&mut self, piece: &[u8]) {
+        let scrubbed = self.scrubber.feed(piece);
+        self.keep(&scrubbed);
+    }
+
+    fn keep(&mut self, piece: &[u8]) {
+        self.total += piece.len() as u64;
+        if self.kept.len() < self.limit {
+            let room = self.limit - self.kept.len();
+            self.kept.extend_from_slice(&piece[..piece.len().min(room)]);
+        }
+    }
+
+    /// What the scrubber still holds, given up: a value is replaced whole
+    /// before the bound is applied, so the bound cuts only what the
+    /// scrubber already let through. Once.
+    fn finish(&mut self) {
+        if self.finished {
+            return;
+        }
+        self.finished = true;
+        let rest = self.scrubber.finish();
+        self.keep(&rest);
+    }
+}
+
+/// What `capture` kept, and how many bytes the stream produced in all:
+/// finished first, so nothing the scrubber held back is lost when the
+/// reading was given up on before the stream's end.
+fn take_captured(capture: &SharedCapture) -> (Vec<u8>, u64) {
+    let mut capture = capture
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    capture.finish();
+    (std::mem::take(&mut capture.kept), capture.total)
+}
+
+/// Read on what a stopped process's pipes still hold, through `reading`,
+/// for at most `bound` ([`STOPPED_DRAIN`]): until both reach their ends, which
+/// they do at once once nothing in the sandbox is left to write, or the bound
+/// passes, whichever is first. What was read either way is in the captures.
+async fn drain_stopped(
+    reading: std::pin::Pin<&mut impl std::future::Future<Output = ()>>,
+    bound: Duration,
+) {
+    if tokio::time::timeout(bound, reading).await.is_err() {
+        tracing::warn!(
+            seconds = bound.as_secs(),
+            "a stopped process's output did not end once its sandbox had; what was read is kept"
+        );
+    }
+}
+
+/// Read a pipe to EOF into `into`, keeping at most its bound and counting
+/// the rest.
 ///
 /// Draining past the cap rather than stopping at it is deliberate: a child
 /// whose pipe fills blocks forever and would be killed by the timeout instead
 /// of finishing, which turns a chatty command into a cancelled one. The count
-/// is returned so the summary can say what was dropped rather than quietly
+/// is kept so the summary can say what was dropped rather than quietly
 /// presenting a prefix as the whole.
 ///
-/// Every byte passes through `scrubber` first, so what is kept and counted
-/// is the stream with its process's secrets replaced.
-async fn capture(
-    pipe: Option<impl tokio::io::AsyncRead + Unpin>,
-    limit: usize,
-    mut scrubber: crate::scrub::Scrubber,
-) -> (Vec<u8>, u64) {
+/// Every byte passes through the capture's scrubber first, so what is kept
+/// and counted is the stream with its process's secrets replaced.
+async fn capture(pipe: Option<impl tokio::io::AsyncRead + Unpin>, into: SharedCapture) {
     use tokio::io::AsyncReadExt as _;
 
+    let lock = || {
+        into.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    };
     let Some(mut pipe) = pipe else {
-        return (Vec::new(), 0);
+        lock().finish();
+        return;
     };
-    let mut kept = Vec::new();
-    let mut total = 0u64;
     let mut buffer = [0u8; 8192];
-    let keep = |piece: &[u8], kept: &mut Vec<u8>, total: &mut u64| {
-        *total += piece.len() as u64;
-        if kept.len() < limit {
-            let room = limit - kept.len();
-            kept.extend_from_slice(&piece[..piece.len().min(room)]);
-        }
-    };
     loop {
         match pipe.read(&mut buffer).await {
             Ok(0) | Err(_) => break,
-            Ok(read) => {
-                let scrubbed = scrubber.feed(&buffer[..read]);
-                keep(&scrubbed, &mut kept, &mut total);
-            }
+            Ok(read) => lock().read(&buffer[..read]),
         }
     }
-    // A value is replaced whole before the bound is applied, so the bound
-    // cuts only what the scrubber already let through.
-    let rest = scrubber.finish();
-    keep(&rest, &mut kept, &mut total);
-    (kept, total)
+    lock().finish();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::AsyncWriteExt as _;
+
+    // The drain's bound is two seconds.
+    #[test]
+    fn a_stopped_processs_pipes_are_read_on_for_two_seconds() {
+        assert_eq!(STOPPED_DRAIN, Duration::from_secs(2));
+    }
+
+    // A pipe something outside the sandbox held open, which never ends, is read
+    // on for the drain's bound and no longer, and what it held until then is
+    // kept.
+    #[tokio::test(start_paused = true)]
+    async fn a_pipe_held_open_past_a_stop_is_read_for_its_bound_and_what_it_held_is_kept() {
+        let (mut writer, reader) = tokio::io::duplex(64);
+        writer.write_all(b"before\n").await.unwrap();
+        let out = Captured::shared(MAX_CAPTURED_OUTPUT_BYTES, crate::scrub::Scrubber::none());
+        let mut reading = std::pin::pin!(capture(Some(reader), Arc::clone(&out)));
+        let began = tokio::time::Instant::now();
+        drain_stopped(reading.as_mut(), STOPPED_DRAIN).await;
+        assert_eq!(began.elapsed(), STOPPED_DRAIN);
+        assert_eq!(take_captured(&out), (b"before\n".to_vec(), 7));
+        drop(writer);
+    }
+
+    // A pipe whose writers are gone, as a stopped sandbox's are, is read to its
+    // end at once, never waiting out the bound.
+    #[tokio::test(start_paused = true)]
+    async fn a_pipe_whose_writers_are_gone_is_read_to_its_end_at_once() {
+        let (mut writer, reader) = tokio::io::duplex(64);
+        writer.write_all(b"before\nafter\n").await.unwrap();
+        drop(writer);
+        let out = Captured::shared(MAX_CAPTURED_OUTPUT_BYTES, crate::scrub::Scrubber::none());
+        let mut reading = std::pin::pin!(capture(Some(reader), Arc::clone(&out)));
+        let began = tokio::time::Instant::now();
+        drain_stopped(reading.as_mut(), STOPPED_DRAIN).await;
+        assert!(began.elapsed() < STOPPED_DRAIN);
+        assert_eq!(take_captured(&out).0, b"before\nafter\n");
+    }
+
+    // What a capture given up on at a stop holds is scrubbed, a value the
+    // scrubber held back part way replaced too, and bounded, the rest counted.
+    #[tokio::test(start_paused = true)]
+    async fn what_a_capture_given_up_on_holds_is_scrubbed_and_bounded() {
+        const VALUE: &[u8] = b"hunter2-is-the-value";
+        let (mut writer, reader) = tokio::io::duplex(256);
+        writer
+            .write_all(b"one hunter2-is-the-value two hunter2-is")
+            .await
+            .unwrap();
+        let out = Captured::shared(
+            MAX_CAPTURED_OUTPUT_BYTES,
+            crate::scrub::Scrubber::for_values([VALUE]),
+        );
+        let mut reading = std::pin::pin!(capture(Some(reader), Arc::clone(&out)));
+        drain_stopped(reading.as_mut(), STOPPED_DRAIN).await;
+        let (kept, _) = take_captured(&out);
+        let kept = String::from_utf8_lossy(&kept).into_owned();
+        assert!(kept.starts_with("one "), "{kept}");
+        assert!(!kept.contains("hunter2"), "{kept}");
+        assert!(
+            kept.contains(&*String::from_utf8_lossy(crate::scrub::REDACTED)),
+            "{kept}"
+        );
+
+        // What the scrubber held back, in case it began a value, is given
+        // up as it was once it cannot: nothing of the stream is lost.
+        let (mut writer, reader) = tokio::io::duplex(256);
+        writer.write_all(b"the end: hun").await.unwrap();
+        let held = Captured::shared(
+            MAX_CAPTURED_OUTPUT_BYTES,
+            crate::scrub::Scrubber::for_values([VALUE]),
+        );
+        let mut reading = std::pin::pin!(capture(Some(reader), Arc::clone(&held)));
+        drain_stopped(reading.as_mut(), STOPPED_DRAIN).await;
+        assert_eq!(take_captured(&held), (b"the end: hun".to_vec(), 12));
+        drop(writer);
+
+        let (mut writer, reader) = tokio::io::duplex(256);
+        writer.write_all(&[b'x'; 100]).await.unwrap();
+        let bounded = Captured::shared(16, crate::scrub::Scrubber::none());
+        let mut reading = std::pin::pin!(capture(Some(reader), Arc::clone(&bounded)));
+        drain_stopped(reading.as_mut(), STOPPED_DRAIN).await;
+        assert_eq!(take_captured(&bounded), (vec![b'x'; 16], 100));
+        drop(writer);
+    }
 }

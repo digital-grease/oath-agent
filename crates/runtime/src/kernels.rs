@@ -524,6 +524,7 @@ impl PythonHost {
                 OnHost::Made(made) => {
                     return WantedEnvironment {
                         mount: Some(made),
+                        lock: bytes,
                         note: None,
                     };
                 }
@@ -536,6 +537,7 @@ impl PythonHost {
         };
         WantedEnvironment {
             mount: None,
+            lock: Vec::new(),
             note: Some(format!(
                 "the folder's packages ({}) were not given to this kernel: {why}; the person \
                  makes them again with `oath python add` in the folder",
@@ -568,6 +570,18 @@ impl PythonHost {
         wanted: &WantedEnvironment,
     ) -> RuntimeResult<SessionKernel> {
         let runtime = self.runtime(&owner).await?;
+        let own;
+        let wanted = match self.own_environment(wanted).await {
+            None => wanted,
+            Some(why) => {
+                own = WantedEnvironment {
+                    mount: None,
+                    lock: Vec::new(),
+                    note: Some(why),
+                };
+                &own
+            }
+        };
         let context = owner.context();
         let workspace_root = self.roots.path(owner.workspace_id).ok_or_else(|| {
             RuntimeError::Configuration("the session's workspace is not open on this host".into())
@@ -681,6 +695,32 @@ impl PythonHost {
         Ok(started)
     }
 
+    /// Why the environment `wanted` mounts is not given after all, if it is
+    /// not: one found linked to `uv`'s cache is made again first, whole,
+    /// before it is mounted, and one that cannot be is not mounted, failing
+    /// closed.
+    async fn own_environment(&self, wanted: &WantedEnvironment) -> Option<String> {
+        let (Some(made), Some(data_dir)) = (wanted.mount.clone(), self.data_dir.clone()) else {
+            return None;
+        };
+        let lock = wanted.lock.clone();
+        let owned = tokio::task::spawn_blocking(move || {
+            KernelEnvironments::new(&data_dir).own_for_mount(&made, &lock)
+        })
+        .await;
+        let error = match owned {
+            Ok(Ok(())) => return None,
+            Ok(Err(error)) => error.to_string(),
+            Err(error) => error.to_string(),
+        };
+        tracing::warn!(%error, "a folder's environment linked to uv's cache could not be made again");
+        Some(format!(
+            "the folder's packages were not given to this kernel: their environment may share \
+             files with uv's cache, and could not be made again ({error}); the person makes them \
+             again with `oath python add` in the folder"
+        ))
+    }
+
     /// The installed runtime, or one provisioned now if policy lets the host
     /// do that unasked.
     async fn runtime(&self, owner: &KernelOwner) -> RuntimeResult<Runtime> {
@@ -689,7 +729,15 @@ impl PythonHost {
                 "this host runs no Python: no data directory is set",
             ))
         })?;
-        if let Some(runtime) = ManagedPython::new(&data_dir).installed() {
+        // Made again first, whole, when it is found linked to `uv`'s cache;
+        // one that cannot be is not given.
+        let dir = data_dir.clone();
+        let installed =
+            tokio::task::spawn_blocking(move || ManagedPython::new(&dir).installed_own())
+                .await
+                .map_err(|e| RuntimeError::Python(python_error(&e.to_string())))?
+                .map_err(RuntimeError::Python)?;
+        if let Some(runtime) = installed {
             return Ok(runtime);
         }
         let auto = oath_execution::setting::permits_or_not(
@@ -1487,6 +1535,9 @@ fn note(session: &SessionKernel, text: String) {
 struct WantedEnvironment {
     /// The environment to mount, made for this runtime.
     mount: Option<KernelEnvironmentDir>,
+    /// The list it was recorded with, which putting it in place again
+    /// checks.
+    lock: Vec<u8>,
     /// Why the folder's recorded packages are not given, when they are not.
     note: Option<String>,
 }
@@ -1507,7 +1558,7 @@ fn python_error(detail: &str) -> oath_execution::python::provision::ProvisionErr
 /// Whether `error` means the kernel must be replaced.
 pub(crate) fn ends_the_kernel(error: &KernelError) -> Option<KernelEndReason> {
     match error {
-        KernelError::Unresponsive => Some(KernelEndReason::Unresponsive),
+        KernelError::Unresponsive { .. } => Some(KernelEndReason::Unresponsive),
         KernelError::Channel(_) | KernelError::Protocol(_) | KernelError::DidNotStart(_) => {
             Some(KernelEndReason::Crashed)
         }
@@ -1523,7 +1574,7 @@ mod tests {
         // The documentation reading's second finding: a save or a restore
         // that ran out of time is `UNRESPONSIVE`, not `CRASHED`.
         assert_eq!(
-            ends_the_kernel(&KernelError::Unresponsive),
+            ends_the_kernel(&KernelError::Unresponsive { partial: None }),
             Some(KernelEndReason::Unresponsive)
         );
         assert_eq!(

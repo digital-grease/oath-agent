@@ -410,6 +410,10 @@ pub struct ExecOutcome {
     pub duration_ms: u64,
     /// Whether the timeout stopped it.
     pub timed_out: bool,
+    /// Whether a cancellation of the work it served stopped it. Left out when
+    /// it was not, as every outcome reads.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cancelled: bool,
     /// A bounded human-readable summary.
     pub summary: String,
     /// Standard output, inline or as an artifact.
@@ -466,8 +470,10 @@ pub trait ProcessCapability: Send + Sync + std::fmt::Debug {
     ///
     /// Returns [`CapabilityError::NotAuthorized`] if the authorization does not
     /// cover it, [`CapabilityError::Timeout`] if the child outran its limit,
-    /// [`CapabilityError::Cancelled`] if it was ended by a cancellation, and
-    /// [`CapabilityError::ProcessFailed`] if it could not be started.
+    /// [`CapabilityError::Cancelled`] if it was ended by a cancellation, each
+    /// carrying its outcome as far as it went, what it printed before its
+    /// sandbox was ended, and [`CapabilityError::ProcessFailed`] if it could
+    /// not be started.
     async fn exec_authorized(
         &self,
         authorization: Authorization,
@@ -1245,25 +1251,27 @@ impl ProcessCapability for LocalProcess {
                 elevated,
             })
             .await?;
-        if supervised.stopped == Some(crate::supervisor::Stopped::Cancelled) {
-            // Ended by the supervisor because the work was cancelled. What it
-            // did before then is not known, so like a timeout this is not a
-            // failure the record may promise never happened.
-            return Err(CapabilityError::Cancelled);
-        }
-        if supervised.timed_out() {
-            // The sandbox, and everything in it, has ended. What it did before
-            // it ended is not known, which is why a timed-out operation is
-            // `UNKNOWN` rather than `FAILED`.
-            return Err(CapabilityError::Timeout {
-                after_ms: timeout_ms,
-            });
-        }
-
+        let stopped = supervised.stopped;
         let (out, err) = &supervised.kept;
         let (out_total, err_total) = supervised.produced;
         let truncated = out_total > out.len() as u64 || err_total > err.len() as u64;
-        let mut summary = summarize(program, supervised.exit_code, out, err);
+        let mut summary = match stopped {
+            None => summarize(program, supervised.exit_code, out, err),
+            // Stopped by the supervisor: what it printed before then, its
+            // tail where it stopped.
+            Some(crate::supervisor::Stopped::Timeout) => summarize_as(
+                program,
+                &format!("was stopped at its timeout of {timeout_ms}ms"),
+                out,
+                err,
+            ),
+            Some(crate::supervisor::Stopped::Cancelled) => summarize_as(
+                program,
+                "was stopped when the work it served was cancelled",
+                out,
+                err,
+            ),
+        };
         // A bound its sandbox reached, as recorded.
         if let Some(limit) = supervised.limit_reached {
             summary.push('\n');
@@ -1281,17 +1289,36 @@ impl ProcessCapability for LocalProcess {
             ));
         }
 
-        Ok(ExecOutcome {
+        let outcome = ExecOutcome {
             program: program.clone(),
             exit_code: supervised.exit_code,
             duration_ms: supervised.duration_ms,
-            timed_out: false,
+            timed_out: stopped == Some(crate::supervisor::Stopped::Timeout),
+            cancelled: stopped == Some(crate::supervisor::Stopped::Cancelled),
             summary,
             stdout: supervised.stdout,
             stderr: supervised.stderr,
             protected_paths: supervised.protected_paths,
             limit_reached: supervised.limit_reached,
-        })
+        };
+        match stopped {
+            None => Ok(outcome),
+            // Ended by the supervisor because the work was cancelled. What it
+            // did before then is not known, so like a timeout this is not a
+            // failure the record may promise never happened; what it printed
+            // until then is its outcome's.
+            Some(crate::supervisor::Stopped::Cancelled) => Err(CapabilityError::Cancelled {
+                outcome: Some(Box::new(outcome)),
+            }),
+            // The sandbox, and everything in it, has ended. What it did before
+            // it ended is not known, which is why a timed-out operation is
+            // `UNKNOWN` rather than `FAILED`; what it printed until then is
+            // kept, so the model sees where it stopped.
+            Some(crate::supervisor::Stopped::Timeout) => Err(CapabilityError::Timeout {
+                after_ms: timeout_ms,
+                outcome: Some(Box::new(outcome)),
+            }),
+        }
     }
 }
 
@@ -1680,6 +1707,11 @@ fn summarize(program: &str, exit_code: Option<i32>, stdout: &[u8], stderr: &[u8]
         Some(code) => format!("exited {code}"),
         None => "was signalled".to_owned(),
     };
+    summarize_as(program, &status, stdout, stderr)
+}
+
+/// A bounded description of how a command went, its `status` as given.
+fn summarize_as(program: &str, status: &str, stdout: &[u8], stderr: &[u8]) -> String {
     let mut summary = format!(
         "{program} {status}; {} bytes stdout, {} bytes stderr",
         stdout.len(),

@@ -84,6 +84,62 @@ impl SkillEnvironments {
             .then_some(Environment { dir })
     }
 
+    /// The environment `digest` names, as a skill's runner is given it: made
+    /// again first, whole, from what it holds, when its files are found to
+    /// be `uv`'s cache's own ([`super::cache_links`]); `None` when it is not
+    /// made.
+    ///
+    /// Blocking: it walks the environment, and copies it when it is made
+    /// again.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProvisionError::Io`] when one found linked could not be
+    /// made again, and then it is not given.
+    pub fn installed_own(
+        &self,
+        digest: &ContentDigest,
+    ) -> Result<Option<Environment>, ProvisionError> {
+        let Some(made) = self.installed(digest) else {
+            return Ok(None);
+        };
+        if let Some(why) = super::cache_links::to_make_again(&made.dir, &self.python.cache()) {
+            tracing::warn!(environment = %made.dir.display(), %why,
+                "a skill's environment shares files with uv's cache; making it again");
+            super::cache_links::make_again(&made.dir, &self.root)?;
+        }
+        Ok(Some(made))
+    }
+
+    /// Every environment made, by its name, its digest's hex, and where it
+    /// is: what `oath doctor` judges.
+    #[must_use]
+    pub fn made(&self) -> Vec<(String, PathBuf)> {
+        let Ok(entries) = std::fs::read_dir(&self.root) else {
+            return Vec::new();
+        };
+        let mut found: Vec<(String, PathBuf)> = entries
+            .flatten()
+            .filter(|entry| !entry.file_name().to_string_lossy().starts_with('.'))
+            .filter(|entry| entry.path().join("COMPLETE").is_file())
+            .map(|entry| {
+                (
+                    entry.file_name().to_string_lossy().into_owned(),
+                    entry.path(),
+                )
+            })
+            .collect();
+        found.sort();
+        found
+    }
+
+    /// The directory environments are kept in, where one made again is set
+    /// aside and its copy made.
+    #[must_use]
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
     /// Make the environment `digest` names, holding `requirements`, on
     /// `runtime`; or return it if it is made. `digest` is the skill's
     /// environment digest, which covers `requirements`.
@@ -152,7 +208,7 @@ impl SkillEnvironments {
         // Canonical, so the links `uv` writes name the path rewritten below.
         let runtime_dir = std::fs::canonicalize(&runtime.dir).map_err(io(&runtime.dir))?;
         let host_interpreter = runtime_dir.join(&runtime.interpreter);
-        let cache = self.python.root().join("cache");
+        let cache = self.python.cache();
         let home = self.root.join(".home");
         std::fs::create_dir_all(&home).map_err(io(&home))?;
         run(

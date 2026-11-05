@@ -336,6 +336,83 @@ async fn a_restart_interrupts_the_running_execution_saves_and_the_next_kernel_re
     assert!(said.contains("restored from the last save"), "{said}");
 }
 
+// Across a person's restart: a thread the first cell left calls `oath.fs` again
+// and again, and prints, while the second cell runs and while the restart waits
+// for the second cell's calls and saves. Every call is refused, in the words a
+// task's is, none is an operation and none holds the restart; what it prints is
+// dropped and the interrupted cell's outcome counts it; and the refusals the
+// thread kept are restored into the next kernel.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_earlier_cells_thread_is_refused_across_a_restart_and_its_print_counted() {
+    let lab = Lab::new();
+    let host = lab.python_host(&[
+        python(
+            "import asyncio, threading, time\nimport oath\nseen = []\n\
+             go = threading.Event()\n\
+             def late():\n    go.wait(30)\n    while True:\n        try:\n            \
+             asyncio.run(oath.fs.read('src/lib.rs'))\n            seen.append('read')\n        \
+             except Exception as e:\n            seen.append(str(e))\n        \
+             print('from the thread')\n        time.sleep(0.05)\n\
+             threading.Thread(target=late, daemon=True).start()",
+        ),
+        python(&marks_then_runs("go.set()\ntime.sleep(0.5)")),
+        python("sorted(set(seen))"),
+        text("done"),
+    ]);
+    let workspace = lab.workspace();
+    let (session_id, restarted) = hosted(&host, async {
+        let session_id = host.create_session("threads").await.unwrap();
+        let person = lab.person(session_id);
+        let turn = host.prompt(session_id, "go", Cancellation::new());
+        let restart = async {
+            running(&workspace).await;
+            host.restart_kernel(person, session_id, false).await
+        };
+        let (outcome, restarted) = tokio::join!(turn, restart);
+        outcome.unwrap();
+        (session_id, restarted.unwrap())
+    })
+    .await;
+    assert!(!restarted.stopped, "the code answered its interrupt");
+    assert!(restarted.saved.is_some(), "{restarted:?}");
+    let interrupted = restarted.interrupted.expect("the second cell, interrupted");
+    let reason = lab
+        .events(session_id)
+        .into_iter()
+        .find_map(|e| match e.payload {
+            DomainEvent::OperationUnknown(unknown) if unknown.operation_id == interrupted => {
+                Some(unknown.reason)
+            }
+            _ => None,
+        })
+        .expect("operation.unknown");
+    assert!(
+        reason.contains("lines from an earlier execution's thread were dropped")
+            || reason.contains("1 line from an earlier execution's thread was dropped"),
+        "{reason}"
+    );
+    assert!(!reason.contains("from the thread"), "{reason}");
+    let said = lab.last_execution(session_id);
+    assert!(
+        said.contains(
+            "result: ['a host call is answered only while the execution that makes it runs']"
+        ),
+        "every call refused, and restored: {said}"
+    );
+    let calls: Vec<String> = lab
+        .events(session_id)
+        .into_iter()
+        .filter_map(|e| match e.payload {
+            DomainEvent::OperationStarted(started) => Some(started.kind),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        calls, ["python.execute"; 3],
+        "none of the thread's calls was an operation"
+    );
+}
+
 // A clean restart records `kernel.namespace.discarded` naming the latest save,
 // and the next kernel restores nothing; the saves stay as the session's
 // artifacts; and a save made after the discard is restored again by the kernel

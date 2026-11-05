@@ -696,24 +696,95 @@ fn large_output_becomes_an_artifact_rather_than_travelling_inline() {
     }
 }
 
+// A command past its timeout is stopped, its whole sandbox ended, and keeps
+// what it printed before then: its outcome, `timed_out` set and no exit code,
+// its output bounded as any run's is, its preview and its artifact, and the
+// class `Timeout`; its sandbox's pipes read on for no more than the drain's
+// bound, and nothing of it left running.
 #[test]
-fn a_process_that_outruns_its_timeout_is_stopped() {
+fn a_process_that_outruns_its_timeout_is_stopped_and_keeps_what_it_printed() {
     let f = Fixture::with(&["process.exec"]);
+    let marker = format!("{}.29", 30 + std::process::id() % 1000);
+    let began = std::time::Instant::now();
     let error = runtime()
         .block_on(f.process().exec(
             &f.context,
             &ExecRequest {
                 elevation: Default::default(),
-                argv: vec!["/bin/sh".into(), "-c".into(), "sleep 30".into()],
+                argv: vec![
+                    "/bin/sh".into(),
+                    "-c".into(),
+                    format!("echo before; head -c 4200000 /dev/zero; sleep {marker}"),
+                ],
                 cwd: None,
-                timeout_ms: Some(250),
+                timeout_ms: Some(1_000),
             },
         ))
         .unwrap_err();
+    let elapsed = began.elapsed();
+    let CapabilityError::Timeout {
+        after_ms: 1_000,
+        outcome: Some(outcome),
+    } = &error
+    else {
+        panic!("a timeout carrying its outcome: {error}");
+    };
+    assert!(outcome.timed_out);
+    assert!(!outcome.cancelled);
+    assert_eq!(outcome.exit_code, None);
+    assert!(!outcome.succeeded());
+    // Bounded as any run's output: the first four MiB kept, the rest
+    // counted, and the summary saying so and where it stopped.
+    let max = oath_execution::supervisor::MAX_CAPTURED_OUTPUT_BYTES;
+    match &outcome.stdout {
+        ResultPayload::Summarized {
+            preview,
+            artifact_id,
+            total_bytes,
+        } => {
+            assert!(preview.starts_with("before\n"), "{preview:?}");
+            assert_eq!(*total_bytes, max as u64);
+            let stored = f.artifacts.get(*artifact_id).unwrap();
+            assert!(stored.starts_with(b"before\n"));
+            assert_eq!(stored.len(), max);
+        }
+        other => panic!("expected the output stored, got {other:?}"),
+    }
     assert!(
-        matches!(error, CapabilityError::Timeout { after_ms: 250 }),
-        "{error}"
+        outcome
+            .summary
+            .starts_with("/bin/sh was stopped at its timeout of 1000ms"),
+        "{}",
+        outcome.summary
     );
+    assert!(
+        outcome.summary.contains(&format!(
+            "output truncated: 4200007 bytes stdout and 0 bytes stderr were produced; the first \
+             {max} of each were kept"
+        )),
+        "{}",
+        outcome.summary
+    );
+    // Its sandbox ended at the timeout, so its pipes ended at once, and the
+    // drain's bound was never waited out.
+    assert!(
+        elapsed
+            < std::time::Duration::from_millis(1_000) + oath_execution::supervisor::STOPPED_DRAIN,
+        "the stop took {elapsed:?}"
+    );
+    assert!(
+        !host_has_process_with(&marker),
+        "the command outlived its timeout"
+    );
+}
+
+/// Whether a host process is sleeping for `marker` seconds.
+fn host_has_process_with(marker: &str) -> bool {
+    let wanted = format!("sleep\0{marker}\0");
+    std::fs::read_dir("/proc").unwrap().flatten().any(|entry| {
+        std::fs::read(entry.path().join("cmdline"))
+            .is_ok_and(|cmdline| String::from_utf8_lossy(&cmdline) == wanted)
+    })
 }
 
 #[test]

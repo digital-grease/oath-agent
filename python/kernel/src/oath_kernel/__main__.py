@@ -23,6 +23,14 @@ Threads:
   whichever thread sent them. No other thread writes to it, so a signal can
   never leave half a frame behind.
 - two forwarders read what is written to descriptors 1 and 2.
+
+A thread user code starts runs in a copy of the context of the thread that
+started it, so it carries the execution it was started in, as an asyncio task
+does: its host calls name that execution, and once it has ended the host
+refuses them; what it prints is stamped with that execution, and the host drops
+it and counts it in the next execution's result. What it writes to descriptor 1
+or 2 directly cannot be told from the running execution's, and is forwarded as
+that.
 """
 
 import codecs
@@ -151,7 +159,13 @@ class FrameStream(io.TextIOBase):
 
     def write(self, text):
         if text:
-            self._kernel.output(self._name, text)
+            # Stamped with the execution the writing thread or task was made
+            # in, so what a thread an ended execution left writes is dropped
+            # by the host and counted, never taken for the running one's; one
+            # made in none, the running execution's, as a raw descriptor's is.
+            import oath._channel as host
+
+            self._kernel.output(self._name, text, host.made_in())
         return len(text)
 
     def flush(self):
@@ -184,10 +198,13 @@ class Kernel:
 
     # ── Output ────────────────────────────────────────────────────────────
 
-    def output(self, stream, text):
+    def output(self, stream, text, execution=None):
+        """Send `text` as `stream` frames, stamped with `execution`, or with
+        the execution running when it is None."""
+        stamp = self.execution if execution is None else execution
         for start in range(0, len(text), _CHUNK):
             self.channel.send(
-                {"type": stream, "execution_id": self.execution, "text": text[start : start + _CHUNK]}
+                {"type": stream, "execution_id": stamp, "text": text[start : start + _CHUNK]}
             )
 
     def forward(self, descriptor, stream):
@@ -522,6 +539,11 @@ def _fingerprint():
 
 
 def main():
+    import oath._channel as host
+
+    # Before any thread of the kernel's own and any user code: every thread
+    # started from now on carries the execution that started it.
+    host.carry_into_threads()
     reading, writing, pipes = _take_channel()
     kernel = Kernel(Channel(reading, writing), pipes)
 
@@ -538,8 +560,6 @@ def main():
     sys.stderr = FrameStream(kernel, "stderr")
     for name, descriptor in pipes.items():
         threading.Thread(target=kernel.forward, args=(descriptor, name), daemon=True).start()
-
-    import oath._channel as host
 
     host.install(kernel.channel.send)
 

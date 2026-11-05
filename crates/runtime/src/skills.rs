@@ -426,17 +426,46 @@ impl ExtensionHost {
                 identity.qualified()
             )
         };
-        let runtime = ManagedPython::new(&launcher.data_dir)
-            .installed()
-            .ok_or_else(|| skill_failed(FailureKind::Dependency, &install_again(), None))?;
         let manifest = call
             .installed
             .skill
             .manifest
             .as_ref()
             .expect("an installed skill is executable");
-        let environment = SkillEnvironments::new(&launcher.data_dir)
-            .installed(&manifest.environment_digest)
+        // The runtime and the skill's environment, each made again first,
+        // whole, when found linked to `uv`'s cache; one that cannot be is
+        // not given, and nothing runs.
+        let owned = {
+            let data_dir = launcher.data_dir.clone();
+            let digest = manifest.environment_digest.clone();
+            tokio::task::spawn_blocking(move || {
+                Ok::<_, oath_execution::python::provision::ProvisionError>((
+                    ManagedPython::new(&data_dir).installed_own()?,
+                    SkillEnvironments::new(&data_dir).installed_own(&digest)?,
+                ))
+            })
+            .await
+        };
+        let (runtime, environment) = match owned {
+            Ok(Ok(owned)) => owned,
+            Ok(Err(error)) => {
+                return Err(skill_failed(
+                    FailureKind::Dependency,
+                    &format!("its environment could not be made again: {error}"),
+                    None,
+                ));
+            }
+            Err(error) => {
+                return Err(skill_failed(
+                    FailureKind::Dependency,
+                    &format!("its environment could not be read: {error}"),
+                    None,
+                ));
+            }
+        };
+        let runtime =
+            runtime.ok_or_else(|| skill_failed(FailureKind::Dependency, &install_again(), None))?;
+        let environment = environment
             .ok_or_else(|| skill_failed(FailureKind::Dependency, &install_again(), None))?;
 
         // What its runner holds of its own, as its manifest declared it and
@@ -1002,10 +1031,11 @@ fn skill_failed(
         FailureKind::Timeout => CapabilityError::Timeout {
             after_ms: u64::try_from(oath_execution::python::skill::INVOCATION_TIMEOUT.as_millis())
                 .unwrap_or(u64::MAX),
+            outcome: None,
         },
         // Stopped part way, as any cancelled process is: what it did is not
         // known.
-        FailureKind::Cancelled => CapabilityError::Cancelled,
+        FailureKind::Cancelled => CapabilityError::Cancelled { outcome: None },
         _ => CapabilityError::ProcessFailed {
             detail: format!("the skill failed ({name}): {detail}{}", stored(traceback)),
         },
@@ -1115,7 +1145,7 @@ mod tests {
         // write the workspace is too; a timeout was already.
         assert!(matches!(
             skill_failed(FailureKind::Cancelled, "x", None),
-            CapabilityError::Cancelled
+            CapabilityError::Cancelled { .. }
         ));
         assert!(matches!(
             skill_failed(FailureKind::Timeout, "x", None),
@@ -1128,8 +1158,8 @@ mod tests {
             CapabilityError::Interrupted { .. }
         ));
         assert!(matches!(
-            ambiguous(CapabilityError::Cancelled),
-            CapabilityError::Cancelled
+            ambiguous(CapabilityError::Cancelled { outcome: None }),
+            CapabilityError::Cancelled { .. }
         ));
     }
 

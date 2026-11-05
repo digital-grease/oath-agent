@@ -152,6 +152,10 @@ def _run(invocation):
 
 
 def main():
+    # A thread the skill starts carries its invocation, as a kernel's does
+    # its execution: a call names the context it was made in, never the one
+    # running in its place.
+    _channel.carry_into_threads()
     channel = Channel(*_take_channel())
     _channel.install(channel.send)
     channel.send(

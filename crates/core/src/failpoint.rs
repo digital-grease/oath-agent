@@ -82,6 +82,10 @@ pub const POINTS: &[(&str, &str)] = &[
         "a patch's file written, its outcome not recorded",
     ),
     (
+        "exec.stopped",
+        "a command past its timeout or cancelled, its sandbox ended and its pipes read on, its output and its end not recorded",
+    ),
+    (
         "file.resolved",
         "a file tool's path resolved through handles and not yet used: read, written, created, removed, renamed or searched, a patch's mark committed before its write",
     ),

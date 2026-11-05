@@ -944,7 +944,8 @@ fn a_writable_workspace_without_git_metadata_cannot_be_given_any() {
 #[test]
 fn a_cancellation_ends_a_running_process_tree() {
     // Cancellation ends the attached tree promptly, and the process records the
-    // supervisor's doing as `CANCELLED`.
+    // supervisor's doing as `CANCELLED`. What it printed before then is its
+    // outcome, `cancelled` set and no exit code, carried by the cancellation.
     let lab = Lab::new();
     let marker = format!("{}.43", 6000 + std::process::id() % 1000);
     let (raise, cancel) = tokio::sync::watch::channel(false);
@@ -967,7 +968,7 @@ fn a_cancellation_ends_a_running_process_tree() {
                         argv: vec![
                             "sh".into(),
                             "-c".into(),
-                            format!("setsid sleep {marker} & sleep {marker}"),
+                            format!("echo before; setsid sleep {marker} & sleep {marker}"),
                         ],
                         cwd: None,
                         timeout_ms: Some(60_000),
@@ -978,7 +979,28 @@ fn a_cancellation_ends_a_running_process_tree() {
                 .await
         })
         .unwrap_err();
-    assert!(matches!(error, CapabilityError::Cancelled), "{error}");
+    let CapabilityError::Cancelled {
+        outcome: Some(outcome),
+    } = &error
+    else {
+        panic!("a cancellation carrying its outcome: {error}");
+    };
+    assert!(outcome.cancelled && !outcome.timed_out);
+    assert_eq!(outcome.exit_code, None);
+    assert!(!outcome.succeeded());
+    assert_eq!(
+        outcome.stdout,
+        oath_execution::ResultPayload::Inline {
+            text: "before\n".to_owned()
+        }
+    );
+    assert!(
+        outcome
+            .summary
+            .starts_with("sh was stopped when the work it served was cancelled"),
+        "{}",
+        outcome.summary
+    );
     assert!(
         started.elapsed() < std::time::Duration::from_secs(20),
         "not the timeout"
@@ -990,6 +1012,58 @@ fn a_cancellation_ends_a_running_process_tree() {
     let processes =
         process_repo::list_for_task(&lab.world.db.reader().unwrap(), lab.world.task_id).unwrap();
     assert_eq!(processes[0].status, ProcessStatus::Cancelled);
+}
+
+// What a command past its timeout had written to its pipes and the host had not
+// read when the deadline came, the last of it written while its sandbox was
+// being ended, is read once the sandbox is ended: the last number it printed is
+// the last it counted, or the one before when it was killed between the two.
+#[test]
+fn what_a_command_wrote_as_its_timeout_came_is_read_once_its_sandbox_is_ended() {
+    // Five times: whether the host is behind its reading when the deadline
+    // comes is the machine's, and any round that left a byte unread fails.
+    let lab = Lab::new();
+    for round in 0..5 {
+        let counted = format!("counted{round}");
+        let error = lab
+            .exec(
+                FULL,
+                &[
+                    "sh",
+                    "-c",
+                    &format!("i=0; while :; do i=$((i+1)); echo $i >> {counted}; echo $i; done"),
+                ],
+                500,
+            )
+            .unwrap_err();
+        let Some(outcome) = error.stopped_outcome() else {
+            panic!("a timeout carrying its outcome: {error}");
+        };
+        assert!(
+            !outcome.summary.contains("output truncated"),
+            "past the bound, the test tells nothing: {}",
+            outcome.summary
+        );
+        let printed = match &outcome.stdout {
+            ResultPayload::Inline { text } => text.clone(),
+            ResultPayload::Summarized { artifact_id, .. }
+            | ResultPayload::Artifact { artifact_id, .. } => {
+                String::from_utf8(lab.artifacts.get(*artifact_id).unwrap()).unwrap()
+            }
+        };
+        let last = |text: &str| -> u64 {
+            text.lines()
+                .rev()
+                .find_map(|line| line.parse().ok())
+                .expect("it counted")
+        };
+        let counted = last(&std::fs::read_to_string(lab.workspace.join(&counted)).unwrap());
+        let shown = last(&printed);
+        assert!(
+            shown + 1 >= counted,
+            "round {round}: it counted to {counted} and the host read it print only to {shown}"
+        );
+    }
 }
 
 #[test]
@@ -1035,7 +1109,10 @@ fn a_stop_during_sandbox_setup_leaves_no_sandbox_running() {
                     .await
             })
             .unwrap_err();
-        assert!(matches!(error, CapabilityError::Cancelled), "{error}");
+        assert!(
+            matches!(error, CapabilityError::Cancelled { .. }),
+            "{error}"
+        );
         assert!(
             !host_has_process_with(&marker),
             "a descendant outlived the cancellation"

@@ -2037,7 +2037,14 @@ fn an_ambiguous_effect_is_recorded_unknown_and_left_for_recovery() {
         tool(
             "1",
             "exec",
-            serde_json::json!({ "argv": ["/bin/sh", "-c", "sleep 30"], "timeout_ms": 200 }),
+            serde_json::json!({
+                "argv": [
+                    "/bin/sh",
+                    "-c",
+                    "echo where it stopped >&2; head -c 70000 /dev/zero; sleep 30"
+                ],
+                "timeout_ms": 1_000
+            }),
         ),
         text("that took too long"),
     ]));
@@ -2070,6 +2077,16 @@ fn an_ambiguous_effect_is_recorded_unknown_and_left_for_recovery() {
             .any(|e| matches!(e.payload, DomainEvent::OperationFailed(_))),
         "never recorded as a failure"
     );
+    // The output it printed before it was stopped is stored, and its ending
+    // declares it, so nothing collects what it names.
+    let ending = events
+        .iter()
+        .find(|e| matches!(e.payload, DomainEvent::OperationUnknown(_)))
+        .expect("the operation reported an outcome");
+    assert!(
+        !ending.artifact_refs.is_empty(),
+        "its output's artifact is declared: {ending:?}"
+    );
     let unknown = events
         .into_iter()
         .find_map(|e| match e.payload {
@@ -2078,6 +2095,21 @@ fn an_ambiguous_effect_is_recorded_unknown_and_left_for_recovery() {
         })
         .expect("the operation reported an outcome");
     assert!(unknown.reason.contains("timed out"), "{}", unknown.reason);
+    // What it printed before it was stopped goes with its outcome, so the model
+    // sees where it stopped; an outcome left unknown keeps its reason, which
+    // says it.
+    assert!(
+        unknown
+            .reason
+            .contains("/bin/sh was stopped at its timeout of 1000ms"),
+        "{}",
+        unknown.reason
+    );
+    assert!(
+        unknown.reason.contains("where it stopped"),
+        "{}",
+        unknown.reason
+    );
 
     let reader = h.db.reader().unwrap();
     let unsettled = oath_store::repository::operation::list_unsettled(&reader).unwrap();

@@ -511,3 +511,61 @@ fn doctor_reports_an_environment_missing_altered_or_for_another_runtime() {
     let listed = succeed(lab.python("packages", &[]), "packages");
     assert!(listed.contains("state     other runtime"), "{listed}");
 }
+
+// A folder's environment one of whose files is `uv`'s cache's own inode, as
+// `uv` linked them before every install copied, is named by `oath doctor` as
+// `environment_linked_to_cache`, information, with the folder it serves, doctor
+// exiting 0 and changing nothing.
+#[test]
+fn doctor_names_an_environment_linked_to_uvs_cache_as_information() {
+    use std::os::unix::fs::MetadataExt as _;
+    let lab = Lab::new();
+    succeed(lab.python("add", &["alpha"]), "add");
+    assert!(
+        findings(&lab.doctor(), "environment_linked_to_cache").is_empty(),
+        "files of its own"
+    );
+    let environment = lab.environments().pop().unwrap();
+    let cached = lab.data().join(format!(
+        "python/cache/oath-test-linked-{}.py",
+        std::process::id()
+    ));
+    std::fs::write(&cached, "LINKED = 1\n").unwrap();
+    struct Gone(PathBuf);
+    impl Drop for Gone {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+    let _gone = Gone(cached.clone());
+    std::fs::hard_link(&cached, environment.join("site/linked.py")).unwrap();
+
+    let output = lab.oath(&["doctor", "--json"]);
+    assert_eq!(output.status.code(), Some(0), "information only");
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let linked = findings(&report, "environment_linked_to_cache");
+    assert_eq!(linked.len(), 1, "{report}");
+    assert_eq!(linked[0]["weight"], "information");
+    let folder = std::fs::canonicalize(lab.repo()).unwrap();
+    assert!(
+        linked[0]["subject"]
+            .as_str()
+            .unwrap()
+            .ends_with(&format!(" of {}", folder.display())),
+        "{linked:?}"
+    );
+    assert!(
+        linked[0]["detail"]
+            .as_str()
+            .unwrap()
+            .contains("site/linked.py the first by name"),
+        "{linked:?}"
+    );
+    assert_eq!(
+        std::fs::metadata(environment.join("site/linked.py"))
+            .unwrap()
+            .ino(),
+        std::fs::metadata(&cached).unwrap().ino(),
+        "doctor changed nothing"
+    );
+}

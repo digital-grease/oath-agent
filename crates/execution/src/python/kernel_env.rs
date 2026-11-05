@@ -252,7 +252,7 @@ impl KernelEnvironments {
         };
         let runtime_dir = std::fs::canonicalize(&runtime.dir).map_err(io(&runtime.dir))?;
         let interpreter = runtime_dir.join(&runtime.interpreter);
-        let cache = self.python.root().join("cache");
+        let cache = self.python.cache();
         let home = self.root.join(".home");
         std::fs::create_dir_all(&home).map_err(io(&home))?;
 
@@ -292,7 +292,9 @@ impl KernelEnvironments {
         let lock = std::fs::read_to_string(&lock_path).map_err(io(&lock_path))?;
         std::fs::remove_file(&input).map_err(io(&input))?;
         let digest = Self::digest_of(lock.as_bytes());
-        if let OnHost::Made(environment) = self.on_host(&digest, lock.as_bytes()) {
+        if let OnHost::Made(environment) = self.on_host(&digest, lock.as_bytes())
+            && self.own(&environment.dir)
+        {
             let _ = std::fs::remove_dir_all(staging);
             return Ok(Made {
                 lock,
@@ -386,7 +388,11 @@ impl KernelEnvironments {
         if std::fs::symlink_metadata(dir).is_err() {
             return Err(io(dir)(refused));
         }
-        if let OnHost::Made(_) = self.on_host(digest, lock) {
+        // As good only when its files are its own: one linked to `uv`'s
+        // cache is made again, as one altered is.
+        if let OnHost::Made(_) = self.on_host(digest, lock)
+            && self.own(dir)
+        {
             let _ = std::fs::remove_dir_all(staging);
             return Ok(());
         }
@@ -413,6 +419,54 @@ impl KernelEnvironments {
                 "the folder's environment was made again, and the one it replaced set aside");
         }
         Ok(())
+    }
+
+    /// Whether the environment at `dir` holds files of its own, none of them
+    /// `uv`'s cache's ([`super::cache_links`]); one that could not be judged
+    /// does not.
+    fn own(&self, dir: &Path) -> bool {
+        super::cache_links::to_make_again(dir, &self.python.cache()).is_none()
+    }
+
+    /// `made`, recorded with `lock`, as a kernel mounts it: made again
+    /// first, whole, from what it holds, and put in place through
+    /// `KernelEnvironments::place`, which sets the old one aside, when
+    /// its files are found to be `uv`'s cache's own, as an environment made
+    /// before every install copied may hold. Made from what it holds, never by
+    /// `uv` again: a kernel's start reaches no network, and a package a person
+    /// installed from a directory of wheels is in no index (the
+    /// [`super::cache_links`] module's "Made again from what it holds").
+    ///
+    /// Blocking: it walks the environment, and copies it when it is made
+    /// again.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProvisionError::Io`] when one found linked could not be
+    /// made again, and then it is not mounted.
+    pub fn own_for_mount(
+        &self,
+        made: &KernelEnvironmentDir,
+        lock: &[u8],
+    ) -> Result<(), ProvisionError> {
+        let Some(why) = super::cache_links::to_make_again(&made.dir, &self.python.cache()) else {
+            return Ok(());
+        };
+        tracing::warn!(environment = %made.dir.display(), %why,
+            "a folder's environment shares files with uv's cache; making it again");
+        let staging = self.staging()?;
+        if let Err(error) = super::cache_links::copy_whole(
+            &made.dir,
+            &staging,
+            crate::isolation::walk::Bounds::HOST,
+        ) {
+            let _ = std::fs::remove_dir_all(&staging);
+            return Err(ProvisionError::Io {
+                path: made.dir.clone(),
+                source: error,
+            });
+        }
+        self.place(&staging, &made.dir, &made.digest, lock)
     }
 
     /// A name under the root beginning `prefix`, then this process's pid

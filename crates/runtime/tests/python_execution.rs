@@ -410,13 +410,15 @@ fn a_host_without_python_neither_offers_nor_runs_it() {
 #[test]
 fn an_execution_past_its_timeout_is_unknown_and_the_kernel_lives_on() {
     // Code stopped part way did an unknown part of its work. The interrupt
-    // reaches the code, not the kernel.
+    // reaches the code, not the kernel. What it printed before then is kept,
+    // and an outcome left unknown, which keeps no observation, says in its
+    // reason where it stopped.
     let lab = Lab::new();
     let slow = serde_json::json!({
         "kind": "RESPOND", "finish_reason": "TOOL_CALL",
         "items": [{ "kind": "TOOL_CALL", "call_id": "1", "name": "python.execute",
                     "arguments": serde_json::json!({
-                        "code": "kept = 7\nwhile True:\n    pass",
+                        "code": "print('before the loop')\nkept = 7\nwhile True:\n    pass",
                         "timeout_ms": 300
                     }).to_string() }]
     });
@@ -436,6 +438,16 @@ fn an_execution_past_its_timeout_is_unknown_and_the_kernel_lives_on() {
         .collect();
     assert_eq!(unknown.len(), 1, "{unknown:?}");
     assert!(unknown[0].reason.contains("timeout"), "{:?}", unknown[0]);
+    // The end of its output, where IPython says the interrupt landed.
+    let reason = &unknown[0].reason;
+    let stopped = reason
+        .split_once("--- stdout, the end of what it printed ---\n")
+        .map(|(_, end)| end)
+        .unwrap_or_else(|| panic!("where it stopped: {reason}"));
+    assert!(
+        stopped.contains("----> 3 while True:") && stopped.ends_with("KeyboardInterrupt:"),
+        "{reason}"
+    );
     assert_eq!(
         operation::get(&lab.db.reader().unwrap(), unknown[0].operation_id)
             .unwrap()
@@ -450,6 +462,185 @@ fn an_execution_past_its_timeout_is_unknown_and_the_kernel_lives_on() {
     );
     assert_eq!(lab.count(session_id, "kernel.started"), 1);
     block_on(runtime.shutdown());
+}
+
+// An execution whose kernel does not answer its interrupt within the grace
+// keeps what it had received before the kernel was ended, said to be partial;
+// its outcome is unknown, the kernel ends `UNRESPONSIVE`, and the next
+// execution starts another.
+#[test]
+fn an_unresponsive_kernels_execution_keeps_what_it_had_printed_said_to_be_partial() {
+    let lab = Lab::new();
+    let stubborn = serde_json::json!({
+        "kind": "RESPOND", "finish_reason": "TOOL_CALL",
+        "items": [{ "kind": "TOOL_CALL", "call_id": "1", "name": "python.execute",
+                    "arguments": serde_json::json!({
+                        "code": "import sys\nprint('printed before')\nsys.stderr.write('e' * 2000)\n\
+                                 while True:\n    try:\n        \
+                                 while True: pass\n    except KeyboardInterrupt:\n        pass",
+                        "timeout_ms": 300
+                    }).to_string() }]
+    });
+    let runtime = lab.runtime(&[stubborn, python("2", "1 + 1"), text("done")]);
+    let session_id = hosted(&runtime, async {
+        let session_id = runtime.create_session("stubborn").await.unwrap();
+        runtime
+            .prompt(session_id, "spin", Cancellation::new())
+            .await
+            .unwrap();
+        session_id
+    });
+    let unknown: Vec<_> = lab
+        .events(session_id)
+        .into_iter()
+        .filter_map(|e| match e.payload {
+            DomainEvent::OperationUnknown(unknown) => Some(unknown),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(unknown.len(), 1, "{unknown:?}");
+    // What does not fit is whole in an artifact its ending declares.
+    let ending = lab
+        .events(session_id)
+        .into_iter()
+        .find(|e| matches!(e.payload, DomainEvent::OperationUnknown(_)))
+        .unwrap();
+    assert!(!ending.artifact_refs.is_empty(), "{ending:?}");
+    let reason = &unknown[0].reason;
+    assert!(reason.contains("the kernel was lost"), "{reason}");
+    assert!(
+        reason.contains("what it had printed and called before then, partial:"),
+        "{reason}"
+    );
+    assert!(
+        reason.contains("--- stdout, the end of what it printed ---\nprinted before"),
+        "{reason}"
+    );
+    let ends: Vec<_> = lab
+        .events(session_id)
+        .into_iter()
+        .filter_map(|e| match e.payload {
+            DomainEvent::KernelEnded(ended) => Some(ended.reason),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        ends.first(),
+        Some(&KernelEndReason::Unresponsive),
+        "{ends:?}"
+    );
+    assert!(last_execution(&lab, session_id).contains("result: 2"));
+}
+
+// A thread the first cell starts sleeps, then calls `oath.fs` and prints while
+// the second cell runs. The call names the first cell, so it is refused, in the
+// words a task's is, and no operation is recorded for it; what it prints is not
+// the second cell's output; and the second cell's result says how many lines of
+// an earlier execution's thread were dropped.
+#[test]
+fn an_earlier_cells_thread_is_refused_and_its_print_is_dropped_and_counted_in_the_next() {
+    let lab = Lab::new();
+    let runtime = lab.runtime(&[
+        python(
+            "1",
+            "import asyncio, threading\nimport oath\nseen = []\n\
+             go, finished = threading.Event(), threading.Event()\n\
+             def late():\n    go.wait(30)\n    try:\n        \
+             asyncio.run(oath.fs.read('src/lib.rs'))\n        seen.append('read')\n    \
+             except Exception as e:\n        seen.append(str(e))\n    \
+             print('from the thread')\n    print('and again')\n    finished.set()\n\
+             threading.Thread(target=late, daemon=True).start()",
+        ),
+        python(
+            "2",
+            "import time\ngo.set()\nfinished.wait(30)\ntime.sleep(0.3)\n'cell two'",
+        ),
+        python("3", "seen"),
+        text("done"),
+    ]);
+    let session_id = hosted(&runtime, async {
+        let session_id = runtime.create_session("threads").await.unwrap();
+        runtime
+            .prompt(session_id, "run them", Cancellation::new())
+            .await
+            .unwrap();
+        session_id
+    });
+    let said: Vec<String> = lab
+        .observations(session_id)
+        .into_iter()
+        .filter(|o| o.contains("kernel kernel_"))
+        .collect();
+    assert_eq!(said.len(), 3, "{said:?}");
+    assert!(said[1].contains("result: 'cell two'"), "{}", said[1]);
+    assert!(said[1].contains("; 0 host call(s)"), "{}", said[1]);
+    assert!(!said[1].contains("from the thread"), "{}", said[1]);
+    assert!(
+        said[1].contains("2 lines from an earlier execution's thread were dropped"),
+        "{}",
+        said[1]
+    );
+    assert!(
+        said[2].contains(
+            "result: ['a host call is answered only while the execution that makes it runs']"
+        ),
+        "{}",
+        said[2]
+    );
+    let calls: Vec<String> = lab
+        .events(session_id)
+        .into_iter()
+        .filter_map(|e| match e.payload {
+            DomainEvent::OperationStarted(started) => Some(started.kind),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        calls, ["python.execute"; 3],
+        "the thread's call was never an operation"
+    );
+}
+
+// A cell that catches an `oath` error from a refused write and returns normally
+// completes, and its result names the call that failed, so the refusal is not
+// read as success.
+#[test]
+fn a_cell_that_catches_a_refused_write_completes_and_names_the_failed_call() {
+    let lab = Lab::new();
+    rule(
+        &lab,
+        "filesystem.write",
+        oath_core::capability::PolicyEffect::Deny,
+    );
+    let runtime = lab.runtime(&[
+        python(
+            "1",
+            "import oath\ntry:\n    await oath.fs.patch('src/lib.rs', [{'op': 'REPLACE_RANGE', \
+             'first_line': 1, 'last_line': 1, 'content': 'x'}])\n\
+             except oath.CapabilityDenied:\n    pass\n'carried on'",
+        ),
+        text("done"),
+    ]);
+    let session_id = hosted(&runtime, async {
+        let session_id = runtime.create_session("refused").await.unwrap();
+        runtime
+            .prompt(session_id, "write", Cancellation::new())
+            .await
+            .unwrap();
+        session_id
+    });
+    let said = last_execution(&lab, session_id);
+    assert!(said.contains(": ok; 1 host call(s)"), "{said}");
+    assert!(said.contains("result: 'carried on'"), "{said}");
+    assert!(
+        said.contains("1 host call(s) failed:\\n  fs.patch: "),
+        "{said}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(lab.dir.path().join("workspace/src/lib.rs")).unwrap(),
+        "pub fn answer() -> u8 { 42 }\n",
+        "nothing was written"
+    );
 }
 
 #[test]

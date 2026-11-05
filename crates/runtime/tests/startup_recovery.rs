@@ -1983,3 +1983,36 @@ fn a_process_grant_a_policy_rule_minted_is_found_and_ended_by_the_sweep_once_its
     assert_eq!(lab.grant_status(running), GrantStatus::Invalid);
     assert!(recovered.counts.grants_invalidated >= 1);
 }
+
+// A host's start removes a runtime and a skill's environment the host set aside
+// when it made one again, linked to `uv`'s cache, and a copy a dead process
+// left half made; an environment in use stays, and nothing is recorded.
+#[test]
+fn a_hosts_start_removes_what_an_environment_made_again_set_aside() {
+    let lab = Lab::new();
+    let roots = [
+        lab.dir.path().join("python"),
+        lab.dir.path().join("extensions/environments"),
+    ];
+    for root in &roots {
+        std::fs::create_dir_all(root.join(".retired-10-99-0/site")).unwrap();
+        std::fs::write(root.join(".retired-10-99-0/site/old.py"), "").unwrap();
+        std::fs::create_dir_all(root.join(".remaking-999999999-5-0/site")).unwrap();
+        std::fs::create_dir_all(root.join("in-use/site")).unwrap();
+    }
+    let (_, recovered) = lab.start(HostKind::Embedded);
+    for root in &roots {
+        assert!(
+            !root.join(".retired-10-99-0").exists(),
+            "{}",
+            root.display()
+        );
+        assert!(
+            !root.join(".remaking-999999999-5-0").exists(),
+            "{}",
+            root.display()
+        );
+        assert!(root.join("in-use/site").is_dir(), "{}", root.display());
+    }
+    let _ = recovered;
+}

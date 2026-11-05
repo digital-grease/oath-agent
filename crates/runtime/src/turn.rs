@@ -4089,8 +4089,42 @@ impl TurnRunner<'_> {
                 let section =
                     joined_section(self.artifacts, &joined, false, joined_room(head.len()))
                         .map_err(StopReason::Host)?;
+                // What an execution whose kernel stopped answering had
+                // received before the kernel was ended: kept, said to be
+                // partial, its output whole in an artifact where it does not
+                // fit.
+                let mut kept = Vec::new();
+                let (partial, partial_reason) = match &error {
+                    oath_execution::python::kernel::KernelError::Unresponsive {
+                        partial: Some(execution),
+                    } => {
+                        let mut said =
+                            "\nwhat it had printed and called before then, partial:\n".to_owned();
+                        said.push_str(&failed_and_late(execution));
+                        let artifacts = self.artifacts;
+                        output_lines(&mut said, execution, &mut |text, kind| {
+                            let artifact = artifacts.put(
+                                text.as_bytes(),
+                                oath_store::artifact::PutRequest::new(kind, "text/plain"),
+                            )?;
+                            kept.push(artifact.id);
+                            Ok(artifact.id.to_string())
+                        })
+                        .map_err(StopReason::Host)?;
+                        if !kept.is_empty() {
+                            oath_core::failpoint!("execution.output_stored");
+                        }
+                        let reason = format!(
+                            "\nwhat it had printed and called before then, partial:{}{}",
+                            lines_of(&failed_and_late(execution)),
+                            where_it_stopped(execution)
+                        );
+                        (said, reason)
+                    }
+                    _ => (String::new(), String::new()),
+                };
                 lost.observation = bounded(
-                    &format!("{head}{}", section.lines()),
+                    &format!("{head}{}{partial}", section.lines()),
                     crate::tools::MAX_OBSERVATION_BYTES,
                 );
                 if restart.is_some() {
@@ -4099,11 +4133,13 @@ impl TurnRunner<'_> {
                 // The observation of an outcome left unknown is not kept, so
                 // what the code's joins read is carried in its reason, for
                 // this turn's resumption and every later one; the messages they
-                // read stay unread.
+                // read stay unread. So is what an unresponsive kernel's
+                // execution had received.
                 lost.error = lost
                     .error
-                    .map(|error| format!("{error}{}", section.lines()));
+                    .map(|error| format!("{error}{}{partial_reason}", section.lines()));
                 lost.artifacts.extend(section.artifacts);
+                lost.artifacts.extend(kept);
                 Ok(lost)
             }
         };
@@ -7506,6 +7542,11 @@ fn python_outcome(
     for note in notes {
         let _ = writeln!(said, "{}", bounded(note, 300));
     }
+    // The host calls that failed, so a refusal the code caught is not read
+    // as success, and what an earlier execution's thread wrote, dropped: before
+    // everything the bounds below give way to.
+    let calls = failed_and_late(execution);
+    said.push_str(&calls);
     // What is kept after everything before the display lines, so nothing
     // after them cuts them: the evidence line [`with_evidence`] puts ahead of
     // them all, and, when the code displayed anything, the line naming where
@@ -7581,43 +7622,7 @@ fn python_outcome(
         .min(crate::tools::MAX_OBSERVATION_BYTES.saturating_sub(said.len() + EVIDENCE_LINE_BYTES));
     let displayed = crate::displays::section(artifacts, &execution.displays, room)?;
     said.push_str(&displayed.text);
-    for (name, text, total, limit, kind) in [
-        (
-            "stdout",
-            &execution.stdout,
-            execution.stdout_total,
-            PYTHON_STDOUT_BYTES,
-            ArtifactKind::ProcessStdout,
-        ),
-        (
-            "stderr",
-            &execution.stderr,
-            execution.stderr_total,
-            PYTHON_STDERR_BYTES,
-            ArtifactKind::ProcessStderr,
-        ),
-    ] {
-        if text.trim().is_empty() {
-            continue;
-        }
-        if total > text.len() as u64 {
-            // Past what the kernel keeps: what follows is the end of the kept
-            // part, from the middle of the output, not its end.
-            let id = store(text, kind)?;
-            let _ = writeln!(
-                said,
-                "--- {name}: {total} bytes, the first {} kept in {id}; the end of the kept \
-                 part, and nothing after it ---",
-                text.len()
-            );
-        } else if text.len() > limit {
-            let id = store(text, kind)?;
-            let _ = writeln!(said, "--- {name}, last part ({total} bytes in {id}) ---");
-        } else {
-            let _ = writeln!(said, "--- {name} ---");
-        }
-        let _ = writeln!(said, "{}", tail(text, limit));
-    }
+    output_lines(&mut said, execution, &mut store)?;
 
     let catalog = &execution.catalog;
     let _ = writeln!(said, "--- namespace: {} name(s) ---", catalog.total);
@@ -7668,8 +7673,16 @@ fn python_outcome(
         },
         observation: bounded(&said, budget),
         // An outcome left unknown keeps no observation, so its reason
-        // carries what the code's joins read.
-        error: interrupted.map(|why| format!("interrupted: {why}{}", section.lines())),
+        // carries what the code's joins read, the calls that failed and
+        // late output dropped, and where its output stopped.
+        error: interrupted.map(|why| {
+            format!(
+                "interrupted: {why}{}{}{}",
+                section.lines(),
+                lines_of(&calls),
+                where_it_stopped(execution)
+            )
+        }),
         artifacts: stored,
         denied: false,
         approval_required: None,
@@ -7685,6 +7698,138 @@ fn python_outcome(
         needs_sign_in: false,
         taints: Vec::new(),
     })
+}
+
+/// An execution's output, each stream's end within its bound, whole in an
+/// artifact `store` keeps when it does not fit, each under a line saying
+/// which it is and where the rest is.
+fn output_lines(
+    said: &mut String,
+    execution: &Execution,
+    store: &mut impl FnMut(&str, oath_core::artifact::ArtifactKind) -> RuntimeResult<String>,
+) -> RuntimeResult<()> {
+    use oath_core::artifact::ArtifactKind;
+    use std::fmt::Write as _;
+    for (name, text, total, limit, kind) in [
+        (
+            "stdout",
+            &execution.stdout,
+            execution.stdout_total,
+            PYTHON_STDOUT_BYTES,
+            ArtifactKind::ProcessStdout,
+        ),
+        (
+            "stderr",
+            &execution.stderr,
+            execution.stderr_total,
+            PYTHON_STDERR_BYTES,
+            ArtifactKind::ProcessStderr,
+        ),
+    ] {
+        if text.trim().is_empty() {
+            continue;
+        }
+        if total > text.len() as u64 {
+            // Past what the kernel keeps: what follows is the end of the kept
+            // part, from the middle of the output, not its end.
+            let id = store(text, kind)?;
+            let _ = writeln!(
+                said,
+                "--- {name}: {total} bytes, the first {} kept in {id}; the end of the kept \
+                 part, and nothing after it ---",
+                text.len()
+            );
+        } else if text.len() > limit {
+            let id = store(text, kind)?;
+            let _ = writeln!(said, "--- {name}, last part ({total} bytes in {id}) ---");
+        } else {
+            let _ = writeln!(said, "--- {name} ---");
+        }
+        let _ = writeln!(said, "{}", tail(text, limit));
+    }
+
+    Ok(())
+}
+
+/// How much of an execution's observation its failed host calls take: the
+/// count, each named call's line and the count of the rest.
+///
+/// **Provisional**, inside [`crate::tools::MAX_OBSERVATION_BYTES`]: eight
+/// calls' methods and the start of each error, about a quarter of the
+/// observation, so a loop of refused writes leaves the error, the value and
+/// the output their room.
+const PYTHON_FAILED_CALLS_BYTES: usize = 560;
+
+/// How much of each named failed call's line the observation keeps.
+/// **Provisional**: the section's bound shared by the eight it names.
+const PYTHON_FAILED_CALL_LINE_BYTES: usize = PYTHON_FAILED_CALLS_BYTES / 8;
+
+/// How much of the end of each of an execution's streams the reason of one
+/// left unknown carries, where its output stopped. **Provisional**: a few
+/// lines, the last a command printed, since an outcome left unknown keeps no
+/// observation.
+const PYTHON_STOPPED_TAIL_BYTES: usize = 300;
+
+/// What an execution's result says of the host calls it made that failed,
+/// each its method and the start of its error's first line, the first
+/// [`oath_execution::python::kernel::MAX_FAILED_CALLS_NAMED`] named and the
+/// rest counted, and of the lines an earlier execution's thread wrote that
+/// were dropped: each a line ending in a newline, nothing when there is
+/// neither.
+fn failed_and_late(execution: &Execution) -> String {
+    use std::fmt::Write as _;
+    let mut said = String::new();
+    let failed = execution.failed_calls.len() as u64 + execution.failed_calls_unnamed;
+    if failed > 0 {
+        let _ = writeln!(said, "{failed} host call(s) failed:");
+        for call in &execution.failed_calls {
+            let _ = writeln!(
+                said,
+                "  {}",
+                bounded(
+                    &format!("{}: {}", call.method, call.error),
+                    PYTHON_FAILED_CALL_LINE_BYTES
+                )
+            );
+        }
+        if execution.failed_calls_unnamed > 0 {
+            let _ = writeln!(said, "  and {} more", execution.failed_calls_unnamed);
+        }
+    }
+    match execution.late_output_dropped {
+        Some(1) => said.push_str("1 line from an earlier execution's thread was dropped\n"),
+        Some(lines) => {
+            let _ = writeln!(
+                said,
+                "{lines} lines from an earlier execution's thread were dropped"
+            );
+        }
+        None => {}
+    }
+    said
+}
+
+/// `text`'s lines, each after a newline, for a reason that already holds a
+/// line.
+fn lines_of(text: &str) -> String {
+    text.lines().map(|line| format!("\n{line}")).collect()
+}
+
+/// Where an execution's output stopped, for the reason of one left
+/// unknown, which keeps no observation: the end of each stream it wrote to,
+/// after a newline; nothing for one that printed nothing.
+fn where_it_stopped(execution: &Execution) -> String {
+    let mut said = String::new();
+    for (name, text) in [("stdout", &execution.stdout), ("stderr", &execution.stderr)] {
+        if text.trim().is_empty() {
+            continue;
+        }
+        said.push_str(&format!(
+            "\n--- {name}, the end of what it printed ---\n{}",
+            tail(text, PYTHON_STOPPED_TAIL_BYTES).trim_end()
+        ));
+    }
+    said
 }
 
 /// What the display lines of an execution's observation leave after them:
@@ -8726,6 +8871,7 @@ mod tests {
             host_calls: 0,
             displays: Default::default(),
             failed_calls: Vec::new(),
+            failed_calls_unnamed: 0,
             late_output_dropped: None,
         };
         let call = oath_inference::contract::ToolCall {
@@ -8913,6 +9059,7 @@ mod tests {
             host_calls: 3,
             displays: Default::default(),
             failed_calls: Vec::new(),
+            failed_calls_unnamed: 0,
             late_output_dropped: None,
         };
         let call = oath_inference::contract::ToolCall {
@@ -8986,6 +9133,7 @@ mod tests {
             },
             host_calls: 4,
             failed_calls: Vec::new(),
+            failed_calls_unnamed: 0,
             late_output_dropped: None,
             displays: oath_execution::python::display::Displays {
                 kept: (0..16)
@@ -9126,6 +9274,57 @@ mod tests {
             "the traceback whole in its artifact"
         );
         assert!(observation.contains("ErrorE"), "{observation}");
+    }
+
+    // An execution's result names each failed call on a line of its own within
+    // its share of the observation, counts those past the eight it names, and
+    // says how many lines an earlier execution's thread wrote that were
+    // dropped, one and many; and nothing at all when there is neither.
+    #[test]
+    fn failed_calls_and_late_output_are_said_each_within_its_bound() {
+        let mut execution = Execution {
+            status: "ok".into(),
+            interrupted: None,
+            stdout: String::new(),
+            stdout_total: 0,
+            stderr: String::new(),
+            stderr_total: 0,
+            result: None,
+            error: None,
+            catalog: Default::default(),
+            host_calls: 0,
+            displays: Default::default(),
+            failed_calls: Vec::new(),
+            failed_calls_unnamed: 0,
+            late_output_dropped: None,
+        };
+        assert_eq!(failed_and_late(&execution), "");
+        execution.failed_calls = vec![oath_execution::python::kernel::FailedCall {
+            method: "fs.patch".into(),
+            error: "e".repeat(200),
+        }];
+        execution.failed_calls_unnamed = 3;
+        execution.late_output_dropped = Some(1);
+        let said = failed_and_late(&execution);
+        let lines: Vec<&str> = said.lines().collect();
+        assert_eq!(lines[0], "4 host call(s) failed:");
+        assert!(lines[1].starts_with("  fs.patch: eee"), "{said}");
+        assert!(
+            lines[1].len() <= 2 + PYTHON_FAILED_CALL_LINE_BYTES + "…".len(),
+            "{said}"
+        );
+        assert!(lines[1].ends_with('…'), "{said}");
+        assert_eq!(lines[2], "  and 3 more");
+        assert_eq!(
+            lines[3],
+            "1 line from an earlier execution's thread was dropped"
+        );
+        execution.late_output_dropped = Some(5);
+        assert!(
+            failed_and_late(&execution)
+                .ends_with("5 lines from an earlier execution's thread were dropped\n")
+        );
+        const { assert!(PYTHON_FAILED_CALLS_BYTES <= crate::tools::MAX_OBSERVATION_BYTES / 3) };
     }
 
     #[test]

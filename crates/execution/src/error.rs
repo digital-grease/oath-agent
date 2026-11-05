@@ -158,13 +158,22 @@ pub enum CapabilityError {
     Timeout {
         /// How long it was given.
         after_ms: u64,
+        /// A command's outcome as far as it went: what it printed before
+        /// its sandbox was ended, bounded and scrubbed as any run's output,
+        /// `timed_out` set and no exit code. `None` for what is no command: an
+        /// MCP call's or a skill's.
+        outcome: Option<Box<crate::capability::process::ExecOutcome>>,
     },
 
     /// The work this operation served was cancelled, and the supervisor ended
     /// it before it finished. Like [`CapabilityError::Timeout`], what it did
     /// before it was stopped is not known.
     #[error("cancelled before it finished")]
-    Cancelled,
+    Cancelled {
+        /// A command's outcome as far as it went, as a timeout's, `cancelled`
+        /// set; `None` for what is no command.
+        outcome: Option<Box<crate::capability::process::ExecOutcome>>,
+    },
 
     /// The operation's request reached what serves it, and how it ended is
     /// not known: an MCP server's answer was lost, or a skill that could
@@ -256,6 +265,16 @@ impl CapabilityError {
         }
     }
 
+    /// The outcome a command stopped by its timeout or a cancellation
+    /// carries: what it printed before it was stopped.
+    #[must_use]
+    pub fn stopped_outcome(&self) -> Option<&crate::capability::process::ExecOutcome> {
+        match self {
+            Self::Timeout { outcome, .. } | Self::Cancelled { outcome } => outcome.as_deref(),
+            _ => None,
+        }
+    }
+
     /// Whether authority refused, as opposed to the work failing.
     ///
     /// The agent loop needs the distinction: a refusal is a
@@ -291,7 +310,7 @@ impl CapabilityError {
             Self::Unsupported { .. } | Self::UnsupportedOperation { .. } => "unsupported",
             Self::ProcessFailed { .. }
             | Self::Timeout { .. }
-            | Self::Cancelled
+            | Self::Cancelled { .. }
             | Self::Interrupted { .. }
             | Self::Storage(_)
             | Self::Io { .. } => "failed",

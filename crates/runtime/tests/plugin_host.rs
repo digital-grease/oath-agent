@@ -1741,6 +1741,95 @@ async fn a_python_plugin_on_the_sdk_exports_through_the_host() {
     );
 }
 
+// A Python plugin's environment one of whose files is `uv`'s cache's own inode
+// is made again, whole, before its run is launched on it, the old one set
+// aside, and the run exports as it would.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_python_plugins_environment_linked_to_the_cache_is_made_again_before_its_run() {
+    use oath_execution::python::cache_links::{Linking, linking};
+    use oath_execution::python::skill_env::SkillEnvironments;
+    let shared = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("oath-python");
+    oath_runtime::python::install(&shared)
+        .expect("the managed Python runtime provisions (needs uv, and the network once)");
+    // A data directory of its own, beside the shared runtime and its cache.
+    let root = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let data = root.path().join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    std::os::unix::fs::symlink(shared.join("python"), data.join("python")).unwrap();
+    let mut lab = Lab::new();
+    lab.data = Some(data.clone());
+    let collector = Collector::start().await;
+    lab.plugins_toml(&format!(
+        "[exporters.sdk-linked]\nurl = \"{}\"\n",
+        collector.url()
+    ));
+    let dir = lab.root.join("config/plugins/sdk-linked");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("plugin.toml"),
+        "schema_version = 1\nname = \"sdk-linked\"\nversion = \"1.0.0\"\n\
+         description = \"An exporter on the SDK.\"\n\n[launch]\npython = \"exporter.py\"\n\n\
+         [[interfaces]]\nname = \"TELEMETRY_EXPORTER\"\nversions = [1]\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("requirements.txt"),
+        "# the standard library only\n",
+    )
+    .unwrap();
+    std::fs::write(dir.join("exporter.py"), SDK_EXPORTER).unwrap();
+    let supported: BTreeSet<Capability> = BTreeSet::new();
+    let directories = lab.directories();
+    let installed = install(
+        InstallHost {
+            db: &lab.db,
+            writer: &lab.writer,
+            clock: lab.clock.as_ref(),
+            data_dir: &lab.data_dir(),
+            directories: &directories,
+            project: None,
+            supported: &supported,
+        },
+        &dir,
+        LOCAL_USER,
+    )
+    .unwrap();
+    let environment = installed.environment.expect("its environment is made").dir;
+    let cache = oath_execution::python::provision::ManagedPython::new(&data).cache();
+    let cached = cache.join(format!("oath-test-plugin-{}.py", std::process::id()));
+    std::fs::write(&cached, "LINKED = 1\n").unwrap();
+    struct Gone(PathBuf);
+    impl Drop for Gone {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+    let _gone = Gone(cached.clone());
+    std::fs::hard_link(&cached, environment.join("linked.py")).unwrap();
+    assert!(matches!(
+        linking(&environment, &cache).unwrap(),
+        Linking::Linked { files: 1, .. }
+    ));
+
+    let id = installed.extension.id;
+    lab.enable(id, ExportVisibility::Metadata);
+    let host = lab.delivering(quick());
+    host.start_enabled().await.unwrap();
+    let call = lab.tool_call("fs.read", "{}");
+    until("the call is delivered", || {
+        collector.delivered().contains(&call)
+    })
+    .await;
+    host.stop_all().await;
+    assert_eq!(linking(&environment, &cache).unwrap(), Linking::Own);
+    let set_aside: Vec<_> = std::fs::read_dir(SkillEnvironments::new(&data).root())
+        .unwrap()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().starts_with(".retired-"))
+        .collect();
+    assert_eq!(set_aside.len(), 1, "{set_aside:?}");
+}
+
 // A host that has stopped starts no run, so an enabling reconciled as it stops
 // leaves no run, grant or process behind it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

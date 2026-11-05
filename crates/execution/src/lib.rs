@@ -37,16 +37,21 @@
 //!   it or refuses to launch; every sandbox is launched through a fixed trampoline into a cgroup of its own, in a subtree
 //!   delegated to the host, with the spec's memory, task and CPU limits, and under the syscall filter its spec names, held in a
 //!   sealed memfd, and a dead host's sandboxes are ended at the next start ([`sandbox::orphans`]); a Python execution's result
-//!   carries its failed calls and dropped late output, empty until its eleventh; since its third every launch that mounts a
-//!   workspace, read-only or writable, masks each secret path its process was not granted, an empty read-only file or
-//!   directory, and shows a `.git/config` holding a credential as a copy without it ([`sandbox::MaskFiles`]); and since its
-//!   fourth the same walk masks every socket and FIFO it finds, git's own sockets in a `.git` among them (`CHANNEL_MASK`), and
-//!   where the kernel offers Landlock's restriction on connecting to a named socket (its ninth ABI, Linux 7.1) a step inside
-//!   each sandbox applies it before the command, the host's start having probed for it, and every spec says whether it was
-//!   applied ([`sandbox::landlock`]); and since its fifth every sandbox's cgroup is made in one shared child of the host's
-//!   subtree, [`sandbox::cgroup::SANDBOXES`], bounded to three quarters of the machine and 4,096 tasks, the host's leaf asking
-//!   for 256 MiB of `memory.min`, every sandboxed process's `oom_score_adj` raised to [`sandbox::OOM_SCORE_ADJ`] by the
-//!   trampoline, recovery's walk reading the shared child; the filter's program and a process's secrets mapped onto the
+//!   carries its failed calls and dropped late output, which its eleventh fills: a thread carries the execution that started
+//!   it, a call from one an ended execution left is refused, what it prints is dropped and counted, and the calls that failed
+//!   are named ([`python::kernel::Execution`]); and since that unit a one-shot process the supervisor stops for its timeout or
+//!   a cancellation keeps what it printed, its pipes read on for at most [`supervisor::STOPPED_DRAIN`] once the sandbox is
+//!   ended, and `exec`'s failure carries its outcome, a kernel that stops answering keeps what it had received, and an
+//!   environment linked to `uv`'s cache is found and made again before it is given ([`python::cache_links`]); since its third
+//!   every launch that mounts a workspace, read-only or writable, masks each secret path its process was not granted, an empty
+//!   read-only file or directory, and shows a `.git/config` holding a credential as a copy without it ([`sandbox::MaskFiles`]);
+//!   and since its fourth the same walk masks every socket and FIFO it finds, git's own sockets in a `.git` among them
+//!   (`CHANNEL_MASK`), and where the kernel offers Landlock's restriction on connecting to a named socket (its ninth ABI, Linux
+//!   7.1) a step inside each sandbox applies it before the command, the host's start having probed for it, and every spec says
+//!   whether it was applied ([`sandbox::landlock`]); and since its fifth every sandbox's cgroup is made in one shared child of
+//!   the host's subtree, [`sandbox::cgroup::SANDBOXES`], bounded to three quarters of the machine and 4,096 tasks, the host's
+//!   leaf asking for 256 MiB of `memory.min`, every sandboxed process's `oom_score_adj` raised to [`sandbox::OOM_SCORE_ADJ`] by
+//!   the trampoline, recovery's walk reading the shared child; the filter's program and a process's secrets mapped onto the
 //!   launcher's descriptors 3 and 4 by `command-fds`, since a non-dumpable host's `/proc` is closed to its children; and every
 //!   launch forked from one long-lived thread, so `--die-with-parent` never ends a sandbox with the thread that asked for it;
 //! * [`secret_paths`]: secret paths, a protected class for reading, the built-in list, what policy files add and exempt, the

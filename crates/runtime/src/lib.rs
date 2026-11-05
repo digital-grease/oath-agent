@@ -38,6 +38,15 @@
 //! such a route, and where none that takes an image can be had it is withheld, saying why. [`kernel_environments`]
 //! records the packages a person adds for a folder, mounted into each of its kernels.
 //!
+//! A command past its timeout or cancelled is shown to the model with what it printed, in its failure's observation,
+//! and its reason, which an outcome left unknown keeps, carries where it stopped; an execution's observation names
+//! the host calls that failed, the first eight and a count of the rest, and how many lines an earlier execution's
+//! thread wrote and the host dropped, and one whose kernel stopped answering keeps what it had received, said to be
+//! partial. A kernel is started on the managed runtime, with its folder's environment, and a skill's runner on its
+//! environment, only once each is found to hold files of its own and none of `uv`'s cache's, one found linked made
+//! again first, whole; [`doctor`] names each linked (`environment_linked_to_cache`), and a host's start removes what
+//! one made again set aside.
+//!
 //! # Native memory
 //!
 //! [`memory`] is memory's host side: a candidate becomes a proposal, the rules curate it, and what they decide

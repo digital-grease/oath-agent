@@ -8,9 +8,10 @@
 //!    temporaries removed, and a kernel environment a killed
 //!    `oath python add` left half made;
 //! 4. every sandbox a dead host left running on this machine ended by its
-//!    cgroup, then kernels, then the supervisor's processes, ended lost, each lost process's
-//!    writable folder walked for the protected paths it created, then the runtime plugins'
-//!    runs they served stopped, with their grants;
+//!    cgroup, what a remade environment set aside removed, then kernels, then the
+//!    supervisor's processes, ended lost, each lost process's writable folder walked for the
+//!    protected paths it created, then the runtime plugins' runs they served stopped, with
+//!    their grants;
 //! 5. route leases ended;
 //! 6. memory's unwritten records written and its purges finished, and a
 //!    session's deletion finished: its artifacts' content and its
@@ -219,6 +220,10 @@ impl HostRecovery {
         // later start (amended).
         if every_sandbox_ended {
             remove_retired_environments(state_dir);
+            // And a runtime or a skill's environment the host made again
+            // when it found it linked to `uv`'s cache, set aside as a
+            // folder's is, and what a host killed while it copied one left.
+            remove_environments_made_again(state_dir);
         }
         // And the egress gateways' sockets a dead host left, so a later
         // host finds no socket of a gateway nobody runs.
@@ -1137,6 +1142,33 @@ fn remove_retired_environments(data_dir: &Path) {
     for failure in &failures {
         tracing::warn!(%failure,
             "a folder's environment set aside could not be removed; the host starts anyway");
+    }
+}
+
+/// Step 4's: remove the runtimes and the skills' environments the host set
+/// aside when it made one again, linked to `uv`'s cache, and the copies a
+/// killed host left half made, logging what was done and what could not be.
+/// Nothing was recorded of them, so nothing canonical changes.
+fn remove_environments_made_again(data_dir: &Path) {
+    let roots = [
+        data_dir.join("python"),
+        oath_execution::python::skill_env::SkillEnvironments::new(data_dir)
+            .root()
+            .to_path_buf(),
+    ];
+    for root in roots {
+        let (removed, failures) = oath_execution::python::cache_links::remove_set_aside(
+            &root,
+            &oath_execution::sandbox::orphans::Proc,
+        );
+        for dir in &removed {
+            tracing::info!(directory = %dir.display(),
+                "removed an environment that one made again replaced");
+        }
+        for failure in &failures {
+            tracing::warn!(%failure,
+                "an environment set aside could not be removed; the host starts anyway");
+        }
     }
 }
 
