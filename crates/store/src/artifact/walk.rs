@@ -278,6 +278,11 @@ pub const NAMES_NO_ARTIFACT: &[(&str, &str, &str)] = &[
     ("integration_tools", "input_schema", "a tool's schema"),
     ("integrations", "config", "an integration's configuration"),
     (
+        "integrations",
+        "program",
+        "a project server's program, paths and digests",
+    ),
+    (
         "kernel_environments",
         "requirements",
         "package requirements",

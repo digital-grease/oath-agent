@@ -104,10 +104,12 @@ fn integration(h: &Harness, name: &str, session: Option<&Bootstrap>) -> Extensio
                     prompts: true,
                     data: None,
                     declared: oath_core::extension::LaunchDeclaration::default(),
+                    pin: Vec::new(),
                 },
                 catalog_version: 0,
                 protocol_version: None,
                 server_description: None,
+                program: Vec::new(),
             })),
         ],
     )
@@ -333,6 +335,8 @@ fn an_instruction_file_is_a_folders_one_per_path_its_acceptance_timed() {
         accepted_by: None,
         accepted_at: Some(h.now()),
         read_at: h.now(),
+        read_artifact_id: None,
+        accepted_artifact_id: None,
     };
     accept(&h, &read).unwrap();
     let connection = h.db.reader().unwrap();
@@ -503,6 +507,8 @@ fn a_deleted_session_takes_its_taints_and_its_servers_items_and_nothing_else() {
         accepted_by: Some(a.principal_id),
         accepted_at: Some(h.now()),
         read_at: h.now(),
+        read_artifact_id: None,
+        accepted_artifact_id: None,
     };
     accept(&h, &file).unwrap();
 

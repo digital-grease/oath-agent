@@ -442,13 +442,20 @@ impl Held {
         // Read and judged first without the writer: a file whose content
         // is its record's commits nothing, as one read every turn is.
         let now = reader.clock.now();
+        let mut changed_text = None;
         let first = match read_file(folder, &path, MAX_INSTRUCTION_FILE_BYTES) {
             None => return Ok(()),
             Some((size, Read::NotShown(why))) => Some((size, HeldContent::NotShown { why })),
             Some((size, Read::Text { text, digest })) => {
-                instruction_repo::get(&reader.db.reader()?, folder.workspace_id, &path)?
+                match instruction_repo::get(&reader.db.reader()?, folder.workspace_id, &path)?
                     .filter(|record| record.digest == digest)
-                    .map(|record| (size, held_content(text, &digest, as_recorded(&record))))
+                {
+                    Some(record) => Some((size, held_content(text, &digest, as_recorded(&record)))),
+                    None => {
+                        changed_text = Some((text, digest));
+                        None
+                    }
+                }
             }
         };
         let held = match first {
@@ -458,6 +465,15 @@ impl Held {
             // recorded after the record it makes, and is in the next
             // window.
             None => {
+                // The content as read, kept first, outside the writer an
+                // artifact's put takes: what `oath instructions show` prints,
+                // and once accepted what a later change is compared. Named by
+                // the record only when the read under the writer finds the same
+                // content.
+                let kept = match changed_text {
+                    Some((text, digest)) => Some((digest, keep(reader.artifacts, &text)?)),
+                    None => None,
+                };
                 let (held, _) = reader.writer.commit_deciding(
                     |connection| -> RuntimeResult<(Option<(u64, HeldContent)>, Vec<_>)> {
                         Ok(match read_file(folder, &path, MAX_INSTRUCTION_FILE_BYTES) {
@@ -482,8 +498,19 @@ impl Held {
                                         since,
                                     )
                                 };
-                                let (standing, commit) =
-                                    decide(record, writers, workspace_id, &path, &digest, now)?;
+                                let kept = kept
+                                    .as_ref()
+                                    .filter(|(kept, _)| *kept == digest)
+                                    .map(|(_, id)| *id);
+                                let (standing, commit) = decide(
+                                    record,
+                                    writers,
+                                    workspace_id,
+                                    &path,
+                                    &digest,
+                                    kept,
+                                    now,
+                                )?;
                                 (
                                     Some((size, held_content(text, &digest, standing))),
                                     commit.into_iter().collect(),
@@ -542,6 +569,27 @@ impl Held {
     pub fn untrusted(&self) -> &[String] {
         &self.untrusted
     }
+}
+
+/// Keep `text`, an instruction file's content as read, as an artifact:
+/// referenced by its record's `read_artifact_id` and, once accepted, its
+/// `accepted_artifact_id`, which reference walk reads, so the collection keeps
+/// it while either names it.
+///
+/// # Errors
+///
+/// Returns the artifact store's error: a full disk stops the read honestly
+/// rather than recording content no one could be shown.
+fn keep(artifacts: &dyn ArtifactStore, text: &str) -> RuntimeResult<oath_core::ids::ArtifactId> {
+    Ok(artifacts
+        .put(
+            text.as_bytes(),
+            oath_store::artifact::PutRequest::new(
+                oath_core::artifact::ArtifactKind::Blob,
+                "text/plain; charset=utf-8",
+            ),
+        )?
+        .id)
 }
 
 /// Whether a person's trust in the folder at `host_path` is in force now,
@@ -633,12 +681,14 @@ fn as_recorded(record: &InstructionFile) -> Standing {
 /// file already not accepted stays so until a person accepts it. Both are read,
 /// and what it decides committed, through [`EventWriter::commit_deciding`], so
 /// the acceptance's position in the ledger is the read's.
+#[allow(clippy::too_many_arguments)]
 fn decide(
     record: Option<InstructionFile>,
     writers: impl FnOnce() -> oath_store::StoreResult<Option<InstructionWriter>>,
     workspace_id: WorkspaceId,
     path: &str,
     digest: &ContentDigest,
+    kept: Option<oath_core::ids::ArtifactId>,
     now: Timestamp,
 ) -> RuntimeResult<(Standing, Option<Commit>)> {
     if let Some(record) = &record
@@ -649,9 +699,11 @@ fn decide(
     let writer = writers()?;
     let held_back = writer.is_some() || record.as_ref().is_some_and(|r| !r.accepted);
     if !held_back {
+        // Accepted by the host on reading it: what it accepted is the
+        // content kept.
         return Ok((
             Standing::Followed,
-            Some(accepted(workspace_id, path, digest, None, now)),
+            Some(accepted(workspace_id, path, digest, None, kept, now)),
         ));
     }
     let file = InstructionFile {
@@ -662,6 +714,10 @@ fn decide(
         accepted_by: None,
         accepted_at: None,
         read_at: now,
+        // The content held back, as read; and what was last accepted, kept
+        // to compare it.
+        read_artifact_id: kept,
+        accepted_artifact_id: record.and_then(|r| r.accepted_artifact_id),
     };
     Ok((
         Standing::Changed(writer),
@@ -684,12 +740,14 @@ fn decide(
 }
 
 /// The commit of `digest` of the folder's file at `path` as accepted, by
-/// `by` or by the host on reading it.
+/// `by` or by the host on reading it, its content kept as `content` when it
+/// was: the content as read and as accepted, one artifact.
 fn accepted(
     workspace_id: WorkspaceId,
     path: &str,
     digest: &ContentDigest,
     by: Option<PrincipalId>,
+    content: Option<oath_core::ids::ArtifactId>,
     now: Timestamp,
 ) -> Commit {
     let file = InstructionFile {
@@ -700,6 +758,8 @@ fn accepted(
         accepted_by: by,
         accepted_at: Some(now),
         read_at: now,
+        read_artifact_id: content,
+        accepted_artifact_id: content,
     };
     let mut event = NewEvent::builder(
         StreamRef::workspace(workspace_id),
@@ -737,30 +797,9 @@ pub struct Accepted {
     pub invisible: Vec<char>,
 }
 
-/// A person's acceptance of the instruction file at `path` in the folder
-/// whose root workspace is `workspace_id`, at `digest`, or at the digest
-/// the host recorded as changed when none is given: the person's act on
-/// authority, recorded as `workspace.instruction.accepted` naming them. Each
-/// path absent: every file of the folder not accepted, each at its recorded
-/// digest.
-///
-/// # Errors
-///
-/// Returns [`RuntimeError::Refused`] for a folder that is not a trusted
-/// root, a path the host never read as an instruction file of it, a file
-/// not shown whole, or a digest that is not the file's content now, and
-/// [`RuntimeError::NotFound`] for a folder not recorded.
-pub fn accept(
-    db: &Database,
-    writer: &EventWriter,
-    clock: &dyn Clock,
-    by: PrincipalId,
-    workspace_id: WorkspaceId,
-    path: Option<&str>,
-    digest: Option<&ContentDigest>,
-) -> RuntimeResult<Vec<Accepted>> {
-    let connection = db.reader()?;
-    let root = oath_store::repository::workspace::get(&connection, workspace_id)?
+/// The root folder whose workspace is `workspace_id`, and where it is.
+fn folder_of(db: &Database, workspace_id: WorkspaceId) -> RuntimeResult<Folder> {
+    let root = oath_store::repository::workspace::get(&db.reader()?, workspace_id)?
         .ok_or_else(|| RuntimeError::NotFound(format!("folder {workspace_id}")))?;
     let Some(host_path) = root
         .host_path
@@ -771,139 +810,260 @@ pub fn accept(
             "instruction files are a folder's, and this workspace is not one".to_owned(),
         ));
     };
-    if !trusted(db, clock, &host_path)? {
+    Ok(Folder {
+        workspace_id,
+        host_path: PathBuf::from(host_path),
+    })
+}
+
+/// `path` as a folder holds an instruction file at.
+fn instruction_path(path: &str) -> RuntimeResult<String> {
+    rules::normalize(path)
+        .filter(|p| !p.is_empty() && !rules::within_protected(p))
+        .ok_or_else(|| RuntimeError::Refused(format!("`{path}` is not a path in the folder")))
+}
+
+/// A person's acceptance of the instruction file at `path` in the folder
+/// whose root workspace is `workspace_id`, at `digest`, the digest of the
+/// content `oath instructions show` printed: the person's act on authority,
+/// recorded as `workspace.instruction.accepted` naming them. One file at a
+/// time, its path and digest both given. **Judgment:** no acceptance of every
+/// file at once, since the hold is persistence defence and its review the one
+/// release. The content accepted is kept as what a later change is shown
+/// against, the content shown, copied from the record's `read_artifact_id`.
+///
+/// # Errors
+///
+/// Returns [`RuntimeError::Refused`] for a folder that is not a trusted
+/// root, a path the host never read as an instruction file of it, a file
+/// not shown whole, a digest that is not the content the host recorded,
+/// which is what was shown, or that is not the file's content now, and
+/// [`RuntimeError::NotFound`] for a folder not recorded.
+pub fn accept(
+    db: &Database,
+    writer: &EventWriter,
+    clock: &dyn Clock,
+    by: PrincipalId,
+    workspace_id: WorkspaceId,
+    path: &str,
+    digest: &ContentDigest,
+) -> RuntimeResult<Accepted> {
+    let folder = folder_of(db, workspace_id)?;
+    if !trusted(db, clock, &folder.host_path.to_string_lossy())? {
         return Err(RuntimeError::Refused(
             "this folder is not trusted, so its instruction files are not followed; trust it \
              first"
                 .to_owned(),
         ));
     }
-    let records = match path {
-        Some(path) => {
-            let path = rules::normalize(path)
-                .filter(|p| !p.is_empty() && !rules::within_protected(p))
-                .ok_or_else(|| {
-                    RuntimeError::Refused(format!("`{path}` is not a path in the folder"))
-                })?;
-            vec![
-                instruction_repo::get(&connection, workspace_id, &path)?.ok_or_else(|| {
-                    RuntimeError::Refused(format!(
-                        "the host has not read {path} as an instruction file of this folder"
-                    ))
-                })?,
-            ]
+    let path = instruction_path(path)?;
+    let wanted = digest.clone();
+    // Read, compared and recorded under the ledger's writer, so an agent's
+    // write that begins after the person's read is recorded after their
+    // acceptance, and is in the next window.
+    let (accepted_now, _) = writer.commit_deciding(|connection| -> RuntimeResult<_> {
+        let record = instruction_repo::get(connection, workspace_id, &path)?.ok_or_else(|| {
+            RuntimeError::Refused(format!(
+                "the host has not read {path} as an instruction file of this folder"
+            ))
+        })?;
+        // What was shown is the content the host recorded: a digest of
+        // anything else is not what the person read.
+        if record.digest != wanted {
+            return Err(RuntimeError::Refused(format!(
+                "{path} was read as {} and shown so, not as {wanted}: run `oath instructions \
+                 show {path}` and accept what it shows",
+                record.digest
+            )));
         }
-        None => {
-            if digest.is_some() {
-                return Err(RuntimeError::Refused(
-                    "a digest is accepted for one file, named by its path".to_owned(),
-                ));
-            }
-            instruction_repo::unaccepted(&connection, workspace_id)?
-        }
-    };
-    drop(connection);
-    let folder = Folder {
-        workspace_id,
-        host_path: PathBuf::from(&host_path),
-    };
-    let mut out = Vec::new();
-    for record in records {
-        let wanted = digest.unwrap_or(&record.digest).clone();
-        let path = record.path;
-        // Read, compared and recorded under the ledger's writer, so an
-        // agent's write that begins after the person's read is recorded
-        // after their acceptance, and is in the next window.
-        let (accepted_now, _) = writer.commit_deciding(|connection| -> RuntimeResult<_> {
-            let record =
-                instruction_repo::get(connection, workspace_id, &path)?.ok_or_else(|| {
-                    RuntimeError::Refused(format!(
-                        "the host has not read {path} as an instruction file of this folder"
-                    ))
-                })?;
-            let (now, invisible) = match oath_execution::isolation::read_project_file(
-                &folder.host_path,
-                &path,
-                MAX_INSTRUCTION_FILE_BYTES,
-            ) {
-                Ok(oath_execution::isolation::Bounded::File {
-                    content: Some(bytes),
-                    ..
-                }) => (
-                    oath_store::artifact::content_digest(&bytes),
-                    oath_core::text::invisible_in(&String::from_utf8_lossy(&bytes)),
-                ),
-                Ok(oath_execution::isolation::Bounded::File { content: None, .. }) => {
-                    return Err(RuntimeError::Refused(format!(
-                        "{path} is larger than an instruction file is shown whole, so there is \
-                         nothing of it to accept"
-                    )));
-                }
-                Ok(_) => {
-                    return Err(RuntimeError::Refused(format!(
-                        "{path} is not a regular file in the folder now"
-                    )));
-                }
-                Err(error) => {
-                    return Err(RuntimeError::Refused(format!(
-                        "{path} cannot be read: {error}"
-                    )));
-                }
-            };
-            if now != wanted {
+        let (now, invisible) = match oath_execution::isolation::read_project_file(
+            &folder.host_path,
+            &path,
+            MAX_INSTRUCTION_FILE_BYTES,
+        ) {
+            Ok(oath_execution::isolation::Bounded::File {
+                content: Some(bytes),
+                ..
+            }) => (
+                oath_store::artifact::content_digest(&bytes),
+                oath_core::text::invisible_in(&String::from_utf8_lossy(&bytes)),
+            ),
+            Ok(oath_execution::isolation::Bounded::File { content: None, .. }) => {
                 return Err(RuntimeError::Refused(format!(
-                    "{path} is not {wanted} now but {now}: look at it again and accept what it \
-                     says now"
+                    "{path} is larger than an instruction file is shown whole, so there is \
+                     nothing of it to accept"
                 )));
             }
-            if record.accepted && record.digest == wanted {
-                return Ok((
-                    Accepted {
-                        path: path.clone(),
-                        digest: now,
-                        recorded: false,
-                        invisible,
-                    },
-                    Vec::new(),
-                ));
+            Ok(_) => {
+                return Err(RuntimeError::Refused(format!(
+                    "{path} is not a regular file in the folder now"
+                )));
             }
-            let commit = accepted(workspace_id, &path, &now, Some(by), clock.now());
-            Ok((
+            Err(error) => {
+                return Err(RuntimeError::Refused(format!(
+                    "{path} cannot be read: {error}"
+                )));
+            }
+        };
+        if now != wanted {
+            return Err(RuntimeError::Refused(format!(
+                "{path} is not {wanted} now but {now}: it changed since it was shown; show it \
+                 again and accept what it says now"
+            )));
+        }
+        if record.accepted {
+            return Ok((
                 Accepted {
                     path: path.clone(),
                     digest: now,
-                    recorded: true,
+                    recorded: false,
                     invisible,
                 },
-                vec![commit],
-            ))
-        })?;
-        out.push(accepted_now);
-    }
-    Ok(out)
+                Vec::new(),
+            ));
+        }
+        let commit = accepted(
+            workspace_id,
+            &path,
+            &now,
+            Some(by),
+            record.read_artifact_id,
+            clock.now(),
+        );
+        Ok((
+            Accepted {
+                path: path.clone(),
+                digest: now,
+                recorded: true,
+                invisible,
+            },
+            vec![commit],
+        ))
+    })?;
+    Ok(accepted_now)
 }
 
-/// The characters the instruction file at `path` in `folder` holds that no
-/// person can see or that reorder what they see, each once, when its
-/// content now is `digest`, the content the host held back: what a listing
-/// of a held-back file names, so a person reviewing it before accepting is
-/// told. Read through the folder's handles, as an acceptance reads it. None for
-/// a file whose content is another now, which an acceptance at `digest`
-/// refuses, or which cannot be read whole.
-///
-/// Placed on what exists now: the milestone's the content as read, from which a
-/// listing names them instead.
-#[must_use]
-pub fn invisible_in_file(folder: &Path, path: &str, digest: &ContentDigest) -> Vec<char> {
-    match oath_execution::isolation::read_project_file(folder, path, MAX_INSTRUCTION_FILE_BYTES) {
-        Ok(oath_execution::isolation::Bounded::File {
-            content: Some(bytes),
-            ..
-        }) if oath_store::artifact::content_digest(&bytes) == *digest => {
-            oath_core::text::invisible_in(&String::from_utf8_lossy(&bytes))
-        }
-        _ => Vec::new(),
+/// An instruction file as a person is shown it before accepting it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Shown {
+    /// The file, relative to the folder.
+    pub path: String,
+    /// The digest of the content as last read: what an acceptance names.
+    pub digest: ContentDigest,
+    /// Whether that content is accepted, and so followed.
+    pub accepted: bool,
+    /// The content as last read; `None` when it was not kept, a record, and the
+    /// file no longer holds it.
+    pub content: Option<String>,
+    /// The characters it holds that no person can see or that reorder what
+    /// they see, each once.
+    pub invisible: Vec<char>,
+    /// The content last accepted, when it was kept and is not this.
+    pub accepted_content: Option<String>,
+}
+
+/// The content an artifact keeps of a file whose content is `digest`:
+/// `None` for one that is not kept, cannot be read, or holds other content,
+/// which is never shown as this.
+fn kept_text(
+    artifacts: &dyn ArtifactStore,
+    id: Option<oath_core::ids::ArtifactId>,
+    digest: Option<&ContentDigest>,
+) -> Option<String> {
+    let bytes = artifacts.get(id?).ok()?;
+    if let Some(digest) = digest
+        && oath_store::artifact::content_digest(&bytes) != *digest
+    {
+        return None;
     }
+    String::from_utf8(bytes).ok()
+}
+
+/// The content of `file` as the host last read it in `folder`: from the
+/// artifact it kept, or, for a record that kept none, the file now when its
+/// content is still that digest, read through the folder's handles. `None`
+/// otherwise.
+fn content_read(
+    artifacts: &dyn ArtifactStore,
+    folder: &Path,
+    file: &InstructionFile,
+) -> Option<String> {
+    kept_text(artifacts, file.read_artifact_id, Some(&file.digest)).or_else(|| {
+        match oath_execution::isolation::read_project_file(
+            folder,
+            &file.path,
+            MAX_INSTRUCTION_FILE_BYTES,
+        ) {
+            Ok(oath_execution::isolation::Bounded::File {
+                content: Some(bytes),
+                ..
+            }) if oath_store::artifact::content_digest(&bytes) == file.digest => {
+                String::from_utf8(bytes).ok()
+            }
+            _ => None,
+        }
+    })
+}
+
+/// The instruction file at `path` of the folder whose root workspace is
+/// `workspace_id`, as a person is shown it before accepting it: its content as
+/// the host read it, the characters it holds that no person can see, and, for
+/// one not accepted, the content last accepted, to show the difference.
+///
+/// # Errors
+///
+/// Returns [`RuntimeError::Refused`] for a workspace that is not a folder
+/// or a path the host never read as an instruction file of it, and
+/// [`RuntimeError::NotFound`] for a folder not recorded.
+pub fn show(
+    db: &Database,
+    artifacts: &dyn ArtifactStore,
+    workspace_id: WorkspaceId,
+    path: &str,
+) -> RuntimeResult<Shown> {
+    let folder = folder_of(db, workspace_id)?;
+    let path = instruction_path(path)?;
+    let record = instruction_repo::get(&db.reader()?, workspace_id, &path)?.ok_or_else(|| {
+        RuntimeError::Refused(format!(
+            "the host has not read {path} as an instruction file of this folder"
+        ))
+    })?;
+    let content = content_read(artifacts, &folder.host_path, &record);
+    let accepted_content = if record.accepted {
+        None
+    } else {
+        kept_text(artifacts, record.accepted_artifact_id, None)
+    };
+    Ok(Shown {
+        invisible: content
+            .as_deref()
+            .map(oath_core::text::invisible_in)
+            .unwrap_or_default(),
+        path,
+        digest: record.digest,
+        accepted: record.accepted,
+        content,
+        accepted_content,
+    })
+}
+
+/// The characters a held-back instruction file holds that no person can see
+/// or that reorder what they see, each once, read from the content the host
+/// kept when it held the file back, as `oath instructions show` prints it: what
+/// a listing of a held-back file names, so a person reviewing it before
+/// accepting is told. For a record, which kept no content, the file in `folder`
+/// read through its handles when its content is still the digest held back.
+/// None otherwise.
+#[must_use]
+pub fn invisible_in_held(
+    artifacts: &dyn ArtifactStore,
+    folder: &Path,
+    file: &InstructionFile,
+) -> Vec<char> {
+    content_read(artifacts, folder, file)
+        .as_deref()
+        .map(oath_core::text::invisible_in)
+        .unwrap_or_default()
 }
 
 /// The instruction files of the folder `root` not accepted, by path, while

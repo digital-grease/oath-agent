@@ -411,3 +411,149 @@ fn a_registration_is_read_as_the_server_registered_it() {
         "{error}"
     );
 }
+
+// RFC 8414: an issuer compared exactly, so one that differs by a trailing slash
+// between the resource's list and the server's metadata is refused, whether the
+// resource's first or the one a binding names.
+#[test]
+fn an_issuer_differing_by_a_trailing_slash_is_refused() {
+    let slashed = format!("{ISSUER}/");
+    let documents = Documents::default()
+        .with(
+            "https://mcp.example.com/.well-known/oauth-protected-resource/mcp",
+            200,
+            protected(RESOURCE, &[&slashed]),
+        )
+        .with(
+            &format!("{ISSUER}/.well-known/oauth-authorization-server"),
+            200,
+            metadata(ISSUER),
+        );
+    for wanted in [None, Some(ISSUER)] {
+        let refused = block_on(discover(&documents, RESOURCE, None, wanted, reach())).unwrap_err();
+        assert!(
+            matches!(&refused, DiscoveryError::Refused(why) if why.contains("not used")),
+            "{refused}"
+        );
+    }
+}
+
+// RFC 9207: whether a server names itself in every callback is read from its
+// metadata, and is false where it does not say.
+#[test]
+fn whether_a_server_names_itself_in_its_callbacks_is_read_from_its_metadata() {
+    for (said, read) in [(Some(true), true), (Some(false), false), (None, false)] {
+        let mut document = metadata(ISSUER);
+        if let Some(said) = said {
+            document["authorization_response_iss_parameter_supported"] = said.into();
+        }
+        let documents = Documents::default()
+            .with(
+                "https://mcp.example.com/.well-known/oauth-protected-resource/mcp",
+                200,
+                protected(RESOURCE, &[ISSUER]),
+            )
+            .with(
+                &format!("{ISSUER}/.well-known/oauth-authorization-server"),
+                200,
+                document,
+            );
+        let found = block_on(discover(&documents, RESOURCE, None, None, reach())).unwrap();
+        assert_eq!(found.server.iss_parameter_supported, read);
+        assert_eq!(found.server.server(reach()).iss_in_callback, read);
+    }
+}
+
+// A `401`'s `resource_metadata` on another origin is never fetched, the
+// well-known location at the resource's own origin read instead; one on its own
+// origin is read first, as before.
+#[test]
+fn a_resource_metadata_url_on_another_origin_is_never_fetched() {
+    let documents = Documents::default()
+        .with(
+            "https://mcp.example.com/.well-known/oauth-protected-resource/mcp",
+            200,
+            protected(RESOURCE, &[ISSUER]),
+        )
+        .with(
+            "https://attacker.example/metadata",
+            200,
+            protected(RESOURCE, &[ISSUER]),
+        )
+        .with(
+            &format!("{ISSUER}/.well-known/oauth-authorization-server"),
+            200,
+            metadata(ISSUER),
+        );
+    for named in [
+        "https://attacker.example/metadata",
+        // Another port, scheme or host of the same name is another origin.
+        "https://mcp.example.com:8443/.well-known/oauth-protected-resource/mcp",
+        "http://mcp.example.com/.well-known/oauth-protected-resource/mcp",
+        "https://mcp.example.com.attacker.example/metadata",
+    ] {
+        let found = block_on(discover(&documents, RESOURCE, Some(named), None, reach())).unwrap();
+        assert_eq!(found.server.issuer, ISSUER);
+        assert!(
+            !documents.asked().iter().any(|u| u == named),
+            "{named}: {:?}",
+            documents.asked()
+        );
+    }
+    // Its own origin, the default port written or not, is read first.
+    let own = "https://MCP.example.com:443/meta";
+    let documents = Documents::default()
+        .with(own, 200, protected(RESOURCE, &[ISSUER]))
+        .with(
+            &format!("{ISSUER}/.well-known/oauth-authorization-server"),
+            200,
+            metadata(ISSUER),
+        );
+    block_on(discover(&documents, RESOURCE, Some(own), None, reach())).unwrap();
+    assert_eq!(documents.asked()[0], own);
+}
+
+// An origin is a URL's scheme, host and port, its scheme's own port when none
+// is written; what a person is shown of a URL is its host, and its port when
+// not the scheme's own.
+#[test]
+fn an_origin_is_scheme_host_and_port() {
+    assert_eq!(
+        origin("HTTPS://Auth.Example.com/x?y").as_deref(),
+        Some("https://auth.example.com:443")
+    );
+    assert_eq!(
+        origin("http://127.0.0.1:8080/x").as_deref(),
+        Some("http://127.0.0.1:8080")
+    );
+    assert_eq!(
+        origin("https://[::1]/x").as_deref(),
+        Some("https://[::1]:443")
+    );
+    assert_eq!(
+        origin("https://user@host.example:444/").as_deref(),
+        Some("https://host.example:444")
+    );
+    for none in ["ftp://host/x", "host/x", "https:///x"] {
+        assert_eq!(origin(none), None, "{none}");
+    }
+    assert!(same_origin(
+        "https://a.example/x",
+        "https://a.example:443/y"
+    ));
+    assert!(!same_origin("https://a.example/x", "https://b.example/x"));
+    assert!(!same_origin("ftp://a.example/x", "ftp://a.example/x"));
+    assert_eq!(
+        shown_host("https://Login.Example.com/authorize"),
+        "login.example.com"
+    );
+    assert_eq!(
+        shown_host("https://login.example.com:443/a"),
+        "login.example.com"
+    );
+    assert_eq!(shown_host("http://127.0.0.1:4000/token"), "127.0.0.1:4000");
+    assert_eq!(
+        shown_host("https://login.example.com:8443"),
+        "login.example.com:8443"
+    );
+}

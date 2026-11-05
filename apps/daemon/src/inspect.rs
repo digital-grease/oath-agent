@@ -89,11 +89,65 @@ pub fn answer_inspect_request(
             by,
             params.approval_id,
         )?))),
+        Request::InstructionsShow(params) => Ok(Response::InstructionsShow(Box::new(instruction(
+            db,
+            artifacts.as_ref(),
+            &params.root,
+            &params.path,
+        )?))),
         other => Err(DaemonError::InvalidParams(format!(
             "`{}` is not an inspection",
             other.method().as_str()
         ))),
     }
+}
+
+/// `instructions.show`: the instruction file at `path` of the folder at `root`,
+/// as the host last read it, for a person to read before accepting it. Answered
+/// for the daemon and for `oath instructions show` in process alike, to an
+/// identified connection alone, as every inspection is.
+///
+/// # Errors
+///
+/// Returns the runtime's refusal for a folder the host does not know or a
+/// file it never read as an instruction file of it.
+pub fn instruction(
+    db: &Database,
+    artifacts: &dyn ArtifactStore,
+    root: &str,
+    path: &str,
+) -> DaemonResult<oath_protocol::command::InstructionsShowResult> {
+    let root = std::path::Path::new(root);
+    if !root.is_absolute() {
+        return Err(DaemonError::InvalidParams(format!(
+            "`{}` is not an absolute path",
+            root.display()
+        )));
+    }
+    let canonical = std::fs::canonicalize(root)
+        .map_err(|_| DaemonError::InvalidParams(format!("`{}` is no folder", root.display())))?;
+    let folder =
+        oath_store::repository::workspace::find_root(&db.reader()?, &canonical.to_string_lossy())?
+            .ok_or_else(|| {
+                DaemonError::Runtime(oath_runtime::RuntimeError::Refused(
+            "no session of this host has worked in that folder, so none of its instruction \
+             files was read"
+                .to_owned(),
+        ))
+            })?;
+    let shown = oath_runtime::instructions::show(db, artifacts, folder.id, path)?;
+    Ok(oath_protocol::command::InstructionsShowResult {
+        path: shown.path,
+        digest: shown.digest.to_string(),
+        accepted: shown.accepted,
+        content: shown.content,
+        invisible: shown
+            .invisible
+            .into_iter()
+            .map(oath_core::text::code_point)
+            .collect(),
+        accepted_content: shown.accepted_content,
+    })
 }
 
 /// `approval.inspect`: one of `by`'s questions, as the snapshot shows it, and

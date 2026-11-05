@@ -515,7 +515,20 @@ fn a_patch_through_a_link_holds_back_the_file_it_reached_below_the_persons_refus
     assert_eq!(file, ContextAuthority::ExternalEvidence, "held back");
 
     // Read and accepted by the person, it is followed, below their refusal.
-    let accepted = person.succeed(&["instructions", "accept", "--folder", &person.folder()]);
+    // One file, at the digest of what the host read.
+    let digest = oath_store::artifact::content_digest(
+        &std::fs::read(std::path::Path::new(&person.folder()).join("AGENTS.md")).unwrap(),
+    )
+    .to_string();
+    let accepted = person.succeed(&[
+        "instructions",
+        "accept",
+        "AGENTS.md",
+        "--digest",
+        &digest,
+        "--folder",
+        &person.folder(),
+    ]);
     assert!(accepted.starts_with("accepted  AGENTS.md"), "{accepted}");
     person.turn("prompt", session, &[text("following it")]);
     let followed = person.manifests(session).pop().unwrap();

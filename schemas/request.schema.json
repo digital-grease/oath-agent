@@ -837,6 +837,23 @@
       ]
     },
     {
+      "description": "See [`InstructionsShowParams`].",
+      "type": "object",
+      "properties": {
+        "method": {
+          "type": "string",
+          "const": "instructions.show"
+        },
+        "params": {
+          "$ref": "#/$defs/InstructionsShowParams"
+        }
+      },
+      "required": [
+        "method",
+        "params"
+      ]
+    },
+    {
       "description": "See [`ApprovalInspectParams`].",
       "type": "object",
       "properties": {
@@ -2424,7 +2441,7 @@
       ]
     },
     "InstructionsAcceptParams": {
-      "description": "Parameters for [`Method::InstructionsAccept`].\n\nThe person's act on authority: the instruction file at `path` in the folder\n`root`, at `digest`, or at the digest the host recorded as changed when none\nis given; with no `path`, every file of the folder not accepted, each at its\nrecorded digest. Each is read again through no-follow handles, and one whose\ncontent now is not the digest accepted is refused, nothing of the request\nrecorded past it.",
+      "description": "Parameters for [`Method::InstructionsAccept`].\n\nThe person's act on authority: the instruction file at `path` in the folder\n`root`, at `digest`, the digest of the content `instructions.show` gave.\nRead again through no-follow handles, and refused when `digest` is not the\ncontent the host recorded, which is what was shown, or not the file's\ncontent now. **A breaking change ** (item 9): `path` and `digest` are both\nrequired, so a client can no longer accept every held-back file of a folder\nat once, nor one at a digest it never showed; the host's own clients alone\ncall it.",
       "type": "object",
       "properties": {
         "root": {
@@ -2432,22 +2449,36 @@
           "type": "string"
         },
         "path": {
-          "description": "The file, relative to the folder; every file not accepted when\nabsent.",
-          "type": [
-            "string",
-            "null"
-          ]
+          "description": "The file, relative to the folder.",
+          "type": "string"
         },
         "digest": {
-          "description": "The digest accepted, as the snapshot gives it; the one recorded when\nabsent. Only with a `path`.",
-          "type": [
-            "string",
-            "null"
-          ]
+          "description": "The digest accepted, as `instructions.show` and the snapshot give it.",
+          "type": "string"
         }
       },
       "required": [
-        "root"
+        "root",
+        "path",
+        "digest"
+      ]
+    },
+    "InstructionsShowParams": {
+      "description": "Parameters for [`Method::InstructionsShow`].",
+      "type": "object",
+      "properties": {
+        "root": {
+          "description": "The folder, an absolute path, as `workspace.trust` names one.",
+          "type": "string"
+        },
+        "path": {
+          "description": "The file, relative to the folder.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "root",
+        "path"
       ]
     },
     "ApprovalInspectParams": {

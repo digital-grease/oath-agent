@@ -589,7 +589,8 @@ async fn a_person_signs_in_and_a_call_carries_the_session_to_its_url_alone() {
         unreachable!()
     };
     assert_eq!(event.issuer, fake.issuer());
-    assert_eq!(event.scopes, ["issues:read"]);
+    // `openid` beside them, which the server lists.
+    assert_eq!(event.scopes, ["openid", "issues:read"]);
     assert_eq!(event.signed_in_by, LOCAL_USER);
 
     // No token in any event, the store's files bar the tokens' own, the
@@ -792,7 +793,7 @@ async fn a_403_asking_more_scope_needs_more_consent() {
         .unwrap();
     assert_eq!(
         record.asked_scopes,
-        ["issues:read", "issues:write"],
+        ["openid", "issues:read", "issues:write"],
         "the scopes granted and those asked, for the next sign-in"
     );
     // Never renewed and never sent again: the search's connection and the
@@ -1091,7 +1092,7 @@ async fn a_stale_records_asked_scopes_are_not_asked_of_another_url_or_issuer() {
         assert!(!shown.contains("old:admin"), "{shown}");
         assert!(shown.contains("issues:read"), "{shown}");
         // What the server was asked, and so granted: its own scopes.
-        assert_eq!(kept(&lab, "tracker").scopes, ["issues:read"]);
+        assert_eq!(kept(&lab, "tracker").scopes, ["openid", "issues:read"]);
     }
 
     // Nor are they what a waiting call's pending sign-in shows, for a
@@ -1372,4 +1373,121 @@ async fn an_oauth_token_is_sent_in_authorization_alone() {
     let (ok, why) = lab.call("tracker").await;
     assert!(!ok && why.contains("`Authorization` alone"), "{why}");
     assert_eq!(fake.seen().len(), before, "nothing was sent");
+}
+
+/// A canned answer of `value` as JSON, `200`.
+pub(crate) fn canned_json(value: Value) -> Canned {
+    Canned {
+        status: 200,
+        headers: Vec::new(),
+        body: value.to_string().into_bytes(),
+    }
+}
+
+/// The code exchanges the fake's token endpoint answered.
+fn exchanges(fake: &FakeMcpAuth) -> usize {
+    fake.seen()
+        .iter()
+        .filter(|s| s.target == "/token" && s.body.contains("grant_type=authorization_code"))
+        .count()
+}
+
+// RFC 9207: a callback naming another authorization server is refused before
+// its code is exchanged, nothing kept; one naming none is refused from a server
+// whose metadata says it names itself in every callback, and accepted from one
+// that does not; one naming its own server is accepted either way.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_callbacks_issuer_is_checked_before_its_code_is_exchanged() {
+    let lab = Lab::new(&["tracker"]).await;
+    let fake = Arc::clone(lab.fake("tracker"));
+    fake.set(|k| k.callback_iss = Some("http://127.0.0.1:1".to_owned()));
+    refused(&lab, "another authorization server").await;
+    assert_eq!(exchanges(&fake), 0, "no code was exchanged");
+
+    fake.set(|k| {
+        k.callback_iss = None;
+        k.iss_advertised = true;
+    });
+    refused(&lab, "named nobody").await;
+    assert_eq!(exchanges(&fake), 0, "no code was exchanged");
+
+    let own = fake.issuer();
+    fake.set(|k| k.callback_iss = Some(own));
+    lab.sign_in("tracker").await;
+    assert_eq!(exchanges(&fake), 1);
+
+    // A server that does not say it names itself is signed in to without.
+    let lab = Lab::new(&["tracker"]).await;
+    lab.sign_in("tracker").await;
+    assert_eq!(exchanges(lab.fake("tracker")), 1);
+}
+
+// The consent names, beside the issuer, the host the browser opens and the host
+// the code is exchanged at, and says plainly which is not the issuer's own
+// address.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_consent_names_the_hosts_the_browser_and_the_exchange_reach() {
+    let lab = Lab::new(&["tracker"]).await;
+    let fake = Arc::clone(lab.fake("tracker"));
+    let issuer_host = fake.issuer().trim_start_matches("http://").to_owned();
+    let shown = lab.sign_in("tracker").await.join("\n");
+    assert!(
+        shown.contains(&format!(
+            "Your browser opens {issuer_host}. The code is exchanged at {issuer_host}."
+        )),
+        "{shown}"
+    );
+
+    fake.set(|k| k.token_elsewhere = true);
+    let resource_host = fake
+        .resource()
+        .trim_start_matches("http://")
+        .trim_end_matches("/mcp")
+        .to_owned();
+    let shown = lab.sign_in("tracker").await.join("\n");
+    assert!(
+        shown.contains(&format!(
+            "Your browser opens {issuer_host}. The code is exchanged at {resource_host}, which \
+             is not the issuer's address."
+        )),
+        "{shown}"
+    );
+    // And it was exchanged there.
+    assert!(fake.seen().iter().any(|s| s.role == Role::Resource
+        && s.target == "/token"
+        && s.body.contains("grant_type=authorization_code")));
+}
+
+// A `resource_metadata` on another origin than the integration's is never
+// fetched; the well-known location at the integration's own origin is read
+// instead, and the sign-in goes on.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cross_origin_resource_metadata_is_never_fetched() {
+    let lab = Lab::new(&["tracker"]).await;
+    let fake = Arc::clone(lab.fake("tracker"));
+    let elsewhere = format!("{}/planted-metadata", fake.issuer());
+    let open = {
+        let fake = Arc::clone(&fake);
+        move |url: &Secret| {
+            let url = url.expose_to_send().to_owned();
+            let fake = Arc::clone(&fake);
+            std::thread::spawn(move || browse(&fake, &url));
+        }
+    };
+    let request = SignInRequest {
+        place: TokenPlace::File,
+        resource_metadata: Some(elsewhere.clone()),
+        challenge_scopes: Vec::new(),
+    };
+    lab.host()
+        .sign_in_integration("tracker", LOCAL_USER, &request, &|_| {}, &open)
+        .await
+        .unwrap();
+    assert!(
+        !fake.seen().iter().any(|s| s.target == "/planted-metadata"),
+        "the cross-origin document was fetched"
+    );
+    assert!(fake.seen().iter().any(
+        |s| s.role == Role::Resource && s.target == "/.well-known/oauth-protected-resource/mcp"
+    ));
 }

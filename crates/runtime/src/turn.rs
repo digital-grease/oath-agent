@@ -4116,13 +4116,30 @@ impl TurnRunner<'_> {
                 .map(|binding| binding.name),
             _ => None,
         };
-        let reason = question_reason(
+        let mut reason = question_reason(
             &call.name,
             from_code,
             capability,
             resource_scope,
             binding_name.as_deref(),
         );
+        // A question about an integration whose last sign-in was as another
+        // account says what that withdrew, so the person at the shell and
+        // the editor learns why they are asked again
+        // (`integration.account_changed` is withheld from clients).
+        if let oath_core::capability::ResourceScope::Integration { integration_id, .. } =
+            resource_scope
+            && let Some(host) = self.catalog.extensions()
+            && let Some((rules, grants)) = host.last_sign_in_withdrew(*integration_id)
+        {
+            reason.push_str(&account_change_note(
+                &host
+                    .integration_name(*integration_id)
+                    .unwrap_or_else(|| integration_id.to_string()),
+                rules,
+                grants,
+            ));
+        }
         let raised = self
             .approvals
             .raise_for(
@@ -7987,7 +8004,18 @@ async fn streamed(
 /// declared it, for that process alone; the use of a binding's stand-in; the
 /// destinations a process would reach; the protected path a write would reach
 /// the secret path a read would reach, by a tool or a process. Anything else,
-/// the tool and the capability.
+/// the tool and the capability. What a question about integration `name`'s call
+/// adds when its last sign-in, as another account, withdrew `rules` standing
+/// answers and `grants` grants.
+fn account_change_note(name: &str, rules: u32, grants: u32) -> String {
+    format!(
+        "; integration {} was last signed in as another account, or one its server does not \
+         name, so the {rules} standing answer(s) and {grants} grant(s) given for it before \
+         were withdrawn and this is asked again",
+        oath_core::text::reveal(name)
+    )
+}
+
 fn question_reason(
     tool: &str,
     from_code: bool,

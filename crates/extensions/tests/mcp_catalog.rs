@@ -56,6 +56,7 @@ pub(crate) fn config(read: &[&str], exclude: &[&str]) -> IntegrationConfig {
         prompts: true,
         data: None,
         declared: oath_core::extension::LaunchDeclaration::default(),
+        pin: Vec::new(),
     }
 }
 
@@ -117,6 +118,7 @@ fn integration_at(
                     catalog_version: 0,
                     protocol_version: None,
                     server_description: None,
+                    program: Vec::new(),
                 })),
             ],
         )

@@ -2,9 +2,10 @@
 //! client with it.
 //!
 //! - **The resource's metadata** (RFC 9728): read from the URL a `401`'s
-//!   `resource_metadata` named, when one did, and from the well-known URI
-//!   with the resource's path inserted, then without it. Its `resource` must be
-//!   the resource's URL in canonical form, or nothing it says is used.
+//!   `resource_metadata` named, when one did on the resource's own origin,
+//!   and from the well-known URI with the resource's path inserted, then
+//!   without it; a named URL on another origin is never fetched. Its `resource`
+//!   must be the resource's URL in canonical form, or nothing it says is used.
 //! - **The authorization server** is the one the person named, which the
 //!   resource must list, or else the first it lists. Its metadata is read
 //!   from RFC 8414's well-known URI with the issuer's path inserted, then
@@ -193,6 +194,10 @@ pub struct ServerMetadata {
     pub jwks_uri: Option<String>,
     /// The scopes it says it supports.
     pub scopes_supported: Vec<String>,
+    /// Whether it says it names itself in every callback (RFC 9207's
+    /// `authorization_response_iss_parameter_supported`): a callback
+    /// without `iss` is then refused.
+    pub iss_parameter_supported: bool,
 }
 
 impl ServerMetadata {
@@ -207,6 +212,7 @@ impl ServerMetadata {
             revocation_endpoint: self.revocation_endpoint.clone(),
             jwks_uri: self.jwks_uri.clone(),
             reach,
+            iss_in_callback: self.iss_parameter_supported,
         }
     }
 }
@@ -273,10 +279,74 @@ fn listed(values: Option<Vec<String>>, what: &str) -> Result<Vec<String>, Discov
     Ok(values)
 }
 
+/// The origin of `url`, its scheme, host and port, lowercased, the port
+/// its scheme's own when none is written (`https` 443, `http` 80): what
+/// two URLs must share to be one server's. `None` for a URL with no
+/// scheme or host, or another scheme.
+#[must_use]
+pub fn origin(url: &str) -> Option<String> {
+    let (scheme, rest) = url.split_once("://")?;
+    let scheme = scheme.to_ascii_lowercase();
+    let default = match scheme.as_str() {
+        "https" => "443",
+        "http" => "80",
+        _ => return None,
+    };
+    let authority = &rest[..rest.find(['/', '?', '#']).unwrap_or(rest.len())];
+    // Credentials are no part of where a request goes.
+    let authority = authority.rsplit_once('@').map_or(authority, |(_, a)| a);
+    let authority = authority.to_ascii_lowercase();
+    // A bracketed IPv6 literal holds colons of its own.
+    let (host, port) = match authority.rfind(':') {
+        Some(at) if !authority[at..].contains(']') => (&authority[..at], &authority[at + 1..]),
+        _ => (authority.as_str(), ""),
+    };
+    if host.is_empty() {
+        return None;
+    }
+    let port = if port.is_empty() { default } else { port };
+    Some(format!("{scheme}://{host}:{port}"))
+}
+
+/// Whether `a` and `b` are on one origin ([`origin`]); never for a URL
+/// with none.
+#[must_use]
+pub fn same_origin(a: &str, b: &str) -> bool {
+    matches!((origin(a), origin(b)), (Some(a), Some(b)) if a == b)
+}
+
+/// The host and port of `url` as a person is shown where a request goes:
+/// its authority, credentials left out, the port only when it is not its
+/// scheme's own. The URL itself when it has none.
+#[must_use]
+pub fn shown_host(url: &str) -> String {
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return url.to_owned();
+    };
+    let authority = &rest[..rest.find(['/', '?', '#']).unwrap_or(rest.len())];
+    let authority = authority.rsplit_once('@').map_or(authority, |(_, a)| a);
+    let authority = authority.to_ascii_lowercase();
+    let own = match scheme.to_ascii_lowercase().as_str() {
+        "https" => ":443",
+        "http" => ":80",
+        _ => "",
+    };
+    match authority.strip_suffix(own) {
+        Some(host) if !own.is_empty() && !host.ends_with(':') => host.to_owned(),
+        _ => authority,
+    }
+}
+
 /// Read `resource`'s metadata (RFC 9728): from `named`, the URL a `401`'s
-/// `resource_metadata` gave, when given, then from the well-known URI with
-/// the resource's path inserted and without it. `None` when none is
-/// published.
+/// `resource_metadata` gave, when given and on the resource's own origin,
+/// then from the well-known URI with the resource's path inserted and
+/// without it. `None` when none is published.
+///
+/// A `named` URL on another origin is never fetched: the host falls back to
+/// the well-known location at the resource's own origin (RFC 9728).
+/// **Judgment** (RFC 9728 does not require it): the host fetches nothing a
+/// person did not configure on a server's word alone, and what it fetches must
+/// still name the resource.
 ///
 /// # Errors
 ///
@@ -297,7 +367,11 @@ pub async fn protected_resource(
         #[serde(default)]
         scopes_supported: Option<Vec<String>>,
     }
-    let mut urls: Vec<String> = named.map(str::to_owned).into_iter().collect();
+    let mut urls: Vec<String> = named
+        .filter(|named| same_origin(named, resource))
+        .map(str::to_owned)
+        .into_iter()
+        .collect();
     for url in well_known(resource, PROTECTED_RESOURCE) {
         if !urls.contains(&url) {
             urls.push(url);
@@ -384,6 +458,8 @@ pub async fn authorization_server(
         scopes_supported: Option<Vec<String>>,
         #[serde(default)]
         code_challenge_methods_supported: Option<Vec<String>>,
+        #[serde(default)]
+        authorization_response_iss_parameter_supported: Option<bool>,
     }
     endpoint(issuer, "issuer", reach)?;
     for url in server_metadata_urls(issuer) {
@@ -456,6 +532,9 @@ pub async fn authorization_server(
                 document.scopes_supported,
                 "the authorization server's metadata",
             )?,
+            iss_parameter_supported: document
+                .authorization_response_iss_parameter_supported
+                .unwrap_or(false),
         });
     }
     Err(DiscoveryError::NotFound(format!(

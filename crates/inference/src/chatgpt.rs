@@ -115,6 +115,10 @@ impl Issuer {
             revocation_endpoint: Some(self.revocation.clone()),
             jwks_uri: Some(self.jwks.clone()),
             reach: crate::http::Reach::Anywhere,
+            // OpenAI's discovery document does not say it names itself in
+            // its callbacks; a callback that names an issuer anyway is held
+            // to it.
+            iss_in_callback: false,
         }
     }
 }
@@ -267,18 +271,24 @@ impl Attempt {
             .authorization_url(&issuer.server(), &self.request(host_id))
     }
 
-    /// The callback checked against this attempt: the client to exchange
-    /// with and the code.
+    /// The callback checked against this attempt at `issuer`: the client to
+    /// exchange with and the code.
     ///
     /// # Errors
     ///
     /// Returns [`SignInError::StateMismatch`] for another attempt's callback,
+    /// [`SignInError::IssuerMismatch`] for one naming another issuer,
     /// [`SignInError::Denied`] for a declined one, and
     /// [`SignInError::NoClientIssued`] or [`SignInError::ClientMismatch`]
     /// when the client is not this attempt's.
-    pub fn accept(&self, callback: &Callback) -> Result<(String, Secret), SignInError> {
-        // The state first: nothing else of another attempt's callback is read.
-        self.attempt.check(callback)?;
+    pub fn accept(
+        &self,
+        callback: &Callback,
+        issuer: &Issuer,
+    ) -> Result<(String, Secret), SignInError> {
+        // The state first: nothing else of another attempt's callback is
+        // read; then the issuer it names.
+        self.attempt.check(callback, &issuer.server())?;
         let client = match (&self.client, &callback.client_id) {
             (ClientChoice::Register, Some(issued)) if issued != REGISTER_CLIENT => issued.clone(),
             (ClientChoice::Register, _) => return Err(SignInError::NoClientIssued),

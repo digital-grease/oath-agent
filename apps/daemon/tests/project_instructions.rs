@@ -131,6 +131,8 @@ fn changed_by_an_agent(harness: &Harness) {
                 accepted_by: None,
                 accepted_at: None,
                 read_at: clock.now(),
+                read_artifact_id: None,
+                accepted_artifact_id: None,
             })],
         )
         .unwrap();
@@ -207,8 +209,8 @@ async fn a_person_sees_a_changed_instruction_file_and_accepts_it_at_its_digest()
     let refused = client
         .call(Request::InstructionsAccept(InstructionsAcceptParams {
             root: root.clone(),
-            path: Some("AGENTS.md".into()),
-            digest: Some(stale),
+            path: "AGENTS.md".into(),
+            digest: stale,
         }))
         .await;
     assert!(
@@ -226,8 +228,8 @@ async fn a_person_sees_a_changed_instruction_file_and_accepts_it_at_its_digest()
     let accepted = client
         .call(Request::InstructionsAccept(InstructionsAcceptParams {
             root: root.clone(),
-            path: Some("AGENTS.md".into()),
-            digest: Some(digest.clone()),
+            path: "AGENTS.md".into(),
+            digest: digest.clone(),
         }))
         .await
         .unwrap();
@@ -292,8 +294,8 @@ async fn accepting_an_instruction_file_needs_an_identified_person() {
         None,
         Request::InstructionsAccept(InstructionsAcceptParams {
             root: harness.workspace().display().to_string(),
-            path: None,
-            digest: None,
+            path: "AGENTS.md".into(),
+            digest: "blake3:00".into(),
         }),
     );
     assert!(

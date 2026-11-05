@@ -146,7 +146,8 @@ fn a_person_signs_in_lists_and_signs_out_at_their_terminal() {
     let address = said.find("open this address").expect(&said);
     assert!(consent < address, "the consent comes first: {said}");
     assert!(said.contains(&env.fake.issuer()), "{said}");
-    assert!(said.contains("Asking for: issues:read."), "{said}");
+    // `openid` beside it, which the server lists.
+    assert!(said.contains("Asking for: openid issues:read."), "{said}");
     assert!(
         said.contains(&format!(
             "Signed in to integration tracker at {}.",
@@ -172,7 +173,7 @@ fn a_person_signs_in_lists_and_signs_out_at_their_terminal() {
     let listed = ok(&env.oath(&["extension", "list"]));
     assert!(
         listed.contains(&format!(
-            "sign-in   signed in at {}, scopes issues:read, access until",
+            "sign-in   signed in at {}, scopes openid issues:read, access until",
             env.fake.issuer()
         )),
         "{listed}"

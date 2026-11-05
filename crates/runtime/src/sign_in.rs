@@ -75,10 +75,20 @@ pub async fn listen(preferred: Option<u16>) -> std::io::Result<tokio::net::TcpLi
     tokio::net::TcpListener::bind(("127.0.0.1", 0)).await
 }
 
-/// Read requests on `listener` until `read` finds one to be the callback,
-/// answering each: the callback with a page saying the window may be
-/// closed, anything else with nothing. `read` is given the request's path and
-/// query.
+/// The page a request to the callback's path that is not this sign-in's is
+/// answered with, while the wait goes on.
+const NOT_THIS_SIGN_IN: &str = "<!doctype html><title>oath-agent</title><p>This is not the \
+    sign-in oath-agent is waiting for, so nothing was done with it. oath-agent is still \
+    waiting for its own.</p>";
+
+/// Read requests on `listener` until `read` finds one to be a callback
+/// that `ours` takes for this sign-in's, answering each: this sign-in's
+/// callback with a page saying the window may be closed; a callback that is
+/// not this sign-in's, one without the attempt's `state` or with another,
+/// with a short page saying so, the wait going on, so a request any local
+/// process can send never ends a sign-in; and anything else with nothing.
+/// `read` is given the request's path and query. Every sign-in the host keeps,
+/// a ChatGPT account's and a remote MCP server's, waits through this one loop.
 ///
 /// # Errors
 ///
@@ -86,6 +96,7 @@ pub async fn listen(preferred: Option<u16>) -> std::io::Result<tokio::net::TcpLi
 pub async fn wait_for_callback<T>(
     listener: &tokio::net::TcpListener,
     read: impl Fn(&str) -> Option<T>,
+    ours: impl Fn(&T) -> bool,
 ) -> std::io::Result<T> {
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
     loop {
@@ -116,14 +127,19 @@ pub async fn wait_for_callback<T>(
             Ok(Ok(())) => target.and_then(&read),
             _ => None,
         };
-        let (status, body) = if callback.is_some() {
-            (
+        let callback = match callback {
+            Some(callback) if ours(&callback) => Ok(callback),
+            Some(_) => Err(true),
+            None => Err(false),
+        };
+        let (status, body) = match &callback {
+            Ok(_) => (
                 "200 OK",
                 "<!doctype html><title>oath-agent</title><p>The sign-in is back with \
                  oath-agent. You can close this window.</p>",
-            )
-        } else {
-            ("404 Not Found", "")
+            ),
+            Err(true) => ("400 Bad Request", NOT_THIS_SIGN_IN),
+            Err(false) => ("404 Not Found", ""),
         };
         let response = format!(
             "HTTP/1.1 {status}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\n\
@@ -132,7 +148,7 @@ pub async fn wait_for_callback<T>(
         );
         let _ = stream.write_all(response.as_bytes()).await;
         let _ = stream.shutdown().await;
-        if let Some(callback) = callback {
+        if let Ok(callback) = callback {
             return Ok(callback);
         }
     }

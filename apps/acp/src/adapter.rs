@@ -1133,8 +1133,8 @@ impl Adapter {
                 .call(Request::InstructionsAccept(
                     oath_protocol::command::InstructionsAcceptParams {
                         root: ask.folder.clone(),
-                        path: Some(ask.path.clone()),
-                        digest: Some(ask.digest.clone()),
+                        path: ask.path.clone(),
+                        digest: ask.digest.clone(),
                     },
                 ))
                 .await

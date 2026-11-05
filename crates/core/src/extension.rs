@@ -289,6 +289,26 @@ pub struct IntegrationConfig {
     /// nothing, so one recorded before reads back with its own bytes.
     #[serde(flatten)]
     pub declared: LaunchDeclaration,
+    /// A local server's `pin`: globs, in `protected_paths`' syntax and
+    /// relative to its `directory`, naming the files beside its program a
+    /// project's integration's digest covers, a server's own sources. Absent
+    /// from a stored configuration that pins nothing, so one recorded before
+    /// reads back with its own bytes.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pin: Vec<String>,
+}
+
+/// One file of a project's local MCP server's program, as its integration's
+/// digest covers it: the file its `command[0]` resolves to, a script an
+/// argument names, or a file its `pin` names. What lets a launch say which file
+/// changed since a person enabled it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct ProgramFile {
+    /// Its path, relative to the project's root.
+    pub path: String,
+    /// The digest of its content.
+    pub digest: ContentDigest,
 }
 
 /// What a local MCP server's configuration or an executable skill's
@@ -423,6 +443,12 @@ pub struct Integration {
     pub protocol_version: Option<String>,
     /// The description its server gave at initialization, cut.
     pub server_description: Option<String>,
+    /// A project's local server's program, each file as its digest covers
+    /// it at the last discovery; empty for any other integration, and for a
+    /// project's whose program lies under `/usr` and whose arguments and pins
+    /// name nothing.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub program: Vec<ProgramFile>,
 }
 
 /// One tool of an integration's catalog.
@@ -1007,6 +1033,7 @@ mod tests {
             prompts: true,
             data: None,
             declared: LaunchDeclaration::default(),
+            pin: Vec::new(),
         };
         assert_eq!(config.classify("get_issue"), ToolClassification::Read);
         assert_eq!(config.classify("create_issue"), ToolClassification::Write);

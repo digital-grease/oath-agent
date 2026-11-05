@@ -188,13 +188,28 @@ async fn the_listener_waits_for_its_own_callback_and_answers_anything_else_with_
                 .await
                 .starts_with("HTTP/1.1 404")
         );
+        // A request to the callback's path without this sign-in's state, or
+        // with another, is told it is not this sign-in's, and the wait goes on.
+        for stray in [
+            "/callback",
+            "/callback?code=x",
+            "/callback?state=other&code=x",
+        ] {
+            let answer = get(port, stray).await;
+            assert!(answer.starts_with("HTTP/1.1 400"), "{stray}: {answer}");
+            assert!(answer.contains("not the sign-in"), "{stray}: {answer}");
+        }
         let answer = get(port, "/callback?state=s&code=code-material").await;
         assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
         assert!(!answer.contains("code-material"), "{answer}");
     });
     let callback = tokio::time::timeout(
         Duration::from_secs(30),
-        wait_for_callback(&listener, |t| Callback::read(t, "/callback")),
+        wait_for_callback(
+            &listener,
+            |t| Callback::read(t, "/callback"),
+            |c| c.state.as_deref() == Some("s"),
+        ),
     )
     .await
     .unwrap()

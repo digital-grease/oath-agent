@@ -288,9 +288,14 @@
           "const": "integration.sign_in.decline"
         },
         {
-          "description": "Accept a project instruction file an agent of this host may have changed, at\nthe digest the person saw, so it is followed again; or every such file of a\nfolder, each at the digest recorded. A digest that is not the file's content\nnow is refused. The person's act on authority.",
+          "description": "Accept a project instruction file an agent of this host may have changed, at\nthe digest of the content the person was shown, so it is followed again. One\nfile, its path and digest both required: a digest that is not the content\nshown, or not the file's content now, is refused. The person's act on\nauthority.",
           "type": "string",
           "const": "instructions.accept"
+        },
+        {
+          "description": "Read one of a folder's instruction files as the host read it, before a\nperson accepts it: its content as read, the characters it holds no person\ncan see, and the content last accepted, to show the difference. A read, of\nan identified connection's.",
+          "type": "string",
+          "const": "instructions.show"
         },
         {
           "description": "Read one of the person's approvals whole: the question as the snapshot shows\nit, and everything its call sends, which a question bounds. A read.",

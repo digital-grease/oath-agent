@@ -129,6 +129,7 @@ pub fn offered(session_id: SessionId, server: Server) -> Result<Offered, Refusal
                     // person enables at a digest names them, so it runs with
                     // none, as before.
                     declared: oath_core::extension::LaunchDeclaration::default(),
+                    pin: Vec::new(),
                 },
                 Vec::new(),
             )
@@ -180,6 +181,7 @@ pub fn offered(session_id: SessionId, server: Server) -> Result<Offered, Refusal
                     // person enables at a digest names them, so it runs with
                     // none, as before.
                     declared: oath_core::extension::LaunchDeclaration::default(),
+                    pin: Vec::new(),
                 },
                 headers,
             )
@@ -206,6 +208,7 @@ pub fn offered(session_id: SessionId, server: Server) -> Result<Offered, Refusal
                 config: Box::new(config),
             },
             invisible: Vec::new(),
+            program: Vec::new(),
         },
         headers,
     })

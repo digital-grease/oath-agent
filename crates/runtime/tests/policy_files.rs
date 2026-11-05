@@ -814,10 +814,12 @@ fn recorded_integration(lab: &Lab, name: &str) -> oath_core::ids::ExtensionId {
                         prompts: true,
                         data: None,
                         declared: oath_core::extension::LaunchDeclaration::default(),
+                        pin: Vec::new(),
                     },
                     catalog_version: 0,
                     protocol_version: None,
                     server_description: None,
+                    program: Vec::new(),
                 })),
             ],
         )

@@ -130,6 +130,7 @@ fn server() -> AuthorizationServer {
         revocation_endpoint: None,
         jwks_uri: None,
         reach: crate::http::Reach::Anywhere,
+        iss_in_callback: false,
     }
 }
 
@@ -278,17 +279,21 @@ fn a_callback_is_read_at_its_own_path_and_its_state_checked_first() {
 
     let mut other = Vec::new();
     let callback = Callback::read_with(
-        &format!("/callback?state={state}&code=the%2Bcode&iss=https%3A%2F%2Flogin.example"),
+        &format!(
+            "/callback?state={state}&code=the%2Bcode&iss=https%3A%2F%2Flogin.example&tenant=t"
+        ),
         "/callback",
         |k, v| other.push((k.to_owned(), v)),
     )
     .unwrap();
+    assert_eq!(other, [("tenant".to_owned(), "t".to_owned())]);
+    assert_eq!(callback.iss.as_deref(), Some("https://login.example"));
+    assert!(attempt.is_for(&callback));
     assert_eq!(
-        other,
-        [("iss".to_owned(), "https://login.example".to_owned())]
-    );
-    assert_eq!(
-        attempt.accept(&callback).unwrap().expose_to_send(),
+        attempt
+            .accept(&callback, &server())
+            .unwrap()
+            .expose_to_send(),
         "the+code"
     );
 
@@ -299,7 +304,7 @@ fn a_callback_is_read_at_its_own_path_and_its_state_checked_first() {
     )
     .unwrap();
     assert!(matches!(
-        attempt.accept(&foreign),
+        attempt.accept(&foreign, &server()),
         Err(SignInError::StateMismatch)
     ));
     let declined = Callback::read(
@@ -308,14 +313,73 @@ fn a_callback_is_read_at_its_own_path_and_its_state_checked_first() {
     )
     .unwrap();
     assert!(matches!(
-        attempt.accept(&declined),
+        attempt.accept(&declined, &server()),
         Err(SignInError::Denied(e)) if e == "access_denied"
     ));
     let empty = Callback::read(&format!("/callback?state={state}"), "/callback").unwrap();
     assert!(matches!(
-        attempt.accept(&empty),
+        attempt.accept(&empty, &server()),
         Err(SignInError::Malformed(_))
     ));
+}
+
+// RFC 9207: a callback naming another authorization server than the one asked
+// is refused before its code is used, a decline included, compared exactly; so
+// is one naming none from a server that says it names itself in every callback,
+// and one from a server that does not say so is accepted without.
+#[test]
+fn a_callbacks_issuer_is_checked_before_its_code_is_exchanged() {
+    let attempt = Attempt::loopback(40123, "/callback").unwrap();
+    let state = attempt.state.clone();
+    let read = |extra: &str| {
+        Callback::read(
+            &format!("/callback?state={state}&code=c{extra}"),
+            "/callback",
+        )
+        .unwrap()
+    };
+    let advertised = AuthorizationServer {
+        iss_in_callback: true,
+        ..server()
+    };
+    for server in [server(), advertised.clone()] {
+        assert!(matches!(
+            attempt.accept(&read("&iss=https%3A%2F%2Fevil.example"), &server),
+            Err(SignInError::IssuerMismatch(named)) if named == "https://evil.example"
+        ));
+        // RFC 8414 compares issuers exactly: a trailing slash is another.
+        assert!(matches!(
+            attempt.accept(&read("&iss=https%3A%2F%2Flogin.example%2F"), &server),
+            Err(SignInError::IssuerMismatch(_))
+        ));
+        // Before a decline is believed, too: another server's word is not
+        // this one's.
+        assert!(matches!(
+            attempt.accept(
+                &read("&iss=https%3A%2F%2Fevil.example&error=access_denied"),
+                &server
+            ),
+            Err(SignInError::IssuerMismatch(_))
+        ));
+        assert_eq!(
+            attempt
+                .accept(&read("&iss=https%3A%2F%2Flogin.example"), &server)
+                .unwrap()
+                .expose_to_send(),
+            "c"
+        );
+    }
+    assert!(matches!(
+        attempt.accept(&read(""), &advertised),
+        Err(SignInError::IssuerMissing)
+    ));
+    assert_eq!(
+        attempt
+            .accept(&read(""), &server())
+            .unwrap()
+            .expose_to_send(),
+        "c"
+    );
 }
 
 // The resource is sent in every token request when there is one (RFC 8707), and

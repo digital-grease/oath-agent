@@ -858,6 +858,16 @@ impl ExtensionHost {
             }),
         );
         notices.extend(discovery.warnings.iter().cloned());
+        // A project's server disabled for a change to its program names what
+        // changed.
+        notices.extend(report.changed_programs.iter().map(|(_, display, changed)| {
+            format!(
+                "extension {display} was disabled: its program changed since it was enabled \
+                 ({}); `oath extension list` shows its new digest, and `oath extension enable` \
+                 with that digest enables it again",
+                changed.join(", ")
+            )
+        }));
         self.found
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -2501,6 +2511,44 @@ impl ExtensionHost {
             })
     }
 
+    /// How many standing answers and grants the integration `id`'s last
+    /// sign-in withdrew, when it was as another account than the one before
+    /// it and withdrew any: read from its `integration.account_changed`, caused
+    /// by its last `integration.signed_in`. What a question about one of its
+    /// calls tells a person, at the shell and the editor as at the terminal,
+    /// since the event itself is withheld from clients. `None` otherwise, or
+    /// when the ledger cannot be read.
+    #[must_use]
+    pub fn last_sign_in_withdrew(&self, id: oath_core::ids::ExtensionId) -> Option<(u32, u32)> {
+        use oath_store::EventStore as _;
+        let events = oath_store::SqliteEventStore::from_writer(&self.writer);
+        let named = |name: &str| oath_core::event::EventType::new(name).ok();
+        let last = events
+            .read(&oath_store::EventQuery {
+                stream: Some(StreamRef::extension(id)),
+                event_type: named("integration.signed_in"),
+                ..oath_store::EventQuery::default()
+            })
+            .ok()?
+            .pop()?;
+        let changed = events
+            .read(&oath_store::EventQuery {
+                stream: Some(StreamRef::extension(id)),
+                event_type: named("integration.account_changed"),
+                caused_by: Some(last.id),
+                ..oath_store::EventQuery::default()
+            })
+            .ok()?;
+        changed.iter().find_map(|event| match &event.payload {
+            DomainEvent::IntegrationAccountChanged(changed)
+                if changed.rules_revoked > 0 || changed.grants_revoked > 0 =>
+            {
+                Some((changed.rules_revoked, changed.grants_revoked))
+            }
+            _ => None,
+        })
+    }
+
     /// What a sign-in of the integration `id` started now would ask, and
     /// its name and URL, for a waiting call's pending sign-in: `None` for one
     /// that signs in to nothing. Never a token.
@@ -2532,6 +2580,21 @@ impl ExtensionHost {
     /// `open` the address to open, keep the session, and record
     /// `integration.signed_in` on its extension's stream.
     ///
+    /// A sign-in as another account than the integration's last, or where
+    /// either names none, withdraws in the same commit every standing answer
+    /// a person gave for the integration, any item of it, and every active
+    /// grant scoped to it that a person gave, a task's, a session's or one
+    /// held for a call, each by `policy.rule.revoked` or
+    /// `capability.grant.revoked` caused by `integration.account_changed`,
+    /// itself caused by the sign-in. A policy file's rule is the person's own
+    /// and is not touched: what it still allows is named in
+    /// [`crate::mcp_sign_in::McpSignedIn::withdrawn`]. A selection grants
+    /// nothing and stays. A call held for the sign-in is authorized again when
+    /// it wakes, and so asked again. Should that commit fail, the session just
+    /// kept is signed out and its account forgotten, so nothing is sent as the
+    /// new account under the old answers and the next sign-in is judged a
+    /// change again.
+    ///
     /// # Errors
     ///
     /// As [`Self::oauth_target`], and [`crate::RuntimeError::McpSignIn`]
@@ -2546,28 +2609,72 @@ impl ExtensionHost {
     ) -> RuntimeResult<crate::mcp_sign_in::McpSignedIn> {
         let (extension, target) = self.oauth_target(name)?;
         let sessions = self.mcp_sessions()?;
-        let signed =
+        let mut signed =
             crate::mcp_sign_in::sign_in(&sessions, &target, request, present, open).await?;
         let expires_at = signed.record.access_expires_at.and_then(|at| {
             oath_core::time::Timestamp::from_unix_nanos(i128::from(at) * 1_000_000_000).ok()
         });
-        self.writer.commit(
-            NewEvent::builder(
-                StreamRef::extension(extension.id),
-                self.clock.now(),
-                DomainEvent::IntegrationSignedIn(oath_core::event::IntegrationSignedIn {
-                    extension_id: extension.id,
-                    issuer: signed.record.issuer.clone(),
-                    scopes: signed.record.scopes.clone(),
-                    expires_at,
-                    signed_in_by: by,
-                }),
-            )
-            .principal(by)
-            .build(),
-            Vec::new(),
-        )?;
-        Ok(signed)
+        let now = self.clock.now();
+        let signed_in = NewEvent::builder(
+            StreamRef::extension(extension.id),
+            now,
+            DomainEvent::IntegrationSignedIn(oath_core::event::IntegrationSignedIn {
+                extension_id: extension.id,
+                issuer: signed.record.issuer.clone(),
+                scopes: signed.record.scopes.clone(),
+                expires_at,
+                signed_in_by: by,
+            }),
+        )
+        .principal(by)
+        .id(self.writer.ids().next())
+        .build();
+        if !signed.account_changed {
+            self.writer.commit(signed_in, Vec::new())?;
+            return Ok(signed);
+        }
+        // Read and withdrawn under the ledger's writer, so an answer given
+        // while the sign-in commits is withdrawn with the rest or after it.
+        let committed = self.writer.commit_deciding(|connection| {
+            // The session as the new account is kept and the withdrawal not
+            // yet committed: a commit failing here undoes the sign-in below
+            // (fault row).
+            oath_core::failpoint!(
+                "integration.account_changing",
+                |injected: oath_core::failpoint::Injected| crate::RuntimeError::Refused(format!(
+                    "the sign-in's withdrawal could not be committed: {}",
+                    injected.io_error("integration.account_changing")
+                ))
+            );
+            let rules = oath_store::repository::policy::list_in_force(connection)?;
+            let grants = oath_store::repository::grant::list_active(connection)?;
+            Ok::<_, crate::RuntimeError>(withdraw_for_account_change(
+                rules,
+                grants,
+                &self.writer,
+                extension.id,
+                by,
+                now,
+                signed_in.clone(),
+            ))
+        });
+        match committed {
+            Ok((withdrawn, _)) => {
+                signed.withdrawn = Some(withdrawn);
+                Ok(signed)
+            }
+            Err(error) => {
+                if let Err(forgotten) = crate::mcp_sign_in::forget_account(&sessions, &target).await
+                {
+                    tracing::warn!(
+                        %forgotten,
+                        integration = %name,
+                        "a sign-in as another account could not be undone after its commit failed"
+                    );
+                }
+                Err(error)
+            }
+        }
     }
 
     /// Sign `by` out of the integration `name`: revoke its session where its
@@ -2612,6 +2719,153 @@ impl ExtensionHost {
         }
         Ok(out)
     }
+}
+
+/// The commit of a sign-in as another account to the integration
+/// `integration_id`, from the rules in force and the active grants read under
+/// the ledger's writer: `signed_in`, then `integration.account_changed` caused
+/// by it, then the revocation of every standing answer a person gave for the
+/// integration, a user-layer rule their answer made over it or any item of it,
+/// and of every active grant a person gave for it, each caused by the account's
+/// change. And what a person is told: the counts, and each policy file whose
+/// `ALLOW` rule for it still applies.
+fn withdraw_for_account_change(
+    rules: Vec<oath_core::capability::PolicyRule>,
+    grants: Vec<oath_core::capability::CapabilityGrant>,
+    writer: &EventWriter,
+    integration_id: oath_core::ids::ExtensionId,
+    by: oath_core::ids::PrincipalId,
+    now: oath_core::time::Timestamp,
+    signed_in: NewEvent,
+) -> (
+    crate::mcp_sign_in::Withdrawn,
+    Vec<(NewEvent, Vec<StateMutation>)>,
+) {
+    use oath_core::capability::{
+        GrantIssuer, PolicyEffect, PolicyLayer, PolicyMatcher, ResourceMatch, ResourceScope,
+    };
+    let scoped_to_it = |scope: &ResourceScope| {
+        matches!(scope, ResourceScope::Integration { integration_id: named, .. }
+            if *named == integration_id)
+    };
+    let rules: Vec<oath_core::capability::PolicyRule> = rules
+        .into_iter()
+        .filter(|rule| match &rule.matcher {
+            PolicyMatcher::Capability {
+                resource: ResourceMatch::Scope { resource_scope },
+                ..
+            } => scoped_to_it(resource_scope),
+            _ => false,
+        })
+        .collect();
+    // A standing answer is the rule a person's `ALLOWED_POLICY` made at the
+    // user layer; a policy file's names its file and is the person's own.
+    let (answers, files): (Vec<_>, Vec<_>) = rules.into_iter().partition(|rule| {
+        rule.source == PolicyLayer::User && rule.approved_by.is_some() && rule.provenance.is_none()
+    });
+    let mut kept_files: Vec<String> = files
+        .iter()
+        .filter(|rule| rule.effect == PolicyEffect::Allow)
+        .filter_map(|rule| rule.provenance.clone())
+        .collect();
+    kept_files.sort();
+    kept_files.dedup();
+    // The grants a person gave for it: each a person's answer minted, each
+    // minted under a standing answer withdrawn here, and each delegated from
+    // one of those. **Judgment** ("every answer and grant a person gave for
+    // it"): a grant the host minted from its configuration, the connection's
+    // `secrets.use` under the built-in credential rule, and one minted under a
+    // policy file's rule, are not a person's answer and stay, as the file does.
+    let withdrawn_rules: std::collections::BTreeSet<_> =
+        answers.iter().map(|rule| rule.id).collect();
+    let scoped: Vec<oath_core::capability::CapabilityGrant> = grants
+        .into_iter()
+        .filter(|grant| scoped_to_it(&grant.resource_scope))
+        .collect();
+    let mut given: std::collections::BTreeSet<oath_core::ids::GrantId> = scoped
+        .iter()
+        .filter(|grant| match &grant.issued_by {
+            GrantIssuer::Approval { .. } => true,
+            GrantIssuer::Policy { rule_id } => withdrawn_rules.contains(rule_id),
+            GrantIssuer::Delegation { .. } => false,
+            // An issuer this build does not know is taken for a person's,
+            // and withdrawn, failing closed.
+            _ => true,
+        })
+        .map(|grant| grant.id)
+        .collect();
+    // Delegated from one withdrawn, at any depth.
+    loop {
+        let more: Vec<_> = scoped
+            .iter()
+            .filter(|grant| !given.contains(&grant.id))
+            .filter(|grant| grant.parent_grant_id.is_some_and(|p| given.contains(&p)))
+            .map(|grant| grant.id)
+            .collect();
+        if more.is_empty() {
+            break;
+        }
+        given.extend(more);
+    }
+    let grants: Vec<oath_core::capability::CapabilityGrant> = scoped
+        .into_iter()
+        .filter(|grant| given.contains(&grant.id))
+        .collect();
+    let withdrawn = crate::mcp_sign_in::Withdrawn {
+        rules: u32::try_from(answers.len()).unwrap_or(u32::MAX),
+        grants: u32::try_from(grants.len()).unwrap_or(u32::MAX),
+        kept_files,
+    };
+    let changed = NewEvent::builder(
+        StreamRef::extension(integration_id),
+        now,
+        DomainEvent::IntegrationAccountChanged(oath_core::event::IntegrationAccountChanged {
+            extension_id: integration_id,
+            rules_revoked: withdrawn.rules,
+            grants_revoked: withdrawn.grants,
+        }),
+    )
+    .principal(by)
+    .caused_by(signed_in.id)
+    .id(writer.ids().next())
+    .build();
+    let reason = "the integration was signed in as another account, or one the server does not \
+                  name";
+    let cause = changed.id;
+    let mut batch = vec![(signed_in, Vec::new()), (changed, Vec::new())];
+    for rule in answers {
+        batch.push((
+            NewEvent::builder(
+                StreamRef::system(),
+                now,
+                DomainEvent::PolicyRuleRevoked(oath_core::event::PolicyRuleRevoked {
+                    rule_id: rule.id,
+                    reason: reason.to_owned(),
+                }),
+            )
+            .principal(by)
+            .caused_by(cause)
+            .build(),
+            vec![StateMutation::RevokePolicyRule { rule_id: rule.id }],
+        ));
+    }
+    for grant in grants {
+        batch.push((
+            NewEvent::builder(
+                StreamRef::capability(grant.id),
+                now,
+                DomainEvent::CapabilityGrantRevoked(oath_core::event::CapabilityGrantRevoked {
+                    grant_id: grant.id,
+                    reason: reason.to_owned(),
+                }),
+            )
+            .principal(by)
+            .caused_by(cause)
+            .build(),
+            vec![StateMutation::RevokeCapabilityGrant { grant_id: grant.id }],
+        ));
+    }
+    (withdrawn, batch)
 }
 
 /// What became of one server an editor offered.

@@ -76,7 +76,9 @@
 //!   directory handles under a lock per target; the handle resolver every file tool resolves a path with, following a link
 //!   inside the folder itself and acting through the handles its one walk held, and [`isolation::walk`], the one walk of a tree
 //!   a process can write, through handles and bounded in bytes, entries and time, on which a revision scan, a copy view, a
-//!   verifier's copy, a snapshot's modes, a search and a publish's judgement run;
+//!   verifier's copy, a snapshot's modes, a search and a publish's judgement run [`isolation::program`], a project's local
+//!   server's program read through the same handles and hashed, its program, its scripts and what its `pin` names, a link
+//!   refusing;
 //! * [`package`] — an extension's package, read through the same no-follow
 //!   directory handles, so a link in it is refused rather than followed, as a project's instruction file is too;
 //! * [`credential`] — the host's credential resolver, over the Secret Service

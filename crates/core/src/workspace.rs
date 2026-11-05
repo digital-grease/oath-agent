@@ -848,6 +848,18 @@ pub struct InstructionFile {
     pub accepted_at: Option<Timestamp>,
     /// When it was last read.
     pub read_at: Timestamp,
+    /// The content as last read, kept as an artifact whenever a read finds
+    /// it changed, so `oath instructions show` prints what a person accepts,
+    /// never the file as it might be by then. Absent on a record kept, whose
+    /// content was not kept.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read_artifact_id: Option<crate::ids::ArtifactId>,
+    /// The content last accepted, by a person or by the host on reading it,
+    /// copied from [`Self::read_artifact_id`] by the acceptance: what a held
+    /// back file's difference is shown against. Absent while nothing accepted
+    /// was kept.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accepted_artifact_id: Option<crate::ids::ArtifactId>,
 }
 
 /// What of this host could have written a folder's instruction file since it
@@ -1253,6 +1265,8 @@ mod tests {
             accepted_by: None,
             accepted_at: Some(Timestamp::UNIX_EPOCH),
             read_at: Timestamp::UNIX_EPOCH,
+            read_artifact_id: None,
+            accepted_artifact_id: None,
         };
         assert!(read.validate().is_ok(), "accepted by the host on reading");
         let by_person = InstructionFile {

@@ -6,9 +6,11 @@
 //! and its authorization server answer, each on a loopback port of its own: the
 //! resource serves MCP at `/mcp` to a bearer token it issued for itself, and a
 //! `401` naming its protected resource metadata to any other; the authorization
-//! server publishes RFC 8414 metadata, registers clients (RFC 7591), checks
-//! PKCE and the resource indicator at the token endpoint, rotates refresh
-//! tokens and refuses one spent twice, and revokes (RFC 7009). A test plays the
+//! server publishes RFC 8414 metadata, registers clients (RFC 7591), checks PKCE
+//! and the resource indicator at the token endpoint, rotates refresh tokens and
+//! refuses one spent twice, and revokes (RFC 7009); where a test asks, it speaks
+//! OpenID Connect, names itself in its callbacks (RFC 9207), keeps its token
+//! endpoint on another origin, or names its metadata elsewhere. A test plays the
 //! browser with [`FakeMcpAuth::authorize`], and changes how either answers with
 //! [`FakeMcpAuth::set`]. Every request either is sent is recorded.
 
@@ -112,6 +114,24 @@ pub struct Knobs {
     /// a test sees what the host stores from a call's media (the follow-up
     /// acceptance: a private source's image classed as it is stored).
     pub call_image: Option<String>,
+    /// Whether it speaks OpenID Connect: its metadata lists `openid` among
+    /// its scopes and publishes its keys, and a code asked with `openid`
+    /// is exchanged with an ID token naming [`Knobs::subject`], signed with
+    /// the test key.
+    pub openid: bool,
+    /// Who the ID token says signed in.
+    pub subject: String,
+    /// Whether its metadata says it names itself in every callback, RFC
+    /// 9207's `authorization_response_iss_parameter_supported`.
+    pub iss_advertised: bool,
+    /// The `iss` the browser is sent back with; none when absent.
+    pub callback_iss: Option<String>,
+    /// Whether its metadata names a token endpoint on the resource's origin
+    /// rather than its own, the resource answering it as the authorization
+    /// server would.
+    pub token_elsewhere: bool,
+    /// The `resource_metadata` a `401` names in place of its own.
+    pub resource_metadata: Option<String>,
 }
 
 /// A gate a `tools/call` waits at: it says it has arrived, then waits to be
@@ -144,6 +164,15 @@ impl Default for Knobs {
             resources_and_prompts: false,
             call_gate: None,
             call_image: None,
+            // As most authorization servers do: a person signing in again
+            // is then the same account, and keeps their answers. A test of a
+            // server that names nobody turns it off.
+            openid: true,
+            subject: "person-1".to_owned(),
+            iss_advertised: false,
+            callback_iss: None,
+            token_elsewhere: false,
+            resource_metadata: None,
         }
     }
 }
@@ -155,6 +184,7 @@ struct Pending {
     redirect: String,
     resource: Option<String>,
     scope: Option<String>,
+    nonce: Option<String>,
 }
 
 #[derive(Debug, Default)]
@@ -419,6 +449,9 @@ impl FakeMcpAuth {
             }
             return json(404, &serde_json::json!({}));
         }
+        if knobs.token_elsewhere && seen.method == "POST" && seen.target == "/token" {
+            return self.issuer_answer(seen);
+        }
         let token = seen
             .header("authorization")
             .and_then(|v| v.strip_prefix("Bearer "))
@@ -433,7 +466,10 @@ impl FakeMcpAuth {
                     "www-authenticate".to_owned(),
                     format!(
                         r#"Bearer error="invalid_token", resource_metadata="{}""#,
-                        self.metadata_url()
+                        knobs
+                            .resource_metadata
+                            .clone()
+                            .unwrap_or_else(|| self.metadata_url())
                     ),
                 )],
                 body: Vec::new(),
@@ -525,13 +561,28 @@ impl FakeMcpAuth {
     }
 
     fn metadata(&self, issuer: &str, knobs: &Knobs) -> serde_json::Value {
+        let mut scopes = knobs.scopes_supported.clone();
+        if knobs.openid {
+            scopes.push(super::OPENID.to_owned());
+        }
+        let token = if knobs.token_elsewhere {
+            format!("{}/token", lock(&self.ports).resource)
+        } else {
+            format!("{issuer}/token")
+        };
         let mut value = serde_json::json!({
             "issuer": issuer,
             "authorization_endpoint": format!("{issuer}/authorize"),
-            "token_endpoint": format!("{issuer}/token"),
+            "token_endpoint": token,
             "code_challenge_methods_supported": ["S256"],
-            "scopes_supported": knobs.scopes_supported,
+            "scopes_supported": scopes,
         });
+        if knobs.openid {
+            value["jwks_uri"] = format!("{issuer}/jwks").into();
+        }
+        if knobs.iss_advertised {
+            value["authorization_response_iss_parameter_supported"] = true.into();
+        }
         if knobs.registration {
             value["registration_endpoint"] = format!("{issuer}/register").into();
         }
@@ -542,6 +593,18 @@ impl FakeMcpAuth {
     }
 
     fn tokens(&self, grants: &mut Grants, knobs: &Knobs, scope: Option<&str>) -> Canned {
+        self.tokens_for(grants, knobs, scope, None)
+    }
+
+    /// Tokens, and an ID token for `pending`, a code asked with `openid` of
+    /// a server that speaks OpenID Connect.
+    fn tokens_for(
+        &self,
+        grants: &mut Grants,
+        knobs: &Knobs,
+        scope: Option<&str>,
+        pending: Option<&Pending>,
+    ) -> Canned {
         grants.issued += 1;
         let access = format!("{}access-{}", knobs.token_prefix, grants.issued);
         grants.access.insert(access.clone());
@@ -557,6 +620,26 @@ impl FakeMcpAuth {
         if let Some(scope) = scope {
             value["scope"] = scope.into();
         }
+        if let Some(pending) = pending
+            && knobs.openid
+            && pending
+                .scope
+                .as_deref()
+                .is_some_and(|s| s.split(' ').any(|s| s == super::OPENID))
+        {
+            let mut claims = serde_json::json!({
+                "iss": self.issuer(),
+                "sub": knobs.subject,
+                "aud": pending.client,
+                // Far in the future: a test's clock is near the epoch.
+                "exp": 4_102_444_800_i64,
+                "iat": 0,
+            });
+            if let Some(nonce) = &pending.nonce {
+                claims["nonce"] = nonce.clone().into();
+            }
+            value["id_token"] = crate::chatgpt::testing::sign(&claims).into();
+        }
         json(200, &value)
     }
 
@@ -571,6 +654,7 @@ impl FakeMcpAuth {
                 }
                 json(200, &self.metadata(&issuer, &knobs))
             }
+            ("GET", "/jwks") if knobs.openid => json(200, &crate::chatgpt::testing::jwks()),
             ("POST", "/register") if knobs.registration => {
                 let asked: serde_json::Value = serde_json::from_str(&seen.body).unwrap_or_default();
                 let Some(redirect) = asked["redirect_uris"][0].as_str() else {
@@ -629,7 +713,12 @@ impl FakeMcpAuth {
                         {
                             return error("invalid_grant");
                         }
-                        self.tokens(&mut grants, &knobs, pending.scope.as_deref())
+                        self.tokens_for(
+                            &mut grants,
+                            &knobs,
+                            pending.scope.as_deref(),
+                            Some(&pending),
+                        )
                     }
                     Some("refresh_token") => {
                         let refresh = form.get("refresh_token").cloned().unwrap_or_default();
@@ -701,14 +790,21 @@ impl FakeMcpAuth {
                 redirect: redirect.clone(),
                 resource: asked.get("resource").cloned(),
                 scope: asked.get("scope").cloned(),
+                nonce: asked.get("nonce").cloned(),
             },
         );
+        drop(grants);
         let path = redirect
             .split_once("://")
             .and_then(|(_, rest)| rest.find('/').map(|i| rest[i..].to_owned()))
             .unwrap_or_else(|| "/".to_owned());
+        let iss = lock(&self.knobs)
+            .callback_iss
+            .as_deref()
+            .map(|iss| format!("&iss={}", super::percent_encode(iss)))
+            .unwrap_or_default();
         format!(
-            "{path}?code={code}&state={}",
+            "{path}?code={code}&state={}{iss}",
             super::percent_encode(asked.get("state").expect("a state"))
         )
     }

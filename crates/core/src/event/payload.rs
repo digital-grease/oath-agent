@@ -3259,8 +3259,10 @@ pub struct IntegrationToolsAccepted {
 /// caused by the `integration.signed_in` it is committed with, which names
 /// who signed in, and causing each `policy.rule.revoked` and
 /// `capability.grant.revoked` committed with it. Names how many it
-/// withdrew, never an account. Withheld from clients, as signing in is. Payload
-/// only until the milestone's, which compares accounts.
+/// withdrew, never an account. Withheld from clients, as signing in is: the
+/// person is told by the command that signed in, and at the shell and the
+/// editor by the next question about one of the integration's calls. Emitted
+/// since the milestone's, which compares accounts.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct IntegrationAccountChanged {

@@ -8,6 +8,7 @@ mod mcp_catalog;
 mod mcp_gateway;
 mod mcp_resources;
 mod plugins;
+mod project_programs;
 mod remote_agents;
 mod skill_install;
 mod tool_definitions;

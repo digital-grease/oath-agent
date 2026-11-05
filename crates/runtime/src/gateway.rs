@@ -951,6 +951,43 @@ impl McpGateway {
                 .ok_or_else(|| unsupported("the integration's project is not known"))?;
             oath_extensions::discovery::check_project_paths(config, std::path::Path::new(&root))
                 .map_err(|refusal| unsupported(format!("the server is not started: {refusal}")))?;
+            // The program it runs, digested again before every launch: a
+            // change since a person enabled it, theirs or a sandboxed
+            // process's, disables it and names what changed.
+            let kept = oath_store::repository::extension::get_integration(
+                &self.db.reader()?,
+                extension.id,
+            )?
+            .map(|integration| integration.program)
+            .unwrap_or_default();
+            let checked = oath_extensions::discovery::check_project_program(
+                config,
+                std::path::Path::new(&root),
+                &extension.location,
+                &kept,
+                extension.enabled_digest.as_ref(),
+            );
+            let why = match checked {
+                Ok(Ok(())) => None,
+                Ok(Err(changed)) => Some(changed.to_string()),
+                Err(refusal) => Some(format!(
+                    "its program can no longer be pinned ({refusal}), so it is disabled"
+                )),
+            };
+            if let Some(why) = why {
+                tracing::warn!(
+                    integration = %extension.identity.name,
+                    %why,
+                    "a project's local server was not started"
+                );
+                oath_extensions::sync::disable_changed(
+                    &self.db,
+                    &self.writer,
+                    self.clock.as_ref(),
+                    extension.id,
+                )?;
+                return Err(unsupported(format!("the server is not started: {why}")));
+            }
         }
         let resolve = |path: &str| {
             std::fs::canonicalize(path)

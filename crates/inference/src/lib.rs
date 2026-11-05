@@ -17,29 +17,29 @@
 //! > The test suite MUST support a provider-neutral scripted/fake model for
 //! > deterministic agent-loop testing.
 //!
-//! The design adds the layer around an adapter that the agent loop needs before
-//! it can drive one: a [`catalog`] of registered deployments and a deterministic
+//! The design adds the layer around an adapter that the agent loop needs before it can
+//! drive one: a [`catalog`] of registered deployments and a deterministic
 //! [`routing::Router`] that produces an auditable
-//! [`RouteDecision`](oath_core::inference::RouteDecision) with every candidate
-//! it excluded and why. [`script`] gives the scripted model a serialized form,
-//! so the CLI can drive a session without a live provider.
+//! [`RouteDecision`](oath_core::inference::RouteDecision) with every candidate it
+//! excluded and why. [`script`] gives the scripted model a serialized form, so the CLI
+//! can drive a session without a live provider.
 //!
 //! # The first live provider adapter
 //!
-//! Built the layer around an adapter and registered the scripted model behind
-//! it; moved the first live adapter, with the credential path puts in the
-//! inference broker. That milestone adds [`anthropic`], the Anthropic Messages
-//! adapter, over the HTTPS transport in [`http`], with its credential read per
-//! call through a resolver from the Secret Service keyring or an environment
-//! variable. It changed what is registered, not what surrounds it. The bindings
-//! are [`credential`]'s; the resolver over the keyring and the environment is
-//! `oath-execution`'s, shared with the MCP gateway.
+//! Built the layer around an adapter and registered the scripted model behind it;
+//! moved the first live adapter, with the credential path puts in the inference
+//! broker. That milestone adds [`anthropic`], the Anthropic Messages adapter, over the
+//! HTTPS transport in [`http`], with its credential read per call through a resolver
+//! from the Secret Service keyring or an environment variable. It changed what is
+//! registered, not what surrounds it. The bindings are [`credential`]'s; the resolver
+//! over the keyring and the environment is `oath-execution`'s, shared with the MCP
+//! gateway.
 //!
 //! # Embeddings
 //!
 //! The design adds [`embedding`]: the provider-neutral `Embedder` contract, an
-//! OpenAI-compatible endpoint, and the pinned local model with its verified
-//! download. Memory owns what a vector means; this crate only produces one.
+//! OpenAI-compatible endpoint, and the pinned local model with its verified download.
+//! Memory owns what a vector means; this crate only produces one.
 //!
 //! # Configuration
 //!
@@ -48,64 +48,69 @@
 //! Recording them and building their adapters is the runtime's.
 //!
 //! Probing, health tracking, stickiness, and the fallback chain likewise
-//! arrive: [`routing`]'s router, [`health`], the attempt chain in [`chain`] and
-//! its fallback steps in [`fallback`]; quota waits, with credential pools. With
-//! them come [`openai`], the second live adapter, speaking OpenAI's Responses
-//! API, and [`compatible`], the third, for any server speaking the Chat
-//! Completions wire format and assuming nothing from its name.
+//! arrive: [`routing`]'s router, [`health`], the attempt chain in [`chain`] and its
+//! fallback steps in [`fallback`]; quota waits, with credential pools. With them come
+//! [`openai`], the second live adapter, speaking OpenAI's Responses API, and
+//! [`compatible`], the third, for any server speaking the Chat Completions wire format
+//! and assuming nothing from its name.
 //!
 //! # Streaming
 //!
-//! The three live adapters stream on the wire: [`sse`] reads a provider's
-//! server-sent events, bounded and within the call's deadline, and each adapter
-//! rebuilds its provider's whole answer from them, read by the code that reads
-//! an unstreamed one.
+//! The three live adapters stream on the wire: [`sse`] reads a provider's server-sent
+//! events, bounded and within the call's deadline, and each adapter rebuilds its
+//! provider's whole answer from them, read by the code that reads an unstreamed one.
 //!
 //! # The contract suite
 //!
 //! [`probe`] holds the provider contract suite's checks, written against
-//! [`contract::ProviderAdapter`] so that `tests/contracts/` and `oath model
-//! probe` run the same ones; recording what a probe found is the runtime's.
+//! [`contract::ProviderAdapter`] so that `tests/contracts/` and `oath model probe` run
+//! the same ones; recording what a probe found is the runtime's.
 //!
 //! # A ChatGPT plan
 //!
-//! [`chatgpt`] holds OpenAI's Sign in with ChatGPT protocol: an authorization
-//! attempt under PKCE, its callback checked, the code exchanged, access renewed
-//! and revoked, an ID token checked against the issuer's published keys, and an
-//! account's models: its registration, fixed endpoints and a plan's models.
-//! [`openai`] speaks the Responses API on a key or on a ChatGPT plan through a
-//! [`credential::TokenSource`]. Keeping an account is the host's, not this
-//! crate's.
+//! [`chatgpt`] holds OpenAI's Sign in with ChatGPT protocol: an authorization attempt
+//! under PKCE, its callback checked, the code exchanged, access renewed and revoked,
+//! an ID token checked against the issuer's published keys, and an account's models:
+//! its registration, fixed endpoints and a plan's models. [`openai`] speaks the
+//! Responses API on a key or on a ChatGPT plan through a [`credential::TokenSource`].
+//! Keeping an account is the host's, not this crate's.
 //!
-//! The protocol any authorization server speaks is [`oauth`], the
-//! provider-neutral OAuth client, and [`chatgpt`] is OpenAI's profile of it: a
-//! remote MCP server's sign-in uses the same client. It is general over a
-//! server's endpoints, scopes, resource and callback path, and authenticates its
-//! client as the server asks. Its discovery finds a protected resource's
-//! authorization server, checks that server's metadata and registers a client,
-//! each fetch held to public addresses and the integration's own. Nothing in
-//! [`oauth`] is MCP's; this placement leaves open.
+//! The protocol any authorization server speaks is [`oauth`], the provider-neutral
+//! OAuth client, and [`chatgpt`] is OpenAI's profile of it: a remote MCP server's
+//! sign-in uses the same client. It is general over a server's endpoints, scopes,
+//! resource and callback path, and authenticates its client as the server asks. Its
+//! discovery finds a protected resource's authorization server, checks that server's
+//! metadata and registers a client, each fetch held to public addresses and the
+//! integration's own. Nothing in [`oauth`] is MCP's; this placement leaves open.
 //!
 //! # An image beside its result
 //!
-//! The [`contract`] carries an image's bytes beside the result that showed it,
-//! among the call's messages. An image classed `SENSITIVE` or `SECRET_ADJACENT`
-//! stays on the host: [`routing`] excludes, at every step and whatever the pin,
-//! a deployment not reached at a loopback or a private address from a demand
-//! that requires a local route, saying so, and every live adapter confines a
-//! call carrying one to this host's network, wherever its deployment's name
-//! resolves now.
+//! The [`contract`] carries an image's bytes beside the result that showed it, among
+//! the call's messages. An image classed `SENSITIVE` or `SECRET_ADJACENT` stays on the
+//! host: [`routing`] excludes, at every step and whatever the pin, a deployment not
+//! reached at a loopback or a private address from a demand that requires a local
+//! route, saying so, and every live adapter confines a call carrying one to this
+//! host's network, wherever its deployment's name resolves now.
 //!
 //! # What no person can see
 //!
-//! The one split every live adapter renders through removes every character no
-//! person can see or that reorders what they see, by
-//! `oath_core::text::strip_invisible`: from every fragment's text, the system's
-//! included, every tool's description and every string of its schema, each
-//! fragment and tool that lost any saying `[N invisible characters removed]`.
-//! One boundary for every source, so a history reloaded from the store or
-//! compacted is stripped again. What the host recorded is not changed, and the
-//! scripted model is given the compiled context, the host's records, as before.
+//! The one split every live adapter renders through removes every character no person
+//! can see or that reorders what they see, by `oath_core::text::strip_invisible`: from
+//! every fragment's text, the system's included, every tool's description and every
+//! string of its schema, each fragment and tool that lost any saying `[N invisible
+//! characters removed]`. One boundary for every source, so a history reloaded from the
+//! store or compacted is stripped again. What the host recorded is not changed, and
+//! the scripted model is given the compiled context, the host's records, as before.
+//!
+//! # Where a sign-in reaches
+//!
+//! [`oauth`] checks a callback's `iss` against the issuer asked before its code is
+//! used (RFC 9207), refusing another, and none from a server whose metadata says it
+//! sends one ([`oauth::AuthorizationServer::iss_in_callback`]); and
+//! [`oauth::discovery`] reads that advertisement, never fetches a `resource_metadata`
+//! off the integration's origin, and gives the origin and the host a person is told
+//! the browser and the exchange reach. The fake server of its tests speaks OpenID
+//! Connect, its ID tokens signed with the ChatGPT fake's test key.
 
 #![forbid(unsafe_code)]
 

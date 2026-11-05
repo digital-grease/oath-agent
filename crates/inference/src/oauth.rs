@@ -12,7 +12,8 @@
 //!   ([`AuthorizationServer`], [`AuthorizationRequest`],
 //!   [`Attempt::authorization_url`]), `nonce` sent only when `openid` is
 //!   among the scopes;
-//! - the callback read and checked, its `state` first ([`Callback`],
+//! - the callback read and checked, its `state` first, then the issuer it
+//!   names (RFC 9207), before any code is exchanged ([`Callback`],
 //!   [`Attempt::accept`]);
 //! - a client authenticated at the token endpoint as it was registered, a
 //!   public client by its identifier alone ([`Client`]);
@@ -87,6 +88,11 @@ pub struct AuthorizationServer {
     /// local classes its integration is in, for endpoints a remote server's
     /// metadata named.
     pub reach: Reach,
+    /// Whether it says it names itself in every callback, RFC 9207's
+    /// `authorization_response_iss_parameter_supported` in its metadata: a
+    /// callback without `iss` is then refused. One that does not say so is
+    /// accepted without, and one that sends `iss` anyway is held to it.
+    pub iss_in_callback: bool,
 }
 
 /// Why a sign-in step failed. Never carries a token.
@@ -112,6 +118,21 @@ pub enum SignInError {
     /// The callback was not this attempt's.
     #[error("the callback was not this sign-in's: its state does not match")]
     StateMismatch,
+    /// The callback named another authorization server than the one this
+    /// attempt asked (RFC 9207): no code is exchanged, since it may be
+    /// another server's code meant to be sent where this one would send it.
+    #[error(
+        "the callback came from another authorization server than the one asked ({0}); no code \
+         was exchanged"
+    )]
+    IssuerMismatch(String),
+    /// The authorization server says it names itself in every callback, and
+    /// this one did not (RFC 9207): no code is exchanged.
+    #[error(
+        "the authorization server names itself in every callback, and this one named nobody; no \
+         code was exchanged"
+    )]
+    IssuerMissing,
     /// A new registration's callback named no client: for a profile whose
     /// server issues its client in the callback, as OpenAI's does.
     #[error("the sign-in registered no client; sign in again")]
@@ -412,16 +433,34 @@ impl Attempt {
         Secret::new(format!("{endpoint}{separator}{query}"))
     }
 
-    /// Whether `callback` is this attempt's and was not declined: its
-    /// state first, so nothing else of another attempt's callback is read.
+    /// Whether `callback` is this attempt's at `server` and was not
+    /// declined: its state first, so nothing else of another attempt's
+    /// callback is read; then the authorization server it names, RFC 9207's
+    /// `iss`, before anything of it is used, a decline included: one naming
+    /// another issuer is refused, and so is one naming none from a server that
+    /// says it names itself in every callback. The issuer is compared exactly,
+    /// as RFC 8414 compares it.
     ///
     /// # Errors
     ///
     /// Returns [`SignInError::StateMismatch`] for another attempt's
-    /// callback and [`SignInError::Denied`] for a declined one.
-    pub fn check(&self, callback: &Callback) -> Result<(), SignInError> {
+    /// callback, [`SignInError::IssuerMismatch`] or
+    /// [`SignInError::IssuerMissing`] for one whose issuer does not hold, and
+    /// [`SignInError::Denied`] for a declined one.
+    pub fn check(
+        &self,
+        callback: &Callback,
+        server: &AuthorizationServer,
+    ) -> Result<(), SignInError> {
         if callback.state.as_deref() != Some(self.state.as_str()) {
             return Err(SignInError::StateMismatch);
+        }
+        match &callback.iss {
+            Some(named) if *named != server.issuer => {
+                return Err(SignInError::IssuerMismatch(named.clone()));
+            }
+            None if server.iss_in_callback => return Err(SignInError::IssuerMissing),
+            _ => {}
         }
         if let Some(error) = &callback.error {
             return Err(SignInError::Denied(error.clone()));
@@ -429,15 +468,27 @@ impl Attempt {
         Ok(())
     }
 
-    /// The code of `callback`, once [`Attempt::check`] holds.
+    /// The code of `callback`, once [`Attempt::check`] holds at `server`.
     ///
     /// # Errors
     ///
     /// As [`Attempt::check`], and [`SignInError::Malformed`] for a callback
     /// with no code.
-    pub fn accept(&self, callback: &Callback) -> Result<Secret, SignInError> {
-        self.check(callback)?;
+    pub fn accept(
+        &self,
+        callback: &Callback,
+        server: &AuthorizationServer,
+    ) -> Result<Secret, SignInError> {
+        self.check(callback, server)?;
         callback.code()
+    }
+
+    /// Whether `callback` carries this attempt's state: what a wait for the
+    /// browser takes as its callback, every other request to the callback's
+    /// path answered as not this sign-in while the wait goes on.
+    #[must_use]
+    pub fn is_for(&self, callback: &Callback) -> bool {
+        callback.state.as_deref() == Some(self.state.as_str())
     }
 
     /// Exchange `code` for tokens at `server`, as `client`, for `resource`;
@@ -491,6 +542,9 @@ pub struct Callback {
     pub error: Option<String>,
     /// The granted scopes, when the callback names them.
     pub scope: Option<String>,
+    /// The authorization server that sent it, RFC 9207's `iss`, when it
+    /// names one.
+    pub iss: Option<String>,
 }
 
 impl Callback {
@@ -521,6 +575,7 @@ impl Callback {
                 "state" => out.state = Some(value),
                 "error" => out.error = Some(value),
                 "scope" => out.scope = Some(value),
+                "iss" => out.iss = Some(value),
                 unknown => other(unknown, value),
             }
         }

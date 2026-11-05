@@ -19,9 +19,9 @@
 //!
 //! A project instruction file an agent of this host may have changed is
 //! shown with the snapshot, and the person accepts it with a command: `:accept
-//! [path]` accepts the file at the digest the snapshot showed, or every file the
-//! host recorded as changed, each at its recorded digest; the host refuses one
-//! whose content is not that digest now.
+//! <path>` accepts the file at the digest the snapshot showed; the host
+//! refuses one whose content is not that digest now. One file at a time,
+//! named: `oath instructions show <path>` prints what it would accept.
 //!
 //! An MCP prompt is the person's to invoke, offered as a command:
 //! `/mcp.<integration>.<prompt> [name=value ...] [-- words]` sends the
@@ -274,16 +274,22 @@ impl Shell {
                                 renderer.line("(this session works in no folder of this host)");
                                 continue;
                             };
-                            let digest = named.as_ref().and_then(|path| {
+                            // One file, at the digest the snapshot showed
+                            // it at.
+                            let shown = named.as_ref().and_then(|path| {
                                 unaccepted
                                     .iter()
                                     .find(|u| &u.path == path)
-                                    .map(|u| u.digest.clone())
+                                    .map(|u| (u.path.clone(), u.digest.clone()))
                             });
+                            let Some((path, digest)) = shown else {
+                                renderer.line(&unnamed_acceptance(named.as_deref()));
+                                continue;
+                            };
                             let client = Arc::clone(&self.client);
                             let said = said_tx.clone();
                             tokio::spawn(async move {
-                                let lines = accept(&client, root, named, digest).await;
+                                let lines = accept(&client, root, path, digest).await;
                                 let _ = said.send(lines).await;
                             });
                             continue;
@@ -429,14 +435,24 @@ fn accept_command(line: &str) -> Option<Option<String>> {
     Some((!rest.is_empty()).then(|| rest.to_owned()))
 }
 
-/// Ask the host to accept `path` of `root` at `digest`, or every file it
-/// recorded as changed, and say what came of it.
-async fn accept(
-    client: &Client,
-    root: String,
-    path: Option<String>,
-    digest: Option<String>,
-) -> Vec<String> {
+/// What `:accept` says when it names no file the snapshot showed held
+/// back: one file at a time, named, at the digest shown.
+fn unnamed_acceptance(named: Option<&str>) -> String {
+    match named {
+        None => "(name the file: `:accept <path>` accepts one file, at the digest shown above; \
+                 `oath instructions show <path>` prints what it holds)"
+            .to_owned(),
+        Some(path) => format!(
+            "(the snapshot showed no held-back instruction file at {}: `:accept <path>` names one \
+             it showed)",
+            oath_core::text::reveal(path)
+        ),
+    }
+}
+
+/// Ask the host to accept `path` of `root` at `digest`, the digest the
+/// snapshot showed, and say what came of it.
+async fn accept(client: &Client, root: String, path: String, digest: String) -> Vec<String> {
     let request = Request::InstructionsAccept(oath_protocol::command::InstructionsAcceptParams {
         root,
         path,
@@ -605,6 +621,9 @@ mod tests {
         assert_eq!(accept_command(":acceptance"), None);
         assert_eq!(accept_command("please :accept"), None);
         assert_eq!(accept_command("accept the file"), None);
+        // One file, named; none accepts nothing.
+        assert!(unnamed_acceptance(None).contains("name the file"));
+        assert!(unnamed_acceptance(Some("x.md")).contains("no held-back"));
     }
 
     #[test]

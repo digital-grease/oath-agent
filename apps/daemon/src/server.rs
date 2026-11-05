@@ -1140,8 +1140,12 @@ impl Daemon {
                     .collect();
                 // Its folder's instruction files an agent may have changed,
                 // while the folder is trusted.
-                snapshot.unaccepted_instructions =
-                    snapshot::unaccepted_instructions(&self.db, self.clock.as_ref(), session_id)?;
+                snapshot.unaccepted_instructions = snapshot::unaccepted_instructions(
+                    &self.db,
+                    self.artifacts.as_ref(),
+                    self.clock.as_ref(),
+                    session_id,
+                )?;
                 // The tools its agents selected that are held back.
                 snapshot.held_back_tools = snapshot::held_back_tools(&self.db, session_id)?;
                 // Replay is the conditional half, and the client must be able
@@ -2008,7 +2012,8 @@ impl Daemon {
             | Request::MemoryInspect(_)
             | Request::AgentInspect(_)
             | Request::ChangesetInspect(_)
-            | Request::ApprovalInspect(_)) => Ok((
+            | Request::ApprovalInspect(_)
+            | Request::InstructionsShow(_)) => Ok((
                 crate::inspect::answer_inspect_request(
                     &self.db,
                     self.events.as_ref(),
@@ -3250,36 +3255,28 @@ pub fn answer_authority_request(
             }))
         }
 
-        // The person's acceptance of instruction files an agent of this host
-        // may have changed, each read again and refused unless its content
-        // is the digest accepted.
+        // The person's acceptance of an instruction file an agent of this
+        // host may have changed, read again and refused unless its content
+        // is the digest accepted, the digest of what they were shown.
         Request::InstructionsAccept(oath_protocol::command::InstructionsAcceptParams {
             root,
             path,
             digest,
         }) => {
             let by = identified(principal)?;
-            let accepted = authority.accept_instructions(
-                by,
-                &absolute(&root)?,
-                path.as_deref(),
-                digest.as_deref(),
-            )?;
+            let accepted = authority.accept_instructions(by, &absolute(&root)?, &path, &digest)?;
             Ok(Response::InstructionsAccept(
                 oath_protocol::command::InstructionsAcceptResult {
-                    accepted: accepted
-                        .into_iter()
-                        .map(|a| oath_protocol::command::AcceptedInstruction {
-                            path: a.path,
-                            digest: a.digest.to_string(),
-                            recorded: a.recorded,
-                            invisible: a
-                                .invisible
-                                .into_iter()
-                                .map(oath_core::text::code_point)
-                                .collect(),
-                        })
-                        .collect(),
+                    accepted: vec![oath_protocol::command::AcceptedInstruction {
+                        path: accepted.path,
+                        digest: accepted.digest.to_string(),
+                        recorded: accepted.recorded,
+                        invisible: accepted
+                            .invisible
+                            .into_iter()
+                            .map(oath_core::text::code_point)
+                            .collect(),
+                    }],
                 },
             ))
         }

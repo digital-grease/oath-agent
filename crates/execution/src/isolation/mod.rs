@@ -80,6 +80,7 @@ pub mod git;
 pub(crate) mod handles;
 pub use handles::Bounded;
 pub mod manifest;
+pub mod program;
 pub mod walk;
 
 use std::collections::BTreeSet;

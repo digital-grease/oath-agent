@@ -443,14 +443,19 @@ pub async fn sign_in(
     let (attempt, client_id, tokens) = loop {
         let attempt = Attempt::new(client, port)?;
         open(&attempt.authorization_url(issuer, host_id));
+        // A request to the callback's path without this attempt's state is
+        // answered as not this sign-in's, and the wait goes on; a decline with
+        // it ends the sign-in.
         let callback = tokio::time::timeout(
             SIGN_IN_WAIT,
-            sign_in::wait_for_callback(&listener, Callback::read),
+            sign_in::wait_for_callback(&listener, Callback::read, |callback| {
+                attempt.is_for(callback)
+            }),
         )
         .await
         .map_err(|_| SignInFailure::TimedOut)?
         .map_err(SignInFailure::Listener)?;
-        let (client_id, code) = attempt.accept(&callback)?;
+        let (client_id, code) = attempt.accept(&callback, issuer)?;
         match attempt.exchange(transport, issuer, &client_id, &code).await {
             Ok(tokens) => break (attempt, client_id, tokens),
             Err(SignInError::Issuer {

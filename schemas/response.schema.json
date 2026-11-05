@@ -805,6 +805,23 @@
       ]
     },
     {
+      "description": "See [`InstructionsShowResult`].",
+      "type": "object",
+      "properties": {
+        "method": {
+          "type": "string",
+          "const": "instructions.show"
+        },
+        "result": {
+          "$ref": "#/$defs/InstructionsShowResult"
+        }
+      },
+      "required": [
+        "method",
+        "result"
+      ]
+    },
+    {
       "description": "See [`ApprovalInspectResult`].",
       "type": "object",
       "properties": {
@@ -6502,6 +6519,50 @@
         "path",
         "digest",
         "recorded"
+      ]
+    },
+    "InstructionsShowResult": {
+      "description": "Result of [`Method::InstructionsShow`]: an instruction file as the host last\nread it.",
+      "type": "object",
+      "properties": {
+        "path": {
+          "description": "The file, relative to the folder.",
+          "type": "string"
+        },
+        "digest": {
+          "description": "The digest of the content as last read: what `instructions.accept`\nnames.",
+          "type": "string"
+        },
+        "accepted": {
+          "description": "Whether that content is accepted, and so followed.",
+          "type": "boolean"
+        },
+        "content": {
+          "description": "The content as last read; absent when the host kept none, a record, and the\nfile no longer holds it.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "invisible": {
+          "description": "The characters the content holds that no person can see or that\nreorder what they see, each once, as code points; absent when none.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "accepted_content": {
+          "description": "The content last accepted, for a file not accepted, when the host\nkept it: what the difference is shown against.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "path",
+        "digest",
+        "accepted"
       ]
     },
     "ApprovalInspectResult": {

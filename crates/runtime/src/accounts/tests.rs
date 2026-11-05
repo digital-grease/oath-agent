@@ -609,3 +609,61 @@ async fn an_accounts_models_are_listed_with_its_access() {
     let asked = world.issuer.sent().into_iter().last().unwrap();
     assert_eq!(asked.authorization.as_deref(), Some("Bearer access-2"));
 }
+
+// A request to the callback's path without this attempt's state, or with
+// another, is answered as not this sign-in's and the wait goes on, through the
+// loop every sign-in shares; the browser's own callback then completes the
+// sign-in. The first such request ended the sign-in and closed the listener.
+#[tokio::test]
+async fn a_stray_callback_is_told_it_is_not_this_sign_in_and_the_wait_goes_on() {
+    let world = World::new();
+    let issuer = Arc::clone(&world.issuer);
+    let open = move |url: &Secret| {
+        let url = url.expose_to_send().to_owned();
+        let target = issuer.authorize(&url);
+        let port: u16 = url
+            .split("redirect_uri=http%3A%2F%2F127.0.0.1%3A")
+            .nth(1)
+            .and_then(|r| r.split("%2F").next())
+            .and_then(|p| p.parse().ok())
+            .expect("the redirect names a loopback port");
+        let path = target.split('?').next().unwrap_or_default().to_owned();
+        tokio::spawn(async move {
+            for stray in [
+                path.clone(),
+                format!("{path}?code=stolen"),
+                format!("{path}?state=forged&code=stolen&client_id=oaiapp_test"),
+            ] {
+                let answer = get(port, &stray).await;
+                assert!(answer.starts_with("HTTP/1.1 400"), "{stray}: {answer}");
+                assert!(answer.contains("not the sign-in"), "{answer}");
+            }
+            let answer = get(port, &target).await;
+            assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+        });
+    };
+    let signed = sign_in(
+        &world.store,
+        &testing::issuer(),
+        world.issuer.as_ref(),
+        world.clock.as_ref(),
+        "urn:uuid:00000000-0000-4000-8000-000000000001",
+        &SignInRequest {
+            account: "chatgpt".to_owned(),
+            place: TokenPlace::Keyring,
+        },
+        &open,
+    )
+    .await
+    .unwrap();
+    assert!(signed.first);
+    assert!(world.store.read("chatgpt").unwrap().is_some());
+    // The stolen code was never exchanged.
+    assert!(
+        world
+            .issuer
+            .sent()
+            .iter()
+            .all(|s| !s.body.contains("stolen"))
+    );
+}

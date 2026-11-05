@@ -278,13 +278,16 @@ fn pending_memory_questions(
 
 /// The project instruction files of `session_id`'s folder that changed
 /// while an agent of this host could have written them, not accepted since,
-/// while the folder is trusted: never their text.
+/// while the folder is trusted: never their text, and the characters no person
+/// can see that the content held back holds, read from the content the host
+/// kept in `artifacts`.
 ///
 /// # Errors
 ///
 /// Returns the store's error if the records cannot be read.
 pub fn unaccepted_instructions(
     db: &Database,
+    artifacts: &dyn oath_store::artifact::ArtifactStore,
     clock: &dyn oath_core::time::Clock,
     session_id: SessionId,
 ) -> DaemonResult<Vec<oath_protocol::dto::UnacceptedInstruction>> {
@@ -298,10 +301,10 @@ pub fn unaccepted_instructions(
         .map(|file| oath_protocol::dto::UnacceptedInstruction {
             // What it holds that no person can see, named for the person
             // who reviews it before accepting.
-            invisible: oath_runtime::instructions::invisible_in_file(
+            invisible: oath_runtime::instructions::invisible_in_held(
+                artifacts,
                 std::path::Path::new(&folder),
-                &file.path,
-                &file.digest,
+                &file,
             )
             .into_iter()
             .map(oath_core::text::code_point)

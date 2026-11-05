@@ -35,7 +35,12 @@
 //!   directories, read through no-follow handles, with a project's paths
 //!   kept within it and names shared across sources refused; each found
 //!   integration's file and skill's `SKILL.md` naming the characters it holds
-//!   that no person can see (`Found::invisible`);
+//!   that no person can see (`Found::invisible`); a trusted project's local
+//!   server's digest covering its program, the scripts its arguments name and
+//!   the files its `pin` names ([`discovery::project_program`],
+//!   `Found::program`), checked again before every launch
+//!   ([`discovery::check_project_program`]), a change disabling it and naming
+//!   the file;
 //! - [`mod@sync`]: what was found, recorded with its events;
 //! - [`catalog`]: the catalog fragment, its search over integrations' tools
 //!   and resources, skills and executable skills' exports, and their bounds;

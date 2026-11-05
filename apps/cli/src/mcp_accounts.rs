@@ -183,6 +183,13 @@ pub(crate) fn login(
         }
         _ => println!("Its tokens are in your keyring."),
     }
+    // Another account, or one the server does not name: what was withdrawn,
+    // and which of the person's policy files still allow it.
+    if let Some(withdrawn) = &signed.withdrawn {
+        for line in withdrawn.lines(&record.integration) {
+            println!("{line}");
+        }
+    }
     report_waiting(cli, extension_id);
     Ok(())
 }

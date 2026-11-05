@@ -106,9 +106,12 @@
 //! patch's files through the file tools' resolver each file's `secret_paths`, from every layer, and a system's or the
 //! person's `secret_paths_exempt`, a project's refused, which [`roots`] hands every launcher, walker and file tool
 //! over the root. A refusal of a policy file shortens a long path from its middle, its file's name whole, and reveals
-//! what no person can; an instruction file's acceptance and [`instructions::invisible_in_file`] name the characters
+//! what no person can; an instruction file's acceptance and [`instructions::invisible_in_held`] name the characters
 //! of the set a file holds, and an extension's listing those of its file ([`extensions`]), for a person reviewing it;
-//! and a question's reason shows a path's hidden characters as their escapes.
+//! and a question's reason shows a path's hidden characters as their escapes. An instruction file's content is kept
+//! as an artifact whenever a read finds it changed, as read and, once accepted, as accepted; [`instructions::show`]
+//! prints what was read, its hidden characters named and its difference from the version last accepted, and
+//! [`instructions::accept`] takes one file at the digest of what was shown, refused when it changed since.
 //!
 //! A process holds grants and secret references of its own, which `exec` and `process.start` ask for it alone
 //! ([`tools`]); among them a secret path's read, which its sandbox then leaves unmasked, and `inspect.file` asks a
@@ -179,6 +182,15 @@
 //! profile of the shared OAuth client, and [`mcp_sign_in`] a remote MCP server's: discovery, registration, the
 //! request with its resource indicator, the session's token source the gateway sends its access token from, renewal,
 //! signing out, the scopes its server asked kept for the next sign-in, and the state `oath extension list` shows.
+//!
+//! A sign-in asks `openid` where the server lists it and keeps a digest of who it names as the session's account; one
+//! as another account, or where either names none, withdraws in its own commit every standing answer and grant a
+//! person gave for the integration ([`extensions`], `integration.account_changed`), a policy file's rule kept and
+//! named, and the next question about one of its calls says why. The callback's issuer is checked before its code is
+//! exchanged; the consent names the hosts the browser and the exchange reach; a request to the callback's path that
+//! is not this sign-in's is answered so and the wait goes on, for a ChatGPT account and an MCP server alike
+//! ([`sign_in`]); and a `resource_metadata` on another origin is never fetched. A trusted project's local server's
+//! program is digested again before every launch, a change disabling it and naming the file ([`gateway`]).
 //!
 //! A call whose server needs its person to sign in, or to consent to more,
 //! is held unsent: its operation stays `REQUESTED` and its turn waits durably, `turn.waiting` naming the integration,

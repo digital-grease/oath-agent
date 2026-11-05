@@ -261,13 +261,16 @@ async fn a_clients_sign_in_listens_on_loopback_once_and_wakes_the_held_call() {
     rt.shutdown().await;
 }
 
-// A callback carrying another state, a forged one, is refused: nothing is kept,
-// nothing recorded, the listener closed, and the call still waits; the person
-// may start the sign-in again.
+// A request to the callback's path carrying another state, a forged one, or
+// none, is told it is not this sign-in's: nothing is kept or recorded, the
+// listener stays open and the call still waits; the browser's own callback then
+// completes the sign-in, and the held call goes on. The first such request
+// ended the sign-in, which any local process could do.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_forged_callback_is_refused_and_the_call_still_waits() {
+async fn a_forged_callback_is_told_it_is_not_this_sign_in_and_the_wait_goes_on() {
     let lab = Lab::new(&["tracker"]).await;
     listed_then_signed_out(&lab).await;
+    let before = tool_calls(&lab);
     let rt = lab.runtime(&script());
     let (session_id, _) = prompted(&lab, &rt).await;
     let id = lab.extension_id("tracker");
@@ -278,21 +281,21 @@ async fn a_forged_callback_is_refused_and_the_call_still_waits() {
         .count();
     let started = rt.start_sign_in(LOCAL_USER, id).await.unwrap();
     let port = oath_inference::oauth::testing::FakeMcpAuth::callback_port(&started.address);
-    {
+    for forged in [
+        "/callback?code=stolen&state=forged",
+        "/callback?code=stolen",
+        "/callback",
+    ] {
         use std::io::{Read as _, Write as _};
-        let mut forged = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
-        write!(
-            forged,
-            "GET /callback?code=stolen&state=forged HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"
-        )
-        .unwrap();
+        let mut stream = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        write!(stream, "GET {forged} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n").unwrap();
         let mut page = String::new();
-        let _ = forged.read_to_string(&mut page);
+        let _ = stream.read_to_string(&mut page);
+        assert!(page.starts_with("HTTP/1.1 400"), "{forged}: {page}");
+        assert!(page.contains("not the sign-in"), "{page}");
     }
-    until("the listener's close", || {
-        std::net::TcpStream::connect(("127.0.0.1", port)).is_err()
-    })
-    .await;
+    // Still listening, nothing kept or recorded, the call still waiting.
+    assert!(std::net::TcpStream::connect(("127.0.0.1", port)).is_ok());
     assert_eq!(
         lab.events()
             .iter()
@@ -304,8 +307,84 @@ async fn a_forged_callback_is_refused_and_the_call_still_waits() {
     let state = oath_runtime::mcp_sign_in::state(&lab.sessions(), &lab.target("tracker")).unwrap();
     assert!(!state.signed_in, "nothing kept");
     assert!(waiting(&lab, session_id));
-    assert_eq!(rt.pending_sign_ins(session_id).unwrap().len(), 1);
     assert!(rt.resume(session_id, Cancellation::new()).await.is_err());
+    // A second request is given the same sign-in, still under way.
+    assert!(
+        rt.start_sign_in(LOCAL_USER, id)
+            .await
+            .unwrap()
+            .already_started
+    );
+    assert!(
+        lab.fake("tracker")
+            .seen()
+            .iter()
+            .all(|s| !s.body.contains("stolen")),
+        "the forged code was never exchanged"
+    );
+
+    // The browser's own callback completes it.
+    let address = started.address.clone();
+    let browser = Arc::clone(lab.fake("tracker"));
+    std::thread::spawn(move || browse(&browser, &address))
+        .join()
+        .unwrap();
+    until("the sign-in's commit", || {
+        lab.events()
+            .iter()
+            .filter(|e| matches!(e.payload, DomainEvent::IntegrationSignedIn(_)))
+            .count()
+            > signed_before
+    })
+    .await;
+    until("the listener's close", || {
+        std::net::TcpStream::connect(("127.0.0.1", port)).is_err()
+    })
+    .await;
+    let resumed = rt.resume(session_id, Cancellation::new()).await.unwrap();
+    assert_eq!(resumed.outcome, LoopOutcome::TurnComplete);
+    assert_eq!(tool_calls(&lab), before + 1, "sent once");
+    rt.shutdown().await;
+}
+
+// The browser's callback with this sign-in's state and `access_denied` ends the
+// sign-in, as a decline: nothing is kept or recorded, the listener closes, and
+// the call still waits for a sign-in.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_decline_with_this_sign_ins_state_ends_it() {
+    let lab = Lab::new(&["tracker"]).await;
+    listed_then_signed_out(&lab).await;
+    let rt = lab.runtime(&script());
+    let (session_id, _) = prompted(&lab, &rt).await;
+    let id = lab.extension_id("tracker");
+    let started = rt.start_sign_in(LOCAL_USER, id).await.unwrap();
+    let port = oath_inference::oauth::testing::FakeMcpAuth::callback_port(&started.address);
+    let state = started
+        .address
+        .split("state=")
+        .nth(1)
+        .and_then(|rest| rest.split('&').next())
+        .unwrap()
+        .to_owned();
+    {
+        use std::io::{Read as _, Write as _};
+        let mut stream = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        write!(
+            stream,
+            "GET /callback?error=access_denied&state={state} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"
+        )
+        .unwrap();
+        let mut page = String::new();
+        let _ = stream.read_to_string(&mut page);
+        assert!(page.starts_with("HTTP/1.1 200"), "{page}");
+    }
+    until("the listener's close", || {
+        std::net::TcpStream::connect(("127.0.0.1", port)).is_err()
+    })
+    .await;
+    let kept = oath_runtime::mcp_sign_in::state(&lab.sessions(), &lab.target("tracker")).unwrap();
+    assert!(!kept.signed_in, "nothing kept");
+    assert!(waiting(&lab, session_id));
     // A new attempt starts, with a new state.
     let again = rt.start_sign_in(LOCAL_USER, id).await.unwrap();
     assert!(!again.already_started);
@@ -536,9 +615,12 @@ async fn a_call_refused_for_more_scope_is_held_again_and_sent_once_after_consent
         .read(&lab.extension_id("tracker").to_string())
         .unwrap()
         .unwrap();
-    assert_eq!(record.asked_scopes, ["issues:read", "issues:write"]);
+    assert_eq!(
+        record.asked_scopes,
+        ["openid", "issues:read", "issues:write"]
+    );
     let pending = rt.pending_sign_ins(session_id).unwrap();
-    assert_eq!(pending[0].scopes, ["issues:read", "issues:write"]);
+    assert_eq!(pending[0].scopes, ["openid", "issues:read", "issues:write"]);
     assert_eq!(pending[0].operation_id, held);
     // The replacement is recorded as held, the model's.
     let holds = holds_of(&lab, held);
@@ -1568,7 +1650,7 @@ async fn a_call_from_code_refused_for_more_scope_is_held_again_and_sent_once_aft
     let drive = rt.prompt(session_id, "check issue 7 from code", Cancellation::new());
     let person = async {
         let held = held_from_code(&rt, session_id).await;
-        assert_eq!(held.scopes, ["issues:read", "issues:write"]);
+        assert_eq!(held.scopes, ["openid", "issues:read", "issues:write"]);
         fake.set(|k| {
             k.call_insufficient_scope = None;
             k.revocation = false;

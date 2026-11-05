@@ -42,6 +42,10 @@ pub struct SyncReport {
     pub installed: Vec<ExtensionId>,
     /// A project's code disabled because its digest changed.
     pub disabled: Vec<ExtensionId>,
+    /// Of those, each project's server whose program or configuration
+    /// changed: its record, how a person is shown it, and what changed,
+    /// each path relative to the project's root, or its configuration's.
+    pub changed_programs: Vec<(ExtensionId, String, Vec<String>)>,
     /// Extensions found as recorded.
     pub unchanged: usize,
     /// Bindings recorded, new or changed.
@@ -151,6 +155,34 @@ fn sync_extension(
     };
     if digest_changed {
         record.status = ExtensionStatus::Disabled;
+        // A project's server says which of what its digest covers changed
+        // since the last discovery.
+        if record.source == ExtensionSource::Project
+            && let FoundKind::Integration { .. } = &found.kind
+        {
+            let kept = extension::get_integration(&db.reader()?, record.id)?
+                .map(|integration| integration.program)
+                .unwrap_or_default();
+            let mut changed: Vec<String> = found
+                .program
+                .iter()
+                .filter(|now| !kept.contains(now))
+                .map(|now| now.path.clone())
+                .chain(
+                    kept.iter()
+                        .filter(|then| !found.program.iter().any(|now| now.path == then.path))
+                        .map(|then| then.path.clone()),
+                )
+                .collect();
+            changed.sort();
+            changed.dedup();
+            if changed.is_empty() {
+                changed.push(found.display.clone());
+            }
+            report
+                .changed_programs
+                .push((record.id, found.display.clone(), changed));
+        }
     }
 
     let mut mutations = vec![StateMutation::RecordExtension(Box::new(record.clone()))];
@@ -163,6 +195,8 @@ fn sync_extension(
             catalog_version: kept.as_ref().map_or(0, |i| i.catalog_version),
             protocol_version: kept.as_ref().and_then(|i| i.protocol_version.clone()),
             server_description: kept.and_then(|i| i.server_description),
+            // What its digest covers now.
+            program: found.program.clone(),
         })));
     }
     if let FoundKind::RemoteAgent { name, config } = &found.kind {
@@ -283,7 +317,48 @@ fn sync_bindings(
 /// it when no session has recorded it yet: bindings are read when a host is
 /// built, which can come before any session. Only the local user is recorded
 /// this way; any other principal must already exist, because naming one into
-/// existence is authority arriving from a request.
+/// existence is authority arriving from a request. Disable `extension_id`,
+/// whose digest no longer holds what a person enabled, as discovery does when
+/// it finds a changed file (`DisableCause::DigestChanged`, no one named): what
+/// a launch does when a project's server's program changed since it was
+/// enabled. The digest it was enabled at is kept, and the record's own is the
+/// next discovery's to write, so `oath extension enable` with the digest that
+/// discovery finds enables it again. One not enabled records nothing.
+///
+/// # Errors
+///
+/// Returns the store's error.
+pub fn disable_changed(
+    db: &Database,
+    writer: &EventWriter,
+    clock: &dyn Clock,
+    extension_id: oath_core::ids::ExtensionId,
+) -> StoreResult<()> {
+    let Some(mut record) = extension::get(&db.reader()?, extension_id)? else {
+        return Ok(());
+    };
+    if record.status != ExtensionStatus::Enabled {
+        return Ok(());
+    }
+    record.status = ExtensionStatus::Disabled;
+    record.updated_at = clock.now();
+    writer.commit(
+        NewEvent::builder(
+            StreamRef::extension(record.id),
+            record.updated_at,
+            DomainEvent::ExtensionDisabled(ExtensionDisabled {
+                extension_id: record.id,
+                identity: record.identity.clone(),
+                cause: DisableCause::DigestChanged,
+                disabled_by: None,
+            }),
+        )
+        .build(),
+        vec![StateMutation::RecordExtension(Box::new(record))],
+    )?;
+    Ok(())
+}
+
 pub(crate) fn local_user_if_new(
     db: &Database,
     clock: &dyn Clock,

@@ -242,6 +242,7 @@ fn a_returning_sign_in_uses_the_issued_client_and_asks_consent_only_when_told() 
 // own.
 #[test]
 fn a_callback_is_this_attempts_and_names_the_right_client() {
+    let openai = Issuer::openai();
     let register = Attempt::new(ClientChoice::Register, PREFERRED_PORT).unwrap();
     let state = register.state.clone();
     let callback = |extra: &str| {
@@ -251,28 +252,47 @@ fn a_callback_is_this_attempts_and_names_the_right_client() {
         .unwrap()
     };
     let (client, code) = register
-        .accept(&callback(
-            "&client_id=oaiapp_new&scope=openid+chatgpt.tokens.use.direct",
-        ))
+        .accept(
+            &callback("&client_id=oaiapp_new&scope=openid+chatgpt.tokens.use.direct"),
+            &openai,
+        )
         .unwrap();
     assert_eq!(client, "oaiapp_new");
     assert_eq!(code.expose_to_send(), "the+code");
     assert!(matches!(
-        register.accept(&callback("")),
+        register.accept(&callback(""), &openai),
         Err(SignInError::NoClientIssued)
     ));
     assert!(matches!(
-        register.accept(&callback("&client_id=dynamic_agent_client")),
+        register.accept(&callback("&client_id=dynamic_agent_client"), &openai),
         Err(SignInError::NoClientIssued)
     ));
     assert!(matches!(
-        register.accept(&callback("&error=access_denied")),
+        register.accept(&callback("&error=access_denied"), &openai),
         Err(SignInError::Denied(e)) if e == "access_denied"
     ));
+    // A callback naming another issuer than OpenAI's is refused before its code
+    // is used; one naming OpenAI's own is accepted, and so is one naming none,
+    // OpenAI not saying it sends one.
+    assert!(matches!(
+        register.accept(
+            &callback("&client_id=oaiapp_new&iss=https%3A%2F%2Fevil.example"),
+            &openai
+        ),
+        Err(SignInError::IssuerMismatch(_))
+    ));
+    assert!(
+        register
+            .accept(
+                &callback("&client_id=oaiapp_new&iss=https%3A%2F%2Fauth.openai.com"),
+                &openai
+            )
+            .is_ok()
+    );
     let foreign =
         Callback::read("/auth/callback?state=someone-else&code=x&client_id=oaiapp_new").unwrap();
     assert!(matches!(
-        register.accept(&foreign),
+        register.accept(&foreign, &openai),
         Err(SignInError::StateMismatch)
     ));
 
@@ -291,13 +311,19 @@ fn a_callback_is_this_attempts_and_names_the_right_client() {
         ))
         .unwrap()
     };
-    assert_eq!(returning.accept(&back("")).unwrap().0, "oaiapp_mine");
     assert_eq!(
-        returning.accept(&back("&client_id=oaiapp_mine")).unwrap().0,
+        returning.accept(&back(""), &openai).unwrap().0,
+        "oaiapp_mine"
+    );
+    assert_eq!(
+        returning
+            .accept(&back("&client_id=oaiapp_mine"), &openai)
+            .unwrap()
+            .0,
         "oaiapp_mine"
     );
     assert!(matches!(
-        returning.accept(&back("&client_id=oaiapp_other")),
+        returning.accept(&back("&client_id=oaiapp_other"), &openai),
         Err(SignInError::ClientMismatch)
     ));
     // Only the callback's own path is read, and a broken escape is no

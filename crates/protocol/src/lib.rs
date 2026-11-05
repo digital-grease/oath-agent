@@ -67,7 +67,10 @@
 //! tools at the digest shown, an act on authority; an integration tool entry's
 //! `definition_digest` and `held_back`, what it is now and what was accepted, and an
 //! entry's `held_back_digest`; and the snapshot's `held_back_tools`
-//! ([`dto::HeldBackTool`]).
+//! ([`dto::HeldBackTool`]). Its ninth made `instructions.accept`'s `path` and
+//! `digest` required, a breaking change to the host's own clients, and added
+//! `instructions.show`, a read of an instruction file as the host read it, its
+//! hidden characters named and the version last accepted beside it.
 
 #![forbid(unsafe_code)]
 

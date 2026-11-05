@@ -45,6 +45,11 @@ pub const POINTS: &[(&str, &str)] = &[
         "a remote MCP server's session renewed by its issuer, the session not yet written",
     ),
     (
+        "integration.account_changing",
+        "a remote MCP server's sign-in as another account kept, the withdrawal of the answers \
+         given for it not yet committed",
+    ),
+    (
         "sign_in.waiting",
         "a turn's wait on its person's sign-in committed, its held calls never sent",
     ),

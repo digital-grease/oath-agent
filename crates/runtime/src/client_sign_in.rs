@@ -202,7 +202,18 @@ impl ClientSignIns {
                 .sign_in_integration(&name, by, &request, &present, &open)
                 .await
             {
-                Ok(_) => tracing::info!(integration = %name, "a client's sign-in completed"),
+                Ok(signed) => match &signed.withdrawn {
+                    // Told to the person by the next question about one of
+                    // its calls.
+                    Some(withdrawn) => tracing::info!(
+                        integration = %name,
+                        rules = withdrawn.rules,
+                        grants = withdrawn.grants,
+                        "a client's sign-in completed as another account, withdrawing the \
+                         answers given for it"
+                    ),
+                    None => tracing::info!(integration = %name, "a client's sign-in completed"),
+                },
                 Err(error) => {
                     tracing::warn!(%error, integration = %name, "a client's sign-in did not complete");
                     // Failed before its address was known: the client is told.

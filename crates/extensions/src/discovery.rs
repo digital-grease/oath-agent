@@ -35,6 +35,7 @@ use oath_core::artifact::{ContentDigest, DigestAlgorithm};
 use oath_core::capability::Capability;
 use oath_core::extension::{
     ExtensionClass, ExtensionIdentity, ExtensionSource, IntegrationConfig, IntegrationTransport,
+    ProgramFile,
 };
 use oath_core::ids::WorkspaceId;
 use oath_core::remote_agent::RemoteAgentConfig;
@@ -144,6 +145,9 @@ pub struct Found {
     /// a plugin or an editor's server, whose words no file of a project
     /// holds. Listed with their code points; they never reach a model.
     pub invisible: Vec<char>,
+    /// A project's local server's program, each file its digest covers
+    /// ([`project_program`]); empty for any other.
+    pub program: Vec<ProgramFile>,
 }
 
 /// A refusal, with where it was met, shown as [`Found::display`] is.
@@ -287,6 +291,7 @@ fn read_host_dir(
                 identity: plugin.identity.clone(),
                 kind: FoundKind::Plugin(Box::new(plugin)),
                 invisible: Vec::new(),
+                program: Vec::new(),
             }),
             Err(refusal) => discovery.refused.push(Refused {
                 source,
@@ -301,7 +306,10 @@ fn read_host_dir(
         };
         let display = format!("integrations/{name}");
         let result = read_file(&path, integration::MAX_CONFIG_BYTES, false)
-            .and_then(|bytes| integration_of(stem, &bytes, publisher, &display, discovery));
+            .and_then(|bytes| integration_of(stem, &bytes, publisher, &display, discovery))
+            .map(|(identity, name, config, invisible)| {
+                (identity, name, config, invisible, Vec::new())
+            });
         push_integration(discovery, source, None, &path, display, result);
     }
 }
@@ -359,17 +367,32 @@ fn read_project(root: &ProjectRoot, supported: &BTreeSet<Capability>, discovery:
                     continue;
                 };
                 let result = read_file(&path, integration::MAX_CONFIG_BYTES, true)
-                    .and_then(|bytes| integration_of(stem, &bytes, &publisher, &display, discovery))
-                    .and_then(|(identity, name, config, invisible)| match config {
+                    .and_then(|bytes| {
+                        let read = integration_of(stem, &bytes, &publisher, &display, discovery)?;
+                        Ok((bytes, read))
+                    })
+                    .and_then(|(bytes, (mut identity, name, config, invisible))| {
+                        match config {
                         integration::Configured::Mcp(mcp) => {
                             check_project_paths(&mcp, &root.host_path)?;
-                            Ok((identity, name, integration::Configured::Mcp(mcp), invisible))
+                            // The digest covers the program it runs, read
+                            // through no-follow handles.
+                            let program = project_program(&mcp, &root.host_path)?;
+                            identity.digest = program_digest(&bytes, &program);
+                            Ok((
+                                identity,
+                                name,
+                                integration::Configured::Mcp(mcp),
+                                invisible,
+                                program,
+                            ))
                         }
                         integration::Configured::A2a(_) => Err(Refusal::Integration(
                             "a project does not name a remote agent; the person's configuration \
                              does"
                                 .into(),
                         )),
+                    }
                     });
                 push_integration(
                     discovery,
@@ -549,6 +572,215 @@ fn escape(key: &str) -> String {
     oath_core::text::reveal(key).chars().take(64).collect()
 }
 
+/// The digest of an integration whose configuration file holds `file` and
+/// whose program is `program`: the file's own BLAKE3 hash
+/// when the program is empty, so a configuration that names nothing of the
+/// project keeps the digest it had; otherwise BLAKE3, domain-separated, over
+/// the file's hash and each program file's path and digest, in path order,
+/// each length-prefixed.
+#[must_use]
+pub fn program_digest(file: &[u8], program: &[ProgramFile]) -> ContentDigest {
+    let own = blake3::hash(file);
+    if program.is_empty() {
+        return ContentDigest::new(DigestAlgorithm::Blake3, own.as_bytes().to_vec())
+            .expect("a BLAKE3 hash is 32 bytes");
+    }
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"oath.integration.program.v1\0");
+    hasher.update(own.as_bytes());
+    for file in program {
+        for part in [file.path.as_str(), &file.digest.to_string()] {
+            hasher.update(&(part.len() as u64).to_le_bytes());
+            hasher.update(part.as_bytes());
+        }
+    }
+    ContentDigest::new(
+        DigestAlgorithm::Blake3,
+        hasher.finalize().as_bytes().to_vec(),
+    )
+    .expect("a BLAKE3 hash is 32 bytes")
+}
+
+/// `path` with its `.` and `..` components resolved as written, never
+/// against the filesystem, so a link on the way is not followed: `None` for
+/// one that would climb past its first component.
+fn lexical(path: &Path) -> Option<std::path::PathBuf> {
+    use std::path::Component;
+    let mut out = std::path::PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !out.pop() {
+                    return None;
+                }
+            }
+            other => out.push(other),
+        }
+    }
+    Some(out)
+}
+
+/// A project's local server's program, each file read through no-follow
+/// handles and hashed: the file `command[0]` resolves to
+/// when it lies in the project; each argument naming a path in the
+/// integration's `directory`, the script an interpreter runs, judged as
+/// written and never through a link; and each file a `pin` glob names under
+/// the `directory`. A command under `/usr` is not digested. Empty for a
+/// remote integration, which runs nothing here.
+///
+/// # Errors
+///
+/// Returns [`Refusal::Integration`] naming why the program cannot be
+/// pinned: a link among its files or on the way to one, something not a
+/// regular file where one is needed, a `pin` with no `directory`, or more
+/// than 1,000 files or 64 MiB.
+pub fn project_program(
+    config: &IntegrationConfig,
+    root: &Path,
+) -> Result<Vec<ProgramFile>, Refusal> {
+    use oath_execution::isolation::program::{Named, program_files};
+    if config.transport != IntegrationTransport::Stdio {
+        return Ok(Vec::new());
+    }
+    let refused =
+        |why: String| Refusal::Integration(format!("its program cannot be pinned: {why}"));
+    let root = std::fs::canonicalize(root)
+        .map_err(|_| Refusal::Integration("the project's root does not resolve".into()))?;
+    let within = |path: &Path| {
+        path.strip_prefix(&root)
+            .ok()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(|p| p.to_string_lossy().into_owned())
+    };
+    let directory = config
+        .directory
+        .as_deref()
+        .map(std::fs::canonicalize)
+        .transpose()
+        .map_err(|_| Refusal::Integration("a path it names does not resolve".into()))?;
+    let mut named = Vec::new();
+    let program = std::fs::canonicalize(config.command.first().map_or("", String::as_str))
+        .map_err(|_| Refusal::Integration("a path it names does not resolve".into()))?;
+    if !program.starts_with("/usr/")
+        && let Some(path) = within(&program)
+    {
+        named.push(Named {
+            path,
+            required: true,
+        });
+    }
+    if let Some(directory) = &directory {
+        for argument in config.command.iter().skip(1) {
+            let written = Path::new(argument);
+            let candidate = if written.is_absolute() {
+                lexical(written)
+            } else {
+                lexical(&directory.join(written))
+            };
+            if let Some(candidate) = candidate.filter(|c| c.starts_with(directory))
+                && let Some(path) = within(&candidate)
+            {
+                named.push(Named {
+                    path,
+                    required: false,
+                });
+            }
+        }
+    }
+    if !config.pin.is_empty() && directory.is_none() {
+        return Err(refused(
+            "`pin` names files under the integration's `directory`, and it names none".into(),
+        ));
+    }
+    let relative = directory.as_deref().and_then(|d| {
+        if d == root {
+            Some(String::new())
+        } else {
+            within(d)
+        }
+    });
+    program_files(&root, &named, relative.as_deref(), &config.pin)
+        .map_err(|why| refused(why.to_string()))
+}
+
+/// A project's integration's program changed since a person enabled it
+/// : the files that did, each relative to the project's
+/// root, or the configuration file itself.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error(
+    "its program changed since it was enabled ({}), so it is disabled; `oath extension list` \
+     shows its new digest, and `oath extension enable` with that digest enables it again",
+    changed.join(", ")
+)]
+pub struct ProgramChanged {
+    /// What changed.
+    pub changed: Vec<String>,
+}
+
+/// Check, before a launch, that the project's integration at `location`,
+/// whose configuration is `config` and whose program discovery last found
+/// as `kept`, is still what was enabled at `enabled`: its
+/// configuration file and its program read again through no-follow
+/// handles and digested, a change by a person and one by a sandboxed
+/// process alike.
+///
+/// # Errors
+///
+/// Returns [`ProgramChanged`] naming what changed, or a [`Refusal`] for a
+/// program that can no longer be read as one.
+pub fn check_project_program(
+    config: &IntegrationConfig,
+    root: &Path,
+    location: &str,
+    kept: &[ProgramFile],
+    enabled: Option<&ContentDigest>,
+) -> Result<Result<(), ProgramChanged>, Refusal> {
+    let canonical = std::fs::canonicalize(root)
+        .map_err(|_| Refusal::Integration("the project's root does not resolve".into()))?;
+    let file = Path::new(location)
+        .strip_prefix(&canonical)
+        .map(|p| p.to_string_lossy().into_owned())
+        .map_err(|_| Refusal::Integration("its configuration is not the project's".into()))?;
+    let bytes = match oath_execution::isolation::read_project_file(
+        &canonical,
+        &file,
+        integration::MAX_CONFIG_BYTES,
+    ) {
+        Ok(oath_execution::isolation::Bounded::File {
+            content: Some(bytes),
+            ..
+        }) => bytes,
+        _ => {
+            return Ok(Err(ProgramChanged {
+                changed: vec![file],
+            }));
+        }
+    };
+    let program = project_program(config, &canonical)?;
+    if enabled == Some(&program_digest(&bytes, &program)) {
+        return Ok(Ok(()));
+    }
+    let mut changed: Vec<String> = program
+        .iter()
+        .filter(|now| !kept.contains(now))
+        .map(|now| now.path.clone())
+        .chain(
+            kept.iter()
+                .filter(|then| !program.iter().any(|now| now.path == then.path))
+                .map(|then| then.path.clone()),
+        )
+        .collect();
+    changed.sort();
+    changed.dedup();
+    if changed.is_empty() {
+        // Each file is as discovery found it: the configuration, or what
+        // was enabled before the program was digested, changed.
+        changed.push(file);
+    }
+    Ok(Err(ProgramChanged { changed }))
+}
+
 /// A project's integration names only paths of its own: its `directory`
 /// resolves inside the project's root, and its `command` inside that directory
 /// or under `/usr`. Called when it is found and again before it is launched,
@@ -619,6 +851,7 @@ fn push_skill(
                 skill.description, skill.body
             )),
             kind: FoundKind::Skill(Box::new(skill)),
+            program: Vec::new(),
         }),
         Err(refusal) => discovery.refused.push(Refused {
             source,
@@ -628,24 +861,27 @@ fn push_skill(
     }
 }
 
+/// An integration read and checked: its identity, its name, its
+/// configuration, the characters it holds no person can see, and a
+/// project's server's program.
+type FoundIntegration = (
+    ExtensionIdentity,
+    String,
+    integration::Configured,
+    Vec<char>,
+    Vec<ProgramFile>,
+);
+
 fn push_integration(
     discovery: &mut Discovery,
     source: ExtensionSource,
     workspace_id: Option<WorkspaceId>,
     path: &Path,
     display: String,
-    result: Result<
-        (
-            ExtensionIdentity,
-            String,
-            integration::Configured,
-            Vec<char>,
-        ),
-        Refusal,
-    >,
+    result: Result<FoundIntegration, Refusal>,
 ) {
     match result {
-        Ok((identity, name, config, invisible)) => discovery.found.push(Found {
+        Ok((identity, name, config, invisible, program)) => discovery.found.push(Found {
             source,
             location: canonical_location(path),
             workspace_id,
@@ -653,6 +889,7 @@ fn push_integration(
             display,
             identity,
             invisible,
+            program,
             kind: match config {
                 integration::Configured::Mcp(config) => FoundKind::Integration {
                     name,

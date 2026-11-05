@@ -4,8 +4,8 @@
 //! - **The record**, `$XDG_STATE_HOME/oath/oauth/<extension id>.json`,
 //!   holds nothing secret: the integration's name and URL, the issuer and
 //!   the endpoints its metadata named, the client, the redirect port, the
-//!   scopes, when access expires, when it was saved, and where the tokens
-//!   are ([`McpSessionRecord`]).
+//!   scopes, when access expires, when it was saved, where the tokens are,
+//!   and a digest of who the server said signed in ([`McpSessionRecord`]).
 //! - **The tokens**, access, refresh, any ID token and any client secret,
 //!   are one secret ([`McpSessionTokens`]) in the Secret Service keyring
 //!   under service `oath` and account `mcp:<extension id>`, or a protected
@@ -106,6 +106,14 @@ pub struct McpSessionRecord {
     /// them; absent when none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub asked_scopes: Vec<String>,
+    /// Who the server says is signed in: a digest of the ID token's issuer
+    /// and subject, the server's own words for the account, kept to tell a
+    /// later sign-in as another account from one as the same. Never shown or
+    /// sent, and not the subject itself. Absent when the server named nobody:
+    /// it does not speak OpenID Connect, or gave no ID token; and on a record
+    /// kept. A renewal leaves it as it is, and signing out keeps it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account: Option<String>,
 }
 
 impl McpSessionRecord {
@@ -277,7 +285,26 @@ mod tests {
             saved_at: "1970-01-01T00:00:00Z".to_owned(),
             tokens: None,
             asked_scopes: Vec::new(),
+            account: None,
         }
+    }
+
+    // A record kept before the account was kept reads back with none and writes
+    // back its own bytes; one naming its account keeps it.
+    #[test]
+    fn a_record_kept_before_its_account_reads_back_with_none() {
+        let before = serde_json::to_string(&record("extension_x")).unwrap();
+        assert!(!before.contains("account"), "{before}");
+        let read: McpSessionRecord = serde_json::from_str(&before).unwrap();
+        assert_eq!(read.account, None);
+        assert_eq!(serde_json::to_string(&read).unwrap(), before);
+        let named = McpSessionRecord {
+            account: Some("blake3:00".to_owned()),
+            ..record("extension_x")
+        };
+        let written = serde_json::to_string(&named).unwrap();
+        let back: McpSessionRecord = serde_json::from_str(&written).unwrap();
+        assert_eq!(back.account.as_deref(), Some("blake3:00"));
     }
 
     // `oauth/<extension id>.json`, its tokens under `mcp:<extension id>`, never

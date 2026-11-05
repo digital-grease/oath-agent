@@ -456,6 +456,8 @@ fn changed_by_an_agent(lab: &Lab, folder: &std::path::Path) {
         accepted_by: None,
         accepted_at: None,
         read_at: lab.clock.now(),
+        read_artifact_id: None,
+        accepted_artifact_id: None,
     };
     lab.writer
         .commit(

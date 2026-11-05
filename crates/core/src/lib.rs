@@ -75,7 +75,10 @@
 //! replaces each match with `[secret redacted: <pattern>]`, pure, so the memory gate, a call the host
 //! sends off it and every export share one list; and gave an MCP tool its definition's digest, the
 //! digest a person accepted and the definition accepted, [`extension::IntegrationTool::held_back`]
-//! saying whether its server changed or listed it.
+//! saying whether its server changed or listed it. Its ninth gave an integration's configuration its
+//! `pin` and a stored integration its program, [`extension::ProgramFile`]; an instruction file its
+//! content as read and as accepted, `read_artifact_id` and `accepted_artifact_id`; and the failpoint
+//! `integration.account_changing`.
 
 #![forbid(unsafe_code)]
 

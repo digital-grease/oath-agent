@@ -32,7 +32,10 @@
 //! eighth answers `integration.tools.accept` beside the other extension methods,
 //! lists each tool held back with what it was and what it is, and puts in a
 //! session's snapshot the tools its agents selected that are held back
-//! ([`snapshot::held_back_tools`]).
+//! ([`snapshot::held_back_tools`]). Its ninth answers `instructions.show`, an
+//! instruction file as the host read it ([`inspect::instruction`]), and
+//! `instructions.accept` of one file at the digest shown; and names a held-back
+//! file's hidden characters from the content the host kept.
 //!
 //! # Why this is a library with no binary
 //!

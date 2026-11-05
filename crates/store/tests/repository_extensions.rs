@@ -141,6 +141,7 @@ fn config() -> IntegrationConfig {
         prompts: true,
         data: None,
         declared: oath_core::extension::LaunchDeclaration::default(),
+        pin: Vec::new(),
     }
 }
 
@@ -171,6 +172,7 @@ fn integration(h: &Harness, name: &str) -> Extension {
                 catalog_version: 0,
                 protocol_version: None,
                 server_description: None,
+                program: Vec::new(),
             })),
         ],
     )
@@ -1299,6 +1301,7 @@ fn a_change_of_protocol_leaves_nothing_of_the_other() {
             catalog_version: 0,
             protocol_version: None,
             server_description: None,
+            program: Vec::new(),
         }))],
     )
     .unwrap();

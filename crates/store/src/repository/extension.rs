@@ -44,7 +44,7 @@ const EXTENSION_COLUMNS: &str = "id, class, publisher, name, version, digest, so
                                  workspace_id, status, enabled_digest, installed_identity, \
                                  created_at, updated_at, session_id";
 const INTEGRATION_COLUMNS: &str =
-    "extension_id, name, config, catalog_version, protocol_version, server_description";
+    "extension_id, name, config, catalog_version, protocol_version, server_description, program";
 const REMOTE_AGENT_COLUMNS: &str = "extension_id, name, config, catalog_version, \
                                     protocol_version, card_artifact_id, card_digest, card_name, \
                                     card_agent_version, card_description, card_endpoint, \
@@ -160,9 +160,9 @@ pub(crate) fn record_integration(
     tx.execute(
         &format!(
             "INSERT INTO integrations ({INTEGRATION_COLUMNS}, protocol)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'MCP')
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'MCP')
              ON CONFLICT(extension_id) DO UPDATE SET
-                name = excluded.name, config = excluded.config"
+                name = excluded.name, config = excluded.config, program = excluded.program"
         ),
         params![
             &id,
@@ -171,6 +171,11 @@ pub(crate) fn record_integration(
             u64_to_sql(INTEGRATIONS, "catalog_version", integration.catalog_version)?,
             integration.protocol_version,
             integration.server_description,
+            // A project's server's program, as discovery found it; none for any
+            // other.
+            (!integration.program.is_empty())
+                .then(|| json_to_sql(INTEGRATIONS, "program", &integration.program))
+                .transpose()?,
         ],
     )
     .map(|_| ())
@@ -204,6 +209,7 @@ pub(crate) fn record_remote_agent(tx: &Transaction<'_>, agent: &RemoteAgent) -> 
                 name = excluded.name, protocol = 'A2A', config = excluded.config,
                 catalog_version = excluded.catalog_version,
                 protocol_version = excluded.protocol_version, server_description = NULL,
+                program = NULL,
                 card_artifact_id = excluded.card_artifact_id,
                 card_digest = excluded.card_digest, card_name = excluded.card_name,
                 card_agent_version = excluded.card_agent_version,
@@ -1047,6 +1053,10 @@ fn integration_from_row(row: &rusqlite::Row<'_>) -> StoreResult<Integration> {
         catalog_version: u64_from_sql(INTEGRATIONS, "catalog_version", column::<i64>(row, 3)?)?,
         protocol_version: opt_text(row, 4)?,
         server_description: opt_text(row, 5)?,
+        program: opt_text(row, 6)?
+            .map(|raw| json_from_sql(INTEGRATIONS, "program", &raw))
+            .transpose()?
+            .unwrap_or_default(),
     })
 }
 

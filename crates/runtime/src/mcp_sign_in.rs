@@ -315,20 +315,44 @@ pub struct Consent {
     pub url: String,
     /// The authorization server they sign in at.
     pub issuer: String,
+    /// Where their browser is sent to sign in: the authorization server's
+    /// authorization endpoint.
+    pub authorization_endpoint: String,
+    /// Where the code is exchanged and access renewed: its token endpoint.
+    pub token_endpoint: String,
     /// The scopes asked for; none asks for the server's default.
     pub scopes: Vec<String>,
 }
 
 impl Consent {
-    /// What a person is told, in a few lines.
+    /// What a person is told, in a few lines: the integration, the issuer,
+    /// the host their browser opens and the host the code is exchanged at,
+    /// each said plainly when it is not on the issuer's own origin, the
+    /// scopes, and that the host acts as them there. **Judgment:** named rather
+    /// than refused, since honest issuers keep their endpoints on other
+    /// origins; the person opens the browser, and is told before they do.
     #[must_use]
     pub fn lines(&self) -> Vec<String> {
+        let not_the_issuers = |url: &str| {
+            if discovery::same_origin(url, &self.issuer) {
+                ""
+            } else {
+                ", which is not the issuer's address"
+            }
+        };
         vec![
             format!(
                 "Signing in to integration {} at {}.",
                 self.integration, self.url
             ),
             format!("You sign in at {}.", self.issuer),
+            format!(
+                "Your browser opens {}{}. The code is exchanged at {}{}.",
+                discovery::shown_host(&self.authorization_endpoint),
+                not_the_issuers(&self.authorization_endpoint),
+                discovery::shown_host(&self.token_endpoint),
+                not_the_issuers(&self.token_endpoint),
+            ),
             if self.scopes.is_empty() {
                 "No scopes are asked for: the server grants its default.".to_owned()
             } else {
@@ -377,6 +401,85 @@ pub struct McpSignedIn {
     pub record: McpSessionRecord,
     /// Whether this was the integration's first sign-in on this host.
     pub first: bool,
+    /// Whether it signed in as another account than the integration's last
+    /// sign-in recorded, or where either names none ([`account_changed`]).
+    pub account_changed: bool,
+    /// What its commit withdrew for the change of account, once committed
+    /// ([`crate::extensions::ExtensionHost::sign_in_integration`]); `None`
+    /// when the account did not change.
+    pub withdrawn: Option<Withdrawn>,
+}
+
+/// What a sign-in as another account withdrew: every standing answer a person
+/// gave for the integration and every active grant a person gave for it; and
+/// the policy files whose rules for it still apply, since a file is the
+/// person's own and is never touched.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Withdrawn {
+    /// How many standing answers, user-layer rules a person's answer made,
+    /// were revoked.
+    pub rules: u32,
+    /// How many active grants a person gave for it, a task's, a session's
+    /// or one held for a call, were revoked.
+    pub grants: u32,
+    /// Each policy file holding an `ALLOW` rule for the integration, which
+    /// still applies.
+    pub kept_files: Vec<String>,
+}
+
+impl Withdrawn {
+    /// What a person is told of it, in a few lines, for `integration`.
+    #[must_use]
+    pub fn lines(&self, integration: &str) -> Vec<String> {
+        let mut lines = vec![format!(
+            "Integration {integration} was signed in as another account than before, or the \
+             server does not say who is signed in, so every answer you gave for it was \
+             withdrawn: {} standing answer(s) and {} grant(s). Its calls are asked about again.",
+            self.rules, self.grants
+        )];
+        for file in &self.kept_files {
+            lines.push(format!(
+                "A rule for it in your policy file {file} still applies; edit that file to \
+                 withdraw it."
+            ));
+        }
+        lines
+    }
+}
+
+/// The account a sign-in names, from its ID token's `issuer` and `subject`:
+/// a digest of the two, domain-separated and each part length-prefixed, so
+/// the record never holds the subject itself. Never shown or sent.
+#[must_use]
+pub fn account_of(issuer: &str, subject: &str) -> String {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"oath.mcp.account.v1\0");
+    for part in [issuer, subject] {
+        hasher.update(&(part.len() as u64).to_le_bytes());
+        hasher.update(part.as_bytes());
+    }
+    oath_core::artifact::ContentDigest::new(
+        oath_core::artifact::DigestAlgorithm::Blake3,
+        hasher.finalize().as_bytes().to_vec(),
+    )
+    .expect("a BLAKE3 hash is 32 bytes")
+    .to_string()
+}
+
+/// Whether a sign-in naming `now` changes the account of the integration
+/// whose last record is `last`: never at a first sign-in, which has no record;
+/// otherwise whenever the two differ or either is unknown, the server naming no
+/// account. **Judgment**, failing closed: a server that does not say who is
+/// signed in cannot say it is the same person.
+#[must_use]
+pub fn account_changed(last: Option<&McpSessionRecord>, now: Option<&str>) -> bool {
+    match last {
+        None => false,
+        Some(last) => match (last.account.as_deref(), now) {
+            (Some(before), Some(now)) => before != now,
+            _ => true,
+        },
+    }
 }
 
 /// What signing in asks beside the integration: where the tokens go, and,
@@ -438,6 +541,8 @@ fn server_of(record: &McpSessionRecord, reach: Reach) -> AuthorizationServer {
         revocation_endpoint: record.revocation_endpoint.clone(),
         jwks_uri: record.jwks_uri.clone(),
         reach,
+        // A kept session renews and revokes; no callback comes to it.
+        iss_in_callback: false,
     }
 }
 
@@ -636,10 +741,24 @@ pub async fn sign_in(
             .map(|p| p.scopes_supported.clone())
             .unwrap_or_default()
     };
+    // Who is signed in: `openid` asked beside the scopes it needs wherever
+    // the server's metadata lists it and publishes the keys its ID token is
+    // checked. **Judgment:** a server listing it with no keys is asked nothing
+    // more, and names no account, rather than failing a sign-in its ID token
+    // could not be checked for.
+    let mut scopes = scopes;
+    if server.scopes_supported.iter().any(|s| s == oauth::OPENID)
+        && server.jwks_uri.is_some()
+        && !scopes.iter().any(|s| s == oauth::OPENID)
+    {
+        scopes.insert(0, oauth::OPENID.to_owned());
+    }
     present(&Consent {
         integration: target.integration.clone(),
         url: resource.clone(),
         issuer: server.issuer.clone(),
+        authorization_endpoint: server.authorization_endpoint.clone(),
+        token_endpoint: server.token_endpoint.clone(),
         scopes: scopes.clone(),
     });
     let shared_server = server.server(reach);
@@ -650,15 +769,23 @@ pub async fn sign_in(
         parameters: Vec::new(),
     };
     open(&attempt.authorization_url(&shared_server, &asked));
+    // A request to the callback's path without this attempt's state is
+    // answered as not this sign-in's, and the wait goes on; one with it
+    // ends the wait, a decline included. Its issuer is checked before its code
+    // is used.
     let callback = tokio::time::timeout(
         SIGN_IN_WAIT,
-        shared::wait_for_callback(&listener, |target| Callback::read(target, CALLBACK_PATH)),
+        shared::wait_for_callback(
+            &listener,
+            |target| Callback::read(target, CALLBACK_PATH),
+            |callback| attempt.is_for(callback),
+        ),
     )
     .await
     .map_err(|_| McpSignInError::TimedOut)?
     .map_err(McpSignInError::Listener)?;
     drop(listener);
-    let code = attempt.accept(&callback)?;
+    let code = attempt.accept(&callback, &shared_server)?;
     let (tokens, _): (oauth::Tokens, Standard) = match attempt
         .exchange(transport, &shared_server, &client, &code, Some(&resource))
         .await
@@ -679,9 +806,10 @@ pub async fn sign_in(
         }
     };
     // An ID token is checked only where `openid` was asked, against this
-    // attempt's nonce.
+    // attempt's nonce; who it names is the account.
+    let mut account = None;
     if let (Some(id_token), Some(nonce)) = (&tokens.id_token, attempt.nonce_for(&asked)) {
-        oauth::validate_id_token(
+        let identity = oauth::validate_id_token(
             transport,
             &shared_server,
             id_token,
@@ -690,6 +818,7 @@ pub async fn sign_in(
             unix_seconds(sessions.clock.now()),
         )
         .await?;
+        account = Some(account_of(&shared_server.issuer, &identity.subject));
     }
     let now = sessions.clock.now();
     let mut record = McpSessionRecord {
@@ -721,6 +850,7 @@ pub async fn sign_in(
         // What the server asked for is asked for now, so a sign-in
         // clears it.
         asked_scopes: Vec::new(),
+        account,
     };
     let kept = McpSessionTokens {
         access: tokens.access,
@@ -732,6 +862,9 @@ pub async fn sign_in(
     // this sign-in; what it replaces read again once it is held.
     let lock = shared::hold(&sessions.store, &name).await?;
     let current: Option<McpSessionRecord> = sessions.store.read(&name)?;
+    // Judged against the record as it stands under the lock, the last
+    // sign-in's, signed out or not.
+    let changed = account_changed(current.as_ref(), record.account.as_deref());
     let replaced = match &current {
         Some(old) if old.tokens.is_some() => sessions
             .store
@@ -755,7 +888,37 @@ pub async fn sign_in(
     Ok(McpSignedIn {
         record,
         first: previous.is_none(),
+        account_changed: changed,
+        withdrawn: None,
     })
+}
+
+/// Undo a sign-in whose account change could not be committed: under the
+/// session's lock, forget its tokens here, and the account it named, so nothing
+/// is sent as that account under the answers the commit would have withdrawn,
+/// and the next sign-in is judged a change of account again. The server is not
+/// told: the person signs in again.
+///
+/// # Errors
+///
+/// Returns [`StoreError`] when the record cannot be read or written.
+pub async fn forget_account(sessions: &McpSessions, target: &McpTarget) -> Result<(), StoreError> {
+    let name = target.name();
+    let lock = shared::hold(&sessions.store, &name).await?;
+    let Some(mut record) = sessions.store.read::<McpSessionRecord>(&name)? else {
+        return Ok(());
+    };
+    if record.tokens.is_some() {
+        sessions.store.sign_out::<McpSessionRecord>(&name)?;
+        record = sessions
+            .store
+            .read::<McpSessionRecord>(&name)?
+            .ok_or_else(|| StoreError::Unknown(name.clone()))?;
+    }
+    record.account = None;
+    sessions.store.write_record(&record)?;
+    drop(lock);
+    Ok(())
 }
 
 /// Revoke `tokens`' refresh token at `record`'s server, where it offers
@@ -1232,6 +1395,8 @@ mod tests {
             integration: "tracker".into(),
             url: "https://mcp.example.com/mcp".into(),
             issuer: "https://auth.example.com".into(),
+            authorization_endpoint: "https://auth.example.com/authorize".into(),
+            token_endpoint: "https://auth.example.com/token".into(),
             scopes: vec!["issues:read".into()],
         }
         .lines()
@@ -1242,8 +1407,84 @@ mod tests {
             "https://auth.example.com",
             "issues:read",
             "acts as you",
+            "Your browser opens auth.example.com.",
+            "The code is exchanged at auth.example.com.",
         ] {
             assert!(lines.contains(part), "{lines}");
         }
+        assert!(!lines.contains("not the issuer's"), "{lines}");
+    }
+
+    // The host the browser opens and the host the code is exchanged at are each
+    // named, and said plainly when not on the issuer's own origin, another port
+    // or scheme included.
+    #[test]
+    fn the_consent_names_the_browsers_and_the_exchanges_hosts_off_the_issuers_origin() {
+        let lines = Consent {
+            integration: "tracker".into(),
+            url: "https://mcp.example.com/mcp".into(),
+            issuer: "https://auth.example.com".into(),
+            authorization_endpoint: "https://login.example.com/authorize".into(),
+            token_endpoint: "https://auth.example.com:8443/token".into(),
+            scopes: Vec::new(),
+        }
+        .lines()
+        .join("\n");
+        assert!(
+            lines.contains(
+                "Your browser opens login.example.com, which is not the issuer's address. The \
+                 code is exchanged at auth.example.com:8443, which is not the issuer's address."
+            ),
+            "{lines}"
+        );
+    }
+
+    fn record(account: Option<&str>) -> McpSessionRecord {
+        McpSessionRecord {
+            schema_version: MCP_SESSION_VERSION,
+            extension_id: "extension_x".into(),
+            integration: "tracker".into(),
+            resource: "https://mcp.example.com/mcp".into(),
+            issuer: "https://auth.example.com".into(),
+            authorization_endpoint: "https://auth.example.com/authorize".into(),
+            token_endpoint: "https://auth.example.com/token".into(),
+            revocation_endpoint: None,
+            jwks_uri: None,
+            client_id: "c".into(),
+            client_method: ClientMethod::None,
+            client_registered: true,
+            redirect_port: 1,
+            scopes: Vec::new(),
+            access_expires_at: None,
+            saved_at: String::new(),
+            tokens: None,
+            asked_scopes: Vec::new(),
+            account: account.map(str::to_owned),
+        }
+    }
+
+    // The account is a digest of the issuer and the subject, each telling one
+    // account from another, never holding the subject; a first sign-in changes
+    // nothing; another account, or either side unknown, is a change, failing
+    // closed.
+    #[test]
+    fn an_account_is_a_digest_and_a_change_is_judged_failing_closed() {
+        let one = account_of("https://auth.example.com", "person-1");
+        assert!(one.starts_with("blake3:"), "{one}");
+        assert!(!one.contains("person-1"));
+        assert_eq!(one, account_of("https://auth.example.com", "person-1"));
+        assert_ne!(one, account_of("https://auth.example.com", "person-2"));
+        assert_ne!(one, account_of("https://other.example.com", "person-1"));
+        // The parts are told apart: no issuer and subject run together.
+        assert_ne!(account_of("ab", "c"), account_of("a", "bc"));
+
+        let two = account_of("https://auth.example.com", "person-2");
+        assert!(!account_changed(None, Some(&one)));
+        assert!(!account_changed(None, None));
+        assert!(!account_changed(Some(&record(Some(&one))), Some(&one)));
+        assert!(account_changed(Some(&record(Some(&one))), Some(&two)));
+        assert!(account_changed(Some(&record(Some(&one))), None));
+        assert!(account_changed(Some(&record(None)), Some(&one)));
+        assert!(account_changed(Some(&record(None)), None));
     }
 }

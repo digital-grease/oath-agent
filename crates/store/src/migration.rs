@@ -308,6 +308,14 @@ pub const MIGRATIONS: &[Migration] = &[
         sql: include_str!("migrations/0042_tool_acceptance.sql"),
         rebuilds_tables: false,
     },
+    // A project's local server's program: each file its digest covers, kept so
+    // a launch refused for a change names which.
+    Migration {
+        version: 43,
+        name: "project_programs",
+        sql: include_str!("migrations/0043_project_programs.sql"),
+        rebuilds_tables: false,
+    },
 ];
 
 /// Every migration of the evaluation store, `eval.db`, in ascending version

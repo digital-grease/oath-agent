@@ -315,37 +315,40 @@ impl HostAuthority {
         Ok(trust_repo::get(&self.db.reader()?, record.id)?)
     }
 
+    /// The recorded root folder at `dir`.
+    fn folder_root(&self, dir: &Path) -> RuntimeResult<oath_core::workspace::Workspace> {
+        let canonical = canonical_dir(dir)?;
+        workspace_repo::find_root(&self.db.reader()?, &canonical)?.ok_or_else(|| {
+            RuntimeError::Refused(
+                "no session of this host has worked in that folder, so none of its instruction \
+                 files was read"
+                    .to_owned(),
+            )
+        })
+    }
+
     /// Accept the instruction file at `path` of the folder at `dir`, at
-    /// `digest` or at the digest the host recorded as changed, or every
-    /// file of the folder not accepted when `path` is absent: `by`'s act,
-    /// recorded as `workspace.instruction.accepted` naming them.
+    /// `digest`, the digest of the content `oath instructions show` printed:
+    /// `by`'s act, recorded as `workspace.instruction.accepted` naming them.
+    /// One file, its path and digest both given.
     ///
     /// # Errors
     ///
     /// Returns [`RuntimeError::Refused`] for a path that is not a recorded
     /// folder, one not trusted, a file the host never read as an instruction
-    /// file, a digest not well formed, or one that is not the file's
-    /// content now.
+    /// file, a digest not well formed, one that is not the content shown,
+    /// or one that is not the file's content now.
     pub fn accept_instructions(
         &self,
         by: PrincipalId,
         dir: &Path,
-        path: Option<&str>,
-        digest: Option<&str>,
-    ) -> RuntimeResult<Vec<crate::instructions::Accepted>> {
-        let canonical = canonical_dir(dir)?;
-        let root = workspace_repo::find_root(&self.db.reader()?, &canonical)?.ok_or_else(|| {
-            RuntimeError::Refused(
-                "no session of this host has worked in that folder, so none of its instruction                  files was read"
-                    .to_owned(),
-            )
-        })?;
+        path: &str,
+        digest: &str,
+    ) -> RuntimeResult<crate::instructions::Accepted> {
+        let root = self.folder_root(dir)?;
         let digest = digest
-            .map(|d| {
-                d.parse::<oath_core::artifact::ContentDigest>()
-                    .map_err(|_| RuntimeError::Refused(format!("`{d}` is not a digest")))
-            })
-            .transpose()?;
+            .parse::<oath_core::artifact::ContentDigest>()
+            .map_err(|_| RuntimeError::Refused(format!("`{digest}` is not a digest")))?;
         crate::instructions::accept(
             &self.db,
             &self.writer,
@@ -353,8 +356,25 @@ impl HostAuthority {
             by,
             root.id,
             path,
-            digest.as_ref(),
+            &digest,
         )
+    }
+
+    /// The instruction file at `path` of the folder at `dir`, as a person
+    /// is shown it before accepting it, its content read from `artifacts`.
+    ///
+    /// # Errors
+    ///
+    /// As [`crate::instructions::show`], and [`RuntimeError::Refused`] for a
+    /// path that is not a recorded folder.
+    pub fn show_instruction(
+        &self,
+        artifacts: &dyn oath_store::artifact::ArtifactStore,
+        dir: &Path,
+        path: &str,
+    ) -> RuntimeResult<crate::instructions::Shown> {
+        let root = self.folder_root(dir)?;
+        crate::instructions::show(&self.db, artifacts, root.id, path)
     }
 
     /// Revoke a grant held with `by`'s authority. Its descendants stop

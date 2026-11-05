@@ -249,11 +249,18 @@ pub enum Method {
     #[serde(rename = "integration.sign_in.decline")]
     IntegrationSignInDecline,
     /// Accept a project instruction file an agent of this host may have
-    /// changed, at the digest the person saw, so it is followed again; or
-    /// every such file of a folder, each at the digest recorded. A digest that
-    /// is not the file's content now is refused. The person's act on authority.
+    /// changed, at the digest of the content the person was shown, so it is
+    /// followed again. One file, its path and digest both required: a digest
+    /// that is not the content shown, or not the file's content now, is
+    /// refused. The person's act on authority.
     #[serde(rename = "instructions.accept")]
     InstructionsAccept,
+    /// Read one of a folder's instruction files as the host read it, before
+    /// a person accepts it: its content as read, the characters it holds no
+    /// person can see, and the content last accepted, to show the difference. A
+    /// read, of an identified connection's.
+    #[serde(rename = "instructions.show")]
+    InstructionsShow,
     /// Read one of the person's approvals whole: the question as the
     /// snapshot shows it, and everything its call sends, which a question
     /// bounds. A read.
@@ -324,6 +331,7 @@ impl Method {
             Self::IntegrationSignIn => "integration.sign_in",
             Self::IntegrationSignInDecline => "integration.sign_in.decline",
             Self::InstructionsAccept => "instructions.accept",
+            Self::InstructionsShow => "instructions.show",
             Self::ApprovalInspect => "approval.inspect",
             Self::IntegrationToolsAccept => "integration.tools.accept",
         }
@@ -385,6 +393,7 @@ impl Method {
             Self::IntegrationSignIn,
             Self::IntegrationSignInDecline,
             Self::InstructionsAccept,
+            Self::InstructionsShow,
             Self::ApprovalInspect,
             Self::IntegrationToolsAccept,
         ]
@@ -448,6 +457,7 @@ impl Method {
                 | Self::IntegrationSignIn
                 | Self::IntegrationSignInDecline
                 | Self::InstructionsAccept
+                | Self::InstructionsShow
                 | Self::ApprovalInspect
                 | Self::IntegrationToolsAccept
         )
@@ -2276,23 +2286,54 @@ pub struct IntegrationSignInDeclineResult {
 /// Parameters for [`Method::InstructionsAccept`].
 ///
 /// The person's act on authority: the instruction file at `path` in the folder
-/// `root`, at `digest`, or at the digest the host recorded as changed when none
-/// is given; with no `path`, every file of the folder not accepted, each at its
-/// recorded digest. Each is read again through no-follow handles, and one whose
-/// content now is not the digest accepted is refused, nothing of the request
-/// recorded past it.
+/// `root`, at `digest`, the digest of the content `instructions.show` gave. Read
+/// again through no-follow handles, and refused when `digest` is not the content the
+/// host recorded, which is what was shown, or not the file's content now. **A
+/// breaking change ** (item 9): `path` and `digest` are both required, so a client
+/// can no longer accept every held-back file of a folder at once, nor one at a
+/// digest it never showed; the host's own clients alone call it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct InstructionsAcceptParams {
     /// The folder, an absolute path, as `workspace.trust` names one.
     pub root: String,
-    /// The file, relative to the folder; every file not accepted when
-    /// absent.
+    /// The file, relative to the folder.
+    pub path: String,
+    /// The digest accepted, as `instructions.show` and the snapshot give it.
+    pub digest: String,
+}
+
+/// Parameters for [`Method::InstructionsShow`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct InstructionsShowParams {
+    /// The folder, an absolute path, as `workspace.trust` names one.
+    pub root: String,
+    /// The file, relative to the folder.
+    pub path: String,
+}
+
+/// Result of [`Method::InstructionsShow`]: an instruction file as the host
+/// last read it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct InstructionsShowResult {
+    /// The file, relative to the folder.
+    pub path: String,
+    /// The digest of the content as last read: what `instructions.accept`
+    /// names.
+    pub digest: String,
+    /// Whether that content is accepted, and so followed.
+    pub accepted: bool,
+    /// The content as last read; absent when the host kept none, a record, and
+    /// the file no longer holds it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub path: Option<String>,
-    /// The digest accepted, as the snapshot gives it; the one recorded when
-    /// absent. Only with a `path`.
+    pub content: Option<String>,
+    /// The characters the content holds that no person can see or that
+    /// reorder what they see, each once, as code points; absent when none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub invisible: Vec<String>,
+    /// The content last accepted, for a file not accepted, when the host
+    /// kept it: what the difference is shown against.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub digest: Option<String>,
+    pub accepted_content: Option<String>,
 }
 
 /// One instruction file an acceptance names.
@@ -2596,6 +2637,9 @@ pub enum Request {
     /// See [`InstructionsAcceptParams`].
     #[serde(rename = "instructions.accept")]
     InstructionsAccept(InstructionsAcceptParams),
+    /// See [`InstructionsShowParams`].
+    #[serde(rename = "instructions.show")]
+    InstructionsShow(InstructionsShowParams),
     /// See [`ApprovalInspectParams`].
     #[serde(rename = "approval.inspect")]
     ApprovalInspect(ApprovalInspectParams),
@@ -2658,6 +2702,7 @@ impl Request {
             Self::IntegrationSignIn(_) => Method::IntegrationSignIn,
             Self::IntegrationSignInDecline(_) => Method::IntegrationSignInDecline,
             Self::InstructionsAccept(_) => Method::InstructionsAccept,
+            Self::InstructionsShow(_) => Method::InstructionsShow,
             Self::ApprovalInspect(_) => Method::ApprovalInspect,
             Self::IntegrationToolsAccept(_) => Method::IntegrationToolsAccept,
         }
@@ -2884,6 +2929,9 @@ pub enum Response {
     /// See [`InstructionsAcceptResult`].
     #[serde(rename = "instructions.accept")]
     InstructionsAccept(InstructionsAcceptResult),
+    /// See [`InstructionsShowResult`].
+    #[serde(rename = "instructions.show")]
+    InstructionsShow(Box<InstructionsShowResult>),
     /// See [`ApprovalInspectResult`].
     #[serde(rename = "approval.inspect")]
     ApprovalInspect(Box<ApprovalInspectResult>),
@@ -2946,6 +2994,7 @@ impl Response {
             Self::IntegrationSignIn(_) => Method::IntegrationSignIn,
             Self::IntegrationSignInDecline(_) => Method::IntegrationSignInDecline,
             Self::InstructionsAccept(_) => Method::InstructionsAccept,
+            Self::InstructionsShow(_) => Method::InstructionsShow,
             Self::ApprovalInspect(_) => Method::ApprovalInspect,
             Self::IntegrationToolsAccept(_) => Method::IntegrationToolsAccept,
         }
@@ -3111,8 +3160,12 @@ mod tests {
             }),
             Request::InstructionsAccept(InstructionsAcceptParams {
                 root: "/home/user/project".into(),
-                path: Some("AGENTS.md".into()),
-                digest: None,
+                path: "AGENTS.md".into(),
+                digest: "blake3:00".into(),
+            }),
+            Request::InstructionsShow(InstructionsShowParams {
+                root: "/home/user/project".into(),
+                path: "AGENTS.md".into(),
             }),
         ] {
             assert!(
@@ -3171,24 +3224,41 @@ mod tests {
     }
 
     // Accepting an instruction file is the person's act on authority, under its
-    // wire name, naming a folder, and optionally a file and the digest they
-    // saw, each absent from the wire when not given.
+    // wire name, naming a folder, one file and the digest they were shown, both
+    // required, so a request without either is refused as malformed; showing
+    // one is a read.
     #[test]
-    fn accepting_instruction_files_is_the_persons_act_with_its_wire_name() {
+    fn accepting_an_instruction_file_requires_its_path_and_the_digest_shown() {
         let request = Request::InstructionsAccept(InstructionsAcceptParams {
             root: "/home/user/project".into(),
-            path: None,
-            digest: None,
+            path: "AGENTS.md".into(),
+            digest: "blake3:00".into(),
         });
         assert_eq!(request.method().as_str(), "instructions.accept");
         assert!(request.acts_on_authority());
         let json = serde_json::to_value(&request).unwrap();
         assert_eq!(json["method"], "instructions.accept");
-        assert!(json["params"].get("path").is_none());
-        assert!(json["params"].get("digest").is_none());
         assert_eq!(serde_json::from_value::<Request>(json).unwrap(), request);
+        for without in ["path", "digest"] {
+            let mut json = serde_json::to_value(&request).unwrap();
+            json["params"].as_object_mut().unwrap().remove(without);
+            assert!(
+                serde_json::from_value::<Request>(json).is_err(),
+                "accepted without its {without}"
+            );
+        }
         assert!(Method::all().contains(&Method::InstructionsAccept));
         assert!(Method::InstructionsAccept.has_typed_shape());
+
+        let show = Request::InstructionsShow(InstructionsShowParams {
+            root: "/home/user/project".into(),
+            path: "AGENTS.md".into(),
+        });
+        assert_eq!(show.method().as_str(), "instructions.show");
+        assert!(!show.acts_on_authority());
+        let json = serde_json::to_value(&show).unwrap();
+        assert_eq!(serde_json::from_value::<Request>(json).unwrap(), show);
+        assert!(Method::all().contains(&Method::InstructionsShow));
     }
 
     // Accepting an integration's held-back tools is the person's act on

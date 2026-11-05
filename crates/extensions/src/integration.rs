@@ -17,6 +17,7 @@
 //! prompts = true                      # false hides its prompts
 //! data = "private"                    # what it returns taints the task
 //! network = ["api.github.com:443"]    # stdio: where its process may connect
+//! pin = ["src/**/*.py"]               # stdio: a project's server's own files
 //!
 //! [env]                               # stdio: variables, each naming a
 //! GITHUB_TOKEN = "gh-token"           # binding for processes
@@ -96,6 +97,7 @@ const KNOWN: &[&str] = &[
     "data",
     "network",
     "env",
+    "pin",
 ];
 
 /// Headers a credential may never be sent in: those the transport itself
@@ -127,6 +129,7 @@ const MCP_ONLY: &[&str] = &[
     "prompts",
     "network",
     "env",
+    "pin",
 ];
 
 /// What a configuration configures.
@@ -269,6 +272,7 @@ pub fn read(text: &str) -> Result<Read, Refusal> {
         data: data(string("data")?.as_deref())?,
         declared: crate::declaration::read(table.get("network"), table.get("env"))
             .map_err(|why| why.into_refusal(refuse))?,
+        pin: strings("pin")?.unwrap_or_default(),
     };
     check(&config)?;
     Ok(Read {
@@ -377,6 +381,39 @@ pub(crate) fn check(config: &IntegrationConfig) -> Result<(), Refusal> {
         if list.iter().any(|name| name.is_empty()) {
             return Err(refuse(format!("`{key}` names an empty tool")));
         }
+    }
+    check_pins(config)?;
+    Ok(())
+}
+
+/// The most globs a `pin` lists. **Provisional**: a server's
+/// sources are named by a few globs; a bound keeps a configuration from
+/// making each launch match a long list against every file of its
+/// directory.
+pub const MAX_PINS: usize = 32;
+
+/// A `pin`: a local server's alone, since a remote one runs
+/// nothing here; at most [`MAX_PINS`] globs, each in `protected_paths`'
+/// syntax and bounds, relative to the `directory`.
+fn check_pins(config: &IntegrationConfig) -> Result<(), Refusal> {
+    if config.pin.is_empty() {
+        return Ok(());
+    }
+    if config.transport != IntegrationTransport::Stdio {
+        return Err(refuse(
+            "`pin` names a local server's files; a remote server runs nothing here",
+        ));
+    }
+    if config.pin.len() > MAX_PINS {
+        return Err(refuse(format!("`pin` lists more than {MAX_PINS} globs")));
+    }
+    for glob in &config.pin {
+        oath_execution::protected::check_glob(glob).map_err(|why| {
+            refuse(format!(
+                "`pin` holds a glob it cannot read: {}",
+                why.replace("a protected path", "a pinned path")
+            ))
+        })?;
     }
     Ok(())
 }
@@ -566,6 +603,35 @@ mod tests {
         assert!(read(&A2A.replace("a2a", "acp")).is_err());
         assert!(read(&format!("{STDIO}card = \"https://x\"\n")).is_err());
         assert!(read(&format!("{STDIO}protocol = \"mcp\"\n")).is_ok());
+    }
+
+    // A local server's `pin` is read, a key this build knows, absent from a
+    // stored configuration that pins nothing; a remote server's, more than
+    // `MAX_PINS`, and a glob `protected_paths` would refuse, each refuse the
+    // integration.
+    #[test]
+    fn a_local_servers_pin_is_read_and_a_wrong_one_refuses() {
+        let mcp = |extra: &str| read(&format!("{STDIO}{extra}"));
+        let Configured::Mcp(pinned) = mcp("pin = [\"src/**/*.py\", \"run.sh\"]\n").unwrap().config
+        else {
+            panic!("an MCP server")
+        };
+        assert_eq!(pinned.pin, ["src/**/*.py", "run.sh"]);
+        assert!(mcp("pin = [\"x\"]\n").unwrap().unknown_keys.is_empty());
+        let Configured::Mcp(plain) = mcp("").unwrap().config else {
+            panic!("an MCP server")
+        };
+        assert!(plain.pin.is_empty());
+        assert!(!serde_json::to_string(&plain).unwrap().contains("pin"));
+        for wrong in ["\"/abs\"", "\"a/../b\"", "\"\"", "\"a//b\""] {
+            assert!(mcp(&format!("pin = [{wrong}]\n")).is_err(), "{wrong}");
+        }
+        let many: Vec<String> = (0..=MAX_PINS).map(|n| format!("\"{n}.py\"")).collect();
+        assert!(mcp(&format!("pin = [{}]\n", many.join(", "))).is_err());
+        let remote =
+            "schema_version = 1\ntransport = \"http\"\nurl = \"https://mcp.example.com\"\n";
+        assert!(read(&format!("{remote}pin = [\"x\"]\n")).is_err());
+        assert!(read(&format!("{A2A}pin = [\"x\"]\n")).is_err());
     }
 
     // An MCP server's and a remote agent's `data = "private"` marks it a

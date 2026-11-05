@@ -488,6 +488,8 @@ fn changed_by_an_agent(
                     accepted_by: None,
                     accepted_at: None,
                     read_at: lab.clock.now(),
+                    read_artifact_id: None,
+                    accepted_artifact_id: None,
                 },
             )],
         )
@@ -852,13 +854,13 @@ async fn a_trusted_folders_files_direct_survive_compaction_and_an_agents_change_
         oath_store::artifact::content_digest(b"Run the tests before you finish.\n").to_string();
     assert!(
         lab.authority()
-            .accept_instructions(LOCAL_USER, &lab.folder(), Some("AGENTS.md"), Some(&stale))
+            .accept_instructions(LOCAL_USER, &lab.folder(), "AGENTS.md", &stale)
             .is_err(),
         "a digest no longer current"
     );
     let current = lab.digest("AGENTS.md");
     lab.authority()
-        .accept_instructions(LOCAL_USER, &lab.folder(), Some("AGENTS.md"), Some(&current))
+        .accept_instructions(LOCAL_USER, &lab.folder(), "AGENTS.md", &current)
         .unwrap();
     say(&rt, session, "and now").await;
     assert_eq!(

@@ -1208,6 +1208,14 @@ impl Signing {
     /// The person signs in at their terminal, in a protected file, the row
     /// playing their browser; what the command printed.
     fn login(&self, lab: &Lab) -> String {
+        let (succeeded, printed) = self.login_at(lab, None);
+        assert!(succeeded, "{printed}");
+        printed
+    }
+
+    /// As [`Self::login`], with `failpoint` set: whether the command
+    /// succeeded, and what it printed on either stream.
+    fn login_at(&self, lab: &Lab, failpoint: Option<&str>) -> (bool, String) {
         use std::io::{BufRead as _, Read as _, Write as _};
         let _starting = HOSTS_STARTING
             .read()
@@ -1222,7 +1230,7 @@ impl Signing {
                     "--store",
                     "file",
                 ],
-                None,
+                failpoint,
             )
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
@@ -1257,8 +1265,7 @@ impl Signing {
             .unwrap()
             .read_to_string(&mut err)
             .unwrap();
-        assert!(status.success(), "{shown}{rest}\n{err}");
-        format!("{shown}{rest}")
+        (status.success(), format!("{shown}{rest}{err}"))
     }
 
     /// How many tool calls reached the server.
@@ -1317,6 +1324,44 @@ fn finding_naming(report: &Value, kind: &str, what: &str) -> Option<Value> {
     findings(report, kind)
         .into_iter()
         .find(|f| f.to_string().contains(what))
+}
+
+// A sign-in as another account whose withdrawal of the answers given for the
+// integration cannot be committed is undone: the session it kept is signed out
+// and its account forgotten, so nothing is sent as the new account under the
+// old answers, and the next sign-in, as that same account, is judged a change
+// again and withdraws them.
+#[test]
+fn a_sign_in_as_another_account_whose_withdrawal_fails_is_undone_and_judged_again() {
+    let signing = Signing::start(|k| k.subject = "person-1".to_owned());
+    let lab = Lab::new();
+    signing.declare(&lab);
+    let first = signing.login(&lab);
+    assert!(!first.contains("another account"), "{first}");
+
+    signing.fake.set(|k| k.subject = "person-2".to_owned());
+    let (succeeded, failed) = signing.login_at(&lab, Some("integration.account_changing=error"));
+    assert!(!succeeded, "the commit was refused: {failed}");
+    let records = std::fs::read_dir(lab.dir.path().join("state/oath/oauth"))
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|x| x == "json"))
+        .collect::<Vec<_>>();
+    assert_eq!(records.len(), 1, "{records:?}");
+    let record: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&records[0]).unwrap()).unwrap();
+    assert!(
+        record.get("account").is_none(),
+        "its account forgotten: {record}"
+    );
+    assert!(record["tokens"].is_null(), "signed out: {record}");
+
+    let again = signing.login(&lab);
+    assert!(
+        again.contains("was signed in as another account than before"),
+        "judged a change again: {again}"
+    );
 }
 
 // Row for a ChatGPT account: a renewal of an MCP server's session killed after

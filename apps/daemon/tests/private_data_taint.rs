@@ -108,10 +108,12 @@ fn integration(writer: &EventWriter, name: &str, data: Option<DataClass>) -> Ext
                         prompts: true,
                         data,
                         declared: oath_core::extension::LaunchDeclaration::default(),
+                        pin: Vec::new(),
                     },
                     catalog_version: 0,
                     protocol_version: None,
                     server_description: None,
+                    program: Vec::new(),
                 })),
             ],
         )

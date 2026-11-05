@@ -292,6 +292,27 @@ pub fn list_file_rules_in_force(connection: &Connection) -> StoreResult<Vec<Poli
     Ok(out)
 }
 
+/// Every rule not withdrawn, whatever it speaks about, oldest first: what
+/// a sign-in as another account to a remote MCP server reads the standing
+/// answers given for it from, and the policy files' rules that still apply
+/// to it. Which rules those are is the caller's to judge from each rule's
+/// matcher.
+///
+/// # Errors
+///
+/// Returns [`StoreError::CorruptRow`] if a stored value cannot be decoded.
+pub fn list_in_force(connection: &Connection) -> StoreResult<Vec<PolicyRule>> {
+    let mut statement = connection.prepare(&format!(
+        "SELECT {COLUMNS} FROM policy_rules WHERE revoked_at IS NULL ORDER BY created_at, id"
+    ))?;
+    let mut rows = statement.query([])?;
+    let mut out = Vec::new();
+    while let Some(row) = rows.next()? {
+        out.push(from_row(row)?);
+    }
+    Ok(out)
+}
+
 /// The stored `(kind, id)` pair for a scope. `GLOBAL` names no instance.
 fn scope_to_sql(scope: PolicyScope) -> StoreResult<(&'static str, Option<String>)> {
     Ok(match scope {

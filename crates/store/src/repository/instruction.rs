@@ -10,7 +10,7 @@ use rusqlite::{Connection, OptionalExtension as _, Transaction, params};
 
 use oath_core::artifact::ContentDigest;
 use oath_core::event::GlobalSeq;
-use oath_core::ids::{PrincipalId, WorkspaceId};
+use oath_core::ids::{ArtifactId, PrincipalId, WorkspaceId};
 use oath_core::workspace::{InstructionFile, InstructionWriter};
 
 use super::{
@@ -22,7 +22,8 @@ use crate::error::{StoreError, StoreResult};
 const TABLE: &str = "instruction_files";
 const ENTITY: &str = "instruction file";
 
-const COLUMNS: &str = "workspace_id, path, digest, accepted, accepted_by, accepted_at, read_at";
+const COLUMNS: &str = "workspace_id, path, digest, accepted, accepted_by, accepted_at, read_at, \
+                       read_artifact_id, accepted_artifact_id";
 
 /// Record a folder's instruction file as last read, or what changed in it.
 /// Commits with `workspace.instruction.accepted` when the content is
@@ -62,11 +63,13 @@ pub(crate) fn record(tx: &Transaction<'_>, file: &InstructionFile) -> StoreResul
     }
     tx.execute(
         &format!(
-            "INSERT INTO instruction_files ({COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+            "INSERT INTO instruction_files ({COLUMNS})
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
              ON CONFLICT(workspace_id, path) DO UPDATE SET
                 digest = excluded.digest, accepted = excluded.accepted,
                 accepted_by = excluded.accepted_by, accepted_at = excluded.accepted_at,
-                read_at = excluded.read_at"
+                read_at = excluded.read_at, read_artifact_id = excluded.read_artifact_id,
+                accepted_artifact_id = excluded.accepted_artifact_id"
         ),
         params![
             file.workspace_id.to_string(),
@@ -76,6 +79,10 @@ pub(crate) fn record(tx: &Transaction<'_>, file: &InstructionFile) -> StoreResul
             file.accepted_by.map(|id| id.to_string()),
             file.accepted_at.map(|at| at.to_rfc3339()),
             file.read_at.to_rfc3339(),
+            // The content as read and as accepted, each an artifact the
+            // reference walk keeps.
+            file.read_artifact_id.map(|id| id.to_string()),
+            file.accepted_artifact_id.map(|id| id.to_string()),
         ],
     )
     .map(|_| ())
@@ -459,6 +466,16 @@ fn from_row(row: &rusqlite::Row<'_>) -> StoreResult<InstructionFile> {
         accepted_by: opt_id_from_sql::<PrincipalId>(TABLE, "accepted_by", opt_text(row, 4)?)?,
         accepted_at: opt_timestamp_from_sql(TABLE, "accepted_at", opt_text(row, 5)?)?,
         read_at: timestamp_from_sql(TABLE, "read_at", &column::<String>(row, 6)?)?,
+        read_artifact_id: opt_id_from_sql::<ArtifactId>(
+            TABLE,
+            "read_artifact_id",
+            opt_text(row, 7)?,
+        )?,
+        accepted_artifact_id: opt_id_from_sql::<ArtifactId>(
+            TABLE,
+            "accepted_artifact_id",
+            opt_text(row, 8)?,
+        )?,
     };
     file.validate()
         .map_err(|e| StoreError::corrupt(TABLE, "row", e))?;

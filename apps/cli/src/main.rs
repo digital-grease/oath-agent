@@ -65,6 +65,10 @@
 //! sends, from a daemon serving or the store; `oath session show` prints what
 //! each question's call sends beneath it, bounded, and every listing a person
 //! reviews before giving text standing names what it holds that no person can.
+//! `oath instructions show`, an instruction file as the host read it, its hidden
+//! characters named and its difference from the version last accepted, and `oath
+//! instructions accept` of one file at the digest shown, both required; `oath
+//! extension login` saying what a sign-in as another account withdrew.
 //!
 //! `__egress-forwarder` is the hidden subcommand an egress forwarder runs as
 //! inside a sandbox (one installed executable).
@@ -90,6 +94,7 @@ mod descriptors;
 mod doctor;
 mod dumps;
 mod eval;
+mod instructions;
 mod mcp_accounts;
 mod profile;
 mod python_packages;
@@ -943,17 +948,25 @@ enum WorkspaceCommand {
 
 #[derive(Debug, Subcommand)]
 enum InstructionsCommand {
-    /// Accept an instruction file of a folder at the digest the host
-    /// recorded, or at `--digest`, once you have read it: refused unless
-    /// the file's content now is that digest. With no path, every file of
-    /// the folder not accepted, each at its recorded digest.
+    /// Print an instruction file of a folder as the host read it: its
+    /// content, every character you cannot see named, its difference from
+    /// the version last accepted, and the command that accepts it.
+    Show {
+        /// The file, relative to the folder.
+        path: String,
+        /// The folder.
+        #[arg(long, default_value = ".")]
+        folder: PathBuf,
+    },
+    /// Accept one instruction file of a folder at the digest of the content
+    /// `oath instructions show` printed: refused unless that is the content
+    /// the host read and the file's content now. One file at a time.
     Accept {
-        /// The file, relative to the folder; every file not accepted when
-        /// absent.
-        path: Option<String>,
-        /// The digest accepted, as `oath session show` gives it.
-        #[arg(long, requires = "path")]
-        digest: Option<String>,
+        /// The file, relative to the folder.
+        path: String,
+        /// The digest accepted, as `oath instructions show` gives it.
+        #[arg(long)]
+        digest: String,
         /// The folder.
         #[arg(long, default_value = ".")]
         folder: PathBuf,
@@ -1641,6 +1654,55 @@ fn run(cli: &Cli) -> Result<(), CliError> {
             Err(CliError::SchemaDrift {
                 count: differences.len(),
             })
+        }
+
+        // A read, from the daemon serving or the store, as `oath approval show`
+        // reads one.
+        Command::Instructions(InstructionsCommand::Show { path, folder }) => {
+            // Sent canonical and absolute, as an acceptance's folder is.
+            let root = std::fs::canonicalize(folder)
+                .map_err(|source| CliError::Io {
+                    what: folder.display().to_string(),
+                    source,
+                })?
+                .display()
+                .to_string();
+            let shown = match &remote {
+                Some(endpoint) => {
+                    let request =
+                        Request::InstructionsShow(oath_protocol::command::InstructionsShowParams {
+                            root: root.clone(),
+                            path: path.clone(),
+                        });
+                    match block_on_client(
+                        endpoint,
+                        |client| async move { client.call(request).await },
+                    )? {
+                        Response::InstructionsShow(result) => *result,
+                        other => {
+                            return Err(CliError::UnexpectedResponse {
+                                method: other.method().as_str(),
+                            });
+                        }
+                    }
+                }
+                None => {
+                    let data_dir =
+                        paths::data_dir(cli.data_dir.clone()).ok_or(CliError::NoDataDirectory)?;
+                    let db = Arc::new(open_database(cli)?);
+                    let clock: Arc<dyn oath_core::time::Clock> = Arc::new(SystemClock);
+                    let artifacts = LocalCasArtifactStore::open(
+                        paths::artifact_root(&data_dir),
+                        Arc::clone(&db),
+                        clock,
+                    )
+                    .map_err(CliError::Store)?;
+                    oath_daemon::inspect::instruction(&db, &artifacts, &root, path)
+                        .map_err(CliError::Daemon)?
+                }
+            };
+            instructions::print_shown(&shown, &root);
+            Ok(())
         }
 
         // A read, from the daemon serving or the store, as `oath session show`
@@ -3129,9 +3191,21 @@ fn run(cli: &Cli) -> Result<(), CliError> {
             }
             drop(reader);
             // Its folder's instruction files an agent may have changed.
-            for unaccepted in
-                oath_daemon::snapshot::unaccepted_instructions(&db, &SystemClock, *session)
-                    .map_err(CliError::Daemon)?
+            let artifacts = LocalCasArtifactStore::open(
+                paths::artifact_root(
+                    &paths::data_dir(cli.data_dir.clone()).ok_or(CliError::NoDataDirectory)?,
+                ),
+                Arc::clone(&db),
+                Arc::new(SystemClock),
+            )
+            .map_err(CliError::Store)?;
+            for unaccepted in oath_daemon::snapshot::unaccepted_instructions(
+                &db,
+                &artifacts,
+                &SystemClock,
+                *session,
+            )
+            .map_err(CliError::Daemon)?
             {
                 print_unaccepted(&unaccepted);
             }
@@ -3517,8 +3591,9 @@ fn describe_taint(taint: &oath_protocol::dto::TaskTaintSummary) -> String {
 fn print_unaccepted(unaccepted: &oath_protocol::dto::UnacceptedInstruction) {
     use oath_core::text::reveal;
     println!(
-        "changed   {} ({}), not followed: changed while an agent could have written it; \
-         accept it with `oath instructions accept {} --folder {}`",
+        "changed   {} ({}), not followed: changed while an agent could have written it; read \
+         it with `oath instructions show {} --folder {}`, which ends with the command that \
+         accepts it",
         reveal(&unaccepted.path),
         unaccepted.digest,
         reveal(&unaccepted.path),
@@ -4961,7 +5036,8 @@ fn authority_request(command: &Command) -> Result<(Request, Option<PathBuf>), Cl
                 Some(dir),
             )
         }
-        // A person's acceptance at their terminal.
+        // A person's acceptance at their terminal, of one file at the digest
+        // shown.
         Command::Instructions(InstructionsCommand::Accept {
             path,
             digest,
@@ -4976,6 +5052,9 @@ fn authority_request(command: &Command) -> Result<(Request, Option<PathBuf>), Cl
                 }),
                 None,
             )
+        }
+        Command::Instructions(InstructionsCommand::Show { .. }) => {
+            unreachable!("a read, routed before the authority commands")
         }
         Command::Grant(GrantCommand::Revoke { grant, reason }) => (
             Request::GrantRevoke(GrantRevokeParams {
