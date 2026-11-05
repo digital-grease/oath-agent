@@ -523,3 +523,204 @@ fn many_findings_of_one_kind_are_listed_up_to_a_bound_and_counted() {
     assert_eq!(listed.len(), oath_store::doctor::LISTED_PER_KIND + 1);
     assert_eq!(listed.last().unwrap().detail, "and 5 more of this kind");
 }
+
+/// A `Network` scope naming `*.<suffix>:443`, as one stored refused it:
+/// decoded, since its text form no longer parses.
+fn wildcard_on(suffix: &str) -> oath_core::capability::ResourceScope {
+    serde_json::from_value(serde_json::json!({
+        "kind": "NETWORK",
+        "destinations": [
+            { "kind": "HOST", "host": "crates.io", "port": 443 },
+            { "kind": "HOST_SUFFIX", "suffix": suffix, "port": 443 },
+        ],
+    }))
+    .unwrap()
+}
+
+fn network_grant(
+    h: &Harness,
+    b: &Bootstrap,
+    scope: oath_core::capability::ResourceScope,
+) -> oath_core::capability::CapabilityGrant {
+    use oath_core::capability::{
+        CapabilityGrant, DelegationPolicy, GrantConstraints, GrantIssuer, GrantLifetime,
+        GrantStatus, GrantSubject,
+    };
+    use oath_core::event::{CapabilityGrantIssued, DomainEvent, NewEvent};
+    let grant = CapabilityGrant {
+        id: h.world.next_id(),
+        principal_id: b.principal_id,
+        subject: GrantSubject::Agent(b.agent_id),
+        capability: "network.connect".parse().unwrap(),
+        resource_scope: scope,
+        constraints: GrantConstraints::default(),
+        issued_by: GrantIssuer::Approval {
+            approval_id: h.world.next_id(),
+        },
+        reason: "the person allowed it for the session".into(),
+        parent_grant_id: None,
+        lifetime: GrantLifetime::Session,
+        delegation_policy: DelegationPolicy::default(),
+        created_at: h.now(),
+        expires_at: None,
+        consumed_at: None,
+        held_for_operation_id: None,
+        status: GrantStatus::Active,
+    };
+    h.writer
+        .commit(
+            NewEvent::builder(
+                StreamRef::capability(grant.id),
+                h.now(),
+                DomainEvent::CapabilityGrantIssued(CapabilityGrantIssued::from(&grant)),
+            )
+            .principal(grant.principal_id)
+            .build(),
+            vec![StateMutation::InsertCapabilityGrant(Box::new(
+                grant.clone(),
+            ))],
+        )
+        .unwrap();
+    grant
+}
+
+fn network_rule(
+    h: &Harness,
+    scope: oath_core::capability::ResourceScope,
+) -> oath_core::capability::PolicyRule {
+    use oath_core::capability::{
+        GrantConstraints, PolicyEffect, PolicyLayer, PolicyMatcher, PolicyRule, PolicyScope,
+        ResourceMatch,
+    };
+    use oath_core::event::{DomainEvent, NewEvent, PolicyRuleCreated};
+    let rule = PolicyRule {
+        id: h.world.next_id(),
+        scope: PolicyScope::Global,
+        effect: PolicyEffect::Allow,
+        matcher: PolicyMatcher::Capability {
+            capability: "network.connect".parse().unwrap(),
+            resource: ResourceMatch::Scope {
+                resource_scope: scope,
+            },
+        },
+        constraints: GrantConstraints::default(),
+        source: PolicyLayer::User,
+        priority: 0,
+        trusted: true,
+        approved_by: None,
+        provenance: None,
+        created_at: h.now(),
+        revoked_at: None,
+    };
+    h.writer
+        .commit(
+            NewEvent::builder(
+                StreamRef::system(),
+                h.now(),
+                DomainEvent::PolicyRuleCreated(PolicyRuleCreated::from(&rule)),
+            )
+            .build(),
+            vec![StateMutation::InsertPolicyRule(Box::new(rule.clone()))],
+        )
+        .unwrap();
+    rule
+}
+
+// An active grant and a person's standing rule on a wildcard on a public
+// suffix, stored refused one, read back as they were stored and are each named,
+// `grant_public_suffix`, information with no repair, saying the suffix and that
+// the broker no longer honours it. A revoked grant, a withdrawn rule, and a
+// grant one label further down, are not named.
+#[test]
+fn a_grant_or_standing_rule_on_a_public_suffix_is_named_as_information() {
+    use oath_core::event::{CapabilityGrantRevoked, DomainEvent, NewEvent, PolicyRuleRevoked};
+    let h = Harness::new();
+    let b = h.bootstrap();
+    let named_grant = network_grant(&h, &b, wildcard_on("github.io"));
+    assert_eq!(
+        oath_store::repository::grant::get(&h.db.reader().unwrap(), named_grant.id)
+            .unwrap()
+            .unwrap(),
+        named_grant,
+        "a stored scope reads back as it was stored"
+    );
+    let named_rule = network_rule(&h, wildcard_on("s3.amazonaws.com"));
+    let narrower: oath_core::capability::ResourceScope =
+        serde_json::from_value(serde_json::json!({
+            "kind": "NETWORK",
+            "destinations": [{ "kind": "HOST_SUFFIX", "suffix": "example.co.uk", "port": 443 }],
+        }))
+        .unwrap();
+    network_grant(&h, &b, narrower.clone());
+    network_rule(&h, narrower);
+    let revoked = network_grant(&h, &b, wildcard_on("co.uk"));
+    h.writer
+        .commit(
+            NewEvent::builder(
+                StreamRef::capability(revoked.id),
+                h.now(),
+                DomainEvent::CapabilityGrantRevoked(CapabilityGrantRevoked {
+                    grant_id: revoked.id,
+                    reason: "the session ended".into(),
+                }),
+            )
+            .build(),
+            vec![StateMutation::RevokeCapabilityGrant {
+                grant_id: revoked.id,
+            }],
+        )
+        .unwrap();
+    let withdrawn = network_rule(&h, wildcard_on("co.uk"));
+    h.writer
+        .commit(
+            NewEvent::builder(
+                StreamRef::system(),
+                h.now(),
+                DomainEvent::PolicyRuleRevoked(PolicyRuleRevoked {
+                    rule_id: withdrawn.id,
+                    reason: "the person withdrew it".into(),
+                }),
+            )
+            .build(),
+            vec![StateMutation::RevokePolicyRule {
+                rule_id: withdrawn.id,
+            }],
+        )
+        .unwrap();
+
+    let found: Vec<Finding> = found(&h, ArtifactDepth::Sizes)
+        .into_iter()
+        .filter(|f| f.kind == FindingKind::GrantPublicSuffix)
+        .collect();
+    assert_eq!(found.len(), 2, "{found:?}");
+    let [grant, rule] = &found[..] else {
+        unreachable!()
+    };
+    assert_eq!(
+        grant.subject,
+        format!("grant {} network.connect", named_grant.id)
+    );
+    assert!(
+        grant
+            .detail
+            .contains("*.github.io, a wildcard on a public suffix")
+            && grant.detail.contains("the broker no longer honours"),
+        "{}",
+        grant.detail
+    );
+    assert_eq!(
+        rule.subject,
+        format!("policy rule {} network.connect", named_rule.id)
+    );
+    assert!(
+        rule.detail
+            .contains("*.s3.amazonaws.com, a wildcard on a public suffix"),
+        "{}",
+        rule.detail
+    );
+    for finding in &found {
+        assert_eq!(finding.kind.label(), "grant_public_suffix");
+        assert_eq!(finding.kind.weight(true), Weight::Information);
+        assert_eq!(finding.repair, None);
+    }
+}

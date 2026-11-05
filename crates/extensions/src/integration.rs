@@ -268,7 +268,7 @@ pub fn read(text: &str) -> Result<Read, Refusal> {
         prompts: shown("prompts")?,
         data: data(string("data")?.as_deref())?,
         declared: crate::declaration::read(table.get("network"), table.get("env"))
-            .map_err(refuse)?,
+            .map_err(|why| why.into_refusal(refuse))?,
     };
     check(&config)?;
     Ok(Read {

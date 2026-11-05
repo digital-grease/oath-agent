@@ -24,7 +24,10 @@
 //! - [`skill`]: a declarative skill, and an executable skill's manifest and
 //!   hash-locked requirements, with their digests;
 //! - [`declaration`]: a local server's or an executable skill's declared
-//!   `network` and `env`, naming bindings for processes and never defining one;
+//!   `network` and `env`, naming bindings for processes and never defining one
+//!   a wildcard on a public suffix, there or in a binding for processes'
+//!   `destinations`, is refused naming the suffix
+//!   ([`refusal::Refusal::PublicSuffix`]);
 //! - [`integration`]: an MCP integration's configuration file;
 //! - [`credentials`]: credential bindings declared in configuration, naming
 //!   where material is read from and never holding it;

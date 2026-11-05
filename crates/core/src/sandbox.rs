@@ -538,7 +538,7 @@ mod tests {
         spec.network = NetworkPolicy::Gateway {
             destinations: vec![
                 "crates.io:443".parse().unwrap(),
-                "*.githubusercontent.com:443".parse().unwrap(),
+                "*.github.com:443".parse().unwrap(),
             ],
         };
         let binding: CredentialBindingId = "credential_00000000-0000-4000-8000-000000000001"
@@ -712,7 +712,7 @@ mod tests {
         port.network = NetworkPolicy::Gateway {
             destinations: vec![
                 "crates.io:80".parse().unwrap(),
-                "*.githubusercontent.com:443".parse().unwrap(),
+                "*.github.com:443".parse().unwrap(),
             ],
         };
         variants.push(port);

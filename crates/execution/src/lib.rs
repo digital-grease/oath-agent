@@ -16,7 +16,8 @@
 //!
 //! * [`PolicyBroker`] — the broker describes: it evaluates a request against stored policy, stored grants, and the host's
 //!   session grants, and answers with one four outcomes. It mints a grant when policy allows and none is held, and spends
-//!   one-use grants, committing both with their events;
+//!   one-use grants, committing both with their events; it refuses a request naming a wildcard on a public suffix before
+//!   policy, and a grant or a rule stored on one is judged unreadable, never a match;
 //! * [`policy`] — restrictive merge, with the explanation for. A pure function the broker calls;
 //! * [`ApprovalDesk`] — the approval flow: it raises a request when the broker
 //!   answers `APPROVAL_REQUIRED`, and records an answer together with what it

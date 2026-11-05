@@ -495,14 +495,23 @@ fn process_half(target: &BindingTarget, entry: &toml::Table) -> Result<ProcessHa
             }
             let mut out = Vec::with_capacity(items.len());
             for item in items {
+                let malformed = || {
+                    refuse(
+                        "each of `destinations` is `host:port`, `*.domain:port`, \
+                         `address:port` or `address/prefix:port`",
+                    )
+                };
+                // A wildcard on a public suffix is refused naming it, as
+                // wherever a destination is parsed.
                 let destination = item
                     .as_str()
-                    .and_then(|text| text.parse::<NetworkDestination>().ok())
-                    .ok_or_else(|| {
-                        refuse(
-                            "each of `destinations` is `host:port`, `*.domain:port`, \
-                             `address:port` or `address/prefix:port`",
-                        )
+                    .ok_or_else(malformed)?
+                    .parse::<NetworkDestination>()
+                    .map_err(|error| match error {
+                        oath_core::DomainError::WildcardOnPublicSuffix { suffix } => {
+                            Refusal::PublicSuffix { suffix }
+                        }
+                        _ => malformed(),
                     })?;
                 if !out.contains(&destination) {
                     out.push(destination);
@@ -768,7 +777,7 @@ mod tests {
     // revealed.
     #[test]
     fn a_binding_for_processes_is_recorded_apart_with_its_destinations() {
-        let text = "schema_version = 1\n[credentials.gh-token]\nprocess = true\ndestinations = [\"API.github.com:443\", \"*.githubusercontent.com:443\"]\ninject = \"bearer\"\nenvironment = \"GH_TOKEN\"\n";
+        let text = "schema_version = 1\n[credentials.gh-token]\nprocess = true\ndestinations = [\"API.github.com:443\", \"*.github.com:443\"]\ninject = \"bearer\"\nenvironment = \"GH_TOKEN\"\n";
         let declared = read(text).unwrap();
         assert!(declared.refused.is_empty(), "{:?}", declared.refused);
         let binding = &declared.bindings[0];
@@ -781,7 +790,7 @@ mod tests {
             .iter()
             .map(ToString::to_string)
             .collect();
-        assert_eq!(shown, ["api.github.com:443", "*.githubusercontent.com:443"]);
+        assert_eq!(shown, ["api.github.com:443", "*.github.com:443"]);
         assert_eq!(binding.injection, Some(CredentialInjection::Bearer));
 
         let reveal = "schema_version = 1\n[credentials.signing]\nprocess = true\nreveal = true\nenvironment = \"SIGNING_KEY\"\n";
@@ -881,6 +890,49 @@ mod tests {
             assert!(declared.bindings.is_empty(), "{refused}");
             assert_eq!(declared.refused.len(), 1, "{refused}");
         }
+    }
+
+    // A binding for processes' `destinations` are parsed as every destination
+    // is, so a wildcard on a public suffix is refused, the binding with it,
+    // naming the suffix and why; `githubusercontent.com` is one, from the
+    // list's private section. A host beneath one is declared.
+    #[test]
+    fn a_bindings_wildcard_on_a_public_suffix_is_refused_naming_it() {
+        for (wildcard, suffix) in [
+            ("*.co.uk:443", "co.uk"),
+            ("*.github.io:443", "github.io"),
+            ("*.s3.amazonaws.com:443", "s3.amazonaws.com"),
+            ("*.githubusercontent.com:443", "githubusercontent.com"),
+        ] {
+            let text = format!(
+                "schema_version = 1\n[credentials.p]\nprocess = true\n\
+                 destinations = [\"api.github.com:443\", \"{wildcard}\"]\ninject = \"bearer\"\nenvironment = \"X\"\n"
+            );
+            let declared = read(&text).unwrap();
+            assert!(declared.bindings.is_empty(), "{wildcard}");
+            let [(_, refusal)] = &declared.refused[..] else {
+                panic!("one refusal: {:?}", declared.refused);
+            };
+            assert_eq!(
+                *refusal,
+                Refusal::PublicSuffix {
+                    suffix: suffix.to_owned()
+                }
+            );
+            assert!(
+                refusal.to_string().starts_with(&format!(
+                    "*.{suffix} would reach any site anyone can register beneath {suffix}"
+                )),
+                "{refusal}"
+            );
+        }
+        let declared = read(
+            "schema_version = 1\n[credentials.p]\nprocess = true\n\
+             destinations = [\"example.github.io:443\", \"*.example.co.uk:443\"]\ninject = \"bearer\"\nenvironment = \"X\"\n",
+        )
+        .unwrap();
+        assert!(declared.refused.is_empty(), "{:?}", declared.refused);
+        assert_eq!(declared.bindings[0].destinations.len(), 2);
     }
 
     // A name both the system and the user declare is refused in both.

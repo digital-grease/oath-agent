@@ -1859,3 +1859,186 @@ fn even_an_approved_allow_beside_the_reveal_rule_waives_nothing() {
     ));
     assert!(lab.process_grants().is_empty());
 }
+
+// ── Public suffixes ────────────────────────────────────────────────────────
+
+/// A `Network` scope naming `*.<suffix>:443` and the host
+/// `example.<suffix>:443`, as one stored refused the first: decoded, since its
+/// text form no longer parses.
+fn stored_wildcard(suffix: &str) -> ResourceScope {
+    serde_json::from_value(serde_json::json!({
+        "kind": "NETWORK",
+        "destinations": [
+            { "kind": "HOST_SUFFIX", "suffix": suffix, "port": 443 },
+            { "kind": "HOST", "host": format!("example.{suffix}"), "port": 443 },
+        ],
+    }))
+    .unwrap()
+}
+
+// A process's own `network.connect` names destinations parsed as every
+// destination is, so a wildcard on a public suffix is refused, naming the
+// suffix and why, before anything is asked or minted; a host beneath one, and a
+// wildcard one label further down, are asked about as any destination is.
+#[test]
+fn a_processs_wildcard_on_a_public_suffix_is_refused_naming_it_before_anything_is_asked() {
+    let lab = Lab::new();
+    let process = lab.process(with_network());
+    for (wildcard, suffix) in [
+        ("*.co.uk:443", "co.uk"),
+        ("*.github.io:443", "github.io"),
+        ("*.s3.amazonaws.com:443", "s3.amazonaws.com"),
+    ] {
+        let refused = process
+            .authorize_exec(
+                &lab.context(lab.operation("exec")),
+                &network(&["crates.io:443", wildcard]),
+            )
+            .unwrap_err();
+        let CapabilityError::InvalidArguments { detail } = &refused else {
+            panic!("{refused:?}");
+        };
+        assert!(
+            detail.contains(&format!(
+                "*.{suffix} would reach any site anyone can register beneath {suffix}, which is \
+                 a public suffix"
+            )),
+            "{detail}"
+        );
+    }
+    assert!(
+        !lab.events()
+            .iter()
+            .any(|e| matches!(e.payload, DomainEvent::ApprovalRequested(_))),
+        "nothing was asked"
+    );
+    for accepted in ["example.github.io:443", "*.example.co.uk:443"] {
+        assert!(
+            matches!(
+                process.authorize_exec(&lab.context(lab.operation("exec")), &network(&[accepted])),
+                Err(CapabilityError::ApprovalRequired { .. })
+            ),
+            "{accepted}"
+        );
+    }
+    assert!(lab.process_grants().is_empty());
+}
+
+// A person's answer for the session and their standing rule, each on a wildcard
+// on a public suffix and stored refused one, are no longer honoured: the broker
+// judges the scope unreadable rather than a match, as a whole, so a process
+// asking for a host beneath the suffix, even the one the same scope names
+// exactly, is asked about as if neither were there, and holds nothing. The same
+// answers one label further down are honoured as before.
+#[test]
+fn a_stored_grant_or_standing_rule_on_a_public_suffix_is_never_honoured() {
+    let lab = Lab::new();
+    for resolution in [
+        ApprovalResolution::AllowedSession,
+        ApprovalResolution::AllowedPolicy,
+    ] {
+        lab.answer(
+            "network.connect",
+            stored_wildcard("github.io"),
+            lab.operation("exec"),
+            resolution,
+        )
+        .unwrap();
+    }
+    let process = lab.process(with_network());
+    let asked = process
+        .authorize_exec(
+            &lab.context(lab.operation("exec")),
+            &network(&["example.github.io:443"]),
+        )
+        .unwrap_err();
+    assert!(
+        matches!(&asked, CapabilityError::ApprovalRequired { .. }),
+        "{asked:?}"
+    );
+    assert!(lab.process_grants().is_empty());
+
+    lab.answer(
+        "network.connect",
+        network_scope(&["*.example.github.io:443"]),
+        lab.operation("exec"),
+        ApprovalResolution::AllowedSession,
+    )
+    .unwrap();
+    process
+        .authorize_exec(
+            &lab.context(lab.operation("exec")),
+            &network(&["api.example.github.io:443"]),
+        )
+        .unwrap();
+    assert_eq!(lab.process_grants().len(), 1);
+}
+
+// A request whose scope names a wildcard on a public suffix, which only a scope
+// built or stored can, is refused by the broker before policy: no rule mints
+// it, no person is asked it, and a grant on the very same scope does not answer
+// it. Its preview says so.
+#[test]
+fn a_request_naming_a_public_suffix_wildcard_is_refused_before_policy_is_asked() {
+    let lab = Lab::new();
+    let broker = lab.broker(with_network());
+    let mut request = lab.world.request("network.connect");
+    request.resource_scope = stored_wildcard("github.io");
+    request.process = Some(lab.world.ids.next_id());
+    request.operation = Some(lab.operation("exec"));
+    assert_eq!(broker.preview(&request), Some(false));
+    assert_eq!(
+        broker.authorize(&request),
+        AuthorizationDecision::Denied {
+            reason: DenialReason::NoMatchingGrant
+        }
+    );
+    lab.answer(
+        "network.connect",
+        stored_wildcard("github.io"),
+        lab.operation("exec"),
+        ApprovalResolution::AllowedSession,
+    )
+    .unwrap();
+    assert_eq!(
+        broker.authorize(&request),
+        AuthorizationDecision::Denied {
+            reason: DenialReason::NoMatchingGrant
+        }
+    );
+    assert!(lab.process_grants().is_empty());
+    assert!(
+        !lab.events().iter().any(
+            |e| matches!(&e.payload, DomainEvent::ApprovalRequested(asked)
+                if asked.resource_scope == stored_wildcard("github.io")
+                    && asked.operation_id == request.operation.map(|o| o.operation_id))
+        ),
+        "the broker asked no person"
+    );
+
+    // Where a rule would mint for anything asked, an allow over every
+    // resource of a capability, a scope naming a public suffix's wildcard
+    // is refused all the same, and its preview says so: the rule would
+    // otherwise mint a grant on it.
+    lab.world.rule(
+        "filesystem.read",
+        PolicyLayer::User,
+        PolicyEffect::Allow,
+        true,
+    );
+    let mut read = lab.world.request("filesystem.read");
+    read.resource_scope = stored_wildcard("co.uk");
+    assert_eq!(broker.preview(&read), Some(false));
+    assert_eq!(
+        broker.authorize(&read),
+        AuthorizationDecision::Denied {
+            reason: DenialReason::NoMatchingGrant
+        }
+    );
+    read.resource_scope = lab.world.request("filesystem.read").resource_scope;
+    assert_eq!(
+        broker.preview(&read),
+        Some(true),
+        "a scope that can be read is answered"
+    );
+}

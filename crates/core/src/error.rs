@@ -64,6 +64,22 @@ pub enum DomainError {
         /// The unrecognised value.
         value: String,
     },
+
+    /// A wildcard destination on a public suffix, `*.github.io:443`, which
+    /// would reach every site anyone may register beneath it.
+    ///
+    /// The one refusal of a destination that names what was written: the
+    /// suffix, a [`crate::egress::HostName`] already read, so nothing but
+    /// lowercase letters, digits, hyphens and dots, which a person reading
+    /// it needs and nothing can hide in.
+    #[error(
+        "*.{suffix} would reach any site anyone can register beneath {suffix}, which is a \
+         public suffix; name the host, or a wildcard on a domain beneath it"
+    )]
+    WildcardOnPublicSuffix {
+        /// The public suffix the wildcard was on, `github.io`.
+        suffix: String,
+    },
 }
 
 /// Why a canonical identifier string could not be parsed.

@@ -7,7 +7,7 @@
 default: check
 
 # Everything CI runs, in the order CI runs it.
-check: fmt-check lint deps conformance test schema-check doc
+check: fmt-check lint deps public-suffix-check conformance test schema-check doc
 
 # Build every crate.
 build:
@@ -54,6 +54,17 @@ deps:
 # Check the code against the canonical specification.
 conformance:
     python3 scripts/check_specification_conformance.py
+
+# Fail if the vendored public suffix list is not what its record says
+# (`crates/core/src/public_suffix/`). Offline.
+public-suffix-check:
+    python3 scripts/refresh_public_suffix_list.py --self-test
+    python3 scripts/refresh_public_suffix_list.py --check
+
+# Fetch the public suffix list again and rewrite the vendored file and its
+# record, by hand: nothing fetches it at run time. Review the diff.
+public-suffix-list:
+    python3 scripts/refresh_public_suffix_list.py
 
 # Regenerate the protocol schemas.
 schema:

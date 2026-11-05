@@ -2,9 +2,9 @@
 //! records of it.
 //!
 //! A [`NetworkDestination`] is one typed matcher, never a free pattern: a host
-//! name exactly, every name below a domain, or a range of literal addresses,
-//! each with a port. One type serves the three places a destination is written:
-//! a `Network` resource scope, a sandbox spec's `GATEWAY` policy, and a
+//! name exactly, every name below a domain, or a range of literal addresses, each
+//! with a port. One type serves the three places a destination is written: a
+//! `Network` resource scope, a sandbox spec's `GATEWAY` policy, and a
 //! `process:<name>` credential binding's `destinations`, so a destination a
 //! person approved, a spec recorded and a binding declared are compared as the
 //! same value.
@@ -12,6 +12,22 @@
 //! Nothing here connects, resolves or checks an address class. The gateway
 //! that does is `oath-execution`'s; this module is the record and the pure rule
 //! of which destination covers which.
+//!
+//! # A wildcard on a public suffix
+//!
+//! `*.github.io:443` would reach every site anyone may register beneath
+//! `github.io`, so a wildcard whose domain is itself a public suffix, by the
+//! vendored list ([`crate::public_suffix`]), is refused wherever a
+//! destination is parsed from what a person, a configuration or a manifest
+//! wrote: [`NetworkDestination::from_str`] refuses it, naming the suffix. A name
+//! beneath one, `example.github.io:443`, and a wildcard one label further down,
+//! `*.example.co.uk:443`, are not refused.
+//!
+//! One stored still decodes, so a grant, a rule, a spec or an event naming it
+//! reads back as it was recorded; but it covers nothing and nothing covers it
+//! ([`NetworkDestination::covers`]), so no grant, rule, gateway or binding
+//! honours it, and a scope naming one is judged unreadable as a whole
+//! ([`crate::capability::ResourceScope::contains`]).
 
 use std::fmt;
 use std::net::IpAddr;
@@ -92,6 +108,13 @@ impl HostName {
     #[must_use]
     pub fn as_str(&self) -> &str {
         &self.0
+    }
+
+    /// Whether the name is a public suffix by the vendored list,
+    /// [`crate::public_suffix::is_public_suffix`]: `co.uk`, `github.io`.
+    #[must_use]
+    pub fn is_public_suffix(&self) -> bool {
+        crate::public_suffix::is_public_suffix(&self.0)
     }
 
     /// Whether `self` is `domain` itself or a name below it.
@@ -291,6 +314,11 @@ impl schemars::JsonSchema for AddressRange {
 /// `[2001:db8::/32]:443`, and a single address without its prefix,
 /// `203.0.113.7:443`. Stored and recorded as its typed form, tagged by
 /// `kind`.
+///
+/// The text form refuses a wildcard on a public suffix; the typed form
+/// still decodes one, since a record or an event written may hold it and must
+/// read back as it was written. What reads one honours nothing by it:
+/// [`NetworkDestination::covers`] says it covers nothing.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE", tag = "kind", deny_unknown_fields)]
@@ -368,6 +396,18 @@ impl NetworkDestination {
         }
     }
 
+    /// The public suffix this destination is a wildcard on, if it is one:
+    /// `github.io` for `*.github.io:443`, never for `example.github.io:443`
+    /// or `*.example.co.uk:443`. Refused wherever a destination is parsed; one
+    /// stored before covers nothing.
+    #[must_use]
+    pub fn public_suffix_wildcard(&self) -> Option<&HostName> {
+        match self {
+            Self::HostSuffix { suffix, .. } if suffix.is_public_suffix() => Some(suffix),
+            _ => None,
+        }
+    }
+
     /// Whether a grant or binding naming `self` covers a request for
     /// `requested` (typed matchers).
     ///
@@ -376,9 +416,16 @@ impl NetworkDestination {
     /// range covers each range within it. A name never covers an address nor
     /// an address a name, whatever the name resolves to: resolution is the
     /// gateway's, at connection, and a grant is not widened by it.
+    ///
+    /// A wildcard on a public suffix covers nothing and is covered by
+    /// nothing: one a grant, a spec or a binding stored before it was refused
+    /// is never honoured, and one asked for is never answered.
     #[must_use]
     pub fn covers(&self, requested: &Self) -> bool {
         if self.port() != requested.port() {
+            return false;
+        }
+        if self.public_suffix_wildcard().is_some() || requested.public_suffix_wildcard().is_some() {
             return false;
         }
         match (self, requested) {
@@ -423,6 +470,9 @@ impl FromStr for NetworkDestination {
 
     /// The text form a person writes, lowercased first. An IPv6 address or
     /// range is bracketed, as in a URL.
+    ///
+    /// A wildcard on a public suffix is refused, naming the suffix and why,
+    /// as [`DomainError::WildcardOnPublicSuffix`].
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         let malformed = DomainError::Malformed {
             field: "network_destination",
@@ -469,10 +519,13 @@ impl FromStr for NetworkDestination {
             return Ok(Self::AddressRange { range, port });
         }
         if let Some(suffix) = target.strip_prefix("*.") {
-            return Ok(Self::HostSuffix {
-                suffix: HostName::new(suffix)?,
-                port,
-            });
+            let suffix = HostName::new(suffix)?;
+            if suffix.is_public_suffix() {
+                return Err(DomainError::WildcardOnPublicSuffix {
+                    suffix: suffix.to_string(),
+                });
+            }
+            return Ok(Self::HostSuffix { suffix, port });
         }
         Ok(Self::Host {
             host: HostName::new(&target)?,
@@ -623,6 +676,81 @@ mod tests {
         assert!(!range.covers(&dest("203.0.114.1:443")));
         assert!(!dest("[2001:db8::/32]:443").covers(&dest("203.0.113.7:443")));
         assert!(dest("[2001:db8::/32]:443").covers(&dest("[2001:db8::1]:443")));
+    }
+
+    // A wildcard on a public suffix, of the list's ICANN section or of its
+    // private one, is refused, the refusal naming the suffix and why; so is one
+    // on a name the list's wildcard rule makes a suffix, in any case and in
+    // either form of an internationalized name. A host beneath one, a wildcard
+    // one label further down, a wildcard an exception rule frees, and a public
+    // suffix named exactly, are not.
+    #[test]
+    fn a_wildcard_on_a_public_suffix_is_refused_naming_the_suffix() {
+        for (text, suffix) in [
+            ("*.co.uk:443", "co.uk"),
+            ("*.github.io:443", "github.io"),
+            ("*.s3.amazonaws.com:443", "s3.amazonaws.com"),
+            ("*.GitHub.IO:443", "github.io"),
+            ("*.anything.ck:443", "anything.ck"),
+            ("*.xn--55qx5d.cn:443", "xn--55qx5d.cn"),
+        ] {
+            let refused = text.parse::<NetworkDestination>().unwrap_err();
+            assert_eq!(
+                refused,
+                DomainError::WildcardOnPublicSuffix {
+                    suffix: suffix.into()
+                },
+                "{text}"
+            );
+            let said = refused.to_string();
+            assert!(
+                said.starts_with(&format!(
+                    "*.{suffix} would reach any site anyone can register beneath {suffix}, \
+                     which is a public suffix"
+                )),
+                "{said}"
+            );
+        }
+        for text in [
+            "*.example.co.uk:443",
+            "example.github.io:443",
+            "*.example.github.io:443",
+            "bucket.s3.amazonaws.com:443",
+            "*.www.ck:443",
+            "co.uk:443",
+            "github.io:443",
+        ] {
+            assert!(text.parse::<NetworkDestination>().is_ok(), "{text}");
+        }
+    }
+
+    // A wildcard on a public suffix stored still decodes to the bytes it was
+    // stored as, and is never honoured: it covers nothing, itself included, and
+    // nothing covers it, not even a wider wildcard the list does not make a
+    // suffix.
+    #[test]
+    fn a_stored_wildcard_on_a_public_suffix_decodes_and_covers_nothing() {
+        let json = r#"{"kind":"HOST_SUFFIX","suffix":"github.io","port":443}"#;
+        let stored: NetworkDestination = serde_json::from_str(json).unwrap();
+        assert_eq!(serde_json::to_string(&stored).unwrap(), json);
+        assert_eq!(
+            stored.public_suffix_wildcard().map(HostName::as_str),
+            Some("github.io")
+        );
+        assert!(!stored.covers(&dest("example.github.io:443")));
+        assert!(!stored.covers(&dest("*.example.github.io:443")));
+        assert!(!stored.covers(&stored));
+
+        let bucket: NetworkDestination = serde_json::from_str(
+            r#"{"kind":"HOST_SUFFIX","suffix":"s3.amazonaws.com","port":443}"#,
+        )
+        .unwrap();
+        let wider = dest("*.amazonaws.com:443");
+        assert_eq!(wider.public_suffix_wildcard(), None);
+        assert!(!wider.covers(&bucket));
+        assert!(wider.covers(&dest("bucket.s3.amazonaws.com:443")));
+        assert_eq!(dest("*.example.co.uk:443").public_suffix_wildcard(), None);
+        assert_eq!(dest("example.github.io:443").public_suffix_wildcard(), None);
     }
 
     #[test]

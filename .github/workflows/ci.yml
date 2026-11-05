@@ -117,6 +117,14 @@ jobs:
           python3 scripts/check_dependency_direction.py --self-test
           python3 scripts/check_dependency_direction.py
 
+      # The vendored public suffix list against its record: its SHA-256, and
+      # the version and commit its own header names. Offline; it is
+      # refreshed by hand, with `just public-suffix-list`.
+      - name: Vendored public suffix list
+        run: |
+          python3 scripts/refresh_public_suffix_list.py --self-test
+          python3 scripts/refresh_public_suffix_list.py --check
+
       # The design suite in docs/ is kept out of the repository, so the check
       # runs wherever it is present and is skipped here when it is not.
       - name: Specification conformance

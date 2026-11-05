@@ -40,4 +40,24 @@ pub enum Refusal {
     /// A telemetry exporter's destination in `plugins.toml` is wrong.
     #[error("{0}")]
     Destination(String),
+    /// A destination declared as a wildcard on a public suffix, by a
+    /// server's configuration, a skill's manifest or a binding for
+    /// processes, as [`oath_core::DomainError::WildcardOnPublicSuffix`] says
+    /// it. The one refusal that names what was written: the suffix, which
+    /// parsed as a host name before it was judged, so nothing but lowercase
+    /// letters, digits, hyphens and dots, and which tells its person what to
+    /// change.
+    #[error("{}", wildcard_refused(.suffix))]
+    PublicSuffix {
+        /// The public suffix, `github.io`.
+        suffix: String,
+    },
+}
+
+/// What [`Refusal::PublicSuffix`] says: what the domain's own refusal says.
+fn wildcard_refused(suffix: &str) -> String {
+    oath_core::DomainError::WildcardOnPublicSuffix {
+        suffix: suffix.to_owned(),
+    }
+    .to_string()
 }

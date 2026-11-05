@@ -1,0 +1,19 @@
+# The public suffix list vendored beside this file, `public_suffix_list.dat`,
+# as fetched, both its ICANN and its private sections, unchanged.
+#
+# Rewritten, with the file, by `just public-suffix-list`, which runs
+# `python3 scripts/refresh_public_suffix_list.py`: by hand, never at run
+# time. `python3 scripts/refresh_public_suffix_list.py --check` checks this
+# record against the file: its SHA-256, and its version and commit as the
+# file's own header names them.
+#
+# The list is under the Mozilla Public License, v. 2.0, a file-level
+# licence the file keeps in its header, and this project's code is not; the
+# licence's text is at `licence_text`.
+source = "https://publicsuffix.org/list/public_suffix_list.dat"
+fetched = "2026-11-03"
+version = "2026-10-31_14-17-28_UTC"
+commit = "73f8cc701c084fe07d888ec552b2f0b53281a674"
+sha256 = "617d1b276660e5a01209d7b58159450e400cf636634a7a9c2cfd50a1c6675d01"
+licence = "MPL-2.0"
+licence_text = "https://mozilla.org/MPL/2.0/"

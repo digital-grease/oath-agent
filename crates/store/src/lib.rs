@@ -41,7 +41,10 @@
 //! artifact's blob is durable, its directory and a new shard's parent synced,
 //! before the record naming it, and a full disk at its write leaves nothing
 //! half-written; and doctor's `data_directory_exposed`, `disk_space_low` and
-//! `filesystem_unsafe`, the last a defect.
+//! `filesystem_unsafe`, the last a defect. Its sixth added doctor's
+//! `grant_public_suffix`, information: an active grant or a standing rule not
+//! withdrawn whose scope names a wildcard on a public suffix, which the broker
+//! no longer honours.
 //!
 //! # The shape of the thing
 //!

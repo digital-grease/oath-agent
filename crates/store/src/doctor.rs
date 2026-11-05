@@ -4,7 +4,8 @@
 //! lock, so nothing they see is in flight: the database's own integrity,
 //! the ledger's positions, the artifacts' content, the publish journals, and
 //! every turn, model call, process and kernel a host left running; memory's
-//! evidence and its derived indexes; and every agent's lineage. Each is a
+//! evidence and its derived indexes; every agent's lineage; and every
+//! grant and standing rule on a wildcard on a public suffix. Each is a
 //! [`Finding`] with its kind, its subject, what is wrong, and what
 //! `--repair` would do about it, if anything.
 //!
@@ -167,6 +168,10 @@ pub enum FindingKind {
     /// unsafe for its write-ahead log, which the store refuses to open on,
     /// or on FUSE, where it opens and warns.
     FilesystemUnsafe,
+    /// An active grant, or a standing rule not withdrawn, whose scope names
+    /// a wildcard on a public suffix, `*.github.io:443`, stored refused one,
+    /// which the broker no longer honours.
+    GrantPublicSuffix,
 }
 
 impl FindingKind {
@@ -213,6 +218,7 @@ impl FindingKind {
             Self::DataDirectoryExposed => "data_directory_exposed",
             Self::DiskSpaceLow => "disk_space_low",
             Self::FilesystemUnsafe => "filesystem_unsafe",
+            Self::GrantPublicSuffix => "grant_public_suffix",
         }
     }
 
@@ -238,7 +244,10 @@ impl FindingKind {
     /// filesystem it refuses, or on FUSE, is a defect: calls the second a
     /// warning, and of the two weights a warning that a store's log may be
     /// unsafe is read as the one that fails the check, since a FUSE filesystem
-    /// may as well be a network's, and doctor cannot tell which (settles it).
+    /// may as well be a network's, and doctor cannot tell which (settles it). A
+    /// grant or a standing rule on a public suffix's wildcard is information:
+    /// the broker already honours neither, and only the person can say which
+    /// host beneath the suffix they meant.
     #[must_use]
     pub const fn weight(self, strict: bool) -> Weight {
         match self {
@@ -258,7 +267,8 @@ impl FindingKind {
             | Self::ArtifactUnreferenced
             | Self::SocketRestrictionUnavailable
             | Self::DataDirectoryExposed
-            | Self::DiskSpaceLow => Weight::Information,
+            | Self::DiskSpaceLow
+            | Self::GrantPublicSuffix => Weight::Information,
             _ => Weight::Defect,
         }
     }
@@ -398,7 +408,8 @@ pub enum ArtifactDepth {
 /// Run every store check, in the order a reader takes them: the
 /// filesystem holding the store and its free space, the database, the ledger,
 /// the artifacts and their temporaries, the journals, what a host left running,
-/// memory, and agents.
+/// memory, agents, and the grants and standing rules on a public suffix's
+/// wildcard.
 ///
 /// # Errors
 ///
@@ -427,6 +438,7 @@ pub fn examine(
     evidence(&reader, findings)?;
     index(&reader, findings)?;
     lineage(&reader, findings)?;
+    public_suffix_scopes(&reader, findings)?;
     Ok(())
 }
 
@@ -1241,6 +1253,57 @@ fn lineage(reader: &Connection, findings: &mut Findings) -> StoreResult<()> {
                 FindingKind::LineageBroken,
                 format!("agent {id}"),
                 wrong,
+                None,
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Every active grant and every standing rule not withdrawn whose scope
+/// names a wildcard on a public suffix, as `grant_public_suffix`,
+/// information. Each was stored refused one; the broker judges its scope
+/// unreadable, so the grant answers nothing and an allow on it applies to
+/// nothing. Nothing is changed: only the person can say which host beneath the
+/// suffix they meant, by answering again.
+fn public_suffix_scopes(reader: &Connection, findings: &mut Findings) -> StoreResult<()> {
+    let never = "which the broker no longer honours: anyone may register a site beneath it";
+    for grant in crate::repository::grant::list_active(reader)? {
+        if let Some(suffix) = grant.resource_scope.public_suffix_wildcard() {
+            findings.push(Finding::new(
+                FindingKind::GrantPublicSuffix,
+                format!("grant {} {}", grant.id, grant.capability),
+                format!(
+                    "it names *.{suffix}, a wildcard on a public suffix, {never}; it answers \
+                     nothing, and a host beneath the suffix is asked for again"
+                ),
+                None,
+            ));
+        }
+    }
+    let connect: oath_core::capability::Capability = "network.connect"
+        .parse()
+        .map_err(|e| StoreError::corrupt("policy_rules", "subject", e))?;
+    for rule in crate::repository::policy::list_for_capability(reader, &connect)? {
+        let oath_core::capability::PolicyMatcher::Capability {
+            resource: oath_core::capability::ResourceMatch::Scope { resource_scope },
+            ..
+        } = &rule.matcher
+        else {
+            continue;
+        };
+        if rule.revoked_at.is_some() {
+            continue;
+        }
+        if let Some(suffix) = resource_scope.public_suffix_wildcard() {
+            findings.push(Finding::new(
+                FindingKind::GrantPublicSuffix,
+                format!("policy rule {} {}", rule.id, connect),
+                format!(
+                    "it names *.{suffix}, a wildcard on a public suffix, {never}; an allow on it \
+                     applies to nothing, and a restriction on it to every request for \
+                     {connect}"
+                ),
                 None,
             ));
         }

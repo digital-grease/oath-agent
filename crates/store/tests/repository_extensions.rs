@@ -1717,7 +1717,7 @@ fn a_binding_for_processes_round_trips_and_one_that_does_not_hold_together_is_re
         status: CredentialStatus::Active,
         destinations: vec![
             "api.github.com:443".parse().unwrap(),
-            "*.githubusercontent.com:443".parse().unwrap(),
+            "*.github.com:443".parse().unwrap(),
         ],
         reveal: false,
         injection: Some(CredentialInjection::Bearer),

@@ -26,6 +26,14 @@
 //!
 //! Silence is never permission. No rule and no grant is a denial.
 //!
+//! A request whose scope names a wildcard on a public suffix,
+//! `*.github.io:443`, is refused `NO_MATCHING_GRANT` after step 1, before
+//! any rule is looked at, so no rule mints it and no person is asked it. None
+//! is parsed; a grant or a person's standing rule stored before on one is
+//! judged unreadable rather than as a match
+//! ([`oath_core::capability::ResourceScope::contains`],
+//! [`oath_core::capability::PolicyRule::applies_to`]).
+//!
 //! Two questions no standing answer waives (step 3): a `secrets.reveal`, and,
 //! a tainted task's open-world send ([`crate::taint`]), whose every verdict but
 //! a `DENY` becomes the built-in taint rule's question, answered only by a
@@ -286,6 +294,15 @@ impl PolicyBroker {
     }
 
     fn decide(&self, request: &CapabilityRequest) -> Result<AuthorizationDecision, StoreError> {
+        // A request naming a wildcard on a public suffix asks for what no
+        // grant may cover, and is refused before any rule could mint it or
+        // a person be asked it: none is parsed, so only a scope built or stored
+        // before reaches here.
+        if unjudged(request) {
+            return Ok(AuthorizationDecision::Denied {
+                reason: DenialReason::NoMatchingGrant,
+            });
+        }
         let evaluation = self.policy_for(request)?;
         let reader = self.db.reader()?;
 
@@ -776,6 +793,13 @@ impl PolicyBroker {
     }
 }
 
+/// Whether `request`'s scope cannot be judged: one naming a wildcard on a
+/// public suffix
+/// ([`oath_core::capability::ResourceScope::public_suffix_wildcard`]).
+fn unjudged(request: &CapabilityRequest) -> bool {
+    request.resource_scope.public_suffix_wildcard().is_some()
+}
+
 /// `verdict` for a `secrets.reveal`: a question where an `ALLOW` would
 /// have minted, unless a rule denies it. The compiled-safety rule already asks
 /// every time and no approved `ALLOW` answers it; this keeps that true should one
@@ -1077,7 +1101,9 @@ impl PolicyBroker {
     /// that cannot be read holds nothing.
     fn standing(&self, request: &CapabilityRequest) -> Result<bool, StoreError> {
         // A delegated agent holds nothing past its ceiling or its reach,
-        // whatever it was minted.
+        // whatever it was minted. Nothing held answers a request on a public
+        // suffix's wildcard, since no scope covers one, and with no rule to
+        // mint, nothing here need refuse it first.
         if self.above_ceiling(request)? || self.beyond_reach(request)? {
             return Ok(false);
         }
@@ -1130,9 +1156,10 @@ impl PolicyBroker {
     /// would be spent, and an allow as it would mint, but nothing is spent,
     /// minted, asked or recorded.
     fn would_authorize(&self, request: &CapabilityRequest) -> Result<bool, StoreError> {
-        // As [`Self::decide`]: refused past a delegated agent's ceiling or
-        // reach before anything else is asked.
-        if self.above_ceiling(request)? || self.beyond_reach(request)? {
+        // As [`Self::decide`]: refused on a public suffix's wildcard, and
+        // past a delegated agent's ceiling or reach, before anything else is
+        // asked.
+        if unjudged(request) || self.above_ceiling(request)? || self.beyond_reach(request)? {
             return Ok(false);
         }
         let mut evaluation = self.policy_for(request)?;

@@ -311,7 +311,7 @@ fn read_manifest(
         return Err(Refusal::Manifest("an executable skill has an export"));
     }
     let declared = crate::declaration::read(raw.network.as_ref(), raw.env.as_ref())
-        .map_err(Refusal::Manifest)?;
+        .map_err(|why| why.into_refusal(Refusal::Manifest))?;
     let requirements = package.get("requirements.txt").ok_or(Refusal::Manifest(
         "an executable skill has a requirements.txt",
     ))?;

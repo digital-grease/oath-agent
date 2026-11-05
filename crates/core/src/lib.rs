@@ -62,7 +62,10 @@
 //! tools accepted and an account changed, in [`event`]; and the failpoint action `call`, a test's own
 //! function run at a point in its process, in [`mod@failpoint`]. Each later unit builds what reads them.
 //! Its fifth added the points between an artifact's rename and its record, and an injected full disk's
-//! error saying what the system would.
+//! error saying what the system would. Its sixth added [`public_suffix`]: the public suffix list, its
+//! ICANN and private sections vendored beside it and embedded at compile time, and a matcher of its
+//! rules, wildcards and exceptions, by which [`egress`] refuses a wildcard destination on a public
+//! suffix wherever one is parsed, naming it, and honours none stored before.
 
 #![forbid(unsafe_code)]
 
@@ -92,6 +95,7 @@ pub mod operation;
 pub mod plugin;
 pub mod principal;
 pub mod process;
+pub mod public_suffix;
 pub mod remote_agent;
 pub mod sandbox;
 pub mod secret;

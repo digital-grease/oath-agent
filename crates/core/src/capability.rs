@@ -419,6 +419,22 @@ impl ResourceScope {
         })
     }
 
+    /// The public suffix a destination of this scope is a wildcard on, if
+    /// one is: a `Network` scope naming `*.github.io:443`, which no
+    /// destination parsed can, and one stored before may. Such a scope is
+    /// judged unreadable as a whole: it covers nothing and nothing covers it, a
+    /// request naming one is refused before policy, and doctor names a grant or
+    /// a rule that holds one (`grant_public_suffix`).
+    #[must_use]
+    pub fn public_suffix_wildcard(&self) -> Option<&crate::egress::HostName> {
+        match self {
+            Self::Network { destinations } => destinations
+                .iter()
+                .find_map(crate::egress::NetworkDestination::public_suffix_wildcard),
+            _ => None,
+        }
+    }
+
     /// Whether a grant or rule scoped to `self` covers a request for
     /// `requested` (typed matchers).
     ///
@@ -473,7 +489,9 @@ impl ResourceScope {
             }
             // Every destination asked for is covered by one granted, on its
             // own port. A request naming none asks for nothing a grant could
-            // cover.
+            // cover. A scope naming a wildcard on a public suffix, stored
+            // refused one, is unreadable as a whole, so the other destinations
+            // it names are not honoured either.
             (
                 Self::Network {
                     destinations: granted,
@@ -483,6 +501,7 @@ impl ResourceScope {
                 },
             ) => {
                 !asked.is_empty()
+                    && self.public_suffix_wildcard().is_none()
                     && asked
                         .iter()
                         .all(|asked| granted.iter().any(|granted| granted.covers(asked)))
@@ -1501,6 +1520,27 @@ impl PolicyMatcher {
         }
     }
 
+    /// Whether this matcher speaks about `target`'s capability over a
+    /// resource that cannot be judged: a scope naming a wildcard on a public
+    /// suffix ([`ResourceScope::public_suffix_wildcard`]). What a rule does
+    /// then is [`PolicyRule::applies_to`]'s to say.
+    #[must_use]
+    pub fn unjudged(&self, target: &PolicyTarget<'_>) -> bool {
+        match (self, target) {
+            (
+                Self::Capability {
+                    capability,
+                    resource: ResourceMatch::Scope { resource_scope },
+                },
+                PolicyTarget::Capability {
+                    capability: requested,
+                    ..
+                },
+            ) => capability == *requested && resource_scope.public_suffix_wildcard().is_some(),
+            _ => false,
+        }
+    }
+
     /// The capability this matcher speaks about, if it is a capability matcher.
     #[must_use]
     pub const fn capability(&self) -> Option<&Capability> {
@@ -1604,6 +1644,11 @@ impl PolicyRule {
     /// restriction any caller could opt out of. That over-restricts a request
     /// that happens to be unrelated, which is the failure fail-closed asks for:
     /// a default that cannot evaluate policy denies.
+    ///
+    /// A resource the rule names that cannot be judged is read the same way:
+    /// a `Network` scope naming a wildcard on a public suffix, stored refused
+    /// one. An `ALLOW` on it applies to nothing; a `DENY` or `REQUIRE_APPROVAL`
+    /// applies to every request for its capability.
     #[must_use]
     pub fn applies_to(&self, request: &PolicySubject<'_>) -> bool {
         fn binds<T: PartialEq>(named: T, carried: Option<T>, restrictive: bool) -> bool {
@@ -1621,7 +1666,12 @@ impl PolicyRule {
                 binds(session_id, request.session_id, restrictive)
             }
         };
-        in_scope && self.matcher.matches(&request.target)
+        in_scope
+            && if self.matcher.unjudged(&request.target) {
+                restrictive
+            } else {
+                self.matcher.matches(&request.target)
+            }
     }
 }
 
@@ -2400,6 +2450,88 @@ mod tests {
         }
     }
 
+    // A person's standing rule on a wildcard on a public suffix, stored refused
+    // one, is judged unreadable rather than as a match. An allow on it applies
+    // to nothing, so it mints nothing, for a host beneath the suffix or
+    // anywhere else; a restriction on it applies to every request for its
+    // capability, since a restriction that lapsed when its scope could not be
+    // read would widen what is allowed. A rule on a wildcard one label further
+    // down applies as before.
+    #[test]
+    fn a_rule_on_a_public_suffix_is_judged_unreadable_and_never_allows() {
+        let stored: ResourceScope = serde_json::from_value(serde_json::json!({
+            "kind": "NETWORK",
+            "destinations": [
+                { "kind": "HOST_SUFFIX", "suffix": "github.io", "port": 443 },
+                { "kind": "HOST", "host": "crates.io", "port": 443 },
+            ],
+        }))
+        .unwrap();
+        assert_eq!(
+            stored
+                .public_suffix_wildcard()
+                .map(crate::egress::HostName::as_str),
+            Some("github.io")
+        );
+        let mut asking = Asking::new();
+        for asked in ["example.github.io:443", "crates.io:443"] {
+            asking.resource_scope = ResourceScope::Network {
+                destinations: vec![asked.parse().unwrap()],
+            };
+            let on = |effect| {
+                rule(
+                    PolicyScope::Global,
+                    effect,
+                    ResourceMatch::Scope {
+                        resource_scope: stored.clone(),
+                    },
+                )
+            };
+            assert!(
+                !on(PolicyEffect::Allow).applies_to(&asking.subject()),
+                "{asked}"
+            );
+            assert!(
+                on(PolicyEffect::Deny).applies_to(&asking.subject()),
+                "{asked}"
+            );
+            assert!(
+                on(PolicyEffect::RequireApproval).applies_to(&asking.subject()),
+                "{asked}"
+            );
+        }
+        let narrower = rule(
+            PolicyScope::Global,
+            PolicyEffect::Allow,
+            ResourceMatch::Scope {
+                resource_scope: ResourceScope::Network {
+                    destinations: vec!["*.example.github.io:443".parse().unwrap()],
+                },
+            },
+        );
+        asking.resource_scope = ResourceScope::Network {
+            destinations: vec!["api.example.github.io:443".parse().unwrap()],
+        };
+        assert!(narrower.applies_to(&asking.subject()));
+        // A rule about another capability is silent, unreadable or not.
+        let listen: Capability = "network.listen".parse().unwrap();
+        let other = PolicySubject {
+            target: PolicyTarget::Capability {
+                capability: &listen,
+                resource_scope: &asking.resource_scope,
+            },
+            ..asking.subject()
+        };
+        let deny = rule(
+            PolicyScope::Global,
+            PolicyEffect::Deny,
+            ResourceMatch::Scope {
+                resource_scope: stored,
+            },
+        );
+        assert!(!deny.applies_to(&other));
+    }
+
     #[test]
     fn a_matcher_scoped_to_nothing_matches_nothing() {
         let asking = Asking::new();
@@ -2655,6 +2787,42 @@ mod tests {
         };
         assert!(!granted.contains(&workspace));
         assert!(!workspace.contains(&granted));
+    }
+
+    // A grant's scope naming a wildcard on a public suffix, stored refused one,
+    // is judged unreadable as a whole: it covers nothing, not a host beneath
+    // the suffix nor another destination it names, and a request naming one is
+    // covered by nothing.
+    #[test]
+    fn a_network_scope_naming_a_public_suffix_wildcard_covers_nothing() {
+        let stored: ResourceScope = serde_json::from_value(serde_json::json!({
+            "kind": "NETWORK",
+            "destinations": [
+                { "kind": "HOST_SUFFIX", "suffix": "github.io", "port": 443 },
+                { "kind": "HOST", "host": "crates.io", "port": 443 },
+            ],
+        }))
+        .unwrap();
+        let at = |texts: &[&str]| ResourceScope::Network {
+            destinations: texts.iter().map(|t| t.parse().unwrap()).collect(),
+        };
+        assert!(!stored.contains(&at(&["example.github.io:443"])));
+        assert!(!stored.contains(&at(&["crates.io:443"])));
+        assert!(!stored.contains(&stored));
+        let wide = at(&["*.amazonaws.com:443"]);
+        assert_eq!(wide.public_suffix_wildcard(), None);
+        let asked: ResourceScope = serde_json::from_value(serde_json::json!({
+            "kind": "NETWORK",
+            "destinations": [{ "kind": "HOST_SUFFIX", "suffix": "s3.amazonaws.com", "port": 443 }],
+        }))
+        .unwrap();
+        assert!(!wide.contains(&asked));
+        assert!(
+            ResourceMatch::Any.covers(&asked),
+            "Any is the broker's to refuse first"
+        );
+        assert!(at(&["crates.io:443"]).contains(&at(&["crates.io:443"])));
+        assert_eq!(ResourceScope::Nothing.public_suffix_wildcard(), None);
     }
 
     // A credential scope names one binding, and covers that binding alone; it
