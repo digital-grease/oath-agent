@@ -40,8 +40,25 @@
 //! thread group moves with it, since a pid written to `cgroup.procs` moves
 //! the process), so that the subtree may enable the memory, pids and cpu
 //! controllers for its children, which a cgroup holding processes of its own
-//! may not. Each sandbox is then a child, `sandbox-<sandbox id>`, and each
-//! preflight trial one of its own.
+//! may not. Every sandbox is then a child of one more child, [`SANDBOXES`],
+//! `sandboxes/sandbox-<sandbox id>`, and each preflight trial one of its own
+//! beside them.
+//!
+//! # Sandboxes together
+//!
+//! Each sandbox's cgroup bounds that sandbox, and [`SANDBOXES`] bounds them
+//! all at once: `memory.max` three quarters of the machine's memory
+//! ([`super::sandboxes_memory_max_bytes`]) and `pids.max`
+//! [`SANDBOXES_TASKS_MAX`], written before any sandbox is made in it, so
+//! several sandboxes, each within its own bound, cannot together take the
+//! machine from the host. A sandbox the kernel ends at the shared bound is
+//! ended whole, its own cgroup being the one `memory.oom.group` names, and
+//! recorded `MEMORY` as at its own. The host's leaf asks the kernel to keep
+//! [`HOST_MEMORY_MIN`] of its memory under pressure (`memory.min`), where the
+//! subtree's delegation allows the write; its protection reaches no further
+//! than the subtree's own, which the host's manager sets. A subtree whose
+//! shared child cannot be made or bounded is refused, as one missing a
+//! controller is: the host launches nothing.
 //!
 //! # A sandbox's cgroup
 //!
@@ -76,6 +93,25 @@ pub const SLICE: &str = "app-oath.slice";
 /// The leaf the host process moves itself into, inside its subtree.
 pub const HOST_LEAF: &str = "host";
 
+/// The child of the host's subtree every sandbox's cgroup is made in, and
+/// whose bounds hold them all at once.
+pub const SANDBOXES: &str = "sandboxes";
+
+/// The most tasks every sandbox together may hold, [`SANDBOXES`]'s
+/// `pids.max`.
+///
+/// **Provisional**: room for several sandboxes at their own bound of 512 at
+/// once, and well under a user's default limit on processes, so the person's
+/// own programs and the host can still start theirs beside every sandbox.
+pub const SANDBOXES_TASKS_MAX: u64 = 4096;
+
+/// The memory the host's leaf asks the kernel to keep for it under
+/// pressure, its `memory.min`, where the subtree's delegation allows it.
+///
+/// **Provisional**: the host's working set with its caches, so the process
+/// holding the ledger is the last the kernel takes pages from.
+pub const HOST_MEMORY_MIN: u64 = 256 << 20;
+
 /// The controllers a sandbox's cgroup needs: its memory bound, its task
 /// bound, and its CPU weight.
 pub const CONTROLLERS: [&str; 3] = ["memory", "pids", "cpu"];
@@ -109,6 +145,7 @@ pub enum Delegation {
 pub struct HostSubtree {
     dir: PathBuf,
     delegation: Delegation,
+    host_memory_min: Option<u64>,
 }
 
 /// The subtree of this host process, or why it has none, found once.
@@ -132,7 +169,11 @@ impl HostSubtree {
 
     /// Take `dir`, a cgroup delegated to this host and holding `pid` alone,
     /// as the subtree: check its controllers and `cgroup.kill`, move `pid`
-    /// into [`HOST_LEAF`], and enable [`CONTROLLERS`] for its children.
+    /// into [`HOST_LEAF`], enable [`CONTROLLERS`] for its children, ask
+    /// [`HOST_MEMORY_MIN`] for the leaf where the delegation allows it, and
+    /// make [`SANDBOXES`] with its shared bounds, `memory.max` of
+    /// `sandboxes_memory_max` and `pids.max` of [`SANDBOXES_TASKS_MAX`], and
+    /// the same controllers enabled for the sandboxes in it.
     ///
     /// Fails closed: anything missing is an error, and nothing is enabled
     /// that was not checked. Public so a test can point it at a cgroup it
@@ -142,6 +183,22 @@ impl HostSubtree {
     ///
     /// Returns why `dir` cannot be the subtree.
     pub fn adopt(dir: &Path, pid: u32, delegation: Delegation) -> Result<Self, String> {
+        Self::adopt_bounded(dir, pid, delegation, super::sandboxes_memory_max_bytes())
+    }
+
+    /// [`Self::adopt`], with every sandbox together bounded to
+    /// `sandboxes_memory_max` bytes: a test's stand-in for a cgroup names a
+    /// bound of its own, and the host's is three quarters of the machine.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::adopt`].
+    pub fn adopt_bounded(
+        dir: &Path,
+        pid: u32,
+        delegation: Delegation,
+        sandboxes_memory_max: u64,
+    ) -> Result<Self, String> {
         let controllers = read(&dir.join("cgroup.controllers"))
             .map_err(|e| format!("{}: its controllers cannot be read: {e}", dir.display()))?;
         let available: Vec<&str> = controllers.split_whitespace().collect();
@@ -197,10 +254,36 @@ impl HostSubtree {
                 dir.display()
             ));
         }
+        // The host's own memory kept under pressure, where the delegation
+        // lets the leaf ask for it; a subtree that cannot is used as it is.
+        let host_memory_min = match write(&leaf.join("memory.min"), &HOST_MEMORY_MIN.to_string()) {
+            Ok(()) => Some(HOST_MEMORY_MIN),
+            Err(error) => {
+                tracing::info!(%error, leaf = %leaf.display(),
+                    "the host's leaf could not ask the kernel to keep its memory under pressure");
+                None
+            }
+        };
+        sandboxes_bounded(dir, sandboxes_memory_max)?;
         Ok(Self {
             dir: dir.to_path_buf(),
             delegation,
+            host_memory_min,
         })
+    }
+
+    /// The child every sandbox's cgroup is made in, whose bounds hold them
+    /// all at once.
+    #[must_use]
+    pub fn sandboxes(&self) -> PathBuf {
+        self.dir.join(SANDBOXES)
+    }
+
+    /// The memory the host's leaf asked the kernel to keep for it under
+    /// pressure, `None` where its delegation did not allow the write.
+    #[must_use]
+    pub const fn host_memory_min(&self) -> Option<u64> {
+        self.host_memory_min
     }
 
     /// Where the subtree is, in the cgroup filesystem.
@@ -223,8 +306,50 @@ impl HostSubtree {
     /// Returns the failure to make it or to write a limit; a cgroup made and
     /// not fully limited is removed again.
     pub fn sandbox(&self, name: &str, limits: &ResourceLimits) -> std::io::Result<SandboxCgroup> {
-        SandboxCgroup::create(&self.dir, name, limits)
+        SandboxCgroup::create(&self.sandboxes(), name, limits)
     }
+}
+
+/// Make [`SANDBOXES`] in the subtree `dir`, or take the one a predecessor
+/// left, and write its shared bounds before any sandbox is made in it: its
+/// `memory.max`, `memory_max` bytes, and its `pids.max`,
+/// [`SANDBOXES_TASKS_MAX`], and [`CONTROLLERS`] enabled for its children.
+/// Fails closed: a bound that does not take refuses the subtree.
+fn sandboxes_bounded(dir: &Path, memory_max: u64) -> Result<(), String> {
+    let sandboxes = dir.join(SANDBOXES);
+    match std::fs::create_dir(&sandboxes) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(e) => return Err(format!("{}: {e}", sandboxes.display())),
+    }
+    let bound = |file: &str, value: String| {
+        write(&sandboxes.join(file), &value).map_err(|e| {
+            format!(
+                "{}/{file}: every sandbox together could not be bounded: {e}",
+                sandboxes.display()
+            )
+        })
+    };
+    bound("memory.max", memory_max.to_string())?;
+    bound("pids.max", SANDBOXES_TASKS_MAX.to_string())?;
+    let enable = CONTROLLERS
+        .iter()
+        .map(|c| format!("+{c}"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    bound("cgroup.subtree_control", enable)?;
+    let enabled = read(&sandboxes.join("cgroup.subtree_control")).map_err(|e| e.to_string())?;
+    let enabled: Vec<&str> = enabled
+        .split_whitespace()
+        .map(|c| c.trim_start_matches('+'))
+        .collect();
+    if let Some(missing) = CONTROLLERS.iter().find(|c| !enabled.contains(c)) {
+        return Err(format!(
+            "{}: the {missing} controller did not stay enabled",
+            sandboxes.display()
+        ));
+    }
+    Ok(())
 }
 
 /// Find or make this host's subtree (the module documentation's order).
@@ -907,6 +1032,70 @@ mod tests {
             "+memory +pids +cpu"
         );
         assert_eq!(subtree.delegation(), &Delegation::OwnCgroup);
+    }
+
+    // (provisional, the numbers): every sandbox's cgroup is made in one shared
+    // child, bounded before any is, three quarters of the machine and 4,096
+    // tasks, with the controllers enabled for the sandboxes in it; and the
+    // host's leaf asks for 256 MiB kept under pressure.
+    #[test]
+    fn every_sandbox_is_made_in_one_shared_child_bounded_before_any_and_the_host_kept() {
+        let dir = fake_cgroup("cpuset cpu io memory pids", true);
+        let subtree =
+            HostSubtree::adopt_bounded(dir.path(), 4242, Delegation::OwnCgroup, 96 << 20).unwrap();
+        let shared = dir.path().join(SANDBOXES);
+        assert_eq!(subtree.sandboxes(), shared);
+        let read = |file: &str| std::fs::read_to_string(shared.join(file)).unwrap();
+        assert_eq!(read("memory.max"), (96u64 << 20).to_string());
+        assert_eq!(read("pids.max"), "4096");
+        assert_eq!(read("cgroup.subtree_control"), "+memory +pids +cpu");
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("host/memory.min")).unwrap(),
+            (256u64 << 20).to_string()
+        );
+        assert_eq!(subtree.host_memory_min(), Some(256 << 20));
+        let made = subtree.sandbox("sandbox-x", &limits()).unwrap();
+        assert_eq!(made.path(), shared.join("sandbox-x"));
+        std::mem::forget(made);
+        assert_eq!(SANDBOXES_TASKS_MAX, 4096);
+        assert_eq!(HOST_MEMORY_MIN, 256 << 20);
+        let total = super::super::sandboxes_memory_max_bytes();
+        assert!(
+            total > super::super::memory_max_bytes(),
+            "above any one sandbox's"
+        );
+        assert_eq!(total % (1 << 20), 0);
+        // Three quarters of the machine, as `sysinfo` reads it.
+        let info = rustix::system::sysinfo();
+        #[allow(clippy::useless_conversion)]
+        let machine = u64::from(info.totalram).saturating_mul(u64::from(info.mem_unit.max(1)));
+        assert_eq!(total, machine / 4 * 3 / (1 << 20) * (1 << 20));
+    }
+
+    // A shared child whose bound does not take refuses the subtree, failing
+    // closed, so the host launches nothing; a leaf whose delegation does not
+    // allow `memory.min` is used as it is.
+    #[test]
+    fn a_shared_child_that_cannot_be_bounded_refuses_the_subtree() {
+        let dir = fake_cgroup("cpuset cpu io memory pids", true);
+        std::fs::create_dir_all(dir.path().join(SANDBOXES).join("memory.max")).unwrap();
+        let why = HostSubtree::adopt(dir.path(), 4242, Delegation::OwnCgroup).unwrap_err();
+        assert!(why.contains("every sandbox together"), "{why}");
+        // A shared child whose controllers do not stay enabled, here one
+        // whose control file discards what it is given.
+        let dir = fake_cgroup("cpuset cpu io memory pids", true);
+        std::fs::create_dir_all(dir.path().join(SANDBOXES)).unwrap();
+        std::os::unix::fs::symlink(
+            "/dev/null",
+            dir.path().join(SANDBOXES).join("cgroup.subtree_control"),
+        )
+        .unwrap();
+        let why = HostSubtree::adopt(dir.path(), 4242, Delegation::OwnCgroup).unwrap_err();
+        assert!(why.contains("did not stay enabled"), "{why}");
+        let dir = fake_cgroup("cpuset cpu io memory pids", true);
+        std::fs::create_dir_all(dir.path().join("host/memory.min")).unwrap();
+        let subtree = HostSubtree::adopt(dir.path(), 4242, Delegation::OwnCgroup).unwrap();
+        assert_eq!(subtree.host_memory_min(), None);
     }
 
     #[test]

@@ -26,7 +26,11 @@
 //! - a kernel without Landlock's restriction on connecting to a named
 //!   socket, which is information: a socket a program outside a sandbox
 //!   makes in its folder after its launch is reachable from it, the
-//!   residual.
+//!   residual;
+//! - each root of the host's data, state and runtime directories open to
+//!   another user, a link or another user's, which is information: a
+//!   host's start tightens one open to others and refuses the rest, and
+//!   doctor changes none.
 //!
 //! Nothing here writes, and no event is recorded.
 
@@ -62,10 +66,38 @@ pub fn examine(
     kernel_environments(db, artifacts, state_dir, findings)?;
     unreferenced_artifacts(db, now, findings)?;
     socket_restriction(oath_execution::sandbox::landlock::probe(), findings);
+    host_roots(state_dir, findings);
     if let Ok(state) = oath_execution::account::StateDirectory::host() {
         mcp_sessions(db, &state, findings)?;
     }
     Ok(())
+}
+
+/// The roots of the host's own directories, `data_dir`, the host's state
+/// directory and its runtime directory where the platform names one, each
+/// as [`oath_store::doctor::host_roots`] judges it (`data_directory_exposed`,
+/// information). Nothing is changed.
+pub fn host_roots(data_dir: &Path, findings: &mut Findings) {
+    use oath_store::doctor::HostRoot;
+    let state = oath_execution::account::StateDirectory::host().ok();
+    let runtime = oath_store::paths::runtime_dir(None, data_dir);
+    let mut roots = vec![HostRoot {
+        name: "the data directory",
+        dir: data_dir,
+    }];
+    if let Some(state) = &state {
+        roots.push(HostRoot {
+            name: "the state directory",
+            dir: state.root(),
+        });
+    }
+    if runtime != data_dir {
+        roots.push(HostRoot {
+            name: "the runtime directory",
+            dir: &runtime,
+        });
+    }
+    oath_store::doctor::host_roots(&roots, findings);
 }
 
 /// What `probe`, the running kernel's answer, says of Landlock's

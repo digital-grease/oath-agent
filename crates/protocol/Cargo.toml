@@ -22,5 +22,9 @@ thiserror = { workspace = true }
 # socket, `io-std` the stdio transport beside it.
 tokio = { workspace = true }
 
+[target.'cfg(unix)'.dependencies]
+# The user a client socket's directory must belong.
+rustix = { workspace = true }
+
 [dev-dependencies]
 tempfile = { workspace = true }

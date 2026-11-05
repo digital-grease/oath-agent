@@ -156,6 +156,17 @@ pub enum FindingKind {
     /// in its folder after its launch is reachable from it until it ends:
     /// the residual, which each sandbox's spec says too.
     SocketRestrictionUnavailable,
+    /// A root of the host's data, state or runtime directories open to
+    /// another user, or one a host refuses: a link, or another user's. A host's
+    /// start tightens one open to others; doctor changes nothing.
+    DataDirectoryExposed,
+    /// The filesystem holding the store below the floor at which the host
+    /// refuses a new turn and ends a running one.
+    DiskSpaceLow,
+    /// The store on a filesystem whose shared memory SQLite documents as
+    /// unsafe for its write-ahead log, which the store refuses to open on,
+    /// or on FUSE, where it opens and warns.
+    FilesystemUnsafe,
 }
 
 impl FindingKind {
@@ -199,6 +210,9 @@ impl FindingKind {
             Self::McpSessionOrphaned => "mcp_session_orphaned",
             Self::ArtifactUnreferenced => "artifact_unreferenced",
             Self::SocketRestrictionUnavailable => "socket_restriction_unavailable",
+            Self::DataDirectoryExposed => "data_directory_exposed",
+            Self::DiskSpaceLow => "disk_space_low",
+            Self::FilesystemUnsafe => "filesystem_unsafe",
         }
     }
 
@@ -218,7 +232,13 @@ impl FindingKind {
     /// a defect. An artifact nothing references is information: a host stopped
     /// between storing it and the record naming it, and the next start past the
     /// grace removes it. A kernel without Landlock's restriction on named
-    /// sockets is information: the machine's, and a residual.
+    /// sockets is information: the machine's, and a residual. A root open to
+    /// others is information, which the next start tightens, and so is a disk
+    /// below the floor, the machine's and the person's to clear. A store on a
+    /// filesystem it refuses, or on FUSE, is a defect: calls the second a
+    /// warning, and of the two weights a warning that a store's log may be
+    /// unsafe is read as the one that fails the check, since a FUSE filesystem
+    /// may as well be a network's, and doctor cannot tell which (settles it).
     #[must_use]
     pub const fn weight(self, strict: bool) -> Weight {
         match self {
@@ -236,7 +256,9 @@ impl FindingKind {
             | Self::KernelEnvironmentTemporary
             | Self::McpSessionOrphaned
             | Self::ArtifactUnreferenced
-            | Self::SocketRestrictionUnavailable => Weight::Information,
+            | Self::SocketRestrictionUnavailable
+            | Self::DataDirectoryExposed
+            | Self::DiskSpaceLow => Weight::Information,
             _ => Weight::Defect,
         }
     }
@@ -373,9 +395,10 @@ pub enum ArtifactDepth {
     Sizes,
 }
 
-/// Run every store check, in the order a reader takes them: the database,
-/// the ledger, the artifacts and their temporaries, the journals, what a
-/// host left running, memory, and agents.
+/// Run every store check, in the order a reader takes them: the
+/// filesystem holding the store and its free space, the database, the ledger,
+/// the artifacts and their temporaries, the journals, what a host left running,
+/// memory, and agents.
 ///
 /// # Errors
 ///
@@ -387,6 +410,15 @@ pub fn examine(
     findings: &mut Findings,
 ) -> StoreResult<()> {
     let reader = db.reader()?;
+    if let Some(dir) = db.path().parent().filter(|p| !p.as_os_str().is_empty()) {
+        filesystem(dir, db.filesystem_reader(), findings);
+        disk_space(
+            dir,
+            crate::paths::DISK_FLOOR_BYTES,
+            db.free_space_reader(),
+            findings,
+        );
+    }
     database(&reader, findings)?;
     ledger(&reader, findings)?;
     artifacts(&reader, artifact_root, depth, findings)?;
@@ -396,6 +428,95 @@ pub fn examine(
     index(&reader, findings)?;
     lineage(&reader, findings)?;
     Ok(())
+}
+
+/// A root of the host's own directories, named for the report, and where
+/// it is.
+#[derive(Debug, Clone)]
+pub struct HostRoot<'a> {
+    /// What it is: "the data directory", "the state directory", "the
+    /// runtime directory".
+    pub name: &'static str,
+    /// Where it is.
+    pub dir: &'a Path,
+}
+
+/// Each of `roots` open to another user, a link, or another user's, as
+/// `data_directory_exposed`, information: the next host's start tightens one
+/// open to others and refuses the rest. A root not there is not a finding.
+/// Nothing is changed.
+pub fn host_roots(roots: &[HostRoot<'_>], findings: &mut Findings) {
+    for root in roots {
+        if let Some(detail) = crate::paths::root_exposure(root.dir) {
+            findings.push(Finding::new(
+                FindingKind::DataDirectoryExposed,
+                format!("{} {}", root.name, root.dir.display()),
+                detail,
+                None,
+            ));
+        }
+    }
+}
+
+/// The store's filesystem, the type of the one holding `dir` read by
+/// `read`: one the store refuses, or FUSE, as `filesystem_unsafe`. One whose
+/// type cannot be read is said so, as the store refuses it too.
+pub fn filesystem(dir: &Path, read: fn(&Path) -> std::io::Result<String>, findings: &mut Findings) {
+    use crate::paths::FilesystemVerdict;
+    let subject = format!("the store's directory {}", dir.display());
+    let detail = match read(dir) {
+        Err(error) => format!(
+            "its filesystem's type cannot be read ({error}), so the store refuses to open there"
+        ),
+        Ok(kind) => match crate::paths::judge_filesystem(&kind) {
+            FilesystemVerdict::Local => return,
+            FilesystemVerdict::Refused(kind) => format!(
+                "it is on {kind}, a network or shared filesystem whose locking SQLite's \
+                 write-ahead log cannot rely on: the store refuses to open there; move the data \
+                 directory to a local disk"
+            ),
+            FilesystemVerdict::Fuse(kind) => format!(
+                "it is on {kind}, a FUSE filesystem: the store opens there and warns, since an \
+                 encrypted home is often FUSE and local, but its write-ahead log is safe only if \
+                 the filesystem is local to this machine"
+            ),
+        },
+    };
+    findings.push(Finding::new(
+        FindingKind::FilesystemUnsafe,
+        subject,
+        detail,
+        None,
+    ));
+}
+
+/// The free space of the filesystem holding `dir`, as `free` reads it,
+/// below `floor`, as `disk_space_low`: the host refuses a new turn there and
+/// ends a running one at its next iteration. One that cannot be read is said
+/// so, since the host refuses work then too.
+pub fn disk_space(
+    dir: &Path,
+    floor: u64,
+    free: fn(&Path) -> std::io::Result<u64>,
+    findings: &mut Findings,
+) {
+    let subject = format!("the filesystem holding {}", dir.display());
+    let detail = match free(dir) {
+        Ok(bytes) if bytes >= floor => return,
+        Ok(bytes) => format!(
+            "{bytes} byte(s) free, below the {floor} the host keeps to record why work stops: \
+             it refuses a new turn and ends a running one until there is more"
+        ),
+        Err(error) => {
+            format!("its free space cannot be read ({error}), so the host refuses a new turn there")
+        }
+    };
+    findings.push(Finding::new(
+        FindingKind::DiskSpaceLow,
+        subject,
+        detail,
+        None,
+    ));
 }
 
 fn database(reader: &Connection, findings: &mut Findings) -> StoreResult<()> {

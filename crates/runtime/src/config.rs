@@ -149,6 +149,10 @@ pub struct RuntimeConfig {
     pub system_policy: String,
     /// The bounds one turn runs under.
     pub limits: TurnLimits,
+    /// The floor of free space on the disk holding the store, below which
+    /// a new turn is refused and a running one ends at its next iteration: the
+    /// host's by default, read by `statvfs`.
+    pub disk_floor: crate::disk::DiskFloor,
     /// Where policy rules are read.
     ///
     /// None by default, so a runtime built for a test or an embedding reads
@@ -296,6 +300,7 @@ impl RuntimeConfig {
             granted_capabilities: Vec::new(),
             system_policy: DEFAULT_SYSTEM_POLICY.to_owned(),
             limits: TurnLimits::default(),
+            disk_floor: crate::disk::DiskFloor::host(),
             policy_directories: crate::policy_files::PolicyDirectories::none(),
             extension_directories: oath_extensions::ExtensionDirectories::none(),
             python_data_dir: None,
@@ -491,6 +496,14 @@ impl RuntimeConfig {
     #[must_use]
     pub fn with_egress_authority(mut self, state: impl Into<PathBuf>) -> Self {
         self.egress_authority = Some(state.into());
+        self
+    }
+
+    /// Hold turns to `floor` rather than the host's: a test's stand-in for
+    /// a disk it cannot fill.
+    #[must_use]
+    pub fn with_disk_floor(mut self, floor: crate::disk::DiskFloor) -> Self {
+        self.disk_floor = floor;
         self
     }
 

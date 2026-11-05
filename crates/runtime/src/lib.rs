@@ -113,7 +113,10 @@
 //! looks like it holds a secret. The host asks the kernel at its start whether it offers Landlock's restriction on
 //! connecting to a named socket, and gives every sandbox's supervisor what it found and the step the command line
 //! names (`RuntimeConfig::with_landlock_step`), saying so in its log where the kernel offers none; [`doctor`] says so
-//! too (`socket_restriction_unavailable`); and a question about an editor's settings' write says what they are.
+//! too (`socket_restriction_unavailable`); and a question about an editor's settings' write says what they are. Since
+//! its fifth a turn reads the free space of the disk holding the store before it starts and at each iteration, below
+//! a floor refusing to start or ending `FAILED` ([`disk`]); [`doctor`] says a root of the host's directories open to
+//! others; and a host binary builds its runtimes' threads with [`HOST_THREAD_STACK_BYTES`].
 //!
 //! # Runtime plugins
 //!
@@ -262,6 +265,7 @@ pub mod checkpoint;
 pub mod client_sign_in;
 pub mod config;
 pub mod curator;
+pub mod disk;
 mod displays;
 pub mod doctor;
 pub mod editor;
@@ -335,6 +339,41 @@ pub mod embedding {
 }
 pub use error::{RuntimeError, RuntimeResult};
 pub use kernels::{KernelRestarted, KernelSaved};
+
+/// The stack every thread of a host's async runtime is given, its workers
+/// and its blocking pool's ('s "As built"): a host binary builds its runtimes
+/// with it.
+///
+/// **Provisional**: 8 MiB, the bound Linux gives a process's main thread by
+/// default, which an embedded host's turn already runs on. Measured on the
+/// deepest path the suite has, a join from code in a woken turn
+/// (`execution_waits`), a debug build needs just under 2 MiB, tokio's
+/// default for every other thread, with less than 32 KiB of it to spare,
+/// and a release build between 192 and 224 KiB. A daemon runs a session's
+/// turn on a worker, so the default left a debug daemon one new frame from
+/// an overflow. Four times the debug need, and `execution_waits` holds the
+/// path to half of it.
+pub const HOST_THREAD_STACK_BYTES: usize = 8 << 20;
+
+/// A runtime of the kind a host binary runs on, multi-threaded or on the
+/// calling thread alone, every thread it starts, its workers and its
+/// blocking pool's, given [`HOST_THREAD_STACK_BYTES`], with every driver
+/// enabled.
+///
+/// # Errors
+///
+/// Returns the failure to build it.
+pub fn host_runtime(multi_thread: bool) -> std::io::Result<tokio::runtime::Runtime> {
+    let mut builder = if multi_thread {
+        tokio::runtime::Builder::new_multi_thread()
+    } else {
+        tokio::runtime::Builder::new_current_thread()
+    };
+    builder
+        .thread_stack_size(HOST_THREAD_STACK_BYTES)
+        .enable_all()
+        .build()
+}
 /// The egress forwarder's body, which the installed binary's hidden
 /// subcommand runs inside a sandbox with network.
 pub use oath_execution::egress::forwarder::{
@@ -354,3 +393,39 @@ pub use session::{
 };
 pub use tools::{ToolCatalog, ToolOutcome};
 pub use turn::{Cancellation, TurnOutcome};
+
+#[cfg(test)]
+mod tests {
+    /// Recurse `depth` times, each frame holding `FRAME` bytes the compiler
+    /// cannot drop: a path `depth` times `FRAME` deep.
+    #[inline(never)]
+    fn deep(depth: usize) -> u8 {
+        const FRAME: usize = 16 << 10;
+        let frame = std::hint::black_box([depth as u8; FRAME]);
+        if depth == 0 {
+            frame[FRAME - 1]
+        } else {
+            deep(depth - 1).wrapping_add(std::hint::black_box(frame[0]))
+        }
+    }
+
+    // A host runtime gives its workers and its blocking pool
+    // `HOST_THREAD_STACK_BYTES`: a path of 3 MiB, more than tokio's default 2
+    // MiB holds, runs on a multi-threaded one's worker and on either's blocking
+    // pool. A runtime on the calling thread runs its tasks there, on whatever
+    // stack that thread has.
+    #[test]
+    fn a_host_runtimes_threads_hold_more_than_tokios_default_stack() {
+        const DEPTH: usize = 192; // 192 frames of 16 KiB: 3 MiB.
+        let runtime = super::host_runtime(true).unwrap();
+        let on_a_worker =
+            runtime.block_on(async { tokio::spawn(async { deep(DEPTH) }).await.unwrap() });
+        for multi_thread in [true, false] {
+            let runtime = super::host_runtime(multi_thread).unwrap();
+            let on_the_pool = runtime
+                .block_on(async { tokio::task::spawn_blocking(|| deep(DEPTH)).await.unwrap() });
+            assert_eq!(on_a_worker, on_the_pool);
+        }
+        assert_eq!(super::HOST_THREAD_STACK_BYTES, 8 << 20);
+    }
+}

@@ -436,6 +436,89 @@ impl LocalCasArtifactStore {
     }
 }
 
+/// Write `encoded` to `temp`, sync it, rename it to `target`, and sync
+/// the directory it is in, and that directory's parent when the directory
+/// was made for it, before the caller commits the record naming it: a
+/// rename a crash forgets would leave a record whose content is gone, and
+/// a shard directory whose entry is forgotten would lose every blob in it
+/// (as the account store and the publish's handles already sync theirs). A blob
+/// in place whose record cannot follow, a full disk's at
+/// `artifact.blob_stored`, is removed again: nothing names it.
+fn write_blob(root: &Path, temp: &Path, target: &Path, encoded: &[u8]) -> StoreResult<()> {
+    let shard = target.parent().expect("blob paths always have a parent");
+    let blobs = root.join("blobs");
+    let made_shard = match std::fs::create_dir(shard) {
+        Ok(()) => true,
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => false,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            std::fs::create_dir_all(shard).map_err(|e| StoreError::io(shard.display(), e))?;
+            true
+        }
+        Err(error) => return Err(StoreError::io(shard.display(), error)),
+    };
+
+    let mut file = std::fs::File::create(temp).map_err(|e| StoreError::io(temp.display(), e))?;
+    file.write_all(encoded)
+        .map_err(|e| StoreError::io(temp.display(), e))?;
+    // fsync before rename: a rename that lands before the data does
+    // would leave a catalog row pointing at an empty file after a crash.
+    file.sync_all()
+        .map_err(|e| StoreError::io(temp.display(), e))?;
+    drop(file);
+    // Written whole to its temporary, and not yet in place; a full disk
+    // here refuses the artifact.
+    oath_core::failpoint!(
+        "artifact.temporary_written",
+        |injected: oath_core::failpoint::Injected| {
+            StoreError::io(
+                temp.display(),
+                injected.io_error("artifact.temporary_written"),
+            )
+        }
+    );
+
+    std::fs::rename(temp, target).map_err(|e| StoreError::io(target.display(), e))?;
+    // In place, and its directory not yet synced: a crash may forget it.
+    oath_core::failpoint!("artifact.renamed", at = target.to_string_lossy());
+    let durable = sync_directory(shard).and_then(|()| {
+        if made_shard {
+            sync_directory(&blobs)
+        } else {
+            Ok(())
+        }
+    });
+    let stored = durable.and_then(|()| blob_stored(target));
+    if stored.is_err() {
+        let _ = std::fs::remove_file(target);
+    }
+    stored
+}
+
+/// A blob in place and durable, and its catalog row not committed: a full
+/// disk here refuses the artifact, and its blob is removed.
+fn blob_stored(target: &Path) -> StoreResult<()> {
+    oath_core::failpoint!(
+        "artifact.blob_stored",
+        at = target.to_string_lossy(),
+        |injected: oath_core::failpoint::Injected| {
+            StoreError::io(target.display(), injected.io_error("artifact.blob_stored"))
+        }
+    );
+    // Named only by the point, which a build without failpoints has not.
+    let _ = target;
+    Ok(())
+}
+
+/// Sync the directory `dir`, so the entries made in it survive a crash.
+fn sync_directory(dir: &Path) -> StoreResult<()> {
+    std::fs::File::open(dir)
+        .and_then(|handle| handle.sync_all())
+        .map_err(|e| StoreError::io(dir.display(), e))?;
+    // Synced: the entries a blob's write made in it are durable.
+    oath_core::failpoint!("artifact.directory_synced", at = dir.to_string_lossy());
+    Ok(())
+}
+
 /// Where the store rooted at `root` keeps the blob `storage_key` names.
 pub(crate) fn blob_path(root: &Path, storage_key: &str) -> PathBuf {
     root.join("blobs").join(storage_key)
@@ -575,9 +658,6 @@ impl ArtifactStore for LocalCasArtifactStore {
         let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
 
         if !target.exists() {
-            let parent = target.parent().expect("blob paths always have a parent");
-            std::fs::create_dir_all(parent).map_err(|e| StoreError::io(parent.display(), e))?;
-
             let temp = self
                 .root
                 .join("tmp")
@@ -587,22 +667,14 @@ impl ArtifactStore for LocalCasArtifactStore {
                 Compression::Zstd => zstd::stream::encode_all(bytes, ZSTD_LEVEL)
                     .map_err(|e| StoreError::io(temp.display(), e))?,
             };
-
-            let mut file =
-                std::fs::File::create(&temp).map_err(|e| StoreError::io(temp.display(), e))?;
-            file.write_all(&encoded)
-                .map_err(|e| StoreError::io(temp.display(), e))?;
-            // fsync before rename: a rename that lands before the data does
-            // would leave a catalog row pointing at an empty file after a crash.
-            file.sync_all()
-                .map_err(|e| StoreError::io(temp.display(), e))?;
-            drop(file);
-            // Written whole to its temporary, and not yet in place.
-            oath_core::failpoint!("artifact.temporary_written");
-
-            std::fs::rename(&temp, &target).map_err(|e| StoreError::io(target.display(), e))?;
-            // In place, and its catalog row not yet committed.
-            oath_core::failpoint!("artifact.blob_stored");
+            // Written, renamed and made durable, or nothing left of it: a
+            // temporary or a blob a failed write leaves is removed here, so
+            // a full disk leaves nothing half-written, and the next start's
+            // cleaning and collection find what an abort leaves.
+            if let Err(error) = write_blob(&self.root, &temp, &target, &encoded) {
+                let _ = std::fs::remove_file(&temp);
+                return Err(error);
+            }
         }
 
         let artifact = Artifact {

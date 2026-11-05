@@ -2072,6 +2072,60 @@ fn an_older_builds_publish_left_authorized_is_settled_by_its_journal() {
     assert_eq!(notes(&lab).as_deref(), Some("written by the child\n"));
 }
 
+// A full disk met as a publish's journal opens, before any file is written,
+// refuses the publish with the disk's reason: it is undone where it failed, as
+// a failed write is, its operation `FAILED` saying so, the target as it was,
+// and no journal left open for the next start, which finds nothing to finish.
+#[test]
+fn a_full_disk_as_a_publish_begins_undoes_it_and_says_the_disks_reason() {
+    let (lab, names) = a_verified_change_set();
+    let session = the_session(&lab).to_string();
+    let repo = lab.repo().display().to_string();
+    let before = notes(&lab);
+    let output = lab.oath(
+        &[
+            "changeset",
+            "publish",
+            &session,
+            &names["changeset"],
+            "--workspace",
+            &repo,
+        ],
+        Some("publish.journal_opened=full"),
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("failpoint publish.journal_opened reached; failing"),
+        "{stderr}"
+    );
+    assert_ne!(output.status.code(), Some(0), "the publish is refused");
+    assert!(
+        stderr.contains("no storage space"),
+        "the disk's reason: {stderr}"
+    );
+    let operation = publish_operation(&lab);
+    assert_eq!(operation.status, OperationStatus::Failed);
+    assert!(
+        operation
+            .error
+            .as_deref()
+            .is_some_and(|e| e.contains("no storage space")),
+        "{:?}",
+        operation.error
+    );
+    assert_eq!(notes(&lab), before, "the target is as it was");
+    let report = lab.doctor();
+    assert!(findings(&report, "journal_open").is_empty(), "{report}");
+    assert!(
+        findings(&report, "publish_temporary").is_empty(),
+        "{report}"
+    );
+    lab.start_a_host();
+    assert_eq!(publish_operation(&lab).status, OperationStatus::Failed);
+    assert_eq!(notes(&lab), before);
+    assert_eq!(lab.doctor()["defects"], 0);
+}
+
 // A publish whose target changed while no host ran is undone at start, and its
 // operation is `FAILED`, matching what the journal did.
 #[test]
@@ -4072,31 +4126,108 @@ fn killed_finalizing_an_artifact_leaves_no_row_without_its_content() {
     lab.start_a_host();
     assert_eq!(std::fs::read_dir(&temporaries).unwrap().count(), 0);
 
-    let lab = Lab::new();
-    let session = lab.session();
-    lab.prompt(
-        session,
-        &[print_lines(), answer("done")],
-        Some("artifact.blob_stored"),
-    );
-    let report = lab.doctor();
-    assert_eq!(findings(&report, "artifact_orphan").len(), 1, "{report}");
-    assert!(findings(&report, "artifact_missing").is_empty(), "{report}");
-    // Within the collection's grace a start keeps it, and a start past it
-    // removes it.
-    let blobs = || blob_files(&lab);
-    let orphaned = blobs();
-    lab.start_a_host();
-    assert_eq!(blobs(), orphaned, "within the grace it stays");
-    age_past_the_grace(&lab);
-    lab.start_a_host();
-    let named: BTreeSet<String> = stored_keys(&lab);
-    assert!(
-        blobs().iter().all(|key| named.contains(key)),
-        "every blob no record names is gone: {:?}",
-        blobs()
-    );
-    assert!(findings(&lab.doctor(), "artifact_orphan").is_empty());
+    // Killed after the blob's rename and before its directory is synced, after
+    // the sync, or with its blob in place and durable, the next start finds no
+    // record for it, and the collection removes it past the grace.
+    for point in [
+        "artifact.renamed",
+        "artifact.directory_synced",
+        "artifact.blob_stored",
+    ] {
+        let lab = Lab::new();
+        let session = lab.session();
+        lab.prompt(session, &[print_lines(), answer("done")], Some(point));
+        let report = lab.doctor();
+        assert_eq!(
+            findings(&report, "artifact_orphan").len(),
+            1,
+            "{point}: {report}"
+        );
+        assert!(findings(&report, "artifact_missing").is_empty(), "{report}");
+        // Within the collection's grace a start keeps it, and a start past it
+        // removes it.
+        let blobs = || blob_files(&lab);
+        let orphaned = blobs();
+        lab.start_a_host();
+        assert_eq!(blobs(), orphaned, "{point}: within the grace it stays");
+        age_past_the_grace(&lab);
+        lab.start_a_host();
+        let named: BTreeSet<String> = stored_keys(&lab);
+        assert!(
+            blobs().iter().all(|key| named.contains(key)),
+            "{point}: every blob no record names is gone: {:?}",
+            blobs()
+        );
+        assert!(findings(&lab.doctor(), "artifact_orphan").is_empty());
+    }
+}
+
+// A full disk met storing an artifact, its temporary written or its blob in
+// place, refuses that artifact with the disk's reason: the command's output is
+// kept as a bounded preview whose result says it could not be stored and why,
+// and every artifact after it is refused the same, the turn's checkpoint among
+// them, which the session goes on without; nothing half-written is left,
+// neither a temporary nor a blob no record names nor a record without its
+// content, and the next start finds nothing to settle.
+#[test]
+fn a_full_disk_storing_an_artifact_refuses_it_with_the_disks_reason_and_leaves_nothing_half_written()
+ {
+    for point in ["artifact.temporary_written", "artifact.blob_stored"] {
+        let lab = Lab::new();
+        let session = lab.session();
+        let arguments = lab.turn_arguments("prompt", session, &[print_lines(), answer("done")]);
+        let arguments: Vec<&str> = arguments.iter().map(String::as_str).collect();
+        let output = lab.oath(&arguments, Some(&format!("{point}=full")));
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains(&format!("failpoint {point} reached; failing")),
+            "{point}: {stderr}"
+        );
+        // Said in the host's log, which writes to standard output.
+        let logged = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            logged.contains("could not be stored") && logged.contains("no storage space"),
+            "{point}: the disk's reason in the log: {logged}"
+        );
+        let recorded: String = lab
+            .events()
+            .iter()
+            .map(|e| serde_json::to_string(&e.payload).unwrap())
+            .collect();
+        assert!(
+            recorded.contains("could not be stored") && recorded.contains("no storage space"),
+            "{point}: the result says the output was not kept, and why"
+        );
+        let temporaries = lab.data().join("artifacts/tmp");
+        assert_eq!(
+            std::fs::read_dir(&temporaries).unwrap().count(),
+            0,
+            "{point}: no temporary is left"
+        );
+        let named = stored_keys(&lab);
+        assert!(
+            blob_files(&lab).iter().all(|key| named.contains(key)),
+            "{point}: no blob no record names"
+        );
+        let report = lab.doctor();
+        for kind in [
+            "artifact_missing",
+            "artifact_orphan",
+            "artifact_temporary",
+            "database_integrity",
+            "foreign_key",
+        ] {
+            assert!(
+                findings(&report, kind).is_empty(),
+                "{point}: {kind}: {report}"
+            );
+        }
+        assert_eq!(report["defects"], 0, "{point}: {report}");
+        let turn = first_turn(&lab, session);
+        assert_eq!(turn.status, TurnStatus::Completed, "{point}");
+        lab.start_a_host();
+        assert_eq!(lab.doctor()["defects"], 0, "{point}");
+    }
 }
 
 // ── The collection ───────────────────────────────────────────
@@ -4488,6 +4619,95 @@ fn a_full_disk_stops_the_host_honestly() {
 #[test]
 fn a_read_only_file_system_stops_the_host_honestly() {
     a_store_error_stops_the_host_honestly("readonly", "attempt to write a readonly database");
+}
+
+// A host made to crash, here ended by a failpoint's abort, leaves no core file
+// where it ran and hands the system's coredump service nothing, so
+// `coredumpctl` lists no crash of it: its core bound is 0 and it is
+// non-dumpable from its start. A process given only a core bound of 0, crashed
+// beside it, is listed, which shows the service would have seen the host's.
+// **Needs `coredumpctl` and a core pattern handing dumps to systemd's service**
+// for the second half; where either is missing it says so and checks the core
+// file alone, never failing.
+#[test]
+fn a_crashed_host_leaves_no_core_and_nothing_for_coredumpctl() {
+    use std::os::unix::process::ExitStatusExt as _;
+    let lab = Lab::new();
+    let session = lab.session();
+    let ran_in = tempfile::tempdir().unwrap();
+    let arguments = lab.turn_arguments("prompt", session, &[touch_sent(), answer("done")]);
+    let arguments: Vec<&str> = arguments.iter().map(String::as_str).collect();
+    let child = lab
+        .command(&arguments, Some("turn.tool_requested"))
+        .current_dir(ran_in.path())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let host = child.id();
+    let output = child.wait_with_output().unwrap();
+    assert_eq!(output.status.signal(), Some(6), "it crashed");
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("failpoint turn.tool_requested reached"),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    for dir in [ran_in.path(), lab.dir.path(), &lab.repo()] {
+        let cores: Vec<_> = std::fs::read_dir(dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with("core"))
+            .collect();
+        assert!(
+            cores.is_empty(),
+            "no core file in {}: {cores:?}",
+            dir.display()
+        );
+    }
+    let pattern = std::fs::read_to_string("/proc/sys/kernel/core_pattern").unwrap_or_default();
+    let coredumpctl = std::path::Path::new("/usr/bin/coredumpctl");
+    if !pattern.starts_with("|") || !pattern.contains("systemd-coredump") || !coredumpctl.exists() {
+        use std::io::Write as _;
+        let _ = writeln!(
+            std::io::stderr(),
+            "skipped the coredump service's half: core_pattern is {pattern:?}, coredumpctl {}",
+            if coredumpctl.exists() {
+                "present"
+            } else {
+                "absent"
+            }
+        );
+        return;
+    }
+    let listed = |pid: u32| {
+        Command::new(coredumpctl)
+            .args(["--no-pager", "--no-legend", "list"])
+            .arg(pid.to_string())
+            .output()
+            .is_ok_and(|o| o.status.success() && !o.stdout.is_empty())
+    };
+    // A process with no core bound and dumpable: the service lists it.
+    let control = Command::new("/bin/sh")
+        .args(["-c", "ulimit -c 0; kill -ABRT $$"])
+        .current_dir(ran_in.path())
+        .spawn()
+        .unwrap();
+    let control_pid = control.id();
+    let _ = control.wait_with_output();
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    while !listed(control_pid) && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    if !listed(control_pid) {
+        use std::io::Write as _;
+        let _ = writeln!(
+            std::io::stderr(),
+            "skipped the coredump service's half: it listed no crash within twenty seconds"
+        );
+        return;
+    }
+    // Crashed before the control, and so recorded before it, had it been.
+    assert!(!listed(host), "coredumpctl lists the host's crash");
 }
 
 // ── The list of points ──────────────────────────────────────────────────────
@@ -5572,8 +5792,9 @@ fn sandbox_marked(mark: &str) -> Option<PathBuf> {
                 .to_string_lossy()
                 .starts_with("oath-host-")
         })
+        // Every sandbox's cgroup is in its scope's shared child.
         .flat_map(|scope| {
-            std::fs::read_dir(scope.path())
+            std::fs::read_dir(scope.path().join("sandboxes"))
                 .into_iter()
                 .flatten()
                 .flatten()

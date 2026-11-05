@@ -513,16 +513,58 @@ pub async fn connect(endpoint: &Endpoint) -> Result<Halves, TransportError> {
     }
 }
 
+/// The socket's directory, the host's runtime directory by default, made
+/// its user's alone: made `0700` where it is not there, refused where it is
+/// a link or another user's, and tightened to `0700` where it is this
+/// user's, its mode set on the directory found and never through a link.
 #[cfg(unix)]
 fn prepare_socket_directory(path: &Path) -> Result<(), TransportError> {
-    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, PermissionsExt as _};
     let Some(directory) = path.parent() else {
         return Ok(());
     };
-    std::fs::create_dir_all(directory)
-        .map_err(|e| TransportError::io(format!("creating {}", directory.display()), e))?;
-    std::fs::set_permissions(directory, std::fs::Permissions::from_mode(0o700))
-        .map_err(|e| TransportError::io(format!("securing {}", directory.display()), e))
+    if let Some(parent) = directory.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| TransportError::io(format!("creating {}", parent.display()), e))?;
+    }
+    match std::fs::DirBuilder::new().mode(0o700).create(directory) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(e) => {
+            return Err(TransportError::io(
+                format!("creating {}", directory.display()),
+                e,
+            ));
+        }
+    }
+    let refused = |why: &str| {
+        TransportError::io(
+            format!("securing {}", directory.display()),
+            std::io::Error::new(std::io::ErrorKind::PermissionDenied, why.to_owned()),
+        )
+    };
+    let found = std::fs::symlink_metadata(directory)
+        .map_err(|e| TransportError::io(format!("securing {}", directory.display()), e))?;
+    if found.file_type().is_symlink() {
+        return Err(refused("it is a link"));
+    }
+    if !found.is_dir() {
+        return Err(refused("it is not a directory"));
+    }
+    if found.uid() != own_uid() {
+        return Err(refused("it is another user's"));
+    }
+    if found.permissions().mode() & 0o777 != 0o700 {
+        std::fs::set_permissions(directory, std::fs::Permissions::from_mode(0o700))
+            .map_err(|e| TransportError::io(format!("securing {}", directory.display()), e))?;
+    }
+    Ok(())
+}
+
+/// This process's effective user, whom a directory it made belongs to.
+#[cfg(unix)]
+fn own_uid() -> u32 {
+    rustix::process::geteuid().as_raw()
 }
 
 #[cfg(unix)]
@@ -547,6 +589,39 @@ mod tests {
     struct Probe {
         n: u64,
         text: String,
+    }
+
+    // The client socket's directory, the host's runtime directory by default,
+    // is made 0700, tightened where it was open to others, and refused where it
+    // is a link, whose target is then left as it was.
+    #[cfg(unix)]
+    #[test]
+    fn the_sockets_directory_is_its_users_alone_and_a_link_is_refused() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = |path: &Path| {
+            std::fs::symlink_metadata(path)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let fresh = dir.path().join("run/oath");
+        prepare_socket_directory(&fresh.join("oath.sock")).unwrap();
+        assert_eq!(mode(&fresh), 0o700);
+        let open = dir.path().join("open");
+        std::fs::create_dir(&open).unwrap();
+        std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o755)).unwrap();
+        prepare_socket_directory(&open.join("oath.sock")).unwrap();
+        assert_eq!(mode(&open), 0o700, "tightened");
+        let target = dir.path().join("target");
+        std::fs::create_dir(&target).unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let refused = prepare_socket_directory(&link.join("oath.sock")).unwrap_err();
+        assert!(refused.to_string().contains("is a link"), "{refused}");
+        assert_eq!(mode(&target), 0o755, "its target is left as it was");
     }
 
     #[test]

@@ -1187,6 +1187,7 @@ impl InProcessSessionRuntime {
             waits: &self.waits,
             children: Some(&children),
             instruction_names: &self.config.instruction_names,
+            disk_floor: &self.config.disk_floor,
         };
         let outcome = runner
             .run(&handle, task, state, instruction, trigger)
@@ -2233,6 +2234,7 @@ impl InProcessSessionRuntime {
             waits: &self.waits,
             children: None,
             instruction_names: &self.config.instruction_names,
+            disk_floor: &self.config.disk_floor,
         };
         let outcome = within_grace(
             runner.run(
@@ -2616,6 +2618,7 @@ impl InProcessSessionRuntime {
                 waits: &self.waits,
                 children: Some(&children),
                 instruction_names: &self.config.instruction_names,
+                disk_floor: &self.config.disk_floor,
             };
             return runner.resume(&handle, resumption).await;
         }
@@ -2663,6 +2666,7 @@ impl InProcessSessionRuntime {
             waits: &self.waits,
             children: None,
             instruction_names: &self.config.instruction_names,
+            disk_floor: &self.config.disk_floor,
         };
         let outcome = within_grace(
             runner.resume(&scope.handle, resumption),

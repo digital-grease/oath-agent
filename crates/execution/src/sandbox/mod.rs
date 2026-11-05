@@ -137,6 +137,66 @@ pub fn memory_max_bytes() -> u64 {
     MEMORY_MAX_CEILING
 }
 
+/// The score every sandboxed process is given in the kernel's choice of a
+/// process to end under memory pressure, its `oom_score_adj`, raised by the
+/// launch's trampoline before it becomes bubblewrap, so it and everything it
+/// starts inherit it.
+///
+/// **Provisional**: raising needs no privilege, and puts every sandbox
+/// before the host and the person's other programs, whose score is 0 by
+/// default, in the kernel's choice. Not closed: a process inside may lower
+/// its own score again, down to the least its process was ever given by a
+/// privileged writer, which for most hosts is the host's own; it is then
+/// the host's equal, and the kernel chooses between them by size, as it did
+/// before. Going below that needs `CAP_SYS_RESOURCE`, which no sandbox
+/// holds.
+pub const OOM_SCORE_ADJ: i32 = 500;
+
+/// The score a launch gives its sandbox: [`OOM_SCORE_ADJ`], or one above
+/// the host's own where the host was itself started with a score at or
+/// above it, so a sandbox is always before the host, up to the kernel's
+/// greatest, 1000. A host whose own score cannot be read gives
+/// [`OOM_SCORE_ADJ`].
+#[must_use]
+pub fn oom_score_adj_for_sandboxes() -> i32 {
+    let own = std::fs::read_to_string("/proc/self/oom_score_adj")
+        .ok()
+        .and_then(|text| text.trim().parse::<i32>().ok());
+    oom_score_adj_above(own)
+}
+
+/// [`oom_score_adj_for_sandboxes`] for a host whose own score is `own`.
+#[must_use]
+pub fn oom_score_adj_above(own: Option<i32>) -> i32 {
+    match own {
+        Some(own) => OOM_SCORE_ADJ.max(own.saturating_add(1)).min(1000),
+        None => OOM_SCORE_ADJ,
+    }
+}
+
+/// The most memory every sandbox together may hold, the shared cgroup's
+/// `memory.max`: three quarters of this host's memory, rounded down to a
+/// whole mebibyte as [`memory_max_bytes`] is.
+///
+/// **Provisional**: room for the person's own programs and the host beside
+/// every sandbox at once, and above any one sandbox's own bound, which is
+/// at most half the machine. A host whose memory cannot be read bounds them
+/// together to [`MEMORY_MAX_CEILING`], as one sandbox is.
+#[must_use]
+pub fn sandboxes_memory_max_bytes() -> u64 {
+    const MEBIBYTE: u64 = 1 << 20;
+    #[cfg(target_os = "linux")]
+    {
+        let info = rustix::system::sysinfo();
+        #[allow(clippy::useless_conversion)]
+        let total = u64::from(info.totalram).saturating_mul(u64::from(info.mem_unit.max(1)));
+        if total > 0 {
+            return total / 4 * 3 / MEBIBYTE * MEBIBYTE;
+        }
+    }
+    MEMORY_MAX_CEILING
+}
+
 /// The limits every spec names: [`LIMITS`], with this host's
 /// [`memory_max_bytes`].
 #[must_use]

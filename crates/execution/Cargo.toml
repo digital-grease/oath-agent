@@ -62,6 +62,9 @@ tokio-rustls = { workspace = true }
 zbus-secret-service-keyring-store = { workspace = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
+# The filter's and the secrets' descriptors mapped onto the launcher's 3
+# and 4.
+command-fds = { workspace = true }
 libc = { workspace = true }
 # `system` for the host's memory, which bounds a sandbox's.
 rustix = { workspace = true, features = ["system"] }

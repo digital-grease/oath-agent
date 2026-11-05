@@ -15,6 +15,7 @@ mod execution_waits;
 mod extension_declarations;
 mod harness_commands;
 mod home_folder;
+mod host_process;
 mod inherited_descriptors;
 mod instruction_commands;
 mod kernel_restart_commands;

@@ -1415,11 +1415,19 @@ impl WorkspaceService {
             )),
             vec![StateMutation::StartPublish(Box::new(journal.clone()))],
         )?;
-        // The journal open, and no file written.
-        oath_core::failpoint!("publish.journal_opened");
+        let order = application_order(&changeset);
+        // The journal open, and no file written; a full disk here is the
+        // first write's, undone as one is below.
+        if let Err(error) = journal_opened() {
+            tracing::warn!(%error, "a publish could not begin writing; undoing the publish");
+            let first = order
+                .first()
+                .map(|index| changeset.file_changes[*index].path.clone());
+            return self.write_failed(&changeset, &journal, &by, first, error);
+        }
 
         let mut written = 0;
-        for index in application_order(&changeset) {
+        for index in order {
             if dispositions[index] != Disposition::Unwritten {
                 continue;
             }
@@ -1434,7 +1442,13 @@ impl WorkspaceService {
                 // Undone here, where it failed, rather than left for a recovery
                 // that would meet the same failure.
                 tracing::warn!(%error, "a publish write failed; undoing the publish");
-                return self.undo(&changeset, &journal, &by, vec![change.path.clone()], None);
+                return self.write_failed(
+                    &changeset,
+                    &journal,
+                    &by,
+                    Some(change.path.clone()),
+                    error,
+                );
             }
             written += 1;
             // A file written, the journal still open: `#n` is after the nth.
@@ -1442,6 +1456,24 @@ impl WorkspaceService {
         }
         self.complete(&changeset, &journal, &by, None)?;
         Ok(PublishOutcome::Published)
+    }
+
+    /// A publish whose write of `path` failed with `error`, undone where it
+    /// failed: reported as a conflict at that path, or, where the disk had no
+    /// room, as the disk's own error, the change set undone either way.
+    fn write_failed(
+        &self,
+        changeset: &WorkspaceChangeSet,
+        journal: &PublishJournal,
+        by: &Attribution,
+        path: Option<String>,
+        error: WorkspaceError,
+    ) -> WorkspaceResult<PublishOutcome> {
+        let undone = self.undo(changeset, journal, by, path.into_iter().collect(), None)?;
+        if is_full_disk(&error) {
+            return Err(error);
+        }
+        Ok(undone)
     }
 
     /// Finish or undo an interrupted publish, its ending caused by `caused_by`,
@@ -2567,6 +2599,33 @@ impl walk::Visitor for Vacating<'_> {
     fn done(&self) -> bool {
         self.kept
     }
+}
+
+/// The point after a publish's journal opened and before its first file
+/// is written (`publish.journal_opened`): an abort, or a full disk, which
+/// refuses the publish as a full disk at its first write would.
+fn journal_opened() -> WorkspaceResult<()> {
+    oath_core::failpoint!(
+        "publish.journal_opened",
+        |injected: oath_core::failpoint::Injected| {
+            WorkspaceError::Io(injected.io_error("publish.journal_opened"))
+        }
+    );
+    Ok(())
+}
+
+/// Whether `error` is a disk with no room, which a publish says as itself
+/// rather than as a conflict.
+fn is_full_disk(error: &WorkspaceError) -> bool {
+    let kind = match error {
+        WorkspaceError::Io(io) => io.kind(),
+        WorkspaceError::Store(oath_store::StoreError::Io { source, .. }) => source.kind(),
+        _ => return false,
+    };
+    matches!(
+        kind,
+        std::io::ErrorKind::StorageFull | std::io::ErrorKind::QuotaExceeded
+    )
 }
 
 /// The order changes are applied in: every deletion, then every write, each in

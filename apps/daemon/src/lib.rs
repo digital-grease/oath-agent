@@ -19,7 +19,11 @@
 //! resumes the turns a sign-in lets go on, whether it heard of the sign-in or
 //! found it by its poll. Each connection holds the sessions it has attached
 //! where its requests read them, and `artifact.get` answers it only an artifact
-//! one of them names, any other as one the host does not hold.
+//! one of them names, any other as one the host does not hold. The host lock
+//! makes the data directory its user's alone before anything is made in it,
+//! refusing a link or another user's and tightening one open to others
+//! ([`hold_host_lock`]), and `oath doctor` takes it as the directory is found
+//! ([`hold_host_lock_as_found`]).
 //!
 //! # Why this is a library with no binary
 //!
@@ -56,5 +60,5 @@ pub use registry::{SessionRegistry, SessionWorker, WorkerStatus};
 pub use server::{
     Daemon, MiningSchedule, SHUTDOWN_EVENT, Shutdown, answer_authority_request,
     answer_extension_fetch, answer_extension_request, answer_memory_request, hold_host_lock,
-    restart_result,
+    hold_host_lock_as_found, restart_result,
 };

@@ -1028,13 +1028,10 @@ fn run_cases(cli: &Cli, plan: &RunPlan<'_>) -> Result<(), CliError> {
     };
 
     println!("lab {name}, seed {seed}");
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .map_err(|source| CliError::Io {
-            what: "async runtime".to_owned(),
-            source,
-        })?;
+    let runtime = oath_runtime::host_runtime(false).map_err(|source| CliError::Io {
+        what: "async runtime".to_owned(),
+        source,
+    })?;
     let mut failed = 0usize;
     for (n, found) in to_run.iter().enumerate() {
         let record = runtime.block_on(lab.run(
@@ -1363,9 +1360,7 @@ const fn timing(measured: bool) -> Timing {
 
 /// Run `future` to completion on a runtime of its own.
 fn block_on<F: std::future::Future>(future: F) -> Result<F::Output, CliError> {
-    Ok(tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
+    Ok(oath_runtime::host_runtime(false)
         .map_err(|source| CliError::Io {
             what: "async runtime".to_owned(),
             source,

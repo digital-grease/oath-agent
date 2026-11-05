@@ -10,6 +10,7 @@ mod commit_latency;
 mod doctor;
 mod eval_store;
 mod event_ledger;
+mod host_files;
 mod instruction_writers;
 mod repository_agent_operation;
 mod repository_authority;

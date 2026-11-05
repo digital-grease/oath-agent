@@ -26,7 +26,10 @@
 //!   subtree's leaf, which may be a live host's.
 //!
 //! Only a directory named exactly as a host names a sandbox's or a trial's
-//! cgroup is ended; any other name, whoever made it, is left alone.
+//! cgroup is ended; any other name, whoever made it, is left alone. A host makes
+//! them in its subtree's shared child, `sandboxes`, whose bounds hold every
+//! sandbox at once; the walk reads that child and, for a dead host of an earlier
+//! build, the subtree itself.
 //!
 //! Ending another host's orphans changes nothing canonical, so recovery
 //! records no event for it; it fails safely, a cgroup it cannot read or end
@@ -198,9 +201,28 @@ fn holds_unseen_process(dir: &Path) -> bool {
     })
 }
 
-/// The cgroups in `dir` named exactly as a host names a sandbox's or a
-/// trial's, each a directory and not a link, in name order.
+/// The cgroups a host's subtree `dir` holds named exactly as a host names a
+/// sandbox's or a trial's, each a directory and not a link, in name order:
+/// those in its shared child, [`cgroup::SANDBOXES`], where a host makes them,
+/// and those beside it, where a host of an earlier build made them. A shared
+/// child that is a link, or not there, holds none.
 fn sandbox_cgroups(dir: &Path) -> std::io::Result<Vec<PathBuf>> {
+    let mut found = named_sandboxes(dir)?;
+    let shared = dir.join(cgroup::SANDBOXES);
+    if std::fs::symlink_metadata(&shared).is_ok_and(|meta| meta.is_dir()) {
+        match named_sandboxes(&shared) {
+            Ok(within) => found.extend(within),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+    }
+    found.sort();
+    Ok(found)
+}
+
+/// The cgroups directly in `dir` named as a host names a sandbox's or a
+/// trial's, each a directory and not a link.
+fn named_sandboxes(dir: &Path) -> std::io::Result<Vec<PathBuf>> {
     let mut found = Vec::new();
     for entry in std::fs::read_dir(dir)? {
         let entry = entry?;
@@ -213,7 +235,6 @@ fn sandbox_cgroups(dir: &Path) -> std::io::Result<Vec<PathBuf>> {
             found.push(entry.path());
         }
     }
-    found.sort();
     Ok(found)
 }
 
@@ -659,6 +680,43 @@ mod tests {
             found[0].sandboxes,
             [dir.join("preflight-100-0"), dir.join(SANDBOX)]
         );
+    }
+
+    // A host makes its sandboxes in its subtree's shared child, so recovery's
+    // walk reads it, beside the subtree itself, where a host of an earlier
+    // build made them; a shared child that is a link is no host's and is not
+    // entered, and in it, as beside it, only a name a host gives is taken.
+    #[test]
+    fn the_walk_reads_the_shared_child_and_the_subtree_an_earlier_build_used() {
+        let slice = tempfile::tempdir().unwrap();
+        let dir = scope(slice.path(), "oath-host-800-2.scope");
+        let shared = dir.join(cgroup::SANDBOXES);
+        let newer = "sandbox-0190a3c4-5b6d-7e8f-9a0b-1c2d3e4f5a6c";
+        mkdir(&shared.join(newer));
+        mkdir(&shared.join("preflight-800-4"));
+        mkdir(&shared.join("not-a-sandbox"));
+        let found = dead_scopes(slice.path(), &Table::default()).unwrap();
+        assert_eq!(
+            found[0].sandboxes,
+            [
+                dir.join("preflight-100-0"),
+                dir.join(SANDBOX),
+                shared.join("preflight-800-4"),
+                shared.join(newer),
+            ]
+        );
+        let own = tempfile::tempdir().unwrap();
+        mkdir(&own.path().join(cgroup::SANDBOXES).join(SANDBOX));
+        assert_eq!(
+            predecessor_cgroups(own.path(), 1).unwrap(),
+            [own.path().join(cgroup::SANDBOXES).join(SANDBOX)]
+        );
+        let elsewhere = tempfile::tempdir().unwrap();
+        mkdir(&elsewhere.path().join(newer));
+        let linked = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(elsewhere.path(), linked.path().join(cgroup::SANDBOXES))
+            .unwrap();
+        assert!(predecessor_cgroups(linked.path(), 1).unwrap().is_empty());
     }
 
     #[test]

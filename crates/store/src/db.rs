@@ -69,6 +69,14 @@ pub struct DatabaseConfig {
     pub check_integrity_on_open: bool,
     /// Which database this is: the operational store or the evaluation store.
     pub schema: migration::Schema,
+    /// How the type of the filesystem holding the store is read:
+    /// [`crate::paths::filesystem_type`], which a test replaces to stand in
+    /// for a filesystem it cannot mount.
+    pub filesystem: fn(&Path) -> std::io::Result<String>,
+    /// How the free space of the filesystem holding the store is read, for
+    /// `oath doctor`'s `disk_space_low`: [`crate::paths::free_bytes`], which
+    /// a test replaces to stand in for a disk it cannot fill.
+    pub free_space: fn(&Path) -> std::io::Result<u64>,
 }
 
 impl DatabaseConfig {
@@ -81,6 +89,8 @@ impl DatabaseConfig {
             synchronous: SynchronousMode::Full,
             check_integrity_on_open: false,
             schema: migration::Schema::Operational,
+            filesystem: crate::paths::filesystem_type,
+            free_space: crate::paths::free_bytes,
         }
     }
 
@@ -105,22 +115,40 @@ pub struct Database {
     path: PathBuf,
     config: DatabaseConfig,
     writer: Mutex<Connection>,
+    filesystem_warning: Option<String>,
+    tightened: Option<u32>,
 }
 
 impl Database {
     /// Open (creating if absent), configure, and migrate the database.
     ///
+    /// Its directory is made this user's alone first, as the host's own
+    /// roots are, a link or another user's refused and one open to others
+    /// tightened, which [`Self::notices`] says, so a store opened at a path outside
+    /// the data directory is held as the data directory is; and the store
+    /// is refused on a filesystem whose shared memory SQLite documents as
+    /// unsafe for its write-ahead log, and opened with a warning on FUSE.
+    ///
     /// # Errors
     ///
     /// Returns [`StoreError::Sqlite`] if the file cannot be opened or a pragma
     /// does not take, [`StoreError::Io`] if the parent directory cannot be
-    /// created, and [`StoreError::Migration`] if a migration fails.
+    /// created, [`StoreError::UnsafeDirectory`] for a directory that is a
+    /// link or another user's, [`StoreError::UnsafeFilesystem`] for a
+    /// filesystem it refuses, and [`StoreError::Migration`] if a migration
+    /// fails.
     pub fn open(config: DatabaseConfig) -> StoreResult<Self> {
+        let mut tightened = None;
         if let Some(parent) = config.path.parent()
             && !parent.as_os_str().is_empty()
+            && let crate::paths::RootSecured::Tightened { mode } =
+                crate::paths::secure_root(parent)?
         {
-            std::fs::create_dir_all(parent).map_err(|e| StoreError::io(parent.display(), e))?;
+            tracing::info!(directory = %parent.display(), mode = format!("{mode:04o}"),
+                "the store's directory was open to other users; it is now 0700, this user's alone");
+            tightened = Some(mode);
         }
+        let filesystem_warning = judge_filesystem(&config)?;
 
         let connection = Connection::open_with_flags(
             &config.path,
@@ -144,6 +172,8 @@ impl Database {
             path: config.path.clone(),
             config,
             writer: Mutex::new(connection),
+            filesystem_warning,
+            tightened,
         })
     }
 
@@ -163,6 +193,9 @@ impl Database {
                 id: config.path.display().to_string(),
             });
         }
+        // Refused on a filesystem the store is refused on, a reader too, and
+        // warned on FUSE; its directory is left as it is found.
+        let filesystem_warning = judge_filesystem(&config)?;
         let connection = Connection::open_with_flags(
             &config.path,
             OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
@@ -177,6 +210,8 @@ impl Database {
             path: config.path.clone(),
             config,
             writer: Mutex::new(connection),
+            filesystem_warning,
+            tightened: None,
         })
     }
 
@@ -184,6 +219,47 @@ impl Database {
     #[must_use]
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// How this store reads its filesystem's type, as it was opened with it.
+    pub(crate) fn filesystem_reader(&self) -> fn(&Path) -> std::io::Result<String> {
+        self.config.filesystem
+    }
+
+    /// How this store reads its filesystem's free space, as it was opened
+    /// with it.
+    pub(crate) fn free_space_reader(&self) -> fn(&Path) -> std::io::Result<u64> {
+        self.config.free_space
+    }
+
+    /// What the store said of its filesystem as it opened: that it is on
+    /// FUSE, which it opens on and a person may want to know, since a FUSE
+    /// filesystem may be a network's. `None` on a local one.
+    #[must_use]
+    pub fn filesystem_warning(&self) -> Option<&str> {
+        self.filesystem_warning.as_deref()
+    }
+
+    /// What its opening did that a person should be told, for a host to
+    /// say on its own channel, a command's standard error or a daemon's
+    /// log, rather than on whatever its log writes to: that its directory
+    /// was open to other users and is now its user's alone, and that it is
+    /// on FUSE. Both are written to the log at `info` too.
+    #[must_use]
+    pub fn notices(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        if let Some(mode) = self.tightened {
+            out.push(format!(
+                "the store's directory {} was open to other users (mode {mode:04o}); it is now \
+                 0700, this user's alone",
+                self.path
+                    .parent()
+                    .unwrap_or_else(|| Path::new("."))
+                    .display()
+            ));
+        }
+        out.extend(self.filesystem_warning.clone());
+        out
     }
 
     /// Borrow the single write connection.
@@ -299,6 +375,37 @@ fn scrub(connection: &Connection) -> StoreResult<bool> {
         Ok(blocked) => Ok(blocked == 0),
         Err(error) if held(&error) => Ok(false),
         Err(error) => Err(error.into()),
+    }
+}
+
+/// The store's filesystem, as `config` reads its type: refused among
+/// [`crate::paths::REFUSED_FILESYSTEMS`], and on FUSE opened with the
+/// warning this returns, also written to the log. A type that cannot be read
+/// refuses the store, failing closed.
+fn judge_filesystem(config: &DatabaseConfig) -> StoreResult<Option<String>> {
+    use crate::paths::FilesystemVerdict;
+    let dir = config
+        .path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let kind = (config.filesystem)(dir).map_err(|e| StoreError::io(dir.display(), e))?;
+    match crate::paths::judge_filesystem(&kind) {
+        FilesystemVerdict::Local => Ok(None),
+        FilesystemVerdict::Refused(filesystem) => Err(StoreError::UnsafeFilesystem {
+            path: dir.display().to_string(),
+            filesystem,
+        }),
+        FilesystemVerdict::Fuse(filesystem) => {
+            let warning = format!(
+                "the store at {} is on {filesystem}, a FUSE filesystem: it opens, since an \
+                 encrypted home is often FUSE and local, but its write-ahead log is safe only \
+                 if the filesystem is local to this machine",
+                dir.display()
+            );
+            tracing::info!(%warning, "the store is on FUSE");
+            Ok(Some(warning))
+        }
     }
 }
 

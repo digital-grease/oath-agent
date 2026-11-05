@@ -159,6 +159,29 @@ pub enum StoreError {
         artifact_id: String,
     },
 
+    /// A directory the host keeps its own state in, which it refuses: a
+    /// link, not a directory, or another user's.
+    #[error("{path} is refused: {reason}")]
+    UnsafeDirectory {
+        /// The directory.
+        path: String,
+        /// Why.
+        reason: &'static str,
+    },
+
+    /// A store on a filesystem whose shared memory SQLite documents as
+    /// unsafe for its write-ahead log, which it refuses to open on.
+    #[error(
+        "the store at {path} is on {filesystem}, a network or shared filesystem the store's \
+         write-ahead log cannot rely on; use a directory on a local disk"
+    )]
+    UnsafeFilesystem {
+        /// The store's directory.
+        path: String,
+        /// The filesystem's type, as the kernel's mount table names it.
+        filesystem: String,
+    },
+
     /// An event's payload exceeded the ledger's inline bound.
     #[error(
         "event {event_type} payload is {actual} bytes, over the {limit} byte inline bound; store it as an artifact"

@@ -264,6 +264,9 @@ pub(crate) struct TurnRunner<'a> {
     /// The project instruction files a root turn reads: `AGENTS.md` and
     /// the compatible names the host was configured.
     pub(crate) instruction_names: &'a crate::instructions::InstructionNames,
+    /// The free space a turn needs on the disk holding the store, read
+    /// before it starts and at each iteration.
+    pub(crate) disk_floor: &'a crate::disk::DiskFloor,
 }
 
 /// Runs a session's children, and follows its remote tasks, while its
@@ -463,6 +466,11 @@ impl TurnRunner<'_> {
         instruction: &str,
         trigger_event: EventId,
     ) -> RuntimeResult<TurnOutcome> {
+        // Below the floor a new turn is refused before anything of it is
+        // recorded.
+        self.disk_floor
+            .check(self.writer.database().path())
+            .map_err(RuntimeError::Refused)?;
         let turn_id: TurnId = self.writer.ids().next();
         let mut budget = TurnBudget::new(self.limits);
 
@@ -1726,6 +1734,11 @@ impl TurnRunner<'_> {
             if self.cancellation.is_cancelled() {
                 return Ok(LoopOutcome::Cancelled);
             }
+            // Below the floor a running turn ends `FAILED` here, at its next
+            // iteration, with room left to record why.
+            self.disk_floor
+                .check(self.writer.database().path())
+                .map_err(StopReason::Failed)?;
             // A paused session starts no model call: here, where the loop would
             // start one, whatever was in flight has finished, and the turn
             // waits durably on the pause until a person resumes the session. A

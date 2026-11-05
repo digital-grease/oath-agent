@@ -42,7 +42,12 @@
 //!   fourth the same walk masks every socket and FIFO it finds, git's own sockets in a `.git` among them (`CHANNEL_MASK`), and
 //!   where the kernel offers Landlock's restriction on connecting to a named socket (its ninth ABI, Linux 7.1) a step inside
 //!   each sandbox applies it before the command, the host's start having probed for it, and every spec says whether it was
-//!   applied ([`sandbox::landlock`]);
+//!   applied ([`sandbox::landlock`]); and since its fifth every sandbox's cgroup is made in one shared child of the host's
+//!   subtree, [`sandbox::cgroup::SANDBOXES`], bounded to three quarters of the machine and 4,096 tasks, the host's leaf asking
+//!   for 256 MiB of `memory.min`, every sandboxed process's `oom_score_adj` raised to [`sandbox::OOM_SCORE_ADJ`] by the
+//!   trampoline, recovery's walk reading the shared child; the filter's program and a process's secrets mapped onto the
+//!   launcher's descriptors 3 and 4 by `command-fds`, since a non-dumpable host's `/proc` is closed to its children; and every
+//!   launch forked from one long-lived thread, so `--die-with-parent` never ends a sandbox with the thread that asked for it;
 //! * [`secret_paths`]: secret paths, a protected class for reading, the built-in list, what policy files add and exempt, the
 //!   matcher in any case and in an 8.3 short form, the judge a walk applies, and a `.git/config`'s credentials found and
 //!   removed; `workspace.secret_path_read` is supported, the file tools asking it, a search leaving out what is not held

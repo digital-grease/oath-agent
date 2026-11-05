@@ -32,7 +32,16 @@
 //! a person accepted, and an instruction file's content as read and as accepted,
 //! which the walk reads; nothing writes them. Added doctor's
 //! `socket_restriction_unavailable`, information, which the runtime's half
-//! reports from the kernel's probe.
+//! reports from the kernel's probe. Its fifth made the host's own files its
+//! user's alone: [`paths::secure_root`] makes a root of the host's directories,
+//! and a store's own directory wherever [`Database::open`] opens one, `0700`,
+//! refuses a link or another user's, and tightens one open to others; the store
+//! refuses to open on a filesystem whose shared memory SQLite documents as
+//! unsafe for its write-ahead log and opens with a warning on FUSE; an
+//! artifact's blob is durable, its directory and a new shard's parent synced,
+//! before the record naming it, and a full disk at its write leaves nothing
+//! half-written; and doctor's `data_directory_exposed`, `disk_space_low` and
+//! `filesystem_unsafe`, the last a defect.
 //!
 //! # The shape of the thing
 //!

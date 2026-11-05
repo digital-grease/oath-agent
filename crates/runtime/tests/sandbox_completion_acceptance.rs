@@ -221,7 +221,7 @@ fn text(message: &str) -> Value {
 fn cgroup_of(process: &Process) -> PathBuf {
     HostSubtree::host()
         .expect("this host has a delegated cgroup subtree")
-        .path()
+        .sandboxes()
         .join(sandbox_cgroup_name(process.sandbox_id))
 }
 

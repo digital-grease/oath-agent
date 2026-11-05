@@ -253,6 +253,11 @@ impl Daemon {
         let db = Arc::new(Database::open(DatabaseConfig::new(paths::database_path(
             &config.data_dir,
         )))?);
+        // What the store's opening did that a person should know, in the
+        // daemon's log.
+        for notice in db.notices() {
+            tracing::warn!(%notice, "the store");
+        }
         let writer = Arc::new(EventWriter::new(
             Arc::clone(&db),
             Arc::clone(&clock),
@@ -3398,14 +3403,38 @@ fn consolidated(done: Option<oath_runtime::memory::Consolidation>) -> MemoryCons
 /// and an embedded command for its whole run; a second is refused rather than
 /// allowed to recover over the first.
 ///
+/// The data directory is judged first, before anything is made in it: made
+/// `0700` where it is not there, and refused where it is a link or another
+/// user's. One open to others is tightened by the store that opens in it next,
+/// which says so ([`oath_store::Database::notices`]).
+///
 /// # Errors
 ///
-/// Returns [`DaemonError::Configuration`] when another host holds it, or
-/// the lock file cannot be opened.
+/// Returns [`DaemonError::Configuration`] when another host holds it, the
+/// data directory is refused, or the lock file cannot be opened.
 pub fn hold_host_lock(data_dir: &std::path::Path) -> DaemonResult<std::fs::File> {
-    std::fs::create_dir_all(data_dir).map_err(|error| {
-        DaemonError::Configuration(format!("the data directory cannot be made: {error}"))
+    oath_store::paths::make_root(data_dir).map_err(|error| {
+        DaemonError::Configuration(format!("the data directory cannot be used: {error}"))
     })?;
+    lock_host(data_dir)
+}
+
+/// [`hold_host_lock`] for a reader that changes nothing, `oath doctor`: the
+/// data directory, which must be there, is refused where it is a link or
+/// another user's, and left as it is found otherwise, so doctor can say a root
+/// open to others rather than tighten it first.
+///
+/// # Errors
+///
+/// As [`hold_host_lock`].
+pub fn hold_host_lock_as_found(data_dir: &std::path::Path) -> DaemonResult<std::fs::File> {
+    oath_store::paths::check_root(data_dir).map_err(|error| {
+        DaemonError::Configuration(format!("the data directory cannot be used: {error}"))
+    })?;
+    lock_host(data_dir)
+}
+
+fn lock_host(data_dir: &std::path::Path) -> DaemonResult<std::fs::File> {
     let path = data_dir.join("host.lock");
     let file = std::fs::OpenOptions::new()
         .create(true)

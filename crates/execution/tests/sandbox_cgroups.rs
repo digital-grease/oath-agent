@@ -214,7 +214,7 @@ fn subtree() -> &'static HostSubtree {
 /// Where the cgroup of the sandbox `sandbox` is, in this host's subtree.
 fn cgroup_of(sandbox: SandboxId) -> PathBuf {
     let id = sandbox.to_string();
-    subtree().path().join(format!(
+    subtree().sandboxes().join(format!(
         "sandbox-{}",
         id.strip_prefix("sandbox_").unwrap_or(&id)
     ))
@@ -977,4 +977,461 @@ fn a_host_without_a_delegated_cgroup_runs_nothing_and_records_it() {
     let said = std::fs::read_to_string(&report).expect("the helper ran to its end");
     assert!(said.contains("no delegated cgroup"), "{said}");
     assert!(sleeping(NO_CGROUP_MARK).is_empty());
+}
+
+// ── Sandboxes together ─────────────────────────────────────
+
+/// This host's subtree, or `None`, said, where the machine gives none: a
+/// test of what the shared bounds do skips cleanly there, since a host
+/// without a delegated cgroup runs no sandbox at all.
+fn subtree_or_skip() -> Option<&'static HostSubtree> {
+    match HostSubtree::host() {
+        Ok(subtree) => Some(subtree),
+        // A subtree the machine delegated and the host refused for a reason
+        // of its own, its shared child among them, is the host's failure,
+        // and fails the test.
+        Err(refusal) if !refusal.detail.contains("no delegated cgroup") => {
+            panic!("the host refused its delegated subtree: {}", refusal.detail)
+        }
+        Err(refusal) => {
+            use std::io::Write as _;
+            let _ = writeln!(
+                std::io::stderr(),
+                "skipped: this host has no delegated cgroup ({}), and runs no sandbox",
+                refusal.detail
+            );
+            None
+        }
+    }
+}
+
+/// A shared bound of the subtree's set lower for one test, and put back.
+struct Lowered {
+    file: PathBuf,
+    was: String,
+}
+
+impl Lowered {
+    fn set(subtree: &HostSubtree, file: &str, value: &str) -> Self {
+        let file = subtree.sandboxes().join(file);
+        let was = std::fs::read_to_string(&file).unwrap().trim().to_owned();
+        std::fs::write(&file, value).unwrap();
+        Self { file, was }
+    }
+}
+
+impl Drop for Lowered {
+    fn drop(&mut self) {
+        let _ = std::fs::write(&self.file, &self.was);
+    }
+}
+
+/// Poll a held process until it ends, for at most sixty seconds.
+fn ended(
+    runtime: &tokio::runtime::Runtime,
+    supervisor: &ProcessSupervisor,
+    lab: &Lab,
+    process_id: ProcessId,
+) -> oath_execution::background::Report {
+    runtime.block_on(async {
+        tokio::time::timeout(Duration::from_secs(60), async {
+            loop {
+                let report = supervisor
+                    .held()
+                    .report(process_id, lab.world.agent_id)
+                    .unwrap();
+                if report.status.is_terminal() {
+                    return report;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("the process ended")
+    })
+}
+
+// (provisional, the numbers): every sandbox's cgroup is made in the subtree's
+// one shared child, bounded to three quarters of the machine and 4,096 tasks
+// before any is made; the host's leaf asks for 256 MiB kept under pressure
+// where its delegation allows.
+#[test]
+fn every_sandbox_is_made_in_the_shared_child_and_its_bounds_are_the_machines() {
+    let Some(subtree) = subtree_or_skip() else {
+        return;
+    };
+    let shared = subtree.sandboxes();
+    let read = |file: &str| std::fs::read_to_string(shared.join(file)).unwrap();
+    assert_eq!(
+        read("memory.max").trim(),
+        oath_execution::sandbox::sandboxes_memory_max_bytes().to_string()
+    );
+    assert_eq!(read("pids.max").trim(), "4096");
+    let enabled = read("cgroup.subtree_control");
+    for controller in ["memory", "pids", "cpu"] {
+        assert!(enabled.contains(controller), "{enabled}");
+    }
+    match subtree.host_memory_min() {
+        Some(min) => assert_eq!(
+            std::fs::read_to_string(subtree.path().join("host/memory.min"))
+                .unwrap()
+                .trim(),
+            min.to_string()
+        ),
+        None => {
+            use std::io::Write as _;
+            let _ = writeln!(
+                std::io::stderr(),
+                "this subtree's delegation does not allow memory.min: not checked"
+            );
+        }
+    }
+    let backend = bubblewrap();
+    let mark = marker(41);
+    let runtime = runtime();
+    let (spawned, _, _) = launched(
+        &runtime,
+        &backend,
+        &format!("echo ready; exec sleep {mark}"),
+    );
+    assert_eq!(
+        spawned.cgroup().unwrap().path().parent(),
+        Some(shared.as_path()),
+        "in the shared child"
+    );
+    end(&runtime, spawned);
+}
+
+// Several sandboxes, each allocating toward its own bound and within it, are
+// held under the shared bound together: the kernel ends the excess sandbox
+// whole, recorded MEMORY, and the host is alive and answering, a new sandbox
+// running after. The shared bound is lowered for this test, so the machine's
+// memory is never taken for real.
+#[test]
+fn several_sandboxes_within_their_own_bounds_are_held_under_the_shared_one_and_the_host_goes_on() {
+    let Some(subtree) = subtree_or_skip() else {
+        return;
+    };
+    let _lowered = Lowered::set(subtree, "memory.max", &(160u64 << 20).to_string());
+    let lab = Lab::new();
+    let context = lab.context();
+    let shrunk: Arc<dyn SandboxBackend> = Arc::new(Shrunk {
+        inner: bubblewrap(),
+        memory_max_bytes: Some(128 << 20),
+        tasks_max: None,
+    });
+    let supervisor = lab.supervisor(shrunk);
+    let runtime = runtime();
+    let script = "python3 -c 'import time; held = b\"x\" * (90 << 20); time.sleep(8)'";
+    let started: Vec<ProcessId> = (0..3)
+        .map(|_| {
+            runtime
+                .block_on(supervisor.start(lab.launch(&context, script)))
+                .unwrap()
+        })
+        .collect();
+    let reports: Vec<_> = started
+        .iter()
+        .map(|id| ended(&runtime, &supervisor, &lab, *id))
+        .collect();
+    let by_memory = reports
+        .iter()
+        .filter(|r| r.limit_reached == Some(LimitReached::Memory))
+        .count();
+    assert!(by_memory >= 1, "the excess was ended: {reports:?}");
+    for report in &reports {
+        match report.limit_reached {
+            Some(LimitReached::Memory) => {
+                assert_eq!(report.status, ProcessStatus::Failed, "{report:?}");
+                assert_eq!(
+                    lab.process(report.process_id).limit_reached,
+                    Some(LimitReached::Memory)
+                );
+            }
+            _ => assert_eq!(report.exit_code, Some(0), "{report:?}"),
+        }
+    }
+    assert!(
+        reports.iter().any(|r| r.exit_code == Some(0)),
+        "and the rest went on: {reports:?}"
+    );
+    let events = std::fs::read_to_string(subtree.sandboxes().join("memory.events")).unwrap();
+    assert!(
+        events
+            .lines()
+            .any(|l| l.starts_with("oom ") && l != "oom 0"),
+        "the shared bound was the one reached: {events}"
+    );
+    drop(_lowered);
+    // The host goes on: a new sandbox runs.
+    let after = lab.run(Arc::new(bubblewrap()), "echo after");
+    assert_eq!(after.exit_code, Some(0));
+    runtime.block_on(supervisor.shutdown());
+}
+
+// Tasks across many sandboxes are held under the shared bound, each sandbox
+// within its own: a second sandbox's forks are refused once the first holds
+// most of the shared count, and the shared child says its bound was reached.
+#[test]
+fn tasks_across_sandboxes_are_held_under_the_shared_bound() {
+    let Some(subtree) = subtree_or_skip() else {
+        return;
+    };
+    let _lowered = Lowered::set(subtree, "pids.max", "48");
+    let lab = Lab::new();
+    let context = lab.context();
+    let supervisor = lab.supervisor(Arc::new(bubblewrap()));
+    let runtime = runtime();
+    let first = marker(43);
+    let holder = runtime
+        .block_on(supervisor.start(lab.launch(
+            &context,
+            &format!("for i in $(seq 30); do sleep {first} & done; wait"),
+        )))
+        .unwrap();
+    assert!(
+        within_twenty_seconds(|| sleeping(&first).len() == 30),
+        "the first holds thirty"
+    );
+    let second = lab.run(
+        Arc::new(bubblewrap()),
+        "python3 -c '
+import os, time
+started = 0
+for _ in range(30):
+    try:
+        if os.fork() == 0:
+            time.sleep(1)
+            os._exit(0)
+        started += 1
+    except OSError:
+        print(\"refused\")
+        break
+print(\"started\", started)
+'",
+    );
+    let out = match &second.stdout {
+        oath_execution::ResultPayload::Inline { text } => text.clone(),
+        other => panic!("{other:?}"),
+    };
+    assert!(out.contains("refused"), "{out}");
+    let started: u32 = out
+        .lines()
+        .find_map(|l| l.strip_prefix("started "))
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!(started < 30, "{out}");
+    let events = std::fs::read_to_string(subtree.sandboxes().join("pids.events")).unwrap();
+    assert!(
+        events
+            .lines()
+            .any(|l| l.starts_with("max ") && l != "max 0"),
+        "{events}"
+    );
+    runtime.block_on(supervisor.shutdown());
+    let _ = holder;
+    assert!(within_twenty_seconds(|| sleeping(&first).is_empty()));
+}
+
+// (provisional, 500): every process of a sandbox is before the host in the
+// kernel's choice under memory pressure, bubblewrap's own and the command's
+// alike, raised by the trampoline before it became bubblewrap.
+#[test]
+fn the_hosts_score_under_memory_pressure_is_below_every_sandboxed_processs() {
+    let backend = bubblewrap();
+    let mark = marker(47);
+    let runtime = runtime();
+    let (spawned, _, out) = launched(
+        &runtime,
+        &backend,
+        &format!("cat /proc/self/oom_score_adj; echo ready; exec sleep {mark}"),
+    );
+    let score = |pid: &str| -> i32 {
+        std::fs::read_to_string(format!("/proc/{pid}/oom_score_adj"))
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap()
+    };
+    let host = score("self");
+    let inside: i32 = out.lines().next().unwrap().trim().parse().unwrap();
+    assert_eq!(
+        inside,
+        oath_execution::sandbox::oom_score_adj_above(Some(host))
+    );
+    assert!(
+        inside > host || inside == 1000,
+        "{inside} above the host's {host}"
+    );
+    let cgroup = spawned.cgroup().unwrap().path().to_owned();
+    let command = the_command(&mark);
+    for pid in std::fs::read_to_string(cgroup.join("cgroup.procs"))
+        .unwrap()
+        .split_whitespace()
+    {
+        assert_eq!(score(pid), inside, "every process of the sandbox, {pid}");
+    }
+    assert_eq!(score(&command.to_string()), inside);
+    end(&runtime, spawned);
+}
+
+// ── The thread a sandbox is launched ─────
+
+/// A long-running sandbox spawned by `spawn`, which runs on a thread of its
+/// own choosing, and its marker.
+fn spawned_by(
+    runtime: &tokio::runtime::Runtime,
+    salt: u32,
+    spawn: impl FnOnce(BubblewrapBackend, PreparedSandbox, CommandLine, String) -> Spawned,
+) -> (Spawned, String) {
+    let backend = bubblewrap();
+    let mark = marker(salt);
+    let layout = SystemLayout::discover();
+    let spec = derive_spec(WorkspaceAccess::Hidden, false, &layout);
+    let bindings = HostBindings {
+        workspace_root: PathBuf::from("/nonexistent"),
+        layout,
+        python_runtime: None,
+        extensions: Default::default(),
+        reserved: Default::default(),
+        egress: None,
+        masks: None,
+        landlock: None,
+    };
+    let prepared = runtime.block_on(backend.prepare(&spec, &bindings)).unwrap();
+    let command = CommandLine {
+        program: "/bin/sh".into(),
+        args: vec!["-c".into(), format!("exec sleep {mark}")],
+    };
+    (spawn(backend, prepared, command, mark.clone()), mark)
+}
+
+/// Whether the sandbox whose command is `sleep <mark>` is still running a
+/// second and a half after its launching thread ended, checked again
+/// through that time.
+fn outlives_its_thread(mark: &str) -> bool {
+    let deadline = std::time::Instant::now() + Duration::from_millis(1500);
+    while std::time::Instant::now() < deadline {
+        if sleeping(mark).len() != 1 {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    true
+}
+
+// Bubblewrap's `--die-with-parent` ties a sandbox to the thread that forked it;
+// a long-running sandbox launched from a dedicated thread that then exits keeps
+// running, every launch being forked from the host's own launcher thread, and
+// ends by its stop.
+#[test]
+fn a_sandbox_launched_from_a_thread_that_exits_keeps_running_until_it_is_stopped() {
+    let runtime = runtime();
+    let handle = runtime.handle().clone();
+    let (spawned, mark) = spawned_by(&runtime, 51, move |backend, prepared, command, mark| {
+        std::thread::spawn(move || {
+            let _entered = handle.enter();
+            let spawned = backend
+                .spawn(&prepared, SandboxId::generate(), "/", &command, false)
+                .unwrap();
+            // The thread lives until the sandbox is built and its command
+            // runs, so bubblewrap has asked to die with its parent before
+            // the thread ends, as a thread doing more work after a launch
+            // would; then it ends.
+            assert!(
+                within_twenty_seconds(|| sleeping(&mark).len() == 1),
+                "it runs"
+            );
+            spawned
+        })
+        .join()
+        .unwrap()
+    });
+    assert!(
+        within_twenty_seconds(|| sleeping(&mark).len() == 1),
+        "it runs"
+    );
+    assert!(
+        outlives_its_thread(&mark),
+        "it outlived the thread that asked for it"
+    );
+    end(&runtime, spawned);
+    assert!(sleeping(&mark).is_empty(), "and ended by its stop");
+}
+
+// One launched from the blocking pool keeps running past the pool thread's
+// keep-alive, once that thread has gone, and ends when it is dropped.
+#[test]
+fn a_sandbox_launched_from_the_blocking_pool_outlives_the_pools_thread_and_ends_when_dropped() {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .thread_keep_alive(Duration::from_millis(100))
+        .enable_all()
+        .build()
+        .unwrap();
+    let (tid_sender, tid) = std::sync::mpsc::channel();
+    let spawned_on = runtime.handle().clone();
+    let (spawned, mark) = spawned_by(&runtime, 53, move |backend, prepared, command, _| {
+        spawned_on
+            .block_on(spawned_on.spawn_blocking(move || {
+                // `<pid>/task/<tid>`, this thread's own.
+                let own = std::fs::read_link("/proc/thread-self").unwrap();
+                tid_sender
+                    .send(own.file_name().unwrap().to_string_lossy().into_owned())
+                    .unwrap();
+                backend
+                    .spawn(&prepared, SandboxId::generate(), "/", &command, false)
+                    .unwrap()
+            }))
+            .unwrap()
+    });
+    let tid = tid.recv().unwrap();
+    assert!(
+        within_twenty_seconds(|| !Path::new(&format!("/proc/self/task/{tid}")).exists()),
+        "the pool's thread went past its keep-alive"
+    );
+    assert!(outlives_its_thread(&mark), "the sandbox outlived it");
+    let cgroup = spawned.cgroup().unwrap().path().to_owned();
+    let entered = runtime.enter();
+    drop(spawned);
+    drop(entered);
+    assert!(
+        within_twenty_seconds(|| sleeping(&mark).is_empty() && !cgroup.exists()),
+        "ended when dropped"
+    );
+}
+
+// The launcher thread every sandbox is forked from is one thread of the host's,
+// the same for every launch.
+#[test]
+fn every_launch_is_forked_from_one_launcher_thread() {
+    let backend = bubblewrap();
+    let runtime = runtime();
+    let (first, _, _) = launched(&runtime, &backend, "echo ready; exec sleep 30");
+    let (second, _, _) = launched(&runtime, &backend, "echo ready; exec sleep 30");
+    let launchers: Vec<u32> = std::fs::read_dir("/proc/self/task")
+        .unwrap()
+        .flatten()
+        .filter(|task| {
+            std::fs::read_to_string(task.path().join("comm"))
+                .is_ok_and(|comm| comm.trim() == "oath-sandbox-la")
+        })
+        .filter_map(|task| task.file_name().to_str()?.parse().ok())
+        .collect();
+    assert_eq!(launchers.len(), 1, "{launchers:?}");
+    for spawned in [&first, &second] {
+        let launcher = spawned.child.id().unwrap();
+        let parent: u32 = std::fs::read_to_string(format!("/proc/{launcher}/status"))
+            .unwrap()
+            .lines()
+            .find_map(|l| l.strip_prefix("PPid:"))
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        assert_eq!(parent, std::process::id(), "a child of the host process");
+    }
+    end(&runtime, first);
+    end(&runtime, second);
 }

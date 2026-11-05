@@ -23,6 +23,10 @@ fault-injection = ["oath-core/fault-injection"]
 oath-core = { workspace = true }
 
 blake3 = { workspace = true }
+# The host's roots made and judged through a descriptor opened without
+# following a link, the store's free space and its filesystem's type, with no
+# `unsafe` code of the crate's own.
+rustix = { workspace = true }
 rusqlite = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
@@ -32,8 +36,18 @@ tracing = { workspace = true }
 zstd = { workspace = true }
 
 [dev-dependencies]
+rustix = { workspace = true }
 tempfile = { workspace = true }
 
 [[test]]
 name = "integration"
 path = "tests/main.rs"
+
+# An artifact's blob renamed, its directory and a new shard's parent
+# synced, in that order and before its record, seen by functions the test
+# arms at the store's failpoints: the failpoints exist only under the feature,
+# so a plain `cargo test --workspace` skips it.
+[[test]]
+name = "artifact_durability"
+path = "tests/artifact_durability.rs"
+required-features = ["fault-injection"]

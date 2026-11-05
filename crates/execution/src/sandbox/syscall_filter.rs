@@ -7,18 +7,22 @@
 //! kernel's `struct sock_filter` array is made of: what bubblewrap's
 //! `--seccomp FD` reads from a descriptor.
 //!
-//! **Its delivery** is D, with no `unsafe` code. The host writes the program
-//! once into a memfd made close-on-exec and sealed against every write, shrink
-//! and grow ([`SealedFilter`]), so the bytes bubblewrap reads are provably
-//! those the host built, and no process the host starts inherits it. The
-//! launch's trampoline, a fixed shell script the backend runs in place of
-//! bubblewrap, opens it again through `/proc/<host pid>/fd/<n>` on descriptor 3
-//! as it becomes bubblewrap, and bubblewrap, given `--seccomp 3`, applies it to
-//! the command once the sandbox is built; every descendant inherits it. A
-//! trampoline that cannot open it ends before bubblewrap runs, which the
-//! preflight reports as a refusal. [`program_for_launch`] builds the program a
-//! spec names before every launch, and refuses a spec naming no filter or one
-//! this host cannot build.
+//! **Its delivery** is D, with no `unsafe` code of this crate's own. The host
+//! writes the program once into a memfd made close-on-exec and sealed against
+//! every write, shrink and grow ([`SealedFilter`]), so the bytes bubblewrap
+//! reads are provably those the host built, and no process the host starts
+//! inherits it. Each launch opens it again, through the host's own
+//! `/proc/self/fd/<n>`, for a description of its own read from the start, and
+//! the host maps that onto descriptor 3 of the launch's trampoline, a fixed
+//! shell script the backend runs in place of bubblewrap, which checks it is
+//! there and becomes bubblewrap; bubblewrap, given `--seccomp 3`, applies it to
+//! the command once the sandbox is built, and every descendant inherits it. The
+//! trampoline opened it through `/proc/<host pid>/fd/<n>` itself; a host made
+//! non-dumpable, so a crash hands nothing to the coredump service, closes that
+//! to its own children, so the host maps it instead. A trampoline without it
+//! ends before bubblewrap runs, which the preflight reports as a refusal.
+//! [`program_for_launch`] builds the program a spec names before every launch,
+//! and refuses a spec naming no filter or one this host cannot build.
 //!
 //! # Its shape
 //!
@@ -497,14 +501,15 @@ pub fn program_for_launch(spec: &SandboxSpec) -> Result<SyscallFilterProgram, Sa
 }
 
 /// A filter's program, held by the host in a memfd sealed against every
-/// change, for a launch's trampoline to open.
+/// change, for each launch to open again.
 ///
 /// Made close-on-exec, so no process the host starts inherits it: a launch
-/// opens it again by path, [`SealedFilter::path`], which names the host's own
-/// descriptor through `/proc`, and gets a description of its own, reading
-/// from the start. Sealed against writes, shrinking and growing, and against
-/// further sealing, once the program is written, so nothing, the host
-/// included, can change the bytes a launch reads.
+/// opens it again by path, [`SealedFilter::reopen`], through the host's own
+/// `/proc/self/fd`, for a description of its own, reading from the start,
+/// which the host maps onto the launcher's descriptor 3. Sealed against
+/// writes, shrinking and growing, and against further sealing, once the
+/// program is written, so nothing, the host included, can change the bytes
+/// a launch reads.
 #[derive(Debug)]
 pub struct SealedFilter {
     fd: std::os::fd::OwnedFd,
@@ -527,19 +532,27 @@ impl SealedFilter {
             SealFlags::WRITE | SealFlags::SHRINK | SealFlags::GROW | SealFlags::SEAL,
         )?;
         let fd = std::os::fd::OwnedFd::from(file);
-        let path = std::path::PathBuf::from(format!(
-            "/proc/{}/fd/{}",
-            std::process::id(),
-            fd.as_raw_fd()
-        ));
+        let path = std::path::PathBuf::from(format!("/proc/self/fd/{}", fd.as_raw_fd()));
         Ok(Self { fd, path })
     }
 
-    /// Where a child of the host opens it: the host's own descriptor, through
-    /// `/proc`.
+    /// Where the host opens it again: its own descriptor, through its own
+    /// `/proc/self`, which a non-dumpable host may still open and no other
+    /// process reaches as this host's.
     #[must_use]
     pub fn path(&self) -> &std::path::Path {
         &self.path
+    }
+
+    /// A description of its own, read-only, close-on-exec and reading from
+    /// the start: what a launch maps onto the launcher's descriptor 3, so
+    /// one launch's read leaves the next one's at the start.
+    ///
+    /// # Errors
+    ///
+    /// Returns the failure to open it.
+    pub fn reopen(&self) -> std::io::Result<std::os::fd::OwnedFd> {
+        reopen(&self.path)
     }
 
     /// The descriptor the host holds it on.
@@ -547,6 +560,17 @@ impl SealedFilter {
     pub fn as_fd(&self) -> std::os::fd::BorrowedFd<'_> {
         std::os::fd::AsFd::as_fd(&self.fd)
     }
+}
+
+/// `path`, one of the host's own descriptors through `/proc/self/fd`,
+/// opened again read-only and close-on-exec, for a description of its own.
+pub(crate) fn reopen(path: &std::path::Path) -> std::io::Result<std::os::fd::OwnedFd> {
+    use rustix::fs::{Mode, OFlags};
+    Ok(rustix::fs::open(
+        path,
+        OFlags::RDONLY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?)
 }
 
 /// The sealed memfds of the programs this host has launched with, one a

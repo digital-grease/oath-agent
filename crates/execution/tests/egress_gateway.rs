@@ -647,6 +647,69 @@ def run(action):
         if op == 'sleep':
             time.sleep(action['seconds'])
             return {'status': 'slept'}
+        if op == 'write':
+            # Every way to change what is at a path, each of which changes
+            # nothing if it were let through: opened for writing, its mode
+            # set to what it is, truncated to its size, or a file made in
+            # it; each refusal's errno.
+            path = action['path']
+            found = {'status': 'refused'}
+            def tried(name, attempt):
+                try:
+                    attempt()
+                    found[name] = 'done'
+                    found['status'] = 'changed'
+                except OSError as e:
+                    found[name] = e.errno
+            mode = os.stat(path).st_mode & 0o7777
+            if os.path.isdir(path):
+                tried('create', lambda: os.close(os.open(os.path.join(path, 'oath-planted'), os.O_WRONLY | os.O_CREAT, 0o644)))
+            else:
+                tried('open', lambda: os.close(os.open(path, os.O_WRONLY | os.O_APPEND)))
+                tried('truncate', lambda: os.truncate(path, os.stat(path).st_size))
+            tried('chmod', lambda: os.chmod(path, mode))
+            return found
+        if op == 'bend':
+            # The forwarder's server: written through its image, traced if
+            # the kernel lets the command, and killed.
+            import ctypes
+            server = None
+            for entry in os.listdir('/proc'):
+                if entry.isdigit():
+                    try:
+                        line = open('/proc/%s/cmdline' % entry, 'rb').read().split(b'\0')
+                    except OSError:
+                        continue
+                    if line[0].decode() == action['binary'] and b'serve' in line:
+                        server = int(entry)
+            if server is None:
+                return {'status': 'absent'}
+            found = {'status': 'bent'}
+            try:
+                os.close(os.open('/proc/%d/exe' % server, os.O_WRONLY | os.O_APPEND))
+                found['exe'] = 'written'
+            except OSError as e:
+                found['exe'] = 'refused %d' % e.errno
+            libc = ctypes.CDLL(None, use_errno=True)
+            if libc.ptrace(16, server, 0, 0) == 0:
+                os.waitpid(server, 0x40000000)
+                found['trace'] = 'traced'
+            else:
+                found['trace'] = 'refused %d' % ctypes.get_errno()
+            os.kill(server, 9)
+            for _ in range(200):
+                if not os.path.exists('/proc/%d' % server):
+                    break
+                time.sleep(0.05)
+            found['kill'] = 'gone' if not os.path.exists('/proc/%d' % server) else 'alive'
+            return found
+        if op == 'gateway':
+            s = socket.socket(socket.AF_UNIX)
+            s.settimeout(20)
+            s.connect(action['socket'])
+            s.sendall(('CONNECT %s:%d HTTP/1.1\r\nHost: %s:%d\r\n\r\n'
+                       % (action['host'], action['port'], action['host'], action['port'])).encode())
+            return {'status': status_of(s)}
     except Exception as e:
         return {'status': 'error', 'error': type(e).__name__, 'errno': getattr(e, 'errno', None)}
     return {'status': 'unknown'}
@@ -813,6 +876,100 @@ fn a_sandbox_restricted_by_landlock_still_reaches_its_gateway() {
         spec.landlock,
         Some(oath_core::sandbox::LandlockRestriction::Applied)
     );
+}
+
+// 's carried item: inside a networked sandbox the host's own binary, bound
+// read-only as the forwarder at `/opt/oath/bin/oath` and, where the kernel
+// offers Landlock's restriction, as the Landlock step at
+// `/opt/oath/bin/oath-landlock`, is written through neither place, nor through
+// the forwarder's `/proc/<pid>/exe`, nor are the certificate roots the sandbox
+// is shown; the binary on the host, owned by its user as a build or `cargo
+// install` leaves it, is unchanged. And the command may try to trace the
+// forwarder and may kill it, which changes nothing the gateway allows: a
+// destination not granted is still refused through the gateway's own socket,
+// and one granted still reached.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_host_binary_is_written_through_no_place_and_bending_its_forwarder_changes_nothing() {
+    use oath_execution::sandbox::landlock::{Landlock, Probe, TARGET, probe};
+    let mut lab = Lab::new();
+    let landlock = probe() == Probe::Offered;
+    if landlock {
+        lab.landlock = Some(Landlock::new(
+            Probe::Offered,
+            Some(crate::sandbox_adversarial::test_landlock_step()),
+        ));
+    } else {
+        use std::io::Write as _;
+        let _ = writeln!(
+            std::io::stderr(),
+            "this kernel offers no Landlock restriction, so no Landlock step is bound: its place is not checked"
+        );
+    }
+    let binary = std::env::current_exe().unwrap();
+    let digest = || blake3::hash(&std::fs::read(&binary).unwrap());
+    let before = digest();
+    let p = lab.port();
+    let layout = oath_execution::sandbox::SystemLayout::discover();
+    let forwarder = oath_execution::egress::FORWARDER_TARGET;
+    let mut actions = vec![serde_json::json!({"op": "write", "path": forwarder})];
+    if landlock {
+        actions.push(serde_json::json!({"op": "write", "path": TARGET}));
+    }
+    for certificates in layout.certificates() {
+        actions.push(serde_json::json!({"op": "write", "path": certificates}));
+    }
+    let socket = oath_execution::egress::SOCKET_TARGET;
+    actions.extend([
+        serde_json::json!({"op": "bend", "binary": forwarder}),
+        serde_json::json!({"op": "connect", "host": "service.example.com", "port": p}),
+        serde_json::json!({"op": "gateway", "socket": socket, "host": "service.example.com", "port": p}),
+        serde_json::json!({"op": "gateway", "socket": socket, "host": "elsewhere.invalid", "port": p}),
+    ]);
+    let found = lab.probe(&serde_json::Value::Array(actions));
+    let (written, rest) = found.split_at(found.len() - 4);
+    assert!(written.len() >= 2, "a certificate root is shown: {found:?}");
+    for attempt in written {
+        assert_eq!(attempt["status"], "refused", "{found:?}");
+        // Read-only where it is mounted, whatever else refuses it first: a
+        // running binary is busy for writing, a root's file is not the
+        // user's, but its mode is refused by the mount alone.
+        assert_eq!(attempt["chmod"], 30, "EROFS: {found:?}");
+    }
+    let bent = &rest[0];
+    assert_eq!(bent["status"], "bent", "{found:?}");
+    assert!(
+        bent["exe"]
+            .as_str()
+            .is_some_and(|e| e.starts_with("refused")),
+        "{bent:?}"
+    );
+    assert!(
+        bent["trace"]
+            .as_str()
+            .is_some_and(|t| t == "traced" || t.starts_with("refused")),
+        "{bent:?}"
+    );
+    assert_eq!(bent["kill"], "gone", "{bent:?}");
+    assert_eq!(
+        rest[1]["status"], "error",
+        "the proxy's port went with it: {found:?}"
+    );
+    assert_eq!(
+        rest[2]["status"], "200",
+        "a granted destination is still reached: {found:?}"
+    );
+    assert_eq!(
+        rest[3]["status"], "403",
+        "one not granted is still refused: {found:?}"
+    );
+    assert!(
+        lab.denied()
+            .iter()
+            .any(|d| d.host == "elsewhere.invalid" && d.reason == EgressDenialReason::NotGranted),
+        "and its refusal recorded"
+    );
+    assert_eq!(digest(), before, "the binary on the host is unchanged");
 }
 
 // ── Refusals ───────────────────────────────────────────────────────────────
@@ -1439,7 +1596,7 @@ fn the_forwarder_runs_filtered_in_the_sandboxs_cgroup_and_the_gateway_ends_with_
             0o700
         );
         let subtree = oath_execution::sandbox::cgroup::HostSubtree::host().unwrap();
-        let cgroups: Vec<PathBuf> = std::fs::read_dir(subtree.path())
+        let cgroups: Vec<PathBuf> = std::fs::read_dir(subtree.sandboxes())
             .unwrap()
             .flatten()
             .map(|e| e.path())

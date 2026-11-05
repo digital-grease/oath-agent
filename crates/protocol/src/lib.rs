@@ -52,7 +52,9 @@
 //! Added a pending approval's `arguments`, what the call it stalls sends
 //! ([`dto::ApprovalArguments`]), absent joins them; an answer's `cut_off` on its
 //! message's frame; and the acceptance of an integration's tools and a change of
-//! account withheld.
+//! account withheld. Its fifth made the client socket's directory its user's alone:
+//! made `0700`, a link or another user's refused, never chmodded through a link
+//! ([`transport`]).
 
 #![forbid(unsafe_code)]
 

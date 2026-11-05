@@ -77,6 +77,14 @@ seccompiler = { version = "0.5", default-features = false }
 # `unsafe` code of its own; MIT OR Apache-2.0, over `enumflags2`, `libc` and
 # `thiserror`, all already in the tree.
 landlock = "0.4.7"
+# Linux only, and only for the sandbox's launch: the syscall filter's
+# program and a process's secrets mapped onto the launcher's descriptors 3
+# and 4, since a host made non-dumpable, so a crash hands nothing to the
+# coredump service, closes its `/proc/<pid>/fd` to its own children. Google's
+# crate, Apache-2.0, over `nix`'s `fcntl` and `dup2` (MIT), run in the child
+# before it executes the launcher: the one `unsafe` step a mapping takes is the
+# dependency's, and the workspace keeps none of its own.
+command-fds = { version = "0.3.3", features = ["tokio"] }
 libc = "0.2"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }

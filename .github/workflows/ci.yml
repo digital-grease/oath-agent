@@ -137,6 +137,7 @@ jobs:
           cargo clippy -p oath-cli --all-targets --features fault-injection -- -D warnings
           cargo clippy -p oath-execution --all-targets --features fault-injection -- -D warnings
           cargo clippy -p oath-runtime --all-targets --features fault-injection -- -D warnings
+          cargo clippy -p oath-store --all-targets --features fault-injection -- -D warnings
 
       - name: Build
         run: cargo build --workspace --all-targets
@@ -153,12 +154,14 @@ jobs:
       # The failpoints and their matrix exist only under the fault-injection
       # feature; the binary is pointed at a fake ChatGPT issuer only under
       # test-issuer, which fault-injection implies. The file tools' and the
-      # walkers' swaps are made at their failpoints too.
+      # walkers' swaps are made at their failpoints too, and an artifact's write
+      # is read in order at the store's.
       - name: Fault injection matrix and ChatGPT accounts
         run: |
           cargo nextest run -p oath-cli --features fault-injection --test fault_matrix --test plan_accounts --profile ci
           cargo nextest run -p oath-execution --features fault-injection --test handle_races --profile ci
           cargo nextest run -p oath-runtime --features fault-injection --test handle_races --profile ci
+          cargo nextest run -p oath-store --features fault-injection --test artifact_durability --profile ci
 
       # Repository layout: generated artifacts are deterministic and CI checks
       # that the checked-in copies match.

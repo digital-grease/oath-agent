@@ -86,7 +86,7 @@ pub const POINTS: &[(&str, &str)] = &[
     ),
     (
         "publish.journal_opened",
-        "a publish's journal open, no file written",
+        "a publish's journal open, no file written: an abort, or a full disk undoing the publish",
     ),
     (
         "publish.file_written",
@@ -131,11 +131,19 @@ pub const POINTS: &[(&str, &str)] = &[
     ),
     (
         "artifact.temporary_written",
-        "an artifact's temporary written, not renamed",
+        "an artifact's temporary written, not renamed: an abort, or a full disk refusing the artifact",
+    ),
+    (
+        "artifact.renamed",
+        "an artifact's blob renamed into place, its directory not yet synced",
+    ),
+    (
+        "artifact.directory_synced",
+        "a directory an artifact's blob was renamed into synced, or its new shard's parent",
     ),
     (
         "artifact.blob_stored",
-        "an artifact's blob in place, its catalog row not committed",
+        "an artifact's blob in place and durable, its catalog row not committed: an abort, or a full disk refusing the artifact",
     ),
     (
         "promote.written",
@@ -264,7 +272,9 @@ impl Injected {
             Self::Full => std::io::ErrorKind::StorageFull,
             Self::ReadOnly => std::io::ErrorKind::ReadOnlyFilesystem,
         };
-        std::io::Error::new(kind, format!("injected at failpoint {point}"))
+        // Saying what the system would say first, so a refusal carries the
+        // disk's reason as a real one would.
+        std::io::Error::new(kind, format!("{kind}, injected at failpoint {point}"))
     }
 }
 

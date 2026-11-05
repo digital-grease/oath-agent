@@ -890,6 +890,34 @@ fn a_child_lent_to_a_join_from_code_parks_again_once_the_join_has_what_it_waits_
 // from none, starting three more beside the two paused, five at once.
 #[test]
 fn a_join_from_code_in_a_woken_turn_counts_the_paused_children_against_its_slots() {
+    join_counting_the_paused_children();
+}
+
+// 's "As built": the deepest path the suite has, the join above, runs within
+// half the stack a host gives every thread of its async runtime
+// (`HOST_THREAD_STACK_BYTES`), so a host keeps at least that margin on it. A
+// change that grows it past half overflows here, and is the one to box a future
+// or raise the stack. Measured when it was written: just under 2 MiB in a debug
+// build, and far less in a release one.
+#[test]
+fn the_deepest_path_runs_within_half_the_stack_a_hosts_threads_are_given() {
+    let half = oath_runtime::HOST_THREAD_STACK_BYTES / 2;
+    assert_eq!(
+        half,
+        4 << 20,
+        "provisional, the fifth unit's: 8 MiB a thread"
+    );
+    std::thread::Builder::new()
+        .name("half-the-host-stack".to_owned())
+        .stack_size(half)
+        .spawn(join_counting_the_paused_children)
+        .unwrap()
+        .join()
+        .expect("the deepest path ran within half the host's thread stack");
+}
+
+/// The join of [`a_join_from_code_in_a_woken_turn_counts_the_paused_children_against_its_slots`].
+fn join_counting_the_paused_children() {
     let servers = Servers::start();
     let lab = Lab::on(servers.host(Kind::Children));
     let seeded = lab.seed();

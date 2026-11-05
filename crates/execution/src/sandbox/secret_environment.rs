@@ -8,18 +8,18 @@
 //! VALUE`), and reads further arguments from a descriptor with `--args FD`,
 //! NUL-separated. So the host writes each value's `--setenv` into a memfd,
 //! sealed against every change once written, as the syscall filter's
-//! program is ([`super::syscall_filter::SealedFilter`]), and the launch's
-//! trampoline opens it on descriptor 4 through `/proc` for `--args 4`: the
-//! command line says `--args 4` and nothing more. bubblewrap reads it while
-//! it parses its arguments, before it builds the sandbox, and closes it, so
-//! the command never inherits it.
+//! program is ([`super::syscall_filter::SealedFilter`]), and the host opens
+//! it again and maps it onto the launch's trampoline's descriptor 4 for
+//! `--args 4`: the command line says `--args 4` and nothing more. bubblewrap
+//! reads it while it parses its arguments, before it builds the sandbox,
+//! and closes it, so the command never inherits it.
 //!
 //! The memfd is close-on-exec, so no other process the host starts inherits
 //! it, and sealed, so nothing can add an argument to it between the host's
 //! write and bubblewrap's read: a written `--bind` would be a sandbox
-//! escape. Like every descriptor of the host's, it is readable through
-//! `/proc` by the host's own user, as the launcher's environment would be.
-//! It is held until its process ends.
+//! escape. The host is non-dumpable from its start, so no other process of its
+//! user reads it through `/proc`, as the trampoline once did. It is held until
+//! its process ends.
 
 use std::os::fd::AsRawFd as _;
 
@@ -82,11 +82,7 @@ impl SealedSecrets {
             SealFlags::WRITE | SealFlags::SHRINK | SealFlags::GROW | SealFlags::SEAL,
         )?;
         let fd = std::os::fd::OwnedFd::from(file);
-        let path = std::path::PathBuf::from(format!(
-            "/proc/{}/fd/{}",
-            std::process::id(),
-            fd.as_raw_fd()
-        ));
+        let path = std::path::PathBuf::from(format!("/proc/self/fd/{}", fd.as_raw_fd()));
         Ok(Self {
             _fd: fd,
             path,
@@ -94,11 +90,21 @@ impl SealedSecrets {
         })
     }
 
-    /// Where the trampoline opens it: the host's own descriptor, through
-    /// `/proc`.
+    /// Where the host opens it again: its own descriptor, through its own
+    /// `/proc/self`.
     #[must_use]
     pub fn path(&self) -> &std::path::Path {
         &self.path
+    }
+
+    /// A description of its own, read-only and close-on-exec, reading from
+    /// the start: what a launch maps onto the launcher's descriptor 4.
+    ///
+    /// # Errors
+    ///
+    /// Returns the failure to open it.
+    pub fn reopen(&self) -> std::io::Result<std::os::fd::OwnedFd> {
+        super::syscall_filter::reopen(&self.path)
     }
 
     /// The variables it sets, in order.

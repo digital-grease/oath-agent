@@ -361,7 +361,9 @@ pub(crate) async fn assert_confined(db: &Database, writer: &EventWriter, process
         .expect("its sandbox is recorded")
         .spec;
     let subtree = HostSubtree::host().expect("this host has a delegated cgroup subtree");
-    let cgroup = subtree.path().join(sandbox_cgroup_name(process.sandbox_id));
+    let cgroup = subtree
+        .sandboxes()
+        .join(sandbox_cgroup_name(process.sandbox_id));
     assert!(
         cgroup.is_dir(),
         "{} is not a cgroup of this host's",

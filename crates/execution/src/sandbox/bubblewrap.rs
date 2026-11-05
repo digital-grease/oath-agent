@@ -7,7 +7,7 @@
 //! # What a launch looks like
 //!
 //! ```text
-//! /bin/sh -c <TRAMPOLINE> oath-sandbox <cgroup> <filter> <secrets>
+//! /bin/sh -c <TRAMPOLINE> oath-sandbox <cgroup> <oom score> <secrets>
 //!        bwrap  <namespaces> <hardening> --seccomp 3 <environment> <mounts>
 //!               [--args 4]  --chdir <cwd>  --
 //!        /usr/bin/prlimit <limits> --
@@ -22,35 +22,38 @@
 //!
 //! * **The trampoline**. The host launches `/bin/sh` with a fixed script,
 //!   [`TRAMPOLINE`], not bubblewrap. In its own process, before it becomes
-//!   bubblewrap, the shell moves itself into the sandbox's cgroup, by writing its
-//!   own pid, and reads the cgroup's members back to see that it is there, so
-//!   bubblewrap and everything it starts are born there, and then replaces itself
-//!   with bubblewrap, the syscall filter's program open on descriptor 3, opened
-//!   through `/proc` from the host's sealed memfd
-//!   ([`super::syscall_filter::SealedFilter`]). The script is a literal; the
-//!   cgroup, the filter and bubblewrap's arguments reach it as positional
-//!   parameters, never as text in it. It runs `set -eu`, so a cgroup it cannot join
-//!   or a filter it cannot open ends it before bubblewrap runs, which the preflight
-//!   reports as a refusal. bubblewrap keeps the pid the host spawned. None of it
-//!   needs `unsafe` code, which this crate forbids.
+//!   bubblewrap, the shell moves itself into the sandbox's cgroup, by writing
+//!   its own pid, and reads the cgroup's members back to see that it is there,
+//!   so bubblewrap and everything it starts are born there; raises its own
+//!   `oom_score_adj` to the score the host gives it, so every process of the
+//!   sandbox is the kernel's choice under memory pressure before the host; and
+//!   then replaces itself with bubblewrap, the syscall filter's program open on
+//!   descriptor 3, where the host mapped a description of its sealed memfd of
+//!   its own ([`super::syscall_filter::SealedFilter`]). The script is a
+//!   literal; the cgroup, the score and bubblewrap's arguments reach it as
+//!   positional parameters, never as text in it. It runs `set -eu`, so a cgroup
+//!   it cannot join, a score it cannot set or a filter it was not given ends it
+//!   before bubblewrap runs, which the preflight reports as a refusal.
+//!   bubblewrap keeps the pid the host spawned. None of it needs `unsafe` code
+//!   of this crate's own, which it forbids: the mapping is `command-fds`'s.
 //! * **The environment** is the spec's: `--clearenv`, then `--setenv` for
 //!   the backend's three constants ([`super::ENVIRONMENT`]); for a sandbox
 //!   with network, the proxy's five ([`crate::egress::PROXY_ENVIRONMENT`]);
 //!   for a process holding a stand-in, the five naming the host's
 //!   authority's bundle ([`crate::egress::AUTHORITY_ENVIRONMENT`]); then,
 //!   for a process holding secret references, `--args 4`, which reads the
-//!   `--setenv` of each value or stand-in from a sealed memfd the
-//!   trampoline opens on descriptor 4 ([`super::secret_environment`]). Every one of
-//!   them is a constant of the backend or a value the spec names, never one read
-//!   from the host. A value is never on a command line, the trampoline's or
-//!   bubblewrap's, which every user of the machine can read; and since `--clearenv`
-//!   empties what the trampoline's shell exported (its `PWD` and `SHLVL`, and
-//!   whatever another shell adds), nothing of the host's environment reaches the
-//!   command, whichever shell `/bin/sh` is. What is set inside before the command
-//!   runs is added to it: bubblewrap sets `PWD` from `--chdir`, and in a sandbox
-//!   with network the egress script's `/bin/sh` may add its own `SHLVL` (bash does,
-//!   dash does not), so no secret reference may name either
-//!   ([`crate::capability::process::LAUNCH_VARIABLES`]).
+//!   `--setenv` of each value or stand-in from a sealed memfd the host maps
+//!   onto the trampoline's descriptor 4 ([`super::secret_environment`]). Every
+//!   one of them is a constant of the backend or a value the spec names, never
+//!   one read from the host. A value is never on a command line, the
+//!   trampoline's or bubblewrap's, which every user of the machine can read;
+//!   and since `--clearenv` empties what the trampoline's shell exported (its
+//!   `PWD` and `SHLVL`, and whatever another shell adds), nothing of the host's
+//!   environment reaches the command, whichever shell `/bin/sh` is. What is set
+//!   inside before the command runs is added to it: bubblewrap sets `PWD` from
+//!   `--chdir`, and in a sandbox with network the egress script's `/bin/sh` may
+//!   add its own `SHLVL` (bash does, dash does not), so no secret reference may
+//!   name either ([`crate::capability::process::LAUNCH_VARIABLES`]).
 //! * **Namespaces:** user, mount, PID, network, IPC, UTS and cgroup. A
 //!   non-`try` flag for each, so a host that cannot provide one fails the
 //!   launch instead of quietly running without it. Nested user namespaces are
@@ -72,8 +75,9 @@
 //!   first because until the trampoline has moved itself it is outside the
 //!   cgroup; once it is killed, anything it started is inside.
 //! * **Descriptors:** a launch passes on only what the host process holds
-//!   without close-on-exec, and the filter's descriptor, which the
-//!   trampoline opens itself and bubblewrap closes once it has read it.
+//!   without close-on-exec, and the filter's and the secrets' descriptors,
+//!   which the host maps onto 3 and 4 and bubblewrap closes once it has
+//!   read them.
 //!   Everything Rust opens is close-on-exec, the filter's memfd included;
 //!   what the host *inherited* open is marked at its start, by the binary
 //!   (`apps/cli/src/descriptors.rs`), since this crate forbids the `unsafe`
@@ -87,6 +91,16 @@
 //!   then becomes. The cgroup's limits, memory, tasks
 //!   and CPU weight, are written to the sandbox's cgroup before the launch
 //!   ([`super::cgroup`]).
+//!
+//! # The thread a sandbox is launched from
+//!
+//! bubblewrap's `--die-with-parent` asks the kernel to end the sandbox when
+//! its parent ends, and the kernel's parent is the *thread* that forked it,
+//! not its process: a sandbox launched from a thread that then exits, a
+//! short-lived one or the blocking pool's past its keep-alive, would be
+//! ended with that thread. So every launch is forked from one thread of the
+//! host's that lives as long as the process, `launcher`, whichever thread asks,
+//! and a sandbox ends only by its stop, its drop, or the host's end.
 //!
 //! # Refusing
 //!
@@ -135,32 +149,36 @@ const HOSTNAME: &str = "oath-sandbox";
 /// The shell the trampoline runs in. A system path, never looked up.
 pub const TRAMPOLINE_SHELL: &str = "/bin/sh";
 
-/// The trampoline, run as `sh -c TRAMPOLINE oath-sandbox <cgroup> <filter>
+/// The trampoline, run as `sh -c TRAMPOLINE oath-sandbox <cgroup> <oom score>
 /// <secrets>
-/// <bubblewrap> <arguments...>`, `<secrets>` empty for a process holding
-/// no secret reference.
+/// <bubblewrap> <arguments...>`, `<secrets>` `4` for a process holding
+/// secret references and empty for one holding none.
 ///
 /// A literal, so nothing a spec, a workspace or a model supplies is ever
 /// read as script: every path and argument is a positional parameter, and
 /// quoted where it is used. It writes its own pid, `$$`, to the cgroup's
 /// `cgroup.procs`, which moves the shell itself into the sandbox's cgroup;
 /// reads `cgroup.procs` back, with the `read` builtin, and goes on only if
-/// its own pid is there; checks the filter can be read; and replaces itself
-/// with bubblewrap, the filter open on descriptor 3 for `--seccomp 3`, and a
-/// process's secrets' arguments, when it holds any, on descriptor 4 for
-/// `--args 4`. Any step failing ends it with [`TRAMPOLINE_REFUSED`] and a line
-/// on standard error, before bubblewrap runs; `set -eu` ends it on anything
-/// else.
+/// its own pid is there; writes the score to its own `oom_score_adj`, by
+/// its pid, and reads it back, so it and everything it starts are the
+/// kernel's choice under memory pressure before the host; checks the filter is
+/// open on descriptor 3, and a process's secrets' arguments, when it holds any,
+/// on descriptor 4, where the host mapped them; and replaces itself with
+/// bubblewrap, for `--seccomp 3` and `--args 4`, a descriptor 4 of a process
+/// holding none closed first. Any step failing ends it with
+/// [`TRAMPOLINE_REFUSED`] and a line on standard error, before bubblewrap runs;
+/// `set -eu` ends it on anything else.
 ///
-/// Its own pid rather than `0`, which moves whichever process writes it,
-/// and the check: a shell whose `printf` is not a builtin, as in some
-/// pdksh-derived shells, forks a `printf` to write, and `0` would move that
-/// child and leave the shell, and bubblewrap after it, outside every bound.
-/// `$$` is the shell's whoever writes it, and the check makes a join that did
-/// not happen a refusal, however the shell wrote.
+/// Its own pid rather than `0`, or `self`, which name whichever process
+/// writes or opens them, and the check after each: a shell whose `printf` is
+/// not a builtin, as in some pdksh-derived shells, forks a `printf` to write,
+/// and `0` or `/proc/self` would move or score that child and leave the shell,
+/// and bubblewrap after it, outside every bound. `$$` is the shell's whoever
+/// writes it, and the check makes a write that did not take a refusal, however
+/// the shell wrote.
 pub const TRAMPOLINE: &str = r#"set -eu
 cgroup=$1
-filter=$2
+oom=$2
 secrets=$3
 shift 3
 if ! printf '%s\n' "$$" > "$cgroup/cgroup.procs"; then
@@ -180,18 +198,26 @@ if [ -z "$joined" ]; then
   echo "oath-sandbox: the sandbox's cgroup was written but not joined" >&2
   exit 125
 fi
-if ! [ -r "$filter" ]; then
+scored=
+if printf '%s\n' "$oom" > "/proc/$$/oom_score_adj"; then
+  IFS= read -r scored < "/proc/$$/oom_score_adj" || true
+fi
+if [ "$scored" != "$oom" ]; then
+  echo "oath-sandbox: the sandbox could not be put before the host in the kernel's choice under memory pressure" >&2
+  exit 125
+fi
+if ! { true <&3; } 2>/dev/null; then
   echo "oath-sandbox: the syscall filter could not be opened" >&2
   exit 125
 fi
 if [ -n "$secrets" ]; then
-  if ! [ -r "$secrets" ]; then
+  if ! { true <&4; } 2>/dev/null; then
     echo "oath-sandbox: the process's secret references could not be opened" >&2
     exit 125
   fi
-  exec "$@" 3< "$filter" 4< "$secrets"
+  exec "$@"
 fi
-exec "$@" 3< "$filter"
+exec "$@" 4<&-
 "#;
 
 /// The trampoline's own name, its `$0`.
@@ -246,9 +272,18 @@ const EGRESS_SCRIPT_NAME: &str = "oath-egress";
 /// so in a preflight this status is the trampoline's alone.
 pub const TRAMPOLINE_REFUSED: i32 = 125;
 
-/// The descriptor the trampoline opens the filter on, which bubblewrap's
+/// The descriptor the host maps the filter onto, which bubblewrap's
 /// `--seccomp` reads.
 const FILTER_FD: &str = "3";
+
+/// [`FILTER_FD`] as a number, for the mapping.
+#[cfg(target_os = "linux")]
+const FILTER_DESCRIPTOR: std::os::fd::RawFd = 3;
+
+/// The descriptor the host maps a process's secrets onto, which
+/// bubblewrap's `--args` reads ([`super::secret_environment::SECRETS_FD`]).
+#[cfg(target_os = "linux")]
+const SECRETS_DESCRIPTOR: std::os::fd::RawFd = 4;
 
 /// Each preflight's cgroup is named for this host process and its count of
 /// them.
@@ -989,15 +1024,16 @@ impl BubblewrapBackend {
     }
 
     /// The trampoline's argument vector, after the shell: the script, its
-    /// name, the cgroup, the filter, bubblewrap and its arguments, and the
-    /// command. Pure, so the launch can be read and tested without running
-    /// anything.
+    /// name, the cgroup, the score its processes are given in the kernel's
+    /// choice under memory pressure, whether a process's secrets are on
+    /// descriptor 4, bubblewrap and its arguments, and the command. Pure, so
+    /// the launch can be read and tested without running anything.
     #[must_use]
     pub fn trampoline_arguments(
         prepared: &PreparedSandbox,
         cgroup: &Path,
-        filter: &Path,
-        secrets: Option<&Path>,
+        oom_score_adj: i32,
+        secrets: bool,
         cwd: &str,
         program: &str,
         args: &[String],
@@ -1007,14 +1043,18 @@ impl BubblewrapBackend {
             TRAMPOLINE.into(),
             TRAMPOLINE_NAME.into(),
             cgroup.into(),
-            filter.into(),
-            secrets.map_or_else(OsString::new, OsString::from),
+            oom_score_adj.to_string().into(),
+            if secrets {
+                super::secret_environment::SECRETS_FD.into()
+            } else {
+                OsString::new()
+            },
             prepared.launcher.clone().into(),
         ];
         out.extend(prepared.options.iter().cloned());
         // After the environment's constants, so the values join them; never
         // a value itself.
-        if secrets.is_some() {
+        if secrets {
             out.push("--args".into());
             out.push(super::secret_environment::SECRETS_FD.into());
         }
@@ -1027,22 +1067,26 @@ impl BubblewrapBackend {
         out
     }
 
+    /// The trampoline's command: its arguments, an empty environment, and
+    /// the filter's description, and a process's secrets', mapped onto
+    /// descriptors 3 and 4 of the launcher alone.
     #[cfg(target_os = "linux")]
     fn command(
         prepared: &PreparedSandbox,
         cgroup: &Path,
-        secrets: Option<&Path>,
+        secrets: Option<&super::secret_environment::SealedSecrets>,
         cwd: &str,
         program: &str,
         args: &[String],
-    ) -> tokio::process::Command {
+    ) -> std::io::Result<tokio::process::Command> {
+        use command_fds::{CommandFdExt as _, FdMapping};
         let mut command = tokio::process::Command::new(TRAMPOLINE_SHELL);
         command
             .args(Self::trampoline_arguments(
                 prepared,
                 cgroup,
-                prepared.sealed_filter.path(),
-                secrets,
+                super::oom_score_adj_for_sandboxes(),
+                secrets.is_some(),
                 cwd,
                 program,
                 args,
@@ -1053,7 +1097,20 @@ impl BubblewrapBackend {
             .env_clear()
             .stdin(Stdio::null())
             .kill_on_drop(true);
+        let mut mappings = vec![FdMapping {
+            parent_fd: prepared.sealed_filter.reopen()?,
+            child_fd: FILTER_DESCRIPTOR,
+        }];
+        if let Some(secrets) = secrets {
+            mappings.push(FdMapping {
+                parent_fd: secrets.reopen()?,
+                child_fd: SECRETS_DESCRIPTOR,
+            });
+        }
         command
+            .fd_mappings(mappings)
+            .map_err(|e| std::io::Error::other(e.to_string()))?;
+        Ok(command)
     }
 
     /// Launch `true` inside `prepared`, through the trampoline, in a cgroup
@@ -1074,11 +1131,16 @@ impl BubblewrapBackend {
                 format!("the sandbox's cgroup could not be made: {e}"),
             ))
         })?;
-        let mut command = Self::command(prepared, cgroup.path(), None, "/", "true", &[]);
+        let mut command =
+            Self::command(prepared, cgroup.path(), None, "/", "true", &[]).map_err(|e| {
+                Trial::Refused(SandboxRefusal::new(
+                    SandboxDenialReason::RestrictionUnavailable,
+                    format!("the syscall filter could not be given to the launch: {e}"),
+                ))
+            })?;
         command.stdout(Stdio::null()).stderr(Stdio::piped());
-        let child = command
-            .spawn()
-            .map_err(|e| Trial::Failed(Some(e.kind()), e.to_string()))?;
+        let child =
+            launcher::spawn(command).map_err(|e| Trial::Failed(Some(e.kind()), e.to_string()))?;
         // Held as a launched sandbox is, so a trial dropped half way, its
         // caller's future dropped, ends what it launched.
         let mut child = SandboxedChild::new(
@@ -1219,20 +1281,16 @@ impl BubblewrapBackend {
         let mut launch = Self::command(
             prepared,
             cgroup.path(),
-            secrets
-                .as_ref()
-                .map(super::secret_environment::SealedSecrets::path),
+            secrets.as_ref(),
             cwd,
             &command.program,
             &command.args,
-        );
+        )?;
         if stdin {
             launch.stdin(Stdio::piped());
         }
-        let child = launch
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()?;
+        launch.stdout(Stdio::piped()).stderr(Stdio::piped());
+        let child = launcher::spawn(launch)?;
         Ok(Spawned::placed(child, cgroup).holding(secrets))
     }
 
@@ -1293,6 +1351,66 @@ impl BubblewrapBackend {
         std::mem::forget(gate);
         oath_core::failpoint!("sandbox.building");
         Ok(spawned)
+    }
+}
+
+/// The one thread every sandbox is forked from (the module documentation).
+#[cfg(target_os = "linux")]
+pub(crate) mod launcher {
+    use std::sync::mpsc::{Sender, SyncSender, channel, sync_channel};
+    use std::sync::{Mutex, OnceLock, PoisonError};
+
+    type Spawned = std::io::Result<tokio::process::Child>;
+    type Job = (
+        tokio::process::Command,
+        tokio::runtime::Handle,
+        SyncSender<Spawned>,
+    );
+
+    /// The launcher thread's queue, or why it could not be started, made at
+    /// the first launch and kept for the life of the process.
+    static QUEUE: OnceLock<Result<Mutex<Sender<Job>>, String>> = OnceLock::new();
+
+    /// The launcher thread's name, which a test looks for.
+    pub(crate) const THREAD_NAME: &str = "oath-sandbox-launcher";
+
+    /// Spawn `command` from the launcher thread, within the caller's
+    /// runtime, so the child's parent, for `--die-with-parent`, is a thread
+    /// that lives as long as the host, whichever thread asked.
+    ///
+    /// # Errors
+    ///
+    /// Returns the spawn's own failure, or why the launcher thread is not
+    /// there: a host without it launches nothing.
+    pub(crate) fn spawn(command: tokio::process::Command) -> Spawned {
+        let handle = tokio::runtime::Handle::try_current().map_err(|_| {
+            std::io::Error::other("a sandbox is launched only within the host's runtime")
+        })?;
+        let queue = QUEUE
+            .get_or_init(|| {
+                let (sender, receiver) = channel::<Job>();
+                std::thread::Builder::new()
+                    .name(THREAD_NAME.to_owned())
+                    .spawn(move || {
+                        for (mut command, handle, reply) in receiver {
+                            let _entered = handle.enter();
+                            let _ = reply.send(command.spawn());
+                        }
+                    })
+                    .map(|_| Mutex::new(sender))
+                    .map_err(|e| format!("the sandbox launcher thread could not start: {e}"))
+            })
+            .as_ref()
+            .map_err(|why| std::io::Error::other(why.clone()))?;
+        let (reply, answer) = sync_channel(1);
+        queue
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .send((command, handle, reply))
+            .map_err(|_| std::io::Error::other("the sandbox launcher thread has ended"))?;
+        answer
+            .recv()
+            .map_err(|_| std::io::Error::other("the sandbox launcher thread has ended"))?
     }
 }
 
@@ -3082,46 +3200,88 @@ mod tests {
         }
     }
 
-    /// Run the trampoline with `cgroup` and `filter`, its command
-    /// `/bin/echo ran`, and say how it ended and what it wrote.
+    /// The score a test's trampoline is given: above this test process's
+    /// own, as a launch's is, so the write raises it.
     #[cfg(target_os = "linux")]
-    fn run_trampoline(cgroup: &Path, filter: &Path) -> (Option<i32>, String, String) {
-        run_trampoline_with(cgroup, filter, None)
+    fn test_score() -> i32 {
+        super::super::oom_score_adj_for_sandboxes()
     }
 
+    /// Run the trampoline with `cgroup` and `filter` on descriptor 3, its
+    /// command listing its descriptors, and say how it ended and what it
+    /// wrote.
+    #[cfg(target_os = "linux")]
+    fn run_trampoline(cgroup: &Path, filter: Option<&Path>) -> (Option<i32>, String, String) {
+        run_trampoline_with(cgroup, filter, false, None)
+    }
+
+    /// The trampoline told it holds secrets when `flag`, with `four`, if
+    /// any, on descriptor 4.
     #[cfg(target_os = "linux")]
     fn run_trampoline_with(
         cgroup: &Path,
-        filter: &Path,
-        secrets: Option<&Path>,
+        filter: Option<&Path>,
+        flag: bool,
+        four: Option<&Path>,
     ) -> (Option<i32>, String, String) {
-        let (code, out, err, _) = run_script(TRAMPOLINE_SHELL, TRAMPOLINE, cgroup, filter, secrets);
+        let (code, out, err, _) = run_script(
+            TRAMPOLINE_SHELL,
+            TRAMPOLINE,
+            cgroup,
+            &test_score().to_string(),
+            filter,
+            (flag, four),
+        );
         (code, out, err)
     }
 
-    /// Run `script` as the trampoline is run, under `shell`, and say how it
-    /// ended, what it wrote, and the shell's pid.
+    /// Run `script` as the trampoline is run, under `shell`, with `oom` as
+    /// its score, `filter` mapped onto descriptor 3, the secrets' flag set
+    /// when `secrets.0`, and the file `secrets.1` names, if any, on
+    /// descriptor 4; and say how it ended, what it wrote, and the shell's
+    /// pid.
     #[cfg(target_os = "linux")]
     fn run_script(
         shell: &str,
         script: &str,
         cgroup: &Path,
-        filter: &Path,
-        secrets: Option<&Path>,
+        oom: &str,
+        filter: Option<&Path>,
+        secrets: (bool, Option<&Path>),
     ) -> (Option<i32>, String, String, u32) {
-        let child = std::process::Command::new(shell)
+        use command_fds::{CommandFdExt as _, FdMapping};
+        let mut command = std::process::Command::new(shell);
+        command
             .arg("-c")
             .arg(script)
             .arg(TRAMPOLINE_NAME)
             .arg(cgroup)
-            .arg(filter)
-            .arg(secrets.map_or_else(OsString::new, OsString::from))
-            .args(["/bin/sh", "-c", "echo ran; /usr/bin/ls /proc/self/fd"])
+            .arg(oom)
+            .arg(if secrets.0 { "4" } else { "" })
+            .args([
+                "/bin/sh",
+                "-c",
+                "echo ran; cat /proc/self/oom_score_adj; /usr/bin/ls /proc/self/fd",
+            ])
             .env_clear()
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
+            .stderr(Stdio::piped());
+        let open = |path: &Path| std::os::fd::OwnedFd::from(std::fs::File::open(path).unwrap());
+        let mut mappings = Vec::new();
+        if let Some(filter) = filter {
+            mappings.push(FdMapping {
+                parent_fd: open(filter),
+                child_fd: 3,
+            });
+        }
+        if let Some(secrets) = secrets.1 {
+            mappings.push(FdMapping {
+                parent_fd: open(secrets),
+                child_fd: 4,
+            });
+        }
+        command.fd_mappings(mappings).unwrap();
+        let child = command.spawn().unwrap();
         let pid = child.id();
         let output = child.wait_with_output().unwrap();
         (
@@ -3132,74 +3292,134 @@ mod tests {
         )
     }
 
+    /// A stand-in for a cgroup, whose `cgroup.procs` is a file the
+    /// trampoline writes its pid to, and a stand-in for the filter.
+    #[cfg(target_os = "linux")]
+    fn stand_ins(root: &Path) -> (PathBuf, PathBuf) {
+        let cgroup = root.join("cgroup");
+        std::fs::create_dir(&cgroup).unwrap();
+        std::fs::write(cgroup.join("cgroup.procs"), "").unwrap();
+        let filter = root.join("filter");
+        std::fs::write(&filter, b"bytes").unwrap();
+        (cgroup, filter)
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn the_trampoline_reads_every_path_as_a_parameter_never_as_script() {
         // The script is a literal, and a path holding shell syntax is a path. A
         // stand-in for a cgroup, whose `cgroup.procs` is a file the trampoline
-        // writes `0` to, named to run a command if it were ever read as script.
+        // writes its pid to, named to run a command if it were ever read as
+        // script.
         let root = tempfile::tempdir().unwrap();
         let cgroup = root.path().join("a b;$(touch pwned)`touch pwned2`");
         std::fs::create_dir(&cgroup).unwrap();
         std::fs::write(cgroup.join("cgroup.procs"), "").unwrap();
-        let filter = root.path().join("filter $(touch pwned3)");
+        let filter = root.path().join("filter");
         std::fs::write(&filter, b"bytes").unwrap();
-        let (code, out, err, shell) =
-            run_script(TRAMPOLINE_SHELL, TRAMPOLINE, &cgroup, &filter, None);
-        assert_eq!(code, Some(0), "{err}");
-        assert!(
-            out.starts_with(
-                "ran
-"
-            ),
-            "{out}"
+        let (code, out, err, shell) = run_script(
+            TRAMPOLINE_SHELL,
+            TRAMPOLINE,
+            &cgroup,
+            &test_score().to_string(),
+            Some(&filter),
+            (false, None),
         );
+        assert_eq!(code, Some(0), "{err}");
+        assert!(out.starts_with("ran\n"), "{out}");
         assert_eq!(
             std::fs::read_to_string(cgroup.join("cgroup.procs")).unwrap(),
             format!("{shell}\n"),
             "the shell moves itself, by writing its own pid"
         );
-        for planted in ["pwned", "pwned2", "pwned3"] {
+        for planted in ["pwned", "pwned2"] {
             assert!(!root.path().join(planted).exists(), "{planted}");
             assert!(!Path::new(planted).exists(), "{planted}");
         }
-        // The filter reaches the command's launcher on descriptor 3, and on
-        // no other.
-        let fds: Vec<&str> = out.lines().skip(1).collect();
+        // The filter reaches the command's launcher on descriptor 3, where
+        // the host mapped it, and the trampoline opens nothing by path.
+        let fds: Vec<&str> = out.lines().skip(2).collect();
         assert!(fds.contains(&"3"), "{fds:?}");
+        assert!(!TRAMPOLINE.contains("/fd/"), "nothing opened through /proc");
+    }
+
+    // The trampoline raises its own score in the kernel's choice under memory
+    // pressure, by its own pid, before it becomes bubblewrap, so its command
+    // inherits it; one it cannot set, or that does not read back, refuses the
+    // launch before anything runs.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_trampoline_puts_its_sandbox_before_the_host_and_refuses_a_score_it_cannot_set() {
+        let root = tempfile::tempdir().unwrap();
+        let (cgroup, filter) = stand_ins(root.path());
+        let score = test_score();
+        let own: i32 = std::fs::read_to_string("/proc/self/oom_score_adj")
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
         assert!(
-            TRAMPOLINE.contains(r#"3< "$filter""#),
-            "opened on descriptor 3"
+            score > own || score == 1000,
+            "{score} above the host's {own}"
         );
+        let (code, out, err) = run_trampoline(&cgroup, Some(&filter));
+        assert_eq!(code, Some(0), "{err}");
+        assert_eq!(
+            out.lines().nth(1),
+            Some(score.to_string().as_str()),
+            "{out}"
+        );
+        assert!(
+            TRAMPOLINE.contains(r#""/proc/$$/oom_score_adj""#),
+            "by its own pid"
+        );
+        // Lowering needs a privilege no sandbox holds, and a score past the
+        // kernel's greatest is no score: either is refused.
+        for refused in ["-1000", "1001", "not a score"] {
+            let (code, out, err, _) = run_script(
+                TRAMPOLINE_SHELL,
+                TRAMPOLINE,
+                &cgroup,
+                refused,
+                Some(&filter),
+                (false, None),
+            );
+            if refused == "-1000" && own == -1000 {
+                continue;
+            }
+            assert_eq!(code, Some(TRAMPOLINE_REFUSED), "{refused}: {err}");
+            assert!(err.contains("before the host"), "{err}");
+            assert_eq!(out, "", "the command never ran");
+        }
+        assert_eq!(super::super::oom_score_adj_above(Some(0)), 500);
+        assert_eq!(super::super::oom_score_adj_above(Some(200)), 500);
+        assert_eq!(super::super::oom_score_adj_above(Some(500)), 501);
+        assert_eq!(super::super::oom_score_adj_above(Some(1000)), 1000);
+        assert_eq!(super::super::oom_score_adj_above(None), 500);
     }
 
     #[cfg(target_os = "linux")]
     #[test]
     fn a_trampoline_that_cannot_place_or_filter_runs_nothing() {
         // `set -eu`, and each step checked, so a cgroup it cannot join or a
-        // filter it cannot open ends it, with its own status, before the
+        // filter it was not given ends it, with its own status, before the
         // command could run.
         let root = tempfile::tempdir().unwrap();
-        let cgroup = root.path().join("cgroup");
-        std::fs::create_dir(&cgroup).unwrap();
-        std::fs::write(cgroup.join("cgroup.procs"), "").unwrap();
-        let filter = root.path().join("filter");
-        std::fs::write(&filter, b"bytes").unwrap();
+        let (cgroup, filter) = stand_ins(root.path());
 
-        let (code, out, err) = run_trampoline(&root.path().join("absent"), &filter);
+        let (code, out, err) = run_trampoline(&root.path().join("absent"), Some(&filter));
         assert_eq!(code, Some(TRAMPOLINE_REFUSED), "{err}");
         assert!(err.contains("cgroup could not be joined"), "{err}");
         assert_eq!(out, "", "the command never ran");
 
-        let (code, out, err) = run_trampoline(&cgroup, &root.path().join("absent"));
+        let (code, out, err) = run_trampoline(&cgroup, None);
         assert_eq!(code, Some(TRAMPOLINE_REFUSED), "{err}");
         assert!(err.contains("filter could not be opened"), "{err}");
         assert_eq!(out, "", "the command never ran");
 
-        // A process's secrets it cannot open end it the same way, before
+        // A process's secrets it was not given end it the same way, before
         // anything runs.
-        let (code, out, err) =
-            run_trampoline_with(&cgroup, &filter, Some(&root.path().join("absent")));
+        let (code, out, err) = run_trampoline_with(&cgroup, Some(&filter), true, None);
         assert_eq!(code, Some(TRAMPOLINE_REFUSED), "{err}");
         assert!(
             err.contains("secret references could not be opened"),
@@ -3211,20 +3431,25 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn a_trampoline_whose_printf_is_not_a_builtin_still_moves_the_shell_itself() {
-        // A shell that forks a `printf` to write would, writing `0`, move the
-        // child and exec bubblewrap from outside the cgroup. Its own pid, `$$`,
-        // moves the shell whoever writes it. bash, with its builtin turned off,
+        // A shell that forks a `printf` to write would, writing `0` or to
+        // `/proc/self`, move or score the child and exec bubblewrap from
+        // outside the cgroup and unscored. Its own pid, `$$`, moves and scores
+        // the shell whoever writes it. bash, with its builtin turned off,
         // stands in for such a shell; the script is the literal itself.
         let root = tempfile::tempdir().unwrap();
-        let cgroup = root.path().join("cgroup");
-        std::fs::create_dir(&cgroup).unwrap();
-        std::fs::write(cgroup.join("cgroup.procs"), "").unwrap();
-        let filter = root.path().join("filter");
-        std::fs::write(&filter, b"bytes").unwrap();
+        let (cgroup, filter) = stand_ins(root.path());
         let external = format!("enable -n printf\n{TRAMPOLINE}");
-        let (code, out, err, shell) = run_script("/bin/bash", &external, &cgroup, &filter, None);
+        let (code, out, err, shell) = run_script(
+            "/bin/bash",
+            &external,
+            &cgroup,
+            &test_score().to_string(),
+            Some(&filter),
+            (false, None),
+        );
         assert_eq!(code, Some(0), "{err}");
         assert!(out.starts_with("ran\n"), "{out}");
+        assert_eq!(out.lines().nth(1), Some(test_score().to_string().as_str()));
         assert_eq!(
             std::fs::read_to_string(cgroup.join("cgroup.procs")).unwrap(),
             format!("{shell}\n"),
@@ -3245,7 +3470,7 @@ mod tests {
         std::os::unix::fs::symlink("/dev/null", cgroup.join("cgroup.procs")).unwrap();
         let filter = root.path().join("filter");
         std::fs::write(&filter, b"bytes").unwrap();
-        let (code, out, err) = run_trampoline(&cgroup, &filter);
+        let (code, out, err) = run_trampoline(&cgroup, Some(&filter));
         assert_eq!(code, Some(TRAMPOLINE_REFUSED), "{err}");
         assert!(err.contains("written but not joined"), "{err}");
         assert_eq!(out, "", "the command never ran");
@@ -3253,21 +3478,19 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn the_trampoline_opens_a_processs_secrets_on_descriptor_4_and_never_names_a_value() {
-        // The values reach bubblewrap's `--args 4` from the sealed memfd,
-        // opened by path, a parameter, never script; and a process holding none
-        // gets no descriptor 4.
+    fn the_trampoline_passes_a_processs_secrets_on_descriptor_4_and_never_names_a_value() {
+        // The values reach bubblewrap's `--args 4` from the sealed memfd the
+        // host maps there, never through a path or a parameter; and a process
+        // holding none gets no descriptor 4, one there closed before
+        // bubblewrap.
         let root = tempfile::tempdir().unwrap();
-        let cgroup = root.path().join("cgroup");
-        std::fs::create_dir(&cgroup).unwrap();
-        std::fs::write(cgroup.join("cgroup.procs"), "").unwrap();
-        let filter = root.path().join("filter");
-        std::fs::write(&filter, b"bytes").unwrap();
+        let (cgroup, filter) = stand_ins(root.path());
         let value = oath_core::secret::Secret::new("value-on-no-command-line".to_owned());
         let sealed =
             super::super::secret_environment::SealedSecrets::seal(&[("API_TOKEN", &value)])
                 .unwrap();
-        let (code, out, err) = run_trampoline_with(&cgroup, &filter, Some(sealed.path()));
+        let (code, out, err) =
+            run_trampoline_with(&cgroup, Some(&filter), true, Some(sealed.path()));
         assert_eq!(code, Some(0), "{err}");
         // `ls` reads its listing through a descriptor of its own, the
         // lowest free: 5 beside the filter's 3 and the secrets' 4, and 4
@@ -3277,18 +3500,26 @@ mod tests {
             ["0", "1", "2", "3", "4", "5"],
             "{out}"
         );
-        assert!(TRAMPOLINE.contains(r#"4< "$secrets""#));
-        let (_, none, _) = run_trampoline(&cgroup, &filter);
+        let (_, none, _) = run_trampoline(&cgroup, Some(&filter));
         assert_eq!(
             listed_by_the_trampoline(&none, &["0", "1", "2", "3", "4"]),
             ["0", "1", "2", "3", "4"],
             "{none}"
         );
+        // A descriptor 4 the launcher was handed though it holds no
+        // secrets is closed before bubblewrap: `ls`'s own takes 4 again.
+        let (_, closed, _) =
+            run_trampoline_with(&cgroup, Some(&filter), false, Some(sealed.path()));
+        assert_eq!(
+            listed_by_the_trampoline(&closed, &["0", "1", "2", "3", "4"]),
+            ["0", "1", "2", "3", "4"],
+            "{closed}"
+        );
         assert!(!TRAMPOLINE.contains("value-on-no-command-line"));
     }
 
     /// The descriptors the trampoline's command listed, after its first
-    /// line, less those this test process itself holds without
+    /// two lines, less those this test process itself holds without
     /// close-on-exec and `expected` does not name.
     ///
     /// A descriptor the process running the trampoline *inherited* without
@@ -3301,7 +3532,7 @@ mod tests {
     fn listed_by_the_trampoline<'a>(out: &'a str, expected: &[&str]) -> Vec<&'a str> {
         let inherited = inherited_without_close_on_exec();
         out.lines()
-            .skip(1)
+            .skip(2)
             .filter(|fd| expected.contains(fd) || !inherited.iter().any(|held| held == fd))
             .collect()
     }
@@ -3346,11 +3577,11 @@ mod tests {
             )
             .unwrap(),
         };
-        let render = |secrets: Option<&Path>| -> Vec<String> {
+        let render = |secrets: bool| -> Vec<String> {
             BubblewrapBackend::trampoline_arguments(
                 &prepared,
                 Path::new("/cg"),
-                Path::new("/filter"),
+                500,
                 secrets,
                 "/",
                 "env",
@@ -3360,11 +3591,12 @@ mod tests {
             .map(|o| o.to_string_lossy().into_owned())
             .collect()
         };
-        let plain = render(None);
-        assert_eq!(plain[5], "", "no secrets path for a process holding none");
+        let plain = render(false);
+        assert_eq!(plain[4], "500", "the score");
+        assert_eq!(plain[5], "", "no secrets for a process holding none");
         assert!(!plain.iter().any(|a| a == "--args"));
-        let with = render(Some(Path::new("/proc/1/fd/9")));
-        assert_eq!(with[5], "/proc/1/fd/9");
+        let with = render(true);
+        assert_eq!(with[5], "4", "the descriptor they are on, never a path");
         let clearenv = with.iter().position(|a| a == "--clearenv").unwrap();
         let args = with.iter().position(|a| a == "--args").unwrap();
         let chdir = with.iter().position(|a| a == "--chdir").unwrap();

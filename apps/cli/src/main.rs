@@ -64,6 +64,16 @@
 //!
 //! `__egress-forwarder` is the hidden subcommand an egress forwarder runs as
 //! inside a sandbox (one installed executable).
+//!
+//! # The host's own process and files
+//!
+//! Before anything else, every subcommand sets its core bound to 0 and
+//! makes itself non-dumpable ([`dumps`]), so a crash leaves no core and
+//! nothing for the system's coredump service, which a core bound alone
+//! would still hand the process's environment to; a host's start makes the
+//! roots of its data, state and runtime directories its user's alone,
+//! tightening one open to others and saying so in its log; and its async
+//! runtimes give every thread [`oath_runtime::HOST_THREAD_STACK_BYTES`].
 
 // A command-line program's output *is* stdout and stderr. The workspace lint
 // exists to keep library and daemon code from printing; here it would only
@@ -74,6 +84,7 @@ mod accounts;
 mod acp;
 mod descriptors;
 mod doctor;
+mod dumps;
 mod eval;
 mod mcp_accounts;
 mod profile;
@@ -1450,6 +1461,12 @@ enum StoreCommand {
 }
 
 fn main() -> ExitCode {
+    // Before anything else: no core of this process, and nothing for the
+    // system's coredump service.
+    if let Err(why) = dumps::forbid() {
+        eprintln!("oath: refused to start: {why}");
+        return ExitCode::from(FAILURE);
+    }
     // Inside a sandbox, before its command: Landlock's step restricts
     // itself and becomes the command, whose words no option parser may
     // read, and whose descriptors it passes on as it found them. Nothing else
@@ -3075,6 +3092,7 @@ fn run(cli: &Cli) -> Result<(), CliError> {
             }
             let data_dir =
                 paths::data_dir(cli.data_dir.clone()).ok_or(CliError::NoDataDirectory)?;
+            secure_host_roots(&data_dir)?;
             let endpoint = match remote.clone() {
                 Some(endpoint) => endpoint,
                 None => default_endpoint(cli)?,
@@ -3759,7 +3777,15 @@ fn required_model(run: &RunArgs) -> Result<ModelSource, CliError> {
 
 pub(crate) fn open_database(cli: &Cli) -> Result<Database, CliError> {
     let data_dir = paths::data_dir(cli.data_dir.clone()).ok_or(CliError::NoDataDirectory)?;
-    Database::open(DatabaseConfig::new(paths::database_path(&data_dir))).map_err(CliError::Store)
+    let db = Database::open(DatabaseConfig::new(paths::database_path(&data_dir)))
+        .map_err(CliError::Store)?;
+    // The person running the command is who should know what the store's
+    // opening found or changed, on standard error, which a command's output
+    // is not.
+    for notice in db.notices() {
+        eprintln!("oath: warning: {notice}");
+    }
+    Ok(db)
 }
 
 /// Build a session runtime over the shared data directory.
@@ -3787,6 +3813,44 @@ fn seeded_ids() -> Option<Arc<dyn oath_core::ids::IdSource>> {
     )))
 }
 
+/// The roots of the host's state and runtime directories, each made its
+/// user's alone where it is there, at a host's start: refused where it is a
+/// link or another user's, and tightened where it is open to others, which the
+/// log says. One not there is left for the code that first writes in it, which
+/// makes it `0700`: the account store's, the egress gateway's and the client
+/// socket's. The data directory's is the host lock's
+/// ([`oath_daemon::hold_host_lock`]) and the store's own.
+fn secure_host_roots(data_dir: &std::path::Path) -> Result<(), CliError> {
+    let runtime = paths::runtime_dir(None, data_dir);
+    let roots = [
+        ("state", accounts::state_root()),
+        (
+            "runtime",
+            (runtime.as_path() != data_dir).then_some(runtime.clone()),
+        ),
+    ];
+    for (name, root) in roots {
+        let Some(root) = root.filter(|root| std::fs::symlink_metadata(root).is_ok()) else {
+            continue;
+        };
+        match paths::secure_root(&root)? {
+            paths::RootSecured::Tightened { mode } => {
+                // Said on standard error, as a command's warnings are, and
+                // in the log.
+                tracing::info!(directory = %root.display(), mode = format!("{mode:04o}"),
+                    "a root of the host's was open to other users and is now 0700");
+                eprintln!(
+                    "oath: warning: the host's {name} directory {} was open to other users \
+                     (mode {mode:04o}); it is now 0700, this user's alone",
+                    root.display()
+                );
+            }
+            paths::RootSecured::Made | paths::RootSecured::Private => {}
+        }
+    }
+    Ok(())
+}
+
 /// [`build_runtime`], with what the host's recovery at start did.
 fn build_host(
     cli: &Cli,
@@ -3797,6 +3861,7 @@ fn build_host(
         let lock = oath_daemon::hold_host_lock(&data_dir).map_err(CliError::Daemon)?;
         let _ = HOST_LOCK.set(lock);
     }
+    secure_host_roots(&data_dir)?;
     let db = Arc::new(open_database(cli)?);
     let clock = Arc::new(SystemClock);
     // 64 live-event slots. **Provisional**: and client protocol require a slow
@@ -4064,13 +4129,13 @@ async fn wait_for_stop() {
 /// The daemon and the shell both need one: a turn does synchronous SQLite work
 /// inside an async call, and on a single-threaded runtime that would stall every
 /// other connection while it ran — which is exactly what and its invariant 3
-/// forbid.
+/// forbid. Its workers and its blocking pool are given
+/// [`oath_runtime::HOST_THREAD_STACK_BYTES`] each, since a daemon runs a
+/// session's turn on a worker.
 fn block_on_multi<T>(
     future: impl std::future::Future<Output = Result<T, CliError>>,
 ) -> Result<T, CliError> {
-    tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
+    oath_runtime::host_runtime(true)
         .map_err(|source| CliError::Io {
             what: "async runtime".to_owned(),
             source,
@@ -4491,13 +4556,12 @@ where
 /// Run a future to completion on a single-threaded runtime.
 ///
 /// The CLI is one command doing one thing; a work-stealing pool would be
-/// machinery with nothing to schedule.
+/// machinery with nothing to schedule. The future runs on the main thread;
+/// its blocking pool is given [`oath_runtime::HOST_THREAD_STACK_BYTES`].
 fn block_on<T>(
     future: impl std::future::Future<Output = oath_runtime::RuntimeResult<T>>,
 ) -> Result<T, CliError> {
-    tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
+    oath_runtime::host_runtime(false)
         .map_err(|source| CliError::Io {
             what: "async runtime".to_owned(),
             source,

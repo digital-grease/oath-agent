@@ -1636,3 +1636,122 @@ fn the_hosts_probe_says_offered_exactly_where_a_sandbox_can_be_restricted() {
         ),
     }
 }
+
+/// Every way to change what is at each path given, each of which would
+/// change nothing if let through: opened for writing, its mode set to what
+/// it is, truncated to its size, or a file made in a directory. One line a
+/// path: `<path> <how it ended>`, `changed` if any attempt went through,
+/// and the errno of the mode's refusal otherwise.
+const UNCHANGEABLE: &str = r#"
+import os, sys
+for path in sys.argv[1:]:
+    changed = False
+    def tried(attempt):
+        global changed
+        try:
+            attempt()
+            changed = True
+        except OSError:
+            pass
+    if os.path.isdir(path):
+        tried(lambda: os.close(os.open(os.path.join(path, 'oath-planted'), os.O_WRONLY | os.O_CREAT, 0o644)))
+    else:
+        tried(lambda: os.close(os.open(path, os.O_WRONLY | os.O_APPEND)))
+        tried(lambda: os.truncate(path, os.stat(path).st_size))
+    try:
+        os.chmod(path, os.stat(path).st_mode & 0o7777)
+        changed = True
+        errno = 0
+    except OSError as error:
+        errno = error.errno
+    print(path, 'changed' if changed else errno)
+"#;
+
+// 's carried item: a sandbox with no network that binds the host's binary as
+// its Landlock step, at `/opt/oath/bin/oath-landlock`, where the kernel offers
+// the restriction, and the managed Python runtime, at `/opt/oath/python`, as a
+// kernel's does, changes neither: each is refused by its read-only mount, and
+// the host's files are as they were.
+#[test]
+fn a_sandbox_binding_the_host_binary_or_the_managed_runtime_changes_neither() {
+    use oath_execution::sandbox::landlock::{Landlock, Probe, TARGET, probe};
+    let lab = Lab::new();
+    let python = lab.world.dir.path().join("python-runtime");
+    std::fs::create_dir_all(python.join("bin")).unwrap();
+    std::fs::write(python.join("bin/python3"), "a runtime's interpreter\n").unwrap();
+    let landlock = probe() == Probe::Offered;
+    let supervisor = ProcessSupervisor::new(
+        Arc::new(bubblewrap()),
+        lab.world.writer.clone(),
+        lab.world.clock.clone(),
+        Arc::clone(&lab.artifacts),
+    );
+    let supervisor = if landlock {
+        supervisor.with_landlock(Landlock::new(Probe::Offered, Some(test_landlock_step())))
+    } else {
+        use std::io::Write as _;
+        let _ = writeln!(
+            std::io::stderr(),
+            "this kernel offers no Landlock restriction, so no Landlock step is bound: its place is not checked"
+        );
+        supervisor
+    };
+    let binary = std::env::current_exe().unwrap();
+    let before = (
+        blake3::hash(&std::fs::read(&binary).unwrap()),
+        std::fs::read(python.join("bin/python3")).unwrap(),
+    );
+    let runtime_target = oath_execution::python::provision::SANDBOX_RUNTIME;
+    let mut paths = vec![
+        format!("{runtime_target}/bin/python3"),
+        runtime_target.to_owned(),
+    ];
+    if landlock {
+        paths.push(TARGET.to_owned());
+    }
+    let context = lab.context();
+    let mut args = vec!["-c".to_owned(), UNCHANGEABLE.to_owned()];
+    args.extend(paths.iter().cloned());
+    let ran = runtime()
+        .block_on(supervisor.run(oath_execution::supervisor::Launch {
+            elevated: oath_execution::supervisor::Elevated::none(),
+            context: &context,
+            access: oath_execution::sandbox::WorkspaceAccess::ReadOnly,
+            workspace_root: &lab.workspace,
+            cwd: "/workspace".to_owned(),
+            command: oath_core::process::CommandLine {
+                program: "/usr/bin/python3".to_owned(),
+                args,
+            },
+            timeout: std::time::Duration::from_secs(30),
+            cancel: None,
+            python_runtime: Some(python.clone()),
+            extensions: Vec::new(),
+            dispatch: None,
+            protection: Default::default(),
+        }))
+        .expect("the process ran");
+    let out = match &ran.stdout {
+        ResultPayload::Inline { text } => text.clone(),
+        other => panic!("{other:?}"),
+    };
+    for path in &paths {
+        assert!(
+            // Ending its line: a test's own Landlock step, this test binary,
+            // prints its harness's words before the command's first.
+            out.lines()
+                .any(|line| line.ends_with(&format!("{path} 30"))),
+            "{path} refused by its read-only mount (EROFS): {out}"
+        );
+    }
+    assert!(!out.contains("changed"), "{out}");
+    assert_eq!(
+        (
+            blake3::hash(&std::fs::read(&binary).unwrap()),
+            std::fs::read(python.join("bin/python3")).unwrap(),
+        ),
+        before,
+        "the host's files are as they were"
+    );
+    assert!(!python.join("oath-planted").exists());
+}

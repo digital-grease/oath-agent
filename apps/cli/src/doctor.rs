@@ -129,8 +129,10 @@ fn look(cli: &Cli, args: &DoctorArgs) -> Result<Report, CliError> {
         }));
     }
     crate::refuse_if_a_daemon_is_serving(cli)?;
+    // Taken as the data directory is found, so a root open to others is
+    // reported rather than tightened first.
     if crate::HOST_LOCK.get().is_none() {
-        let lock = oath_daemon::hold_host_lock(&data_dir).map_err(CliError::Daemon)?;
+        let lock = oath_daemon::hold_host_lock_as_found(&data_dir).map_err(CliError::Daemon)?;
         let _ = crate::HOST_LOCK.set(lock);
     }
     let depth = if args.quick {
@@ -144,15 +146,29 @@ fn look(cli: &Cli, args: &DoctorArgs) -> Result<Report, CliError> {
         None
     };
     // Opened as it is: a store at another schema is reported, not migrated,
-    // unless `--repair` started a host, which migrated it.
-    let db = Arc::new(
-        Database::open_existing(DatabaseConfig::new(&database)).map_err(|error| match error {
-            StoreError::SchemaMismatch { found, expected } if found < expected => {
-                CliError::DoctorSchemaBehind { found, expected }
-            }
-            other => CliError::Store(other),
-        })?,
-    );
+    // unless `--repair` started a host, which migrated it. A store on a
+    // filesystem it refuses to open on is reported as that, with the roots,
+    // since nothing else of it can be looked at.
+    let db = match Database::open_existing(DatabaseConfig::new(&database)) {
+        Ok(db) => Arc::new(db),
+        Err(StoreError::UnsafeFilesystem { .. }) => {
+            let mut findings = Findings::default();
+            oath_store::doctor::filesystem(&data_dir, paths::filesystem_type, &mut findings);
+            oath_runtime::doctor::host_roots(&data_dir, &mut findings);
+            let totals = findings.totals();
+            return Ok(Report {
+                database,
+                strict: args.strict,
+                findings: findings.into_vec(),
+                totals,
+                repaired,
+            });
+        }
+        Err(StoreError::SchemaMismatch { found, expected }) if found < expected => {
+            return Err(CliError::DoctorSchemaBehind { found, expected });
+        }
+        Err(other) => return Err(CliError::Store(other)),
+    };
     let (findings, totals) = examine(&db, &data_dir, depth)?;
     Ok(Report {
         database,

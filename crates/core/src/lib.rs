@@ -61,6 +61,8 @@
 //! [`capability::BUILT_IN_SECRET_PATH_RULE`]; an answer cut off, a listing's changed tools, and the
 //! tools accepted and an account changed, in [`event`]; and the failpoint action `call`, a test's own
 //! function run at a point in its process, in [`mod@failpoint`]. Each later unit builds what reads them.
+//! Its fifth added the points between an artifact's rename and its record, and an injected full disk's
+//! error saying what the system would.
 
 #![forbid(unsafe_code)]
 
