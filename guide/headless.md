@@ -24,6 +24,17 @@ oath session prompt last "run the tests and fix what fails"
 `--detach` returns as soon as the prompt is recorded and leaves the turn to
 run in the daemon. `oath session show <session>` says later how it went.
 
+`oath session resume` and `oath session answer` follow the turn they let
+go on in the same way, and end by the same table:
+
+```sh
+oath session answer last <question> "use the dev branch" --no-wait --json
+```
+
+An answer to a paused session's question is kept, and its turn goes on
+once you resume the session: the command waits for that, or with
+`--no-wait` ends at once with `6`.
+
 A command run with `--in-process` is its own host and ends with its turn:
 a turn that comes to wait is left waiting, the command saying how to
 answer it, and `oath session resume <session>` goes on once you have.
@@ -52,14 +63,25 @@ throttled it, or whose ChatGPT plan reached its usage limit, ends with `8`,
 so a scheduler knows to run it again later. Any other failure is `7`, and
 its reason is on standard error, the same words `oath session show` gives.
 
+A refused configuration is `3` however the command reaches its host. With
+no daemon serving, a command that would start one first refuses, as one
+run with `--in-process` does, when no deployment is declared or a
+`models.toml` cannot be read; a daemon it starts that refuses any other
+file of its configuration ends with `3` itself, and the command, saying the
+daemon's words, with `3` too, and so does one the user service starts,
+which the service does not start again; what it said is in
+`journalctl --user -u oath`.
+
 A turn interrupted because its daemon stopped ends with `130`. The next
 daemon continues it by itself when the daemon was down for less than an
 hour; after a longer outage it waits for you, and `oath session resume`
 continues it and ends by this table.
 
 Every other command keeps `0` for done and `1` for anything that stopped
-it, `oath backup` and `oath restore` among them. `oath doctor` keeps its own: `0` when it finds nothing wrong, `1` when
-it finds something, and `2` when it could not look.
+it, `oath backup` and `oath restore` among them, but `oath daemon run`,
+which ends with `3` when it refuses its configuration. `oath doctor` keeps
+its own: `0` when it finds nothing wrong, `1` when it finds something, and
+`2` when it could not look.
 
 ## `--json`
 

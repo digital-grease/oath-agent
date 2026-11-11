@@ -1072,6 +1072,16 @@ mod tests {
         assert!(
             matches!(health.admit(d, at(10_000)), Admission::Refused(r) if r.starts_with("CREDENTIAL_FAILED"))
         );
+        // An account refused its use, a `402`, is marked as a rejected key
+        // is.
+        let unpaid = DeploymentId::generate();
+        assert_eq!(
+            health.record(unpaid, failed(ErrorClass::Authorization), at(9)),
+            None
+        );
+        assert!(
+            matches!(health.admit(unpaid, at(10_000)), Admission::Refused(r) if r.starts_with("CREDENTIAL_FAILED"))
+        );
     }
 
     // A lease remembers how its deployment was as it began.

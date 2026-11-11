@@ -132,7 +132,9 @@ pub use config::{
 };
 pub use configuration::config_inspect_result;
 pub use error::{DaemonError, DaemonResult};
-pub use host_lock::{HostLock, HostRecord, HostRole, hold_host_lock, hold_host_lock_as_found};
+pub use host_lock::{
+    HostLock, HostRecord, HostRole, InheritedLife, hold_host_lock, hold_host_lock_as_found,
+};
 pub use registry::{SessionRegistry, SessionWorker, WorkerStatus};
 pub use server::{
     Daemon, MiningSchedule, RESTART_TO_APPLY, SHUTDOWN_EVENT, STOP_GRACE, Shutdown,

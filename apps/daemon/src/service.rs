@@ -5,15 +5,24 @@
 //! It is sample made concrete: the installed binary's absolute path with
 //! `daemon run`, `Delegate=yes`, so the host keeps its sandboxes in its own
 //! delegated cgroup and they end with the service, `KillMode=control-group`,
-//! `Restart=on-failure` and `WantedBy=default.target`. It sets no
-//! `DelegateSubgroup=`, which would move the host below the top of its cgroup,
-//! and no `Environment=`: the daemon's fixed environment is its own, applied at
-//! its start whatever started it ([`crate::environment`]).
+//! `Restart=on-failure` but not after a refused configuration
+//! (`RestartPreventExitStatus=3`, [`CONFIGURATION_REFUSED`]) and
+//! `WantedBy=default.target`. It sets no `DelegateSubgroup=`, which would move
+//! the host below the top of its cgroup, and no `Environment=`: the daemon's
+//! fixed environment is its own, applied at its start whatever started it
+//! ([`crate::environment`]).
 
 use std::path::{Path, PathBuf};
 
 /// The unit's name.
 pub const UNIT: &str = "oath.service";
+
+/// The exit status of a daemon that refused its configuration: the
+/// command line's code for it, `3`, which a command that runs a turn ends
+/// with too. The unit does not restart a daemon that exited with it, since
+/// it would refuse again, and a command that started the service reads it
+/// to say so.
+pub const CONFIGURATION_REFUSED: u8 = 3;
 
 /// Where the unit file is, under the person's configuration directory:
 /// `$XDG_CONFIG_HOME/systemd/user/oath.service`.
@@ -78,6 +87,8 @@ pub fn unit_file(executable: &Path) -> Result<String, ServiceError> {
          Delegate=yes\n\
          KillMode=control-group\n\
          Restart=on-failure\n\
+         # A daemon that refuses its configuration would refuse it again.\n\
+         RestartPreventExitStatus={CONFIGURATION_REFUSED}\n\
          \n\
          [Install]\n\
          WantedBy=default.target\n"
@@ -133,6 +144,7 @@ mod tests {
             "Delegate=yes",
             "KillMode=control-group",
             "Restart=on-failure",
+            "RestartPreventExitStatus=3",
             "WantedBy=default.target",
         ] {
             assert!(unit.lines().any(|l| l == line), "{line} in\n{unit}");

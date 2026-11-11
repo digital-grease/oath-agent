@@ -447,7 +447,7 @@ pub fn status_parts(
             state.turn_running,
             // A cancel asked during this turn, not one before it.
             state
-                .cancelled_at
+                .cancel_asked_at
                 .is_some_and(|at| state.status.started_at.is_none_or(|started| at >= started)),
             state.ticks,
         )

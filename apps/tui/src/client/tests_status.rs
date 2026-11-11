@@ -601,3 +601,53 @@ fn the_bell_rings_once_for_each_and_the_title_says_waiting_then_finished() {
         "\u{1b}]2;ab]0;c\u{7}"
     );
 }
+
+fn key(state: &mut ClientState, code: KeyCode, modifiers: KeyModifiers) -> Vec<Effect> {
+    state.update(Input::Terminal(Event::Key(KeyEvent::new(code, modifiers))))
+}
+
+// `:cancel` typed asks the running turn to cancel as Ctrl-C on an empty box
+// does, and the status bar says "cancelling" until the turn ends, whichever
+// asked; a Ctrl-C after a typed `:cancel` cancels again rather than leaving,
+// the "really" being a second Ctrl-C's alone; a cancel before a turn is not
+// that turn's.
+#[test]
+fn a_typed_cancel_shows_cancelling_as_ctrl_c_does_until_the_turn_ends() {
+    let mut state = client((100, 24), false);
+    said(&mut state, PublicEvent::TurnStarted, serde_json::json!({}));
+    for c in ":cancel".chars() {
+        key(&mut state, KeyCode::Char(c), KeyModifiers::NONE);
+    }
+    assert_eq!(
+        key(&mut state, KeyCode::Enter, KeyModifiers::NONE),
+        [Effect::Send(":cancel".to_owned())]
+    );
+    assert!(
+        status_line(&state).contains("  cancelling"),
+        "{}",
+        status_line(&state)
+    );
+    assert_eq!(
+        key(&mut state, KeyCode::Char('c'), KeyModifiers::CONTROL),
+        [Effect::Send(":cancel".to_owned())]
+    );
+    said(
+        &mut state,
+        PublicEvent::TurnCompleted,
+        ended("CANCELLED", None),
+    );
+    // The cancel's notice gone, the bar's left side says the turn ended.
+    ticks(&mut state, super::state::NOTICE_TICKS);
+    assert!(
+        status_line(&state).ends_with("  idle"),
+        "{}",
+        status_line(&state)
+    );
+    // The next turn is running, not cancelling.
+    said(&mut state, PublicEvent::TurnStarted, serde_json::json!({}));
+    assert!(
+        status_line(&state).contains("  running"),
+        "{}",
+        status_line(&state)
+    );
+}

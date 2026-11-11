@@ -10,6 +10,10 @@
 //! `backup.toml`, is written last, so a backup without one is incomplete and
 //! never restored. A content the copy names that a deletion removed before
 //! it was placed makes the whole snapshot again, up to [`ATTEMPTS`] times.
+//! Its directory is judged where it will be written ([`resolved`]) and is
+//! refused inside any directory oath keeps: the configuration directory,
+//! which it copies, would copy the backup into itself without end, and
+//! `oath uninstall` removes all five (s).
 //!
 //! Left out: the managed Python and its environments, made again; undo's
 //! restore store, unless `--with-restore-points`, its rows removed from the
@@ -33,7 +37,7 @@
 
 use std::io::{BufRead as _, Write as _};
 use std::os::unix::fs::OpenOptionsExt as _;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
@@ -84,7 +88,8 @@ const REPLACED: &[&str] = &[
 /// `oath backup`'s arguments.
 #[derive(Debug, Clone, clap::Args)]
 pub(crate) struct BackupArgs {
-    /// The directory to write the backup in: one not there, or empty.
+    /// The directory to write the backup in: one not there, or empty, and
+    /// not inside a directory oath keeps.
     pub(crate) directory: PathBuf,
     /// Add your credentials: account and sign-in records with their tokens,
     /// protected key files, and every keyring entry under service oath.
@@ -164,12 +169,15 @@ pub(crate) struct LeftOut {
     pub(crate) why: String,
 }
 
-/// Where the host keeps what a backup takes.
+/// Where the host keeps what a backup takes, and the two directories more
+/// a backup is never written inside.
 #[derive(Debug, Clone)]
 struct Places {
     data: PathBuf,
     config: Option<PathBuf>,
     state: Option<PathBuf>,
+    runtime: Option<PathBuf>,
+    cache: Option<PathBuf>,
 }
 
 impl Places {
@@ -179,11 +187,40 @@ impl Places {
         let state = oath_runtime::accounts::StateDirectory::host()
             .ok()
             .map(|state| state.root().to_path_buf());
+        let directories = crate::configuration::host_directories(cli);
         Ok(Self {
             data,
             config,
             state,
+            runtime: directories.runtime,
+            cache: directories.cache,
         })
+    }
+
+    /// Each directory oath keeps, named, with why a backup inside it is
+    /// refused: the configuration directory, and with credentials the state
+    /// directory's folders, are copied into the backup, which would copy
+    /// itself level after level until the disk filled; and `oath uninstall`
+    /// removes all five, so a backup in any is lost with it.
+    fn kept(&self) -> Vec<(&'static str, &Path, &'static str)> {
+        let lost = "a backup there is lost with it";
+        let copied = "a backup there copies itself without end, and is lost with it";
+        let mut kept = vec![("the data directory", self.data.as_path(), lost)];
+        if let Some(config) = &self.config {
+            kept.push(("the configuration directory", config, copied));
+        }
+        if let Some(state) = &self.state {
+            let why = "a backup there is lost with it, and one with credentials copies itself \
+                       without end";
+            kept.push(("the state directory", state, why));
+        }
+        if let Some(runtime) = &self.runtime {
+            kept.push(("the runtime directory", runtime, lost));
+        }
+        if let Some(cache) = &self.cache {
+            kept.push(("the cache directory", cache, lost));
+        }
+        kept
     }
 }
 
@@ -209,11 +246,51 @@ fn now() -> (String, String) {
     (format!("{digits}Z"), rfc3339)
 }
 
-/// Whether `inner` is `outer` or below it, judged on both as given and
-/// with their links resolved where they are there.
+/// `path` as the system will reach it, as `oath_execution::reserved`'s
+/// `canonical` judges a folder: made absolute against the current
+/// directory, then each component in turn resolved where it is there,
+/// links and all, and appended where it is not, a `..` taking back the
+/// component before it, which is then a real directory or a name not
+/// there yet. A path not there yet is judged as it will be made, so a relative
+/// one or one walking through `..` is compared where it will be written. `None`
+/// where the current directory cannot be read, or a component is there but
+/// cannot be resolved (a dangling link, a directory that cannot be searched):
+/// judged as nothing, it is refused.
+fn resolved(path: &Path) -> Option<PathBuf> {
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir().ok()?.join(path)
+    };
+    let mut out = PathBuf::from("/");
+    for part in absolute.components() {
+        match part {
+            Component::Prefix(_) | Component::RootDir => out = PathBuf::from("/"),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            Component::Normal(name) => {
+                out.push(name);
+                match std::fs::canonicalize(&out) {
+                    Ok(found) => out = found,
+                    Err(_) if std::fs::symlink_metadata(&out).is_err() => {}
+                    Err(_) => return None,
+                }
+            }
+        }
+    }
+    Some(out)
+}
+
+/// Whether `inner` is `outer` or below it, both [`resolved`]; one that
+/// cannot be resolved is judged within, so the overlap it might hide is
+/// refused.
 fn within(inner: &Path, outer: &Path) -> bool {
-    let resolve = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
-    inner.starts_with(outer) || resolve(inner).starts_with(resolve(outer))
+    match (resolved(inner), resolved(outer)) {
+        (Some(inner), Some(outer)) => inner.starts_with(outer),
+        _ => true,
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -270,7 +347,6 @@ fn take(
     args: &BackupArgs,
     keyring: &dyn AccountKeyring,
 ) -> Result<Manifest, CliError> {
-    let out = &args.directory;
     let database = paths::database_path(&places.data);
     if !database.is_file() {
         return Err(failed(format!(
@@ -278,14 +354,7 @@ fn take(
             database.display()
         )));
     }
-    if within(out, &places.data) {
-        return Err(failed(format!(
-            "{} is inside the data directory {}, and a backup there is lost with it; name a \
-             directory elsewhere",
-            out.display(),
-            places.data.display()
-        )));
-    }
+    let out = &backup_directory(places, &args.directory)?;
     prepare_directory(out)?;
 
     let mut left_out = vec![
@@ -353,6 +422,36 @@ fn take(
     };
     write_manifest(out, &manifest)?;
     Ok(manifest)
+}
+
+/// The directory a backup named `given` is written in, [`resolved`], so
+/// what is judged is what is written: refused where it is a link, cannot
+/// be resolved, or is or lies inside a directory oath keeps
+/// ([`Places::kept`]).
+fn backup_directory(places: &Places, given: &Path) -> Result<PathBuf, CliError> {
+    if std::fs::symlink_metadata(given).is_ok_and(|found| found.file_type().is_symlink()) {
+        return Err(failed(format!(
+            "{} is a link; a backup is written to a directory of its own",
+            given.display()
+        )));
+    }
+    let out = resolved(given).ok_or_else(|| {
+        failed(format!(
+            "{} cannot be resolved to where a backup would be written; name a directory by a \
+             path that is there",
+            given.display()
+        ))
+    })?;
+    for (what, kept, why) in places.kept() {
+        if within(&out, kept) {
+            return Err(failed(format!(
+                "{} is inside {what} {}, and {why}; name a directory elsewhere",
+                given.display(),
+                kept.display()
+            )));
+        }
+    }
+    Ok(out)
 }
 
 /// Make `out` the backup's directory: one not there made, `0700`; one
@@ -1394,6 +1493,8 @@ mod tests {
             data: dir.path().join("data"),
             config: None,
             state: Some(dir.path().join("state")),
+            runtime: None,
+            cache: None,
         };
         let keyring = Memory::default();
         let failures =
@@ -1476,5 +1577,32 @@ mod tests {
                 .to_string()
                 .contains("incomplete")
         );
+    }
+
+    // Sweep (security-2): a path not there yet is judged where it will be
+    // written: through a link among the directories that are there, and with a
+    // `..` after a name not there taking that name back, so neither hides the
+    // data directory; one that is there but cannot be resolved, a dangling
+    // link, is judged within.
+    #[test]
+    fn a_path_not_there_yet_is_judged_where_it_will_be_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let top = dir.path().canonicalize().unwrap();
+        let data = top.join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        std::os::unix::fs::symlink(&data, top.join("link")).unwrap();
+        std::os::unix::fs::symlink(top.join("gone"), top.join("dangling")).unwrap();
+
+        assert_eq!(resolved(&top.join("link/snap")), Some(data.join("snap")));
+        assert!(within(&top.join("link/snap"), &data));
+        assert_eq!(
+            resolved(&top.join("nowhere/../data/./snap")),
+            Some(data.join("snap"))
+        );
+        assert!(within(&top.join("nowhere/../link/a/../snap"), &data));
+        assert!(!within(&top.join("data/../elsewhere"), &data));
+        assert_eq!(resolved(&top.join("dangling/snap")), None);
+        assert!(within(&top.join("dangling/snap"), &data));
+        assert!(!top.join("nowhere").exists());
     }
 }

@@ -29,8 +29,10 @@ unicode-width = { workspace = true }
 
 [features]
 # A client that panics on purpose once its transcript shows the text
-# `OATH_TEST_CLIENT_PANIC` names, so a test can see the terminal restored
-# after a panic; for tests alone, never a build that serves a person.
+# `OATH_TEST_CLIENT_PANIC` names, or its session loop once it showed a frame
+# holding what `OATH_TEST_SESSION_PANIC` names, so a test can see the
+# terminal restored and the transcript printed after a panic; for tests alone,
+# never a build that serves a person.
 test-panic = []
 
 [dev-dependencies]

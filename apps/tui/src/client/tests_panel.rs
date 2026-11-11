@@ -509,6 +509,48 @@ fn a_prompt_typed_while_a_question_waits_is_held_then_sent_when_the_turn_ends() 
     assert_eq!(enter(&mut state, "go on"), vec!["go on".to_owned()]);
 }
 
+// What is a prompt is told as the session loop tells it, by the one table: a
+// line beginning with `:` and no letter is a prompt, held while a question
+// waits as any prompt is, never sent to be taken as a new one; and a prompt
+// composed in the person's editor is held as one typed is, a second kept in the
+// box.
+#[test]
+fn a_prompt_is_held_while_a_question_waits_however_it_begins_or_wherever_it_was_composed() {
+    let mut state = client((80, 24));
+    said(&mut state, PublicEvent::TurnStarted, serde_json::json!({}));
+    asked(&mut state, Some(&EVERY));
+    assert!(enter(&mut state, ":) and the docs").is_empty());
+    assert_eq!(state.held.as_deref(), Some(":) and the docs"));
+    assert!(enter(&mut state, ":drop").is_empty());
+    assert!(state.held.is_none());
+    // A command the table names is still a command, never held.
+    assert_eq!(enter(&mut state, ":status"), vec![":status".to_owned()]);
+    assert!(state.held.is_none());
+
+    let composed = state.update(Input::Composed(Ok(Some(
+        "composed\nin the editor".to_owned(),
+    ))));
+    assert!(sends(&composed).is_empty(), "{composed:?}");
+    assert_eq!(state.held.as_deref(), Some("composed\nin the editor"));
+    assert!(state.input.is_empty());
+    let second = state.update(Input::Composed(Ok(Some("a second".to_owned()))));
+    assert!(sends(&second).is_empty(), "{second:?}");
+    assert_eq!(state.input.text(), "a second");
+    said(
+        &mut state,
+        PublicEvent::ApprovalGranted,
+        serde_json::json!({ "approval_id": APPROVAL, "resolution": "ALLOWED_ONCE" }),
+    );
+    assert_eq!(
+        sends(&said(
+            &mut state,
+            PublicEvent::TurnCompleted,
+            serde_json::json!({ "outcome": "TURN_COMPLETE" })
+        )),
+        vec!["composed\nin the editor".to_owned()]
+    );
+}
+
 // The agent's question is never answered by a prompt typed before the person
 // chose it: that prompt is held; Enter on it in the panel turns the input box
 // to its answer, labelled with it, the next Enter sending it by `:answer`, and

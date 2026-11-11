@@ -79,6 +79,9 @@ impl Starting {
         }
         .run()
         .await
-        .map_err(|why| why.replace("started for this", "started for this editor"))
+        .map_err(|not| {
+            not.why
+                .replace("started for this", "started for this editor")
+        })
     }
 }

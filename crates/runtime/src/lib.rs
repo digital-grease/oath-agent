@@ -388,9 +388,10 @@
 //! A host's recovery begins after the host before it ([`recovery::HostRecovery::begin_after`]), whose `host.lock`
 //! heartbeat the host read before writing its own record; where it finds a turn that host left running, it keeps that
 //! host's last sign of life, the later of the heartbeat and the latest event, on `recovery.started` and on each turn
-//! it interrupts. A daemon continues an interrupted task by itself only below three in a row and with its host down
-//! for under [`interruption::CONTINUE_WITHIN`], measured from that time to its session runtime's building
-//! ([`interruption::Interruption::continuation`]); each task it does not continue it records once,
+//! it interrupts; the host keeps that time in its own record until the recovery has run, so one that fails first
+//! passes it on ([`recovery::PreviousHost`]). A daemon continues an interrupted task by itself only below three in a
+//! row and with its host down for under [`interruption::CONTINUE_WITHIN`], measured from that time to its session
+//! runtime's building ([`interruption::Interruption::continuation`]); each task it does not continue it records once,
 //! `task.continuation.held`, which [`interruption::held_now`] reads back for the listing, the snapshot and `oath
 //! status` while nothing has moved the task. [`host_clock`] is the clock a host binary keeps time by, which only a
 //! fault-injection build moves.

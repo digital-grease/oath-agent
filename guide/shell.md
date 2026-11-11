@@ -33,9 +33,10 @@ From the top:
   the cost, then the folder.
 
 From 60 columns by 16 rows the screen is as above. Below that the input box
-is one line and the status bar shows the short id alone; below 40 by 10 the
-client says the terminal is too small and draws everything again once it is
-larger. Nothing that arrives meanwhile is lost.
+is one line and the status bar leaves out the folder and the cost, keeping
+the short id, the turn's state, the tokens and the context's fill. And
+below 40 by 10 the client says the terminal is too small and draws
+everything again once it is larger. Nothing that arrives meanwhile is lost.
 
 ## Typing
 
@@ -53,8 +54,9 @@ A wide character takes the columns it is drawn in.
 Commands start with `:`, as in the line shell: `:quit` leaves, `:sessions`
 lists the folder's sessions, `:resume` continues a task the daemon held for
 you, `:cancel` cancels the running turn, and `:undo`, `:show`, `:accept`,
-`:signin` and the rest work as they do there. The client's own are never
-sent as a prompt:
+`:signin` and the rest work as they do there. A line is a command when
+`:` and a letter begin it; one beginning `:)` or `: ` is a prompt, as in
+the line shell. The client's own are never sent as a prompt:
 
 - `:edit` composes a prompt in your editor, as Ctrl-X Ctrl-E does with what
   the box holds: `$VISUAL`, else `$EDITOR`, else `vi`, on a file only you
@@ -109,9 +111,9 @@ answer the host did not say the reach of is not offered; deny always is.
 another terminal, and `oath policy rules` lists the standing rules you
 made, `oath policy withdraw` withdrawing one.
 
-A prompt you type while a question waits is not taken for its answer: it is
-held, shown above the input box, and sent once the turn ends and nothing
-waits. `:drop` discards it.
+A prompt you type, or compose in your editor, while a question waits is not
+taken for its answer: it is held, shown above the input box, and sent once
+the turn ends and nothing waits. `:drop` discards it.
 
 A question the agent asked you is answered in the input box, but only once
 you choose it: Enter on it in the panel turns the input box to its answer,
@@ -138,8 +140,9 @@ closes. `[shell] history = 0` keeps none.
 ## Cancelling and leaving
 
 Ctrl-C clears the box. On an empty box with a turn running it cancels the
-turn, as `:cancel` does, and the status bar says so; a second Ctrl-C within
-two seconds leaves the client. Ctrl-D on an empty box leaves the client; the
+turn, as `:cancel` does, and the status bar says `cancelling` until the turn
+ends, whichever of the two asked; a second Ctrl-C within two seconds of the
+first leaves the client. Ctrl-D on an empty box leaves the client; the
 session goes on. Ctrl-Z leaves the screen and suspends the client; `fg`
 brings it back.
 
@@ -308,6 +311,8 @@ ends, by `:quit`, a hang-up, a terminate, the daemon going away or a crash, it g
 the terminal back as it found it, and then prints the latest 2,000 lines of
 what it showed to the terminal's normal screen, so they are in your
 scrollback, closed by the `oath session show` command that prints the rest.
+After a crash the crash's message is printed first, and the line before
+that closing one names it again.
 
 ## Settings
 

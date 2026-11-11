@@ -1763,10 +1763,11 @@ enum SessionCommand {
     /// Answer a question the session's agent asked you, and let its turn go
     /// on with your words as the answer.
     ///
-    /// Prompting the session answers it too. A paused session's turn goes on
-    /// once you resume it. An answer grants nothing: what the agent does
-    /// next still needs its permissions, and your approval where policy asks
-    /// for it.
+    /// It waits for the turn to end and exits by the same codes as a
+    /// prompt. Prompting the session answers it too. A paused session's
+    /// turn goes on once you resume it. An answer grants nothing: what the
+    /// agent does next still needs its permissions, and your approval where
+    /// policy asks for it.
     Answer {
         /// The session.
         session: SessionRef,
@@ -1776,6 +1777,9 @@ enum SessionCommand {
 
         /// Your answer.
         answer: String,
+
+        #[command(flatten)]
+        output: headless::TurnOutput,
 
         #[command(flatten)]
         run: RunArgs,
@@ -2039,10 +2043,16 @@ fn main() -> ExitCode {
             // Written to stderr rather than traced: a CLI failure is for the
             // person running it, not for the log pipeline.
             eprintln!("oath: {error}");
-            // A command that runs a turn ends by the table a script reads;
-            // every other keeps 1.
-            if runs_a_turn(&cli.command) {
-                ExitCode::from(headless::error_code(&error))
+            // A command that runs a turn ends by the table a script reads; a
+            // daemon that refuses its configuration ends with the table's code
+            // for it, which the command it was started for carries; every other
+            // keeps 1.
+            let code = headless::error_code(&error);
+            let refused_configuration =
+                matches!(cli.command, Command::Daemon(DaemonCommand::Run { .. }))
+                    && code == headless::CONFIGURATION;
+            if runs_a_turn(&cli.command) || refused_configuration {
+                ExitCode::from(code)
             } else {
                 ExitCode::from(FAILURE)
             }
@@ -2629,68 +2639,27 @@ fn run(cli: &Cli) -> Result<(), CliError> {
             session,
             question,
             answer,
+            output,
             ..
         }) if remote.is_some() => {
             // The person's answer, through the daemon that hosts the session,
-            // which resumes the turn that waits on it. The question is checked
-            // to be the session's first, from its snapshot, so an answer never
-            // reaches another session.
+            // which resumes the turn that waits on it; the turn is followed to
+            // its end, as a prompt's is.
             let endpoint = remote.clone().expect("guarded above");
-            let (session_id, question_id) = (session.id(), *question);
-            let answer = answer.clone();
-            let answered = block_on_multi(async move {
-                let (client, _events) =
-                    Client::connect(&endpoint, "oath session answer", Vec::new()).await?;
-                let attached = client
-                    .call(Request::SessionAttach(
-                        oath_protocol::command::SessionAttachParams {
-                            session_id,
-                            cursor: None,
-                        },
-                    ))
-                    .await?;
-                client
-                    .call(Request::SessionDetach(
-                        oath_protocol::command::SessionDetachParams { session_id },
-                    ))
-                    .await?;
-                let asks = match attached {
-                    Response::SessionAttach(result) => result
-                        .snapshot
-                        .pending_questions
-                        .iter()
-                        .any(|q| q.question_id == question_id),
-                    other => {
-                        return Err(CliError::UnexpectedResponse {
-                            method: other.method().as_str(),
-                        });
-                    }
-                };
-                if !asks {
-                    return Err(CliError::NotFound {
-                        entity: "pending question of this session",
-                        id: question_id.to_string(),
-                    });
-                }
-                Ok(client
-                    .call(Request::QuestionAnswer(
-                        oath_protocol::command::QuestionAnswerParams {
-                            question_id,
-                            answer,
-                        },
-                    ))
-                    .await?)
-            })?;
-            if let Response::QuestionAnswer(_) = answered {
-                println!("answered; the session's turn goes on, and its events say what it did");
-            }
-            Ok(())
+            block_on_multi(headless::answer(headless::Answering {
+                endpoint,
+                session: session.id(),
+                question: *question,
+                answer: answer.clone(),
+                output: *output,
+            }))
         }
 
         Command::Session(SessionCommand::Answer {
             session,
             question,
             answer,
+            output,
             run,
         }) => {
             // This process resumes the turn, so it needs a model, as a resume
@@ -2719,14 +2688,14 @@ fn run(cli: &Cli) -> Result<(), CliError> {
             .map_err(CliError::Store)?
             .is_some_and(|record| record.status == oath_core::session::SessionStatus::Paused);
             if paused {
-                println!("answered; the session is paused");
-                println!("run `oath session resume {session}` to let its turn go on");
-                return Ok(());
+                // Its turn still waits, on the pause: `6` under `--no-wait`,
+                // as a turn that comes to wait on its person ends in process.
+                return headless::answered_while_paused(session.id(), *output);
             }
             let outcome = run_turn_telling(cli, &runtime, |cancellation| {
                 SessionRuntime::resume(&runtime, session.id(), cancellation)
             })?;
-            report_turn(&outcome, session.id(), cli, headless::TurnOutput::default())
+            report_turn(&outcome, session.id(), cli, *output)
         }
 
         Command::Session(SessionCommand::List {
@@ -3520,6 +3489,7 @@ fn run(cli: &Cli) -> Result<(), CliError> {
                 }),
                 output: *output,
                 detach: *detach,
+                continues: false,
             };
             block_on_multi(headless::watch(watch))
         }
@@ -3649,6 +3619,9 @@ fn run(cli: &Cli) -> Result<(), CliError> {
                 }),
                 output: *output,
                 detach: false,
+                // The turn waiting, on a pause or a held continuation, goes
+                // on under its own identity: it is the one followed.
+                continues: true,
             }))
         }
 
@@ -5198,19 +5171,19 @@ fn build_host(
 
     // Before any session runs, as the daemon does, in the order a host
     // recovers; a command records its recovery only when it changes something.
-    // After the host before this one, whose last heartbeat the lock held when
-    // this process took it; doctor's, which writes no record, holds the dead
-    // host's too.
+    // After the host before this one, whose last sign of life the lock's record
+    // held when this process took it; doctor's, which writes no record, holds
+    // the dead host's too. This process's record carries it until the recovery
+    // has kept it, so a command that failed above leaves it to the next.
+    let lock = HOST_LOCK.get();
     let mut recovery = oath_runtime::recovery::HostRecovery::begin_after(
         oath_runtime::recovery::HostKind::Embedded,
         Arc::clone(&db),
         Arc::clone(&writer),
         artifacts.clone(),
         clock.clone(),
-        HOST_LOCK
-            .get()
-            .and_then(oath_daemon::HostLock::previous)
-            .map(|record| record.heartbeat_at),
+        lock.and_then(oath_daemon::HostLock::previous_host),
+        |alive_at| lock.map_or(Ok(()), |lock| lock.keep_inherited(alive_at)),
     )
     .map_err(CliError::Runtime)?
     // A restore a dead host left is settled within the host's `[undo]`.
@@ -5224,6 +5197,9 @@ fn build_host(
     let runtime = InProcessSessionRuntime::new(db, writer, artifacts, clock, config)
         .map_err(CliError::Runtime)?;
     let recovered = recovery.finish(&runtime).map_err(CliError::Runtime)?;
+    if let Some(Err(error)) = lock.map(oath_daemon::HostLock::settled) {
+        tracing::warn!(%error, "the host lock's record could not be written");
+    }
     // The person running the command is who can fix a misspelled key; the log
     // alone would hide it from them.
     for warning in runtime.policy_warnings() {
@@ -7329,6 +7305,12 @@ enum CliError {
     /// command could not do what it was asked.
     #[error("{0}")]
     DaemonStart(String),
+
+    /// The daemon started for this command stopped refusing its
+    /// configuration, which a command that runs a turn ends `3` for, as it
+    /// does in process.
+    #[error("{0}")]
+    DaemonConfiguration(String),
 
     #[error(
         "say where to remember it with --project or --everywhere; there is no terminal to ask at"

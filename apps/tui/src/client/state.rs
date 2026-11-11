@@ -348,8 +348,14 @@ pub struct ClientState {
     pub pending: Option<Chord>,
     /// Whether a turn of the session is running, as the frames say.
     pub turn_running: bool,
-    /// The tick a Ctrl-C asked the turn to cancel at.
+    /// The tick a Ctrl-C asked the turn to cancel at, for a second
+    /// Ctrl-C's "really".
     pub cancelled_at: Option<u64>,
+    /// The tick a cancel of the running turn was asked at, by Ctrl-C or a
+    /// typed `:cancel`: the status bar's "cancelling" until the turn ends.
+    /// Apart from [`Self::cancelled_at`], so a Ctrl-C after a typed `:cancel`
+    /// cancels rather than leaves.
+    pub cancel_asked_at: Option<u64>,
     /// The files the latest turn changed, in the order they were first
     /// changed, for `:changes` and `:open <n>`.
     pub changes: Vec<Change>,
@@ -408,6 +414,7 @@ impl ClientState {
             pending: None,
             turn_running: false,
             cancelled_at: None,
+            cancel_asked_at: None,
             changes: Vec::new(),
             requested: Vec::new(),
             search: None,
@@ -560,10 +567,12 @@ impl ClientState {
     /// nothing, the status bar saying why.
     fn composed(&mut self, composed: Result<Option<String>, String>) -> Vec<Effect> {
         match composed {
+            // Sent as Enter sends the box, held while a question waits as
+            // a prompt typed is.
             Ok(Some(prompt)) => {
                 self.input.clear();
                 self.walk = None;
-                self.sent(prompt)
+                self.submit(prompt)
             }
             Ok(None) => {
                 self.input.clear();
@@ -575,14 +584,6 @@ impl ClientState {
                 Vec::new()
             }
         }
-    }
-
-    /// A prompt or command sent: kept in the history, then handed to the
-    /// session loop.
-    fn sent(&mut self, line: String) -> Vec<Effect> {
-        let mut effects = self.remember(&line);
-        effects.push(Effect::Send(line));
-        effects
     }
 
     /// `line` kept in the history, in memory and in its file, the latest
@@ -1049,6 +1050,7 @@ impl ClientState {
         }
         if self.turn_running {
             self.cancelled_at = Some(self.ticks);
+            self.cancel_asked_at = Some(self.ticks);
             self.say(
                 "cancelling the turn; Ctrl-C again within two seconds leaves the client".to_owned(),
             );
@@ -1069,6 +1071,14 @@ impl ClientState {
         }
         let line = self.input.take();
         self.walk = None;
+        self.submit(line)
+    }
+
+    /// A prompt or command the person gave, from the box or composed in
+    /// their editor: the client's own commands kept here, an answer to the
+    /// agent's question, a prompt held while a question waits, and
+    /// whatever else handed to the session loop.
+    fn submit(&mut self, line: String) -> Vec<Effect> {
         let said = line.trim();
         if said.is_empty() {
             return Vec::new();
@@ -1076,6 +1086,13 @@ impl ClientState {
         let mut effects = Vec::new();
         if said != ":history clear" {
             effects.extend(self.remember(&line));
+        }
+        // A typed `:cancel` shown as Ctrl-C's is, until the turn ends.
+        if self.turn_running
+            && oath_protocol::client_commands::named(said)
+                .is_some_and(|command| command.name == ":cancel")
+        {
+            self.cancel_asked_at = Some(self.ticks);
         }
         if said == ":copy file" {
             effects.extend(self.copied().map(Effect::CopyToFile));
@@ -1105,9 +1122,12 @@ impl ClientState {
             }
             return effects;
         }
+        // A command as the session loop tells one, by the one table: one
+        // it names, or `:` and a letter; any other line, `:)` among them,
+        // is a prompt.
         let command = oath_protocol::client_commands::named(said)
             .is_some_and(|command| !command.name.starts_with('/'))
-            || said.starts_with(':');
+            || oath_protocol::client_commands::unknown(said);
         // The input box turned to the agent's question answers it, and
         // only then.
         if !command && let Some(question) = self.answering.take() {

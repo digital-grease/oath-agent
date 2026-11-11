@@ -2073,7 +2073,8 @@ impl Lab {
             Arc::clone(&self.writer),
             Arc::clone(&self.artifacts),
             self.clock.clone(),
-            heartbeat,
+            heartbeat.map(oath_runtime::recovery::PreviousHost::BeatAt),
+            |_| Ok(()),
         )
         .unwrap();
         recovery.before_runtime(self.dir.path(), &self.cas).unwrap();
@@ -2190,6 +2191,70 @@ fn a_recovery_keeps_the_dead_hosts_last_sign_of_life_the_later_of_its_heartbeat_
     lab.start_after(HostKind::Embedded, None);
     assert_eq!(lab.ending(unbeaten).host_last_alive_at, Some(latest));
     assert_eq!(lab.previous_host_last_alive_at(), Some(latest));
+}
+
+// A recovery hands its host the dead host's last sign of life before it writes
+// anything of its own, to keep in its lock's record; a host that then fails
+// before its recovery recorded that time on the turn leaves its own events in
+// the store, and the next recovery, given the time kept, measures from it and
+// not from the failed host's `recovery.started`.
+#[test]
+fn a_recovery_after_one_that_failed_measures_from_the_time_kept_not_the_failed_hosts_events() {
+    let lab = Lab::new();
+    let (_, session) = lab.talked(1, &[]);
+    let turn = lab.left_running(&session);
+    let died = lab.latest_event_at();
+
+    lab.clock
+        .advance(std::time::Duration::from_secs(3 * 60 * 60));
+    let kept = std::cell::Cell::new(None);
+    let head_at_keep = std::cell::Cell::new(None);
+    let failed = HostRecovery::begin_after(
+        HostKind::Daemon,
+        Arc::clone(&lab.db),
+        Arc::clone(&lab.writer),
+        Arc::clone(&lab.artifacts),
+        lab.clock.clone(),
+        Some(oath_runtime::recovery::PreviousHost::BeatAt(died)),
+        |alive_at| {
+            kept.set(Some(alive_at));
+            head_at_keep.set(Some(lab.latest_event_at()));
+            Ok(())
+        },
+    )
+    .unwrap();
+    // The host fails before its recovery reaches the turn.
+    drop(failed);
+    assert_eq!(kept.get(), Some(Some(died)), "handed over before writing");
+    assert_eq!(head_at_keep.get(), Some(died), "nothing of its own yet");
+    assert!(
+        lab.latest_event_at() > died,
+        "its recovery.started is there"
+    );
+    assert_eq!(lab.previous_host_last_alive_at(), Some(died));
+
+    lab.clock.advance(std::time::Duration::from_secs(10 * 60));
+    let mut recovery = HostRecovery::begin_after(
+        HostKind::Daemon,
+        Arc::clone(&lab.db),
+        Arc::clone(&lab.writer),
+        Arc::clone(&lab.artifacts),
+        lab.clock.clone(),
+        Some(oath_runtime::recovery::PreviousHost::KnownAliveAt(died)),
+        |_| Ok(()),
+    )
+    .unwrap();
+    recovery.before_runtime(lab.dir.path(), &lab.cas).unwrap();
+    let daemon = lab.runtime();
+    recovery.finish(&daemon).unwrap();
+    assert_eq!(lab.ending(turn).host_last_alive_at, Some(died));
+    assert!(daemon.continuable_sessions().unwrap().is_empty());
+    let holds = lab.holds(session.id);
+    assert_eq!(holds.len(), 1, "{holds:?}");
+    assert_eq!(
+        hold_of(&holds[0]).reason,
+        oath_core::session::ContinuationHeldReason::DownTooLong
+    );
 }
 
 // A recovery that finds no turn a dead host left running interrupts nothing,

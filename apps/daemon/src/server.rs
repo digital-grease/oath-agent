@@ -328,10 +328,11 @@ impl Daemon {
         let clock: Arc<dyn Clock> = oath_runtime::host_clock();
         // First: recovery below assumes no other host works here.
         let host_lock = hold_host_lock(&config.data_dir, HostRole::Daemon, Arc::clone(&clock))?;
-        // The host before this one's last heartbeat, read before this
-        // daemon's record was written over it: its recovery keeps it with
-        // the turns it interrupts.
-        let previous_heartbeat = host_lock.previous().map(|record| record.heartbeat_at);
+        // The host before this one's last sign of life, read before this
+        // daemon's record was written over it and carried in that record
+        // until its recovery has kept it with the turns it interrupts: a start
+        // that fails before then, a store refused below, leaves it to the next.
+        let previous_host = host_lock.previous_host();
         let db = Arc::new(Database::open(DatabaseConfig::new(paths::database_path(
             &config.data_dir,
         )))?);
@@ -358,7 +359,8 @@ impl Daemon {
             Arc::clone(&writer),
             artifacts.clone(),
             Arc::clone(&clock),
-            previous_heartbeat,
+            previous_host,
+            |alive_at| host_lock.keep_inherited(alive_at),
         )?
         // A restore a dead host left is settled within the host's `[undo]`.
         .with_undo(config.runtime.undo.clone())
@@ -384,6 +386,10 @@ impl Daemon {
         )?;
         // Before the resumptions `resume_what_waited` starts.
         recovery.finish(&runtime)?;
+        // Recorded on what it interrupted: carried no longer.
+        if let Err(error) = host_lock.settled() {
+            tracing::warn!(%error, "the host lock's record could not be written");
+        }
         let plugins = runtime.plugin_host();
         // A trust change reads again whichever folder it names that this
         // daemon's sessions work in, its own or one an editor opened.

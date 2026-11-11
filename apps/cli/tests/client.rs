@@ -336,6 +336,18 @@ pub(crate) fn last(hay: &[u8], needle: &[u8]) -> Option<usize> {
     hay.windows(needle.len()).rposition(|w| w == needle)
 }
 
+/// Whether `bytes` hold a cursor's move to a place, `ESC [ row ; column
+/// H`, as a drawing writes and a printed line never does.
+fn moves_the_cursor(bytes: &[u8]) -> bool {
+    bytes.windows(2).enumerate().any(|(at, pair)| {
+        pair == b"\x1b["
+            && bytes[at + 2..]
+                .iter()
+                .find(|byte| !(byte.is_ascii_digit() || **byte == b';'))
+                == Some(&b'H')
+    })
+}
+
 /// The client opened in the lab's folder and its first prompt answered:
 /// the drawn answer's last word, whose letters ratatui writes in one run.
 fn answered(lab: &Lab, arguments: &[&str]) -> Terminal {
@@ -422,23 +434,65 @@ fn the_daemon_going_away_gives_the_terminal_back() {
 }
 
 // A panic gives the terminal back before its message prints, so the message is
-// read on a terminal that works.
+// read on a terminal that works, and then prints the transcript to the normal
+// screen as every other way out does, the panic named and the `oath session
+// show` line closing it: a panic in the screen's loop and one in the session
+// loop it draws.
 #[test]
-fn a_panic_gives_the_terminal_back_before_its_message() {
-    let lab = Lab::new();
-    let _daemon = lab.daemon();
-    let mut command = lab.command(&[], true);
-    command.env("OATH_TEST_CLIENT_PANIC", "the build is fixed");
-    let mut terminal = Terminal::open(command, 80, 24);
-    terminal.wait_for(b"first", 1);
-    terminal.type_in(b"fix the build\r");
-    let (status, after) = terminal.wait();
-    assert!(!status.success(), "{status}");
-    terminal.given_back(&after, true);
-    let seen = terminal.seen();
-    let given_back = last(&seen, NORMAL).unwrap();
-    let message = last(&seen, b"panicked").expect("the panic's message");
-    assert!(given_back < message, "{}", terminal.text());
+fn a_panic_gives_the_terminal_back_before_its_message_then_prints_the_transcript() {
+    for (variable, payload) in [
+        (
+            "OATH_TEST_CLIENT_PANIC",
+            "the client panicked, as OATH_TEST_CLIENT_PANIC asked",
+        ),
+        (
+            "OATH_TEST_SESSION_PANIC",
+            "the session loop panicked, as OATH_TEST_SESSION_PANIC asked",
+        ),
+    ] {
+        let lab = Lab::new();
+        let _daemon = lab.daemon();
+        let mut command = lab.command(&[], true);
+        command.env(variable, "the build is fixed");
+        let mut terminal = Terminal::open(command, 80, 24);
+        terminal.wait_for(b"first", 1);
+        terminal.type_in(b"fix the build\r");
+        let (status, after) = terminal.wait();
+        assert!(!status.success(), "{variable}: {status}");
+        terminal.given_back(&after, true);
+        let seen = terminal.seen();
+        let given_back = last(&seen, NORMAL).unwrap();
+        let message = last(&seen, b"panicked at").expect("the panic's message");
+        assert!(given_back < message, "{variable}: {}", terminal.text());
+        // The transcript after the message, on the normal screen, which
+        // the screen never takes or draws on again.
+        let printed = String::from_utf8_lossy(&seen[message..]).into_owned();
+        assert_eq!(
+            count(&seen[message..], ALTERNATE),
+            0,
+            "{variable}:\n{printed}"
+        );
+        assert!(
+            !moves_the_cursor(&seen[message..]),
+            "{variable}: drawn on the normal screen:\n{printed}"
+        );
+        for line in [
+            "what this run showed:",
+            "> fix the build",
+            "the build is fixed",
+            &format!("the client ended on a panic: {payload}"),
+        ] {
+            assert!(
+                printed.contains(line),
+                "{variable}: {line:?} not printed:\n{printed}"
+            );
+        }
+        let closing = printed.trim_end().lines().last().unwrap();
+        assert!(
+            closing.starts_with("for the rest: oath session show session_"),
+            "{variable}: {closing}"
+        );
+    }
 }
 
 // `Y` with the transcript focused copies the latest answer whole, by the

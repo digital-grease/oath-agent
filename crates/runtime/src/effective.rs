@@ -21,7 +21,9 @@
 //! and the directories name the daemon's log. A serving daemon looks again
 //! ([`Watch`]) every [`WATCH_EVERY`] and whenever a client asks, a `stat` of
 //! each file and directory it looked in, reading a file only when that changed,
-//! and a file changed, appeared or disappeared since its start is marked
+//! each `stat` the one taken before the read it stands for, so a file written
+//! while it was read is read again at the next look; and a file changed,
+//! appeared or disappeared since its start is marked
 //! [`InspectedFile::changed`], with the error it would refuse a start with
 //! where it would. Nothing is reloaded: a restart applies a change.
 
@@ -638,7 +640,11 @@ pub struct Watch {
     directories: HostDirectories,
     started: Inspection,
     latest: Inspection,
-    stamps: Vec<(PathBuf, Stamp)>,
+    /// Each path's `stat` taken before the read `latest` is of, so a file
+    /// changed while it was read differs from it at the next look and is
+    /// read again; `None` for a path no `stat` before that read saw, which
+    /// the next look reads again too.
+    stamps: Vec<(PathBuf, Option<Stamp>)>,
 }
 
 impl Watch {
@@ -647,6 +653,8 @@ impl Watch {
     #[must_use]
     pub fn start(sources: Sources, overrides: Overrides, directories: HostDirectories) -> Self {
         let started = inspect(&sources, &overrides, directories.clone());
+        #[cfg(test)]
+        tests::during_read();
         let mut watch = Self {
             sources,
             overrides,
@@ -655,7 +663,10 @@ impl Watch {
             started,
             stamps: Vec::new(),
         };
-        watch.stamps = watch.stamps_now();
+        // The start's read is what lists the files, so no `stat` of them
+        // came before it: each is read again at the first look, and a file
+        // changed while the start read it is noticed there.
+        watch.stamps = watch.paths().into_iter().map(|p| (p, None)).collect();
         watch
     }
 
@@ -667,8 +678,8 @@ impl Watch {
 
     /// Every file and directory whose `stat` says whether to read again:
     /// each file listed at the start or since, and each directory files
-    /// are listed from.
-    fn stamps_now(&self) -> Vec<(PathBuf, Stamp)> {
+    /// are listed from, in order.
+    fn paths(&self) -> Vec<PathBuf> {
         let mut paths: Vec<PathBuf> = self
             .started
             .files
@@ -707,6 +718,11 @@ impl Watch {
         paths.sort();
         paths.dedup();
         paths
+    }
+
+    /// Each of [`Watch::paths`] with its `stat` now.
+    fn stamps_now(&self) -> Vec<(PathBuf, Stamp)> {
+        self.paths()
             .into_iter()
             .map(|p| {
                 let s = stamp(&p);
@@ -721,10 +737,17 @@ impl Watch {
     /// is in effect is unchanged: nothing is reloaded.
     pub fn look(&mut self) -> &Inspection {
         let now = self.stamps_now();
-        if now == self.stamps {
+        let unmoved = now.len() == self.stamps.len()
+            && now
+                .iter()
+                .zip(&self.stamps)
+                .all(|((path, s), (was, before))| path == was && before.as_ref() == Some(s));
+        if unmoved {
             return &self.latest;
         }
         let mut latest = inspect(&self.sources, &self.overrides, self.directories.clone());
+        #[cfg(test)]
+        tests::during_read();
         let at_start = |path: &Path| {
             self.started
                 .files
@@ -751,7 +774,21 @@ impl Watch {
             }
         }
         self.latest = latest;
-        self.stamps = self.stamps_now();
+        // The `stat`s taken before the read, not after it: a file written
+        // while it was read would otherwise be stamped as written beside
+        // the bytes from before, and never read again. A path this read listed
+        // first was not among them.
+        self.stamps = self
+            .paths()
+            .into_iter()
+            .map(|p| {
+                let before = now
+                    .binary_search_by(|(known, _)| known.cmp(&p))
+                    .ok()
+                    .map(|at| now[at].1);
+                (p, before)
+            })
+            .collect();
         &self.latest
     }
 
@@ -797,4 +834,132 @@ fn values(loaded: &crate::instructions::Loaded, overrides: &Overrides) -> Vec<In
         set(key, ValueSource::Flag, value.clone());
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    thread_local! {
+        /// What a test does once, between a read and the `stat`s after it.
+        static DURING_READ: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+            std::cell::RefCell::new(None);
+    }
+
+    /// Run, once, the hook a test set, a read having run.
+    pub(super) fn during_read() {
+        if let Some(hook) = DURING_READ.with(|slot| slot.borrow_mut().take()) {
+            hook();
+        }
+    }
+
+    fn once_reading(hook: impl FnOnce() + 'static) {
+        DURING_READ.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+    }
+
+    fn sources(person: &Path) -> Sources {
+        Sources {
+            config: ConfigFiles {
+                system: None,
+                user: Some(person.join("config.toml")),
+            },
+            extensions: oath_extensions::ExtensionDirectories {
+                system: None,
+                user: Some(person.to_owned()),
+                project: false,
+            },
+            ..Sources::default()
+        }
+    }
+
+    const MODELS: &str = "schema_version = 1\n[models.plain]\nfamily = \"scripted\"\n\
+                          version = \"1\"\ncontext_limit = 128000\noutput_limit = 8192\n";
+
+    fn changed(watch: &mut Watch) -> Vec<PathBuf> {
+        watch
+            .look()
+            .files
+            .iter()
+            .filter(|f| f.changed)
+            .map(|f| f.path.clone())
+            .collect()
+    }
+
+    // A file written while a look reads it is noticed by the next look, its
+    // `stat` taken before the read, not after it, so the bytes from before are
+    // never kept beside the stamp of the write.
+    #[test]
+    fn a_file_written_while_a_look_reads_it_is_noticed_by_the_next() {
+        let dir = tempfile::tempdir().unwrap();
+        let models = dir.path().join("models.toml");
+        std::fs::write(&models, MODELS).unwrap();
+        let mut watch = Watch::start(
+            sources(dir.path()),
+            Overrides::default(),
+            HostDirectories::default(),
+        );
+        assert!(changed(&mut watch).is_empty());
+        // A touch makes the next look read, and the write lands once it has.
+        let file = std::fs::File::options().append(true).open(&models).unwrap();
+        file.set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(5))
+            .unwrap();
+        drop(file);
+        let written = models.clone();
+        once_reading(move || {
+            std::fs::write(&written, MODELS.replace("8192", "4096")).unwrap();
+        });
+        assert!(changed(&mut watch).is_empty(), "read before the write");
+        assert_eq!(changed(&mut watch), [models], "the write, noticed");
+    }
+
+    // A file a look lists for the first time, written while that look reads it,
+    // is read again at the next, no `stat` of it having come before the read.
+    #[test]
+    fn a_file_listed_first_and_written_while_read_is_read_again_by_the_next_look() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("integrations")).unwrap();
+        let mut watch = Watch::start(
+            sources(dir.path()),
+            Overrides::default(),
+            HostDirectories::default(),
+        );
+        assert!(changed(&mut watch).is_empty());
+        let notes = dir.path().join("integrations/notes.toml");
+        std::fs::write(&notes, "schema_version = 1\n").unwrap();
+        let written = notes.clone();
+        once_reading(move || {
+            std::fs::write(&written, "schema_version = 1\n# and a line more\n").unwrap();
+        });
+        let digest = |watch: &mut Watch| {
+            watch
+                .look()
+                .files
+                .iter()
+                .find(|f| f.path == notes)
+                .and_then(|f| f.digest.clone())
+        };
+        let before = digest(&mut watch);
+        assert!(before.is_some(), "listed");
+        let after = digest(&mut watch);
+        assert!(after.is_some() && after != before, "read again: {after:?}");
+    }
+
+    // A file written while a daemon's start reads it is noticed by the first
+    // look.
+    #[test]
+    fn a_file_written_while_the_start_reads_it_is_noticed_by_the_first_look() {
+        let dir = tempfile::tempdir().unwrap();
+        let models = dir.path().join("models.toml");
+        std::fs::write(&models, MODELS).unwrap();
+        let written = models.clone();
+        once_reading(move || {
+            std::fs::write(&written, MODELS.replace("8192", "4096")).unwrap();
+        });
+        let mut watch = Watch::start(
+            sources(dir.path()),
+            Overrides::default(),
+            HostDirectories::default(),
+        );
+        assert_eq!(changed(&mut watch), [models], "the write, noticed");
+    }
 }

@@ -54,6 +54,7 @@ impl Renderer for ClientRenderer {
 
     fn event(&mut self, frame: &EventFrame) {
         let _ = self.shown.send(Shown::Frame(Box::new(frame.clone())));
+        panic_if_asked(frame);
     }
 
     fn wants_person(&mut self, why: crate::render::Wanted) {
@@ -87,3 +88,20 @@ impl LineSource for ClientInput {
         Ok(self.sent.recv().await)
     }
 }
+
+/// A panic in the session loop asked for by a test, once it has shown a
+/// frame holding what `OATH_TEST_SESSION_PANIC` names; in a build without
+/// the `test-panic` feature the variable is never read.
+#[cfg(feature = "test-panic")]
+fn panic_if_asked(frame: &EventFrame) {
+    if let Some(asked) = std::env::var_os("OATH_TEST_SESSION_PANIC")
+        && let Some(asked) = asked.to_str()
+        && !asked.is_empty()
+        && frame.data.to_string().contains(asked)
+    {
+        panic!("the session loop panicked, as OATH_TEST_SESSION_PANIC asked");
+    }
+}
+
+#[cfg(not(feature = "test-panic"))]
+const fn panic_if_asked(_frame: &EventFrame) {}

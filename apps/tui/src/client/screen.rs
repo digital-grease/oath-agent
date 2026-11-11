@@ -108,6 +108,17 @@ pub fn held() -> bool {
     HELD.load(Ordering::SeqCst)
 }
 
+/// Run `draw` while the client holds the terminal, and not once it was
+/// given back. The standard output is held throughout, so a restore from
+/// another thread, a panic's in the session loop, writes its escapes after
+/// a drawing whole, and a drawing begun after it never lands on the normal
+/// screen the exit print writes. The output's lock is reentrant: a panic while
+/// drawing restores from within it.
+pub fn while_held<T>(draw: impl FnOnce() -> T) -> Option<T> {
+    let _out = std::io::stdout().lock();
+    held().then(draw)
+}
+
 /// A panic restores the terminal before its message prints: the hook before it
 /// then writes to a terminal that works.
 fn install_panic_hook() {

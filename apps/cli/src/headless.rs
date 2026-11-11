@@ -9,13 +9,19 @@
 //! A turn's code comes from its outcome and, for a failed one, from the
 //! classes of the attempts its ending names ([`turn_code`]); a command that
 //! stops before its turn runs takes its code from its error
-//! ([`error_code`]). `oath doctor` keeps its own `0`, `1` and `2`.
+//! ([`error_code`]), the same through a daemon as in process: a
+//! configuration a daemon's start refuses is `3` whether the command
+//! refused it before starting one or the daemon did
+//! ([`crate::daemon::NotStarted`]). `oath doctor` keeps its own `0`, `1`
+//! and `2`.
 //!
 //! # Through a daemon
 //!
-//! A prompt or a resume through a daemon waits for the turn it starts to
-//! end, printing what the turn shows as the line shell would, and exits by
-//! the table ([`watch`]). The daemon answers `session.prompt` and
+//! A prompt, a resume or an answer through a daemon waits for the turn it
+//! starts or lets go on to end, printing what the turn shows as the line
+//! shell would, and exits by the table ([`watch`], [`answer`]). A resume
+//! and an answer follow the session's current turn, which goes on under
+//! its own identity with no `turn.started` ([`Watch::continues`]). The daemon answers `session.prompt` and
 //! `session.resume` once their turn has stopped running, completed or
 //! waiting, so the command follows the frames of a session it attached to
 //! before asking, and, once answered, replays from where it attached to a
@@ -33,10 +39,9 @@
 //! left waiting and the command ends: with `6` under `--no-wait`, and `0`
 //! otherwise, as before this table, saying how to answer.
 //!
-//! **Judgment**: `0` for an in-process wait without `--no-wait`. The design
-//! gives `6` to a wait "with `--no-wait`"; without it the command waits, which
-//! a host that ends with the command cannot do. Every test that drives an
-//! approval in process relies on the `0`; the daemon, the default, waits.
+//! **Judgment**: `0` for an in-process wait without `--no-wait`. The design gives `6` to a wait "with
+//! `--no-wait`"; without it the command waits, which a host that ends with the command cannot do. Every
+//! test that drives an approval in process relies on the `0`; the daemon, the default, waits.
 
 use std::io::{IsTerminal as _, Read as _};
 use std::sync::Arc;
@@ -201,6 +206,7 @@ pub(crate) fn error_code(error: &CliError) -> u8 {
         | CliError::LimitsRequired => USAGE,
         CliError::ModelRequired(_)
         | CliError::NoModel(_)
+        | CliError::DaemonConfiguration(_)
         | CliError::Runtime(oath_runtime::RuntimeError::Configuration(_)) => CONFIGURATION,
         CliError::Account(_) => AUTHENTICATION,
         CliError::Runtime(oath_runtime::RuntimeError::Capability(_)) => POLICY,
@@ -379,12 +385,16 @@ pub(crate) struct Watch {
     pub(crate) endpoint: Endpoint,
     /// The session.
     pub(crate) session: SessionId,
-    /// The request that runs the turn: a prompt or a resume.
+    /// The request that runs the turn: a prompt, a resume or an answer.
     pub(crate) request: Request,
     /// How it is reported.
     pub(crate) output: TurnOutput,
     /// Whether to return once the prompt is recorded.
     pub(crate) detach: bool,
+    /// Whether the request lets the session's current turn go on, as an
+    /// answer to the question it waits on does, so that turn is the one
+    /// followed: it resumes under its own identity, with no `turn.started`.
+    pub(crate) continues: bool,
 }
 
 /// What a person's frames, and the catch-up after an answer, say so far.
@@ -516,6 +526,9 @@ pub(crate) async fn watch(watch: Watch) -> Result<(), CliError> {
     following
         .passed
         .extend(attached.snapshot.current_turn_id.iter().copied());
+    if watch.continues {
+        following.turn = attached.snapshot.current_turn_id;
+    }
 
     let asking = Arc::clone(&client);
     let request = watch.request;
@@ -610,6 +623,122 @@ pub(crate) async fn watch(watch: Watch) -> Result<(), CliError> {
             }
         }
     }
+}
+
+/// What `oath session answer` asks of a daemon.
+pub(crate) struct Answering {
+    /// The daemon.
+    pub(crate) endpoint: Endpoint,
+    /// The session.
+    pub(crate) session: SessionId,
+    /// The question answered.
+    pub(crate) question: oath_core::ids::PersonQuestionId,
+    /// The person's words.
+    pub(crate) answer: String,
+    /// How the turn is reported.
+    pub(crate) output: TurnOutput,
+}
+
+/// Answer a session's question through its daemon, and follow the turn the
+/// answer lets go on to its end and exit by the table, as [`watch`] does a
+/// prompt's. The question is checked to be the session's own, from its
+/// snapshot, so an answer never reaches another session. A paused session's
+/// turn goes on only once its person resumes it: under `--no-wait` the command
+/// ends at once with `6`, and otherwise it waits for that resume, from
+/// anywhere.
+///
+/// # Errors
+///
+/// [`CliError::NotFound`] for a question the session is not waiting on,
+/// and as [`watch`].
+pub(crate) async fn answer(answering: Answering) -> Result<(), CliError> {
+    let Answering {
+        endpoint,
+        session,
+        question,
+        answer,
+        output,
+    } = answering;
+    let waits = waiting_on(&endpoint, session).await?;
+    if !waits
+        .snapshot
+        .pending_questions
+        .iter()
+        .any(|q| q.question_id == question)
+    {
+        return Err(CliError::NotFound {
+            entity: "pending question of this session",
+            id: question.to_string(),
+        });
+    }
+    let request = Request::QuestionAnswer(oath_protocol::command::QuestionAnswerParams {
+        question_id: question,
+        answer,
+    });
+    if waits.snapshot.session.status == oath_protocol::dto::SessionState::Paused {
+        if output.no_wait {
+            let (client, _events) =
+                Client::connect(&endpoint, "oath session answer", Vec::new()).await?;
+            let answered = client.call(request).await;
+            client.close().await;
+            answered?;
+            return answered_while_paused(session, output);
+        }
+        eprintln!(
+            "oath: the session is paused: its turn goes on once you run `oath session resume \
+             {session}`"
+        );
+    }
+    watch(Watch {
+        endpoint,
+        session,
+        request,
+        output,
+        detach: false,
+        continues: true,
+    })
+    .await
+}
+
+/// The end of a command whose answer was recorded for a paused session:
+/// the turn waits on the pause, `6` under `--no-wait` and `0` otherwise,
+/// as a turn that comes to wait ends a command in process.
+///
+/// # Errors
+///
+/// [`CliError::Ended`] with `6` under `--no-wait`.
+pub(crate) fn answered_while_paused(
+    session: SessionId,
+    output: TurnOutput,
+) -> Result<(), CliError> {
+    let code = if output.no_wait { WAITING } else { COMPLETED };
+    let how = format!("run `oath session resume {session}` to let its turn go on");
+    if output.json {
+        record(&json!({
+            "type": "waiting",
+            "session": session,
+            "approvals": [],
+            "questions": [],
+            "sign_ins": [],
+            "paused": true,
+        }));
+        let ended = Ended {
+            outcome: Some(TurnOutcome::Waiting),
+            ..Ended::default()
+        };
+        record(&result_record(session, &ended, code));
+        eprintln!("oath: answered; the session is paused: {how}");
+    } else {
+        println!("answered; the session is paused");
+        println!("{how}");
+    }
+    if code == COMPLETED {
+        return Ok(());
+    }
+    Err(CliError::Ended {
+        code,
+        message: format!("the session is paused, its turn waiting: {how}"),
+    })
 }
 
 /// The command's end: the result record or the person's lines, and the
@@ -924,6 +1053,8 @@ mod tests {
             )),
             3
         );
+        assert_eq!(error_code(&CliError::DaemonConfiguration("x".into())), 3);
+        assert_eq!(error_code(&CliError::DaemonStart("x".into())), 1);
         assert_eq!(error_code(&CliError::Account("x".into())), 4);
         assert_eq!(
             error_code(&CliError::Ended {

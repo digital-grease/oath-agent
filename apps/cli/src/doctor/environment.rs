@@ -498,6 +498,7 @@ mod tests {
             environment: Vec::new(),
             started_at: oath_core::time::Timestamp::from_unix_nanos(0).unwrap(),
             heartbeat_at: oath_core::time::Timestamp::from_unix_nanos(0).unwrap(),
+            inherited: None,
         };
         let now = |path: &Path| std::fs::metadata(path).ok();
         assert_eq!(executable_replaced(&record, now(&binary).as_ref()), None);

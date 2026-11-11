@@ -11,6 +11,13 @@
 //! takes the lock reads the record it finds before it writes its own
 //! ([`HostLock::previous`]). The record is never trusted for exclusion: a
 //! record that names a live process proves nothing a held lock does not.
+//!
+//! A host's record carries the last sign of life of the host before it
+//! ([`HostRecord::inherited`]) from the moment it takes the lock until its
+//! recovery has recorded that time on the turns it interrupts, so a host
+//! that fails between the two, as one refused by its configuration or its
+//! store's migration does, leaves the dead host's time to the next host
+//! rather than its own start.
 
 use std::os::unix::fs::{FileExt as _, MetadataExt as _};
 use std::path::{Path, PathBuf};
@@ -96,6 +103,32 @@ impl ExecutableIdentity {
     }
 }
 
+/// The last sign of life of a host before a record's holder, which the
+/// holder carries until its recovery has recorded it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InheritedLife {
+    /// When that host was last known alive.
+    pub alive_at: Timestamp,
+    /// Whether the holder's recovery had read the store's latest event
+    /// into `alive_at` before it wrote any event of its own: then the
+    /// store's later events are the holder's, and `alive_at` stands
+    /// alone; else it is a heartbeat, read beside the store's latest event.
+    #[serde(default)]
+    pub events_read: bool,
+}
+
+impl InheritedLife {
+    /// What a recovery reads it as.
+    #[must_use]
+    pub const fn previous_host(self) -> oath_runtime::recovery::PreviousHost {
+        if self.events_read {
+            oath_runtime::recovery::PreviousHost::KnownAliveAt(self.alive_at)
+        } else {
+            oath_runtime::recovery::PreviousHost::BeatAt(self.alive_at)
+        }
+    }
+}
+
 /// What a host's lock file says of the host that holds it, or held it last.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HostRecord {
@@ -123,6 +156,12 @@ pub struct HostRecord {
     pub started_at: Timestamp,
     /// When it last said it was alive.
     pub heartbeat_at: Timestamp,
+    /// The last sign of life of the host before it, while its recovery has
+    /// not yet recorded it: copied from the record it found when it took
+    /// the lock, and cleared once its recovery has run. Additive: a record
+    /// without it, an older build's, reads as carrying none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inherited: Option<InheritedLife>,
 }
 
 impl HostRecord {
@@ -152,6 +191,19 @@ impl HostRecord {
             },
             started_at: now,
             heartbeat_at: now,
+            inherited: None,
+        })
+    }
+
+    /// What this record says of the host whose death the next host's
+    /// recovery settles: the time it carries for the host before it, where
+    /// it carries one, since its holder then failed before recording it;
+    /// else its own heartbeat.
+    #[must_use]
+    pub fn as_previous(&self) -> InheritedLife {
+        self.inherited.unwrap_or(InheritedLife {
+            alive_at: self.heartbeat_at,
+            events_read: false,
         })
     }
 
@@ -251,6 +303,62 @@ impl HostLock {
         })
     }
 
+    /// What this host's recovery begins after
+    /// ([`oath_runtime::recovery::HostRecovery::begin_after`]): the last
+    /// sign of life its record carries for the host before it, or, for a
+    /// lock that writes no record, what the record it found says.
+    #[must_use]
+    pub fn previous_host(&self) -> Option<oath_runtime::recovery::PreviousHost> {
+        match &self.record {
+            Some(record) => record
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .inherited
+                .map(InheritedLife::previous_host),
+            None => self
+                .previous
+                .as_ref()
+                .map(|record| record.as_previous().previous_host()),
+        }
+    }
+
+    /// Keep `alive_at`, the last sign of life the recovery read beside the
+    /// store's events before writing any of its own, in this host's
+    /// record, written now; `None`, where nothing was left running, carries
+    /// nothing. A lock that writes no record keeps nothing.
+    ///
+    /// # Errors
+    ///
+    /// When the file cannot be written.
+    pub fn keep_inherited(&self, alive_at: Option<Timestamp>) -> std::io::Result<()> {
+        self.carry(alive_at.map(|alive_at| InheritedLife {
+            alive_at,
+            events_read: true,
+        }))
+    }
+
+    /// Carry nothing more for the host before: its recovery has recorded
+    /// its last sign of life on what it interrupted. Written now; a write
+    /// that fails is the next heartbeat's.
+    ///
+    /// # Errors
+    ///
+    /// When the file cannot be written.
+    pub fn settled(&self) -> std::io::Result<()> {
+        self.carry(None)
+    }
+
+    fn carry(&self, inherited: Option<InheritedLife>) -> std::io::Result<()> {
+        let Some(record) = &self.record else {
+            return Ok(());
+        };
+        let mut record = record
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        record.inherited = inherited;
+        write_to(&self.file, &record)
+    }
+
     /// Rewrite this host's heartbeat now, as its thread does each
     /// [`HEARTBEAT`].
     ///
@@ -299,7 +407,10 @@ impl Drop for HostLock {
 ///
 /// The record the lock file held is read before this host's own is
 /// written over it, kept as [`HostLock::previous`], and the new record's
-/// heartbeat rewritten each [`HEARTBEAT`] until the lock is dropped.
+/// heartbeat rewritten each [`HEARTBEAT`] until the lock is dropped. The
+/// new record carries the last sign of life the one it found gives for the
+/// host whose death this host's recovery settles
+/// ([`HostRecord::inherited`]) until [`HostLock::settled`].
 ///
 /// # Errors
 ///
@@ -319,7 +430,13 @@ pub fn hold_host_lock(
     let written = |error: std::io::Error| {
         DaemonError::Configuration(format!("{} cannot be written: {error}", path.display()))
     };
-    let record = HostRecord::of_this_process(role, clock.now()).map_err(written)?;
+    // The host before's last sign of life, carried until this host's
+    // recovery has recorded it: a host that fails before then leaves it,
+    // not its own start, to the next.
+    let record = HostRecord {
+        inherited: previous.as_ref().map(HostRecord::as_previous),
+        ..HostRecord::of_this_process(role, clock.now()).map_err(written)?
+    };
     write_to(&file, &record).map_err(written)?;
     let record = Arc::new(std::sync::Mutex::new(record));
     let (beating, stopped) = std::sync::mpsc::channel::<()>();
@@ -468,6 +585,93 @@ mod tests {
         let now = HostRecord::read(&data).unwrap();
         assert_eq!(now.role, HostRole::Command);
         assert!(now.started_at > written.started_at);
+    }
+
+    // A host's record carries the last sign of life of the host before it from
+    // the moment it takes the lock until its recovery has settled, so a host
+    // that fails between the two leaves the dead host's time to the next, not
+    // its own start; the time its recovery read beside the store's events
+    // stands alone after; once settled, its own heartbeat is what it leaves.
+    #[test]
+    fn a_hosts_record_carries_the_dead_hosts_last_sign_of_life_until_it_has_settled() {
+        use oath_runtime::recovery::PreviousHost;
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        let later = |minutes: u64| {
+            let clock = clock();
+            clock.advance(std::time::Duration::from_secs(minutes * 60));
+            clock
+        };
+        let dead = hold_host_lock(&data, HostRole::Daemon, clock()).unwrap();
+        assert_eq!(dead.previous_host(), None, "nothing before it");
+        let died = dead.record().unwrap().heartbeat_at;
+        drop(dead);
+
+        // A host whose start fails before its recovery, its last beat
+        // written as it lets the lock go.
+        let failing = hold_host_lock(&data, HostRole::Command, later(180)).unwrap();
+        assert_eq!(failing.previous_host(), Some(PreviousHost::BeatAt(died)));
+        assert_eq!(
+            HostRecord::read(&data).unwrap().inherited,
+            Some(InheritedLife {
+                alive_at: died,
+                events_read: false
+            }),
+            "carried from the moment it took the lock"
+        );
+        drop(failing);
+
+        let next = hold_host_lock(&data, HostRole::Daemon, later(190)).unwrap();
+        assert_eq!(
+            next.previous_host(),
+            Some(PreviousHost::BeatAt(died)),
+            "the dead host's time, not the failed host's start"
+        );
+        let read = died.saturating_add(std::time::Duration::from_secs(20));
+        next.keep_inherited(Some(read)).unwrap();
+        drop(next);
+
+        let after = hold_host_lock(&data, HostRole::Daemon, later(200)).unwrap();
+        assert_eq!(
+            after.previous_host(),
+            Some(PreviousHost::KnownAliveAt(read)),
+            "read beside the events, it stands alone"
+        );
+        after.settled().unwrap();
+        assert_eq!(HostRecord::read(&data).unwrap().inherited, None);
+        let own = after.record().unwrap().heartbeat_at;
+        drop(after);
+        let last = hold_host_lock(&data, HostRole::Daemon, later(300)).unwrap();
+        assert!(matches!(
+            last.previous_host(),
+            Some(PreviousHost::BeatAt(beat)) if beat >= own
+        ));
+    }
+
+    // A recovery that found nothing running keeps nothing, so the record
+    // carries nothing; a record an older build wrote, with no time carried,
+    // reads as carrying none and is judged by its heartbeat.
+    #[test]
+    fn a_record_with_nothing_carried_is_judged_by_its_heartbeat() {
+        use oath_runtime::recovery::PreviousHost;
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        drop(hold_host_lock(&data, HostRole::Daemon, clock()).unwrap());
+        let next = hold_host_lock(&data, HostRole::Daemon, clock()).unwrap();
+        next.keep_inherited(None).unwrap();
+        assert_eq!(HostRecord::read(&data).unwrap().inherited, None);
+        drop(next);
+        let mut older = serde_json::to_value(HostRecord::read(&data).unwrap()).unwrap();
+        assert!(older.get("inherited").is_none(), "none written when none");
+        older["heartbeat_at"] = serde_json::to_value(clock().now()).unwrap();
+        std::fs::write(data.join(LOCK_FILE), older.to_string()).unwrap();
+        let record = HostRecord::read(&data).expect("an older record reads");
+        assert_eq!(record.inherited, None);
+        let doctor = hold_host_lock_as_found(&data).unwrap();
+        assert_eq!(
+            doctor.previous_host(),
+            Some(PreviousHost::BeatAt(record.heartbeat_at))
+        );
     }
 
     // Doctor, which runs no recovery, writes no record over the one it finds,

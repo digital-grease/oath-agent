@@ -531,6 +531,57 @@ async fn a_missing_model_falls_back_and_its_deployment_is_tried_again_after_its_
     );
 }
 
+// ("mark that one unhealthy"): an account the provider says cannot pay, a
+// `402`, falls back at once, and its deployment is marked: the next turn's
+// route excludes it as `CREDENTIAL_FAILED` and it is never sent to again, as a
+// rejected key's is.
+#[tokio::test]
+async fn a_refused_payment_falls_back_and_its_deployment_is_not_routed_to_again() {
+    let lab = Lab::new();
+    let (unpaid, asked) = stub(402, json!({ "error": { "message": "payment required" } })).await;
+    let (serving, _) = stub(200, answer("ready")).await;
+    // Routed in their names' order, the unpaid first.
+    lab.deployments(&[("a-unpaid", &unpaid), ("b-serving", &serving)]);
+    let rt = lab.runtime();
+    for _ in 0..2 {
+        let outcome = turn(&rt).await;
+        assert_eq!(
+            outcome.outcome,
+            LoopOutcome::TurnComplete,
+            "{:?}",
+            outcome.failure
+        );
+        assert_eq!(outcome.assistant_message.as_deref(), Some("ready"));
+    }
+    assert_eq!(*asked.lock().unwrap(), 1, "sent to once, never again");
+    let unpaid_id =
+        oath_store::repository::catalog::find_deployment(&lab.db.reader().unwrap(), "a-unpaid")
+            .unwrap()
+            .unwrap()
+            .id;
+    let routes: Vec<oath_core::inference::RouteDecision> = lab
+        .events()
+        .iter()
+        .filter_map(|e| match &e.payload {
+            DomainEvent::RouteSelected(r) => Some(r.route_decision_id),
+            _ => None,
+        })
+        .map(|id| {
+            oath_store::repository::inference::get_route(&lab.db.reader().unwrap(), id)
+                .unwrap()
+                .unwrap()
+        })
+        .collect();
+    let last = routes.last().expect("the second turn was routed");
+    assert!(
+        last.exclusions
+            .iter()
+            .any(|e| e.deployment_id == unpaid_id && e.reason.starts_with("CREDENTIAL_FAILED")),
+        "{:?}",
+        last.exclusions
+    );
+}
+
 // Finding: a provider's words echoing the key it was sent, one of no shape a
 // pattern knows that the host's resolver handed out, and naming another the
 // patterns know, reach neither the turn's ending, its attempts, its outcome nor

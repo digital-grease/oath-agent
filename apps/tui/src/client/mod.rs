@@ -16,11 +16,13 @@
 //! renders it into Ratatui's `TestBackend`.
 //!
 //! On every way out, `:quit`, a signal, the daemon going away, the input
-//! ending or a panic, it gives the terminal back ([`screen`]) and then
-//! prints what its transcript showed to the terminal's normal screen, the
-//! latest [`EXIT_LINES`], headed by the session's short id and closed by
-//! the command that shows the rest ([`exit_lines`]), so the run is in the
-//! terminal's scrollback as the line shell's output was.
+//! ending or a panic, in the screen's loop or in the session loop, it gives
+//! the terminal back ([`screen`]) and then prints what its transcript
+//! showed to the terminal's normal screen, the latest [`EXIT_LINES`],
+//! headed by the session's short id and closed by the command that shows
+//! the rest ([`exit_lines`]), so the run is in the terminal's scrollback as
+//! the line shell's output was. A panic is caught for that, named before
+//! the closing line, and then resumed.
 //!
 //! The line shell stays for input or output that is not a terminal, for
 //! `TERM=dumb` and for `--plain` ([`wanted`]).
@@ -227,7 +229,9 @@ pub fn copy_to_file(dir: &Path, text: &str) -> std::io::Result<PathBuf> {
 #[derive(Debug)]
 pub struct Running {
     ui: tokio::task::JoinHandle<std::io::Result<()>>,
-    done: Option<oneshot::Sender<()>>,
+    /// The session loop's end, told to the screen's: with the message of
+    /// a panic that ended it, for the exit print to name.
+    done: Option<oneshot::Sender<Option<String>>>,
 }
 
 /// Open the client: take the terminal and start the screen's loop. The
@@ -300,25 +304,51 @@ impl Running {
     /// give the terminal back and print what it showed. `None` when the
     /// client left first and `work` was dropped.
     ///
+    /// A panic in `work` is caught, the screen told and waited for, so the
+    /// terminal is given back and what it showed printed, as on every way
+    /// out, and then resumed.
+    ///
     /// # Errors
     ///
     /// When the screen's loop failed. A panic in it is resumed here, after
-    /// the terminal was given back.
+    /// the terminal was given back and what it showed printed.
     pub async fn alongside<F: Future>(mut self, work: F) -> std::io::Result<Option<F::Output>> {
-        let work = std::pin::pin!(work);
+        let work = std::pin::pin!(std::panic::AssertUnwindSafe(work).catch_unwind());
         let output = tokio::select! {
-            output = work => Some(output),
+            output = work => output,
             ended = &mut self.ui => {
                 ended_with(ended)?;
                 return Ok(None);
             }
         };
         if let Some(done) = self.done.take() {
-            let _ = done.send(());
+            let _ = done.send(
+                output
+                    .as_ref()
+                    .err()
+                    .map(|payload| panic_message(payload.as_ref())),
+            );
         }
-        ended_with((&mut self.ui).await)?;
-        Ok(output)
+        let ended = ended_with((&mut self.ui).await);
+        match output {
+            Ok(output) => ended.map(|()| Some(output)),
+            Err(payload) => {
+                screen::restore();
+                std::panic::resume_unwind(payload)
+            }
+        }
     }
+}
+
+/// What a panic said, for the exit print: its message where it is text,
+/// with nothing a person cannot see.
+fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
+    let said = payload
+        .downcast_ref::<&str>()
+        .map(|said| (*said).to_owned())
+        .or_else(|| payload.downcast_ref::<String>().cloned())
+        .unwrap_or_else(|| "it said nothing".to_owned());
+    oath_core::text::reveal(&said).into_owned()
 }
 
 fn ended_with(joined: Result<std::io::Result<()>, tokio::task::JoinError>) -> std::io::Result<()> {
@@ -382,16 +412,88 @@ impl Signals {
     }
 }
 
-/// The screen's loop: what the session loop showed, the terminal's events
-/// and a tick, each applied to the state, which is drawn after each.
+/// The screen's loop ([`serve`]), and on its every way out, a panic in it
+/// or in the session loop among them, the terminal given back and then
+/// what it showed printed to the normal screen ([`exit_lines`]); a panic
+/// named before the closing line and resumed after it.
 async fn screen_loop(
     mut held: Held,
     mut state: ClientState,
     mut shown: mpsc::UnboundedReceiver<Shown>,
     sent: mpsc::UnboundedSender<String>,
-    mut done: oneshot::Receiver<()>,
+    mut done: oneshot::Receiver<Option<String>>,
     settings: ClientSettings,
 ) -> std::io::Result<()> {
+    let served = std::panic::AssertUnwindSafe(serve(
+        &mut held, &mut state, &mut shown, &sent, &mut done, &settings,
+    ))
+    .catch_unwind()
+    .await;
+    let (ended, panicked, payload) = match served {
+        Ok(Ok(panicked)) => (Ok(()), panicked, None),
+        Ok(Err(error)) => (Err(error), None, None),
+        Err(payload) => (Ok(()), Some(panic_message(payload.as_ref())), Some(payload)),
+    };
+    // What the session loop showed last, the host's closing among it; not
+    // after a panic in the state, which may be part changed.
+    if payload.is_none() {
+        while let Ok(one) = shown.try_recv() {
+            state.update(Input::Shown(one));
+        }
+    }
+    let Held {
+        screen,
+        events,
+        terminal,
+        ..
+    } = held;
+    drop(events);
+    drop(terminal);
+    drop(screen);
+    screen::restore();
+    let width = crossterm::terminal::size().map_or(80, |(columns, _)| usize::from(columns));
+    // A state a panic left part changed may not draw its rows: the closing
+    // line, its session's alone, is printed all the same.
+    let mut lines = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        exit_lines(&state, width, settings.print_on_exit)
+    }))
+    .unwrap_or_else(|_| exit_lines(&state, width, false));
+    if let Some(panicked) = panicked {
+        // Before the closing line, which a session's run always has.
+        let at = lines.len() - usize::from(state.session.is_some());
+        lines.insert(at, format!("the client ended on a panic: {panicked}"));
+    }
+    let mut out = std::io::stdout().lock();
+    // The title it had, given back.
+    if settings.title {
+        let _ = out.write_all(b"\x1b[23;2t");
+    }
+    for line in lines {
+        // A terminal that has gone takes nothing; nothing is lost.
+        if writeln!(out, "{line}").is_err() {
+            break;
+        }
+    }
+    let _ = out.flush();
+    drop(out);
+    if let Some(payload) = payload {
+        std::panic::resume_unwind(payload);
+    }
+    ended
+}
+
+/// The screen's loop: what the session loop showed, the terminal's events
+/// and a tick, each applied to the state, which is drawn after each, until
+/// the session loop ends or the client leaves; the message of a panic that
+/// ended the session loop, where one did.
+async fn serve(
+    held: &mut Held,
+    state: &mut ClientState,
+    shown: &mut mpsc::UnboundedReceiver<Shown>,
+    sent: &mpsc::UnboundedSender<String>,
+    done: &mut oneshot::Receiver<Option<String>>,
+    settings: &ClientSettings,
+) -> std::io::Result<Option<String>> {
     use tokio::signal::unix::{SignalKind, signal};
     let mut events_open = true;
     let mut tick = tokio::time::interval(TICK);
@@ -423,16 +525,15 @@ async fn screen_loop(
     };
     loop {
         // A terminal that has gone is drawn to no more; the session loop
-        // is let finish all the same.
+        // is let finish all the same. One given back, by a panic's hook, is
+        // drawn to no more either: what it shows now is the exit print's.
         if drawing
-            && held
-                .terminal
-                .draw(|frame| draw::draw(frame, &state))
-                .is_err()
+            && screen::while_held(|| held.terminal.draw(|frame| draw::draw(frame, state)))
+                .is_some_and(|drawn| drawn.is_err())
         {
             drawing = false;
         }
-        if settings.title && drawing {
+        if settings.title && drawing && screen::held() {
             let title = status::title(
                 state.session_label().as_deref(),
                 state.questions.waiting(),
@@ -453,19 +554,24 @@ async fn screen_loop(
                     // What the session showed may send what it held: a
                     // prompt held while a question waited.
                     let effects = state.update(Input::Shown(one));
-                    panic_if_asked(&state);
-                    carry_all(effects, &mut held, &mut state, &sent, &settings, &mut signals)
-                        .await?;
+                    panic_if_asked(state);
+                    carry_all(effects, held, state, sent, settings, &mut signals).await?;
                 }
-                // The session loop ended.
-                None => break,
+                // The session loop ended: its end is told at once, with
+                // the message of a panic that ended it.
+                None => {
+                    return Ok(tokio::time::timeout(LEAVE_WAIT, done)
+                        .await
+                        .ok()
+                        .and_then(Result::ok)
+                        .flatten());
+                }
             },
-            _ = &mut done => break,
+            ended = &mut *done => return Ok(ended.ok().flatten()),
             event = next_event(&mut held.events), if events_open => match event {
                 Some(Ok(event)) => {
                     let effects = state.update(Input::Terminal(event));
-                    carry_all(effects, &mut held, &mut state, &sent, &settings, &mut signals)
-                        .await?;
+                    carry_all(effects, held, state, sent, settings, &mut signals).await?;
                 }
                 // The terminal's input ended: the person left.
                 Some(Err(_)) | None => {
@@ -476,7 +582,7 @@ async fn screen_loop(
             _ = tick.tick() => {
                 state.update(Input::Tick);
                 if leaving.is_some_and(|at| tokio::time::Instant::now() >= at) {
-                    break;
+                    return Ok(None);
                 }
             }
             () = delivered(&mut signals.hangup) => leave(&mut leaving),
@@ -484,33 +590,6 @@ async fn screen_loop(
             () = delivered(&mut signals.interrupt) => leave(&mut leaving),
         }
     }
-    // What the session loop showed last, the host's closing among it.
-    while let Ok(one) = shown.try_recv() {
-        state.update(Input::Shown(one));
-    }
-    let Held {
-        screen,
-        events,
-        terminal,
-        ..
-    } = held;
-    drop(events);
-    drop(terminal);
-    drop(screen);
-    let width = crossterm::terminal::size().map_or(80, |(columns, _)| usize::from(columns));
-    let mut out = std::io::stdout().lock();
-    // The title it had, given back.
-    if settings.title {
-        let _ = out.write_all(b"\x1b[23;2t");
-    }
-    for line in exit_lines(&state, width, settings.print_on_exit) {
-        // A terminal that has gone takes nothing; nothing is lost.
-        if writeln!(out, "{line}").is_err() {
-            break;
-        }
-    }
-    let _ = out.flush();
-    Ok(())
 }
 
 /// Give the terminal to `run`, a program of the person's own or a

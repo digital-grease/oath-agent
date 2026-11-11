@@ -5401,6 +5401,9 @@ fn a_daemon_after_an_in_process_recovery_measures_from_the_dead_hosts_last_sign_
         command["role"], "COMMAND",
         "the lock's record was overwritten"
     );
+    // Its recovery recorded the dead daemon's time on the turn, so its
+    // record carries it no longer.
+    assert!(command.get("inherited").is_none(), "{command}");
     let interrupted = first_turn(&lab, session).id;
     assert_eq!(lab.outcome(interrupted), LoopOutcome::Interrupted);
     let alive = lab.last_alive(interrupted).expect("the recovery kept it");
@@ -5425,6 +5428,193 @@ fn a_daemon_after_an_in_process_recovery_measures_from_the_dead_hosts_last_sign_
         "{holds:?}"
     );
     until("the dead host's command is ended", || !marked());
+}
+
+// A host killed while a turn runs; a command run three hours later by its
+// clock, which takes the host lock and fails before its recovery, refused by a
+// person's `config.toml` that names `[grants]` and does not read; and a daemon
+// started ten minutes after that, the file fixed, holds the task
+// `DOWN_TOO_LONG`, measured from the dead host's last sign of life, which the
+// failed command's record carried, and not from that command's start.
+#[test]
+fn a_host_failing_before_its_recovery_leaves_the_dead_hosts_last_sign_of_life_to_the_next() {
+    let lab = Lab::new();
+    let session = lab.session();
+    lab.prompt(
+        session,
+        &[touch_sent(), answer("done")],
+        Some("turn.operation_started"),
+    );
+    let interrupted = first_turn(&lab, session).id;
+    let dead = oath_daemon_record(&lab);
+
+    let config = lab.dir.path().join("config/oath/config.toml");
+    std::fs::write(&config, "schema_version = 1\n[grants\ndefault = [\n").unwrap();
+    let repo = lab.repo().display().to_string();
+    let refused = lab.oath_later(
+        3 * 60 * 60,
+        &[
+            "session",
+            "new",
+            "--objective",
+            "another",
+            "--workspace",
+            &repo,
+        ],
+    );
+    assert!(!refused.status.success(), "the configuration refused it");
+    assert!(
+        String::from_utf8_lossy(&refused.stderr).contains("[grants]"),
+        "{}",
+        String::from_utf8_lossy(&refused.stderr)
+    );
+    let failed = oath_daemon_record(&lab);
+    assert_ne!(
+        failed["started_at"], dead["started_at"],
+        "it took the lock and wrote its record"
+    );
+    assert_eq!(
+        first_turn(&lab, session).status,
+        TurnStatus::Running,
+        "it failed before its recovery"
+    );
+
+    std::fs::remove_file(&config).unwrap();
+    {
+        let _daemon = lab.daemon_later(190 * 60, &[answer("should not be asked")]);
+        until("the daemon holds or continues the task", || {
+            !lab.holds().is_empty() || lab.turns(session).len() > 1
+        });
+    }
+    let holds = lab.holds();
+    assert_eq!(holds.len(), 1, "held, not continued: {holds:?}");
+    assert_eq!(
+        holds[0].reason,
+        oath_core::session::ContinuationHeldReason::DownTooLong
+    );
+    assert_eq!(holds[0].turn_id, interrupted);
+    assert!(
+        holds[0]
+            .down_seconds
+            .is_some_and(|down| down >= 3 * 60 * 60),
+        "{holds:?}"
+    );
+    let alive = lab.last_alive(interrupted).expect("the recovery kept it");
+    let failed_at: oath_core::time::Timestamp =
+        serde_json::from_value(failed["started_at"].clone()).unwrap();
+    assert!(
+        alive < failed_at,
+        "the dead host's time, not the failed one's"
+    );
+    assert_eq!(lab.turns(session).len(), 1, "nothing continued it");
+}
+
+/// A host killed while a turn runs; a host three hours later by its clock,
+/// run with `arguments`, killed at its second ledger commit, its recovery
+/// begun and `recovery.started` written, the turn not yet interrupted; and
+/// a daemon ten minutes after that, which must hold the task
+/// `DOWN_TOO_LONG` from the dead host's time, not continue it from the
+/// failed host's `recovery.started`.
+fn held_after_a_host_killed_past_its_recovery_start(arguments: impl Fn(&Lab) -> Vec<String>) {
+    let lab = Lab::new();
+    let session = lab.session();
+    lab.prompt(
+        session,
+        &[touch_sent(), answer("done")],
+        Some("turn.operation_started"),
+    );
+    let interrupted = first_turn(&lab, session).id;
+    let arguments = arguments(&lab);
+    let arguments: Vec<&str> = arguments.iter().map(String::as_str).collect();
+    let killed = {
+        let _starting = (!ALONE.get()).then(|| {
+            HOSTS_STARTING
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+        });
+        lab.command(&arguments, Some("store.commit#2"))
+            .env(CLOCK_OFFSET, (3 * 60 * 60).to_string())
+            .output()
+            .expect("run oath")
+    };
+    assert!(
+        String::from_utf8_lossy(&killed.stderr)
+            .contains("failpoint store.commit reached; aborting"),
+        "{}",
+        String::from_utf8_lossy(&killed.stderr)
+    );
+    let started = lab
+        .events()
+        .into_iter()
+        .filter(|event| matches!(event.payload, DomainEvent::RecoveryStarted(_)))
+        .count();
+    assert_eq!(started, 1, "its recovery began and was written");
+    assert_eq!(
+        first_turn(&lab, session).status,
+        TurnStatus::Running,
+        "killed before its recovery reached the turn"
+    );
+    let killed_at: oath_core::time::Timestamp =
+        serde_json::from_value(oath_daemon_record(&lab)["started_at"].clone()).unwrap();
+    {
+        let _daemon = lab.daemon_later(190 * 60, &[answer("should not be asked")]);
+        until("the daemon holds or continues the task", || {
+            !lab.holds().is_empty() || lab.turns(session).len() > 1
+        });
+    }
+    let holds = lab.holds();
+    assert_eq!(holds.len(), 1, "held, not continued: {holds:?}");
+    assert_eq!(
+        holds[0].reason,
+        oath_core::session::ContinuationHeldReason::DownTooLong
+    );
+    assert!(
+        holds[0]
+            .down_seconds
+            .is_some_and(|down| down >= 3 * 60 * 60),
+        "{holds:?}"
+    );
+    let alive = lab.last_alive(interrupted).expect("the recovery kept it");
+    assert!(
+        alive < killed_at,
+        "the dead host's time, not the killed one's"
+    );
+    assert_eq!(lab.turns(session).len(), 1, "nothing continued it");
+}
+
+// A daemon killed after its `recovery.started` was written, before its recovery
+// reached the turn a dead host left, passes on the dead host's time.
+#[test]
+fn a_daemon_killed_past_its_recovery_start_leaves_the_dead_hosts_last_sign_of_life_to_the_next() {
+    held_after_a_host_killed_past_its_recovery_start(|lab| {
+        let script = lab.script(&[answer("should not be asked")]);
+        vec![
+            "daemon".to_owned(),
+            "run".to_owned(),
+            "--workspace".to_owned(),
+            lab.repo().display().to_string(),
+            "--model-script".to_owned(),
+            script,
+        ]
+    });
+}
+
+// An in-process command killed after its recovery's first change was written,
+// before it reached the turn a dead host left, passes on the dead host's time.
+#[test]
+fn a_command_killed_past_its_recovery_start_leaves_the_dead_hosts_last_sign_of_life_to_the_next() {
+    held_after_a_host_killed_past_its_recovery_start(|lab| {
+        [
+            "session",
+            "new",
+            "--objective",
+            "another",
+            "--workspace",
+            &lab.repo().display().to_string(),
+        ]
+        .map(str::to_owned)
+        .to_vec()
+    });
 }
 
 // A host killed while its root answered a child's question leaves the child

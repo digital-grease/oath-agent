@@ -100,6 +100,20 @@ pub enum HostKind {
     Embedded,
 }
 
+/// What the record `host.lock` held when a host took it says of the host
+/// whose death its recovery settles.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PreviousHost {
+    /// It last beat at this time: its last sign of life is the later of
+    /// this and the store's latest event.
+    BeatAt(oath_core::time::Timestamp),
+    /// A host after it had already read its last sign of life beside the
+    /// store's events, and then failed before its recovery recorded it:
+    /// this time, and the store's later events are that failed host's, not
+    /// its.
+    KnownAliveAt(oath_core::time::Timestamp),
+}
+
 /// What a host's recovery did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Recovered {
@@ -163,42 +177,59 @@ impl HostRecovery {
         artifacts: Arc<dyn ArtifactStore>,
         clock: Arc<dyn Clock>,
     ) -> RuntimeResult<Self> {
-        Self::begin_after(kind, db, writer, artifacts, clock, None)
+        Self::begin_after(kind, db, writer, artifacts, clock, None, |_| Ok(()))
     }
 
-    /// [`HostRecovery::begin`], after a host whose `host.lock` record said
-    /// it last beat at `heartbeat`: the record the lock held when this host
+    /// [`HostRecovery::begin`], after the host `previous` describes, as
+    /// its `host.lock` record said: the record the lock held when this host
     /// took it, read before its own was written over it, since it is gone once
     /// overwritten.
     ///
     /// Where the store holds a turn still running, the host that ran it is
-    /// dead, and its last sign of life is the later of that heartbeat and
-    /// the latest event before this recovery's `recovery.started`: recorded
-    /// on `recovery.started` as `previous_host_last_alive_at` and on every
+    /// dead, and its last sign of life is the later of its heartbeat and
+    /// the latest event before this recovery's `recovery.started`, or the
+    /// time a host after it had already read so, which failed before its
+    /// recovery recorded it ([`PreviousHost::KnownAliveAt`]): recorded on
+    /// `recovery.started` as `previous_host_last_alive_at` and on every
     /// turn this recovery interrupts as its ending's `host_last_alive_at`,
     /// which a daemon continuing the task later measures from. A host that
     /// left no heartbeat, one from an earlier build, is judged by its latest
     /// event alone, later than the truth by at most its idle time.
     ///
+    /// `keep` is given that time, or `None` where nothing was left running,
+    /// before this recovery writes anything: the host keeps it in its own
+    /// `host.lock` record, so a host that fails before its recovery records
+    /// the time leaves it to the next rather than its own start. The host
+    /// clears it once [`HostRecovery::finish`] has recorded it.
+    ///
     /// # Errors
     ///
     /// Returns the store's error if the store cannot be read, or a daemon's
-    /// `recovery.started` cannot be committed.
+    /// `recovery.started` cannot be committed, and
+    /// [`RuntimeError::Configuration`] if `keep` fails: a time not kept is
+    /// not risked on this host's own failing later.
     pub fn begin_after(
         kind: HostKind,
         db: Arc<Database>,
         writer: Arc<EventWriter>,
         artifacts: Arc<dyn ArtifactStore>,
         clock: Arc<dyn Clock>,
-        heartbeat: Option<oath_core::time::Timestamp>,
+        previous: Option<PreviousHost>,
+        keep: impl FnOnce(Option<oath_core::time::Timestamp>) -> std::io::Result<()>,
     ) -> RuntimeResult<Self> {
         let left_running =
             !session_repo::list_turns_with_status(&db.reader()?, TurnStatus::Running)?.is_empty();
         let host_last_alive_at = if left_running {
-            last_sign_of_life(&SqliteEventStore::from_writer(&writer), heartbeat)?
+            last_sign_of_life(&SqliteEventStore::from_writer(&writer), previous)?
         } else {
             None
         };
+        keep(host_last_alive_at).map_err(|error| {
+            RuntimeError::Configuration(format!(
+                "the last sign of life of the host before this one cannot be kept in its host \
+                 lock: {error}"
+            ))
+        })?;
         let started = {
             let clock = Arc::clone(&clock);
             move || {
@@ -1346,13 +1377,19 @@ fn remove_dead_hosts_sockets() {
 /// Why a turn recovery interrupted ended, in the person's words.
 pub const INTERRUPTED_DETAIL: &str = "its host stopped while it was running";
 
-/// The last sign of life of a host the store's latest events are of: the
-/// later of `heartbeat`, its `host.lock` record's, and the latest event's
-/// commit. `None` with neither.
+/// The last sign of life of the host `previous` describes: the later of
+/// its `host.lock` record's heartbeat and the latest event's commit, or
+/// the time a host after it read so before failing, whose own events are
+/// later. `None` with neither.
 fn last_sign_of_life(
     events: &dyn oath_store::EventStore,
-    heartbeat: Option<oath_core::time::Timestamp>,
+    previous: Option<PreviousHost>,
 ) -> RuntimeResult<Option<oath_core::time::Timestamp>> {
+    let heartbeat = match previous {
+        Some(PreviousHost::KnownAliveAt(known)) => return Ok(Some(known)),
+        Some(PreviousHost::BeatAt(beat)) => Some(beat),
+        None => None,
+    };
     let latest = match events.head()? {
         Some(head) => events
             .read(&EventQuery {

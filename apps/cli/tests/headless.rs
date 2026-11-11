@@ -537,3 +537,398 @@ fn within(mut command: Command, bound: Duration) -> Output {
     }
     child.wait_with_output()
 }
+
+/// A turn's call asking its person `question`.
+fn ask(call: &str, question: &str) -> serde_json::Value {
+    serde_json::json!({
+        "kind": "RESPOND", "finish_reason": "TOOL_CALL",
+        "items": [{ "kind": "TOOL_CALL", "call_id": call, "name": "person.ask",
+                    "arguments": serde_json::json!({ "question": question }).to_string() }]
+    })
+}
+
+/// A daemon a command started, not this test's child, ended with
+/// `SIGTERM` when dropped if the data directory's record names it running.
+struct Detached(PathBuf);
+
+impl Drop for Detached {
+    fn drop(&mut self) {
+        let Some(record) = oath_daemon::HostRecord::read(&self.0) else {
+            return;
+        };
+        if !record.is_running() {
+            return;
+        }
+        if let Some(pid) = i32::try_from(record.pid)
+            .ok()
+            .and_then(rustix::process::Pid::from_raw)
+        {
+            let _ = rustix::process::kill_process(pid, rustix::process::Signal::TERM);
+        }
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while record.is_running() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+}
+
+// A command that runs a turn ends with 3 for a refused configuration however it
+// reaches its host. Routed as a person's command is, with no daemon serving:
+// nothing declared, or a `models.toml` that does not read, refuses before a
+// daemon is started, in the words a command in process gives; a file only a
+// host's start refuses, a `config.toml` whose `[grants]` does not read, ends it
+// with 3 from the daemon started for it, its words said, as in process.
+#[test]
+fn a_refused_configuration_is_three_through_a_daemon_as_in_process() {
+    let lab = Lab::new();
+    let session = lab.session();
+    let _started = Detached(lab.path("data"));
+    let routed = |arguments: &[&str]| {
+        let mut command = lab.command(None, arguments);
+        command
+            .env_remove(oath_runtime::IN_PROCESS_FOR_TESTS_VARIABLE)
+            .env_remove(oath_runtime::first_run::UNCONFIGURED_FOR_TESTS_VARIABLE)
+            .env_remove("DBUS_SESSION_BUS_ADDRESS")
+            .env("HOME", lab.path("state"));
+        within(command, Duration::from_secs(90))
+    };
+    let socket = oath_store::paths::socket_path(&lab.path("run/oath"));
+
+    let refused = routed(&["session", "prompt", &session, "hello"]);
+    assert_eq!(refused.status.code(), Some(3), "{}", said(&refused));
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert!(
+        stderr.contains("no model is configured") && stderr.contains("oath setup"),
+        "{stderr}"
+    );
+    assert!(
+        !stderr.contains("the daemon started for this"),
+        "refused before a daemon was started: {stderr}"
+    );
+    assert!(std::os::unix::net::UnixStream::connect(&socket).is_err());
+
+    let models = lab.path("config/oath/models.toml");
+    std::fs::write(&models, "schema_version = 1\n[models.x\n").unwrap();
+    let refused = routed(&["session", "resume", &session]);
+    assert_eq!(refused.status.code(), Some(3), "{}", said(&refused));
+    assert!(
+        String::from_utf8_lossy(&refused.stderr).contains(&models.display().to_string()),
+        "{}",
+        said(&refused)
+    );
+
+    let script = lab.script("never.json", &[answer("never")]);
+    std::fs::write(
+        &models,
+        format!(
+            "schema_version = 1\n[models.plain]\nfamily = \"scripted\"\nversion = \"1\"\n\
+             context_limit = 128000\noutput_limit = 8192\n\
+             [deployments.here]\nmodel = \"plain\"\nprovider = \"scripted\"\n\
+             script = \"{script}\"\n"
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        lab.path("config/oath/config.toml"),
+        "schema_version = 1\n[grants]\ndefault = \"filesystem.read\"\n",
+    )
+    .unwrap();
+    let refused = routed(&["session", "prompt", &session, "hello"]);
+    assert_eq!(refused.status.code(), Some(3), "{}", said(&refused));
+    assert!(
+        String::from_utf8_lossy(&refused.stderr).contains("grants.default"),
+        "{}",
+        said(&refused)
+    );
+    assert!(std::os::unix::net::UnixStream::connect(&socket).is_err());
+    let here = lab.oath(
+        None,
+        &[
+            "session",
+            "prompt",
+            &session,
+            "hello",
+            "--workspace",
+            &lab.repo(),
+            "--model-script",
+            &script,
+        ],
+    );
+    assert_eq!(here.status.code(), Some(3), "{}", said(&here));
+    assert!(
+        String::from_utf8_lossy(&here.stderr).contains("grants.default"),
+        "{}",
+        said(&here)
+    );
+}
+
+// `oath session answer` runs a turn as a prompt and a resume do. Through a
+// daemon it follows the turn its answer lets go on: `--no-wait` ends it with 6
+// at the turn's next wait, naming the question, and otherwise it ends with the
+// turn, by the table, its `--json` lines ending in the result. A paused
+// session's answer is kept and ends `--no-wait` with 6, the turn going on at
+// the resume, which follows it to its end. Another session's question is
+// refused. In process it takes the same flags.
+#[test]
+fn an_answer_follows_the_turn_it_lets_go_on_and_exits_by_the_table() {
+    let lab = Lab::new();
+    let session = lab.session();
+    let other = lab.session();
+    let script = lab.script(
+        "asks.json",
+        &[
+            ask("1", "Which branch?"),
+            ask("2", "Which remote?"),
+            serde_json::json!({ "kind": "FAIL", "class": "INVALID_REQUEST",
+                                "message": "the request was malformed here" }),
+        ],
+    );
+    let (_daemon, socket) = lab.daemon(&script);
+    let question = |output: &Output| {
+        let records = json_lines(output);
+        let waiting = records
+            .iter()
+            .find(|r| r["type"] == "waiting")
+            .unwrap_or_else(|| panic!("no waiting record: {records:?}"));
+        assert_eq!(records.last().unwrap()["exit_code"], 6, "{records:?}");
+        waiting["questions"][0]
+            .as_str()
+            .unwrap_or_else(|| panic!("no question: {waiting}"))
+            .to_owned()
+    };
+
+    let asked = within(
+        lab.command(
+            Some(&socket),
+            &["session", "prompt", &session, "go", "--no-wait", "--json"],
+        ),
+        Duration::from_secs(60),
+    );
+    assert_eq!(asked.status.code(), Some(6), "{}", said(&asked));
+    let first = question(&asked);
+
+    let answered = within(
+        lab.command(
+            Some(&socket),
+            &[
+                "session",
+                "answer",
+                &session,
+                &first,
+                "dev",
+                "--no-wait",
+                "--json",
+            ],
+        ),
+        Duration::from_secs(60),
+    );
+    assert_eq!(answered.status.code(), Some(6), "{}", said(&answered));
+    let second = question(&answered);
+    assert_ne!(first, second);
+
+    // Not the question of the session named: refused, nothing answered.
+    let elsewhere = lab.oath(
+        Some(&socket),
+        &["session", "answer", &other, &second, "origin", "--no-wait"],
+    );
+    assert!(!elsewhere.status.success(), "{}", said(&elsewhere));
+    assert!(
+        said(&elsewhere).contains("pending question of this session"),
+        "{}",
+        said(&elsewhere)
+    );
+
+    // Paused: the answer is kept, and the turn waits on the pause.
+    let paused = lab.oath(Some(&socket), &["session", "pause", &session]);
+    assert!(paused.status.success(), "{}", said(&paused));
+    let kept = within(
+        lab.command(
+            Some(&socket),
+            &[
+                "session",
+                "answer",
+                &session,
+                &second,
+                "origin",
+                "--no-wait",
+                "--json",
+            ],
+        ),
+        Duration::from_secs(60),
+    );
+    assert_eq!(kept.status.code(), Some(6), "{}", said(&kept));
+    let records = json_lines(&kept);
+    assert!(
+        records
+            .iter()
+            .any(|r| r["type"] == "waiting" && r["paused"] == true),
+        "{records:?}"
+    );
+    assert_eq!(lab.outcomes(), [], "the paused turn has not gone on");
+
+    let failed = within(
+        lab.command(Some(&socket), &["session", "resume", &session, "--json"]),
+        Duration::from_secs(60),
+    );
+    assert_eq!(failed.status.code(), Some(7), "{}", said(&failed));
+    let result = json_lines(&failed).pop().expect("a result");
+    assert_eq!(result["type"], "result", "{result}");
+    assert_eq!(result["outcome"], "FAILED", "{result}");
+    assert_eq!(result["exit_code"], 7, "{result}");
+    assert!(
+        String::from_utf8_lossy(&failed.stderr).contains("the request was malformed here"),
+        "{}",
+        said(&failed)
+    );
+    drop(_daemon);
+
+    // In process, the same flags: the turn it resumes ends the command.
+    let repo = lab.repo();
+    let asks = lab.script("ask.json", &[ask("1", "Which branch?")]);
+    let asked = lab.oath(
+        None,
+        &[
+            "session",
+            "prompt",
+            &other,
+            "go",
+            "--no-wait",
+            "--json",
+            "--workspace",
+            &repo,
+            "--model-script",
+            &asks,
+        ],
+    );
+    assert_eq!(asked.status.code(), Some(6), "{}", said(&asked));
+    let first = question(&asked);
+    let then = lab.script("then.json", &[answer("basing it on dev")]);
+    let done = lab.oath(
+        None,
+        &[
+            "session",
+            "answer",
+            &other,
+            &first,
+            "dev",
+            "--json",
+            "--workspace",
+            &repo,
+            "--model-script",
+            &then,
+        ],
+    );
+    assert_eq!(done.status.code(), Some(0), "{}", said(&done));
+    let result = json_lines(&done).pop().expect("a result");
+    assert_eq!(result["outcome"], "TURN_COMPLETE", "{result}");
+}
+
+// A daemon the user service starts that refuses its configuration exits with
+// the table's code for it, which the unit does not restart after; the command
+// that asked the user manager to start it reads how the service ended, through
+// the same `systemctl`, and ends with 3 too, naming the service and where its
+// words are, without waiting out the start. Another status ends it as before,
+// with 1. The user manager here is a `systemctl` of the test's own.
+#[test]
+fn a_service_that_refused_its_configuration_ends_a_turns_command_with_three() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let lab = Lab::new();
+    for sub in ["home", "share", "bin"] {
+        std::fs::create_dir_all(lab.path(sub)).unwrap();
+    }
+    let script = lab.script("never.json", &[answer("never")]);
+    std::fs::write(
+        lab.path("config/oath/models.toml"),
+        format!(
+            "schema_version = 1\n[models.plain]\nfamily = \"scripted\"\nversion = \"1\"\n\
+             context_limit = 128000\noutput_limit = 8192\n\
+             [deployments.here]\nmodel = \"plain\"\nprovider = \"scripted\"\n\
+             script = \"{script}\"\n"
+        ),
+    )
+    .unwrap();
+    let asked = lab.path("systemctl-asked");
+    let systemctl = lab.path("bin/systemctl");
+    let person = |status: u8| {
+        std::fs::write(
+            &systemctl,
+            format!(
+                "#!/bin/sh\necho \"$@\" >> '{}'\ncase \"$2\" in\n  start) exit 0 ;;\n  \
+                 show) printf 'ActiveState=failed\\nExecMainStatus={status}\\nResult=exit-code\\n' ;;\n  \
+                 *) exit 1 ;;\nesac\n",
+                asked.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&systemctl, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut command = Command::new(env!("CARGO_BIN_EXE_oath"));
+        command
+            .env_clear()
+            .env(oath_runtime::disk::AMPLE_FOR_TESTS_VARIABLE, "1")
+            .env(
+                "PATH",
+                format!("{}:/usr/bin:/bin", lab.path("bin").display()),
+            )
+            .env("HOME", lab.path("home"))
+            .env("XDG_CONFIG_HOME", lab.path("config"))
+            .env("XDG_DATA_HOME", lab.path("share"))
+            .env("XDG_RUNTIME_DIR", lab.path("run"))
+            .env("XDG_STATE_HOME", lab.path("state"))
+            .current_dir(lab.path("repo"))
+            .stdin(Stdio::null());
+        command
+    };
+    let installed = person(0)
+        .args(["daemon", "install-service"])
+        .output()
+        .unwrap();
+    assert!(installed.status.success(), "{}", said(&installed));
+    let unit =
+        std::fs::read_to_string(oath_daemon::service::unit_path(&lab.path("config"))).unwrap();
+    assert!(
+        unit.lines().any(|l| l == "RestartPreventExitStatus=3"),
+        "{unit}"
+    );
+    let session = "session_01a1c4c4-080a-7af0-844c-7f2a25127fd1";
+
+    let started = Instant::now();
+    let mut prompt = person(3);
+    prompt.args(["session", "prompt", session, "hello"]);
+    let refused = within(prompt, Duration::from_secs(50));
+    assert!(
+        started.elapsed() < Duration::from_secs(30),
+        "the start was not waited out"
+    );
+    assert_eq!(refused.status.code(), Some(3), "{}", said(&refused));
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert!(
+        stderr.contains(&format!(
+            "the user service {} stopped before serving",
+            oath_daemon::service::UNIT
+        )) && stderr.contains(&format!(
+            "journalctl --user -u {}",
+            oath_daemon::service::UNIT
+        )),
+        "{stderr}"
+    );
+    let asks = std::fs::read_to_string(&asked).unwrap();
+    assert!(
+        asks.lines().next() == Some(&format!("--user start {}", oath_daemon::service::UNIT))
+            && asks.lines().any(|l| l
+                == format!(
+                    "--user show -p ActiveState,ExecMainStatus,Result {}",
+                    oath_daemon::service::UNIT
+                )),
+        "{asks}"
+    );
+
+    // Any other status is no configuration's: 1, as before.
+    let mut prompt = person(1);
+    prompt.args(["session", "prompt", session, "hello"]);
+    let failed = within(prompt, Duration::from_secs(50));
+    assert_eq!(failed.status.code(), Some(1), "{}", said(&failed));
+    assert!(
+        oath_daemon::HostRecord::read(&lab.path("share/oath")).is_none(),
+        "no daemon was started from the binary"
+    );
+}

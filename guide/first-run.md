@@ -68,7 +68,9 @@ key is in no other file, no log and nothing oath records.
 
 `oath model key status` says where each key is found, `oath model key set
 <name>` keeps a new one, and `oath model key remove <name>` removes it from
-both places.
+both places. Setup run again with a new key, the rest as before, keeps the
+new one in place of the old once you say yes, though neither file changes,
+and asks the model with it.
 
 ## Then
 

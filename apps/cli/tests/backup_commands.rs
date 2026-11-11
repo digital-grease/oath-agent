@@ -56,6 +56,7 @@ impl Machine {
             .env("XDG_CONFIG_HOME", self.path("config"))
             .env("XDG_RUNTIME_DIR", self.path("run"))
             .env("XDG_STATE_HOME", self.path("state"))
+            .env("XDG_CACHE_HOME", self.path("cache"))
             .env_remove("DBUS_SESSION_BUS_ADDRESS")
             .stdin(Stdio::null())
             .args(arguments);
@@ -193,6 +194,29 @@ fn files(dir: &Path) -> Vec<(PathBuf, Vec<u8>)> {
                 stack.push(entry.path());
             } else if kind.is_file() {
                 out.push((entry.path(), std::fs::read(entry.path()).unwrap()));
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+/// Every path below `dir`, directories among them, and each file's bytes:
+/// what a refused command must leave as it found it.
+fn everything(dir: &Path) -> Vec<(PathBuf, Option<Vec<u8>>)> {
+    let mut out = Vec::new();
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(next) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&next) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let kind = entry.file_type().unwrap();
+            if kind.is_dir() {
+                stack.push(entry.path());
+                out.push((entry.path(), None));
+            } else {
+                out.push((entry.path(), std::fs::read(entry.path()).ok()));
             }
         }
     }
@@ -525,6 +549,117 @@ fn a_backup_is_refused_a_directory_that_holds_anything_or_is_inside_the_data_dir
     let refused = machine.oath(&["backup", &inside.display().to_string()]);
     assert!(!refused.status.success());
     assert!(!inside.exists());
+}
+
+// And its sweep (security-2): a backup's directory is judged where it will be
+// written, made absolute against the directory the command runs in, so one
+// named relative to the data directory is refused as one inside it, and nothing
+// anywhere is written.
+#[test]
+fn a_backup_directory_named_relative_to_inside_the_data_directory_is_refused_and_writes_nothing() {
+    let machine = Machine::new();
+    machine.a_waiting_session();
+    let before = everything(machine.dir.path());
+    let refused = machine
+        .command(&["backup", "snap"])
+        .current_dir(machine.data())
+        .output()
+        .unwrap();
+    assert!(!refused.status.success());
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert!(stderr.contains("inside the data directory"), "{stderr}");
+    assert!(!machine.data().join("snap").exists());
+    assert_eq!(everything(machine.dir.path()), before);
+}
+
+// And its sweep (security-2): a `..` after a directory not there yet is judged
+// as the system will reach it, so a path that walks back into the data
+// directory is refused before anything is made, the directory it walks through
+// among them; and one that walks elsewhere is written where it was judged to
+// be, the directory it walks through never made.
+#[test]
+fn a_backup_directory_that_walks_back_into_the_data_directory_is_refused_and_writes_nothing() {
+    let machine = Machine::new();
+    machine.a_waiting_session();
+    let before = everything(machine.dir.path());
+    let through = machine.path("nowhere/../data/snap");
+    let refused = machine.oath(&["backup", &through.display().to_string()]);
+    assert!(!refused.status.success());
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert!(stderr.contains("inside the data directory"), "{stderr}");
+    assert!(!machine.path("nowhere").exists());
+    assert!(!machine.data().join("snap").exists());
+    assert_eq!(everything(machine.dir.path()), before);
+
+    let elsewhere = machine.path("nowhere/../elsewhere");
+    machine.succeed(&["backup", &elsewhere.display().to_string()]);
+    assert!(machine.path("elsewhere/backup.toml").is_file());
+    assert!(!machine.path("nowhere").exists());
+}
+
+// And its sweep: a backup's directory is judged where it is written, so one
+// that is a link is refused rather than followed, and the directory it points
+// at is left as it was; one reached through a link to nothing cannot be judged,
+// and is refused saying so.
+#[test]
+fn a_backup_directory_that_is_a_link_is_refused_and_writes_nothing() {
+    let machine = Machine::new();
+    machine.a_waiting_session();
+    std::fs::create_dir_all(machine.path("elsewhere")).unwrap();
+    std::os::unix::fs::symlink(machine.path("elsewhere"), machine.path("link")).unwrap();
+    let before = everything(machine.dir.path());
+    let refused = machine.oath(&["backup", &machine.path("link").display().to_string()]);
+    assert!(!refused.status.success());
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert!(stderr.contains("is a link"), "{stderr}");
+    assert_eq!(everything(machine.dir.path()), before);
+
+    std::os::unix::fs::symlink(machine.path("gone"), machine.path("dangling")).unwrap();
+    let before = everything(machine.dir.path());
+    let through = machine.path("dangling/snap").display().to_string();
+    let refused = machine.oath(&["backup", &through]);
+    assert!(!refused.status.success());
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert!(stderr.contains("cannot be resolved"), "{stderr}");
+    assert!(!machine.path("gone").exists());
+    assert_eq!(everything(machine.dir.path()), before);
+}
+
+// And its sweep (security-1): a backup is refused a directory inside any
+// directory oath keeps. The configuration directory is copied into the backup,
+// so a backup inside it would copy itself level after level until the disk
+// filled; the state directory's credential folders the same with
+// --with-credentials; and `oath uninstall` removes each of the five, so a
+// backup in any is lost with it. Nothing is written.
+#[test]
+fn a_backup_is_refused_a_directory_inside_any_directory_oath_keeps_and_writes_nothing() {
+    let machine = Machine::new();
+    machine.a_waiting_session();
+    machine.credentials();
+    for (inside, credentials, named) in [
+        (
+            "config/oath/backups/today",
+            false,
+            "the configuration directory",
+        ),
+        ("state/oath/accounts/today", true, "the state directory"),
+        ("state/oath/backups/today", false, "the state directory"),
+        ("run/oath/today", false, "the runtime directory"),
+        ("cache/oath/today", false, "the cache directory"),
+    ] {
+        let before = everything(machine.dir.path());
+        let target = machine.path(inside).display().to_string();
+        let mut arguments = vec!["backup", target.as_str()];
+        if credentials {
+            arguments.push("--with-credentials");
+        }
+        let refused = machine.oath(&arguments);
+        assert!(!refused.status.success(), "{inside}");
+        let stderr = String::from_utf8_lossy(&refused.stderr);
+        assert!(stderr.contains(named), "{inside}: {stderr}");
+        assert!(!machine.path(inside).exists(), "{inside}");
+        assert_eq!(everything(machine.dir.path()), before, "{inside}");
+    }
 }
 
 // With --with-restore-points a backup takes undo's restore store whole, every

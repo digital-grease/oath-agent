@@ -438,5 +438,11 @@ async fn a_daemons_recovery_keeps_the_heartbeat_its_lock_held_before_its_own_rec
         })
         .unwrap();
     assert_eq!(started, Some(planted));
+    // Recorded on the turn it interrupted, the time is carried no longer,
+    // so this daemon's own death is measured from its own heartbeat.
+    assert_eq!(
+        oath_daemon::HostRecord::read(&data).unwrap().inherited,
+        None
+    );
     harness.stop().await;
 }

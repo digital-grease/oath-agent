@@ -34,8 +34,12 @@ oath restore ~/backups/oath-2026-11-10
 ```
 
 `oath backup <directory>` writes into a directory that is not there yet or
-is empty, yours, not a link and not inside the data directory, and makes it
-yours alone. It can run while a daemon serves and a turn runs: each store
+is empty, yours, not a link and not inside any of the five directories
+above, and makes it yours alone. A relative path is taken from where you
+run the command, and a `..` in it as the system would follow it: what is
+judged is where the backup would be written. A backup inside your
+configuration directory would copy itself, and `oath uninstall` removes all
+five, so a backup in any of them is refused, with nothing written. It can run while a daemon serves and a turn runs: each store
 is copied as one moment saw it, then every artifact it names, the
 evaluation store and your configuration directory, and `backup.toml`, its
 manifest, is written last, so a backup without one is incomplete. It says

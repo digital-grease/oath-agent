@@ -708,7 +708,9 @@ struct Change {
 }
 
 /// Show and, once the person says so, make the plan's changes: the key,
-/// then `credentials.toml`, then `models.toml`. Whether anything changed.
+/// then `credentials.toml`, then `models.toml`, the key kept even where
+/// neither file changes. Whether to go on to the probe: `false` only when
+/// the person said no.
 fn write(plan: &Plan, answers: &Answers) -> Result<bool, CliError> {
     let dir = person_directory()?;
     let models_path = dir.join(MODELS_FILE);
@@ -744,8 +746,41 @@ fn write(plan: &Plan, answers: &Answers) -> Result<bool, CliError> {
     }
     changes.push(models_change(plan, &models_path, models_before)?);
     changes.retain(|c| c.before.as_deref() != Some(c.after.as_str()));
+    let asker = Asker {
+        closed: if answers.key_stdin {
+            Some("standard input holds the key")
+        } else if answers.yes {
+            Some("--yes asks nothing")
+        } else {
+            None
+        },
+    };
     if changes.is_empty() {
-        println!("Nothing to change: the files already say this.");
+        // The files name where the key is kept, never the key, so their
+        // saying the same is no reason to drop the key just read: a key
+        // rotated or lost is replaced, with the yes a file's change takes.
+        let Some(key) = &plan.key else {
+            println!("Nothing to change: the files already say this.");
+            return Ok(true);
+        };
+        println!(
+            "The files already say this; the key given replaces any kept for {}.",
+            plan.deployment
+        );
+        if !asker.confirm(
+            &format!("Keep this key for {}?", plan.deployment),
+            answers.yes,
+            "--yes",
+        )? {
+            println!("Nothing was written.");
+            return Ok(false);
+        }
+        crate::keys::keep(
+            &plan.deployment,
+            first_run::KEYRING_SERVICE,
+            &plan.deployment,
+            key,
+        )?;
         return Ok(true);
     }
     // What the files would say is read by the host's own reader first.
@@ -762,15 +797,6 @@ fn write(plan: &Plan, answers: &Answers) -> Result<bool, CliError> {
             ))
         })?;
     }
-    let asker = Asker {
-        closed: if answers.key_stdin {
-            Some("standard input holds the key")
-        } else if answers.yes {
-            Some("--yes asks nothing")
-        } else {
-            None
-        },
-    };
     for change in &changes {
         println!("{}", change.path.display());
         for line in difference(change.before.as_deref().unwrap_or(""), &change.after) {

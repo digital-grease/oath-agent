@@ -34,6 +34,13 @@
 //! its reason, the end of what it said on its standard error, told by the
 //! command that started it.
 //!
+//! A command that runs a turn ends `3` for a refused configuration however
+//! it reaches its host: before it starts a daemon it refuses as in process when
+//! no deployment is declared or a `models.toml` does not read, which every
+//! daemon's start refuses first; and a daemon that stops refusing anything else
+//! of its configuration ends `3` itself, which its starter carries
+//! ([`NotStarted`]).
+//!
 //! # Stopping one
 //!
 //! `oath daemon stop` sends `daemon.stop` and waits up to [`STOP_WAIT`] for
@@ -267,6 +274,13 @@ fn folder_of(command: &Command) -> PathBuf {
 /// Start a daemon for `cli`'s command at `endpoint`, and wait until it
 /// serves.
 fn start_for(cli: &Cli, endpoint: &Endpoint) -> Result<(), CliError> {
+    // What a daemon's start refuses first, refused here for a command that
+    // runs a turn, in the words and with the code a command in process
+    // gives: the daemon is started with no model flags, so the command's
+    // own do not count.
+    if crate::runs_a_turn(&cli.command) {
+        crate::refuse_without_a_deployment(false)?;
+    }
     let data_dir =
         oath_store::paths::data_dir(cli.data_dir.clone()).ok_or(CliError::NoDataDirectory)?;
     let start = Start {
@@ -277,9 +291,40 @@ fn start_for(cli: &Cli, endpoint: &Endpoint) -> Result<(), CliError> {
         log: cli.log.clone(),
         folder: folder_of(&cli.command),
     };
-    crate::block_on_multi(async move { start.run().await.map_err(CliError::DaemonStart) })?;
+    crate::block_on_multi(async move { start.run().await.map_err(CliError::from) })?;
     eprintln!("oath: started a daemon at {}", endpoint.describe());
     Ok(())
+}
+
+/// Why a daemon was not started: the reason in the person's terms, and
+/// whether the daemon stopped refusing its configuration, exiting
+/// [`crate::headless::CONFIGURATION`], which a command that runs a turn
+/// then ends with too.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct NotStarted {
+    /// Why.
+    pub(crate) why: String,
+    /// Whether its configuration was refused.
+    pub(crate) configuration: bool,
+}
+
+impl From<String> for NotStarted {
+    fn from(why: String) -> Self {
+        Self {
+            why,
+            configuration: false,
+        }
+    }
+}
+
+impl From<NotStarted> for CliError {
+    fn from(not: NotStarted) -> Self {
+        if not.configuration {
+            Self::DaemonConfiguration(not.why)
+        } else {
+            Self::DaemonStart(not.why)
+        }
+    }
 }
 
 /// A daemon to start, and where.
@@ -369,10 +414,11 @@ impl Start {
     /// # Errors
     ///
     /// Why it could not be started, or why it stopped before serving, in
-    /// the person's terms.
-    pub(crate) async fn run(&self) -> Result<(), String> {
+    /// the person's terms, and whether it stopped refusing its
+    /// configuration.
+    pub(crate) async fn run(&self) -> Result<(), NotStarted> {
         let Endpoint::UnixSocket(socket) = &self.endpoint else {
-            return Err(format!("no daemon serves {}", self.endpoint.describe()));
+            return Err(format!("no daemon serves {}", self.endpoint.describe()).into());
         };
         if self.socket.is_none()
             && std::env::var_os("XDG_RUNTIME_DIR").is_none_or(|dir| dir.is_empty())
@@ -383,7 +429,8 @@ impl Start {
                  `oath --socket <path> daemon run` and give this command the same \
                  `--socket <path>`, or run it with --in-process",
                 socket.display()
-            ));
+            )
+            .into());
         }
         if self.through_service(service_installed()) {
             return self.start_service(socket).await;
@@ -493,6 +540,10 @@ impl Start {
                 let _ = child.wait().await;
             });
         }
+        // A daemon that refused its configuration exits with the table's
+        // code for it (`main`), carried to the command it was started for.
+        let configuration = exited
+            .is_some_and(|status| status.code() == Some(i32::from(crate::headless::CONFIGURATION)));
         outcome.map_err(|why| {
             let said = said
                 .lock()
@@ -506,24 +557,33 @@ impl Start {
             };
             // And the last lines it logged, where it wrote any: its log says
             // what its standard error had no room for.
-            let Some(log) = log.as_deref() else {
-                return why;
-            };
-            let lines = crate::daemon_log::since(log, logged_before);
-            if lines.is_empty() {
-                return why;
-            }
-            format!(
-                "{why}\nits log, {}, ends:\n  {}",
-                log.display(),
-                lines.join("\n  ")
-            )
+            let why = with_log(why, log.as_deref(), logged_before);
+            NotStarted { why, configuration }
         })
     }
 
     /// Ask the user manager to start the installed service, and wait until
-    /// it serves.
-    async fn start_service(&self, socket: &Path) -> Result<(), String> {
+    /// it serves. While it waits, and once more when the socket never
+    /// appears, the user manager is asked how the service's main process
+    /// ended: one that exited [`oath_daemon::service::CONFIGURATION_REFUSED`],
+    /// which the unit does not restart, refused its configuration, carried
+    /// as such; anything the user manager does not say leaves the reason as
+    /// it was, unclassed.
+    async fn start_service(&self, socket: &Path) -> Result<(), NotStarted> {
+        // Its log, where the daemon the service starts writes it from an
+        // environment like this one's, and how long it is now.
+        let log = log_of(
+            &self.data_dir,
+            std::env::var_os("XDG_STATE_HOME"),
+            std::env::var_os("HOME"),
+            false,
+        );
+        let logged_before = log.as_deref().map_or(0, oath_telemetry::log::length);
+        let refused = |state: &ServiceState, why: String| NotStarted {
+            why: with_log(why, log.as_deref(), logged_before),
+            configuration: state.main_status
+                == Some(i32::from(oath_daemon::service::CONFIGURATION_REFUSED)),
+        };
         let started = tokio::process::Command::new("systemctl")
             .args(["--user", "start", oath_daemon::service::UNIT])
             .stdin(Stdio::null())
@@ -537,24 +597,123 @@ impl Start {
                 started.status,
                 String::from_utf8_lossy(&started.stderr).trim(),
                 oath_daemon::service::UNIT
-            ));
+            )
+            .into());
         }
         let deadline = tokio::time::Instant::now() + STARTUP;
+        let mut asked_at = tokio::time::Instant::now();
         while tokio::net::UnixStream::connect(socket).await.is_err() {
-            if tokio::time::Instant::now() >= deadline {
-                return Err(format!(
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                let why = format!(
                     "the user service {} began no daemon serving {} within {} seconds; \
                      `journalctl --user -u {}` says why",
                     oath_daemon::service::UNIT,
                     socket.display(),
                     STARTUP.as_secs(),
                     oath_daemon::service::UNIT
-                ));
+                );
+                let state = service_state().await.unwrap_or_default();
+                return Err(refused(&state, why));
+            }
+            // A service that ended for good is not waited for.
+            if now >= asked_at + SERVICE_ASKED_EVERY {
+                asked_at = now;
+                if let Some(state) = service_state().await
+                    && state.active.as_deref() == Some("failed")
+                {
+                    let why = format!(
+                        "the user service {} stopped before serving ({}, exit status {}); \
+                         `journalctl --user -u {}` says why",
+                        oath_daemon::service::UNIT,
+                        state.result.as_deref().unwrap_or("its result unknown"),
+                        state
+                            .main_status
+                            .map_or_else(|| "unknown".to_owned(), |s| s.to_string()),
+                        oath_daemon::service::UNIT
+                    );
+                    return Err(refused(&state, why));
+                }
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
         Ok(())
     }
+}
+
+/// How often a start through the user service asks the user manager
+/// whether the service has ended while it waits for the socket.
+///
+/// **Provisional**: a process for each ask, and a refusal told within a
+/// second of the daemon's exit.
+const SERVICE_ASKED_EVERY: Duration = Duration::from_secs(1);
+
+/// What the user manager says of the service: its state, its main
+/// process's exit status and its result, each where it says it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct ServiceState {
+    /// `ActiveState`: `failed` once it ended for good.
+    active: Option<String>,
+    /// `ExecMainStatus`: the main process's exit status.
+    main_status: Option<i32>,
+    /// `Result`: `exit-code`, `success` and the like.
+    result: Option<String>,
+}
+
+/// `systemctl show`'s `Key=Value` lines, read; a key it does not name, or
+/// whose value does not read, is left unknown.
+fn service_state_of(shown: &str) -> ServiceState {
+    let mut state = ServiceState::default();
+    for line in shown.lines() {
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        let value = value.trim();
+        match key.trim() {
+            "ActiveState" if !value.is_empty() => state.active = Some(value.to_owned()),
+            "ExecMainStatus" => state.main_status = value.parse().ok(),
+            "Result" if !value.is_empty() => state.result = Some(value.to_owned()),
+            _ => {}
+        }
+    }
+    state
+}
+
+/// What the user manager says of the service now, through the `systemctl`
+/// the start ran; `None` when it could not be asked or did not answer.
+async fn service_state() -> Option<ServiceState> {
+    let shown = tokio::process::Command::new("systemctl")
+        .args([
+            "--user",
+            "show",
+            "-p",
+            "ActiveState,ExecMainStatus,Result",
+            oath_daemon::service::UNIT,
+        ])
+        .stdin(Stdio::null())
+        .output()
+        .await
+        .ok()
+        .filter(|shown| shown.status.success())?;
+    Some(service_state_of(&String::from_utf8_lossy(&shown.stdout)))
+}
+
+/// `why`, with the last lines the daemon's log at `log` gained past
+/// `before`, where it gained any: its log says what a refusal told
+/// elsewhere had no room for.
+fn with_log(why: String, log: Option<&Path>, before: u64) -> String {
+    let Some(log) = log else {
+        return why;
+    };
+    let lines = crate::daemon_log::since(log, before);
+    if lines.is_empty() {
+        return why;
+    }
+    format!(
+        "{why}\nits log, {}, ends:\n  {}",
+        log.display(),
+        lines.join("\n  ")
+    )
 }
 
 /// Where a daemon working in `data_dir` with `state_home` and `home` as its
@@ -993,7 +1152,7 @@ pub(crate) fn run(cli: &Cli, command: &DaemonCommand) -> Result<(), CliError> {
                 log: cli.log.clone(),
                 folder: PathBuf::from("."),
             };
-            crate::block_on_multi(async move { start.run().await.map_err(CliError::DaemonStart) })?;
+            crate::block_on_multi(async move { start.run().await.map_err(CliError::from) })?;
             println!("started a daemon at {}", endpoint.describe());
             Ok(())
         }
@@ -1107,6 +1266,30 @@ mod tests {
         assert!(!start(false, None).through_service(false));
         assert!(!start(true, None).through_service(true));
         assert!(!start(false, Some("/s")).through_service(true));
+    }
+
+    // The status the unit does not restart after, and that a start through the
+    // service reads as a refused configuration, is the table's code for one;
+    // `systemctl show`'s lines are read key by key, a status that does not read
+    // left unknown so nothing is classed on it.
+    #[test]
+    fn a_service_that_exited_with_the_configuration_code_is_read_as_refusing_it() {
+        assert_eq!(
+            oath_daemon::service::CONFIGURATION_REFUSED,
+            crate::headless::CONFIGURATION
+        );
+        assert_eq!(
+            service_state_of("ActiveState=failed\nExecMainStatus=3\nResult=exit-code\n"),
+            ServiceState {
+                active: Some("failed".into()),
+                main_status: Some(3),
+                result: Some("exit-code".into()),
+            }
+        );
+        assert_eq!(
+            service_state_of("ExecMainStatus=\nnoise\nActiveState=\n"),
+            ServiceState::default()
+        );
     }
 
     // A command whose own executable was removed or replaced since it started

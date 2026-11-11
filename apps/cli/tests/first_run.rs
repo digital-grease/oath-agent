@@ -817,3 +817,59 @@ fn a_refused_key_leaves_the_files_and_says_the_next_step() {
     );
     assert!(person.key_file("anthropic").exists());
 }
+
+// A setup run again for a deployment its files already declare, with a new key,
+// keeps the new key and probes with it. The files name where the key is kept,
+// not the key, so their saying the same is no reason to drop a rotated or lost
+// key just read; the key is replaced only with the person's yes, as a file is
+// written.
+#[test]
+fn setup_run_again_with_a_new_key_keeps_it_though_the_files_say_the_same() {
+    let person = Person::new();
+    let stub = anthropic_stub();
+    let endpoint = stub.endpoint(Wire::Messages);
+    let args = |yes: bool| {
+        let mut args = vec![
+            "setup",
+            "--provider",
+            "anthropic",
+            "--model",
+            "claude-opus-5-5",
+            "--endpoint",
+            endpoint.as_str(),
+            "--key-stdin",
+        ];
+        if yes {
+            args.push("--yes");
+        }
+        args
+    };
+    // A key since revoked: the files written and the key kept, the probe
+    // refused.
+    let stale = "sk-revoked-0123456789-abcdefghij-OLD";
+    let first = person.run(&args(true), Some(&format!("{stale}\n")));
+    assert!(!first.status.success(), "{}", said(&first));
+    let key_file = person.key_file("anthropic");
+    assert_eq!(std::fs::read_to_string(&key_file).unwrap(), stale);
+    let (models, credentials) = (person.file("models.toml"), person.file("credentials.toml"));
+
+    // The new key, no yes and no terminal to ask at: nothing replaced.
+    let unasked = person.run(&args(false), Some(&format!("{KEY}\n")));
+    assert!(!unasked.status.success(), "{}", said(&unasked));
+    assert!(said(&unasked).contains("--yes"), "{}", said(&unasked));
+    assert_eq!(std::fs::read_to_string(&key_file).unwrap(), stale);
+
+    // With a yes: the key replaced, the files as they were, the probe
+    // answered with the new key.
+    let replaced = person.run(&args(true), Some(&format!("{KEY}\n")));
+    let text = ok(&replaced);
+    assert!(
+        text.contains("The files already say this; the key given replaces"),
+        "{text}"
+    );
+    assert!(text.contains("anthropic answered: \"READY\""), "{text}");
+    assert_eq!(std::fs::read_to_string(&key_file).unwrap(), KEY);
+    assert_eq!(person.file("models.toml"), models);
+    assert_eq!(person.file("credentials.toml"), credentials);
+    assert!(!text.contains(KEY) && !text.contains(stale), "{text}");
+}
