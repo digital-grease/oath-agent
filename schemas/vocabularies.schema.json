@@ -195,6 +195,34 @@
     "tool_classification": {
       "description": "See [`ToolEffect`].",
       "$ref": "#/$defs/ToolEffect"
+    },
+    "restore_coverage": {
+      "description": "See [`RestoreCoverage`]: `session.restore_points` and the restore point\nevents.",
+      "$ref": "#/$defs/RestoreCoverage"
+    },
+    "restore_writer": {
+      "description": "See [`RestoreWriter`].",
+      "$ref": "#/$defs/RestoreWriter"
+    },
+    "restore_disposition": {
+      "description": "See [`RestoreDisposition`]: `session.undo` and `workspace.restored`.",
+      "$ref": "#/$defs/RestoreDisposition"
+    },
+    "restore_target": {
+      "description": "See [`UndoTarget`].",
+      "$ref": "#/$defs/UndoTarget"
+    },
+    "restore_state": {
+      "description": "See [`RestoreState`].",
+      "$ref": "#/$defs/RestoreState"
+    },
+    "restore_entry_kind": {
+      "description": "See [`RestoreEntryKind`].",
+      "$ref": "#/$defs/RestoreEntryKind"
+    },
+    "not_kept_reason": {
+      "description": "See [`NotKeptReason`].",
+      "$ref": "#/$defs/NotKeptReason"
     }
   },
   "required": [
@@ -245,7 +273,14 @@
     "extension_source",
     "extension_status",
     "integration_transport",
-    "tool_classification"
+    "tool_classification",
+    "restore_coverage",
+    "restore_writer",
+    "restore_disposition",
+    "restore_target",
+    "restore_state",
+    "restore_entry_kind",
+    "not_kept_reason"
   ],
   "$defs": {
     "SessionState": {
@@ -725,7 +760,12 @@
         "kernel.display.produced",
         "task.tainted",
         "integration.sign_in.requested",
-        "integration.sign_in.declined"
+        "integration.sign_in.declined",
+        "workspace.restore_point.taken",
+        "workspace.restore_point.closed",
+        "workspace.restore.started",
+        "workspace.restored",
+        "workspace.restore.rolled_back"
       ]
     },
     "ApprovalAnswer": {
@@ -1925,6 +1965,285 @@
           "description": "Anything else.",
           "type": "string",
           "const": "WRITE"
+        }
+      ]
+    },
+    "RestoreCoverage": {
+      "description": "How much of the folder a restore point holds, as a client is shown it.",
+      "oneOf": [
+        {
+          "description": "Every entry the walk reached, each kept or not kept by rule.",
+          "type": "string",
+          "const": "WHOLE"
+        },
+        {
+          "description": "A bound stopped it, or what is ignored could not be judged.",
+          "type": "string",
+          "const": "PARTIAL"
+        },
+        {
+          "description": "Nothing could be kept: the turn's folder cannot be put back.",
+          "type": "string",
+          "const": "NONE"
+        }
+      ]
+    },
+    "RestoreWriter": {
+      "description": "Who could have made a change to a path, as a client is shown it.",
+      "oneOf": [
+        {
+          "description": "The session's agent's file tools.",
+          "type": "string",
+          "const": "FILE_TOOL"
+        },
+        {
+          "description": "A change set the session's agent published.",
+          "type": "string",
+          "const": "CHANGE_SET"
+        },
+        {
+          "description": "One of the session's processes with the folder writable, or its\nkernel while it ran code.",
+          "type": "string",
+          "const": "PROCESS"
+        },
+        {
+          "description": "A restore's own write.",
+          "type": "string",
+          "const": "RESTORE"
+        },
+        {
+          "description": "A change set the person published.",
+          "type": "string",
+          "const": "PERSON_PUBLISH"
+        },
+        {
+          "description": "Another session of the host.",
+          "type": "string",
+          "const": "OTHER_SESSION"
+        },
+        {
+          "description": "The host itself, giving back a directory's mode.",
+          "type": "string",
+          "const": "HOST"
+        },
+        {
+          "description": "None of these: the person, or a program outside the host.",
+          "type": "string",
+          "const": "NONE"
+        }
+      ]
+    },
+    "RestoreDisposition": {
+      "description": "What a restore does with one path, as a client is shown it.",
+      "oneOf": [
+        {
+          "description": "Put back as it was before the turn.",
+          "type": "string",
+          "const": "RESTORE"
+        },
+        {
+          "description": "As it was before the turn already; nothing written.",
+          "type": "string",
+          "const": "ALREADY"
+        },
+        {
+          "description": "Changed since the turn left it; left unless the person names it.",
+          "type": "string",
+          "const": "CHANGED_SINCE"
+        },
+        {
+          "description": "Changed during the turn by someone other than the session's agent;\nleft unless the person names it.",
+          "type": "string",
+          "const": "NOT_THE_AGENTS"
+        },
+        {
+          "description": "A classified path or an editor's settings; left unless the person\nnames it.",
+          "type": "string",
+          "const": "PROTECTED"
+        },
+        {
+          "description": "Within a nested repository; never written.",
+          "type": "string",
+          "const": "REPOSITORY"
+        },
+        {
+          "description": "Its content was not kept; never written.",
+          "type": "string",
+          "const": "NOT_KEPT"
+        },
+        {
+          "description": "What is there now could not be kept to put back on a redo; left\nunless the person names it.",
+          "type": "string",
+          "const": "NOT_REDOABLE"
+        },
+        {
+          "description": "The person named it to be left; never written.",
+          "type": "string",
+          "const": "LEFT"
+        }
+      ]
+    },
+    "UndoTarget": {
+      "description": "What a restore undoes, as a client names it: one key, `turn`, `before`\nor `restore`, naming a turn or a restore.",
+      "oneOf": [
+        {
+          "description": "Undo this turn, and every later one of the session's history.",
+          "type": "object",
+          "properties": {
+            "turn": {
+              "$ref": "#/$defs/TurnId"
+            }
+          },
+          "required": [
+            "turn"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "description": "Go back to before this turn: the same turns, named by the one the\nfolder and the conversation return to before.",
+          "type": "object",
+          "properties": {
+            "before": {
+              "$ref": "#/$defs/TurnId"
+            }
+          },
+          "required": [
+            "before"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "description": "Redo: put back what this restore undid.",
+          "type": "object",
+          "properties": {
+            "restore": {
+              "$ref": "#/$defs/RestoreId"
+            }
+          },
+          "required": [
+            "restore"
+          ],
+          "additionalProperties": false
+        }
+      ]
+    },
+    "TurnId": {
+      "description": "Opaque durable identifier of the form `turn_<uuid>`.",
+      "type": "string",
+      "pattern": "^turn_[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+    },
+    "RestoreId": {
+      "description": "Opaque durable identifier of the form `restore_<uuid>`.",
+      "type": "string",
+      "pattern": "^restore_[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+    },
+    "RestoreState": {
+      "description": "Where a restore is, as a client is shown it.",
+      "oneOf": [
+        {
+          "description": "Under way, or left by a host that stopped; the next start settles it.",
+          "type": "string",
+          "const": "OPEN"
+        },
+        {
+          "description": "The folder put back, and the conversation continued.",
+          "type": "string",
+          "const": "COMPLETED"
+        },
+        {
+          "description": "Every path it wrote put back, and the conversation as it was.",
+          "type": "string",
+          "const": "ROLLED_BACK"
+        }
+      ]
+    },
+    "RestoreEntryKind": {
+      "description": "What a path is, as a plan shows it.",
+      "oneOf": [
+        {
+          "description": "A directory.",
+          "type": "string",
+          "const": "DIRECTORY"
+        },
+        {
+          "description": "A regular file.",
+          "type": "string",
+          "const": "FILE"
+        },
+        {
+          "description": "A symbolic link, never followed.",
+          "type": "string",
+          "const": "LINK"
+        },
+        {
+          "description": "A FIFO, a socket, a device, or a name that is not UTF-8.",
+          "type": "string",
+          "const": "OTHER"
+        },
+        {
+          "description": "A secret path, whose content is never kept or shown.",
+          "type": "string",
+          "const": "SECRET"
+        }
+      ]
+    },
+    "NotKeptReason": {
+      "description": "Why a path's content was not kept, as a client is shown it.",
+      "oneOf": [
+        {
+          "description": "Larger than a restore point keeps.",
+          "type": "string",
+          "const": "TOO_LARGE"
+        },
+        {
+          "description": "A secret path.",
+          "type": "string",
+          "const": "SECRET"
+        },
+        {
+          "description": "What Git ignores, past what a restore point keeps of it.",
+          "type": "string",
+          "const": "IGNORED"
+        },
+        {
+          "description": "The person's `[undo] exclude` leaves it.",
+          "type": "string",
+          "const": "EXCLUDED"
+        },
+        {
+          "description": "Neither a directory, a file nor a link, or a name the host's own\ntemporaries use.",
+          "type": "string",
+          "const": "OTHER_KIND"
+        },
+        {
+          "description": "Its owner cannot read it.",
+          "type": "string",
+          "const": "UNREADABLE"
+        },
+        {
+          "description": "It would not hold still while it was read.",
+          "type": "string",
+          "const": "CHANGING"
+        },
+        {
+          "description": "Past the walk's bounds.",
+          "type": "string",
+          "const": "PAST_BOUND"
+        },
+        {
+          "description": "Past the folder's bound of present content.",
+          "type": "string",
+          "const": "FOLDER_BOUND"
+        },
+        {
+          "description": "The disk was too full.",
+          "type": "string",
+          "const": "DISK_FLOOR"
+        },
+        {
+          "description": "What is ignored could not be judged.",
+          "type": "string",
+          "const": "IGNORE_UNANSWERED"
         }
       ]
     }

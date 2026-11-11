@@ -82,7 +82,12 @@
 //! turn's model gave no answer the loop could take, cut off or empty, which evaluation counts apart and
 //! `LoopOutcome` does not change for. Its eleventh added the failpoint `exec.stopped`, a command's
 //! sandbox ended for its timeout or a cancellation and its pipes read, its output and its end not yet
-//! recorded.
+//! recorded. Added [`restore`]: undo's records, a [`restore::RestorePoint`] for each span of a root
+//! agent's work in its folder, a folder's [`restore::WorkspaceScan`]s and a person's
+//! [`restore::RestoreJournal`], a scan state's and a change list's entries, and their closed
+//! vocabularies; the instruction writer `RESTORE` in [`workspace`]; and in [`event`] the six
+//! `workspace.*` events of a restore point and a restore, awaiting their emitters, and the restore a
+//! `session.archived` names. Each later unit builds what writes and reads them.
 
 #![forbid(unsafe_code)]
 
@@ -114,6 +119,7 @@ pub mod principal;
 pub mod process;
 pub mod public_suffix;
 pub mod remote_agent;
+pub mod restore;
 pub mod sandbox;
 pub mod secret;
 pub mod sensitivity;

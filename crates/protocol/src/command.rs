@@ -103,6 +103,20 @@ pub enum Method {
     /// removes nothing.
     #[serde(rename = "session.delete")]
     SessionDelete,
+    /// A session's history as undo sees it: its turns, its own and those it
+    /// inherited, what each changed and whether undo still reaches it, its
+    /// restores, and the session that continues it when a restore archived
+    /// it. A read, of an identified connection's. Declared and served from its
+    /// eleventh.
+    #[serde(rename = "session.restore_points")]
+    SessionRestorePoints,
+    /// Undo a turn of a session, every turn since a chosen one, or an undo:
+    /// without a plan's digest a preview that changes nothing, with one the
+    /// restore of that plan, the folder put back and the conversation
+    /// continued in a fork. The person's act on authority. Declared and served
+    /// from its eleventh.
+    #[serde(rename = "session.undo")]
+    SessionUndo,
     /// End a session `COMPLETED` and consolidate it.
     #[serde(rename = "session.close")]
     SessionClose,
@@ -292,6 +306,8 @@ impl Method {
             Self::SessionArchive => "session.archive",
             Self::SessionUnarchive => "session.unarchive",
             Self::SessionDelete => "session.delete",
+            Self::SessionRestorePoints => "session.restore_points",
+            Self::SessionUndo => "session.undo",
             Self::SessionClose => "session.close",
             Self::SessionPinRoute => "session.pin_route",
             Self::SessionUnpinRoute => "session.unpin_route",
@@ -354,6 +370,8 @@ impl Method {
             Self::SessionArchive,
             Self::SessionUnarchive,
             Self::SessionDelete,
+            Self::SessionRestorePoints,
+            Self::SessionUndo,
             Self::SessionClose,
             Self::SessionPinRoute,
             Self::SessionUnpinRoute,
@@ -421,6 +439,8 @@ impl Method {
                 | Self::SessionUnarchive
                 | Self::SessionFork
                 | Self::SessionDelete
+                | Self::SessionRestorePoints
+                | Self::SessionUndo
                 | Self::TaskInspect
                 | Self::AgentInspect
                 | Self::AgentCancel
@@ -715,6 +735,50 @@ pub struct SessionForkResult {
     /// The cut: the position of the parent's last event the fork's history
     /// holds.
     pub fork_cursor: EventCursor,
+}
+
+/// Parameters for [`Method::SessionRestorePoints`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct SessionRestorePointsParams {
+    /// Which session.
+    pub session_id: SessionId,
+}
+
+/// Parameters for [`Method::SessionUndo`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct SessionUndoParams {
+    /// Which session.
+    pub session_id: SessionId,
+    /// What to undo.
+    pub target: crate::dto::UndoTarget,
+    /// Paths changed since the turn left them, to be put back all the same.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub overwrite: Vec<String>,
+    /// Paths someone other than the session's agent changed, or protected
+    /// ones, to be put back all the same.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub include: Vec<String>,
+    /// Paths to be left as they are, whatever the plan would do.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub leave: Vec<String>,
+    /// Whether the plan carries the difference of the text files it writes.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub diff: bool,
+    /// The digest of the plan to make; absent for a preview, which changes
+    /// nothing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan: Option<String>,
+}
+
+/// Result of [`Method::SessionUndo`]: a preview's plan, or the restore made
+/// at its digest.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionUndoResult {
+    /// What a restore would do, leave and ask.
+    Plan(Box<crate::dto::RestorePlan>),
+    /// The restore made, and the session the conversation continues in.
+    Restored(crate::dto::RestoreOutcome),
 }
 
 /// Parameters for [`Method::SessionDelete`].
@@ -2529,6 +2593,12 @@ pub enum Request {
     /// See [`SessionDeleteParams`].
     #[serde(rename = "session.delete")]
     SessionDelete(SessionDeleteParams),
+    /// See [`SessionRestorePointsParams`].
+    #[serde(rename = "session.restore_points")]
+    SessionRestorePoints(SessionRestorePointsParams),
+    /// See [`SessionUndoParams`].
+    #[serde(rename = "session.undo")]
+    SessionUndo(SessionUndoParams),
     /// See [`TaskInspectParams`].
     #[serde(rename = "task.inspect")]
     TaskInspect(TaskInspectParams),
@@ -2666,6 +2736,8 @@ impl Request {
             Self::SessionUnarchive(_) => Method::SessionUnarchive,
             Self::SessionFork(_) => Method::SessionFork,
             Self::SessionDelete(_) => Method::SessionDelete,
+            Self::SessionRestorePoints(_) => Method::SessionRestorePoints,
+            Self::SessionUndo(_) => Method::SessionUndo,
             Self::TaskInspect(_) => Method::TaskInspect,
             Self::ArtifactGet(_) => Method::ArtifactGet,
             Self::AgentInspect(_) => Method::AgentInspect,
@@ -2744,6 +2816,10 @@ impl Request {
                 // Deleting is the most final act on a session, and its
                 // person's alone.
                 | Self::SessionDelete(_)
+                // Undoing puts back the person's folder and takes their
+                // conversation back, and a preview reads what any of it
+                // would touch: the session's person's act alone.
+                | Self::SessionUndo(_)
                 | Self::SessionPinRoute(_)
                 | Self::SessionUnpinRoute(_)
                 | Self::MemoryRemember(_)
@@ -2821,6 +2897,12 @@ pub enum Response {
     /// See [`SessionDeleteResult`].
     #[serde(rename = "session.delete")]
     SessionDelete(Box<SessionDeleteResult>),
+    /// See [`crate::dto::RestorePointListing`].
+    #[serde(rename = "session.restore_points")]
+    SessionRestorePoints(Box<crate::dto::RestorePointListing>),
+    /// See [`SessionUndoResult`].
+    #[serde(rename = "session.undo")]
+    SessionUndo(SessionUndoResult),
     /// See [`TaskInspectResult`].
     #[serde(rename = "task.inspect")]
     TaskInspect(TaskInspectResult),
@@ -2958,6 +3040,8 @@ impl Response {
             Self::SessionUnarchive(_) => Method::SessionUnarchive,
             Self::SessionFork(_) => Method::SessionFork,
             Self::SessionDelete(_) => Method::SessionDelete,
+            Self::SessionRestorePoints(_) => Method::SessionRestorePoints,
+            Self::SessionUndo(_) => Method::SessionUndo,
             Self::TaskInspect(_) => Method::TaskInspect,
             Self::ArtifactGet(_) => Method::ArtifactGet,
             Self::AgentInspect(_) => Method::AgentInspect,
@@ -3127,6 +3211,18 @@ mod tests {
                 session_id: SessionId::generate(),
                 confirm: true,
             }),
+            Request::SessionRestorePoints(SessionRestorePointsParams {
+                session_id: SessionId::generate(),
+            }),
+            Request::SessionUndo(SessionUndoParams {
+                session_id: SessionId::generate(),
+                target: crate::dto::UndoTarget::Turn(TurnId::generate()),
+                overwrite: Vec::new(),
+                include: Vec::new(),
+                leave: Vec::new(),
+                diff: false,
+                plan: None,
+            }),
             Request::QuestionAnswer(QuestionAnswerParams {
                 question_id: PersonQuestionId::generate(),
                 answer: "yes".into(),
@@ -3174,6 +3270,77 @@ mod tests {
                 request.method()
             );
         }
+    }
+
+    // The two undo methods under their wire names, the listing a read and the
+    // undo the person's act on authority; an undo names one target by one key,
+    // its lists and flags absent when empty, and with no plan it is a preview;
+    // its answer is a plan or a restore, each by its own key.
+    #[test]
+    fn undo_and_its_listing_are_declared_under_their_wire_names() {
+        let session_id = SessionId::generate();
+        let listing = Request::SessionRestorePoints(SessionRestorePointsParams { session_id });
+        assert_eq!(listing.method().as_str(), "session.restore_points");
+        assert!(!listing.acts_on_authority());
+        let turn = TurnId::generate();
+        let undo = Request::SessionUndo(SessionUndoParams {
+            session_id,
+            target: crate::dto::UndoTarget::Before(turn),
+            overwrite: Vec::new(),
+            include: Vec::new(),
+            leave: vec!["notes.md".into()],
+            diff: false,
+            plan: None,
+        });
+        assert_eq!(undo.method().as_str(), "session.undo");
+        assert!(undo.acts_on_authority(), "the person's act on authority");
+        let json = serde_json::to_value(&undo).unwrap();
+        assert_eq!(
+            json["params"]["target"],
+            serde_json::json!({ "before": turn })
+        );
+        for absent in ["overwrite", "include", "diff", "plan"] {
+            assert!(json["params"].get(absent).is_none(), "{absent}");
+        }
+        assert_eq!(serde_json::from_value::<Request>(json).unwrap(), undo);
+        for refused in [
+            serde_json::json!({ "latest": turn }),
+            serde_json::json!({ "turn": turn, "before": turn }),
+            serde_json::json!("turn"),
+        ] {
+            let request = serde_json::json!({
+                "method": "session.undo",
+                "params": { "session_id": session_id, "target": refused },
+            });
+            assert!(
+                serde_json::from_value::<Request>(request).is_err(),
+                "{refused}"
+            );
+        }
+        assert!(
+            serde_json::from_value::<Request>(serde_json::json!({
+                "method": "session.undo",
+                "params": { "session_id": session_id },
+            }))
+            .is_err(),
+            "an undo names what it undoes"
+        );
+        for method in [Method::SessionRestorePoints, Method::SessionUndo] {
+            assert!(Method::all().contains(&method) && method.has_typed_shape());
+        }
+        let restored = SessionUndoResult::Restored(crate::dto::RestoreOutcome {
+            restore_id: oath_core::ids::RestoreId::generate(),
+            status: crate::dto::RestoreState::Completed,
+            counts: [(crate::dto::RestoreDisposition::Restore, 2)].into(),
+            continued_in: Some(SessionId::generate()),
+        });
+        let json = serde_json::to_value(&restored).unwrap();
+        assert_eq!(json["restored"]["status"], "COMPLETED");
+        assert_eq!(json["restored"]["counts"]["RESTORE"], 2);
+        assert_eq!(
+            serde_json::from_value::<SessionUndoResult>(json).unwrap(),
+            restored
+        );
     }
 
     #[test]

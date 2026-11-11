@@ -70,7 +70,13 @@
 //! ([`dto::HeldBackTool`]). Its ninth made `instructions.accept`'s `path` and
 //! `digest` required, a breaking change to the host's own clients, and added
 //! `instructions.show`, a read of an instruction file as the host read it, its
-//! hidden characters named and the version last accepted beside it.
+//! hidden characters named and the version last accepted beside it. Declared
+//! `session.restore_points` and `session.undo` with their shapes,
+//! [`dto::RestorePointListing`], [`dto::RestorePlan`] and [`dto::RestoreOutcome`],
+//! and the snapshot's `continued_in?`; the seven wire vocabularies a restore
+//! carries, each the domain's converted; and the five restore events a client is
+//! sent, each body naming identities and counts, with an expiry withheld. The daemon
+//! serves the methods.
 
 #![forbid(unsafe_code)]
 

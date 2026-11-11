@@ -336,6 +336,7 @@ fn every_place() -> Vec<Place> {
         column("processes", "stderr_artifact_id"),
         column("processes", "stdout_artifact_id"),
         column("publish_journal_backups", "backup_artifact_id"),
+        column("restore_journals", "plan_artifact_id"),
         column("runtime_checkpoints", "task_state_artifact"),
         column("task_state", "deliverable_ref"),
         column("working_memory", "content_artifact_id"),

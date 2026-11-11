@@ -40,6 +40,7 @@ pub mod principal;
 pub mod process;
 pub mod projection;
 pub mod remote_task;
+pub mod restore;
 pub mod runtime_checkpoint;
 pub mod sandbox;
 pub mod session;

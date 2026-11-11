@@ -98,6 +98,16 @@
           "const": "session.delete"
         },
         {
+          "description": "A session's history as undo sees it: its turns, its own and those it\ninherited, what each changed and whether undo still reaches it, its\nrestores, and the session that continues it when a restore archived it. A\nread, of an identified connection's. Declared and served from its eleventh.",
+          "type": "string",
+          "const": "session.restore_points"
+        },
+        {
+          "description": "Undo a turn of a session, every turn since a chosen one, or an undo: without\na plan's digest a preview that changes nothing, with one the restore of that\nplan, the folder put back and the conversation continued in a fork. The\nperson's act on authority. Declared and served from its eleventh.",
+          "type": "string",
+          "const": "session.undo"
+        },
+        {
           "description": "End a session `COMPLETED` and consolidate it.",
           "type": "string",
           "const": "session.close"

@@ -495,10 +495,103 @@ pub fn body(event: &DomainEvent) -> Option<Value> {
             &activated.identity,
             json!({ "agent_id": activated.agent_id, "task_id": activated.task_id }),
         ),
+        // A span's restore point, as it is taken: identities and counts, so
+        // a client says when a turn's folder is kept in part or not at all,
+        // or a large ignored directory left out, and never a path's content
+        // or digest. How each was not kept is in `session.restore_points`.
+        DomainEvent::RestorePointTaken(taken) => {
+            let mut body = json!({
+                "restore_point_id": taken.restore_point_id,
+                "coverage": crate::dto::RestoreCoverage::from(taken.coverage),
+                "kept": taken.kept,
+                "not_kept": taken.not_kept.values().sum::<u64>(),
+                "left_out": taken.left_out,
+            });
+            if let Some(turn) = taken.turn_id {
+                body["turn_id"] = json!(turn);
+            }
+            if let Some(restore) = taken.restore_id {
+                body["restore_id"] = json!(restore);
+            }
+            Some(body)
+        }
+        // And as it closes: how many paths its span changed, by kind and by
+        // who could have made each change.
+        DomainEvent::RestorePointClosed(closed) => Some(json!({
+            "restore_point_id": closed.restore_point_id,
+            "changed": closed.changes.by_writer.values().sum::<u64>(),
+            "by_kind": counted(closed.changes.by_kind.iter().map(|(kind, count)| {
+                (crate::dto::RestoreEntryKind::from(*kind), *count)
+            })),
+            "by_writer": counted(closed.changes.by_writer.iter().map(|(writer, count)| {
+                (crate::dto::RestoreWriter::from(*writer), *count)
+            })),
+        })),
+        // A person's restore as it begins: what it undoes, how many restore
+        // points and paths, and the fork it will continue in; never the
+        // plan's digest or its artifact, which the person who asked was
+        // shown.
+        DomainEvent::RestoreStarted(started) => {
+            let mut body = json!({
+                "restore_id": started.restore_id,
+                "target": crate::dto::UndoTarget::from(started.target),
+                "points": started.points,
+                "restores": started.restores,
+                "leaves": started.leaves,
+            });
+            if let Some(checkpoint) = started.checkpoint_id {
+                body["checkpoint_id"] = json!(checkpoint);
+            }
+            if let Some(fork) = started.fork_session_id {
+                body["fork_session_id"] = json!(fork);
+            }
+            Some(body)
+        }
+        // Its completion: the counts by disposition, how many instruction
+        // files it wrote, its difference's artifact, the one artifact a
+        // restore's frame names, and the session the conversation
+        // continues in.
+        DomainEvent::WorkspaceRestored(restored) => {
+            let mut body = json!({
+                "restore_id": restored.restore_id,
+                "dispositions": counted(restored.dispositions.iter().map(|(d, count)| {
+                    (crate::dto::RestoreDisposition::from(*d), *count)
+                })),
+                "instruction_files": restored.instruction_files_written,
+                "continued_in": restored.continued_in,
+            });
+            if let Some(diff) = restored.diff_artifact_id {
+                body["diff_artifact_id"] = json!(diff);
+            }
+            Some(body)
+        }
+        // Its rollback: the path that changed, when one did, and the host's
+        // words for why.
+        DomainEvent::RestoreRolledBack(rolled) => {
+            let mut body = json!({
+                "restore_id": rolled.restore_id,
+                "reason": rolled.reason,
+            });
+            if let Some(path) = &rolled.path {
+                body["path"] = json!(path);
+            }
+            Some(body)
+        }
         // Not a catch-all that invents a body: an event with no arm here has no
         // wire projection, and the caller is told so rather than shown `{}`.
         _ => None,
     }
+}
+
+/// Counts keyed by a wire vocabulary's spelling, as a frame carries them.
+fn counted<K: serde::Serialize>(counts: impl Iterator<Item = (K, u64)>) -> Value {
+    let mut map = serde_json::Map::new();
+    for (key, count) in counts {
+        if let Ok(Value::String(key)) = serde_json::to_value(key) {
+            map.insert(key, json!(count));
+        }
+    }
+    Value::Object(map)
 }
 
 /// An extension's id and identity, with `more` merged in, or `None` for a

@@ -154,6 +154,9 @@ pub const KEYED: &[(&str, &str)] = &[
     ("processes", "stderr_artifact_id"),
     ("processes", "stdout_artifact_id"),
     ("publish_journal_backups", "backup_artifact_id"),
+    // A restore's plan, stored whole as an artifact its journal and its
+    // `workspace.restore.started` name (migration 0044).
+    ("restore_journals", "plan_artifact_id"),
     ("runtime_checkpoints", "task_state_artifact"),
     ("task_state", "deliverable_ref"),
     ("working_memory", "content_artifact_id"),
@@ -299,6 +302,16 @@ pub const NAMES_NO_ARTIFACT: &[(&str, &str, &str)] = &[
     ("plugin_instances", "interfaces", "interface names"),
     ("policy_rules", "resource_match", "a rule's match"),
     ("processes", "command", "argv"),
+    // Migration 0044: a restore point's counts, the directories it left out and
+    // the sessions that overlapped it, and a scan's counts; the restore store's
+    // content is named by digest in its own rows, never by an artifact.
+    ("restore_points", "changes", "counts by kind and by writer"),
+    ("restore_points", "left_out", "directories and their sizes"),
+    (
+        "restore_points",
+        "overlapped_session_ids",
+        "session identities",
+    ),
     (
         "runtime_checkpoints",
         "workspace_snapshot_ref",
@@ -323,6 +336,7 @@ pub const NAMES_NO_ARTIFACT: &[(&str, &str, &str)] = &[
     ("tasks", "initial_constraints", "words"),
     ("tasks", "success_criteria", "words"),
     ("workspace_changesets", "base_ref", "a revision"),
+    ("workspace_scans", "not_kept", "counts by reason"),
     ("workspace_changesets", "excluded_paths", "paths"),
     ("workspaces", "base_ref", "a revision"),
 ];

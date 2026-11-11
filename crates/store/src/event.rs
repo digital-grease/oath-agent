@@ -683,6 +683,22 @@ pub enum StateMutation {
     /// Record a runtime checkpoint at a session's quiescent point. Commits
     /// with `runtime.checkpoint.created`.
     InsertRuntimeCheckpoint(Box<oath_core::checkpoint::RuntimeCheckpoint>),
+    /// Record one scan of a folder's sequence, with the restore point it takes
+    /// or closes. Nothing commits one until the milestone's takes restore
+    /// points.
+    InsertWorkspaceScan(Box<oath_core::restore::WorkspaceScan>),
+    /// Record a restore point. Commits with `workspace.restore_point.taken`,
+    /// from the milestone's.
+    InsertRestorePoint(Box<oath_core::restore::RestorePoint>),
+    /// Record a restore's journal with the restore points it undoes and the
+    /// paths it may write, each once. Commits with
+    /// `workspace.restore.started`, from the milestone's.
+    InsertRestoreJournal {
+        /// The journal.
+        journal: Box<oath_core::restore::RestoreJournal>,
+        /// The paths it may write, in the order its temporaries count them.
+        paths: Vec<String>,
+    },
     /// Record a deleted session's tombstone. Commits with `session.deleted`,
     /// after the deletion's own mutations have removed the session's row;
     /// refused while the row is stored.
@@ -1484,8 +1500,8 @@ fn apply_mutation(
         agent, agent_message, approval, budget, catalog, changeset, constraint, context,
         credential, extension, grant, inference, instruction, kernel, kernel_environment, memory,
         operation, person_question, plugin, policy, principal, process, projection, remote_task,
-        runtime_checkpoint, sandbox, session, session_deletion, taint, task, trust, working_memory,
-        workspace,
+        restore, runtime_checkpoint, sandbox, session, session_deletion, taint, task, trust,
+        working_memory, workspace,
     };
 
     match mutation {
@@ -1740,6 +1756,11 @@ fn apply_mutation(
             person_question::withdraw(tx, *question_id)?
         }
         StateMutation::InsertRuntimeCheckpoint(c) => runtime_checkpoint::insert(tx, c)?,
+        StateMutation::InsertWorkspaceScan(scan) => restore::insert_scan(tx, scan)?,
+        StateMutation::InsertRestorePoint(point) => restore::insert_point(tx, point)?,
+        StateMutation::InsertRestoreJournal { journal, paths } => {
+            restore::insert_journal(tx, journal, paths)?
+        }
         StateMutation::RecordSessionDeletion(d) => session_deletion::insert(tx, d)?,
         StateMutation::InsertMemoryProposal(p) => memory::insert_proposal(tx, p)?,
         StateMutation::CurateMemoryProposal { curation, status } => {

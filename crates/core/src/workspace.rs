@@ -889,6 +889,13 @@ pub enum InstructionWriter {
     /// its agents did, so whether one wrote the file can no longer be told.
     /// Failing closed, as for a process: the tombstone names no folder.
     DeletedSession,
+    /// A person's restore wrote the path since the file's last acceptance:
+    /// its journal's paths name it. A restored file whose content is the one
+    /// last accepted is followed whatever wrote it since, which the runtime's
+    /// judgment decides; one whose content was never accepted is held back, as
+    /// an agent's write is. Written by nothing until the milestone's restores a
+    /// folder, and found by the store's judgment from its third.
+    Restore,
 }
 
 impl InstructionWriter {
@@ -902,6 +909,7 @@ impl InstructionWriter {
             Self::DeletedSession => {
                 "a session was deleted, and what its agents wrote can no longer be told"
             }
+            Self::Restore => "a person's restore of the folder wrote it",
         }
     }
 }

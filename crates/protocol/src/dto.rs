@@ -925,6 +925,13 @@ pub struct SessionSnapshot {
     /// none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub held_back_tools: Vec<HeldBackTool>,
+    /// For a session a restore archived, the session that continues it:
+    /// an undo's fork, or the original a redo brought back, followed
+    /// through every completed restore to the first session none archived.
+    /// Additive, and absent for every session no restore archived, and when a
+    /// session on the way was deleted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub continued_in: Option<SessionId>,
     /// The position the client should replay from.
     ///
     /// A client that already had a cursor gets replay up to here; one attaching
@@ -2609,6 +2616,7 @@ mod tests {
             pending_sign_ins: Vec::new(),
             unaccepted_instructions: Vec::new(),
             held_back_tools: Vec::new(),
+            continued_in: None,
             cursor: EventCursor::BEGINNING,
         };
         let json = serde_json::to_value(&snapshot).unwrap();
@@ -2617,6 +2625,86 @@ mod tests {
             serde_json::from_value::<SessionSnapshot>(json).unwrap(),
             snapshot
         );
+    }
+
+    // A snapshot's `continued_in` is additive, absent for a session no restore
+    // archived and from what a host sent, and present only when a restore
+    // continued the session elsewhere.
+    #[test]
+    fn a_snapshot_names_the_session_that_continues_it_only_when_one_does() {
+        let mut snapshot = SessionSnapshot {
+            session: SessionSummary::from_domain(&domain_session()),
+            root_task: None,
+            active_tasks: Vec::new(),
+            agents: Vec::new(),
+            current_turn_id: None,
+            usage: UsageSummary::default(),
+            pending_approvals: Vec::new(),
+            pending_memory_questions: Vec::new(),
+            unread_results: Vec::new(),
+            changesets: Vec::new(),
+            route: None,
+            route_pin: None,
+            unknown_operations: Vec::new(),
+            processes: Vec::new(),
+            pending_questions: Vec::new(),
+            pending_sign_ins: Vec::new(),
+            unaccepted_instructions: Vec::new(),
+            held_back_tools: Vec::new(),
+            continued_in: None,
+            cursor: EventCursor::BEGINNING,
+        };
+        let json = serde_json::to_value(&snapshot).unwrap();
+        assert!(json.get("continued_in").is_none(), "absent when none");
+        assert_eq!(
+            serde_json::from_value::<SessionSnapshot>(json).unwrap(),
+            snapshot
+        );
+        let fork = SessionId::generate();
+        snapshot.continued_in = Some(fork);
+        let json = serde_json::to_value(&snapshot).unwrap();
+        assert_eq!(json["continued_in"], fork.to_string());
+        assert_eq!(
+            serde_json::from_value::<SessionSnapshot>(json).unwrap(),
+            snapshot
+        );
+    }
+
+    // Each restore vocabulary that crosses the boundary is the domain's
+    // converted member for member, spelled as the domain spells it.
+    #[test]
+    fn each_restore_wire_vocabulary_converts_the_domains_member_for_member() {
+        fn same<D: Serialize + Copy, W: Serialize + From<D>>(domain: &[D]) {
+            for member in domain {
+                assert_eq!(
+                    serde_json::to_value(W::from(*member)).unwrap(),
+                    serde_json::to_value(member).unwrap()
+                );
+            }
+        }
+        use oath_core::restore as r;
+        same::<_, RestoreCoverage>(r::RestoreCoverage::all());
+        same::<_, RestoreWriter>(r::ChangeWriter::all());
+        same::<_, RestoreDisposition>(r::RestoreDisposition::all());
+        same::<_, RestoreState>(r::RestoreJournalStatus::all());
+        same::<_, RestoreEntryKind>(r::EntryKind::all());
+        same::<_, NotKeptReason>(r::NotKept::all());
+        let turn = TurnId::generate();
+        let restore = oath_core::ids::RestoreId::generate();
+        for (domain, key) in [
+            (r::RestoreTarget::Turn { turn_id: turn }, "turn"),
+            (r::RestoreTarget::Before { turn_id: turn }, "before"),
+            (
+                r::RestoreTarget::Restore {
+                    restore_id: restore,
+                },
+                "restore",
+            ),
+        ] {
+            let wire = UndoTarget::from(domain);
+            assert!(serde_json::to_value(wire).unwrap().get(key).is_some());
+            assert_eq!(r::RestoreTarget::from(wire), domain);
+        }
     }
 
     #[test]
@@ -2641,6 +2729,7 @@ mod tests {
             pending_sign_ins: Vec::new(),
             unaccepted_instructions: Vec::new(),
             held_back_tools: Vec::new(),
+            continued_in: None,
             cursor: EventCursor::BEGINNING,
         };
         let mut json = serde_json::to_value(&snapshot).unwrap();
@@ -2677,6 +2766,7 @@ mod tests {
             pending_sign_ins: Vec::new(),
             unaccepted_instructions: Vec::new(),
             held_back_tools: Vec::new(),
+            continued_in: None,
             cursor: EventCursor::BEGINNING,
         };
         let json = serde_json::to_value(&snapshot).unwrap();
@@ -3925,4 +4015,584 @@ pub struct Vocabularies {
     pub integration_transport: IntegrationLink,
     /// See [`ToolEffect`].
     pub tool_classification: ToolEffect,
+    /// See [`RestoreCoverage`]: `session.restore_points` and the restore
+    /// point events.
+    pub restore_coverage: RestoreCoverage,
+    /// See [`RestoreWriter`].
+    pub restore_writer: RestoreWriter,
+    /// See [`RestoreDisposition`]: `session.undo` and `workspace.restored`.
+    pub restore_disposition: RestoreDisposition,
+    /// See [`UndoTarget`].
+    pub restore_target: UndoTarget,
+    /// See [`RestoreState`].
+    pub restore_state: RestoreState,
+    /// See [`RestoreEntryKind`].
+    pub restore_entry_kind: RestoreEntryKind,
+    /// See [`NotKeptReason`].
+    pub not_kept_reason: NotKeptReason,
+}
+
+// ── Undo of the main agent's edits ─────────────────────────
+//
+// What `session.restore_points` and `session.undo` answer with, and the wire
+// vocabularies they carry, each a copy of `oath_core::restore`'s converted by
+// an exhaustive `From`, as every vocabulary crossing this boundary is. Declared
+// from the milestone's; the daemon serves them from its eleventh.
+
+/// How much of the folder a restore point holds, as a client is shown it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum RestoreCoverage {
+    /// Every entry the walk reached, each kept or not kept by rule.
+    Whole,
+    /// A bound stopped it, or what is ignored could not be judged.
+    Partial,
+    /// Nothing could be kept: the turn's folder cannot be put back.
+    None,
+}
+
+impl From<oath_core::restore::RestoreCoverage> for RestoreCoverage {
+    fn from(coverage: oath_core::restore::RestoreCoverage) -> Self {
+        use oath_core::restore::RestoreCoverage as C;
+        match coverage {
+            C::Whole => Self::Whole,
+            C::Partial => Self::Partial,
+            C::None => Self::None,
+        }
+    }
+}
+
+/// Who could have made a change to a path, as a client is shown it.
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    Serialize,
+    Deserialize,
+    schemars::JsonSchema,
+)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum RestoreWriter {
+    /// The session's agent's file tools.
+    FileTool,
+    /// A change set the session's agent published.
+    ChangeSet,
+    /// One of the session's processes with the folder writable, or its
+    /// kernel while it ran code.
+    Process,
+    /// A restore's own write.
+    Restore,
+    /// A change set the person published.
+    PersonPublish,
+    /// Another session of the host.
+    OtherSession,
+    /// The host itself, giving back a directory's mode.
+    Host,
+    /// None of these: the person, or a program outside the host.
+    None,
+}
+
+impl From<oath_core::restore::ChangeWriter> for RestoreWriter {
+    fn from(writer: oath_core::restore::ChangeWriter) -> Self {
+        use oath_core::restore::ChangeWriter as W;
+        match writer {
+            W::FileTool => Self::FileTool,
+            W::ChangeSet => Self::ChangeSet,
+            W::Process => Self::Process,
+            W::Restore => Self::Restore,
+            W::PersonPublish => Self::PersonPublish,
+            W::OtherSession => Self::OtherSession,
+            W::Host => Self::Host,
+            W::None => Self::None,
+        }
+    }
+}
+
+/// What a restore does with one path, as a client is shown it.
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    Serialize,
+    Deserialize,
+    schemars::JsonSchema,
+)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum RestoreDisposition {
+    /// Put back as it was before the turn.
+    Restore,
+    /// As it was before the turn already; nothing written.
+    Already,
+    /// Changed since the turn left it; left unless the person names it.
+    ChangedSince,
+    /// Changed during the turn by someone other than the session's agent;
+    /// left unless the person names it.
+    NotTheAgents,
+    /// A classified path or an editor's settings; left unless the person
+    /// names it.
+    Protected,
+    /// Within a nested repository; never written.
+    Repository,
+    /// Its content was not kept; never written.
+    NotKept,
+    /// What is there now could not be kept to put back on a redo; left
+    /// unless the person names it.
+    NotRedoable,
+    /// The person named it to be left; never written.
+    Left,
+}
+
+impl From<oath_core::restore::RestoreDisposition> for RestoreDisposition {
+    fn from(disposition: oath_core::restore::RestoreDisposition) -> Self {
+        use oath_core::restore::RestoreDisposition as D;
+        match disposition {
+            D::Restore => Self::Restore,
+            D::Already => Self::Already,
+            D::ChangedSince => Self::ChangedSince,
+            D::NotTheAgents => Self::NotTheAgents,
+            D::Protected => Self::Protected,
+            D::Repository => Self::Repository,
+            D::NotKept => Self::NotKept,
+            D::NotRedoable => Self::NotRedoable,
+            D::Left => Self::Left,
+        }
+    }
+}
+
+/// What a restore undoes, as a client names it: one key, `turn`, `before`
+/// or `restore`, naming a turn or a restore.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum UndoTarget {
+    /// Undo this turn, and every later one of the session's history.
+    Turn(TurnId),
+    /// Go back to before this turn: the same turns, named by the one the
+    /// folder and the conversation return to before.
+    Before(TurnId),
+    /// Redo: put back what this restore undid.
+    Restore(oath_core::ids::RestoreId),
+}
+
+impl From<oath_core::restore::RestoreTarget> for UndoTarget {
+    fn from(target: oath_core::restore::RestoreTarget) -> Self {
+        use oath_core::restore::RestoreTarget as T;
+        match target {
+            T::Turn { turn_id } => Self::Turn(turn_id),
+            T::Before { turn_id } => Self::Before(turn_id),
+            T::Restore { restore_id } => Self::Restore(restore_id),
+        }
+    }
+}
+
+impl From<UndoTarget> for oath_core::restore::RestoreTarget {
+    fn from(target: UndoTarget) -> Self {
+        match target {
+            UndoTarget::Turn(turn_id) => Self::Turn { turn_id },
+            UndoTarget::Before(turn_id) => Self::Before { turn_id },
+            UndoTarget::Restore(restore_id) => Self::Restore { restore_id },
+        }
+    }
+}
+
+/// Where a restore is, as a client is shown it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum RestoreState {
+    /// Under way, or left by a host that stopped; the next start settles it.
+    Open,
+    /// The folder put back, and the conversation continued.
+    Completed,
+    /// Every path it wrote put back, and the conversation as it was.
+    RolledBack,
+}
+
+impl From<oath_core::restore::RestoreJournalStatus> for RestoreState {
+    fn from(status: oath_core::restore::RestoreJournalStatus) -> Self {
+        use oath_core::restore::RestoreJournalStatus as S;
+        match status {
+            S::Open => Self::Open,
+            S::Completed => Self::Completed,
+            S::RolledBack => Self::RolledBack,
+        }
+    }
+}
+
+/// What a path is, as a plan shows it.
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    Serialize,
+    Deserialize,
+    schemars::JsonSchema,
+)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum RestoreEntryKind {
+    /// A directory.
+    Directory,
+    /// A regular file.
+    File,
+    /// A symbolic link, never followed.
+    Link,
+    /// A FIFO, a socket, a device, or a name that is not UTF-8.
+    Other,
+    /// A secret path, whose content is never kept or shown.
+    Secret,
+}
+
+impl From<oath_core::restore::EntryKind> for RestoreEntryKind {
+    fn from(kind: oath_core::restore::EntryKind) -> Self {
+        use oath_core::restore::EntryKind as K;
+        match kind {
+            K::Directory => Self::Directory,
+            K::File => Self::File,
+            K::Link => Self::Link,
+            K::Other => Self::Other,
+            K::Secret => Self::Secret,
+        }
+    }
+}
+
+/// Why a path's content was not kept, as a client is shown it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum NotKeptReason {
+    /// Larger than a restore point keeps.
+    TooLarge,
+    /// A secret path.
+    Secret,
+    /// What Git ignores, past what a restore point keeps of it.
+    Ignored,
+    /// The person's `[undo] exclude` leaves it.
+    Excluded,
+    /// Neither a directory, a file nor a link, or a name the host's own
+    /// temporaries use.
+    OtherKind,
+    /// Its owner cannot read it.
+    Unreadable,
+    /// It would not hold still while it was read.
+    Changing,
+    /// Past the walk's bounds.
+    PastBound,
+    /// Past the folder's bound of present content.
+    FolderBound,
+    /// The disk was too full.
+    DiskFloor,
+    /// What is ignored could not be judged.
+    IgnoreUnanswered,
+}
+
+impl From<oath_core::restore::NotKept> for NotKeptReason {
+    fn from(reason: oath_core::restore::NotKept) -> Self {
+        use oath_core::restore::NotKept as N;
+        match reason {
+            N::TooLarge => Self::TooLarge,
+            N::Secret => Self::Secret,
+            N::Ignored => Self::Ignored,
+            N::Excluded => Self::Excluded,
+            N::OtherKind => Self::OtherKind,
+            N::Unreadable => Self::Unreadable,
+            N::Changing => Self::Changing,
+            N::PastBound => Self::PastBound,
+            N::FolderBound => Self::FolderBound,
+            N::DiskFloor => Self::DiskFloor,
+            N::IgnoreUnanswered => Self::IgnoreUnanswered,
+        }
+    }
+}
+
+/// A directory a folder's restore points leave out, and the configuration
+/// line that would change it: a large ignored one's `include`, or one past a
+/// bound's `exclude`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct LeftOutDirectory {
+    /// The directory, relative to the folder.
+    pub path: String,
+    /// Why: `IGNORED`, `FOLDER_BOUND` or `PAST_BOUND`.
+    pub why: NotKeptReason,
+    /// Its entries, as far as they were counted.
+    pub entries: u64,
+    /// Its bytes, as far as they were counted.
+    pub bytes: u64,
+    /// The `[undo]` line that would keep or leave it.
+    pub line: String,
+}
+
+/// One turn of a session's history as `session.restore_points` lists it,
+/// newest first.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct RestorableTurn {
+    /// The turn.
+    pub turn_id: TurnId,
+    /// The session holding it: the session's own, or an ancestor's it
+    /// inherited.
+    pub session_id: SessionId,
+    /// Its position in the history, from 1.
+    pub position: u32,
+    /// When it began.
+    pub began_at: Timestamp,
+    /// The first line of the person's message that started it.
+    pub first_line: String,
+    /// The least its spans' restore points hold.
+    pub coverage: RestoreCoverage,
+    /// What its spans changed, by kind.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub changed: std::collections::BTreeMap<RestoreEntryKind, u64>,
+    /// How many of its operations reached beyond the folder.
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub reached_beyond: u32,
+    /// The restore that undid it, if one did.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub undone_by: Option<oath_core::ids::RestoreId>,
+    /// Whether its restore points expired, so undo no longer reaches it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub expired: bool,
+}
+
+const fn is_zero_u32(value: &u32) -> bool {
+    *value == 0
+}
+
+/// One restore of a session, as `session.restore_points` lists it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct RestoreSummary {
+    /// The restore.
+    pub restore_id: oath_core::ids::RestoreId,
+    /// What it undid.
+    pub target: UndoTarget,
+    /// Where it is.
+    pub status: RestoreState,
+    /// The session the conversation continued in, once it completed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub continued_in: Option<SessionId>,
+}
+
+/// What `session.restore_points` answers with: a session's history as undo
+/// sees it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct RestorePointListing {
+    /// Whether this host takes restore points at all (`[undo] enabled`).
+    pub enabled: bool,
+    /// The session's history's turns, its own and those it inherited,
+    /// newest first.
+    pub turns: Vec<RestorableTurn>,
+    /// Its restores, newest first.
+    pub restores: Vec<RestoreSummary>,
+    /// For a session a restore archived, the session that continues it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub continued_in: Option<SessionId>,
+    /// A session on the way to the one that continues it that was deleted,
+    /// when one was, so `continued_in` is absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub continuation_deleted: Option<SessionId>,
+    /// The directories its folder's restore points leave out, the largest
+    /// first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub left_out: Vec<LeftOutDirectory>,
+    /// The earliest position undo reaches back to, absent when it reaches
+    /// none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reaches_back_to: Option<u32>,
+}
+
+/// One entry as a plan shows it: what a person compares, never a file's
+/// identity on disk.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct RestoreEntry {
+    /// What it is.
+    pub kind: RestoreEntryKind,
+    /// Its permission bits.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<u32>,
+    /// A file's size in bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size: Option<u64>,
+    /// A file's content digest, never a secret's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub digest: Option<String>,
+    /// A link's target, never followed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link_target: Option<String>,
+}
+
+/// One path of a plan: what the restore would do with it and why.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct RestorePlanEntry {
+    /// The path, relative to the folder.
+    pub path: String,
+    /// What the restore does with it.
+    pub disposition: RestoreDisposition,
+    /// Who could have made the change that leaves it, for `NOT_THE_AGENTS`,
+    /// or that a process of the session ran writable, for a residual.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub writer: Option<RestoreWriter>,
+    /// What is there now; absent when nothing is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub now: Option<RestoreEntry>,
+    /// What it would be given; absent when the restore removes it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub becomes: Option<RestoreEntry>,
+    /// Why its content was not kept, for `NOT_KEPT` and `NOT_REDOABLE`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub not_kept: Option<NotKeptReason>,
+    /// Whether it is a project instruction file.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub instruction: bool,
+    /// What the person is told of it besides: the gap between two spans, a
+    /// nested repository's working files coming back without their `.git`,
+    /// a hard link it will no longer share.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
+/// An operation of the undone turns whose effect reached beyond the folder,
+/// which no restore undoes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct UndoneOperation {
+    /// The operation.
+    pub operation_id: oath_core::ids::OperationId,
+    /// Its tool.
+    pub tool: String,
+    /// The capability it ran under.
+    pub capability: String,
+}
+
+/// What the archive of the session undone ends, each by its identity and
+/// the tool call that started it, never its command line.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE", tag = "kind")]
+pub enum ArchiveEnding {
+    /// A background process.
+    Process {
+        /// The process.
+        process_id: oath_core::ids::ProcessId,
+        /// The tool call that started it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        operation_id: Option<oath_core::ids::OperationId>,
+    },
+    /// The session's Python kernel, saved first.
+    Kernel {
+        /// The kernel.
+        kernel_id: oath_core::ids::KernelId,
+    },
+    /// A local server.
+    Server {
+        /// The server, by its integration.
+        integration_id: oath_core::ids::ExtensionId,
+    },
+    /// A remote task, asked to cancel.
+    RemoteTask {
+        /// The remote task.
+        remote_task_id: oath_core::ids::RemoteTaskId,
+        /// The tool call that delegated it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        operation_id: Option<oath_core::ids::OperationId>,
+    },
+}
+
+/// Another process still running with the folder writable, which the
+/// archive does not end.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct WritableProcess {
+    /// The process.
+    pub process_id: oath_core::ids::ProcessId,
+    /// The session it is of.
+    pub session_id: SessionId,
+}
+
+/// What `session.undo` answers a preview with: what a restore would do,
+/// leave and ask, made only at its `digest`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct RestorePlan {
+    /// The digest a restore of this plan is made at.
+    pub digest: String,
+    /// What it undoes.
+    pub target: UndoTarget,
+    /// The checkpoint the conversation forks from; absent for a redo.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checkpoint_id: Option<oath_core::ids::CheckpointId>,
+    /// The session holding that checkpoint: this one, or the ancestor whose
+    /// turn it inherited.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forks_from: Option<SessionId>,
+    /// The turn the conversation and the folder go back to before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub returns_before: Option<TurnId>,
+    /// Its paths, listed to a bound of the answer.
+    pub entries: Vec<RestorePlanEntry>,
+    /// How many paths are past the bound and not listed; the digest covers
+    /// them all.
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub unlisted: u64,
+    /// How many paths each disposition takes, over every path.
+    pub counts: std::collections::BTreeMap<RestoreDisposition, u64>,
+    /// The project instruction files it writes.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub instruction_files: Vec<String>,
+    /// What it cannot undo: the undone turns' operations that reached
+    /// beyond the folder, to a bound.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cannot_undo: Vec<UndoneOperation>,
+    /// How many more there were than are named.
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub cannot_undo_unnamed: u64,
+    /// What the archive ends.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ending: Vec<ArchiveEnding>,
+    /// Every other process still running with the folder writable.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub processes: Vec<WritableProcess>,
+    /// Every other session whose turn ran in the folder during an undone
+    /// turn.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub overlapped: Vec<SessionId>,
+    /// The folder's filesystem, by the type the kernel names it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filesystem: Option<String>,
+    /// Whether that filesystem may refuse a restore.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub may_be_refused: bool,
+    /// The unified difference of the text files it would write, when
+    /// asked, to a bound.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diff: Option<String>,
+    /// How many bytes of the difference are past the bound.
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub diff_omitted: u64,
+    /// What the person is told plainly before they choose.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<String>,
+}
+
+const fn is_zero_u64(value: &u64) -> bool {
+    *value == 0
+}
+
+/// What `session.undo` answers a restore made at a plan's digest with.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct RestoreOutcome {
+    /// The restore.
+    pub restore_id: oath_core::ids::RestoreId,
+    /// Where it is.
+    pub status: RestoreState,
+    /// How many paths each disposition took.
+    pub counts: std::collections::BTreeMap<RestoreDisposition, u64>,
+    /// The session the conversation continues in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub continued_in: Option<SessionId>,
 }

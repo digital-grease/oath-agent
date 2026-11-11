@@ -59,7 +59,14 @@
 //! launch refused for a change names the file; and
 //! [`repository::policy::list_in_force`], every rule not withdrawn, from which a
 //! sign-in as another account to a remote MCP server judges the standing answers
-//! given for it.
+//! given for it. Added migration 0044, undo's eight tables, and their bare
+//! repositories in [`repository::restore`]: a folder's scans, its restore
+//! points, the restore store's blobs and what holds them, and a person's restore
+//! with the restore points it undoes and the paths it may write, each record
+//! validated as it is written and nothing writing them yet; a restore's plan,
+//! which the one reference walk reads; and a session's deletion that would leave
+//! a restore point or a journal naming it failing at its commit. The restore
+//! store's blobs and their writing are 's.
 //!
 //! # The shape of the thing
 //!

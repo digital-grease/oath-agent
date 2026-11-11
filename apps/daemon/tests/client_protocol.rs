@@ -860,6 +860,47 @@ async fn a_method_not_yet_served_says_when_it_arrives() {
     harness.stop().await;
 }
 
+// The two undo methods are declared with their shapes from the milestone's, and
+// a well-formed request to either is answered as a method this build does not
+// serve yet, saying so, serves them; never a pretence of a listing or a plan,
+// and nothing restored.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_undo_methods_are_answered_not_implemented_until_they_are_served() {
+    let harness = Harness::start().await;
+    let (client, _events) = harness.client().await;
+    let session_id = create(&client, "nothing to undo yet").await;
+    for request in [
+        Request::SessionRestorePoints(oath_protocol::command::SessionRestorePointsParams {
+            session_id,
+        }),
+        Request::SessionUndo(oath_protocol::command::SessionUndoParams {
+            session_id,
+            target: oath_protocol::dto::UndoTarget::Turn(oath_core::ids::TurnId::generate()),
+            overwrite: Vec::new(),
+            include: Vec::new(),
+            leave: Vec::new(),
+            diff: false,
+            plan: Some("blake3:00".into()),
+        }),
+    ] {
+        let method = request.method();
+        match client.call(request).await {
+            Err(oath_protocol::client::ClientError::Server(error)) => {
+                assert_eq!(error.code, ProtocolErrorCode::NotImplemented, "{method:?}");
+                assert!(error.message.contains(method.as_str()), "{}", error.message);
+            }
+            other => panic!("{method:?} was answered {other:?}"),
+        }
+    }
+    // A malformed undo is refused as one, since the method has a shape.
+    let response = harness.raw_call("session.undo", 1).await;
+    assert_eq!(
+        response.error.expect("refused").code,
+        ProtocolErrorCode::InvalidRequest
+    );
+    harness.stop().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_client_that_never_reads_cannot_stall_the_runtime() {
     // 's invariant 3. The silent client is a raw connection with its read half

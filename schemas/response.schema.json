@@ -213,6 +213,40 @@
       ]
     },
     {
+      "description": "See [`crate::dto::RestorePointListing`].",
+      "type": "object",
+      "properties": {
+        "method": {
+          "type": "string",
+          "const": "session.restore_points"
+        },
+        "result": {
+          "$ref": "#/$defs/RestorePointListing"
+        }
+      },
+      "required": [
+        "method",
+        "result"
+      ]
+    },
+    {
+      "description": "See [`SessionUndoResult`].",
+      "type": "object",
+      "properties": {
+        "method": {
+          "type": "string",
+          "const": "session.undo"
+        },
+        "result": {
+          "$ref": "#/$defs/SessionUndoResult"
+        }
+      },
+      "required": [
+        "method",
+        "result"
+      ]
+    },
+    {
       "description": "See [`TaskInspectResult`].",
       "type": "object",
       "properties": {
@@ -1431,6 +1465,17 @@
           "items": {
             "$ref": "#/$defs/HeldBackTool"
           }
+        },
+        "continued_in": {
+          "description": "For a session a restore archived, the session that continues it: an undo's\nfork, or the original a redo brought back, followed through every completed\nrestore to the first session none archived. Additive, and absent for every\nsession no restore archived, and when a session on the way was deleted.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SessionId"
+            },
+            {
+              "type": "null"
+            }
+          ]
         },
         "cursor": {
           "description": "The position the client should replay from.\n\nA client that already had a cursor gets replay up to here; one attaching\nfresh simply starts here.",
@@ -2898,6 +2943,978 @@
         "drafts_kept",
         "cases_kept",
         "labs_removed"
+      ]
+    },
+    "RestorePointListing": {
+      "description": "What `session.restore_points` answers with: a session's history as undo\nsees it.",
+      "type": "object",
+      "properties": {
+        "enabled": {
+          "description": "Whether this host takes restore points at all (`[undo] enabled`).",
+          "type": "boolean"
+        },
+        "turns": {
+          "description": "The session's history's turns, its own and those it inherited,\nnewest first.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/RestorableTurn"
+          }
+        },
+        "restores": {
+          "description": "Its restores, newest first.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/RestoreSummary"
+          }
+        },
+        "continued_in": {
+          "description": "For a session a restore archived, the session that continues it.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SessionId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "continuation_deleted": {
+          "description": "A session on the way to the one that continues it that was deleted,\nwhen one was, so `continued_in` is absent.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SessionId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "left_out": {
+          "description": "The directories its folder's restore points leave out, the largest\nfirst.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/LeftOutDirectory"
+          }
+        },
+        "reaches_back_to": {
+          "description": "The earliest position undo reaches back to, absent when it reaches\nnone.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "enabled",
+        "turns",
+        "restores"
+      ]
+    },
+    "RestorableTurn": {
+      "description": "One turn of a session's history as `session.restore_points` lists it,\nnewest first.",
+      "type": "object",
+      "properties": {
+        "turn_id": {
+          "description": "The turn.",
+          "$ref": "#/$defs/TurnId"
+        },
+        "session_id": {
+          "description": "The session holding it: the session's own, or an ancestor's it\ninherited.",
+          "$ref": "#/$defs/SessionId"
+        },
+        "position": {
+          "description": "Its position in the history, from 1.",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "began_at": {
+          "description": "When it began.",
+          "$ref": "#/$defs/Timestamp"
+        },
+        "first_line": {
+          "description": "The first line of the person's message that started it.",
+          "type": "string"
+        },
+        "coverage": {
+          "description": "The least its spans' restore points hold.",
+          "$ref": "#/$defs/RestoreCoverage"
+        },
+        "changed": {
+          "description": "What its spans changed, by kind.",
+          "type": "object",
+          "additionalProperties": {
+            "type": "integer",
+            "format": "uint64",
+            "minimum": 0
+          }
+        },
+        "reached_beyond": {
+          "description": "How many of its operations reached beyond the folder.",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "undone_by": {
+          "description": "The restore that undid it, if one did.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RestoreId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "expired": {
+          "description": "Whether its restore points expired, so undo no longer reaches it.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "turn_id",
+        "session_id",
+        "position",
+        "began_at",
+        "first_line",
+        "coverage"
+      ]
+    },
+    "RestoreCoverage": {
+      "description": "How much of the folder a restore point holds, as a client is shown it.",
+      "oneOf": [
+        {
+          "description": "Every entry the walk reached, each kept or not kept by rule.",
+          "type": "string",
+          "const": "WHOLE"
+        },
+        {
+          "description": "A bound stopped it, or what is ignored could not be judged.",
+          "type": "string",
+          "const": "PARTIAL"
+        },
+        {
+          "description": "Nothing could be kept: the turn's folder cannot be put back.",
+          "type": "string",
+          "const": "NONE"
+        }
+      ]
+    },
+    "RestoreId": {
+      "description": "Opaque durable identifier of the form `restore_<uuid>`.",
+      "type": "string",
+      "pattern": "^restore_[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+    },
+    "RestoreSummary": {
+      "description": "One restore of a session, as `session.restore_points` lists it.",
+      "type": "object",
+      "properties": {
+        "restore_id": {
+          "description": "The restore.",
+          "$ref": "#/$defs/RestoreId"
+        },
+        "target": {
+          "description": "What it undid.",
+          "$ref": "#/$defs/UndoTarget"
+        },
+        "status": {
+          "description": "Where it is.",
+          "$ref": "#/$defs/RestoreState"
+        },
+        "continued_in": {
+          "description": "The session the conversation continued in, once it completed.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SessionId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "restore_id",
+        "target",
+        "status"
+      ]
+    },
+    "UndoTarget": {
+      "description": "What a restore undoes, as a client names it: one key, `turn`, `before`\nor `restore`, naming a turn or a restore.",
+      "oneOf": [
+        {
+          "description": "Undo this turn, and every later one of the session's history.",
+          "type": "object",
+          "properties": {
+            "turn": {
+              "$ref": "#/$defs/TurnId"
+            }
+          },
+          "required": [
+            "turn"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "description": "Go back to before this turn: the same turns, named by the one the\nfolder and the conversation return to before.",
+          "type": "object",
+          "properties": {
+            "before": {
+              "$ref": "#/$defs/TurnId"
+            }
+          },
+          "required": [
+            "before"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "description": "Redo: put back what this restore undid.",
+          "type": "object",
+          "properties": {
+            "restore": {
+              "$ref": "#/$defs/RestoreId"
+            }
+          },
+          "required": [
+            "restore"
+          ],
+          "additionalProperties": false
+        }
+      ]
+    },
+    "RestoreState": {
+      "description": "Where a restore is, as a client is shown it.",
+      "oneOf": [
+        {
+          "description": "Under way, or left by a host that stopped; the next start settles it.",
+          "type": "string",
+          "const": "OPEN"
+        },
+        {
+          "description": "The folder put back, and the conversation continued.",
+          "type": "string",
+          "const": "COMPLETED"
+        },
+        {
+          "description": "Every path it wrote put back, and the conversation as it was.",
+          "type": "string",
+          "const": "ROLLED_BACK"
+        }
+      ]
+    },
+    "LeftOutDirectory": {
+      "description": "A directory a folder's restore points leave out, and the configuration line\nthat would change it: a large ignored one's `include`, or one past a bound's\n`exclude`.",
+      "type": "object",
+      "properties": {
+        "path": {
+          "description": "The directory, relative to the folder.",
+          "type": "string"
+        },
+        "why": {
+          "description": "Why: `IGNORED`, `FOLDER_BOUND` or `PAST_BOUND`.",
+          "$ref": "#/$defs/NotKeptReason"
+        },
+        "entries": {
+          "description": "Its entries, as far as they were counted.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "bytes": {
+          "description": "Its bytes, as far as they were counted.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "line": {
+          "description": "The `[undo]` line that would keep or leave it.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "path",
+        "why",
+        "entries",
+        "bytes",
+        "line"
+      ]
+    },
+    "NotKeptReason": {
+      "description": "Why a path's content was not kept, as a client is shown it.",
+      "oneOf": [
+        {
+          "description": "Larger than a restore point keeps.",
+          "type": "string",
+          "const": "TOO_LARGE"
+        },
+        {
+          "description": "A secret path.",
+          "type": "string",
+          "const": "SECRET"
+        },
+        {
+          "description": "What Git ignores, past what a restore point keeps of it.",
+          "type": "string",
+          "const": "IGNORED"
+        },
+        {
+          "description": "The person's `[undo] exclude` leaves it.",
+          "type": "string",
+          "const": "EXCLUDED"
+        },
+        {
+          "description": "Neither a directory, a file nor a link, or a name the host's own\ntemporaries use.",
+          "type": "string",
+          "const": "OTHER_KIND"
+        },
+        {
+          "description": "Its owner cannot read it.",
+          "type": "string",
+          "const": "UNREADABLE"
+        },
+        {
+          "description": "It would not hold still while it was read.",
+          "type": "string",
+          "const": "CHANGING"
+        },
+        {
+          "description": "Past the walk's bounds.",
+          "type": "string",
+          "const": "PAST_BOUND"
+        },
+        {
+          "description": "Past the folder's bound of present content.",
+          "type": "string",
+          "const": "FOLDER_BOUND"
+        },
+        {
+          "description": "The disk was too full.",
+          "type": "string",
+          "const": "DISK_FLOOR"
+        },
+        {
+          "description": "What is ignored could not be judged.",
+          "type": "string",
+          "const": "IGNORE_UNANSWERED"
+        }
+      ]
+    },
+    "SessionUndoResult": {
+      "description": "Result of [`Method::SessionUndo`]: a preview's plan, or the restore made\nat its digest.",
+      "oneOf": [
+        {
+          "description": "What a restore would do, leave and ask.",
+          "type": "object",
+          "properties": {
+            "plan": {
+              "$ref": "#/$defs/RestorePlan"
+            }
+          },
+          "required": [
+            "plan"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "description": "The restore made, and the session the conversation continues in.",
+          "type": "object",
+          "properties": {
+            "restored": {
+              "$ref": "#/$defs/RestoreOutcome"
+            }
+          },
+          "required": [
+            "restored"
+          ],
+          "additionalProperties": false
+        }
+      ]
+    },
+    "RestorePlan": {
+      "description": "What `session.undo` answers a preview with: what a restore would do, leave\nand ask, made only at its `digest`.",
+      "type": "object",
+      "properties": {
+        "digest": {
+          "description": "The digest a restore of this plan is made at.",
+          "type": "string"
+        },
+        "target": {
+          "description": "What it undoes.",
+          "$ref": "#/$defs/UndoTarget"
+        },
+        "checkpoint_id": {
+          "description": "The checkpoint the conversation forks from; absent for a redo.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/CheckpointId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "forks_from": {
+          "description": "The session holding that checkpoint: this one, or the ancestor whose\nturn it inherited.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SessionId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "returns_before": {
+          "description": "The turn the conversation and the folder go back to before.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TurnId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "entries": {
+          "description": "Its paths, listed to a bound of the answer.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/RestorePlanEntry"
+          }
+        },
+        "unlisted": {
+          "description": "How many paths are past the bound and not listed; the digest covers\nthem all.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "counts": {
+          "description": "How many paths each disposition takes, over every path.",
+          "type": "object",
+          "additionalProperties": {
+            "type": "integer",
+            "format": "uint64",
+            "minimum": 0
+          }
+        },
+        "instruction_files": {
+          "description": "The project instruction files it writes.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "cannot_undo": {
+          "description": "What it cannot undo: the undone turns' operations that reached\nbeyond the folder, to a bound.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/UndoneOperation"
+          }
+        },
+        "cannot_undo_unnamed": {
+          "description": "How many more there were than are named.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "ending": {
+          "description": "What the archive ends.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ArchiveEnding"
+          }
+        },
+        "processes": {
+          "description": "Every other process still running with the folder writable.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/WritableProcess"
+          }
+        },
+        "overlapped": {
+          "description": "Every other session whose turn ran in the folder during an undone\nturn.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/SessionId"
+          }
+        },
+        "filesystem": {
+          "description": "The folder's filesystem, by the type the kernel names it.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "may_be_refused": {
+          "description": "Whether that filesystem may refuse a restore.",
+          "type": "boolean"
+        },
+        "diff": {
+          "description": "The unified difference of the text files it would write, when\nasked, to a bound.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "diff_omitted": {
+          "description": "How many bytes of the difference are past the bound.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "notes": {
+          "description": "What the person is told plainly before they choose.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "required": [
+        "digest",
+        "target",
+        "entries",
+        "counts"
+      ]
+    },
+    "CheckpointId": {
+      "description": "Opaque durable identifier of the form `checkpoint_<uuid>`.",
+      "type": "string",
+      "pattern": "^checkpoint_[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+    },
+    "RestorePlanEntry": {
+      "description": "One path of a plan: what the restore would do with it and why.",
+      "type": "object",
+      "properties": {
+        "path": {
+          "description": "The path, relative to the folder.",
+          "type": "string"
+        },
+        "disposition": {
+          "description": "What the restore does with it.",
+          "$ref": "#/$defs/RestoreDisposition"
+        },
+        "writer": {
+          "description": "Who could have made the change that leaves it, for `NOT_THE_AGENTS`,\nor that a process of the session ran writable, for a residual.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RestoreWriter"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "now": {
+          "description": "What is there now; absent when nothing is.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RestoreEntry"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "becomes": {
+          "description": "What it would be given; absent when the restore removes it.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RestoreEntry"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "not_kept": {
+          "description": "Why its content was not kept, for `NOT_KEPT` and `NOT_REDOABLE`.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/NotKeptReason"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "instruction": {
+          "description": "Whether it is a project instruction file.",
+          "type": "boolean"
+        },
+        "note": {
+          "description": "What the person is told of it besides: the gap between two spans, a\nnested repository's working files coming back without their `.git`,\na hard link it will no longer share.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "path",
+        "disposition"
+      ]
+    },
+    "RestoreDisposition": {
+      "description": "What a restore does with one path, as a client is shown it.",
+      "oneOf": [
+        {
+          "description": "Put back as it was before the turn.",
+          "type": "string",
+          "const": "RESTORE"
+        },
+        {
+          "description": "As it was before the turn already; nothing written.",
+          "type": "string",
+          "const": "ALREADY"
+        },
+        {
+          "description": "Changed since the turn left it; left unless the person names it.",
+          "type": "string",
+          "const": "CHANGED_SINCE"
+        },
+        {
+          "description": "Changed during the turn by someone other than the session's agent;\nleft unless the person names it.",
+          "type": "string",
+          "const": "NOT_THE_AGENTS"
+        },
+        {
+          "description": "A classified path or an editor's settings; left unless the person\nnames it.",
+          "type": "string",
+          "const": "PROTECTED"
+        },
+        {
+          "description": "Within a nested repository; never written.",
+          "type": "string",
+          "const": "REPOSITORY"
+        },
+        {
+          "description": "Its content was not kept; never written.",
+          "type": "string",
+          "const": "NOT_KEPT"
+        },
+        {
+          "description": "What is there now could not be kept to put back on a redo; left\nunless the person names it.",
+          "type": "string",
+          "const": "NOT_REDOABLE"
+        },
+        {
+          "description": "The person named it to be left; never written.",
+          "type": "string",
+          "const": "LEFT"
+        }
+      ]
+    },
+    "RestoreWriter": {
+      "description": "Who could have made a change to a path, as a client is shown it.",
+      "oneOf": [
+        {
+          "description": "The session's agent's file tools.",
+          "type": "string",
+          "const": "FILE_TOOL"
+        },
+        {
+          "description": "A change set the session's agent published.",
+          "type": "string",
+          "const": "CHANGE_SET"
+        },
+        {
+          "description": "One of the session's processes with the folder writable, or its\nkernel while it ran code.",
+          "type": "string",
+          "const": "PROCESS"
+        },
+        {
+          "description": "A restore's own write.",
+          "type": "string",
+          "const": "RESTORE"
+        },
+        {
+          "description": "A change set the person published.",
+          "type": "string",
+          "const": "PERSON_PUBLISH"
+        },
+        {
+          "description": "Another session of the host.",
+          "type": "string",
+          "const": "OTHER_SESSION"
+        },
+        {
+          "description": "The host itself, giving back a directory's mode.",
+          "type": "string",
+          "const": "HOST"
+        },
+        {
+          "description": "None of these: the person, or a program outside the host.",
+          "type": "string",
+          "const": "NONE"
+        }
+      ]
+    },
+    "RestoreEntry": {
+      "description": "One entry as a plan shows it: what a person compares, never a file's\nidentity on disk.",
+      "type": "object",
+      "properties": {
+        "kind": {
+          "description": "What it is.",
+          "$ref": "#/$defs/RestoreEntryKind"
+        },
+        "mode": {
+          "description": "Its permission bits.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0
+        },
+        "size": {
+          "description": "A file's size in bytes.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
+        "digest": {
+          "description": "A file's content digest, never a secret's.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "link_target": {
+          "description": "A link's target, never followed.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "kind"
+      ]
+    },
+    "RestoreEntryKind": {
+      "description": "What a path is, as a plan shows it.",
+      "oneOf": [
+        {
+          "description": "A directory.",
+          "type": "string",
+          "const": "DIRECTORY"
+        },
+        {
+          "description": "A regular file.",
+          "type": "string",
+          "const": "FILE"
+        },
+        {
+          "description": "A symbolic link, never followed.",
+          "type": "string",
+          "const": "LINK"
+        },
+        {
+          "description": "A FIFO, a socket, a device, or a name that is not UTF-8.",
+          "type": "string",
+          "const": "OTHER"
+        },
+        {
+          "description": "A secret path, whose content is never kept or shown.",
+          "type": "string",
+          "const": "SECRET"
+        }
+      ]
+    },
+    "UndoneOperation": {
+      "description": "An operation of the undone turns whose effect reached beyond the folder,\nwhich no restore undoes.",
+      "type": "object",
+      "properties": {
+        "operation_id": {
+          "description": "The operation.",
+          "$ref": "#/$defs/OperationId"
+        },
+        "tool": {
+          "description": "Its tool.",
+          "type": "string"
+        },
+        "capability": {
+          "description": "The capability it ran under.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "operation_id",
+        "tool",
+        "capability"
+      ]
+    },
+    "ArchiveEnding": {
+      "description": "What the archive of the session undone ends, each by its identity and\nthe tool call that started it, never its command line.",
+      "oneOf": [
+        {
+          "description": "A background process.",
+          "type": "object",
+          "properties": {
+            "process_id": {
+              "description": "The process.",
+              "$ref": "#/$defs/ProcessId"
+            },
+            "operation_id": {
+              "description": "The tool call that started it.",
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/OperationId"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "kind": {
+              "type": "string",
+              "const": "PROCESS"
+            }
+          },
+          "required": [
+            "kind",
+            "process_id"
+          ]
+        },
+        {
+          "description": "The session's Python kernel, saved first.",
+          "type": "object",
+          "properties": {
+            "kernel_id": {
+              "description": "The kernel.",
+              "$ref": "#/$defs/KernelId"
+            },
+            "kind": {
+              "type": "string",
+              "const": "KERNEL"
+            }
+          },
+          "required": [
+            "kind",
+            "kernel_id"
+          ]
+        },
+        {
+          "description": "A local server.",
+          "type": "object",
+          "properties": {
+            "integration_id": {
+              "description": "The server, by its integration.",
+              "$ref": "#/$defs/ExtensionId"
+            },
+            "kind": {
+              "type": "string",
+              "const": "SERVER"
+            }
+          },
+          "required": [
+            "kind",
+            "integration_id"
+          ]
+        },
+        {
+          "description": "A remote task, asked to cancel.",
+          "type": "object",
+          "properties": {
+            "remote_task_id": {
+              "description": "The remote task.",
+              "$ref": "#/$defs/RemoteTaskId"
+            },
+            "operation_id": {
+              "description": "The tool call that delegated it.",
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/OperationId"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "kind": {
+              "type": "string",
+              "const": "REMOTE_TASK"
+            }
+          },
+          "required": [
+            "kind",
+            "remote_task_id"
+          ]
+        }
+      ]
+    },
+    "KernelId": {
+      "description": "Opaque durable identifier of the form `kernel_<uuid>`.",
+      "type": "string",
+      "pattern": "^kernel_[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+    },
+    "RemoteTaskId": {
+      "description": "Opaque durable identifier of the form `remote_task_<uuid>`.",
+      "type": "string",
+      "pattern": "^remote_task_[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+    },
+    "WritableProcess": {
+      "description": "Another process still running with the folder writable, which the\narchive does not end.",
+      "type": "object",
+      "properties": {
+        "process_id": {
+          "description": "The process.",
+          "$ref": "#/$defs/ProcessId"
+        },
+        "session_id": {
+          "description": "The session it is of.",
+          "$ref": "#/$defs/SessionId"
+        }
+      },
+      "required": [
+        "process_id",
+        "session_id"
+      ]
+    },
+    "RestoreOutcome": {
+      "description": "What `session.undo` answers a restore made at a plan's digest with.",
+      "type": "object",
+      "properties": {
+        "restore_id": {
+          "description": "The restore.",
+          "$ref": "#/$defs/RestoreId"
+        },
+        "status": {
+          "description": "Where it is.",
+          "$ref": "#/$defs/RestoreState"
+        },
+        "counts": {
+          "description": "How many paths each disposition took.",
+          "type": "object",
+          "additionalProperties": {
+            "type": "integer",
+            "format": "uint64",
+            "minimum": 0
+          }
+        },
+        "continued_in": {
+          "description": "The session the conversation continues in.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SessionId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "restore_id",
+        "status",
+        "counts"
       ]
     },
     "TaskInspectResult": {
@@ -6383,11 +7400,6 @@
         "stopped",
         "discarded"
       ]
-    },
-    "KernelId": {
-      "description": "Opaque durable identifier of the form `kernel_<uuid>`.",
-      "type": "string",
-      "pattern": "^kernel_[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
     },
     "KernelSnapshotId": {
       "description": "Opaque durable identifier of the form `ksnapshot_<uuid>`.",

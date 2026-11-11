@@ -796,6 +796,7 @@ mod tests {
                     session_id: SessionId::generate(),
                     archived_from: from,
                     archived_by: oath_core::principal::LOCAL_USER,
+                    restore_id: None,
                 }),
                 Sensitivity::Normal,
             );

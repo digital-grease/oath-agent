@@ -170,6 +170,17 @@ pub enum PublicEvent {
     /// The person declined that sign-in, and the calls held for it end
     /// unsent.
     IntegrationSignInDeclined,
+    /// A restore point was taken as a span of a turn's work in its folder
+    /// began, or a restore's own did.
+    RestorePointTaken,
+    /// And closed as the span ended, its changes counted.
+    RestorePointClosed,
+    /// A person's restore of a folder and its conversation began.
+    RestoreStarted,
+    /// And completed: the folder put back, the conversation continued.
+    WorkspaceRestored,
+    /// Or was rolled back, the folder and the conversation as they were.
+    RestoreRolledBack,
     /// The host is winding down.
     ///
     /// Not a durable event: clients to be notified and names no event, so this
@@ -261,6 +272,11 @@ impl PublicEvent {
             Self::TaskTainted => "task.tainted",
             Self::IntegrationSignInRequested => "integration.sign_in.requested",
             Self::IntegrationSignInDeclined => "integration.sign_in.declined",
+            Self::RestorePointTaken => "workspace.restore_point.taken",
+            Self::RestorePointClosed => "workspace.restore_point.closed",
+            Self::RestoreStarted => "workspace.restore.started",
+            Self::WorkspaceRestored => "workspace.restored",
+            Self::RestoreRolledBack => "workspace.restore.rolled_back",
             Self::DaemonStopping => "daemon.stopping",
             Self::SessionCaughtUp => "session.caught_up",
             Self::EvalDraftsWaiting => "eval.drafts_waiting",
@@ -328,6 +344,11 @@ impl PublicEvent {
         Self::TaskTainted,
         Self::IntegrationSignInRequested,
         Self::IntegrationSignInDeclined,
+        Self::RestorePointTaken,
+        Self::RestorePointClosed,
+        Self::RestoreStarted,
+        Self::WorkspaceRestored,
+        Self::RestoreRolledBack,
     ];
 }
 
@@ -635,6 +656,11 @@ pub const WITHHELD: &[&str] = &[
     // reasons, the person told by the command or the turn that caused them.
     "integration.tools.accepted",
     "integration.account_changed",
+    // ── Undo of the main agent's edits, ──────────────────────── An expiry
+    // pass's counts and bytes, on the `SYSTEM` stream: it describes the host,
+    // as `artifact.collected` does, and names no session's record. A person
+    // sees how far back undo reaches through `session.restore_points`.
+    "workspace.restore_point.expired",
 ];
 
 /// The wire name for a durable event, or `None` if it has none.
@@ -755,6 +781,17 @@ pub const fn public_name(event: &DomainEvent) -> Option<PublicEvent> {
         // the calls, never a token, an address or a scope's consent text.
         DomainEvent::IntegrationSignInRequested(_) => Some(PublicEvent::IntegrationSignInRequested),
         DomainEvent::IntegrationSignInDeclined(_) => Some(PublicEvent::IntegrationSignInDeclined),
+        // ── A span's restore point, and a person's restore ──────────────────
+        // Exposed, on the session's stream: a client says when a turn's restore
+        // point is partial or holds nothing, how many files a span changed, and
+        // what a restore did. Each body names identities and counts, never a
+        // path's content or a digest, and an artifact only in a completion's
+        // difference.
+        DomainEvent::RestorePointTaken(_) => Some(PublicEvent::RestorePointTaken),
+        DomainEvent::RestorePointClosed(_) => Some(PublicEvent::RestorePointClosed),
+        DomainEvent::RestoreStarted(_) => Some(PublicEvent::RestoreStarted),
+        DomainEvent::WorkspaceRestored(_) => Some(PublicEvent::WorkspaceRestored),
+        DomainEvent::RestoreRolledBack(_) => Some(PublicEvent::RestoreRolledBack),
         // Not a catch-all for convenience: `DomainEvent` is `#[non_exhaustive]`,
         // so a wildcard is mandatory, and withholding is the default.
         _ => None,

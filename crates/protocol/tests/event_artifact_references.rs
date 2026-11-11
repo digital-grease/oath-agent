@@ -39,6 +39,9 @@ const REFERENCING: &[&str] = &[
     "tool.call.requested",
     "working_memory.item.created",
     "workspace.created",
+    // A restore's plan and its difference.
+    "workspace.restore.started",
+    "workspace.restored",
 ];
 
 /// Events whose payload can name an artifact the walk reads elsewhere, with

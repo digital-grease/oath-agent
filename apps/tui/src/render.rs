@@ -923,6 +923,7 @@ mod tests {
             pending_sign_ins: Vec::new(),
             unaccepted_instructions: Vec::new(),
             held_back_tools: Vec::new(),
+            continued_in: None,
             cursor: oath_protocol::cursor::EventCursor::BEGINNING,
         };
         let mut lines = Lines(Vec::new());
@@ -1192,6 +1193,7 @@ mod tests {
             pending_sign_ins: Vec::new(),
             unaccepted_instructions: Vec::new(),
             held_back_tools: Vec::new(),
+            continued_in: None,
             cursor: oath_protocol::cursor::EventCursor::BEGINNING,
         };
         let mut lines = Lines(Vec::new());
@@ -1637,6 +1639,7 @@ mod tests {
             pending_sign_ins: Vec::new(),
             unaccepted_instructions: Vec::new(),
             held_back_tools: Vec::new(),
+            continued_in: None,
             cursor: oath_protocol::cursor::EventCursor::BEGINNING,
         }
     }

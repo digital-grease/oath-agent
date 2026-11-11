@@ -1,0 +1,821 @@
+//! The restore store's rows: undo's records.
+//!
+//! Owns migration 0044's eight tables: `workspace_scans`, a folder's
+//! sequence of scans; `restore_points`, each span of a root agent's work in
+//! its folder; `restore_blobs`, one row per content, scan state or change
+//! list the restore store holds, by digest; `restore_contents`, what a
+//! folder's latest state holds; `restore_point_contents`, what a closed
+//! restore point's change list needs; and `restore_journals` with
+//! `restore_journal_points` and `restore_journal_paths`, a person's restore.
+//!
+//! As built in the milestone's, the bare repositories: each table's rows
+//! written and read whole, each record validated as it is written, and nothing
+//! writing them yet. The restore store's blobs and their batches under the
+//! writer, a scan's state read from the sequence, `holders`, expiry and a
+//! session's deletion of its restore records are 's; taking and closing restore
+//! points the fifth's; a restore the eighth's.
+
+use rusqlite::{Connection, OptionalExtension, Transaction, params};
+
+use oath_core::Timestamp;
+use oath_core::artifact::{Compression, ContentDigest};
+use oath_core::ids::{
+    ArtifactId, CheckpointId, PrincipalId, RestoreId, RestorePointId, SessionId, TurnId,
+    WorkspaceId, WorkspaceScanId,
+};
+use oath_core::restore::{
+    FolderOutcome, RestoreCoverage, RestoreJournal, RestoreJournalStatus, RestorePoint,
+    RestorePointClosedBy, RestorePointReason, RestorePointStatus, RestoreTarget, WorkspaceScan,
+    WorkspaceScanStatus,
+};
+
+use super::{
+    classify_insert_error, column, enum_from_sql, enum_to_sql, id_from_sql, json_from_sql,
+    json_to_sql, opt_id_from_sql, opt_text, opt_timestamp_from_sql, timestamp_from_sql,
+    u64_from_sql, u64_to_sql,
+};
+use crate::error::{StoreError, StoreResult};
+
+/// One blob the restore store holds, by its row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RestoreBlob {
+    /// Its content's digest, by which it is stored and found.
+    pub digest: ContentDigest,
+    /// Its content's size in bytes.
+    pub size: u64,
+    /// Its size as stored, compressed or not.
+    pub stored_size: u64,
+    /// How it is stored.
+    pub compression: Compression,
+    /// When its row was committed.
+    pub stored_at: Timestamp,
+}
+
+/// What a folder's latest state holds of one content: a derived count on the
+/// restore store's own rows, never on an artifact.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RestoreContent {
+    /// The folder, by its root workspace.
+    pub workspace_id: WorkspaceId,
+    /// The content.
+    pub digest: ContentDigest,
+    /// How many paths of the folder's latest state hold it.
+    pub holders: u64,
+    /// The scan at which its holders last fell to none.
+    pub released_seq: Option<u64>,
+}
+
+const SCANS: &str = "workspace_scans";
+const POINTS: &str = "restore_points";
+const BLOBS: &str = "restore_blobs";
+const CONTENTS: &str = "restore_contents";
+const JOURNALS: &str = "restore_journals";
+
+const SCAN_COLUMNS: &str = "id, workspace_id, seq, whole, state_digest, status, coverage, \
+                            not_kept, entries, stored_bytes, taken_at";
+
+const POINT_COLUMNS: &str = "id, workspace_id, session_id, turn_id, restore_id, reason, status, \
+                             coverage, opened_scan_id, closed_scan_id, closed_by, checkpoint_id, \
+                             changes, changes_digest, left_out, overlapped_session_ids, \
+                             taken_at, closed_at";
+
+const JOURNAL_COLUMNS: &str = "id, session_id, workspace_id, requested_by, target, \
+                               target_turn_id, target_restore_id, plan_digest, \
+                               plan_artifact_id, own_point_id, folder_outcome, checkpoint_id, \
+                               fork_session_id, unarchive_session_id, status, started_at, \
+                               ended_at";
+
+/// Record a blob's row, its file already renamed into place and synced.
+///
+/// # Errors
+///
+/// Returns [`StoreError::AlreadyExists`] for a digest stored already.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "the restore store writes it from a later version"
+    )
+)]
+pub(crate) fn insert_blob(tx: &Transaction<'_>, blob: &RestoreBlob) -> StoreResult<()> {
+    tx.execute(
+        "INSERT INTO restore_blobs (digest, size, stored_size, compression, stored_at)
+         VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![
+            blob.digest.to_string(),
+            u64_to_sql(BLOBS, "size", blob.size)?,
+            u64_to_sql(BLOBS, "stored_size", blob.stored_size)?,
+            enum_to_sql(&blob.compression)?,
+            blob.stored_at.to_rfc3339(),
+        ],
+    )
+    .map(|_| ())
+    .map_err(|e| classify_insert_error("restore blob", blob.digest.to_string(), e))
+}
+
+/// One blob's row by its digest.
+///
+/// # Errors
+///
+/// Returns [`StoreError::CorruptRow`] if a stored value cannot be decoded.
+pub fn blob(connection: &Connection, digest: &ContentDigest) -> StoreResult<Option<RestoreBlob>> {
+    connection
+        .query_row(
+            "SELECT digest, size, stored_size, compression, stored_at
+             FROM restore_blobs WHERE digest = ?1",
+            [digest.to_string()],
+            |row| {
+                Ok((|| -> StoreResult<RestoreBlob> {
+                    Ok(RestoreBlob {
+                        digest: digest_from_sql(BLOBS, "digest", &column::<String>(row, 0)?)?,
+                        size: u64_from_sql(BLOBS, "size", column(row, 1)?)?,
+                        stored_size: u64_from_sql(BLOBS, "stored_size", column(row, 2)?)?,
+                        compression: enum_from_sql(
+                            BLOBS,
+                            "compression",
+                            &column::<String>(row, 3)?,
+                        )?,
+                        stored_at: timestamp_from_sql(
+                            BLOBS,
+                            "stored_at",
+                            &column::<String>(row, 4)?,
+                        )?,
+                    })
+                })())
+            },
+        )
+        .optional()?
+        .transpose()
+}
+
+/// Record what a folder's latest state holds of one content.
+///
+/// # Errors
+///
+/// Returns [`StoreError::AlreadyExists`] for a folder and digest recorded
+/// already, and [`StoreError::MissingReference`] for a blob or a folder not
+/// stored.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "the restore store writes it from a later version"
+    )
+)]
+pub(crate) fn insert_content(tx: &Transaction<'_>, content: &RestoreContent) -> StoreResult<()> {
+    tx.execute(
+        "INSERT INTO restore_contents (workspace_id, digest, holders, released_seq)
+         VALUES (?1, ?2, ?3, ?4)",
+        params![
+            content.workspace_id.to_string(),
+            content.digest.to_string(),
+            u64_to_sql(CONTENTS, "holders", content.holders)?,
+            content
+                .released_seq
+                .map(|seq| u64_to_sql(CONTENTS, "released_seq", seq))
+                .transpose()?,
+        ],
+    )
+    .map(|_| ())
+    .map_err(|e| {
+        classify_insert_error(
+            "restore content",
+            format!("{} {}", content.workspace_id, content.digest),
+            e,
+        )
+    })
+}
+
+/// What a folder's latest state holds of one content.
+///
+/// # Errors
+///
+/// As [`blob`].
+pub fn content(
+    connection: &Connection,
+    workspace_id: WorkspaceId,
+    digest: &ContentDigest,
+) -> StoreResult<Option<RestoreContent>> {
+    connection
+        .query_row(
+            "SELECT holders, released_seq FROM restore_contents
+             WHERE workspace_id = ?1 AND digest = ?2",
+            [workspace_id.to_string(), digest.to_string()],
+            |row| {
+                Ok((|| -> StoreResult<RestoreContent> {
+                    Ok(RestoreContent {
+                        workspace_id,
+                        digest: digest.clone(),
+                        holders: u64_from_sql(CONTENTS, "holders", column(row, 0)?)?,
+                        released_seq: row
+                            .get::<_, Option<i64>>(1)?
+                            .map(|seq| u64_from_sql(CONTENTS, "released_seq", seq))
+                            .transpose()?,
+                    })
+                })())
+            },
+        )
+        .optional()?
+        .transpose()
+}
+
+/// Record a scan, validated first. Commits with the restore point it takes
+/// or closes.
+///
+/// # Errors
+///
+/// Returns [`StoreError::Domain`] for a scan that does not hold together,
+/// [`StoreError::AlreadyExists`] for one stored or a place in the folder's
+/// sequence taken, and [`StoreError::MissingReference`] for a folder or a
+/// state not stored.
+pub(crate) fn insert_scan(tx: &Transaction<'_>, scan: &WorkspaceScan) -> StoreResult<()> {
+    scan.validate()?;
+    tx.execute(
+        &format!(
+            "INSERT INTO workspace_scans ({SCAN_COLUMNS})
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)"
+        ),
+        params![
+            scan.id.to_string(),
+            scan.workspace_id.to_string(),
+            u64_to_sql(SCANS, "seq", scan.seq)?,
+            scan.whole,
+            scan.state_digest.as_ref().map(ToString::to_string),
+            enum_to_sql(&scan.status)?,
+            enum_to_sql(&scan.coverage)?,
+            json_to_sql(SCANS, "not_kept", &scan.not_kept)?,
+            u64_to_sql(SCANS, "entries", scan.entries)?,
+            u64_to_sql(SCANS, "stored_bytes", scan.stored_bytes)?,
+            scan.taken_at.to_rfc3339(),
+        ],
+    )
+    .map(|_| ())
+    .map_err(|e| classify_insert_error("workspace scan", scan.id.to_string(), e))
+}
+
+/// One scan by identity.
+///
+/// # Errors
+///
+/// As [`blob`].
+pub fn scan(
+    connection: &Connection,
+    scan_id: WorkspaceScanId,
+) -> StoreResult<Option<WorkspaceScan>> {
+    connection
+        .query_row(
+            &format!("SELECT {SCAN_COLUMNS} FROM workspace_scans WHERE id = ?1"),
+            [scan_id.to_string()],
+            |row| Ok(scan_from_row(row)),
+        )
+        .optional()?
+        .transpose()
+}
+
+fn scan_from_row(row: &rusqlite::Row<'_>) -> StoreResult<WorkspaceScan> {
+    Ok(WorkspaceScan {
+        id: id_from_sql(SCANS, "id", &column::<String>(row, 0)?)?,
+        workspace_id: id_from_sql(SCANS, "workspace_id", &column::<String>(row, 1)?)?,
+        seq: u64_from_sql(SCANS, "seq", column(row, 2)?)?,
+        whole: column(row, 3)?,
+        state_digest: opt_digest_from_sql(SCANS, "state_digest", opt_text(row, 4)?)?,
+        status: enum_from_sql::<WorkspaceScanStatus>(SCANS, "status", &column::<String>(row, 5)?)?,
+        coverage: enum_from_sql::<RestoreCoverage>(SCANS, "coverage", &column::<String>(row, 6)?)?,
+        not_kept: json_from_sql(SCANS, "not_kept", &column::<String>(row, 7)?)?,
+        entries: u64_from_sql(SCANS, "entries", column(row, 8)?)?,
+        stored_bytes: u64_from_sql(SCANS, "stored_bytes", column(row, 9)?)?,
+        taken_at: timestamp_from_sql(SCANS, "taken_at", &column::<String>(row, 10)?)?,
+    })
+}
+
+/// Record a restore point, validated first. Commits with
+/// `workspace.restore_point.taken`, from the milestone's.
+///
+/// # Errors
+///
+/// Returns [`StoreError::Domain`] for a restore point that does not hold
+/// together, [`StoreError::AlreadyExists`] for one stored, and
+/// [`StoreError::MissingReference`] for a folder, session, turn, restore,
+/// scan, checkpoint or change list not stored.
+pub(crate) fn insert_point(tx: &Transaction<'_>, point: &RestorePoint) -> StoreResult<()> {
+    point.validate()?;
+    tx.execute(
+        &format!(
+            "INSERT INTO restore_points ({POINT_COLUMNS})
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16,
+                     ?17, ?18)"
+        ),
+        params![
+            point.id.to_string(),
+            point.workspace_id.to_string(),
+            point.session_id.to_string(),
+            point.turn_id.map(|id| id.to_string()),
+            point.restore_id.map(|id| id.to_string()),
+            enum_to_sql(&point.reason)?,
+            enum_to_sql(&point.status)?,
+            enum_to_sql(&point.coverage)?,
+            point.opened_scan_id.to_string(),
+            point.closed_scan_id.map(|id| id.to_string()),
+            point.closed_by.as_ref().map(enum_to_sql).transpose()?,
+            point.checkpoint_id.map(|id| id.to_string()),
+            point
+                .changes
+                .as_ref()
+                .map(|changes| json_to_sql(POINTS, "changes", changes))
+                .transpose()?,
+            point.changes_digest.as_ref().map(ToString::to_string),
+            json_to_sql(POINTS, "left_out", &point.left_out)?,
+            json_to_sql(
+                POINTS,
+                "overlapped_session_ids",
+                &point.overlapped_session_ids
+            )?,
+            point.taken_at.to_rfc3339(),
+            point.closed_at.map(|at| at.to_rfc3339()),
+        ],
+    )
+    .map(|_| ())
+    .map_err(|e| classify_insert_error("restore point", point.id.to_string(), e))
+}
+
+/// One restore point by identity.
+///
+/// # Errors
+///
+/// As [`blob`].
+pub fn point(
+    connection: &Connection,
+    point_id: RestorePointId,
+) -> StoreResult<Option<RestorePoint>> {
+    connection
+        .query_row(
+            &format!("SELECT {POINT_COLUMNS} FROM restore_points WHERE id = ?1"),
+            [point_id.to_string()],
+            |row| Ok(point_from_row(row)),
+        )
+        .optional()?
+        .transpose()
+}
+
+/// A session's restore points, oldest first.
+///
+/// # Errors
+///
+/// As [`blob`].
+pub fn points_for_session(
+    connection: &Connection,
+    session_id: SessionId,
+) -> StoreResult<Vec<RestorePoint>> {
+    let mut statement = connection.prepare(&format!(
+        "SELECT {POINT_COLUMNS} FROM restore_points WHERE session_id = ?1 ORDER BY taken_at, id"
+    ))?;
+    let mut rows = statement.query([session_id.to_string()])?;
+    let mut out = Vec::new();
+    while let Some(row) = rows.next()? {
+        out.push(point_from_row(row)?);
+    }
+    Ok(out)
+}
+
+fn point_from_row(row: &rusqlite::Row<'_>) -> StoreResult<RestorePoint> {
+    Ok(RestorePoint {
+        id: id_from_sql(POINTS, "id", &column::<String>(row, 0)?)?,
+        workspace_id: id_from_sql(POINTS, "workspace_id", &column::<String>(row, 1)?)?,
+        session_id: id_from_sql(POINTS, "session_id", &column::<String>(row, 2)?)?,
+        turn_id: opt_id_from_sql::<TurnId>(POINTS, "turn_id", opt_text(row, 3)?)?,
+        restore_id: opt_id_from_sql::<RestoreId>(POINTS, "restore_id", opt_text(row, 4)?)?,
+        reason: enum_from_sql::<RestorePointReason>(POINTS, "reason", &column::<String>(row, 5)?)?,
+        status: enum_from_sql::<RestorePointStatus>(POINTS, "status", &column::<String>(row, 6)?)?,
+        coverage: enum_from_sql::<RestoreCoverage>(POINTS, "coverage", &column::<String>(row, 7)?)?,
+        opened_scan_id: id_from_sql(POINTS, "opened_scan_id", &column::<String>(row, 8)?)?,
+        closed_scan_id: opt_id_from_sql::<WorkspaceScanId>(
+            POINTS,
+            "closed_scan_id",
+            opt_text(row, 9)?,
+        )?,
+        closed_by: opt_text(row, 10)?
+            .map(|raw| enum_from_sql::<RestorePointClosedBy>(POINTS, "closed_by", &raw))
+            .transpose()?,
+        checkpoint_id: opt_id_from_sql::<CheckpointId>(
+            POINTS,
+            "checkpoint_id",
+            opt_text(row, 11)?,
+        )?,
+        changes: opt_text(row, 12)?
+            .map(|raw| json_from_sql(POINTS, "changes", &raw))
+            .transpose()?,
+        changes_digest: opt_digest_from_sql(POINTS, "changes_digest", opt_text(row, 13)?)?,
+        left_out: json_from_sql(POINTS, "left_out", &column::<String>(row, 14)?)?,
+        overlapped_session_ids: json_from_sql(
+            POINTS,
+            "overlapped_session_ids",
+            &column::<String>(row, 15)?,
+        )?,
+        taken_at: timestamp_from_sql(POINTS, "taken_at", &column::<String>(row, 16)?)?,
+        closed_at: opt_timestamp_from_sql(POINTS, "closed_at", opt_text(row, 17)?)?,
+    })
+}
+
+/// Record the contents a closed restore point's change list needs.
+///
+/// # Errors
+///
+/// Returns [`StoreError::MissingReference`] for a restore point or a blob
+/// not stored.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "the restore store writes it from a later version"
+    )
+)]
+pub(crate) fn insert_point_contents(
+    tx: &Transaction<'_>,
+    point_id: RestorePointId,
+    digests: &[ContentDigest],
+) -> StoreResult<()> {
+    let mut statement = tx.prepare(
+        "INSERT OR IGNORE INTO restore_point_contents (restore_point_id, digest) VALUES (?1, ?2)",
+    )?;
+    for digest in digests {
+        statement
+            .execute(params![point_id.to_string(), digest.to_string()])
+            .map_err(|e| classify_insert_error("restore point content", point_id.to_string(), e))?;
+    }
+    Ok(())
+}
+
+/// The contents a restore point's change list needs, by digest.
+///
+/// # Errors
+///
+/// As [`blob`].
+pub fn point_contents(
+    connection: &Connection,
+    point_id: RestorePointId,
+) -> StoreResult<Vec<ContentDigest>> {
+    let mut statement = connection.prepare(
+        "SELECT digest FROM restore_point_contents WHERE restore_point_id = ?1 ORDER BY digest",
+    )?;
+    let mut rows = statement.query([point_id.to_string()])?;
+    let mut out = Vec::new();
+    while let Some(row) = rows.next()? {
+        out.push(digest_from_sql(
+            "restore_point_contents",
+            "digest",
+            &column::<String>(row, 0)?,
+        )?);
+    }
+    Ok(out)
+}
+
+/// Record a restore's journal, validated first, with the restore points it
+/// undoes and the paths it may write, each once. Commits with
+/// `workspace.restore.started`, from the milestone's.
+///
+/// # Errors
+///
+/// Returns [`StoreError::Domain`] for a journal that does not hold
+/// together, [`StoreError::AlreadyExists`] for one stored, for a path named
+/// twice or for a folder with a restore open already, and
+/// [`StoreError::MissingReference`] for a session, folder, person, turn,
+/// restore, plan, checkpoint or restore point not stored.
+pub(crate) fn insert_journal(
+    tx: &Transaction<'_>,
+    journal: &RestoreJournal,
+    paths: &[String],
+) -> StoreResult<()> {
+    journal.validate()?;
+    for path in paths {
+        oath_core::workspace::check_workspace_path(path)?;
+    }
+    let id = journal.id.to_string();
+    let (target, target_turn, target_restore) = match journal.target {
+        RestoreTarget::Turn { turn_id } => ("TURN", Some(turn_id.to_string()), None),
+        RestoreTarget::Before { turn_id } => ("BEFORE", Some(turn_id.to_string()), None),
+        RestoreTarget::Restore { restore_id } => ("RESTORE", None, Some(restore_id.to_string())),
+    };
+    tx.execute(
+        &format!(
+            "INSERT INTO restore_journals ({JOURNAL_COLUMNS})
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16,
+                     ?17)"
+        ),
+        params![
+            id,
+            journal.session_id.to_string(),
+            journal.workspace_id.to_string(),
+            journal.requested_by.to_string(),
+            target,
+            target_turn,
+            target_restore,
+            journal.plan_digest.to_string(),
+            journal.plan_artifact_id.to_string(),
+            journal.own_point_id.map(|p| p.to_string()),
+            journal
+                .folder_outcome
+                .as_ref()
+                .map(enum_to_sql)
+                .transpose()?,
+            journal.checkpoint_id.map(|c| c.to_string()),
+            journal.fork_session_id.map(|s| s.to_string()),
+            journal.unarchive_session_id.map(|s| s.to_string()),
+            enum_to_sql(&journal.status)?,
+            journal.started_at.to_rfc3339(),
+            journal.ended_at.map(|at| at.to_rfc3339()),
+        ],
+    )
+    .map_err(|e| classify_insert_error("restore journal", id.clone(), e))?;
+    let mut statement = tx.prepare(
+        "INSERT INTO restore_journal_points (journal_id, ordinal, restore_point_id)
+         VALUES (?1, ?2, ?3)",
+    )?;
+    for (ordinal, point) in journal.point_ids.iter().enumerate() {
+        statement
+            .execute(params![id, ordinal_to_sql(ordinal)?, point.to_string()])
+            .map_err(|e| classify_insert_error("restore journal point", id.clone(), e))?;
+    }
+    let mut statement = tx.prepare(
+        "INSERT INTO restore_journal_paths (journal_id, ordinal, path) VALUES (?1, ?2, ?3)",
+    )?;
+    for (ordinal, path) in paths.iter().enumerate() {
+        statement
+            .execute(params![id, ordinal_to_sql(ordinal)?, path])
+            .map_err(|e| classify_insert_error("restore journal path", id.clone(), e))?;
+    }
+    Ok(())
+}
+
+/// One restore's journal by identity, with the restore points it undoes in
+/// their order.
+///
+/// # Errors
+///
+/// As [`blob`].
+pub fn journal(
+    connection: &Connection,
+    restore_id: RestoreId,
+) -> StoreResult<Option<RestoreJournal>> {
+    let Some(mut journal) = connection
+        .query_row(
+            &format!("SELECT {JOURNAL_COLUMNS} FROM restore_journals WHERE id = ?1"),
+            [restore_id.to_string()],
+            |row| Ok(journal_from_row(row)),
+        )
+        .optional()?
+        .transpose()?
+    else {
+        return Ok(None);
+    };
+    let mut statement = connection.prepare(
+        "SELECT restore_point_id FROM restore_journal_points WHERE journal_id = ?1
+         ORDER BY ordinal",
+    )?;
+    let mut rows = statement.query([restore_id.to_string()])?;
+    while let Some(row) = rows.next()? {
+        journal.point_ids.push(id_from_sql(
+            "restore_journal_points",
+            "restore_point_id",
+            &column::<String>(row, 0)?,
+        )?);
+    }
+    Ok(Some(journal))
+}
+
+/// The paths a restore may write, in the order its temporaries count them.
+///
+/// # Errors
+///
+/// As [`blob`].
+pub fn journal_paths(connection: &Connection, restore_id: RestoreId) -> StoreResult<Vec<String>> {
+    let mut statement = connection
+        .prepare("SELECT path FROM restore_journal_paths WHERE journal_id = ?1 ORDER BY ordinal")?;
+    let mut rows = statement.query([restore_id.to_string()])?;
+    let mut out = Vec::new();
+    while let Some(row) = rows.next()? {
+        out.push(column(row, 0)?);
+    }
+    Ok(out)
+}
+
+fn journal_from_row(row: &rusqlite::Row<'_>) -> StoreResult<RestoreJournal> {
+    let target = column::<String>(row, 4)?;
+    let turn = opt_id_from_sql::<TurnId>(JOURNALS, "target_turn_id", opt_text(row, 5)?)?;
+    let restore = opt_id_from_sql::<RestoreId>(JOURNALS, "target_restore_id", opt_text(row, 6)?)?;
+    let target = match (target.as_str(), turn, restore) {
+        ("TURN", Some(turn_id), None) => RestoreTarget::Turn { turn_id },
+        ("BEFORE", Some(turn_id), None) => RestoreTarget::Before { turn_id },
+        ("RESTORE", None, Some(restore_id)) => RestoreTarget::Restore { restore_id },
+        (other, ..) => {
+            return Err(StoreError::corrupt(
+                JOURNALS,
+                "target",
+                format!("{other:?} does not name what it undoes"),
+            ));
+        }
+    };
+    Ok(RestoreJournal {
+        id: id_from_sql(JOURNALS, "id", &column::<String>(row, 0)?)?,
+        session_id: id_from_sql::<SessionId>(JOURNALS, "session_id", &column::<String>(row, 1)?)?,
+        workspace_id: id_from_sql::<WorkspaceId>(
+            JOURNALS,
+            "workspace_id",
+            &column::<String>(row, 2)?,
+        )?,
+        requested_by: id_from_sql::<PrincipalId>(
+            JOURNALS,
+            "requested_by",
+            &column::<String>(row, 3)?,
+        )?,
+        target,
+        plan_digest: digest_from_sql(JOURNALS, "plan_digest", &column::<String>(row, 7)?)?,
+        plan_artifact_id: id_from_sql::<ArtifactId>(
+            JOURNALS,
+            "plan_artifact_id",
+            &column::<String>(row, 8)?,
+        )?,
+        point_ids: Vec::new(),
+        own_point_id: opt_id_from_sql(JOURNALS, "own_point_id", opt_text(row, 9)?)?,
+        folder_outcome: opt_text(row, 10)?
+            .map(|raw| enum_from_sql::<FolderOutcome>(JOURNALS, "folder_outcome", &raw))
+            .transpose()?,
+        checkpoint_id: opt_id_from_sql(JOURNALS, "checkpoint_id", opt_text(row, 11)?)?,
+        fork_session_id: opt_id_from_sql(JOURNALS, "fork_session_id", opt_text(row, 12)?)?,
+        unarchive_session_id: opt_id_from_sql(
+            JOURNALS,
+            "unarchive_session_id",
+            opt_text(row, 13)?,
+        )?,
+        status: enum_from_sql::<RestoreJournalStatus>(
+            JOURNALS,
+            "status",
+            &column::<String>(row, 14)?,
+        )?,
+        started_at: timestamp_from_sql(JOURNALS, "started_at", &column::<String>(row, 15)?)?,
+        ended_at: opt_timestamp_from_sql(JOURNALS, "ended_at", opt_text(row, 16)?)?,
+    })
+}
+
+fn ordinal_to_sql(ordinal: usize) -> StoreResult<i64> {
+    i64::try_from(ordinal)
+        .map_err(|_| StoreError::corrupt(JOURNALS, "ordinal", format!("{ordinal} is too large")))
+}
+
+fn digest_from_sql(
+    table: &'static str,
+    column: &'static str,
+    raw: &str,
+) -> StoreResult<ContentDigest> {
+    raw.parse()
+        .map_err(|e| StoreError::corrupt(table, column, format!("{raw:?}: {e}")))
+}
+
+fn opt_digest_from_sql(
+    table: &'static str,
+    column: &'static str,
+    raw: Option<String>,
+) -> StoreResult<Option<ContentDigest>> {
+    raw.map(|r| digest_from_sql(table, column, &r)).transpose()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use oath_core::artifact::DigestAlgorithm;
+
+    fn store() -> Connection {
+        let connection = Connection::open_in_memory().unwrap();
+        connection
+            .pragma_update(None, "foreign_keys", "ON")
+            .unwrap();
+        crate::migration::apply_all(&connection).unwrap();
+        connection
+            .execute(
+                "INSERT INTO workspaces (id, backend, host_path, mode, status, created_at)
+                 VALUES (?1, 'HOST_DIRECTORY', '/home/user/project', 'LIVE_RW', 'READY',
+                         '2026-11-04T00:00:00Z')",
+                [folder().to_string()],
+            )
+            .unwrap();
+        connection
+    }
+
+    fn folder() -> WorkspaceId {
+        "workspace_01920000-0000-7000-8000-000000000001"
+            .parse()
+            .unwrap()
+    }
+
+    fn digest(byte: u8) -> ContentDigest {
+        ContentDigest::new(DigestAlgorithm::Blake3, vec![byte; 32]).unwrap()
+    }
+
+    fn a_blob(byte: u8) -> RestoreBlob {
+        RestoreBlob {
+            digest: digest(byte),
+            size: 100,
+            stored_size: 40,
+            compression: Compression::Zstd,
+            stored_at: Timestamp::parse_rfc3339("2026-11-04T00:00:00Z").unwrap(),
+        }
+    }
+
+    // A blob's row is one per digest, read back as written, and what a folder
+    // holds of a content names a blob that is stored, once per folder and
+    // digest.
+    #[test]
+    fn a_restore_blob_and_what_a_folder_holds_of_it_read_back_once_per_digest() {
+        let mut connection = store();
+        let tx = connection.transaction().unwrap();
+        insert_blob(&tx, &a_blob(1)).unwrap();
+        assert!(matches!(
+            insert_blob(&tx, &a_blob(1)),
+            Err(StoreError::AlreadyExists { .. })
+        ));
+        let held = RestoreContent {
+            workspace_id: folder(),
+            digest: digest(1),
+            holders: 2,
+            released_seq: None,
+        };
+        insert_content(&tx, &held).unwrap();
+        assert!(matches!(
+            insert_content(&tx, &held),
+            Err(StoreError::AlreadyExists { .. })
+        ));
+        let released = RestoreContent {
+            digest: digest(2),
+            holders: 0,
+            released_seq: Some(7),
+            ..held.clone()
+        };
+        assert!(
+            insert_content(&tx, &released).is_err(),
+            "no content names a blob that is not stored"
+        );
+        insert_blob(&tx, &a_blob(2)).unwrap();
+        insert_content(&tx, &released).unwrap();
+        tx.commit().unwrap();
+        assert_eq!(blob(&connection, &digest(1)).unwrap(), Some(a_blob(1)));
+        assert_eq!(blob(&connection, &digest(3)).unwrap(), None);
+        assert_eq!(
+            content(&connection, folder(), &digest(1)).unwrap(),
+            Some(held)
+        );
+        assert_eq!(
+            content(&connection, folder(), &digest(2)).unwrap(),
+            Some(released)
+        );
+        // A compression outside the artifact store's own is never stored.
+        assert!(
+            connection
+                .execute(
+                    "UPDATE restore_blobs SET compression = 'gzip' WHERE digest = ?1",
+                    [digest(1).to_string()],
+                )
+                .is_err()
+        );
+    }
+
+    // What a closed restore point's change list needs is recorded once per
+    // content, each a blob that is stored.
+    #[test]
+    fn a_restore_points_contents_are_stored_blobs_each_named_once() {
+        let mut connection = store();
+        let point: RestorePointId = "restore_point_01920000-0000-7000-8000-000000000002"
+            .parse()
+            .unwrap();
+        // The restore point itself, planted with references unchecked: its
+        // own record's rules are the integration tests'.
+        connection
+            .pragma_update(None, "foreign_keys", "OFF")
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO restore_points (id, workspace_id, session_id, turn_id, reason,
+                     status, coverage, opened_scan_id, closed_scan_id, closed_by, changes,
+                     taken_at, closed_at)
+                 VALUES (?1, ?2, 'session_x', 'turn_x', 'TURN_RESUMED', 'CLOSED', 'WHOLE',
+                         'scan_a', 'scan_b', 'ENDED', '{}', '2026-11-04T00:00:00Z',
+                         '2026-11-04T00:00:01Z')",
+                [point.to_string(), folder().to_string()],
+            )
+            .unwrap();
+        connection
+            .pragma_update(None, "foreign_keys", "ON")
+            .unwrap();
+        let tx = connection.transaction().unwrap();
+        insert_blob(&tx, &a_blob(1)).unwrap();
+        insert_blob(&tx, &a_blob(2)).unwrap();
+        assert!(
+            insert_point_contents(&tx, point, &[digest(9)]).is_err(),
+            "a content that is not stored"
+        );
+        insert_point_contents(&tx, point, &[digest(2), digest(1), digest(2)]).unwrap();
+        tx.commit().unwrap();
+        assert_eq!(
+            point_contents(&connection, point).unwrap(),
+            vec![digest(1), digest(2)]
+        );
+    }
+}

@@ -316,6 +316,15 @@ pub const MIGRATIONS: &[Migration] = &[
         sql: include_str!("migrations/0043_project_programs.sql"),
         rebuilds_tables: false,
     },
+    // Undo's records: a folder's scans, its restore points, the restore store's
+    // blobs and what holds them, and a person's restore with its points and
+    // paths, every table new and nothing writing them yet.
+    Migration {
+        version: 44,
+        name: "restore_points",
+        sql: include_str!("migrations/0044_restore_points.sql"),
+        rebuilds_tables: false,
+    },
 ];
 
 /// Every migration of the evaluation store, `eval.db`, in ascending version
@@ -2449,5 +2458,198 @@ mod tests {
                 [],
             )
             .unwrap();
+    }
+
+    /// Every table of `connection` but SQLite's own, with its columns in
+    /// order and every row, each value as SQLite holds it.
+    fn every_row(connection: &Connection) -> Vec<(String, Vec<String>, Vec<Vec<String>>)> {
+        let mut tables: Vec<String> = connection
+            .prepare(
+                "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'
+                 ORDER BY name",
+            )
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        // The full-text index's shadow tables are its own, rebuilt from
+        // `memories`, and are planted through nothing.
+        tables.retain(|t| t != "schema_migrations" && !t.starts_with("memory_fts"));
+        tables
+            .into_iter()
+            .map(|table| {
+                let mut statement = connection
+                    .prepare(&format!("SELECT * FROM \"{table}\" ORDER BY rowid"))
+                    .or_else(|_| connection.prepare(&format!("SELECT * FROM \"{table}\"")))
+                    .unwrap();
+                let columns: Vec<String> = statement
+                    .column_names()
+                    .iter()
+                    .map(|c| (*c).to_owned())
+                    .collect();
+                let count = columns.len();
+                let rows = statement
+                    .query_map([], |row| {
+                        (0..count)
+                            .map(|i| {
+                                row.get::<_, rusqlite::types::Value>(i)
+                                    .map(|value| format!("{value:?}"))
+                            })
+                            .collect::<Result<Vec<_>, _>>()
+                    })
+                    .unwrap()
+                    .collect::<Result<_, _>>()
+                    .unwrap();
+                (table, columns, rows)
+            })
+            .collect()
+    }
+
+    /// A row in every table, every column holding a value of its type, with
+    /// foreign keys and checks off: a store with something everywhere, which a
+    /// migration must keep column for column.
+    fn plant_everywhere(connection: &Connection) {
+        connection
+            .pragma_update(None, "foreign_keys", "OFF")
+            .unwrap();
+        connection
+            .pragma_update(None, "ignore_check_constraints", "ON")
+            .unwrap();
+        let tables: Vec<String> = connection
+            .prepare(
+                "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'
+                   AND name NOT LIKE 'memory_fts%' AND name <> 'schema_migrations'",
+            )
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        for table in tables {
+            let columns: Vec<(String, String)> = connection
+                .prepare(&format!(
+                    "SELECT name, type FROM pragma_table_info('{table}')"
+                ))
+                .unwrap()
+                .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+                .unwrap()
+                .map(Result::unwrap)
+                .collect();
+            let names: Vec<String> = columns.iter().map(|(n, _)| format!("\"{n}\"")).collect();
+            let values: Vec<rusqlite::types::Value> = columns
+                .iter()
+                .map(|(name, kind)| match kind.as_str() {
+                    "INTEGER" => rusqlite::types::Value::Integer(1),
+                    "REAL" => rusqlite::types::Value::Real(1.5),
+                    "BLOB" => rusqlite::types::Value::Blob(vec![0, 1]),
+                    _ => rusqlite::types::Value::Text(format!("{table}.{name}")),
+                })
+                .collect();
+            let marks: Vec<String> = (1..=values.len()).map(|i| format!("?{i}")).collect();
+            connection
+                .execute(
+                    &format!(
+                        "INSERT INTO \"{table}\" ({}) VALUES ({})",
+                        names.join(", "),
+                        marks.join(", ")
+                    ),
+                    rusqlite::params_from_iter(values),
+                )
+                .unwrap_or_else(|e| panic!("{table}: {e}"));
+        }
+        connection
+            .pragma_update(None, "ignore_check_constraints", "OFF")
+            .unwrap();
+    }
+
+    // Migration 0044 adds its eight tables and keeps every other table's every
+    // column and row as it was; no table is rebuilt and no row rewritten.
+    #[test]
+    fn migration_0044_adds_the_restore_tables_and_keeps_every_other_column() {
+        let connection = connection();
+        connection
+            .execute_batch(
+                "CREATE TABLE schema_migrations (
+                     version    INTEGER PRIMARY KEY,
+                     name       TEXT    NOT NULL,
+                     checksum   TEXT    NOT NULL,
+                     applied_at TEXT    NOT NULL
+                 ) STRICT;",
+            )
+            .unwrap();
+        let apply = |below: i64, from: i64| {
+            for migration in MIGRATIONS
+                .iter()
+                .filter(|m| m.version >= from && m.version < below)
+            {
+                if migration.rebuilds_tables {
+                    connection
+                        .pragma_update(None, "foreign_keys", "OFF")
+                        .unwrap();
+                }
+                apply_one(&connection, migration, &checksum(migration.sql)).unwrap();
+                if migration.rebuilds_tables {
+                    connection
+                        .pragma_update(None, "foreign_keys", "ON")
+                        .unwrap();
+                }
+            }
+        };
+        apply(44, 0);
+        plant_everywhere(&connection);
+        let before = every_row(&connection);
+        let migration = MIGRATIONS.iter().find(|m| m.version == 44).unwrap();
+        assert!(!migration.rebuilds_tables, "no table is rebuilt");
+        apply(45, 44);
+        let after = every_row(&connection);
+        let added: Vec<&str> = after
+            .iter()
+            .filter(|(table, _, _)| !before.iter().any(|(t, _, _)| t == table))
+            .map(|(table, _, _)| table.as_str())
+            .collect();
+        assert_eq!(
+            added,
+            [
+                "restore_blobs",
+                "restore_contents",
+                "restore_journal_paths",
+                "restore_journal_points",
+                "restore_journals",
+                "restore_point_contents",
+                "restore_points",
+                "workspace_scans",
+            ]
+        );
+        for (table, columns, rows) in &after {
+            match before.iter().find(|(t, _, _)| t == table) {
+                Some((_, columns_before, rows_before)) => {
+                    assert_eq!(columns, columns_before, "{table} kept every column");
+                    assert_eq!(rows, rows_before, "{table} kept every row");
+                    assert!(!rows.is_empty(), "{table} was planted");
+                }
+                None => assert!(rows.is_empty(), "{table} is new and empty"),
+            }
+        }
+        // The plan is declared a reference to `artifacts`, which the one
+        // reference walk reads, and the restore records' sessions to
+        // `sessions`, so a deletion that left one fails at its commit.
+        let keyed = |table: &str, column: &str, to: &str| -> i64 {
+            connection
+                .query_row(
+                    "SELECT COUNT(*) FROM pragma_foreign_key_list(?1)
+                     WHERE \"table\" = ?2 AND \"from\" = ?3",
+                    [table, to, column],
+                    |row| row.get(0),
+                )
+                .unwrap()
+        };
+        assert_eq!(
+            keyed("restore_journals", "plan_artifact_id", "artifacts"),
+            1
+        );
+        assert_eq!(keyed("restore_points", "session_id", "sessions"), 1);
+        assert_eq!(keyed("restore_journals", "session_id", "sessions"), 1);
+        assert_eq!(keyed("restore_journals", "fork_session_id", "sessions"), 0);
     }
 }

@@ -149,6 +149,17 @@
         "$ref": "#/$defs/HeldBackTool"
       }
     },
+    "continued_in": {
+      "description": "For a session a restore archived, the session that continues it: an undo's\nfork, or the original a redo brought back, followed through every completed\nrestore to the first session none archived. Additive, and absent for every\nsession no restore archived, and when a session on the way was deleted.",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/SessionId"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
     "cursor": {
       "description": "The position the client should replay from.\n\nA client that already had a cursor gets replay up to here; one attaching\nfresh simply starts here.",
       "$ref": "#/$defs/EventCursor"

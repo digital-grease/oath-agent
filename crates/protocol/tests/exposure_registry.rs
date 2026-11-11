@@ -281,6 +281,7 @@ fn samples() -> Vec<DomainEvent> {
             session_id: SessionId::generate(),
             archived_from: oath_core::session::SessionStatus::Paused,
             archived_by: PrincipalId::generate(),
+            restore_id: None,
         }),
         DomainEvent::SessionUnarchived(oath_core::event::SessionUnarchived {
             session_id: SessionId::generate(),
@@ -311,7 +312,93 @@ fn samples() -> Vec<DomainEvent> {
         DomainEvent::TaskTainted(tainted()),
         DomainEvent::IntegrationSignInRequested(sign_in_requested()),
         DomainEvent::IntegrationSignInDeclined(sign_in_declined()),
+        DomainEvent::RestorePointTaken(restore_point_taken()),
+        DomainEvent::RestorePointClosed(restore_point_closed()),
+        DomainEvent::RestoreStarted(restore_started()),
+        DomainEvent::WorkspaceRestored(workspace_restored()),
+        DomainEvent::RestoreRolledBack(oath_core::event::RestoreRolledBack::new(
+            oath_core::ids::RestoreId::generate(),
+            Some("src/lib.rs"),
+            "src/lib.rs changed since the plan; look again",
+            PrincipalId::generate(),
+        )),
     ]
+}
+
+/// A turn's first span's restore point, partial, a large ignored
+/// directory left out.
+fn restore_point_taken() -> oath_core::event::RestorePointTaken {
+    oath_core::event::RestorePointTaken {
+        restore_point_id: oath_core::ids::RestorePointId::generate(),
+        workspace_id: oath_core::ids::WorkspaceId::generate(),
+        turn_id: Some(TurnId::generate()),
+        restore_id: None,
+        reason: oath_core::restore::RestorePointReason::TurnStarted,
+        scan_id: oath_core::ids::WorkspaceScanId::generate(),
+        coverage: oath_core::restore::RestoreCoverage::Partial,
+        kept: 809,
+        not_kept: [
+            (oath_core::restore::NotKept::Ignored, 2),
+            (oath_core::restore::NotKept::Secret, 1),
+        ]
+        .into(),
+        left_out: 1,
+    }
+}
+
+/// Its close: three files changed, two by the agent's patch and one by no
+/// one of the host.
+fn restore_point_closed() -> oath_core::event::RestorePointClosed {
+    oath_core::event::RestorePointClosed {
+        restore_point_id: oath_core::ids::RestorePointId::generate(),
+        scan_id: oath_core::ids::WorkspaceScanId::generate(),
+        closed_by: oath_core::restore::RestorePointClosedBy::Ended,
+        changes: oath_core::restore::ChangeCounts {
+            by_kind: [(oath_core::restore::EntryKind::File, 3)].into(),
+            by_writer: [
+                (oath_core::restore::ChangeWriter::FileTool, 2),
+                (oath_core::restore::ChangeWriter::None, 1),
+            ]
+            .into(),
+        },
+    }
+}
+
+/// An undo of a turn beginning.
+fn restore_started() -> oath_core::event::RestoreStarted {
+    oath_core::event::RestoreStarted::new(
+        oath_core::ids::RestoreId::generate(),
+        oath_core::restore::RestoreTarget::Turn {
+            turn_id: TurnId::generate(),
+        },
+        oath_core::artifact::ContentDigest::new(
+            oath_core::artifact::DigestAlgorithm::Blake3,
+            vec![9; 32],
+        )
+        .unwrap(),
+        oath_core::ids::ArtifactId::generate(),
+        &[oath_core::ids::RestorePointId::generate()],
+        Some(oath_core::ids::CheckpointId::generate()),
+        Some(SessionId::generate()),
+        (4, 1),
+        PrincipalId::generate(),
+    )
+}
+
+/// And completing, an instruction file among what it wrote.
+fn workspace_restored() -> oath_core::event::WorkspaceRestored {
+    oath_core::event::WorkspaceRestored::new(
+        oath_core::ids::RestoreId::generate(),
+        [
+            (oath_core::restore::RestoreDisposition::Restore, 4),
+            (oath_core::restore::RestoreDisposition::ChangedSince, 1),
+        ]
+        .into(),
+        &["AGENTS.md".to_owned()],
+        Some(oath_core::ids::ArtifactId::generate()),
+        SessionId::generate(),
+        PrincipalId::generate(),
+    )
 }
 
 /// A call from code held for its person's sign-in.
@@ -957,4 +1044,68 @@ fn a_wait_for_a_sign_in_names_its_integration_and_no_other_wait_does() {
     };
     let body = oath_protocol::event_body(&DomainEvent::TurnWaiting(other)).expect("exposed");
     assert!(body["integration_id"].is_null(), "{body}");
+}
+
+// A restore point's and a restore's five events are exposed, each body naming
+// identities and counts in the wire's vocabularies, never a plan's digest, a
+// content's digest or the plan's artifact, and an artifact only in a
+// completion's difference; an expiry is withheld, as a collection is.
+#[test]
+fn a_restores_frames_name_identities_and_counts_and_never_a_digest() {
+    let taken = restore_point_taken();
+    let body =
+        oath_protocol::event_body(&DomainEvent::RestorePointTaken(taken.clone())).expect("exposed");
+    assert_eq!(body["coverage"], "PARTIAL");
+    assert_eq!(body["kept"], 809);
+    assert_eq!(body["not_kept"], 3, "counted, never named");
+    assert_eq!(body["left_out"], 1);
+    assert_eq!(body["turn_id"], taken.turn_id.unwrap().to_string());
+    assert!(body.get("restore_id").is_none() && body.get("scan_id").is_none());
+
+    let body = oath_protocol::event_body(&DomainEvent::RestorePointClosed(restore_point_closed()))
+        .expect("exposed");
+    assert_eq!(body["changed"], 3);
+    assert_eq!(body["by_kind"], serde_json::json!({ "FILE": 3 }));
+    assert_eq!(
+        body["by_writer"],
+        serde_json::json!({ "FILE_TOOL": 2, "NONE": 1 })
+    );
+
+    let started = restore_started();
+    let body =
+        oath_protocol::event_body(&DomainEvent::RestoreStarted(started.clone())).expect("exposed");
+    let text = body.to_string();
+    assert!(!text.contains("blake3"), "no digest: {text}");
+    assert!(
+        !text.contains(&started.plan_artifact_id.to_string()),
+        "no plan: {text}"
+    );
+    assert!(body["target"].get("turn").is_some(), "{text}");
+    assert_eq!(body["points"], 1);
+    assert_eq!(body["restores"], 4);
+
+    let restored = workspace_restored();
+    let body = oath_protocol::event_body(&DomainEvent::WorkspaceRestored(restored.clone()))
+        .expect("exposed");
+    assert_eq!(
+        body["dispositions"],
+        serde_json::json!({ "RESTORE": 4, "CHANGED_SINCE": 1 })
+    );
+    assert_eq!(body["instruction_files"], 1, "counted, never named");
+    assert_eq!(
+        body["diff_artifact_id"],
+        restored.diff_artifact_id.unwrap().to_string()
+    );
+    assert_eq!(body["continued_in"], restored.continued_in.to_string());
+    assert!(body.get("requested_by").is_none());
+
+    let expired = DomainEvent::RestorePointsExpired(oath_core::event::RestorePointsExpired {
+        restore_points: 1,
+        scans: 2,
+        blobs: 3,
+        bytes: 4,
+    });
+    assert_eq!(public_name(&expired), None);
+    assert!(WITHHELD.contains(&"workspace.restore_point.expired"));
+    assert!(oath_protocol::event_body(&expired).is_none());
 }

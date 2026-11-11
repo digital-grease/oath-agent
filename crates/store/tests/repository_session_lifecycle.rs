@@ -657,6 +657,7 @@ fn archive(
             session_id: id,
             archived_from: from,
             archived_by: b.principal_id,
+            restore_id: None,
         }),
         StateMutation::ArchiveSession {
             session_id: id,

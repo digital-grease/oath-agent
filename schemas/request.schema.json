@@ -225,6 +225,40 @@
       ]
     },
     {
+      "description": "See [`SessionRestorePointsParams`].",
+      "type": "object",
+      "properties": {
+        "method": {
+          "type": "string",
+          "const": "session.restore_points"
+        },
+        "params": {
+          "$ref": "#/$defs/SessionRestorePointsParams"
+        }
+      },
+      "required": [
+        "method",
+        "params"
+      ]
+    },
+    {
+      "description": "See [`SessionUndoParams`].",
+      "type": "object",
+      "properties": {
+        "method": {
+          "type": "string",
+          "const": "session.undo"
+        },
+        "params": {
+          "$ref": "#/$defs/SessionUndoParams"
+        }
+      },
+      "required": [
+        "method",
+        "params"
+      ]
+    },
+    {
       "description": "See [`TaskInspectParams`].",
       "type": "object",
       "properties": {
@@ -1279,6 +1313,123 @@
         "session_id"
       ]
     },
+    "SessionRestorePointsParams": {
+      "description": "Parameters for [`Method::SessionRestorePoints`].",
+      "type": "object",
+      "properties": {
+        "session_id": {
+          "description": "Which session.",
+          "$ref": "#/$defs/SessionId"
+        }
+      },
+      "required": [
+        "session_id"
+      ]
+    },
+    "SessionUndoParams": {
+      "description": "Parameters for [`Method::SessionUndo`].",
+      "type": "object",
+      "properties": {
+        "session_id": {
+          "description": "Which session.",
+          "$ref": "#/$defs/SessionId"
+        },
+        "target": {
+          "description": "What to undo.",
+          "$ref": "#/$defs/UndoTarget"
+        },
+        "overwrite": {
+          "description": "Paths changed since the turn left them, to be put back all the same.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "include": {
+          "description": "Paths someone other than the session's agent changed, or protected\nones, to be put back all the same.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "leave": {
+          "description": "Paths to be left as they are, whatever the plan would do.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "diff": {
+          "description": "Whether the plan carries the difference of the text files it writes.",
+          "type": "boolean"
+        },
+        "plan": {
+          "description": "The digest of the plan to make; absent for a preview, which changes\nnothing.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "session_id",
+        "target"
+      ]
+    },
+    "UndoTarget": {
+      "description": "What a restore undoes, as a client names it: one key, `turn`, `before`\nor `restore`, naming a turn or a restore.",
+      "oneOf": [
+        {
+          "description": "Undo this turn, and every later one of the session's history.",
+          "type": "object",
+          "properties": {
+            "turn": {
+              "$ref": "#/$defs/TurnId"
+            }
+          },
+          "required": [
+            "turn"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "description": "Go back to before this turn: the same turns, named by the one the\nfolder and the conversation return to before.",
+          "type": "object",
+          "properties": {
+            "before": {
+              "$ref": "#/$defs/TurnId"
+            }
+          },
+          "required": [
+            "before"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "description": "Redo: put back what this restore undid.",
+          "type": "object",
+          "properties": {
+            "restore": {
+              "$ref": "#/$defs/RestoreId"
+            }
+          },
+          "required": [
+            "restore"
+          ],
+          "additionalProperties": false
+        }
+      ]
+    },
+    "TurnId": {
+      "description": "Opaque durable identifier of the form `turn_<uuid>`.",
+      "type": "string",
+      "pattern": "^turn_[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+    },
+    "RestoreId": {
+      "description": "Opaque durable identifier of the form `restore_<uuid>`.",
+      "type": "string",
+      "pattern": "^restore_[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+    },
     "TaskInspectParams": {
       "description": "Parameters for [`Method::TaskInspect`].",
       "type": "object",
@@ -2136,11 +2287,6 @@
       "required": [
         "session_id"
       ]
-    },
-    "TurnId": {
-      "description": "Opaque durable identifier of the form `turn_<uuid>`.",
-      "type": "string",
-      "pattern": "^turn_[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
     },
     "ContextManifestId": {
       "description": "Opaque durable identifier of the form `manifest_<uuid>`.",

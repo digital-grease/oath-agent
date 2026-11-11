@@ -1023,6 +1023,13 @@ pub struct SessionArchived {
     pub archived_from: crate::session::SessionStatus,
     /// Who archived it.
     pub archived_by: PrincipalId,
+    /// The restore whose archive this is, which ends what the session held
+    /// and learns nothing, its owed consolidation ending at that restore's
+    /// checkpoint cut. Additive and absent when absent, so an archive recorded
+    /// before reads back byte for byte; written by nothing until the
+    /// milestone's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restore_id: Option<crate::ids::RestoreId>,
 }
 
 /// A person unarchived a session, restoring the status it was archived. On the
@@ -3293,6 +3300,289 @@ pub struct IntegrationAccountChanged {
     pub grants_revoked: u32,
 }
 
+/// A restore point was taken: a span of a root agent's work in its folder
+/// began, or a restore's own span did. Display form `RestorePointTaken`.
+///
+/// On the session's stream, committed with the restore point's row and its
+/// scan's, before the span's first operation starts. Names identities and
+/// counts, never a path's content or digest. Exposed to clients, so a person is
+/// told as the turn begins when a restore point is partial, holds nothing, or
+/// leaves a large ignored directory out. Payload only until the milestone's
+/// takes restore points.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct RestorePointTaken {
+    /// The restore point.
+    pub restore_point_id: crate::ids::RestorePointId,
+    /// The folder, by its root workspace.
+    pub workspace_id: WorkspaceId,
+    /// The turn whose span it is; exactly one of this and `restore_id`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_id: Option<TurnId>,
+    /// The restore whose own span it is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restore_id: Option<crate::ids::RestoreId>,
+    /// Why it was taken.
+    pub reason: crate::restore::RestorePointReason,
+    /// The scan that took it.
+    pub scan_id: crate::ids::WorkspaceScanId,
+    /// How much of the folder it holds.
+    pub coverage: crate::restore::RestoreCoverage,
+    /// How many entries it kept.
+    pub kept: u64,
+    /// How many it did not keep, by reason; absent when none.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub not_kept: std::collections::BTreeMap<crate::restore::NotKept, u64>,
+    /// How many large ignored directories it left out.
+    pub left_out: u32,
+}
+
+/// A restore point was closed: its span ended, and its changes are recorded
+/// with who could have made each. Display form `RestorePointClosed`.
+///
+/// On the session's stream, committed with the closing scan and the
+/// restore point's change list. Exposed to clients, so a client says how many
+/// files a span changed. Payload only until the milestone's.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct RestorePointClosed {
+    /// The restore point.
+    pub restore_point_id: crate::ids::RestorePointId,
+    /// The scan that closed it.
+    pub scan_id: crate::ids::WorkspaceScanId,
+    /// How it was closed.
+    pub closed_by: crate::restore::RestorePointClosedBy,
+    /// Its changes counted by kind and by writer.
+    pub changes: crate::restore::ChangeCounts,
+}
+
+/// A person's restore began: its plan verified and its journal opened,
+/// nothing archived or written yet. Display form `RestoreStarted`.
+///
+/// On the session's stream, attributed to the person, committed with the
+/// `RestoreJournal`, its points and its paths, the plan stored whole as an
+/// artifact; the restore's `session.archived` and its fork's
+/// `session.created` are caused by it. Names at most
+/// [`Self::POINTS_NAMED`] of the restore points it undoes, `points` counting
+/// them all, since the journal holds every one. Exposed to clients with a body
+/// naming identities and counts, never the plan's digest or its artifact.
+/// Payload only until the milestone's.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct RestoreStarted {
+    /// The restore, by its journal.
+    pub restore_id: crate::ids::RestoreId,
+    /// What it undoes.
+    pub target: crate::restore::RestoreTarget,
+    /// The digest of the plan the person was shown.
+    pub plan_digest: ContentDigest,
+    /// The plan, stored whole.
+    pub plan_artifact_id: ArtifactId,
+    /// The restore points it undoes, newest first, at most
+    /// [`Self::POINTS_NAMED`].
+    pub point_ids: Vec<crate::ids::RestorePointId>,
+    /// How many restore points it undoes.
+    pub points: u32,
+    /// The checkpoint the fork starts from; absent for a redo.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checkpoint_id: Option<crate::ids::CheckpointId>,
+    /// The session its completion creates; absent for a redo.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fork_session_id: Option<SessionId>,
+    /// How many paths it restores.
+    pub restores: u64,
+    /// How many it leaves.
+    pub leaves: u64,
+    /// The person who asked.
+    pub requested_by: PrincipalId,
+}
+
+impl RestoreStarted {
+    /// The most restore points one `workspace.restore.started` names.
+    ///
+    /// **Provisional**: a session keeps 50 turns and restores, each a span or a
+    /// few, while a turn that waited often has more; 256 identities are about
+    /// 13 KiB, a fifth of the 64 KiB the event writer refuses past, and
+    /// `points` counts every one.
+    pub const POINTS_NAMED: usize = 256;
+
+    /// A start naming at most [`Self::POINTS_NAMED`] of `point_ids` and
+    /// counting them all.
+    #[must_use]
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        restore_id: crate::ids::RestoreId,
+        target: crate::restore::RestoreTarget,
+        plan_digest: ContentDigest,
+        plan_artifact_id: ArtifactId,
+        point_ids: &[crate::ids::RestorePointId],
+        checkpoint_id: Option<crate::ids::CheckpointId>,
+        fork_session_id: Option<SessionId>,
+        (restores, leaves): (u64, u64),
+        requested_by: PrincipalId,
+    ) -> Self {
+        Self {
+            restore_id,
+            target,
+            plan_digest,
+            plan_artifact_id,
+            point_ids: point_ids.iter().take(Self::POINTS_NAMED).copied().collect(),
+            points: u32::try_from(point_ids.len()).unwrap_or(u32::MAX),
+            checkpoint_id,
+            fork_session_id,
+            restores,
+            leaves,
+            requested_by,
+        }
+    }
+}
+
+/// A person's restore completed: the folder put back and the conversation
+/// continued in its fork, or for a redo in the original brought back. Display
+/// form `WorkspaceRestored`.
+///
+/// On the session's stream, attributed to the person, committed with the
+/// journal `COMPLETED` and, for an undo, the fork's records. Names at most
+/// [`Self::INSTRUCTION_FILES_NAMED`] instruction files it wrote, each path
+/// kept as a protected path's listing keeps one, `instruction_files_written`
+/// counting them all. Exposed to clients, the one restore event whose body
+/// names an artifact, its difference. Payload only until the milestone's.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct WorkspaceRestored {
+    /// The restore, by its journal.
+    pub restore_id: crate::ids::RestoreId,
+    /// How many paths each disposition took.
+    pub dispositions: std::collections::BTreeMap<crate::restore::RestoreDisposition, u64>,
+    /// The instruction files it wrote, by path; absent when none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub instruction_files: Vec<String>,
+    /// How many instruction files it wrote.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub instruction_files_written: u32,
+    /// The unified difference of the text files it wrote, an artifact of
+    /// kind `DIFF`; absent when it wrote no text.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diff_artifact_id: Option<ArtifactId>,
+    /// The session the conversation continues in.
+    pub continued_in: SessionId,
+    /// The person who asked.
+    pub requested_by: PrincipalId,
+}
+
+impl WorkspaceRestored {
+    /// The most instruction files one `workspace.restored` names.
+    ///
+    /// **Provisional**, as [`ProtectedPathAttempt::LISTED_PATHS`] is: a
+    /// folder holds a handful, and each path is kept to
+    /// [`ProtectedPathAttempt::PATH_CHARS`] and all of them to
+    /// [`ProtectedPathAttempt::LISTED_BYTES`], so the record stays within
+    /// the store's bound on one event whatever the folder names its paths.
+    pub const INSTRUCTION_FILES_NAMED: usize = 64;
+
+    /// A completion naming at most [`Self::INSTRUCTION_FILES_NAMED`] of
+    /// `instruction_files`, bounded as a protected path's listing is, and
+    /// counting them all.
+    #[must_use]
+    pub fn new(
+        restore_id: crate::ids::RestoreId,
+        dispositions: std::collections::BTreeMap<crate::restore::RestoreDisposition, u64>,
+        instruction_files: &[String],
+        diff_artifact_id: Option<ArtifactId>,
+        continued_in: SessionId,
+        requested_by: PrincipalId,
+    ) -> Self {
+        let mut budget = ProtectedPathAttempt::LISTED_BYTES;
+        Self {
+            restore_id,
+            dispositions,
+            instruction_files: instruction_files
+                .iter()
+                .take(Self::INSTRUCTION_FILES_NAMED)
+                .map(|path| listed_path(path))
+                .take_while(|path| within_budget(path, &mut budget))
+                .collect(),
+            instruction_files_written: u32::try_from(instruction_files.len()).unwrap_or(u32::MAX),
+            diff_artifact_id,
+            continued_in,
+            requested_by,
+        }
+    }
+}
+
+/// A person's restore was rolled back: every path it wrote put back, no
+/// fork made, and the session unarchived where it had been archived. Display
+/// form `RestoreRolledBack`.
+///
+/// On the session's stream, attributed to the person, committed with the
+/// journal `ROLLED_BACK`, and caused by what made it roll back: the
+/// recovery that settled it, or the restore's own start. Names the path
+/// that changed, kept as a protected path's listing keeps one, or none, and
+/// the host's words for why: the disk's reason, the archive's failure, a
+/// filesystem that refused the exchange. Exposed to clients. Payload only until
+/// the milestone's.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct RestoreRolledBack {
+    /// The restore, by its journal.
+    pub restore_id: crate::ids::RestoreId,
+    /// The first path found changed, relative to the folder; absent when
+    /// none was.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    /// Why, in the host's words.
+    pub reason: String,
+    /// The person who asked.
+    pub requested_by: PrincipalId,
+}
+
+impl RestoreRolledBack {
+    /// The most characters of `reason` a rollback records.
+    ///
+    /// **Provisional**: the host writes the reason, a sentence or two; a
+    /// disk's or a filesystem's own message is kept to this, so the record
+    /// is never refused for its size.
+    pub const REASON_CHARS: usize = 1_000;
+
+    /// A rollback naming `path`, kept as a protected path's listing keeps
+    /// one, and `reason`, kept to [`Self::REASON_CHARS`].
+    #[must_use]
+    pub fn new(
+        restore_id: crate::ids::RestoreId,
+        path: Option<&str>,
+        reason: &str,
+        requested_by: PrincipalId,
+    ) -> Self {
+        Self {
+            restore_id,
+            path: path.map(listed_path),
+            reason: reason.chars().take(Self::REASON_CHARS).collect(),
+            requested_by,
+        }
+    }
+}
+
+/// An expiry pass removed restore points past retention and what nothing
+/// kept or open needs. Display form `RestorePointsExpired`.
+///
+/// On the `SYSTEM` stream with no principal, committed with the rows it
+/// marks `EXPIRED` and removes, its blobs unlinked after. Counts and bytes
+/// alone, never a folder, a path or a digest. Withheld from clients, as
+/// `artifact.collected` is: it describes the host. Payload only until the
+/// milestone's.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct RestorePointsExpired {
+    /// How many restore points it marked `EXPIRED`.
+    pub restore_points: u64,
+    /// How many scans' states it removed, their rows marked `EXPIRED`.
+    pub scans: u64,
+    /// How many blobs it removed.
+    pub blobs: u64,
+    /// Their stored bytes.
+    pub bytes: u64,
+}
+
 /// A name as a kernel listing keeps it: at most
 /// [`KernelSnapshotCreated::NAME_CHARS`] characters.
 fn listed_name(name: &str) -> String {
@@ -3558,6 +3848,24 @@ pub enum DomainEvent {
     /// See [`IntegrationAccountChanged`].
     #[serde(rename = "integration.account_changed")]
     IntegrationAccountChanged(IntegrationAccountChanged),
+    /// See [`RestorePointTaken`].
+    #[serde(rename = "workspace.restore_point.taken")]
+    RestorePointTaken(RestorePointTaken),
+    /// See [`RestorePointClosed`].
+    #[serde(rename = "workspace.restore_point.closed")]
+    RestorePointClosed(RestorePointClosed),
+    /// See [`RestoreStarted`].
+    #[serde(rename = "workspace.restore.started")]
+    RestoreStarted(RestoreStarted),
+    /// See [`WorkspaceRestored`].
+    #[serde(rename = "workspace.restored")]
+    WorkspaceRestored(WorkspaceRestored),
+    /// See [`RestoreRolledBack`].
+    #[serde(rename = "workspace.restore.rolled_back")]
+    RestoreRolledBack(RestoreRolledBack),
+    /// See [`RestorePointsExpired`].
+    #[serde(rename = "workspace.restore_point.expired")]
+    RestorePointsExpired(RestorePointsExpired),
     /// See [`MemoryProposalCreated`].
     #[serde(rename = "memory.proposal.created")]
     MemoryProposalCreated(MemoryProposalCreated),
@@ -3891,6 +4199,12 @@ impl DomainEvent {
             Self::ArtifactCollected(_) => "artifact.collected",
             Self::IntegrationToolsAccepted(_) => "integration.tools.accepted",
             Self::IntegrationAccountChanged(_) => "integration.account_changed",
+            Self::RestorePointTaken(_) => "workspace.restore_point.taken",
+            Self::RestorePointClosed(_) => "workspace.restore_point.closed",
+            Self::RestoreStarted(_) => "workspace.restore.started",
+            Self::WorkspaceRestored(_) => "workspace.restored",
+            Self::RestoreRolledBack(_) => "workspace.restore.rolled_back",
+            Self::RestorePointsExpired(_) => "workspace.restore_point.expired",
             Self::MemoryProposalCreated(_) => "memory.proposal.created",
             Self::MemoryProposalRefused(_) => "memory.proposal.refused",
             Self::MemoryCurated(_) => "memory.curated",
@@ -4044,6 +4358,11 @@ impl DomainEvent {
                     .chain(e.test_artifact_ids.iter().copied())
                     .collect();
             }
+            // A restore's plan and its difference, the two artifacts undo
+            // stores, each named by its event and so kept by the reference
+            // walk (item 4).
+            Self::RestoreStarted(e) => return vec![e.plan_artifact_id],
+            Self::WorkspaceRestored(e) => return e.diff_artifact_id.into_iter().collect(),
             _ => None,
         };
         content
@@ -4891,6 +5210,7 @@ mod tests {
                 session_id: SessionId::generate(),
                 archived_from: crate::session::SessionStatus::Completed,
                 archived_by: crate::principal::LOCAL_USER,
+                restore_id: None,
             }),
             DomainEvent::SessionUnarchived(SessionUnarchived {
                 session_id: SessionId::generate(),
@@ -5015,6 +5335,37 @@ mod tests {
                 rules_revoked: 2,
                 grants_revoked: 1,
             }),
+            DomainEvent::RestorePointTaken(restore_point_taken()),
+            DomainEvent::RestorePointClosed(RestorePointClosed {
+                restore_point_id: crate::ids::RestorePointId::generate(),
+                scan_id: crate::ids::WorkspaceScanId::generate(),
+                closed_by: crate::restore::RestorePointClosedBy::Waited,
+                changes: crate::restore::ChangeCounts {
+                    by_kind: [(crate::restore::EntryKind::File, 3)].into(),
+                    by_writer: [(crate::restore::ChangeWriter::FileTool, 3)].into(),
+                },
+            }),
+            DomainEvent::RestoreStarted(restore_started()),
+            DomainEvent::WorkspaceRestored(WorkspaceRestored::new(
+                crate::ids::RestoreId::generate(),
+                [(crate::restore::RestoreDisposition::Restore, 4)].into(),
+                &["AGENTS.md".to_owned()],
+                Some(ArtifactId::generate()),
+                SessionId::generate(),
+                crate::principal::LOCAL_USER,
+            )),
+            DomainEvent::RestoreRolledBack(RestoreRolledBack::new(
+                crate::ids::RestoreId::generate(),
+                Some("src/lib.rs"),
+                "src/lib.rs changed since the plan",
+                crate::principal::LOCAL_USER,
+            )),
+            DomainEvent::RestorePointsExpired(RestorePointsExpired {
+                restore_points: 2,
+                scans: 3,
+                blobs: 4,
+                bytes: 5,
+            }),
             DomainEvent::ProtectedPathAttempt(
                 ProtectedPathAttempt::new(
                     ProcessId::generate(),
@@ -5055,6 +5406,202 @@ mod tests {
                 variable: "SIGNING_KEY".into(),
             }),
         ]
+    }
+
+    fn restore_point_taken() -> RestorePointTaken {
+        RestorePointTaken {
+            restore_point_id: crate::ids::RestorePointId::generate(),
+            workspace_id: WorkspaceId::generate(),
+            turn_id: Some(TurnId::generate()),
+            restore_id: None,
+            reason: crate::restore::RestorePointReason::TurnStarted,
+            scan_id: crate::ids::WorkspaceScanId::generate(),
+            coverage: crate::restore::RestoreCoverage::Partial,
+            kept: 768,
+            not_kept: [(crate::restore::NotKept::Ignored, 1)].into(),
+            left_out: 1,
+        }
+    }
+
+    fn restore_started() -> RestoreStarted {
+        RestoreStarted::new(
+            crate::ids::RestoreId::generate(),
+            crate::restore::RestoreTarget::Turn {
+                turn_id: TurnId::generate(),
+            },
+            digest(),
+            ArtifactId::generate(),
+            &[crate::ids::RestorePointId::generate()],
+            Some(crate::ids::CheckpointId::generate()),
+            Some(SessionId::generate()),
+            (3, 1),
+            crate::principal::LOCAL_USER,
+        )
+    }
+
+    // An archive recorded no restore and reads back with its own bytes; one a
+    // restore made names it; no schema version moves.
+    #[test]
+    fn an_archive_recorded_before_reads_back_byte_for_byte_and_a_restores_names_it() {
+        let session = SessionId::generate();
+        let before = format!(
+            r#"{{"type":"session.archived","data":{{"session_id":"{session}","archived_from":"ACTIVE","archived_by":"{}"}}}}"#,
+            crate::principal::LOCAL_USER
+        );
+        let read: DomainEvent = serde_json::from_str(&before).unwrap();
+        let DomainEvent::SessionArchived(archived) = &read else {
+            panic!("an archive");
+        };
+        assert_eq!(archived.restore_id, None);
+        assert_eq!(serde_json::to_string(&read).unwrap(), before);
+        assert_eq!(read.schema_version(), SchemaVersion::V1);
+        let restore = crate::ids::RestoreId::generate();
+        let by_restore = DomainEvent::SessionArchived(SessionArchived {
+            restore_id: Some(restore),
+            ..archived.clone()
+        });
+        let value = serde_json::to_value(&by_restore).unwrap();
+        assert_eq!(value["data"]["restore_id"], restore.to_string());
+        assert_eq!(
+            serde_json::from_value::<DomainEvent>(value).unwrap(),
+            by_restore
+        );
+    }
+
+    // `workspace.instruction.changed`'s writer read from a ledger written
+    // before `RESTORE` joined the list reads back byte for byte, each of the
+    // four; `RESTORE` reads too; and a writer the list does not close is never
+    // read.
+    #[test]
+    fn an_instruction_writer_recorded_before_reads_back_and_restore_joins_the_closed_list() {
+        let folder = WorkspaceId::generate();
+        let digest = digest();
+        for writer in [
+            "CHANGE_SET",
+            "PROCESS",
+            "FILE_TOOL",
+            "DELETED_SESSION",
+            "RESTORE",
+        ] {
+            let recorded = format!(
+                r#"{{"type":"workspace.instruction.changed","data":{{"workspace_id":"{folder}","path":"AGENTS.md","digest":"{digest}","could_have_written":"{writer}"}}}}"#
+            );
+            let read: DomainEvent = serde_json::from_str(&recorded).unwrap();
+            assert_eq!(serde_json::to_string(&read).unwrap(), recorded, "{writer}");
+        }
+        assert_eq!(
+            serde_json::to_value(crate::workspace::InstructionWriter::Restore).unwrap(),
+            "RESTORE"
+        );
+        let unknown = format!(
+            r#"{{"type":"workspace.instruction.changed","data":{{"workspace_id":"{folder}","path":"AGENTS.md","digest":"{digest}","could_have_written":"UNDO"}}}}"#
+        );
+        assert!(serde_json::from_str::<DomainEvent>(&unknown).is_err());
+    }
+
+    // Each restore event's additive fields are absent when they have nothing to
+    // say, so a payload with none of them keeps its bytes.
+    #[test]
+    fn a_restore_events_absent_fields_are_left_out_of_its_bytes() {
+        let point = crate::ids::RestorePointId::generate();
+        let workspace = WorkspaceId::generate();
+        let restore = crate::ids::RestoreId::generate();
+        let scan = crate::ids::WorkspaceScanId::generate();
+        let taken = format!(
+            r#"{{"type":"workspace.restore_point.taken","data":{{"restore_point_id":"{point}","workspace_id":"{workspace}","restore_id":"{restore}","reason":"RESTORE","scan_id":"{scan}","coverage":"WHOLE","kept":3,"left_out":0}}}}"#
+        );
+        let read: DomainEvent = serde_json::from_str(&taken).unwrap();
+        assert_eq!(serde_json::to_string(&read).unwrap(), taken);
+        let person = crate::principal::LOCAL_USER;
+        let session = SessionId::generate();
+        let restored = format!(
+            r#"{{"type":"workspace.restored","data":{{"restore_id":"{restore}","dispositions":{{"RESTORE":2}},"continued_in":"{session}","requested_by":"{person}"}}}}"#
+        );
+        let read: DomainEvent = serde_json::from_str(&restored).unwrap();
+        let DomainEvent::WorkspaceRestored(event) = &read else {
+            panic!("a completion");
+        };
+        assert!(event.instruction_files.is_empty() && event.diff_artifact_id.is_none());
+        assert_eq!(event.instruction_files_written, 0);
+        assert_eq!(serde_json::to_string(&read).unwrap(), restored);
+        let rolled = format!(
+            r#"{{"type":"workspace.restore.rolled_back","data":{{"restore_id":"{restore}","reason":"the disk is full","requested_by":"{person}"}}}}"#
+        );
+        let read: DomainEvent = serde_json::from_str(&rolled).unwrap();
+        assert_eq!(serde_json::to_string(&read).unwrap(), rolled);
+        let journal = crate::ids::RestoreId::generate();
+        let redo = format!(
+            r#"{{"type":"workspace.restore.started","data":{{"restore_id":"{restore}","target":{{"kind":"RESTORE","restore_id":"{journal}"}},"plan_digest":"{}","plan_artifact_id":"artifact_01920000-0000-7000-8000-000000000001","point_ids":["{point}"],"points":1,"restores":1,"leaves":0,"requested_by":"{person}"}}}}"#,
+            digest()
+        );
+        let read: DomainEvent = serde_json::from_str(&redo).unwrap();
+        assert_eq!(serde_json::to_string(&read).unwrap(), redo);
+    }
+
+    // What a restore's events list is bounded whatever the restore, and what
+    // they count is counted whole.
+    #[test]
+    fn a_restores_events_name_within_their_bound_and_count_everything() {
+        let points: Vec<crate::ids::RestorePointId> = (0..RestoreStarted::POINTS_NAMED + 7)
+            .map(|_| crate::ids::RestorePointId::generate())
+            .collect();
+        let started = RestoreStarted::new(
+            crate::ids::RestoreId::generate(),
+            crate::restore::RestoreTarget::Before {
+                turn_id: TurnId::generate(),
+            },
+            digest(),
+            ArtifactId::generate(),
+            &points,
+            Some(crate::ids::CheckpointId::generate()),
+            Some(SessionId::generate()),
+            (1, 2),
+            crate::principal::LOCAL_USER,
+        );
+        assert_eq!(started.point_ids.len(), RestoreStarted::POINTS_NAMED);
+        assert_eq!(
+            started.point_ids[..],
+            points[..RestoreStarted::POINTS_NAMED]
+        );
+        assert_eq!(started.points as usize, points.len());
+
+        let files: Vec<String> = (0..200)
+            .map(|i| format!("{}{i}/AGENTS.md", "deep/".repeat(400)))
+            .collect();
+        let restored = WorkspaceRestored::new(
+            crate::ids::RestoreId::generate(),
+            std::collections::BTreeMap::new(),
+            &files,
+            None,
+            SessionId::generate(),
+            crate::principal::LOCAL_USER,
+        );
+        assert!(restored.instruction_files.len() <= WorkspaceRestored::INSTRUCTION_FILES_NAMED);
+        assert!(!restored.instruction_files.is_empty());
+        assert!(
+            restored
+                .instruction_files
+                .iter()
+                .all(
+                    |path| path.chars().count() <= ProtectedPathAttempt::PATH_CHARS
+                        && path.ends_with("/AGENTS.md")
+                )
+        );
+        assert_eq!(restored.instruction_files_written, 200);
+        assert!(serde_json::to_vec(&restored).unwrap().len() < 32 * 1024);
+
+        let rolled = RestoreRolledBack::new(
+            crate::ids::RestoreId::generate(),
+            Some(&"a/".repeat(3000)),
+            &"x".repeat(5_000),
+            crate::principal::LOCAL_USER,
+        );
+        assert_eq!(
+            rolled.reason.chars().count(),
+            RestoreRolledBack::REASON_CHARS
+        );
+        assert!(rolled.path.as_ref().unwrap().chars().count() <= ProtectedPathAttempt::PATH_CHARS);
+        assert!(serde_json::to_vec(&rolled).unwrap().len() < 8 * 1024);
     }
 
     fn model() -> crate::inference::ModelDescriptor {
@@ -5284,11 +5831,17 @@ mod tests {
                 DomainEvent::ArtifactCollected(_) => 144,
                 DomainEvent::IntegrationToolsAccepted(_) => 145,
                 DomainEvent::IntegrationAccountChanged(_) => 146,
+                DomainEvent::RestorePointTaken(_) => 147,
+                DomainEvent::RestorePointClosed(_) => 148,
+                DomainEvent::RestoreStarted(_) => 149,
+                DomainEvent::WorkspaceRestored(_) => 150,
+                DomainEvent::RestoreRolledBack(_) => 151,
+                DomainEvent::RestorePointsExpired(_) => 152,
             }
         }
         let listed: std::collections::BTreeSet<usize> =
             all_variants().iter().map(ordinal).collect();
-        assert_eq!(listed.len(), 147);
+        assert_eq!(listed.len(), 153);
     }
 
     // A message that was not cut off and a listing that changed no definition,
@@ -5529,8 +6082,9 @@ mod tests {
         // secret's reveal; kernel environment; sign-in and sign-out, a task's
         // taint and an instruction file's acceptance, 's instruction file read
         // changed; held sign-in, its decline and the collection; tools accepted
-        // and an account changed.
-        assert_eq!(all_variants().len(), 147);
+        // and an account changed; restore point taken, closed and expired, and
+        // a restore started, completed and rolled back.
+        assert_eq!(all_variants().len(), 153);
     }
 
     #[test]
@@ -5764,6 +6318,12 @@ mod tests {
                 "workspace.instruction.accepted",
                 "workspace.instruction.changed",
                 "workspace.protected_path.attempted",
+                "workspace.restore.rolled_back",
+                "workspace.restore.started",
+                "workspace.restore_point.closed",
+                "workspace.restore_point.expired",
+                "workspace.restore_point.taken",
+                "workspace.restored",
                 "workspace.trust.granted",
                 "workspace.trust.revoked",
             ]

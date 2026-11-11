@@ -185,6 +185,9 @@ pub fn build(
         pending_sign_ins: Vec::new(),
         unaccepted_instructions: Vec::new(),
         held_back_tools: Vec::new(),
+        // No restore archives a session; its ninth reads the session that
+        // continues one from the restore journals.
+        continued_in: None,
         cursor,
     })
 }

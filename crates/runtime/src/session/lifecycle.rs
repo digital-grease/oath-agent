@@ -184,6 +184,7 @@ impl InProcessSessionRuntime {
                     session_id,
                     archived_from,
                     archived_by: by,
+                    restore_id: None,
                 }),
             )
             .principal(by)

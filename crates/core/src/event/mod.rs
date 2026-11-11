@@ -81,6 +81,10 @@ pub use payload::{
     RemoteTaskCreated, RemoteTaskEnded, RemoteTaskMessageReceived, RemoteTaskMessageSent,
     RemoteTaskUpdated,
 };
+pub use payload::{
+    RestorePointClosed, RestorePointTaken, RestorePointsExpired, RestoreRolledBack, RestoreStarted,
+    WorkspaceRestored,
+};
 pub use stream::{StreamId, StreamKind, StreamRef};
 pub use transient::{ModelTextDelta, TransientEvent};
 pub use upcast::{EventDecodeError, Upcaster, UpcasterRegistry};

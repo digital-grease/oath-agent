@@ -469,6 +469,24 @@ define_id!(
     /// A runtime checkpoint that accelerates resume.
     CheckpointId => "checkpoint"
 );
+define_id!(
+    /// One span of a root agent's work in its folder, taken before the
+    /// span's first operation and closed when it ends.
+    RestorePointId => "restore_point"
+);
+define_id!(
+    /// One scan in a folder's sequence. Not a [`RestorePointId`]: a restore
+    /// point is opened and closed by two scans, and other sessions' scans fall
+    /// between.
+    WorkspaceScanId => "scan"
+);
+define_id!(
+    /// A person's restore of a folder and its conversation, by its journal:
+    /// what a restore point of the restore's own span and a `session.archived`
+    /// it caused name. Not a [`PublishJournalId`]: a publish writes a change
+    /// set, and a restore writes a plan.
+    RestoreId => "restore"
+);
 
 #[cfg(test)]
 mod tests {
