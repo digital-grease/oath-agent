@@ -2408,12 +2408,76 @@ fn taken(lab: &Lab, point: oath_core::ids::RestorePointId) -> oath_core::event::
         .expect("the point was taken")
 }
 
+/// The restore store's blob files, each with whether a row names its
+/// digest.
+fn restore_blobs(lab: &Lab) -> Vec<(PathBuf, bool)> {
+    let db = lab.db();
+    let reader = db.reader().unwrap();
+    let mut out = Vec::new();
+    let root = lab.data().join("restore");
+    for shard in std::fs::read_dir(&root).into_iter().flatten().flatten() {
+        if shard.file_name() == "tmp" {
+            continue;
+        }
+        for blob in std::fs::read_dir(shard.path()).unwrap().flatten() {
+            let digest: oath_core::artifact::ContentDigest =
+                format!("blake3:{}", blob.file_name().to_string_lossy())
+                    .parse()
+                    .unwrap();
+            let named = oath_store::repository::restore::blob(&reader, &digest)
+                .unwrap()
+                .is_some();
+            out.push((blob.path(), named));
+        }
+    }
+    out.sort();
+    out
+}
+
+/// The restore store's temporaries.
+fn restore_temporaries(lab: &Lab) -> usize {
+    std::fs::read_dir(lab.data().join("restore/tmp"))
+        .map(|entries| entries.flatten().count())
+        .unwrap_or(0)
+}
+
+/// Every blob file of the restore store, and every row's time, made older
+/// than the collection's grace, as a start a day later finds them.
+fn age_the_restore_store_past_the_grace(lab: &Lab) {
+    let two_days = Duration::from_secs(2 * 24 * 60 * 60);
+    let then = std::time::SystemTime::now() - two_days;
+    for (path, _) in restore_blobs(lab) {
+        std::fs::File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(then)
+            .unwrap();
+    }
+    let raw = rusqlite::Connection::open(lab.data().join("state.db")).unwrap();
+    raw.busy_timeout(Duration::from_secs(10)).unwrap();
+    let older = oath_core::time::Timestamp::from_unix_nanos(
+        i128::try_from(
+            then.duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos(),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    raw.execute(
+        "UPDATE restore_blobs SET stored_at = ?1",
+        [older.to_rfc3339()],
+    )
+    .unwrap();
+}
+
 // `restore_point.stored` with `abort`: a host killed after a span's scan wrote
 // its content to the restore store and before its rows committed leaves the
 // span with no restore point, and so, by the gate, no operation of it started:
 // the patch never ran. The next start interrupts the turn, which continues in a
-// new one. (The temporaries and the blobs no row names it leaves are removed at
-// a later start past the grace, the milestone's 's.)
+// new one. The next start removes the temporaries it left and, past the grace,
+// the blobs no row names.
 #[test]
 fn a_host_killed_storing_a_spans_content_leaves_no_point_and_no_operation_started() {
     let lab = Lab::new();
@@ -2423,6 +2487,15 @@ fn a_host_killed_storing_a_spans_content_leaves_no_point_and_no_operation_starte
         session,
         &[fix_line_two(), answer("fixed")],
         Some("restore_point.stored"),
+    );
+    let unnamed: Vec<PathBuf> = restore_blobs(&lab)
+        .into_iter()
+        .filter(|(_, named)| !named)
+        .map(|(path, _)| path)
+        .collect();
+    assert!(
+        !unnamed.is_empty(),
+        "the batch's blobs, placed and never named"
     );
     let turn = first_turn(&lab, session);
     assert_eq!(turn.status, TurnStatus::Running);
@@ -2438,12 +2511,141 @@ fn a_host_killed_storing_a_spans_content_leaves_no_point_and_no_operation_starte
     assert_eq!(source(&lab), before, "the patch never ran");
     lab.start_a_host();
     assert_eq!(lab.outcome(turn.id), LoopOutcome::Interrupted);
+    assert_eq!(restore_temporaries(&lab), 0, "the temporaries go at once");
+    for path in &unnamed {
+        assert!(path.exists(), "within the grace a blob no row names stays");
+    }
+    // A day on, a start removes each blob no row names.
+    age_the_restore_store_past_the_grace(&lab);
+    lab.start_a_host();
+    for path in &unnamed {
+        assert!(
+            !path.exists(),
+            "{} is removed past the grace",
+            path.display()
+        );
+    }
+    assert!(restore_blobs(&lab).is_empty(), "{:?}", restore_blobs(&lab));
     continues(&lab, session, turn.id);
     // The continuation, a root turn, has a checkpoint before it, which its
     // first span names.
     let points = restore_points(&lab, session);
     assert_eq!(points.len(), 1, "{points:?}");
     assert!(points[0].checkpoint_id.is_some(), "{points:?}");
+    assert!(
+        restore_blobs(&lab).iter().all(|(_, named)| *named) && !restore_blobs(&lab).is_empty(),
+        "the continuation stores what it needs again: {:?}",
+        restore_blobs(&lab)
+    );
+}
+
+// `restore_point.expiring`: a host killed after an expiry pass committed its
+// rows and before it unlinked the blobs whose rows went leaves files no row
+// names: the turn it expired stands `EXPIRED`, and a start past the grace
+// removes them, nothing a row names with them.
+#[test]
+fn a_host_killed_before_an_expirys_unlinks_leaves_files_a_start_past_the_grace_removes() {
+    let lab = Lab::new();
+    std::fs::write(
+        lab.dir.path().join("config/oath/config.toml"),
+        "schema_version = 1\n\n[undo]\nkeep_turns = 1\n",
+    )
+    .unwrap();
+    let session = lab.session();
+    let output = lab.prompt(session, &[fix_line_two(), answer("fixed")], None);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let first = restore_points(&lab, session);
+    assert_eq!(first.len(), 1);
+    let list = first[0].changes_digest.clone().expect("its change list");
+    let list_file = lab
+        .data()
+        .join("restore")
+        .join(&list.to_hex()[..2])
+        .join(list.to_hex());
+    assert!(list_file.exists());
+    lab.prompt(
+        session,
+        &[
+            call(
+                "patch",
+                json!({ "path": "notes.txt",
+                        "operations": [{ "op": "CREATE_FILE", "content": "noted\n" }] }),
+            ),
+            answer("noted"),
+        ],
+        Some("restore_point.expiring"),
+    );
+    let points = restore_points(&lab, session);
+    let expired = points.iter().find(|point| point.id == first[0].id).unwrap();
+    assert_eq!(
+        expired.status,
+        oath_core::restore::RestorePointStatus::Expired,
+        "its rows committed"
+    );
+    assert!(
+        lab.events()
+            .iter()
+            .any(|event| matches!(event.payload, DomainEvent::RestorePointsExpired(_))),
+        "with its event"
+    );
+    assert!(list_file.exists(), "its file not yet unlinked");
+    assert!(
+        restore_blobs(&lab)
+            .iter()
+            .any(|(path, named)| path == &list_file && !named),
+        "no row names it"
+    );
+    lab.start_a_host();
+    assert!(list_file.exists(), "within the grace it stays");
+    age_the_restore_store_past_the_grace(&lab);
+    lab.start_a_host();
+    assert!(!list_file.exists(), "past the grace a start removes it");
+    assert!(restore_blobs(&lab).iter().all(|(_, named)| *named));
+    let latest = points.iter().find(|point| point.id != first[0].id).unwrap();
+    assert_eq!(
+        latest.status,
+        oath_core::restore::RestorePointStatus::Closed
+    );
+    let doctor = lab.doctor();
+    assert_eq!(doctor["defects"], 0, "{doctor}");
+    let kinds = |doctor: &Value| -> Vec<String> {
+        doctor["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|finding| finding["kind"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    assert!(
+        kinds(&doctor)
+            .iter()
+            .any(|kind| kind == "restore_points_held"),
+        "{doctor}"
+    );
+    // `holders` set wrong is `index_stale`, which `--repair` rebuilds.
+    let raw = rusqlite::Connection::open(lab.data().join("state.db")).unwrap();
+    raw.busy_timeout(Duration::from_secs(10)).unwrap();
+    raw.execute(
+        "UPDATE restore_contents SET holders = holders + 3, released_seq = NULL",
+        [],
+    )
+    .unwrap();
+    drop(raw);
+    assert!(
+        kinds(&lab.doctor())
+            .iter()
+            .any(|kind| kind == "index_stale")
+    );
+    lab.start_a_host();
+    assert!(
+        !kinds(&lab.doctor())
+            .iter()
+            .any(|kind| kind == "index_stale")
+    );
 }
 
 // `restore_point.stored` with `full`: a full disk as a span's content is stored

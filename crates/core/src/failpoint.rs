@@ -314,6 +314,10 @@ pub const POINTS: &[(&str, &str)] = &[
         "restore.forking",
         "a restore's every path written and its own restore point closed, its completion and an undo's fork not committed",
     ),
+    (
+        "restore_point.expiring",
+        "an expiry pass's rows committed with its workspace.restore_point.expired, the blobs whose rows went not yet unlinked",
+    ),
 ];
 
 /// Every action a point can take, lists them: the four `OATH_FAILPOINT` sets, and `call`,

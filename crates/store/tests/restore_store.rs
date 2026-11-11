@@ -33,14 +33,14 @@ use oath_store::restore::{self, RESTORE_TABLES, RestoreStore, ScanState, StateBl
 use oath_store::{StateMutation, StoreError};
 
 /// A harness, its first session, and a restore store beside its artifacts.
-struct Lab {
-    h: Harness,
-    b: Bootstrap,
-    store: Arc<RestoreStore>,
+pub(crate) struct Lab {
+    pub(crate) h: Harness,
+    pub(crate) b: Bootstrap,
+    pub(crate) store: Arc<RestoreStore>,
 }
 
 impl Lab {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         let h = Harness::new();
         let b = h.bootstrap();
         let store = Arc::new(
@@ -55,7 +55,7 @@ impl Lab {
     }
 
     /// A folder's root workspace.
-    fn folder(&self, path: &str) -> WorkspaceId {
+    pub(crate) fn folder(&self, path: &str) -> WorkspaceId {
         let workspace = Workspace {
             id: self.h.world.next_id(),
             backend: WorkspaceBackendKind::HostDirectory,
@@ -85,12 +85,12 @@ impl Lab {
         workspace.id
     }
 
-    fn message(&self) -> NewEvent {
+    pub(crate) fn message(&self) -> NewEvent {
         self.h.user_message(self.b.session_id, "a scan")
     }
 
     /// Store `bytes` as a scan reading a file would, and give its entry.
-    fn file(&self, path: &str, bytes: &[u8]) -> ScanEntry {
+    pub(crate) fn file(&self, path: &str, bytes: &[u8]) -> ScanEntry {
         let staged = self.store.stage(bytes).unwrap();
         let digest = staged.digest().clone();
         self.store.store(vec![staged]).unwrap();
@@ -108,7 +108,7 @@ impl Lab {
         }
     }
 
-    fn directory(path: &str) -> ScanEntry {
+    pub(crate) fn directory(path: &str) -> ScanEntry {
         ScanEntry {
             path: path.into(),
             state: EntryState {
@@ -126,7 +126,7 @@ impl Lab {
     /// Record the folder's next scan, holding `state`: its blob stored,
     /// whole or a difference as the rule gives it, then its row and its
     /// holders committed together.
-    fn scan(&self, folder: WorkspaceId, state: &ScanState) -> WorkspaceScan {
+    pub(crate) fn scan(&self, folder: WorkspaceId, state: &ScanState) -> WorkspaceScan {
         let latest = self.store.latest_state(folder).unwrap();
         let (whole, bytes) = state::next_blob(latest.as_ref(), state);
         let (digest, _) = self.store.put(&bytes).unwrap();
@@ -162,7 +162,7 @@ impl Lab {
     }
 
     /// A scan that could store nothing, coverage `NONE`.
-    fn unstored(&self, folder: WorkspaceId) -> WorkspaceScan {
+    pub(crate) fn unstored(&self, folder: WorkspaceId) -> WorkspaceScan {
         let seq = self.next_seq(folder);
         let scan = WorkspaceScan {
             id: self.h.world.next_id(),
@@ -187,32 +187,47 @@ impl Lab {
         scan
     }
 
-    fn next_seq(&self, folder: WorkspaceId) -> u64 {
+    pub(crate) fn next_seq(&self, folder: WorkspaceId) -> u64 {
         rows::latest_scan(&self.h.db.reader().unwrap(), folder)
             .unwrap()
             .map_or(1, |s| s.seq + 1)
     }
 
-    fn holders(&self, folder: WorkspaceId, digest: &ContentDigest) -> Option<(u64, Option<u64>)> {
+    pub(crate) fn holders(
+        &self,
+        folder: WorkspaceId,
+        digest: &ContentDigest,
+    ) -> Option<(u64, Option<u64>)> {
         rows::content(&self.h.db.reader().unwrap(), folder, digest)
             .unwrap()
             .map(|c| (c.holders, c.released_seq))
     }
 
-    fn blob_row(&self, digest: &ContentDigest) -> bool {
+    pub(crate) fn blob_row(&self, digest: &ContentDigest) -> bool {
         rows::blob(&self.h.db.reader().unwrap(), digest)
             .unwrap()
             .is_some()
     }
 
     /// A restore point of the session's, taken by `scan`, open.
-    fn take(&self, folder: WorkspaceId, scan: &WorkspaceScan) -> RestorePointId {
+    pub(crate) fn take(&self, folder: WorkspaceId, scan: &WorkspaceScan) -> RestorePointId {
+        self.take_in(&self.b, folder, scan)
+    }
+
+    /// A restore point of `b`'s session, a turn of its own, taken by `scan`,
+    /// open.
+    pub(crate) fn take_in(
+        &self,
+        b: &Bootstrap,
+        folder: WorkspaceId,
+        scan: &WorkspaceScan,
+    ) -> RestorePointId {
         let turn = Turn {
             agent_id: None,
             id: self.h.world.next_id(),
-            session_id: self.b.session_id,
+            session_id: b.session_id,
             task_id: None,
-            root_agent_id: self.b.agent_id,
+            root_agent_id: b.agent_id,
             status: TurnStatus::Running,
             trigger_event_id: self.h.world.next_id(),
             started_at: self.h.now(),
@@ -222,14 +237,14 @@ impl Lab {
             .writer
             .commit(
                 NewEvent::builder(
-                    StreamRef::session(self.b.session_id),
+                    StreamRef::session(b.session_id),
                     self.h.now(),
                     DomainEvent::TurnStarted(TurnStarted {
                         turn_id: turn.id,
                         trigger_event_id: turn.trigger_event_id,
                     }),
                 )
-                .session(self.b.session_id)
+                .session(b.session_id)
                 .build(),
                 vec![StateMutation::InsertTurn(Box::new(turn.clone()))],
             )
@@ -237,7 +252,7 @@ impl Lab {
         let point = RestorePoint {
             id: self.h.world.next_id(),
             workspace_id: folder,
-            session_id: self.b.session_id,
+            session_id: b.session_id,
             turn_id: Some(turn.id),
             restore_id: None,
             reason: RestorePointReason::TurnResumed,
@@ -265,7 +280,7 @@ impl Lab {
     }
 
     /// Close `point` by `scan`, its change list `changes` stored.
-    fn close(
+    pub(crate) fn close(
         &self,
         point: RestorePointId,
         scan: &WorkspaceScan,
@@ -297,7 +312,7 @@ impl Lab {
     }
 }
 
-fn state_of(entries: impl IntoIterator<Item = ScanEntry>) -> ScanState {
+pub(crate) fn state_of(entries: impl IntoIterator<Item = ScanEntry>) -> ScanState {
     ScanState::from_entries(entries).unwrap()
 }
 

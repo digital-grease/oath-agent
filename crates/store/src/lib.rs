@@ -93,7 +93,17 @@
 //! session's conversation continues ([`repository::restore::continued_in`]),
 //! followed through the line's completed restores and not known past a deleted
 //! session, and the undo a fork's first turn is told of
-//! ([`repository::restore::forked_by`]).
+//! ([`repository::restore::forked_by`]). Added retention ([`restore::expiry`]):
+//! an expiry pass over one folder, its restore points past what `[undo]` keeps
+//! marked `EXPIRED`, a turn whole, their change lists and the content only they
+//! needed removed, its scans' states before the whole state an open point reads
+//! from removed, a folder no restore point needs keeping no copy, each pass
+//! bounded and recorded by `workspace.restore_point.expired`; never an open
+//! restore point or one an unsettled journal names. And the restore store's
+//! orphans removed at a host's start, its temporaries and, past the grace, what
+//! no row names; and doctor's `restore_content_missing`, `restore_points_held`
+//! and `holders` checked as `index_stale` and rebuilt
+//! ([`doctor::restore_store`], [`doctor::rebuild_restore_holders`]).
 //!
 //! # The shape of the thing
 //!

@@ -623,6 +623,26 @@ pub struct LeftOutDirectory {
     pub bytes: u64,
 }
 
+impl LeftOutDirectory {
+    /// The `[undo]` line that would change it: for a large ignored directory,
+    /// the `include` line that keeps it; for one past the folder's or the
+    /// walk's bound, the `exclude` line that leaves it, so the rest of the
+    /// folder fits. The path is written as a TOML basic string, every quote,
+    /// backslash and control character escaped, so the line is safe to print
+    /// and to paste into `config.toml`.
+    #[must_use]
+    pub fn line(&self) -> String {
+        let key = match self.why {
+            NotKept::Ignored => "include",
+            _ => "exclude",
+        };
+        let glob = format!("{}/", self.path.trim_end_matches('/'));
+        // JSON's string escapes are TOML's basic string's.
+        let quoted = serde_json::to_string(&glob).unwrap_or_else(|_| "\"\"".to_owned());
+        format!("{key} = [{quoted}]")
+    }
+}
+
 /// One span of a root agent's work in its folder.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
@@ -1505,6 +1525,35 @@ mod tests {
             ..point()
         };
         assert!(turn_named_as_restore.validate().is_err());
+    }
+
+    // A large ignored directory left out is named with the `include` line that
+    // keeps it, one past a bound with the `exclude` line that leaves it, its
+    // path a TOML string escaped whole, so a name holding a quote or a
+    // terminal's escape prints as text.
+    #[test]
+    fn a_directory_left_out_is_named_with_the_line_that_would_change_it() {
+        let left = |path: &str, why| LeftOutDirectory {
+            path: path.to_owned(),
+            why,
+            entries: 5_419,
+            bytes: 142_500_000,
+        };
+        assert_eq!(
+            left(".toolstate", NotKept::Ignored).line(),
+            r#"include = [".toolstate/"]"#
+        );
+        assert_eq!(
+            left("data/raw/", NotKept::FolderBound).line(),
+            r#"exclude = ["data/raw/"]"#
+        );
+        assert_eq!(
+            left("vendor", NotKept::PastBound).line(),
+            r#"exclude = ["vendor/"]"#
+        );
+        let hostile = left("a\"b\u{1b}[2J", NotKept::Ignored).line();
+        assert_eq!(hostile, r#"include = ["a\"b\u001b[2J/"]"#);
+        assert!(!hostile.contains('\u{1b}'));
     }
 
     // A turn's first span alone names its checkpoint; a close is recorded

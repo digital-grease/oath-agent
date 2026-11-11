@@ -30,7 +30,7 @@ use serde_json::json;
 use crate::restore_act::{a_redo_by_hand, open_journal_by_hand};
 use crate::restore_points::{Lab, call, create, read, settings, text, within};
 
-fn ask(target: RestoreTarget) -> RestoreAsk {
+pub(crate) fn ask(target: RestoreTarget) -> RestoreAsk {
     RestoreAsk {
         target,
         names: PlanNames::default(),
@@ -38,16 +38,16 @@ fn ask(target: RestoreTarget) -> RestoreAsk {
     }
 }
 
-fn undo(turn_id: TurnId) -> RestoreAsk {
+pub(crate) fn undo(turn_id: TurnId) -> RestoreAsk {
     ask(RestoreTarget::Turn { turn_id })
 }
 
-fn redo(restore_id: RestoreId) -> RestoreAsk {
+pub(crate) fn redo(restore_id: RestoreId) -> RestoreAsk {
     ask(RestoreTarget::Restore { restore_id })
 }
 
 /// The turns of `session_id`'s own spans, in the order they began.
-fn turns(lab: &Lab, session_id: SessionId) -> Vec<TurnId> {
+pub(crate) fn turns(lab: &Lab, session_id: SessionId) -> Vec<TurnId> {
     lab.points(session_id)
         .into_iter()
         .filter(|point| point.reason == RestorePointReason::TurnStarted)
@@ -56,7 +56,7 @@ fn turns(lab: &Lab, session_id: SessionId) -> Vec<TurnId> {
 }
 
 /// Plan `ask` and make it at the plan's digest, as the person would.
-async fn restore(
+pub(crate) async fn restore(
     host: &InProcessSessionRuntime,
     lab: &Lab,
     session_id: SessionId,
@@ -68,7 +68,7 @@ async fn restore(
 }
 
 /// `ask` made, and completed: the session the conversation continues in.
-async fn completed(
+pub(crate) async fn completed(
     host: &InProcessSessionRuntime,
     lab: &Lab,
     session_id: SessionId,
@@ -93,7 +93,7 @@ fn journal(lab: &Lab, restore_id: RestoreId) -> RestoreJournal {
         .unwrap()
 }
 
-fn refusal(result: Result<impl std::fmt::Debug, RuntimeError>) -> String {
+pub(crate) fn refusal(result: Result<impl std::fmt::Debug, RuntimeError>) -> String {
     match result {
         Err(RuntimeError::Refused(why)) => why,
         other => panic!("expected a refusal, got {other:?}"),
@@ -110,7 +110,7 @@ fn continued_in(lab: &Lab, session_id: SessionId) -> Option<Continuation> {
 
 /// A session that made `made.txt` in one turn and changed the person's
 /// `notes.md` in the next.
-async fn two_turns(lab: &Lab) -> (InProcessSessionRuntime, SessionId, Vec<TurnId>) {
+pub(crate) async fn two_turns(lab: &Lab) -> (InProcessSessionRuntime, SessionId, Vec<TurnId>) {
     let host = lab.host(&[
         create("made.txt", "made\n"),
         text("made"),

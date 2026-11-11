@@ -489,6 +489,13 @@ impl WorkspaceService {
         Ok(restore::remember(&self.restore_cache, scan, recorded)?)
     }
 
+    /// Set the host's cache of what each file of a folder was aside: a folder
+    /// no restore point needs keeps nothing, and its next scan, a first again,
+    /// reads every file.
+    pub fn forget_scans(&self, workspace_id: WorkspaceId) {
+        restore::forget(&self.restore_cache, workspace_id);
+    }
+
     /// The same service, its walks bounded by `bounds` rather than
     /// [`walk::Bounds::HOST`]: for a test that shows a copy or a scan past its
     /// bounds refused without making a folder of the host's size.

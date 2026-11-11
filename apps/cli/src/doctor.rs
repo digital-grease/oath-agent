@@ -11,8 +11,8 @@
 //! It exits 0 when it finds no defect, 1 when it finds one, and 2 when it
 //! could not look. `--repair` runs the ordinary recovery a host runs at start,
 //! which records what it settles as any start does, and rebuilds memory's
-//! derived indexes, then looks again and reports what is left; it never invents
-//! a canonical fact.
+//! derived indexes and the restore store's `holders`, then looks again and
+//! reports what is left; it never invents a canonical fact.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -50,9 +50,10 @@ pub(crate) struct DoctorArgs {
 
     /// Repair what can be repaired without inventing anything: run the
     /// recovery a host runs at start, which settles what a stopped host left
-    /// and removes its temporaries, and rebuild memory's derived indexes. A
-    /// missing artifact, a mismatched digest and a gap in the event history
-    /// are reported and never repaired.
+    /// and removes its temporaries, and rebuild memory's derived indexes and
+    /// the restore store's count of what holds each content. A missing
+    /// artifact or restore content, a mismatched digest and a gap in the
+    /// event history are reported and never repaired.
     #[arg(long)]
     repair: bool,
 }
@@ -67,6 +68,9 @@ struct Repaired {
     temporaries: usize,
     /// Memory's derived indexes, rebuilt.
     index: Option<Rebuilt>,
+    /// The restore store's `holders`, rebuilt from each folder's latest
+    /// state: how many rows changed.
+    holders: Option<u64>,
 }
 
 /// What `doctor` found.
@@ -192,6 +196,18 @@ fn examine(
     let mut findings = Findings::default();
     oath_store::doctor::examine(db, &root, depth, &mut findings)?;
     oath_runtime::doctor::examine(db, &artifacts, data_dir, clock.now(), &mut findings)?;
+    // The restore store's, measured against the person's `[undo]`.
+    let undo = crate::config_in_effect().undo;
+    oath_store::doctor::restore_store(
+        db,
+        &paths::restore_root(data_dir),
+        depth,
+        &oath_store::doctor::RestoreBounds {
+            keep_bytes: undo.keep_bytes,
+            keep_present_bytes: undo.keep_present_bytes,
+        },
+        &mut findings,
+    )?;
     let totals = findings.totals();
     Ok((findings.into_vec(), totals))
 }
@@ -216,13 +232,19 @@ fn repair(cli: &Cli, data_dir: &Path) -> Result<Repaired, CliError> {
     drop(runtime);
     // Rebuilt whether or not a check would find it wrong: it is derived,
     // cheap to write again, and a rebuild is what proves it whole.
-    let db = Database::open_existing(DatabaseConfig::new(paths::database_path(data_dir)))?;
+    let db = Arc::new(Database::open_existing(DatabaseConfig::new(
+        paths::database_path(data_dir),
+    ))?);
     let index = oath_store::doctor::rebuild_memory_index(&db)?;
+    // And the restore store's `holders`, derived from each folder's latest
+    // state, the same way.
+    let holders = oath_store::doctor::rebuild_restore_holders(&db, &paths::restore_root(data_dir))?;
     Ok(Repaired {
         recovery: recovered.counts,
         recorded: recovered.completed.is_some(),
         temporaries,
         index: Some(index),
+        holders: Some(holders),
     })
 }
 
@@ -307,6 +329,9 @@ fn print_repaired(repaired: &Repaired) {
             index.text_rows, index.vectors_removed
         );
     }
+    if let Some(holders) = repaired.holders.filter(|holders| *holders > 0) {
+        println!("rebuilt   the restore store's holders, {holders} row(s)");
+    }
 }
 
 fn print_json(report: &Report) {
@@ -332,6 +357,7 @@ fn print_json(report: &Report) {
                 "text_rows": index.text_rows,
                 "vectors_removed": index.vectors_removed,
             })),
+            "restore_holders_rebuilt": repaired.holders,
         })
     });
     println!(

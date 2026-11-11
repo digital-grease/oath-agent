@@ -502,6 +502,27 @@ impl Lab {
         self.start_in(&self.workspace(), turns)
     }
 
+    /// [`Self::start`], the host's `[undo]` `settings`.
+    pub(crate) fn start_with(
+        &self,
+        turns: &[Value],
+        settings: UndoSettings,
+    ) -> InProcessSessionRuntime {
+        let mut recovery = HostRecovery::begin(
+            HostKind::Daemon,
+            Arc::clone(&self.db),
+            Arc::clone(&self.writer),
+            Arc::clone(&self.artifacts),
+            self.clock.clone(),
+        )
+        .unwrap()
+        .with_undo(Some(settings.clone()));
+        recovery.before_runtime(&self.state(), &self.cas).unwrap();
+        let runtime = self.build(self.config_with(turns, settings));
+        recovery.finish(&runtime).unwrap();
+        runtime
+    }
+
     /// [`Self::start`], the host's own folder `root`.
     pub(crate) fn start_in(&self, root: &Path, turns: &[Value]) -> InProcessSessionRuntime {
         let mut recovery = HostRecovery::begin(

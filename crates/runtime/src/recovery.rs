@@ -29,9 +29,11 @@
 //! 11. grants swept: past their time `EXPIRED`, past their bound `INVALID`
 //!     ([`crate::grant_sweep`]), after the turns, operations and tasks they
 //!     are bound to are settled;
-//! 12. approvals past their time expired; then, last of all, the artifacts
-//!     nothing references, stored more than a day before, collected, record
-//!     and content, with the blobs no record names
+//! 12. approvals past their time expired; then an expiry pass over each
+//!     folder the restore store holds anything of, and the restore store's
+//!     orphans removed, its temporaries and, past the grace, the blobs no
+//!     row names; then, last of all, the artifacts nothing references, stored more than a
+//!     day before, collected, record and content, with the blobs no record names
 //!     ([`oath_store::artifact::collection`]), once everything above has named what it
 //!     settled;
 //! 13. `recovery.completed`.
@@ -41,9 +43,9 @@
 //! turn that would have held it. A failure in any step stops the host, as a
 //! journal that can be neither completed nor undone always has, except step 4's ending of
 //! sandboxes no live host owns, which changes nothing canonical: what it cannot read or end
-//! is logged, and the host starts; and step 12's collection, which settles nothing a later
-//! step or a served request needs: one that fails removes nothing, its cursor where it was,
-//! and is logged, and the host starts.
+//! is logged, and the host starts; and step 12's expiry, orphans and collection, which
+//! settle nothing a later step or a served request needs: one that fails removes nothing,
+//! the collection's cursor where it was, and is logged, and the host starts.
 //!
 //! Every change is caused by `recovery.started`. A daemon writes it at every
 //! start, before the first step, and `recovery.completed` with what was done
@@ -367,6 +369,14 @@ impl HostRecovery {
                 })?
                 .len(),
         );
+        // Then what undo no longer keeps, one expiry pass over each folder
+        // the restore store holds anything of, and after it the restore
+        // store's orphans: every scan of this start's own, step 4's
+        // settling and step 8's closes, has committed by now, and the host
+        // serves nothing yet. Neither stops the start.
+        if let Some(points) = runtime.restore_points() {
+            points.expire_at_start(&self.cause);
+        }
         // Then the artifacts nothing references, after every step above has
         // named what it settled, so nothing recovery records is judged
         // unreferenced.

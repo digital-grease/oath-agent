@@ -36,6 +36,7 @@
 //! restore points then reading `EXPIRED` where an event names one. Which a
 //! person gets is backup.
 
+pub mod expiry;
 pub mod state;
 
 use std::collections::BTreeSet;
@@ -58,6 +59,7 @@ use crate::error::{StoreError, StoreResult};
 use crate::event::{EventWriter, StateMutation};
 use crate::repository::restore::{self as rows, RestoreBlob};
 
+pub use expiry::{Expired, Orphans, PASS_BLOBS, Retention};
 pub use state::{FolderState, ScanState, StateBlobContent, StateDifference};
 
 /// The most blobs one transaction under the writer renames into place and

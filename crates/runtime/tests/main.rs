@@ -79,6 +79,7 @@ mod restore_act;
 mod restore_conversation;
 mod restore_plan;
 mod restore_points;
+mod restore_retention;
 mod root_grants;
 mod sandbox_completion_acceptance;
 mod sandbox_reach;

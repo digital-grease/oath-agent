@@ -1019,3 +1019,91 @@ async fn a_restore_is_never_settled_while_a_dead_hosts_sandbox_may_write_its_fol
         Some(oath_core::restore::FolderOutcome::Written)
     );
 }
+
+// A scan's state is a blob its commit names that the store may have found
+// stored already and reused, and an expiry pass of another folder may take a
+// reused blob's row before that commit, when nothing else names it. The commit
+// checks the state's blob again and stores it again from its bytes, so no
+// scan's row names a blob that is gone; so is a change list.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_state_an_expiry_took_before_its_commit_is_stored_again() {
+    let lab = Lab::new(&[text("one")]);
+    let session_id = lab.runtime.create_session("one").await.unwrap();
+    lab.runtime
+        .prompt(session_id, "say one", crate::Cancellation::new())
+        .await
+        .unwrap();
+    let folder = rows::points_for_session(&lab.db.reader().unwrap(), session_id)
+        .unwrap()
+        .remove(0)
+        .workspace_id;
+    let points = lab.points();
+    lab.write("notes.md", "changed\n");
+    let scan = points
+        .workspaces
+        .scan_folder(&points.request(folder, false))
+        .unwrap();
+    let mut owns = Vec::new();
+    let (row, mutations) = points
+        .scan_record(&scan, lab.writer.ids().next(), lab.clock.now(), &mut owns)
+        .unwrap();
+    let digest = row.state_digest.clone().unwrap();
+    // Taken since by another folder's pass, its row and then its file.
+    rusqlite::Connection::open(lab.dir.path().join("state.db"))
+        .unwrap()
+        .execute(
+            "DELETE FROM restore_blobs WHERE digest = ?1",
+            [digest.to_string()],
+        )
+        .unwrap();
+    std::fs::remove_file(points.store.blob_path(&digest)).unwrap();
+    let event = NewEvent::builder(
+        StreamRef::system(),
+        lab.clock.now(),
+        DomainEvent::RestorePointsExpired(oath_core::event::RestorePointsExpired {
+            restore_points: 0,
+            scans: 0,
+            blobs: 1,
+            bytes: 1,
+        }),
+    )
+    .build();
+    points
+        .commit_scan(&scan, &owns, &event, &mutations)
+        .unwrap();
+    assert!(points.store.read(&digest).is_ok(), "its state stored again");
+    assert!(points.store.state_at(folder, row.seq).is_ok());
+}
+
+// An expiry pass is one folder's under its locks, so it never runs beside a
+// scan of the folder half recorded: while a scan holds them, it waits.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_expiry_pass_waits_for_a_scan_of_its_folder() {
+    let lab = Lab::new(&[text("one")]);
+    let session_id = lab.runtime.create_session("one").await.unwrap();
+    lab.runtime
+        .prompt(session_id, "say one", crate::Cancellation::new())
+        .await
+        .unwrap();
+    let folder = rows::points_for_session(&lab.db.reader().unwrap(), session_id)
+        .unwrap()
+        .remove(0)
+        .workspace_id;
+    let points = Arc::clone(lab.points());
+    let held = points.workspaces.lock_folder(folder).unwrap();
+    let (done, finished) = std::sync::mpsc::channel();
+    let passing = Arc::clone(&points);
+    let pass = std::thread::spawn(move || {
+        passing.expire(folder, None);
+        done.send(()).unwrap();
+    });
+    assert!(
+        finished.recv_timeout(Duration::from_millis(500)).is_err(),
+        "the pass waits for the folder's locks"
+    );
+    drop(held);
+    finished
+        .recv_timeout(Duration::from_secs(30))
+        .expect("and runs once they are let go");
+    pass.join().unwrap();
+}

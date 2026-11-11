@@ -380,13 +380,20 @@ impl InProcessSessionRuntime {
         };
         let stored = restore_rows::journal(&self.db.reader()?, restore_id)?
             .ok_or_else(|| RuntimeError::NotFound(format!("restore {restore_id}")))?;
-        Ok(RestoreMade {
+        let made = RestoreMade {
             restore_id,
             status: stored.status,
             folder_outcome: stored.folder_outcome,
             end,
             plan: act.plan,
-        })
+        };
+        // The restore's own point closed and the folder's locks let go: the
+        // folder's expiry pass, as after any restore point's close, caused by
+        // the restore's start. A journal left unsettled keeps every restore
+        // point it names.
+        drop(locks);
+        points.expire(folder.id, Some(started.id));
+        Ok(made)
     }
 
     /// The design refusals that hold under the folder's locks: a turn of the

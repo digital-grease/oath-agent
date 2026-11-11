@@ -275,7 +275,15 @@ impl Lab {
                 String::from_utf8_lossy(&output.stderr)
             )
         });
-        assert_eq!(report["findings"], json!([]), "{report:#}");
+        // What the session's restore points hold is information about undo,
+        // never something wrong: every other finding is.
+        let findings: Vec<&Value> = report["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|finding| finding["kind"] != "restore_points_held")
+            .collect();
+        assert!(findings.is_empty(), "{report:#}");
     }
 }
 

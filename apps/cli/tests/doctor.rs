@@ -340,7 +340,9 @@ fn a_host_stopped_mid_turn_leaves_defects_that_repair_settles() {
     assert!(stdout.contains("operations unknown 1"), "{stdout}");
     assert!(stdout.contains("grants expired 1"), "{stdout}");
     assert!(stdout.contains("operation_unknown"), "{stdout}");
-    assert!(stdout.contains("no defects; 1 for information"), "{stdout}");
+    // And what the session's restore points hold, information too.
+    assert!(stdout.contains("restore_points_held"), "{stdout}");
+    assert!(stdout.contains("no defects; 2 for information"), "{stdout}");
     assert!(
         scenario.events() > before,
         "recovery records what it settles"
@@ -453,8 +455,17 @@ fn the_totals_count_every_finding_past_the_listing_cap() {
     let (code, stdout, _) = scenario.doctor(&["--json", "--quick"]);
     assert_eq!(code, 0, "{stdout}");
     let report: serde_json::Value = serde_json::from_str(&stdout).unwrap();
-    assert_eq!(report["information"], planted, "{report}");
-    let findings = report["findings"].as_array().unwrap();
+    // Beside them, what the session's restore points hold, one finding for
+    // its folder.
+    let findings: Vec<&serde_json::Value> = report["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|finding| finding["kind"] != "restore_points_held")
+        .collect();
+    let held = report["findings"].as_array().unwrap().len() - findings.len();
+    assert_eq!(held, 1, "{report}");
+    assert_eq!(report["information"], planted + held, "{report}");
     assert_eq!(findings.len(), listed + 1, "the rest summed in one line");
     assert_eq!(
         findings[listed]["detail"],
@@ -462,7 +473,7 @@ fn the_totals_count_every_finding_past_the_listing_cap() {
     );
     let (_, stdout, _) = scenario.doctor(&["--quick"]);
     assert!(
-        stdout.contains(&format!("no defects; {planted} for information")),
+        stdout.contains(&format!("no defects; {} for information", planted + held)),
         "{stdout}"
     );
 }

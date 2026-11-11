@@ -543,7 +543,8 @@ impl RestorePoints {
     /// Close `span`'s restore point once its turn's `turn.waiting` or
     /// `turn.completed` is committed (`closing.caused_by`), on a thread of
     /// its own, waiting for its taking first: a span that ended with no
-    /// operation waits for its scan before its close.
+    /// operation waits for its scan before its close. Then, its locks let go,
+    /// the folder's expiry pass, one and bounded.
     pub(crate) async fn close(self: &Arc<Self>, mut span: Span, closing: Closing) {
         let Some(opened) = span.taken().await.cloned() else {
             return;
@@ -554,13 +555,19 @@ impl RestorePoints {
             // killed here leaves the point open, which the next start closes
             // `RECOVERY`.
             oath_core::failpoint!("restore_point.closing");
-            drop(points.close_point(
+            let (_, closed) = points.close_point(
                 &opened,
                 &closing,
                 &BTreeMap::new(),
                 None,
                 WhenUnscanned::CloseWithNothing,
-            ));
+            );
+            // Then the folder's expiry pass, the close's locks let go,
+            // bounded so a turn's end waits for no more than one, caused by the
+            // close it follows.
+            if closed {
+                points.expire(opened.workspace_id, Some(closing.event_id));
+            }
         })
         .await;
         if let Err(error) = closed {
@@ -677,17 +684,19 @@ impl RestorePoints {
 
     /// A scan's row, its state stored whole or as a difference from the
     /// folder's latest stored state (never from a scan that stored
-    /// nothing), and the mutations that record it and move what the folder
-    /// holds (contract).
+    /// nothing), the mutations that record it and move what the folder
+    /// holds (contract), and the state's blob, which the commit naming it
+    /// checks again ([`Own`]).
     fn scan_record(
         &self,
         scan: &RestoreScan,
         scan_id: WorkspaceScanId,
         at: Timestamp,
+        owns: &mut Vec<Own>,
     ) -> oath_store::StoreResult<(WorkspaceScan, Vec<StateMutation>)> {
         let latest = scan.latest.as_ref();
         let (whole, bytes) = state::next_blob(latest, &scan.state);
-        let (digest, _) = self.store.put(&bytes)?;
+        let digest = self.put_own(bytes, owns)?;
         let seq = rows::latest_scan(&self.db.reader()?, scan.workspace_id)?
             .map_or(1, |latest| latest.seq + 1);
         let row = WorkspaceScan {
@@ -714,6 +723,50 @@ impl RestorePoints {
             },
         ];
         Ok((row, mutations))
+    }
+
+    /// Store `bytes`, a scan's state or a span's change list, as a blob its
+    /// commit will name, kept among `owns` so that commit checks it again
+    /// ([`Self::commit_scan`]).
+    fn put_own(
+        &self,
+        bytes: Vec<u8>,
+        owns: &mut Vec<Own>,
+    ) -> oath_store::StoreResult<oath_core::artifact::ContentDigest> {
+        let (digest, _) = self.store.put(&bytes)?;
+        owns.push(Own {
+            digest: digest.clone(),
+            bytes,
+        });
+        Ok(digest)
+    }
+
+    /// Make the last commit of `scan`'s record, `commit_naming` makes it: every
+    /// content the scan reused, and every blob of `owns` the caller stored
+    /// itself, checked again in the commit's transaction, and any gone staged
+    /// again, from the folder or from its bytes, and the commit made again. A
+    /// state or a change list the store found stored already is reused, and an
+    /// expiry pass of another folder may take its row before this commit when
+    /// nothing else names it; so is a content.
+    fn commit_scan(
+        &self,
+        scan: &RestoreScan,
+        owns: &[Own],
+        event: &NewEvent,
+        mutations: &[StateMutation],
+    ) -> oath_store::StoreResult<()> {
+        let mut reused = scan.reused.clone();
+        reused.extend(owns.iter().map(|own| own.digest.clone()));
+        self.store.commit_naming(
+            &self.writer,
+            &reused,
+            &mut |digest| match owns.iter().find(|own| &own.digest == digest) {
+                Some(own) => self.store.stage(&own.bytes).map(Some),
+                None => scan.restage(digest),
+            },
+            &mut || vec![(event.clone(), mutations.to_vec())],
+        )?;
+        Ok(())
     }
 
     /// A scan that stored nothing, recorded `NONE` with why, next in the
@@ -818,7 +871,8 @@ impl RestorePoints {
         scan: &RestoreScan,
         journal: Option<&StateMutation>,
     ) -> oath_store::StoreResult<WorkspaceScan> {
-        let (row, mut mutations) = self.scan_record(scan, taking.scan_id, taking.at)?;
+        let mut owns = Vec::new();
+        let (row, mut mutations) = self.scan_record(scan, taking.scan_id, taking.at, &mut owns)?;
         let point = Self::point(taking, scan.coverage, scan.left_out.clone());
         let event = Self::taken_event(taking, &row, &point);
         mutations.push(StateMutation::InsertRestorePoint(Box::new(point)));
@@ -828,12 +882,7 @@ impl RestorePoints {
         if let Some(change) = journal {
             mutations.push(change.clone());
         }
-        self.store.commit_naming(
-            &self.writer,
-            &scan.reused,
-            &mut |digest| scan.restage(digest),
-            &mut || vec![(event.clone(), mutations.clone())],
-        )?;
+        self.commit_scan(scan, &owns, &event, &mutations)?;
         Ok(row)
     }
 
@@ -1125,13 +1174,15 @@ impl RestorePoints {
             // Taken with nothing: no state to tell the span's changes by.
             None => Vec::new(),
         };
+        let mut owns = Vec::new();
         let changes_digest = if entries.is_empty() {
             None
         } else {
-            Some(self.store.put(&state::encode_change_list(&entries)?)?.0)
+            Some(self.put_own(state::encode_change_list(&entries)?, &mut owns)?)
         };
         let overlapped = restore_writers::overlapped_sessions(&self.db.reader()?, &span)?;
-        let (row, mut mutations) = self.scan_record(scan, closing.scan_id, closing.at)?;
+        let (row, mut mutations) =
+            self.scan_record(scan, closing.scan_id, closing.at, &mut owns)?;
         let close = rows::RestorePointClose {
             point_id: opened.point_id,
             closed_scan_id: row.id,
@@ -1147,12 +1198,7 @@ impl RestorePoints {
         };
         let event = self.closed_event(opened, closing, &close);
         mutations.push(StateMutation::CloseRestorePoint(Box::new(close)));
-        self.store.commit_naming(
-            &self.writer,
-            &scan.reused,
-            &mut |digest| scan.restage(digest),
-            &mut || vec![(event.clone(), mutations.clone())],
-        )?;
+        self.commit_scan(scan, &owns, &event, &mutations)?;
         Ok(row)
     }
 
@@ -1377,6 +1423,15 @@ fn stored_cut(scan: &WorkspaceScan, state: &ScanState) -> bool {
     scan.not_kept.get(&NotKept::PastBound).copied().unwrap_or(0) > recorded
 }
 
+/// A blob a scan's record names that its caller stored itself, its state or
+/// its change list, with its bytes, so the commit naming it can check it
+/// again and store it again where it is gone.
+#[derive(Debug)]
+pub(crate) struct Own {
+    digest: oath_core::artifact::ContentDigest,
+    bytes: Vec<u8>,
+}
+
 /// What a root turn's runner takes its restore points with (`crate::turn`):
 /// the host's, and the checkpoint before the turn, which the turn's first
 /// span names. A runner with none takes none: a child's, a lab's, an
@@ -1459,6 +1514,8 @@ pub(crate) fn span_changes(
     }
     out
 }
+
+mod retention;
 
 #[cfg(test)]
 mod tests;

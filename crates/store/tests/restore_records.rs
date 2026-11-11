@@ -32,7 +32,7 @@ use oath_store::repository::restore;
 use oath_store::{StateMutation, StoreError};
 use rusqlite::Connection;
 
-fn unit(
+pub(crate) fn unit(
     _: oath_core::authority::EvidenceAuthority,
     _: &[oath_core::memory::MemoryEvidence],
     _: bool,
@@ -55,7 +55,7 @@ fn commit(
 }
 
 /// A folder's root workspace.
-fn folder(h: &Harness) -> Workspace {
+pub(crate) fn folder(h: &Harness) -> Workspace {
     let workspace = Workspace {
         id: h.world.next_id(),
         backend: WorkspaceBackendKind::HostDirectory,
@@ -83,7 +83,7 @@ fn folder(h: &Harness) -> Workspace {
 }
 
 /// A running turn of `b`'s session.
-fn turn(h: &Harness, b: &Bootstrap) -> TurnId {
+pub(crate) fn turn(h: &Harness, b: &Bootstrap) -> TurnId {
     let turn = Turn {
         agent_id: None,
         id: h.world.next_id(),
@@ -116,7 +116,7 @@ fn turn(h: &Harness, b: &Bootstrap) -> TurnId {
 }
 
 /// A runtime checkpoint of `b`'s session at a message of its own.
-fn checkpoint(h: &Harness, b: &Bootstrap) -> CheckpointId {
+pub(crate) fn checkpoint(h: &Harness, b: &Bootstrap) -> CheckpointId {
     let said = h
         .writer
         .commit(h.user_message(b.session_id, "before the turn"), Vec::new())
@@ -255,7 +255,7 @@ fn plan(h: &Harness) -> ArtifactId {
         .id
 }
 
-fn a_journal(
+pub(crate) fn a_journal(
     h: &Harness,
     (session, by): (SessionId, PrincipalId),
     folder: &Workspace,
@@ -288,7 +288,11 @@ fn a_journal(
 
 /// Record `journal` with `paths`, committed beside an event that names no
 /// artifact, so what keeps its plan is the journal alone.
-fn open(h: &Harness, journal: &RestoreJournal, paths: &[&str]) -> Result<(), StoreError> {
+pub(crate) fn open(
+    h: &Harness,
+    journal: &RestoreJournal,
+    paths: &[&str],
+) -> Result<(), StoreError> {
     h.writer
         .commit(
             h.user_message(journal.session_id, "undo it"),
@@ -303,7 +307,7 @@ fn open(h: &Harness, journal: &RestoreJournal, paths: &[&str]) -> Result<(), Sto
 /// A connection to the harness's store that stores nothing of its own
 /// accord: foreign keys off, so one row's values are judged by its table's
 /// checks alone.
-fn raw(h: &Harness) -> Connection {
+pub(crate) fn raw(h: &Harness) -> Connection {
     let c = Connection::open(h.dir.path().join("state.db")).unwrap();
     c.busy_timeout(std::time::Duration::from_secs(5)).unwrap();
     c.pragma_update(None, "foreign_keys", "OFF").unwrap();
@@ -311,7 +315,7 @@ fn raw(h: &Harness) -> Connection {
 }
 
 /// End every turn of the store, as a deletion requires.
-fn end_turns(h: &Harness) {
+pub(crate) fn end_turns(h: &Harness) {
     raw(h)
         .execute(
             "UPDATE turns SET status = 'COMPLETED', completed_at = started_at",

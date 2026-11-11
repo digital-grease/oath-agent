@@ -29,6 +29,7 @@ mod repository_session_task;
 mod repository_taint_instruction;
 mod repository_workspace;
 mod restore_records;
+mod restore_retention;
 mod restore_store;
 mod restore_writers;
 mod schema_invariants;

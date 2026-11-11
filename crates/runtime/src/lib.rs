@@ -340,6 +340,14 @@
 //! refused naming that session; the fork's first root turn begins with a restore notice beside the fork notice
 //! ([`restores::fork_notice_text`]).
 //!
+//! Retention: an expiry pass over a folder after each restore point's close, a turn's on its close's thread and a
+//! restore's once it lets the folder's locks go, after a session's deletion, and in [`recovery`]'s step 12 over every
+//! folder the restore store holds, followed there by the restore store's orphans' removal; each pass one folder's
+//! under its locks and bounded, applying `[undo]`'s `keep_turns`, `keep_days` and `keep_bytes`
+//! (`restore_points::UndoSettings::retention`). A scan's own state and change list, which an expiry of another folder
+//! may take while they are reused, are checked again at its commit and stored again from their bytes. Doctor's
+//! restore findings are the store's (`oath_store::doctor::restore_store`).
+//!
 //! # What is deliberately absent
 //!
 //! * **Orchestration past depth one.** Children run while their parent

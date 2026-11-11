@@ -1227,6 +1227,107 @@ pub fn whole_at_or_before(
         .transpose()
 }
 
+/// The latest scan of a folder that stored a state still kept: where its
+/// latest state is read, and the start of what expiry keeps where no restore
+/// point of the folder is open.
+///
+/// # Errors
+///
+/// As [`blob`].
+pub fn latest_stored_scan(
+    connection: &Connection,
+    workspace_id: WorkspaceId,
+) -> StoreResult<Option<WorkspaceScan>> {
+    connection
+        .query_row(
+            &format!(
+                "SELECT {SCAN_COLUMNS} FROM workspace_scans
+                 WHERE workspace_id = ?1 AND status = 'KEPT' AND state_digest IS NOT NULL
+                 ORDER BY seq DESC LIMIT 1"
+            ),
+            [workspace_id.to_string()],
+            |row| Ok(scan_from_row(row)),
+        )
+        .optional()?
+        .transpose()
+}
+
+/// Every restore point of a folder, of every session and state, oldest
+/// first: what retention judges.
+///
+/// # Errors
+///
+/// As [`blob`].
+pub fn points_in_folder(
+    connection: &Connection,
+    workspace_id: WorkspaceId,
+) -> StoreResult<Vec<RestorePoint>> {
+    let mut statement = connection.prepare(&format!(
+        "SELECT {POINT_COLUMNS} FROM restore_points WHERE workspace_id = ?1
+         ORDER BY taken_at, id"
+    ))?;
+    let mut rows = statement.query([workspace_id.to_string()])?;
+    let mut out = Vec::new();
+    while let Some(row) = rows.next()? {
+        out.push(point_from_row(row)?);
+    }
+    Ok(out)
+}
+
+/// Every folder the restore store holds anything of, a scan, a content or
+/// a restore point, by its root workspace: what a host's start passes over
+/// for expiry.
+///
+/// # Errors
+///
+/// As [`blob`].
+pub fn restore_folders(connection: &Connection) -> StoreResult<Vec<WorkspaceId>> {
+    let mut statement = connection.prepare(
+        "SELECT workspace_id FROM workspace_scans
+         UNION SELECT workspace_id FROM restore_contents
+         UNION SELECT workspace_id FROM restore_points
+         ORDER BY 1",
+    )?;
+    let found: Vec<String> = statement
+        .query_map([], |row| row.get(0))?
+        .collect::<Result<_, _>>()?;
+    found
+        .iter()
+        .map(|raw| id_from_sql(SCANS, "workspace_id", raw))
+        .collect()
+}
+
+/// Every blob row no row of the restore store names, by digest, with when
+/// it was stored: a batch's rows a killed scan left, or a scan's still
+/// being written, named only by its last commit. Only the orphans' removal at a
+/// host's start reads it, past the grace.
+///
+/// # Errors
+///
+/// As [`blob`].
+pub fn unnamed_blobs(connection: &Connection) -> StoreResult<Vec<(ContentDigest, Timestamp)>> {
+    let mut statement = connection.prepare(
+        "SELECT b.digest, b.stored_at FROM restore_blobs b
+         WHERE NOT EXISTS (SELECT 1 FROM restore_contents c WHERE c.digest = b.digest)
+           AND NOT EXISTS (SELECT 1 FROM restore_point_contents pc WHERE pc.digest = b.digest)
+           AND NOT EXISTS (SELECT 1 FROM workspace_scans s WHERE s.state_digest = b.digest)
+           AND NOT EXISTS (SELECT 1 FROM restore_points p WHERE p.changes_digest = b.digest)
+         ORDER BY b.digest",
+    )?;
+    let found: Vec<(String, String)> = statement
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+        .collect::<Result<_, _>>()?;
+    found
+        .iter()
+        .map(|(digest, at)| {
+            Ok((
+                digest_from_sql(BLOBS, "digest", digest)?,
+                timestamp_from_sql(BLOBS, "stored_at", at)?,
+            ))
+        })
+        .collect()
+}
+
 /// A restore point's close, set once from `OPEN`: the scan that closed it and
 /// how, its changes counted by kind and by writer, its change list in the
 /// restore store, the contents that list needs, which `restore_point_contents`

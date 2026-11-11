@@ -184,6 +184,16 @@ pub enum FindingKind {
     /// unreachable or a temporary in it someone's. Its folder refuses turns and
     /// prompts meanwhile.
     RestoreOpen,
+    /// A blob a kept or open restore point needs that the restore store
+    /// lacks, or whose content does not match its digest: undoing that
+    /// restore point cannot put back what the blob held. Never repaired: a
+    /// missing content would be invented.
+    RestoreContentMissing,
+    /// What a folder's restore points hold: how many are kept and of how
+    /// many sessions, the oldest, its past versions against `keep_bytes`
+    /// and its present content against `keep_present_bytes`, and every
+    /// directory they leave out with the `[undo]` line that would change it.
+    RestorePointsHeld,
 }
 
 impl FindingKind {
@@ -233,6 +243,8 @@ impl FindingKind {
             Self::GrantPublicSuffix => "grant_public_suffix",
             Self::EnvironmentLinkedToCache => "environment_linked_to_cache",
             Self::RestoreOpen => "restore_open",
+            Self::RestoreContentMissing => "restore_content_missing",
+            Self::RestorePointsHeld => "restore_points_held",
         }
     }
 
@@ -263,7 +275,9 @@ impl FindingKind {
     /// the broker already honours neither, and only the person can say which
     /// host beneath the suffix they meant. An environment linked to `uv`'s
     /// cache is information: the host makes it again at its next use, and
-    /// nothing has changed it.
+    /// nothing has changed it. What a folder's restore points hold is
+    /// information, for the person to lower with `[undo]`'s `keep_*` or to
+    /// change with its `include` and `exclude`.
     #[must_use]
     pub const fn weight(self, strict: bool) -> Weight {
         match self {
@@ -285,7 +299,8 @@ impl FindingKind {
             | Self::DataDirectoryExposed
             | Self::DiskSpaceLow
             | Self::GrantPublicSuffix
-            | Self::EnvironmentLinkedToCache => Weight::Information,
+            | Self::EnvironmentLinkedToCache
+            | Self::RestorePointsHeld => Weight::Information,
             _ => Weight::Defect,
         }
     }
@@ -1326,4 +1341,412 @@ fn public_suffix_scopes(reader: &Connection, findings: &mut Findings) -> StoreRe
         }
     }
     Ok(())
+}
+
+/// What `restore_points_held` measures each folder's holdings against: the
+/// person's `[undo] keep_bytes` and `keep_present_bytes`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RestoreBounds {
+    /// A folder's past versions kept, in bytes of content.
+    pub keep_bytes: u64,
+    /// A folder's present content kept, in bytes of content.
+    pub keep_present_bytes: u64,
+}
+
+/// The most restore points a `restore_content_missing` finding names; the
+/// rest are counted. **Provisional**: a person needs the first few to know
+/// which turns cannot be put back, and the count for the rest.
+const POINTS_NAMED: usize = 5;
+
+/// The most directories `restore_points_held` names for a folder, the
+/// largest first ('s ten).
+const LEFT_OUT_NAMED: usize = 10;
+
+/// The restore store's three checks, of the store rooted at `restore_root`,
+/// read and never changed:
+///
+/// - `restore_content_missing`, a defect: each blob a kept or open restore
+///   point needs, its change list and the contents it names, or, for an
+///   open one, its opening state and what that state holds, that the store
+///   lacks, by row or by file, or whose content does not match its digest
+///   (by its size alone at `--quick`), naming the restore points it leaves
+///   short; never repaired, since a missing content would be invented;
+/// - `index_stale`, for a folder whose `restore_contents.holders`, a count
+///   derived from its latest state, disagrees with that state: `--repair`
+///   rebuilds it ([`rebuild_restore_holders`]);
+/// - `restore_points_held`, information: for each folder with restore
+///   points kept or open, how many and of how many sessions, the oldest,
+///   its past versions against `keep_bytes`, its present content against
+///   `keep_present_bytes`, and every directory they leave out, at most ten,
+///   the largest first, each with why and the `[undo]` line that would
+///   change it.
+///
+/// # Errors
+///
+/// Returns the store's error when the rows cannot be read.
+pub fn restore_store(
+    db: &std::sync::Arc<Database>,
+    restore_root: &Path,
+    depth: ArtifactDepth,
+    bounds: &RestoreBounds,
+    findings: &mut Findings,
+) -> StoreResult<()> {
+    use crate::repository::restore as rows;
+    let clock: std::sync::Arc<dyn oath_core::time::Clock> =
+        std::sync::Arc::new(oath_core::time::SystemClock);
+    let store =
+        crate::restore::RestoreStore::open_existing(restore_root, std::sync::Arc::clone(db), clock);
+    let reader = db.reader()?;
+    for folder in rows::restore_folders(&reader)? {
+        let points = rows::points_in_folder(&reader, folder)?;
+        restore_content(&reader, &store, &points, depth, findings)?;
+        restore_holders(&reader, &store, folder, findings)?;
+        restore_held(&reader, folder, &points, bounds, findings)?;
+    }
+    Ok(())
+}
+
+/// What a folder's kept and open restore points need of the restore store,
+/// and which of them need each blob.
+fn restore_needs(
+    reader: &Connection,
+    store: &crate::restore::RestoreStore,
+    points: &[oath_core::restore::RestorePoint],
+) -> StoreResult<BTreeMap<ContentDigest, BTreeSet<oath_core::ids::RestorePointId>>> {
+    use crate::repository::restore as rows;
+    use oath_core::restore::RestorePointStatus;
+    let mut needs: BTreeMap<ContentDigest, BTreeSet<oath_core::ids::RestorePointId>> =
+        BTreeMap::new();
+    let mut need = |digest: ContentDigest, point| {
+        needs.entry(digest).or_default().insert(point);
+    };
+    for point in points {
+        match point.status {
+            RestorePointStatus::Expired => {}
+            RestorePointStatus::Closed => {
+                if let Some(digest) = &point.changes_digest {
+                    need(digest.clone(), point.id);
+                }
+                for digest in rows::point_contents(reader, point.id)? {
+                    need(digest, point.id);
+                }
+            }
+            // An open one needs its opening state to be closed, every scan
+            // it is read through, and what that state holds to be put back.
+            RestorePointStatus::Open => {
+                let Some(opened) = rows::scan(reader, point.opened_scan_id)? else {
+                    continue;
+                };
+                if opened.state_digest.is_none() {
+                    continue;
+                }
+                if let Some(whole) =
+                    rows::whole_at_or_before(reader, point.workspace_id, opened.seq)?
+                {
+                    for scan in rows::scans_for_folder(reader, point.workspace_id, whole.seq)? {
+                        if scan.seq > opened.seq {
+                            break;
+                        }
+                        if let Some(digest) = scan.state_digest {
+                            need(digest, point.id);
+                        }
+                    }
+                }
+                if let Ok(state) = store.state_at(point.workspace_id, opened.seq) {
+                    for digest in state.state.held().into_keys() {
+                        need(digest, point.id);
+                    }
+                }
+            }
+        }
+    }
+    Ok(needs)
+}
+
+/// `restore_content_missing` for one folder's restore points.
+fn restore_content(
+    reader: &Connection,
+    store: &crate::restore::RestoreStore,
+    points: &[oath_core::restore::RestorePoint],
+    depth: ArtifactDepth,
+    findings: &mut Findings,
+) -> StoreResult<()> {
+    use crate::repository::restore as rows;
+    for (digest, short) in restore_needs(reader, store, points)? {
+        let wrong = match rows::blob(reader, &digest)? {
+            None => Some("the restore store has no row for it"),
+            Some(blob) => match depth {
+                ArtifactDepth::Rehash => match store.read(&digest) {
+                    Ok(_) => None,
+                    Err(StoreError::RestoreContentGone { .. }) => {
+                        Some("the restore store lacks its file")
+                    }
+                    Err(StoreError::RestoreContentCorrupt { .. }) => {
+                        Some("its file does not match its digest")
+                    }
+                    Err(other) => return Err(other),
+                },
+                ArtifactDepth::Sizes => match std::fs::metadata(store.blob_path(&digest)) {
+                    Err(_) => Some("the restore store lacks its file"),
+                    Ok(metadata) if metadata.len() != blob.stored_size => {
+                        Some("its file is not the size its row records")
+                    }
+                    Ok(_) => None,
+                },
+            },
+        };
+        let Some(wrong) = wrong else {
+            continue;
+        };
+        let mut named: Vec<String> = short
+            .iter()
+            .take(POINTS_NAMED)
+            .map(ToString::to_string)
+            .collect();
+        if short.len() > POINTS_NAMED {
+            named.push(format!("and {} more", short.len() - POINTS_NAMED));
+        }
+        findings.push(Finding::new(
+            FindingKind::RestoreContentMissing,
+            format!("restore content {digest}"),
+            format!(
+                "{wrong}; it leaves restore point(s) {} short: undoing them cannot put back \
+                 what it held, and nothing can make it again",
+                named.join(", ")
+            ),
+            None,
+        ));
+    }
+    Ok(())
+}
+
+/// `holders` checked against the folder's latest state, as `index_stale`.
+fn restore_holders(
+    reader: &Connection,
+    store: &crate::restore::RestoreStore,
+    folder: oath_core::ids::WorkspaceId,
+    findings: &mut Findings,
+) -> StoreResult<()> {
+    let Some(expected) = expected_holders(store, folder)? else {
+        return Ok(());
+    };
+    let stored: BTreeMap<ContentDigest, u64> =
+        crate::repository::restore::contents_for_folder(reader, folder)?
+            .into_iter()
+            .map(|content| (content.digest, content.holders))
+            .collect();
+    let wrong = expected
+        .keys()
+        .chain(stored.keys())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .filter(|digest| {
+            expected.get(*digest).copied().unwrap_or(0) != stored.get(*digest).copied().unwrap_or(0)
+        })
+        .count();
+    if wrong > 0 {
+        findings.push(Finding::new(
+            FindingKind::IndexStale,
+            format!("restore contents of folder {folder}"),
+            format!(
+                "{wrong} content(s) whose holders, the paths of the folder's latest state \
+                 holding each, disagree with that state"
+            ),
+            Some(Repair::RebuildIndex),
+        ));
+    }
+    Ok(())
+}
+
+/// How many paths of `folder`'s latest state hold each content, as a scan
+/// counts them: `None` where the latest state cannot be read, which
+/// `restore_content_missing` reports.
+fn expected_holders(
+    store: &crate::restore::RestoreStore,
+    folder: oath_core::ids::WorkspaceId,
+) -> StoreResult<Option<BTreeMap<ContentDigest, u64>>> {
+    match store.latest_state(folder) {
+        Ok(Some(latest)) => Ok(Some(latest.state.held())),
+        Ok(None) => Ok(Some(BTreeMap::new())),
+        Err(
+            StoreError::NotFound { .. }
+            | StoreError::RestoreContentGone { .. }
+            | StoreError::RestoreContentCorrupt { .. }
+            | StoreError::CorruptRow { .. },
+        ) => Ok(None),
+        Err(other) => Err(other),
+    }
+}
+
+/// `restore_points_held` for one folder.
+fn restore_held(
+    reader: &Connection,
+    folder: oath_core::ids::WorkspaceId,
+    points: &[oath_core::restore::RestorePoint],
+    bounds: &RestoreBounds,
+    findings: &mut Findings,
+) -> StoreResult<()> {
+    use crate::repository::restore as rows;
+    use oath_core::restore::RestorePointStatus;
+    let kept: Vec<_> = points
+        .iter()
+        .filter(|point| point.status != RestorePointStatus::Expired)
+        .collect();
+    let Some(oldest) = kept.first() else {
+        return Ok(());
+    };
+    let sessions: BTreeSet<_> = kept.iter().map(|point| point.session_id).collect();
+    let contents = rows::contents_for_folder(reader, folder)?;
+    let held: BTreeSet<&ContentDigest> = contents
+        .iter()
+        .filter(|content| content.holders > 0)
+        .map(|content| &content.digest)
+        .collect();
+    let size = |digest: &ContentDigest| -> StoreResult<u64> {
+        Ok(rows::blob(reader, digest)?.map_or(0, |blob| blob.size))
+    };
+    let mut present = 0u64;
+    for digest in &held {
+        present = present.saturating_add(size(digest)?);
+    }
+    let mut needed = BTreeSet::new();
+    for point in kept
+        .iter()
+        .filter(|point| point.status == RestorePointStatus::Closed)
+    {
+        needed.extend(rows::point_contents(reader, point.id)?);
+    }
+    let mut past = 0u64;
+    for digest in needed.iter().filter(|digest| !held.contains(digest)) {
+        past = past.saturating_add(size(digest)?);
+    }
+    // Each directory once, as its latest kept restore point measured it.
+    let mut left: BTreeMap<&str, &oath_core::restore::LeftOutDirectory> = BTreeMap::new();
+    for point in &kept {
+        for directory in &point.left_out {
+            left.insert(&directory.path, directory);
+        }
+    }
+    let mut left: Vec<_> = left.into_values().collect();
+    left.sort_by(|a, b| {
+        (b.bytes, b.entries)
+            .cmp(&(a.bytes, a.entries))
+            .then_with(|| a.path.cmp(&b.path))
+    });
+    let mut detail = format!(
+        "{} restore point(s) kept or open, of {} session(s), the oldest taken {}; {past} \
+         byte(s) of past versions against keep_bytes {}; {present} byte(s) of present content \
+         against keep_present_bytes {}",
+        kept.len(),
+        sessions.len(),
+        oldest.taken_at.to_rfc3339(),
+        bounds.keep_bytes,
+        bounds.keep_present_bytes,
+    );
+    if !left.is_empty() {
+        let named: Vec<String> = left
+            .iter()
+            .take(LEFT_OUT_NAMED)
+            .map(|directory| {
+                format!(
+                    "{} ({}, {} entries and {} bytes as far as measured): {}",
+                    serde_json::to_string(&directory.path).unwrap_or_default(),
+                    match directory.why {
+                        oath_core::restore::NotKept::Ignored => "a large ignored directory",
+                        oath_core::restore::NotKept::FolderBound => "past the folder's bound",
+                        _ => "past the walk's entries",
+                    },
+                    directory.entries,
+                    directory.bytes,
+                    directory.line(),
+                )
+            })
+            .collect();
+        detail.push_str(&format!("; they leave out {}", named.join("; ")));
+        if left.len() > LEFT_OUT_NAMED {
+            detail.push_str(&format!(
+                "; and {} more directory(ies)",
+                left.len() - LEFT_OUT_NAMED
+            ));
+        }
+    }
+    findings.push(Finding::new(
+        FindingKind::RestorePointsHeld,
+        format!("restore points of folder {folder}"),
+        detail,
+        None,
+    ));
+    Ok(())
+}
+
+/// Rebuild each folder's `restore_contents.holders`, a count derived from
+/// its latest state, for `--repair`: each content's holders set to the paths of
+/// that state holding it, a content no longer held released at the folder's
+/// latest scan, so no open restore point taken before is left short by its
+/// removal, and one held with no row recorded. Derived state only: nothing
+/// canonical changes and no event is recorded, as [`rebuild_memory_index`]
+/// rebuilds memory's. Run under the host lock, so no scan moves the counts
+/// meanwhile. Returns how many rows changed.
+///
+/// # Errors
+///
+/// Returns the store's error; a folder's transaction then changes nothing.
+pub fn rebuild_restore_holders(
+    db: &std::sync::Arc<Database>,
+    restore_root: &Path,
+) -> StoreResult<u64> {
+    use crate::repository::restore as rows;
+    let clock: std::sync::Arc<dyn oath_core::time::Clock> =
+        std::sync::Arc::new(oath_core::time::SystemClock);
+    let store =
+        crate::restore::RestoreStore::open_existing(restore_root, std::sync::Arc::clone(db), clock);
+    let folders = rows::restore_folders(&db.reader()?)?;
+    let mut changed = 0u64;
+    for folder in folders {
+        let Some(expected) = expected_holders(&store, folder)? else {
+            continue;
+        };
+        let mut connection = db.writer();
+        let tx = connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let latest = rows::latest_scan(&tx, folder)?.map_or(1, |scan| scan.seq);
+        let stored: BTreeMap<ContentDigest, u64> = rows::contents_for_folder(&tx, folder)?
+            .into_iter()
+            .map(|content| (content.digest, content.holders))
+            .collect();
+        for (digest, holders) in &stored {
+            let want = expected.get(digest).copied().unwrap_or(0);
+            if want == *holders {
+                continue;
+            }
+            let released = (want == 0).then_some(latest);
+            tx.execute(
+                "UPDATE restore_contents SET holders = ?3, released_seq = ?4
+                 WHERE workspace_id = ?1 AND digest = ?2",
+                rusqlite::params![
+                    folder.to_string(),
+                    digest.to_string(),
+                    i64::try_from(want).unwrap_or(i64::MAX),
+                    released.map(|seq| i64::try_from(seq).unwrap_or(i64::MAX)),
+                ],
+            )?;
+            changed += 1;
+        }
+        for (digest, holders) in &expected {
+            if stored.contains_key(digest) || rows::blob(&tx, digest)?.is_none() {
+                continue;
+            }
+            tx.execute(
+                "INSERT INTO restore_contents (workspace_id, digest, holders, released_seq)
+                 VALUES (?1, ?2, ?3, NULL)",
+                rusqlite::params![
+                    folder.to_string(),
+                    digest.to_string(),
+                    i64::try_from(*holders).unwrap_or(i64::MAX),
+                ],
+            )?;
+            changed += 1;
+        }
+        tx.commit()?;
+    }
+    Ok(changed)
 }
