@@ -18,6 +18,7 @@
 //! aside with a notice, and the policy beneath stays in effect, so a bad
 //! file fails closed to the numbers already trusted.
 
+use oath_core::config_error::{ConfigError, ConfigErrorKind, ConfigFault, ConfigLayer, KeyPath};
 use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
@@ -152,16 +153,30 @@ impl HarnessFile {
 ///
 /// Says what is wrong with it.
 pub fn parse(text: &str) -> Result<HarnessFile, String> {
-    let raw: Raw =
-        toml::from_str(text).map_err(|e| format!("not a harness file: {}", e.message()))?;
+    parse_faulted(text).map_err(|fault| fault.to_string())
+}
+
+/// Read a harness file's text, what refuses it said as a
+/// [`ConfigFault`]: its kind, its key's path and the parser's span, never
+/// a value.
+///
+/// # Errors
+///
+/// The fault that sets the file aside.
+pub fn parse_faulted(text: &str) -> Result<HarnessFile, ConfigFault> {
+    let raw: Raw = toml::from_str(text).map_err(|e| ConfigFault::from_toml(text, &e))?;
     if raw.schema_version != HARNESS_FILE_VERSION {
-        return Err(format!(
-            "schema_version {} is not {HARNESS_FILE_VERSION}",
-            raw.schema_version
+        return Err(ConfigFault::new(
+            ConfigErrorKind::Version,
+            KeyPath::of(&["schema_version"]),
+            format!("is not {HARNESS_FILE_VERSION}, the version this build reads"),
         ));
     }
     if raw.version == Some(0) {
-        return Err("a version is from 1".to_owned());
+        return Err(ConfigFault::invalid(
+            KeyPath::of(&["version"]),
+            "a version is from 1",
+        ));
     }
     Ok(HarnessFile {
         version: raw.version,
@@ -178,16 +193,39 @@ pub fn parse(text: &str) -> Result<HarnessFile, String> {
 ///
 /// Says why it cannot be read or is not a harness file.
 pub fn read_file(path: &Path) -> Result<HarnessFile, String> {
+    read_file_in(path, None).map_err(|error| error.to_string())
+}
+
+/// Read the harness file at `path`, of `layer`, what refuses it placed in
+/// the file.
+///
+/// # Errors
+///
+/// The [`ConfigError`] that sets it aside.
+pub fn read_file_in(path: &Path, layer: Option<ConfigLayer>) -> Result<HarnessFile, ConfigError> {
     use std::io::Read as _;
     let mut bytes = Vec::new();
     std::fs::File::open(path)
         .and_then(|f| f.take(MAX_HARNESS_FILE_BYTES + 1).read_to_end(&mut bytes))
-        .map_err(|e| format!("cannot be read: {e}"))?;
+        .map_err(|e| {
+            ConfigError::of_file(
+                path,
+                layer,
+                ConfigErrorKind::Syntax,
+                format!("cannot be read: {e}"),
+            )
+        })?;
     if bytes.len() as u64 > MAX_HARNESS_FILE_BYTES {
-        return Err(format!("larger than {MAX_HARNESS_FILE_BYTES} bytes"));
+        return Err(ConfigError::of_file(
+            path,
+            layer,
+            ConfigErrorKind::TooLarge,
+            format!("larger than {MAX_HARNESS_FILE_BYTES} bytes"),
+        ));
     }
-    let text = String::from_utf8(bytes).map_err(|_| "not UTF-8".to_owned())?;
-    parse(&text)
+    let text = String::from_utf8(bytes)
+        .map_err(|_| ConfigError::of_file(path, layer, ConfigErrorKind::Syntax, "not UTF-8"))?;
+    parse_faulted(&text).map_err(|fault| ConfigError::in_file(path, layer, &text, fault))
 }
 
 /// The policy in effect, and how it came to be.
@@ -231,7 +269,18 @@ pub fn load(directories: &HarnessDirectories) -> InEffect {
         if !path.exists() {
             continue;
         }
-        let laid = read_file(path).and_then(|file| lay(&file, &out.policy).map(|p| (file, p)));
+        let config_layer = if layer == HarnessLayer::System {
+            ConfigLayer::System
+        } else {
+            ConfigLayer::Person
+        };
+        let laid = read_file_in(path, Some(config_layer))
+            .map_err(|error| error.to_string())
+            .and_then(|file| {
+                lay(&file, &out.policy)
+                    .map(|p| (file, p))
+                    .map_err(|why| format!("{}: {why}", path.display()))
+            });
         match laid {
             Ok((file, policy)) => {
                 out.policy = policy;
@@ -241,7 +290,7 @@ pub fn load(directories: &HarnessDirectories) -> InEffect {
                     out.user_file = Some(file);
                 }
             }
-            Err(why) => out.notices.push(format!("{}: {why}", path.display())),
+            Err(why) => out.notices.push(why),
         }
     }
     out

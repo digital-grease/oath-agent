@@ -162,6 +162,36 @@ impl Lab {
         )
     }
 
+    /// A runtime whose `[memory] curator` names `curator`.
+    fn try_runtime_curated_by(
+        &self,
+        model: ModelSource,
+        curator: &str,
+    ) -> Result<InProcessSessionRuntime, RuntimeError> {
+        let config = RuntimeConfig::new(self.dir.path().join("work"), model)
+            .with_disk_floor(oath_runtime::disk::DiskFloor::ample_for_tests())
+            .granting(tool_capabilities())
+            .unwrap()
+            .with_extension_directories(ExtensionDirectories {
+                system: None,
+                user: Some(self.config_dir()),
+                project: false,
+            })
+            .with_retry_timing(oath_runtime::live::RetryTiming {
+                backoff: [std::time::Duration::ZERO; 2],
+                longest_wait: std::time::Duration::from_secs(30),
+            })
+            .with_curator_deployment(curator);
+        InProcessSessionRuntime::with_credential_resolver(
+            Arc::clone(&self.db),
+            Arc::clone(&self.writer),
+            Arc::clone(&self.artifacts),
+            self.clock.clone(),
+            config,
+            Arc::new(Resolver::default()),
+        )
+    }
+
     fn runtime(&self) -> InProcessSessionRuntime {
         self.try_runtime(ModelSource::Configured, Arc::new(Resolver::default()))
             .unwrap()
@@ -693,6 +723,116 @@ async fn only_a_deployment_naming_a_memory_workload_curates() {
             .iter()
             .any(|d| d.selected_deployment_id == curator_id && d.route_lease_id == Some(pass.id))
     );
+}
+
+// `[memory] curator` names the one deployment that curates; another declaring a
+// memory workload curates nothing, and one declaring only memory is left out.
+#[tokio::test]
+async fn the_named_curator_alone_curates() {
+    let lab = Lab::new();
+    let agent = lab.script(
+        "agent",
+        &[propose("releases ship on Tuesdays"), respond("noted")],
+    );
+    let other = lab.script("other", &[respond(PROMOTE)]);
+    let named = lab.script("named", &[respond(PROMOTE)]);
+    let memory = "workloads = [\"MEMORY_EXTRACTION\", \"MEMORY_CONSOLIDATION\"]\n";
+    lab.models(&scripted_file(&[
+        ("agent", &agent, ""),
+        ("other", &other, memory),
+        ("named", &named, memory),
+    ]));
+    let rt = lab
+        .try_runtime_curated_by(ModelSource::Configured, "named")
+        .unwrap();
+    let (session, _) = turn(&rt, "we ship releases on Tuesdays").await;
+    let (status, _) = curated(&lab, session);
+    assert_eq!(status, ProposalStatus::Accepted);
+    let reader = lab.db.reader().unwrap();
+    let id = |name: &str| catalog::find_deployment(&reader, name).unwrap().unwrap().id;
+    let routes = curator_routes(&lab);
+    assert!(!routes.is_empty());
+    assert!(
+        routes
+            .iter()
+            .all(|d| d.selected_deployment_id == id("named")),
+        "{routes:?}"
+    );
+    assert!(
+        routes.iter().all(|d| d
+            .candidate_scores
+            .iter()
+            .all(|c| c.deployment_id != id("other"))
+            && d.exclusions.iter().all(|e| e.deployment_id != id("other"))),
+        "the other memory deployment is no candidate: {routes:?}"
+    );
+    // Nor an agent's: a deployment that declared only memory serves nothing
+    // once another curates, and is left out rather than serving every agent
+    // workload.
+    assert!(
+        lab.routes().iter().all(|d| d
+            .candidate_scores
+            .iter()
+            .all(|c| c.deployment_id != id("other"))),
+        "{:?}",
+        lab.routes()
+    );
+}
+
+// With the agent the flags' shorthand, the named curator is read from
+// models.toml for the memory workloads alone, so no agent's turn reaches it,
+// whatever else it declares.
+#[tokio::test]
+async fn a_named_curator_beside_the_flags_agent_serves_memory_alone() {
+    let lab = Lab::new();
+    let named = lab.script("named", &[respond(PROMOTE)]);
+    lab.models(&scripted_file(&[(
+        "named",
+        &named,
+        "workloads = [\"AGENT_FOREGROUND\", \"MEMORY_EXTRACTION\", \"MEMORY_CONSOLIDATION\"]\n",
+    )]));
+    let agent = ModelSource::Scripted {
+        script: json!({ "turns": [propose("releases ship on Tuesdays"), respond("noted")] })
+            .to_string(),
+    };
+    let rt = lab.try_runtime_curated_by(agent, "named").unwrap();
+    let (session, _) = turn(&rt, "we ship releases on Tuesdays").await;
+    let (status, _) = curated(&lab, session);
+    assert_eq!(status, ProposalStatus::Accepted);
+    let named = catalog::find_deployment(&lab.db.reader().unwrap(), "named")
+        .unwrap()
+        .unwrap()
+        .id;
+    let curator: Vec<_> = curator_routes(&lab).iter().map(|d| d.id).collect();
+    for route in lab.routes().iter().filter(|d| !curator.contains(&d.id)) {
+        assert!(
+            route
+                .candidate_scores
+                .iter()
+                .all(|c| c.deployment_id != named),
+            "an agent's turn reached the curator: {route:?}"
+        );
+    }
+}
+
+// Naming a deployment is not consenting for it: one declaring no memory
+// workload, or one no file declares, refuses the runtime rather than curating
+// with it.
+#[test]
+fn a_named_curator_must_declare_a_memory_workload() {
+    let lab = Lab::new();
+    let agent = lab.script("agent", &[respond("noted")]);
+    lab.models(&scripted_file(&[("agent", &agent, "")]));
+    let error = lab
+        .try_runtime_curated_by(ModelSource::Configured, "agent")
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("declares no memory workload"), "{error}");
+    let error = lab
+        .try_runtime_curated_by(ModelSource::Configured, "nobody")
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("no models.toml declares"), "{error}");
 }
 
 // With no deployment naming a memory workload, the rules curate alone and an

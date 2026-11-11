@@ -1036,6 +1036,42 @@ impl EvalDirectories {
     }
 }
 
+/// The `eval.toml` at `path`, of `layer`, what refuses it placed in the
+/// file, quoting no value.
+fn read_eval_file(
+    path: &Path,
+    layer: oath_core::config_error::ConfigLayer,
+) -> Result<EvalFile, oath_core::config_error::ConfigError> {
+    use oath_core::config_error::{ConfigError, ConfigErrorKind, ConfigFault, KeyPath};
+    let text = std::fs::read_to_string(path).map_err(|e| {
+        ConfigError::of_file(path, Some(layer), ConfigErrorKind::Syntax, e.to_string())
+    })?;
+    let placed = |fault| ConfigError::in_file(path, Some(layer), &text, fault);
+    let file =
+        toml::from_str::<EvalFile>(&text).map_err(|e| placed(ConfigFault::from_toml(&text, &e)))?;
+    if file.schema_version != 1 {
+        return Err(placed(ConfigFault::new(
+            ConfigErrorKind::Version,
+            KeyPath::of(&["schema_version"]),
+            "is not 1, the version this build reads",
+        )));
+    }
+    Ok(file)
+}
+
+/// Whether the `eval.toml` at `path`, of `layer`, reads, and if not, why,
+/// placed in the file (inspection).
+///
+/// # Errors
+///
+/// The [`oath_core::config_error::ConfigError`] that sets it aside.
+pub(crate) fn check_eval_file(
+    path: &Path,
+    layer: oath_core::config_error::ConfigLayer,
+) -> Result<(), oath_core::config_error::ConfigError> {
+    read_eval_file(path, layer).map(|_| ())
+}
+
 impl EvalBudget {
     /// The budget `directories` give: the system's monthly figure a ceiling
     /// on the person's, the person's deployment over the system's. A file
@@ -1043,30 +1079,24 @@ impl EvalBudget {
     #[must_use]
     pub fn load(directories: &EvalDirectories) -> (Self, Vec<String>) {
         let mut notices = Vec::new();
-        let mut read = |path: &Option<PathBuf>| -> Option<BudgetTable> {
+        let mut read = |path: &Option<PathBuf>, layer| -> Option<BudgetTable> {
             let path = path.as_ref().filter(|p| p.exists())?;
-            let parsed = std::fs::read_to_string(path)
-                .map_err(|e| e.to_string())
-                .and_then(|text| {
-                    toml::from_str::<EvalFile>(&text).map_err(|e| e.message().to_owned())
-                })
-                .and_then(|file| {
-                    if file.schema_version == 1 {
-                        Ok(file)
-                    } else {
-                        Err(format!("schema_version {} is not 1", file.schema_version))
-                    }
-                });
-            match parsed {
+            match read_eval_file(path, layer) {
                 Ok(file) => file.budget,
-                Err(why) => {
-                    notices.push(format!("{}: {why}", path.display()));
+                Err(error) => {
+                    notices.push(error.to_string());
                     None
                 }
             }
         };
-        let system = read(&directories.system);
-        let user = read(&directories.user);
+        let system = read(
+            &directories.system,
+            oath_core::config_error::ConfigLayer::System,
+        );
+        let user = read(
+            &directories.user,
+            oath_core::config_error::ConfigLayer::Person,
+        );
         let monthly = match (
             system.as_ref().and_then(|b| b.monthly_micros),
             user.as_ref().and_then(|b| b.monthly_micros),

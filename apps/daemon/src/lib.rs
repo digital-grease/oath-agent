@@ -44,6 +44,10 @@
 //! answer whether it waited behind a scan, a restore or another publish of its
 //! folder.
 //!
+//! Serves `config.inspect` with what the host read at its start,
+//! [`DaemonConfig::configuration`], through [`config_inspect_result`], the one
+//! projection `oath config show` uses in process too.
+//!
 //! # Why this is a library with no binary
 //!
 //! The design prefers **one** installed executable with subcommands. The design
@@ -65,6 +69,7 @@
 #![forbid(unsafe_code)]
 
 pub mod config;
+pub mod configuration;
 pub mod error;
 pub mod inspect;
 pub mod registry;
@@ -75,6 +80,7 @@ pub mod undo;
 pub use config::{
     DEFAULT_GRANT_SWEEP, DEFAULT_IDLE_CONSOLIDATION, DEFAULT_MINING_CHECK, DaemonConfig,
 };
+pub use configuration::config_inspect_result;
 pub use error::{DaemonError, DaemonResult};
 pub use registry::{SessionRegistry, SessionWorker, WorkerStatus};
 pub use server::{

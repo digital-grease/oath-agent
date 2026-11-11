@@ -100,6 +100,7 @@
 
 mod accounts;
 mod acp;
+mod configuration;
 mod descriptors;
 mod doctor;
 mod dumps;
@@ -232,6 +233,11 @@ enum Command {
     /// Revoke a grant.
     #[command(subcommand)]
     Grant(GrantCommand),
+
+    /// The configuration in effect, where each setting came from, the
+    /// directories the host uses, and a check of every file.
+    #[command(subcommand)]
+    Config(configuration::ConfigCommand),
 
     /// List and settle the operations whose outcome the host could not
     /// confirm.
@@ -1042,9 +1048,10 @@ enum DaemonCommand {
         run: RunArgs,
 
         /// Consolidate a session after this many minutes without work; 0
-        /// never does.
-        #[arg(long, value_name = "MINUTES", default_value_t = 30)]
-        idle_consolidation_minutes: u64,
+        /// never does. Overrides `[memory] idle_consolidation_minutes` in
+        /// your `config.toml`; 30 with neither.
+        #[arg(long, value_name = "MINUTES")]
+        idle_consolidation_minutes: Option<u64>,
 
         /// Leave the session and process group of whatever started this,
         /// so its ending does not end the daemon: how `oath acp` starts one
@@ -1130,11 +1137,11 @@ struct RunArgs {
 
     /// Capabilities to grant this turn, as `namespace.action`.
     ///
-    /// Authority is decided per invocation, because grants are not persisted.
-    /// Omitting this grants the whole set tools need, including `process.exec`,
-    /// whose processes run in a sandbox showing them only what the other grants
-    /// allow; pass `--allow` to narrow it. Whatever is granted is printed
-    /// before anything runs.
+    /// Overrides `[grants] default` in your `config.toml`. With neither,
+    /// every capability the built-in tools use is granted, `process.exec`
+    /// among them, whose processes run in a sandbox showing them only what
+    /// the other grants allow; `default = []` grants none. Whatever is
+    /// granted is printed before anything runs.
     #[arg(long, value_name = "CAPABILITY", value_delimiter = ',')]
     allow: Vec<String>,
 
@@ -3575,8 +3582,22 @@ fn run(cli: &Cli) -> Result<(), CliError> {
                 runtime = runtime.with_curator(curator);
             }
             let mut config = oath_daemon::DaemonConfig::new(endpoint.clone(), data_dir, runtime);
-            config.idle_consolidation = (*idle_consolidation_minutes > 0)
-                .then(|| std::time::Duration::from_secs(idle_consolidation_minutes * 60));
+            // The flag over `[memory] idle_consolidation_minutes`, read by
+            // the function every host reads its settings through.
+            let minutes = idle_consolidation_minutes.unwrap_or(
+                config_in_effect()
+                    .settings
+                    .memory
+                    .idle_consolidation_minutes,
+            );
+            config.idle_consolidation =
+                (minutes > 0).then(|| std::time::Duration::from_secs(minutes.saturating_mul(60)));
+            // What `config.inspect` answers: the files as this start read
+            // them, the flags given over them.
+            config.configuration = std::sync::Arc::new(configuration::inspect_here(
+                cli,
+                &flag_overrides(run, *idle_consolidation_minutes),
+            ));
             println!("serving {}", endpoint.describe());
             block_on_multi(async move {
                 let daemon = oath_daemon::Daemon::open(&config)?;
@@ -3714,6 +3735,7 @@ fn run(cli: &Cli) -> Result<(), CliError> {
 
         Command::Eval(command) => eval::run(cli, command),
         Command::Profile(command) => profile::run(cli, command),
+        Command::Config(command) => configuration::run(cli, command),
 
         Command::Store(StoreCommand::Info) => {
             let db = open_database(cli)?;
@@ -4072,28 +4094,42 @@ fn runtime_config(
     model: ModelSource,
     allow: &[String],
 ) -> Result<RuntimeConfig, CliError> {
-    // The default is the set tools need. It is a default the *host* applies,
-    // not one the runtime assumes: `RuntimeConfig` grants nothing until
-    // something asks.
-    let allow: Vec<String> = if allow.is_empty() {
-        tool_capabilities().into_iter().map(str::to_owned).collect()
-    } else {
+    // The flags' set, else `[grants] default`, else the set the built-in
+    // tools use. It is a default the *host* applies, not one the runtime
+    // assumes: `RuntimeConfig` grants nothing until something asks. A person's
+    // `default = []` grants nothing, and a file naming `[grants]` that cannot
+    // be read refuses the host rather than widening what it grants.
+    let files = config_in_effect();
+    if let Some(refusal) = &files.refusal {
+        return Err(CliError::Runtime(
+            oath_runtime::RuntimeError::Configuration(refusal.to_string()),
+        ));
+    }
+    let allow: Vec<String> = if !allow.is_empty() {
         allow.to_vec()
+    } else if let Some(default) = &files.settings.grants {
+        default.clone()
+    } else {
+        tool_capabilities().into_iter().map(str::to_owned).collect()
     };
     // A host that serves a person reads the policy files a person or an
     // administrator wrote, the skills and integrations they installed, the
     // profiles they adopted, and the harness policy they promoted. And the
     // instruction files and undo its `config.toml` files give: every root turn
     // takes restore points unless `[undo] enabled = false`.
-    let files = config_in_effect();
     let mut config = RuntimeConfig::new(workspace, model)
         .with_policy_directories(oath_runtime::policy_files::PolicyDirectories::host())
         .with_extension_directories(oath_runtime::extensions::ExtensionDirectories::host())
         .with_profile_directories(oath_runtime::profiles::ProfileDirectories::host())
         .with_harness(harness_in_effect())
-        .with_instruction_names(files.names)
-        .with_undo(files.undo)
+        .with_instruction_names(files.names.clone())
+        .with_undo(files.undo.clone())
         .with_plan_issuer(accounts::plan_issuer());
+    // The one deployment that curates, `[memory] curator`, unless a
+    // curator's flag names one of its own.
+    if let Some(curator) = &files.settings.memory.curator {
+        config = config.with_curator_deployment(curator.clone());
+    }
     // The accounts a plan is used through are the host's, and no session
     // works where they are kept. The egress gateway's authority is kept there
     // too, for a process holding a stand-in.
@@ -4128,12 +4164,64 @@ fn harness_in_effect() -> oath_core::harness::HarnessPolicy {
 /// What the person's and the system's `config.toml` give: the project
 /// instruction files they name beside `AGENTS.md`
 /// and `[undo]`, each file or key set aside reported.
-fn config_in_effect() -> oath_runtime::instructions::Loaded {
-    let loaded = oath_runtime::instructions::load(&oath_runtime::instructions::ConfigFiles::host());
-    for notice in &loaded.notices {
-        tracing::warn!(%notice, "a configuration file was set aside or partly read");
+///
+/// Read once per process, so every host this process builds, in process or
+/// the daemon, reads its settings through this one function, and each notice is
+/// said once.
+fn config_in_effect() -> &'static oath_runtime::instructions::Loaded {
+    static LOADED: std::sync::OnceLock<oath_runtime::instructions::Loaded> =
+        std::sync::OnceLock::new();
+    LOADED.get_or_init(|| {
+        let loaded =
+            oath_runtime::instructions::load(&oath_runtime::instructions::ConfigFiles::host());
+        for notice in &loaded.notices {
+            tracing::warn!(%notice, "a configuration file was set aside or partly read");
+        }
+        loaded
+    })
+}
+
+/// The values `run`'s flags give over `config.toml`'s, by the key each
+/// overrides, for the inspection.
+fn flag_overrides(run: &RunArgs, idle_minutes: Option<u64>) -> oath_runtime::effective::Overrides {
+    let mut out = Vec::new();
+    if !run.allow.is_empty() {
+        out.push(("grants.default".to_owned(), run.allow.clone().into()));
     }
-    loaded
+    if run.embedding.local_embedder {
+        out.push((
+            "memory.embedding".to_owned(),
+            serde_json::json!({ "local": true }),
+        ));
+    } else if let Some(url) = &run.embedding.embedding_endpoint {
+        out.push((
+            "memory.embedding".to_owned(),
+            serde_json::json!({
+                "endpoint": url,
+                "model": run.embedding.embedding_model,
+                "dimensions": run.embedding.embedding_dimensions,
+                "credential": run.embedding.embedding_credential,
+            }),
+        ));
+    }
+    if let Some(script) = &run.curator.curator_model_script {
+        out.push((
+            "memory.curator".to_owned(),
+            format!("--curator-model-script {}", script.display()).into(),
+        ));
+    } else if let Some(model) = &run.curator.curator_anthropic_model {
+        out.push((
+            "memory.curator".to_owned(),
+            format!("--curator-anthropic-model {model}").into(),
+        ));
+    }
+    if let Some(minutes) = idle_minutes {
+        out.push((
+            "memory.idle_consolidation_minutes".to_owned(),
+            minutes.into(),
+        ));
+    }
+    oath_runtime::effective::Overrides(out)
 }
 
 /// The curator model `run` names, if any.
@@ -4190,7 +4278,12 @@ fn embedding_config(
         return Ok(Some(oath_runtime::EmbeddingConfig::Local { dir }));
     }
     let Some(url) = &args.embedding_endpoint else {
-        return Ok(None);
+        // No flag: `[memory] embedding`, read by the function every host
+        // reads its settings through.
+        return embedding_setting(
+            config_in_effect().settings.memory.embedding.as_ref(),
+            data_dir,
+        );
     };
     Ok(Some(oath_runtime::EmbeddingConfig::Endpoint {
         url: url.clone(),
@@ -4205,6 +4298,43 @@ fn embedding_config(
             )
         }),
     }))
+}
+
+/// The embedding source `[memory] embedding` names, if any: as its flags would
+/// name it.
+fn embedding_setting(
+    setting: Option<&oath_runtime::settings::EmbeddingKey>,
+    data_dir: &std::path::Path,
+) -> Result<Option<oath_runtime::EmbeddingConfig>, CliError> {
+    use oath_runtime::settings::EmbeddingKey;
+    match setting {
+        None => Ok(None),
+        Some(EmbeddingKey::Local { .. }) => embedding_config(
+            &EmbeddingArgs {
+                local_embedder: true,
+                ..EmbeddingArgs::default()
+            },
+            data_dir,
+        ),
+        Some(EmbeddingKey::Endpoint {
+            endpoint,
+            model,
+            dimensions,
+            credential,
+        }) => Ok(Some(oath_runtime::EmbeddingConfig::Endpoint {
+            url: endpoint.clone(),
+            model: model.clone(),
+            dimensions: *dimensions,
+            credential: credential.as_ref().map(|name| {
+                CredentialBinding::for_provider(
+                    CredentialBindingId::generate(),
+                    name.clone(),
+                    "embeddings",
+                    None,
+                )
+            }),
+        })),
+    }
 }
 
 /// The model `run` names, if it names one.

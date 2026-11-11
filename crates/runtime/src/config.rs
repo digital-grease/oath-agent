@@ -223,6 +223,11 @@ pub struct RuntimeConfig {
     /// declares for a memory workload curate, and with none, the rules curate
     /// alone and an inference stays shadow.
     pub curator: Option<ModelSource>,
+    /// The one deployment of the host's `models.toml` that curates memory,
+    /// `config.toml`'s `memory.curator`: it must declare a memory workload, and with it
+    /// named no other deployment serves one. [`Self::curator`], the flags', overrides
+    /// it. `None`: every deployment declaring a memory workload curates, as before.
+    pub curator_deployment: Option<String>,
     /// How long a failed invocation's chain waits before trying its route
     /// again. A host keeps the default; a test shortens it.
     pub retry_timing: oath_inference::chain::RetryTiming,
@@ -324,6 +329,7 @@ impl RuntimeConfig {
             landlock_probe: None,
             embedding: None,
             curator: None,
+            curator_deployment: None,
             retry_timing: oath_inference::chain::RetryTiming::default(),
             ablation: BTreeSet::new(),
             profile_directories: crate::profiles::ProfileDirectories::none(),
@@ -555,6 +561,14 @@ impl RuntimeConfig {
     #[must_use]
     pub fn with_curator(mut self, model: ModelSource) -> Self {
         self.curator = Some(model);
+        self
+    }
+
+    /// Curate memory with the deployment `name` of the host's `models.toml`
+    /// alone, `memory.curator`.
+    #[must_use]
+    pub fn with_curator_deployment(mut self, name: impl Into<String>) -> Self {
+        self.curator_deployment = Some(name.into());
         self
     }
 

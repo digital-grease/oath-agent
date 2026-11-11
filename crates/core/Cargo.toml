@@ -26,6 +26,8 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 schemars = { workspace = true, optional = true }
 thiserror = { workspace = true }
+# A configuration error's place: the TOML parser's spans.
+toml = { workspace = true }
 time = { workspace = true }
 uuid = { workspace = true }
 # `secret::Secret` wipes its memory when dropped.

@@ -901,7 +901,83 @@ fn connect_error(error: &(dyn std::error::Error + 'static)) -> TransportError {
         }
         source = current.source();
     }
-    TransportError::Connect(error.to_string())
+    TransportError::Connect(said_of(error))
+}
+
+/// A connection's failure in a person's words, its cause first as the HTTP
+/// client reports it, then the client's own account of it: still `NETWORK`, the
+/// cause in the message and no class added.
+fn said_of(error: &(dyn std::error::Error + 'static)) -> String {
+    let mut chain = Vec::new();
+    let mut source = Some(error);
+    while let Some(current) = source {
+        let text = current.to_string();
+        // hyper's outermost words name only that it was the connection.
+        if !text.starts_with("client error (") && !chain.contains(&text) {
+            chain.push(text);
+        }
+        source = current.source();
+    }
+    let detail = if chain.is_empty() {
+        error.to_string()
+    } else {
+        chain.join(": ")
+    };
+    match cause_of(error) {
+        Some(cause) => format!("{cause} ({detail})"),
+        None => detail,
+    }
+}
+
+/// Why a connection failed, as the HTTP client reports it, in a person's
+/// words: the name did not resolve, the connection was refused, the
+/// certificate was not accepted, the connection was reset or timed out.
+/// Nothing for a cause none of these is.
+fn cause_of(error: &(dyn std::error::Error + 'static)) -> Option<&'static str> {
+    let mut source = Some(error);
+    while let Some(current) = source {
+        if let Some(tls) = current.downcast_ref::<rustls::Error>() {
+            return Some(tls_cause(tls));
+        }
+        if let Some(io) = current.downcast_ref::<std::io::Error>() {
+            // A TLS failure is carried inside an I/O error, and that one
+            // inside another, whose inner errors the chain does not reach.
+            let mut inner = io.get_ref();
+            while let Some(wrapped) = inner {
+                if let Some(tls) = wrapped.downcast_ref::<rustls::Error>() {
+                    return Some(tls_cause(tls));
+                }
+                inner = wrapped
+                    .downcast_ref::<std::io::Error>()
+                    .and_then(std::io::Error::get_ref);
+            }
+            match io.kind() {
+                std::io::ErrorKind::ConnectionRefused => return Some("the connection was refused"),
+                std::io::ErrorKind::ConnectionReset
+                | std::io::ErrorKind::ConnectionAborted
+                | std::io::ErrorKind::BrokenPipe => return Some("the connection was reset"),
+                std::io::ErrorKind::TimedOut => return Some("the connection timed out"),
+                _ => {}
+            }
+        }
+        // hyper-util's words for a name its resolver did not resolve.
+        if current.to_string() == "dns error" {
+            return Some("the name did not resolve");
+        }
+        source = current.source();
+    }
+    None
+}
+
+/// A TLS failure's cause: a certificate the host did not accept, or the
+/// handshake otherwise.
+const fn tls_cause(error: &rustls::Error) -> &'static str {
+    match error {
+        rustls::Error::InvalidCertificate(_) | rustls::Error::NoCertificatesPresented => {
+            "the certificate was not accepted"
+        }
+        _ => "the TLS handshake failed",
+    }
 }
 
 /// The most redirects a download follows. **Provisional:** a model host
@@ -1253,6 +1329,82 @@ mod tests {
             )
             .is_ok()
         );
+    }
+
+    /// An error as hyper-util's connector reports a cause: its own words,
+    /// the cause its source.
+    #[derive(Debug)]
+    struct Wrapped(&'static str, Box<dyn std::error::Error + Send + Sync>);
+
+    impl std::fmt::Display for Wrapped {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str(self.0)
+        }
+    }
+
+    impl std::error::Error for Wrapped {
+        fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+            Some(&*self.1)
+        }
+    }
+
+    // A connection's cause is read through every wrapper the client puts around
+    // it, a TLS failure inside I/O errors inside one another among them, and
+    // said first; a cause none of them is leaves the client's words alone.
+    #[test]
+    fn a_connections_cause_is_read_through_its_wrappers() {
+        let io = |kind| -> Box<dyn std::error::Error + Send + Sync> {
+            Box::new(std::io::Error::new(kind, "os said so"))
+        };
+        for (error, cause) in [
+            (
+                Wrapped(
+                    "tcp connect error",
+                    io(std::io::ErrorKind::ConnectionRefused),
+                ),
+                "the connection was refused",
+            ),
+            (
+                Wrapped("tcp connect error", io(std::io::ErrorKind::ConnectionReset)),
+                "the connection was reset",
+            ),
+            (
+                Wrapped("tcp connect error", io(std::io::ErrorKind::TimedOut)),
+                "the connection timed out",
+            ),
+            (
+                Wrapped("dns error", io(std::io::ErrorKind::Other)),
+                "the name did not resolve",
+            ),
+            (
+                Wrapped(
+                    "client error (Connect)",
+                    Box::new(std::io::Error::other(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        rustls::Error::InvalidCertificate(rustls::CertificateError::UnknownIssuer),
+                    ))),
+                ),
+                "the certificate was not accepted",
+            ),
+            (
+                Wrapped(
+                    "client error (Connect)",
+                    Box::new(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        rustls::Error::HandshakeNotComplete,
+                    )),
+                ),
+                "the TLS handshake failed",
+            ),
+        ] {
+            assert_eq!(cause_of(&error), Some(cause), "{error:?}");
+            let said = said_of(&error);
+            assert!(said.starts_with(&format!("{cause} (")), "{said}");
+            assert!(!said.contains("client error ("), "{said}");
+        }
+        let plain = Wrapped("tcp connect error", io(std::io::ErrorKind::Other));
+        assert_eq!(cause_of(&plain), None);
+        assert_eq!(said_of(&plain), "tcp connect error: os said so");
     }
 
     #[test]

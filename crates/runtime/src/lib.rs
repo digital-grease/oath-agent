@@ -294,6 +294,28 @@
 //! was, its answer never acted on and the window it served routed and compiled for; a stalled stream is retried on
 //! its route once; and [`probe`] runs the window probe for a Chat Completions deployment.
 //!
+//! # A provider's failure, told
+//!
+//! A turn its provider failed ends with `turn.completed`'s `ending`, written by [`turn`] through `TurnEnding::new`
+//! and `TurnAttempt::new` and held to `TurnCompleted::validate` before it is committed: its detail the last attempt
+//! in the person's words, its deployment, its endpoint's host, the provider's message and
+//! `oath_inference::error::next_step`'s line, then every attempt by deployment, host and class, then what stopped the
+//! chain; and its `attempts[]`, the latest six. Every other ending with words for it, a budget, a policy block or a
+//! failure of the host's, carries its detail alone. [`TurnOutcome::failure`] is the same detail, so the in-process
+//! command prints what every client is sent.
+//!
+//! # Configuration's errors, inspection and daily settings
+//!
+//! Every reader of a configuration file here refuses in one shape, `oath_core::config_error::ConfigError`, placed in
+//! its file: `config.toml`'s ([`instructions`]), `models.toml`'s ([`models`]), `harness.toml`'s ([`harness`]), the
+//! policy files' ([`policy_files`]), the profiles' ([`profiles`]), `eval.toml`'s and an evaluation case's.
+//! [`settings`] reads the daily settings, `[memory]`, `[grants]` and `[shell]`, from the system's and the person's
+//! `config.toml`, never a project's; a file naming `[grants]` that is set aside refuses the host rather than widening
+//! its grants. `memory.curator` names the one deployment that curates, [`RuntimeConfig::curator_deployment`], held by
+//! [`models`] to a deployment declaring a memory workload. [`effective`] is the effective configuration and its
+//! provenance, every file looked for and every ordinary value with each layer that set it, which `config.inspect` and
+//! `oath config` show and `oath config validate` checks, starting no host.
+//!
 //! # Restore points
 //!
 //! Every root turn of a host built for a person takes a restore point at each span of its work in its folder
@@ -391,6 +413,7 @@ pub mod disk;
 mod displays;
 pub mod doctor;
 pub mod editor;
+pub mod effective;
 pub mod error;
 pub mod eval;
 pub mod extensions;
@@ -432,6 +455,7 @@ pub mod restores;
 pub mod roots;
 pub mod sdk;
 pub mod session;
+pub mod settings;
 pub mod sign_in;
 pub mod situation;
 pub mod skills;

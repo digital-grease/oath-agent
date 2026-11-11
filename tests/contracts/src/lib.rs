@@ -197,10 +197,21 @@ impl Server {
     ///
     /// If no loopback port can be bound.
     pub async fn start_with(wire: Wire, body: Value) -> Self {
-        Self::serve(wire, Behaviour::Capable, Some(body)).await
+        Self::serve(wire, Behaviour::Capable, Some((200, body))).await
     }
 
-    async fn serve(wire: Wire, behaviour: Behaviour, fixed: Option<Value>) -> Self {
+    /// A server for `wire` answering every request with `status` and
+    /// `body`: a provider's own error, as a fixture of the error table
+    /// gives it.
+    ///
+    /// # Panics
+    ///
+    /// If no loopback port can be bound.
+    pub async fn start_answering(wire: Wire, status: u16, body: Value) -> Self {
+        Self::serve(wire, Behaviour::Capable, Some((status, body))).await
+    }
+
+    async fn serve(wire: Wire, behaviour: Behaviour, fixed: Option<(u16, Value)>) -> Self {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .expect("bind a loopback port");
@@ -235,7 +246,7 @@ impl Server {
                                 "param": refused,
                             }}),
                         ),
-                        _ if fixed.is_some() => (200, fixed.unwrap_or_default()),
+                        _ if fixed.is_some() => fixed.unwrap_or_default(),
                         Behaviour::Hanging => return,
                         Behaviour::Slow(delay) => {
                             tokio::time::sleep(delay).await;

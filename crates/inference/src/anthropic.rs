@@ -34,9 +34,18 @@
 //! the result that showed it, to a deployment that declares `IMAGE`; one that
 //! does not is refused it, and routing never sends it one.
 //!
+//! # The prompt cache
+//!
+//! Two blocks are marked `cache_control` of type `ephemeral`, two of the four
+//! breakpoints the API allows: the system prompt's last block, or the last
+//! tool's where no system prompt is sent, and the block the stable fragments
+//! end in, which the shared renderer's split puts at the front of the user
+//! message. A request of more than [`MANY_IMAGES`] images sends none past
+//! [`MANY_IMAGES_SIDE`] pixels a side.
+//!
 //! # What is not here yet
 //!
-//! Prompt-cache metadata. Documents.
+//! Documents.
 //!
 //! # Streaming
 //!
@@ -73,6 +82,19 @@ pub const DEFAULT_ENDPOINT: &str = "https://api.anthropic.com/v1/messages";
 
 /// The API version every request declares.
 pub const API_VERSION: &str = "2023-06-01";
+
+/// The most images a request may carry before each is held to
+/// [`MANY_IMAGES_SIDE`].
+///
+/// **Provisional**: the provider's own number, in this renderer alone; not
+/// checked against the provider's documentation when it was written, so that
+/// check and its date are still owed. The host's own bounds on an image are
+/// `oath_core::image`'s and are unchanged.
+pub const MANY_IMAGES: usize = 20;
+
+/// The longest side an image of a request past [`MANY_IMAGES`] may have,
+/// in pixels. **Provisional**, as [`MANY_IMAGES`].
+pub const MANY_IMAGES_SIDE: u32 = 2_000;
 
 /// How long one call may take, when the deployment names no limit.
 ///
@@ -173,8 +195,12 @@ impl AnthropicAdapter {
         request: &InferenceRequest,
         images: Images,
     ) -> Result<(Value, HashMap<String, String>), ProviderError> {
-        let Rendered { system, user } = split(request, &self.deployment.constraints, images)?;
-        let (tools, names) = render_tools(request)?;
+        let Rendered {
+            system,
+            user,
+            stable_end,
+        } = split(request, &self.deployment.constraints, images)?;
+        let (mut tools, names) = render_tools(request)?;
         let constraints = &self.deployment.constraints;
         let max_tokens = request
             .max_output_tokens
@@ -183,24 +209,67 @@ impl AnthropicAdapter {
 
         // An image is a content block of the user message after the text
         // of the result that showed it, as the Messages API documents an
-        // image: a base64 source with its media type.
-        let content: Vec<Value> = user
-            .into_iter()
-            .map(|part| match part {
-                Part::Text(text) => json!({ "type": "text", "text": text }),
-                Part::Image { media_type, data } => json!({
-                    "type": "image",
-                    "source": { "type": "base64", "media_type": media_type, "data": data },
-                }),
-            })
-            .collect();
+        // image: a base64 source with its media type. The stable fragments'
+        // text is a block of its own, marked for the provider's cache.
+        let many = user
+            .iter()
+            .filter(|part| matches!(part, Part::Image { .. }))
+            .count()
+            > MANY_IMAGES;
+        let mut content: Vec<Value> = Vec::new();
+        for (index, part) in user.into_iter().enumerate() {
+            let at = stable_end.filter(|end| end.part == index).map(|end| end.at);
+            match part {
+                Part::Text(text) => match at {
+                    Some(Some(cut)) if cut < text.len() => {
+                        let (stable, rest) = text.split_at(cut);
+                        content.push(cached(json!({ "type": "text", "text": stable })));
+                        content.push(json!({ "type": "text", "text": rest }));
+                    }
+                    Some(_) => content.push(cached(json!({ "type": "text", "text": text }))),
+                    None => content.push(json!({ "type": "text", "text": text })),
+                },
+                // Past twenty images the provider takes none past 2,000 pixels
+                // a side. This build carries no codec to scale one, so such an
+                // image is not sent: its result's line stands, saying why, and
+                // the request is never one the provider refuses for it.
+                Part::Image { side, .. } if many && side > MANY_IMAGES_SIDE => {
+                    let note = json!({
+                        "type": "text",
+                        "text": format!(
+                            "[an image {side} pixels on its longer side was not sent: a request \
+                             of more than {MANY_IMAGES} images takes none past \
+                             {MANY_IMAGES_SIDE} pixels a side]"
+                        ),
+                    });
+                    content.push(if at.is_some() { cached(note) } else { note });
+                }
+                Part::Image {
+                    media_type, data, ..
+                } => {
+                    let block = json!({
+                        "type": "image",
+                        "source": { "type": "base64", "media_type": media_type, "data": data },
+                    });
+                    content.push(if at.is_some() { cached(block) } else { block });
+                }
+            }
+        }
         let mut body = json!({
             "model": self.deployment.model,
             "max_tokens": max_tokens,
             "messages": [{ "role": "user", "content": content }],
         });
+        // The system prompt and the tools are the prefix that changes least, so
+        // its last block is the first breakpoint; the Messages API reads the
+        // tools before the system.
         if !system.is_empty() {
-            body["system"] = Value::String(system.join("\n\n"));
+            body["system"] = json!([cached(json!({
+                "type": "text",
+                "text": system.join("\n\n"),
+            }))]);
+        } else if let Some(last) = tools.last_mut() {
+            *last = cached(last.take());
         }
         if !tools.is_empty() {
             body["tools"] = Value::Array(tools);
@@ -284,8 +353,10 @@ impl AnthropicAdapter {
         // Resolved after rendering, so a request this deployment cannot carry
         // never reads the credential at all.
         let headers = self.headers()?;
-        let body = serde_json::to_vec(&body)
+        let rendered = body;
+        let body = serde_json::to_vec(&rendered)
             .map_err(|e| ProviderError::new(ErrorClass::InvalidRequest, e.to_string()))?;
+        let sent = Sent::of(&rendered, body.len());
         let response = self
             .transport
             .post(
@@ -299,9 +370,22 @@ impl AnthropicAdapter {
             .map_err(transport_error)?;
         reached_through(
             &response,
-            normalize(request, &response, &names, request.output_schema.is_some()),
+            normalize(
+                request,
+                &response,
+                &names,
+                request.output_schema.is_some(),
+                sent,
+            ),
         )
     }
+}
+
+/// `block`, marked as a prompt cache breakpoint: `ephemeral`, the Messages
+/// API's one type.
+fn cached(mut block: Value) -> Value {
+    block["cache_control"] = json!({ "type": "ephemeral" });
+    block
 }
 
 /// The provider's tool definitions, under the names its API accepts
@@ -383,16 +467,62 @@ pub(crate) fn constrainable(schema: &Value) -> bool {
     })
 }
 
-/// Turn a response into a normalized result or a normalized error.
+/// What a request carried, in bytes, and of them its images': what a refusal of
+/// its size is told in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Sent {
+    bytes: usize,
+    images: usize,
+    image_bytes: usize,
+}
+
+impl Sent {
+    /// What `body`, rendered, carries once serialized as `bytes`.
+    fn of(body: &Value, bytes: usize) -> Self {
+        let blocks = body["messages"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|message| message["content"].as_array())
+            .flatten()
+            .filter(|block| block["type"] == "image");
+        let (images, image_bytes) = blocks.fold((0, 0), |(count, total), block| {
+            (
+                count + 1,
+                total + block["source"]["data"].as_str().map_or(0, str::len),
+            )
+        });
+        Self {
+            bytes,
+            images,
+            image_bytes,
+        }
+    }
+
+    /// The words for a request the provider refused for its size.
+    fn too_large(self) -> String {
+        format!(
+            "the request's {} bytes passed the provider's limit; {} of them were {} image{}",
+            self.bytes,
+            self.image_bytes,
+            self.images,
+            if self.images == 1 { "" } else { "s" }
+        )
+    }
+}
+
+/// Turn a response into a normalized result or a normalized error, `sent` what
+/// the request carried.
 fn normalize(
     request: &InferenceRequest,
     response: &HttpResponse,
     names: &HashMap<String, String>,
     schema_requested: bool,
+    sent: Sent,
 ) -> Result<InferenceResult, ProviderError> {
     let request_id = response.header("request-id").map(str::to_owned);
     if response.status != 200 {
-        return Err(error_from(response, request_id));
+        return Err(error_from(response, request_id, Some(sent)));
     }
     let body: Value = serde_json::from_slice(&response.body).map_err(|e| {
         ProviderError::new(
@@ -437,9 +567,9 @@ fn class_of_kind(kind: &str) -> ErrorClass {
         "api_error" => ErrorClass::ProviderInternal,
         "authentication_error" => ErrorClass::Authentication,
         "permission_error" | "billing_error" => ErrorClass::Authorization,
-        "invalid_request_error" | "not_found_error" | "request_too_large" => {
-            ErrorClass::InvalidRequest
-        }
+        // The model or endpoint is the deployment's, not the request's.
+        "not_found_error" => ErrorClass::NotFound,
+        "invalid_request_error" | "request_too_large" => ErrorClass::InvalidRequest,
         "timeout_error" => ErrorClass::Timeout,
         _ => ErrorClass::Unknown,
     }
@@ -783,15 +913,44 @@ fn counted_prompt(message: &str) -> Option<u64> {
     digits.parse().ok()
 }
 
-/// A non-200 response, normalized.
-fn error_from(response: &HttpResponse, request_id: Option<String>) -> ProviderError {
+/// A non-200 response, normalized, `sent` what the request carried, for a
+/// refusal of its size.
+fn error_from(
+    response: &HttpResponse,
+    request_id: Option<String>,
+    sent: Option<Sent>,
+) -> ProviderError {
     let body: Value = serde_json::from_slice(&response.body).unwrap_or(Value::Null);
     let kind = body["error"]["type"]
         .as_str()
         .unwrap_or_default()
         .to_owned();
-    let message = bounded(body["error"]["message"].as_str().unwrap_or_default());
+    let mut message = bounded(body["error"]["message"].as_str().unwrap_or_default());
+    // Out of memory and an output cap are read in the words, before the status
+    // says anything.
+    let by_words = crate::error::class_by_words(response.status, &message);
+    if let Some((_, said)) = by_words {
+        message = format!("{said}: {message}");
+    }
+    // A `401` with no error of the provider's was likelier refused on the way
+    // than by the provider.
+    if response.status == 401 && kind.is_empty() && message.is_empty() {
+        message = crate::error::REFUSED_WITHOUT_ANSWER.to_owned();
+    }
+    // A request too large is said in its bytes, and how many were images, which
+    // most of a large request's are.
+    if response.status == 413
+        && let Some(sent) = sent
+    {
+        let said = sent.too_large();
+        message = if message.is_empty() {
+            said
+        } else {
+            format!("{said}: {message}")
+        };
+    }
     let class = match (response.status, kind.as_str()) {
+        _ if by_words.is_some() => by_words.map_or(ErrorClass::Unknown, |(class, _)| class),
         // An oversized prompt is reported as an ordinary invalid request; the
         // message is the only thing that says it was the window, and the loop
         // needs to know.
@@ -804,7 +963,10 @@ fn error_from(response: &HttpResponse, request_id: Option<String>) -> ProviderEr
         (400, _) => ErrorClass::InvalidRequest,
         (401, _) => ErrorClass::Authentication,
         (402 | 403, _) => ErrorClass::Authorization,
-        (404 | 413, _) => ErrorClass::InvalidRequest,
+        // A model or an endpoint that does not exist is the deployment's; a
+        // request too large stays the request's.
+        (404, _) => ErrorClass::NotFound,
+        (413, _) => ErrorClass::InvalidRequest,
         (429, _) => ErrorClass::RateLimit,
         (504, _) => ErrorClass::Timeout,
         (529, _) => ErrorClass::Overloaded,
@@ -900,8 +1062,10 @@ impl ProviderAdapter for AnthropicAdapter {
         let (mut body, names) = self.render(&request)?;
         body["stream"] = Value::Bool(true);
         let headers = self.headers()?;
-        let body = serde_json::to_vec(&body)
+        let rendered = body;
+        let body = serde_json::to_vec(&rendered)
             .map_err(|e| ProviderError::new(ErrorClass::InvalidRequest, e.to_string()))?;
+        let sent = Sent::of(&rendered, body.len());
         let response = self
             .transport
             .post_streaming(
@@ -917,14 +1081,14 @@ impl ProviderAdapter for AnthropicAdapter {
         let request_id = response.header("request-id").map(str::to_owned);
         if response.status != 200 {
             let whole = response.collect().await.map_err(transport_error)?;
-            return Err(error_from(&whole, request_id).with_reached(reached));
+            return Err(error_from(&whole, request_id, Some(sent)).with_reached(reached));
         }
         if !crate::sse::is_event_stream(&response) {
             let whole = response.collect().await.map_err(transport_error)?;
             let schema_requested = request.output_schema.is_some();
             return reached_through(
                 &whole,
-                normalize(&request, &whole, &names, schema_requested),
+                normalize(&request, &whole, &names, schema_requested, sent),
             )
             .map(crate::sse::answered);
         }

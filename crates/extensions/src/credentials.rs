@@ -96,6 +96,8 @@ use oath_core::inference::{
     deployment_binding_target,
 };
 
+use oath_core::config_error::{ConfigError, ConfigErrorKind, ConfigFault, ConfigLayer, KeyPath};
+
 use crate::refusal::Refusal;
 
 /// The schema version this build reads.
@@ -174,36 +176,156 @@ fn refuse(reason: impl Into<String>) -> Refusal {
 /// schema version; a single wrong binding is refused on its own, in
 /// [`Declarations::refused`].
 pub fn read(text: &str) -> Result<Declarations, Refusal> {
-    let table: toml::Table =
-        toml::from_str(text).map_err(|_| refuse("credentials.toml does not parse as TOML"))?;
+    let refused = |fault: ConfigFault| Refusal::Credential(fault.to_string());
+    let (mut out, faults) = parse(text).map_err(refused)?;
+    out.refused.extend(
+        faults
+            .into_iter()
+            .map(|(name, fault)| (name, fault.map_or_else(|r| r, refused))),
+    );
+    Ok(out)
+}
+
+/// Read the `credentials.toml` at `path`, of `layer`, whose text is
+/// `text`, as [`read`] does, each refusal placed in the file: its path,
+/// line and column, the key's path and, for an unknown key, the nearest
+/// known one, quoting no value.
+///
+/// # Errors
+///
+/// As [`read`].
+pub fn read_file(
+    path: &std::path::Path,
+    layer: ConfigLayer,
+    text: &str,
+) -> Result<Declarations, Refusal> {
+    let refused = |fault: ConfigFault| {
+        Refusal::Credential(ConfigError::in_file(path, Some(layer), text, fault).to_string())
+    };
+    let (mut out, faults) = parse(text).map_err(refused)?;
+    out.refused.extend(
+        faults
+            .into_iter()
+            .map(|(name, fault)| (name, fault.map_or_else(|r| r, refused))),
+    );
+    Ok(out)
+}
+
+/// A binding's refusal: a fault in its file, or the one refusal that names
+/// what was written, a wildcard on a public suffix ([`Refusal::PublicSuffix`]).
+pub type BindingRefusal = Result<ConfigFault, Refusal>;
+
+/// The keys a `credentials.toml`'s top holds.
+pub const FILE_KEYS: &[&str] = &["schema_version", "credentials"];
+
+/// The keys a binding holds, and the type each takes: never the material.
+pub const BINDING_KEYS: &[(&str, &str)] = &[
+    ("integration", "text"),
+    ("deployment", "text"),
+    ("plugin", "text"),
+    ("process", "true or false"),
+    ("destinations", "a list"),
+    ("reveal", "true or false"),
+    ("inject", "text"),
+    ("username", "text"),
+    ("header", "text"),
+    ("type", "text"),
+    ("keyring", "a table, `{ service, account }`"),
+    ("environment", "text"),
+    ("account", "text"),
+    ("issuer", "text"),
+    ("client_id", "text"),
+    ("redirect_port", "a whole number"),
+    ("scopes", "a list"),
+];
+
+/// A file's bindings, each refused one with its fault, for a reader that
+/// places them in the file itself (inspection).
+///
+/// # Errors
+///
+/// The fault that refuses the whole file.
+pub fn parse(text: &str) -> Result<(Declarations, Vec<(String, BindingRefusal)>), ConfigFault> {
+    let table: toml::Table = toml::from_str(text).map_err(|e| ConfigFault::from_toml(text, &e))?;
     if table
         .get("schema_version")
         .and_then(toml::Value::as_integer)
         != Some(SCHEMA_VERSION)
     {
-        return Err(refuse("credentials.toml's `schema_version` is 1"));
-    }
-    if table
-        .keys()
-        .any(|k| !matches!(k.as_str(), "schema_version" | "credentials"))
-    {
-        return Err(refuse(
-            "credentials.toml holds `schema_version` and `credentials` only",
+        return Err(ConfigFault::new(
+            ConfigErrorKind::Version,
+            KeyPath::of(&["schema_version"]),
+            "credentials.toml's `schema_version` is 1",
         ));
     }
+    if let Some(fault) = oath_core::config_error::unknown_keys(&table, &KeyPath::top(), FILE_KEYS)
+        .into_iter()
+        .next()
+    {
+        return Err(fault);
+    }
     let entries = match table.get("credentials") {
-        None => return Ok(Declarations::default()),
+        None => return Ok((Declarations::default(), Vec::new())),
         Some(toml::Value::Table(entries)) => entries,
-        Some(_) => return Err(refuse("`credentials` is a table of bindings")),
+        Some(_) => {
+            return Err(ConfigFault::wrong_type(
+                KeyPath::of(&["credentials"]),
+                "`credentials` is a table of bindings",
+            ));
+        }
     };
     let mut out = Declarations::default();
+    let mut refused = Vec::new();
     for (name, entry) in entries {
-        match binding(name, entry) {
+        let at = KeyPath::of(&["credentials", name]);
+        match checked(&at, entry).map_err(Ok).and_then(|()| {
+            binding(name, entry).map_err(|refusal| match refusal {
+                Refusal::PublicSuffix { .. } => Err(refusal),
+                refusal => Ok(ConfigFault::invalid(at.clone(), refusal.to_string())),
+            })
+        }) {
             Ok(declared) => out.bindings.push(declared),
-            Err(refusal) => out.refused.push((name.clone(), refusal)),
+            Err(fault) => refused.push((name.clone(), fault)),
         }
     }
-    Ok(out)
+    Ok((out, refused))
+}
+
+/// Whether a binding at `at` holds only the keys a binding reads, each of
+/// the type it takes: an unknown one named with the nearest known key, a
+/// value of another type placed at its key. What is wrong with a value of the
+/// right type is [`binding`]'s to say.
+fn checked(at: &KeyPath, entry: &toml::Value) -> Result<(), ConfigFault> {
+    let Some(entry) = entry.as_table() else {
+        return Err(ConfigFault::wrong_type(at.clone(), "a binding is a table"));
+    };
+    let known: Vec<&str> = BINDING_KEYS.iter().map(|(k, _)| *k).collect();
+    if let Some(mut fault) = oath_core::config_error::unknown_keys(entry, at, &known)
+        .into_iter()
+        .next()
+    {
+        fault.message = format!("{}, and a binding never holds the material", fault.message);
+        return Err(fault);
+    }
+    for (key, value) in entry {
+        let Some((_, takes)) = BINDING_KEYS.iter().find(|(k, _)| k == key) else {
+            continue;
+        };
+        let right = match *takes {
+            "text" => value.is_str(),
+            "true or false" => value.is_bool(),
+            "a list" => value.is_array(),
+            "a whole number" => value.is_integer(),
+            _ => value.is_table(),
+        };
+        if !right {
+            return Err(ConfigFault::wrong_type(
+                at.clone().key(key),
+                format!("`{key}` is {takes}"),
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn binding(name: &str, entry: &toml::Value) -> Result<Declared, Refusal> {

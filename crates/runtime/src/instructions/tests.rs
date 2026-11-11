@@ -118,7 +118,8 @@ fn undo_is_read_beside_instructions_and_a_wrong_value_sets_the_file_aside() {
             exclude: Some(vec!["data/raw/".to_owned()]),
         }
     );
-    assert_eq!(notices, vec!["`undo.future` is not read by this build"]);
+    assert_eq!(notices.len(), 1, "{notices:?}");
+    assert_eq!(notices[0].to_string(), "undo: unknown key \"future\"");
     let (values, notices) = parse_config_values("schema_version = 1\n").unwrap();
     assert_eq!(values.undo, crate::restore_points::UndoKeys::default());
     assert!(notices.is_empty());

@@ -878,7 +878,72 @@ async fn cancelling_a_session_is_answered_whether_or_not_it_was_working() {
 
 // The four methods usage readiness declares are answered `NOT_IMPLEMENTED`
 // until the units that serve them, a daemon's stop among them: declaring one
-// serves nothing, stops nothing and withdraws nothing.
+// serves nothing, stops nothing and withdraws nothing. `config.inspect` is
+// served, answering on an identified connection with what the host read at its
+// start: each file, placed refusal and all, each value with its layers, and the
+// directories.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn config_inspect_answers_with_what_the_host_read_at_its_start() {
+    let harness = Harness::start().await;
+    let dir = common::tempdir().unwrap();
+    let person = dir.path().join("config.toml");
+    std::fs::write(
+        &person,
+        "schema_version = 1\n[shell]\nhistory = 7\nmuose = true\n",
+    )
+    .unwrap();
+    let inspection = oath_runtime::effective::inspect(
+        &oath_runtime::effective::Sources {
+            config: oath_runtime::instructions::ConfigFiles {
+                system: None,
+                user: Some(person.clone()),
+            },
+            ..oath_runtime::effective::Sources::default()
+        },
+        &oath_runtime::effective::Overrides::default(),
+        oath_runtime::effective::HostDirectories {
+            data: Some(harness.data_dir()),
+            ..oath_runtime::effective::HostDirectories::default()
+        },
+    );
+    harness.daemon.configured(Arc::new(inspection));
+    let (client, _events) = harness.client().await;
+    let Response::ConfigInspect(result) = client
+        .call(Request::ConfigInspect(
+            oath_protocol::command::ConfigInspectParams {},
+        ))
+        .await
+        .unwrap()
+    else {
+        panic!("config.inspect answers config.inspect");
+    };
+    assert_eq!(result.files.len(), 1);
+    let file = &result.files[0];
+    assert_eq!(file.path, person.display().to_string());
+    assert_eq!(file.state, oath_protocol::dto::ConfigFileState::Found);
+    assert_eq!(file.reasons[0].line, Some(4));
+    assert_eq!(file.reasons[0].nearest.as_deref(), Some("mouse"));
+    let history = result
+        .values
+        .iter()
+        .find(|v| v.key == "shell.history")
+        .unwrap();
+    assert_eq!(history.effective, serde_json::json!(7));
+    assert_eq!(
+        history.layers.iter().map(|l| l.source).collect::<Vec<_>>(),
+        [
+            oath_protocol::dto::ValueSource::Default,
+            oath_protocol::dto::ValueSource::Person
+        ]
+    );
+    assert_eq!(
+        result.directories.data,
+        Some(harness.data_dir().display().to_string())
+    );
+    client.close().await;
+    harness.stop().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn usage_readinesss_methods_are_answered_not_implemented_until_they_are_served() {
     let harness = Harness::start().await;

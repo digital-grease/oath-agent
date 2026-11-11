@@ -466,9 +466,11 @@ fn a_refusal_shortens_a_long_path_from_its_middle_and_keeps_the_files_name() {
         .to_string();
     assert!(whole.chars().count() > 80, "{whole}");
     let message = refusal(&lab, "schema_version = 2\n");
+    // The path first, then its place.
     let shown = message
-        .strip_prefix("policy file ")
-        .and_then(|rest| rest.split(": ").next())
+        .split(": ")
+        .next()
+        .and_then(|placed| placed.split(':').next())
         .unwrap_or_else(|| panic!("{message}"));
     assert!(shown.ends_with("/policies/bad.toml"), "{message}");
     assert!(shown.contains('…'), "{message}");
@@ -511,7 +513,7 @@ fn a_refusal_names_the_line_and_never_quotes_the_file() {
         &lab,
         "schema_version = 1\n# a comment\nSECRET-CANARY-VALUE = = broken\n",
     );
-    assert!(message.contains("line 3"), "{message}");
+    assert!(message.contains("bad.toml:3:"), "{message}");
     assert!(!message.contains("SECRET-CANARY-VALUE"), "{message}");
 }
 

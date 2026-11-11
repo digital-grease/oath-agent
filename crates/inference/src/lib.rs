@@ -128,6 +128,22 @@
 //! off the integration's origin, and gives the origin and the host a person is told
 //! the browser and the exchange reach. The fake server of its tests speaks OpenID
 //! Connect, its ID tokens signed with the ChatGPT fake's test key.
+//!
+//! # A provider's failure, told and routed
+//!
+//! A `404`, and the Messages API's streamed `not_found_error`, is
+//! [`error::ErrorClass::NotFound`], falling back and opening the deployment's circuit
+//! for [`health::NOT_FOUND_HOLD`]; a `402` is `AUTHORIZATION` in every adapter; a
+//! `401` with no error of the provider's says a proxy may be removing the credential;
+//! a provider's words are read for an out-of-memory and an output cap before its
+//! status ([`error::class_by_words`]); a transport's failure names its cause first
+//! ([`http::TransportError::Connect`]); and [`error::next_step`] is each class's one
+//! line of what to do, with [`error::endpoint_host`] the host an attempt names. The
+//! Messages renderer marks two prompt cache breakpoints, the system prompt's last
+//! block and the block the stable fragments end in, which the shared renderer's split
+//! puts first in every adapter's user input, and sends no image past 2,000 pixels a
+//! side in a request of more than 20 ([`anthropic::MANY_IMAGES`]), there being no
+//! codec here to scale one.
 
 #![forbid(unsafe_code)]
 

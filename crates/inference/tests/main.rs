@@ -10,3 +10,4 @@ mod openai_adapter;
 mod openai_plan;
 mod schema_validation;
 mod scripted_model;
+mod transport_failures;

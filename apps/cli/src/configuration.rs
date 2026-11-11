@@ -1,0 +1,253 @@
+//! `oath config`: the effective configuration, where each part of it came
+//! from, the directories the host uses, and a check of every file before a
+//! restart.
+//!
+//! `show` asks a serving daemon, `config.inspect`, which answers with what
+//! it read at its start; with none serving it reads the files in process.
+//! `paths` names the directories. `validate` reads every file with the
+//! host's own readers in process, whatever serves: it starts no host,
+//! takes no lock, writes nothing, and exits non-zero on anything a start
+//! would refuse, so a person checks a change before restarting a daemon.
+
+use std::path::PathBuf;
+
+use clap::Subcommand;
+
+use oath_protocol::command::{ConfigInspectResult, Request, Response};
+use oath_protocol::dto::{ConfigFileKind, ConfigFileState, ConfigLayer, ValueSource};
+use oath_runtime::effective::{HostDirectories, Inspection, Overrides, Sources};
+use oath_store::paths;
+
+use crate::{Cli, CliError};
+
+#[derive(Debug, Subcommand)]
+pub(crate) enum ConfigCommand {
+    /// Every file the host looks for, found, absent or set aside and why;
+    /// each setting with the layer that set it; and every directory.
+    ///
+    /// Asks the daemon when one serves, which shows what it read at its
+    /// start; otherwise reads the files now.
+    Show {
+        /// Print it as JSON, `config.inspect`'s answer.
+        #[arg(long)]
+        json: bool,
+    },
+    /// The directories the host uses.
+    Paths,
+    /// Read every configuration file as a start would, changing nothing,
+    /// and exit non-zero on anything that would refuse one.
+    ///
+    /// Runs beside a serving daemon: it starts no host and takes no lock.
+    Validate,
+}
+
+/// The directories this host uses: the system's and the person's configuration
+/// directories, the data, state, runtime and cache directories and the client
+/// socket.
+pub(crate) fn host_directories(cli: &Cli) -> HostDirectories {
+    let config_person = std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
+        .map(|dir| dir.join("oath"));
+    let cache = std::env::var_os("XDG_CACHE_HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")))
+        .map(|dir| dir.join("oath"));
+    let data = paths::data_dir(cli.data_dir.clone());
+    let runtime = data.as_deref().map(|data| paths::runtime_dir(None, data));
+    HostDirectories {
+        config_system: Some(PathBuf::from("/etc/oath")),
+        config_person,
+        socket: runtime.as_deref().map(paths::socket_path),
+        runtime,
+        state: crate::accounts::state_root(),
+        data,
+        cache,
+    }
+}
+
+/// What the files say now, read in process, with `overrides` over them.
+pub(crate) fn inspect_here(cli: &Cli, overrides: &Overrides) -> Inspection {
+    let folder = std::env::current_dir().ok();
+    oath_runtime::effective::inspect(&Sources::host(folder), overrides, host_directories(cli))
+}
+
+pub(crate) fn run(cli: &Cli, command: &ConfigCommand) -> Result<(), CliError> {
+    match command {
+        ConfigCommand::Show { json } => {
+            let result = match serving(cli) {
+                Some(endpoint) => {
+                    let response = crate::block_on_client(&endpoint, |client| async move {
+                        client
+                            .call(Request::ConfigInspect(
+                                oath_protocol::command::ConfigInspectParams {},
+                            ))
+                            .await
+                    })?;
+                    match response {
+                        Response::ConfigInspect(result) => result,
+                        other => {
+                            return Err(CliError::UnexpectedResponse {
+                                method: other.method().as_str(),
+                            });
+                        }
+                    }
+                }
+                None => {
+                    oath_daemon::config_inspect_result(&inspect_here(cli, &Overrides::default()))
+                }
+            };
+            if *json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&result)
+                        .map_err(|e| CliError::Usage(e.to_string()))?
+                );
+            } else {
+                print_show(&result);
+            }
+            Ok(())
+        }
+        ConfigCommand::Paths => {
+            let result = oath_daemon::config_inspect_result(&Inspection {
+                directories: host_directories(cli),
+                ..Inspection::default()
+            });
+            print_directories(&result);
+            Ok(())
+        }
+        ConfigCommand::Validate => {
+            let inspection = inspect_here(cli, &Overrides::default());
+            let result = oath_daemon::config_inspect_result(&inspection);
+            let mut problems = 0usize;
+            for file in &result.files {
+                if file.state == ConfigFileState::Absent {
+                    continue;
+                }
+                let verdict = if file.refuses_start {
+                    problems += 1;
+                    "REFUSES A START"
+                } else if file.state == ConfigFileState::SetAside {
+                    "set aside"
+                } else {
+                    "ok"
+                };
+                println!("{verdict:15} {} {}", kind_word(file.kind), file.path);
+                for reason in &file.reasons {
+                    println!("                {}", reason.shown);
+                }
+            }
+            if problems == 0 {
+                println!("nothing here would refuse a start");
+                Ok(())
+            } else {
+                Err(CliError::Runtime(
+                    oath_runtime::RuntimeError::Configuration(format!(
+                        "{problems} file{} would refuse a start; fix {} before restarting",
+                        if problems == 1 { "" } else { "s" },
+                        if problems == 1 { "it" } else { "them" }
+                    )),
+                ))
+            }
+        }
+    }
+}
+
+/// The daemon to ask, if one serves: the one `--socket` or `--daemon`
+/// names, else the default endpoint's when something listens there.
+fn serving(cli: &Cli) -> Option<oath_protocol::transport::Endpoint> {
+    if let Ok(Some(endpoint)) = crate::connection(cli) {
+        return Some(endpoint);
+    }
+    let endpoint = crate::default_endpoint(cli).ok()?;
+    #[cfg(unix)]
+    if let oath_protocol::transport::Endpoint::UnixSocket(path) = &endpoint
+        && std::os::unix::net::UnixStream::connect(path).is_ok()
+    {
+        return Some(endpoint);
+    }
+    None
+}
+
+const fn kind_word(kind: ConfigFileKind) -> &'static str {
+    match kind {
+        ConfigFileKind::Config => "config.toml     ",
+        ConfigFileKind::Models => "models.toml     ",
+        ConfigFileKind::Credentials => "credentials.toml",
+        ConfigFileKind::Harness => "harness.toml    ",
+        ConfigFileKind::Eval => "eval.toml       ",
+        ConfigFileKind::Policy => "policy file     ",
+    }
+}
+
+const fn layer_word(layer: ConfigLayer) -> &'static str {
+    match layer {
+        ConfigLayer::System => "system ",
+        ConfigLayer::Person => "yours  ",
+        ConfigLayer::Project => "project",
+    }
+}
+
+const fn source_word(source: ValueSource) -> &'static str {
+    match source {
+        ValueSource::Default => "default",
+        ValueSource::System => "system",
+        ValueSource::Person => "yours",
+        ValueSource::Flag => "flag",
+    }
+}
+
+fn print_show(result: &ConfigInspectResult) {
+    println!("files");
+    for file in &result.files {
+        let state = match file.state {
+            ConfigFileState::Found => "found    ",
+            ConfigFileState::Absent => "absent   ",
+            ConfigFileState::SetAside => "set aside",
+        };
+        println!(
+            "  {state} {} {} {}{}",
+            layer_word(file.layer),
+            kind_word(file.kind),
+            file.path,
+            if file.refuses_start {
+                "  (refuses a start)"
+            } else {
+                ""
+            }
+        );
+        for reason in &file.reasons {
+            println!("            {}", reason.shown);
+        }
+    }
+    println!("values");
+    for value in &result.values {
+        println!("  {} = {}", value.key, value.effective);
+        for layer in &value.layers {
+            println!("      {:8} {}", source_word(layer.source), layer.value);
+        }
+    }
+    print_directories(result);
+}
+
+fn print_directories(result: &ConfigInspectResult) {
+    println!("directories");
+    let d = &result.directories;
+    for (what, path) in [
+        ("config (system)", &d.config_system),
+        ("config (yours)", &d.config_person),
+        ("data", &d.data),
+        ("state", &d.state),
+        ("runtime", &d.runtime),
+        ("socket", &d.socket),
+        ("cache", &d.cache),
+    ] {
+        println!(
+            "  {what:16} {}",
+            path.as_deref()
+                .unwrap_or("(none: its variables are not set)")
+        );
+    }
+}

@@ -586,6 +586,20 @@ fn credential_bindings_follow_their_declarations() {
     assert!(lab.sync(&lab.discover(false)).bindings_revoked.is_empty());
 }
 
+// An integration's file that is not TOML is refused, naming its file, line and
+// column, quoting nothing of it.
+#[test]
+fn an_integration_file_that_is_not_toml_is_refused_at_its_line() {
+    let lab = Lab::new();
+    let path = lab.user.join("integrations/github.toml");
+    write(&path, "schema_version = 1\n[server\nSECRET-TEXT\n");
+    let discovery = lab.discover(false);
+    assert!(discovery.found.is_empty());
+    let shown = discovery.refused[0].refusal.to_string();
+    assert!(shown.contains("integrations/github.toml:2:"), "{shown}");
+    assert!(!shown.contains("SECRET-TEXT"), "{shown}");
+}
+
 // An unknown key in an integration warns, naming the file and key, and the
 // integration is still found.
 #[test]
@@ -597,8 +611,15 @@ fn an_unknown_key_warns_and_does_not_refuse() {
     );
     let discovery = lab.discover(false);
     assert_eq!(discovery.found.len(), 1);
-    assert_eq!(
-        discovery.warnings,
-        ["integrations/github.toml: unknown key `colour`"]
+    // The file's absolute path, its line and column, the key, and the nearest
+    // known one where there is one.
+    let [warning] = &discovery.warnings[..] else {
+        panic!("one warning: {:?}", discovery.warnings);
+    };
+    assert!(warning.contains("integrations/github.toml:"), "{warning}");
+    let line = STDIO.lines().count() + 1;
+    assert!(
+        warning.ends_with(&format!(":{line}:1: unknown key \"colour\"")),
+        "{warning}"
     );
 }

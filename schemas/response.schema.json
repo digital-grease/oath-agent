@@ -524,6 +524,23 @@
       ]
     },
     {
+      "description": "See [`ConfigInspectResult`].",
+      "type": "object",
+      "properties": {
+        "method": {
+          "type": "string",
+          "const": "config.inspect"
+        },
+        "result": {
+          "$ref": "#/$defs/ConfigInspectResult"
+        }
+      },
+      "required": [
+        "method",
+        "result"
+      ]
+    },
+    {
       "description": "See [`SessionCloseResult`].",
       "type": "object",
       "properties": {
@@ -5165,6 +5182,373 @@
         "family",
         "version"
       ]
+    },
+    "ConfigInspectResult": {
+      "description": "Result of [`Method::ConfigInspect`]: the host's effective configuration and\nits provenance. No value is a credential, since none is configuration; a\nsecurity value, a policy file's rule or path, is a file of its own here,\nnever merged into a value, since security values intersect.",
+      "type": "object",
+      "properties": {
+        "files": {
+          "description": "Every file the host looked for, found, absent or set aside, and why.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ConfigFileEntry"
+          }
+        },
+        "values": {
+          "description": "Every ordinary value, with each layer that set it.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ConfigValueEntry"
+          }
+        },
+        "directories": {
+          "description": "The directories the host uses.",
+          "$ref": "#/$defs/ConfigDirectories"
+        }
+      },
+      "required": [
+        "files",
+        "values",
+        "directories"
+      ]
+    },
+    "ConfigFileEntry": {
+      "description": "One configuration file the host looked for.",
+      "type": "object",
+      "properties": {
+        "path": {
+          "description": "Its absolute path.",
+          "type": "string"
+        },
+        "layer": {
+          "description": "Whose.",
+          "$ref": "#/$defs/ConfigLayer"
+        },
+        "kind": {
+          "description": "Which file.",
+          "$ref": "#/$defs/ConfigFileKind"
+        },
+        "state": {
+          "description": "What became of it.",
+          "$ref": "#/$defs/ConfigFileState"
+        },
+        "reasons": {
+          "description": "Why it was set aside, or what it warned of.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ConfigErrorSummary"
+          }
+        },
+        "refuses_start": {
+          "description": "Whether what it holds refuses a host's start.",
+          "type": "boolean"
+        },
+        "digest": {
+          "description": "Its digest, of its bytes, where they could be read.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "path",
+        "layer",
+        "kind",
+        "state"
+      ]
+    },
+    "ConfigLayer": {
+      "description": "Which configuration a file belongs to, as the wire describes it. A\ndeliberate copy, for the reason given on [`SessionState`].",
+      "oneOf": [
+        {
+          "description": "The system's, `/etc/oath`.",
+          "type": "string",
+          "const": "SYSTEM"
+        },
+        {
+          "description": "The person's, `$XDG_CONFIG_HOME/oath`.",
+          "type": "string",
+          "const": "PERSON"
+        },
+        {
+          "description": "A project's, `.oath/` in its folder.",
+          "type": "string",
+          "const": "PROJECT"
+        }
+      ]
+    },
+    "ConfigFileKind": {
+      "description": "Which configuration file a looked-for file is: a wire vocabulary of the\nprotocol's own.",
+      "oneOf": [
+        {
+          "description": "A `config.toml`.",
+          "type": "string",
+          "const": "CONFIG"
+        },
+        {
+          "description": "A `models.toml`.",
+          "type": "string",
+          "const": "MODELS"
+        },
+        {
+          "description": "A `credentials.toml`.",
+          "type": "string",
+          "const": "CREDENTIALS"
+        },
+        {
+          "description": "A `harness.toml`.",
+          "type": "string",
+          "const": "HARNESS"
+        },
+        {
+          "description": "An `eval.toml`.",
+          "type": "string",
+          "const": "EVAL"
+        },
+        {
+          "description": "A policy file.",
+          "type": "string",
+          "const": "POLICY"
+        }
+      ]
+    },
+    "ConfigFileState": {
+      "description": "What became of a looked-for configuration file: a wire vocabulary of the\nprotocol's own.",
+      "oneOf": [
+        {
+          "description": "Read.",
+          "type": "string",
+          "const": "FOUND"
+        },
+        {
+          "description": "Not there.",
+          "type": "string",
+          "const": "ABSENT"
+        },
+        {
+          "description": "Set aside, or refused, with its reason.",
+          "type": "string",
+          "const": "SET_ASIDE"
+        }
+      ]
+    },
+    "ConfigErrorSummary": {
+      "description": "A configuration file's refusal, as `config.inspect` shows it: where, what\nkind, why, never a value.",
+      "type": "object",
+      "properties": {
+        "line": {
+          "description": "The line, from 1, where it has a place.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0
+        },
+        "column": {
+          "description": "The column, from 1, where it has a place.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0
+        },
+        "key": {
+          "description": "The key's dotted path.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "kind": {
+          "description": "What kind of wrong.",
+          "$ref": "#/$defs/ConfigErrorKind"
+        },
+        "message": {
+          "description": "Why.",
+          "type": "string"
+        },
+        "nearest": {
+          "description": "For an unknown key, the nearest known one.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "shown": {
+          "description": "The whole refusal as a person reads it:\n`<path>:<line>:<column>: <key>: <message>`.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "kind",
+        "message",
+        "shown"
+      ]
+    },
+    "ConfigErrorKind": {
+      "description": "What kind of wrong a configuration file's refusal names, as the wire\ndescribes it. A deliberate copy, for the reason given on [`SessionState`].",
+      "oneOf": [
+        {
+          "description": "Not TOML, or not UTF-8.",
+          "type": "string",
+          "const": "SYNTAX"
+        },
+        {
+          "description": "A key the reader does not read.",
+          "type": "string",
+          "const": "UNKNOWN_KEY"
+        },
+        {
+          "description": "A value of another type than its key takes.",
+          "type": "string",
+          "const": "WRONG_TYPE"
+        },
+        {
+          "description": "A value its key does not take.",
+          "type": "string",
+          "const": "INVALID_VALUE"
+        },
+        {
+          "description": "Larger than its reader reads.",
+          "type": "string",
+          "const": "TOO_LARGE"
+        },
+        {
+          "description": "No `schema_version`, or one this build does not read.",
+          "type": "string",
+          "const": "VERSION"
+        },
+        {
+          "description": "What cannot both hold.",
+          "type": "string",
+          "const": "CONFLICT"
+        }
+      ]
+    },
+    "ConfigValueEntry": {
+      "description": "One ordinary value in effect, and every layer that set it.",
+      "type": "object",
+      "properties": {
+        "key": {
+          "description": "Its dotted key, `memory.curator`.",
+          "type": "string"
+        },
+        "effective": {
+          "description": "What is in effect: the last layer's."
+        },
+        "layers": {
+          "description": "Each layer that set it, in order.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ConfigValueLayer"
+          }
+        }
+      },
+      "required": [
+        "key",
+        "effective",
+        "layers"
+      ]
+    },
+    "ConfigValueLayer": {
+      "description": "One layer's word on a value.",
+      "type": "object",
+      "properties": {
+        "source": {
+          "description": "Which layer.",
+          "$ref": "#/$defs/ValueSource"
+        },
+        "value": {
+          "description": "What it set."
+        }
+      },
+      "required": [
+        "source",
+        "value"
+      ]
+    },
+    "ValueSource": {
+      "description": "Where a value came from, order: a wire vocabulary of the protocol's own.",
+      "oneOf": [
+        {
+          "description": "Compiled into this build.",
+          "type": "string",
+          "const": "DEFAULT"
+        },
+        {
+          "description": "The system's file.",
+          "type": "string",
+          "const": "SYSTEM"
+        },
+        {
+          "description": "The person's file.",
+          "type": "string",
+          "const": "PERSON"
+        },
+        {
+          "description": "The host's command line.",
+          "type": "string",
+          "const": "FLAG"
+        }
+      ]
+    },
+    "ConfigDirectories": {
+      "description": "The directories a host uses. `log` is added by the unit that writes the\ndaemon's log.",
+      "type": "object",
+      "properties": {
+        "config_system": {
+          "description": "The system's configuration directory.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "config_person": {
+          "description": "The person's configuration directory.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "data": {
+          "description": "Where the store and its artifacts are.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "state": {
+          "description": "Where the host's state is kept.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "runtime": {
+          "description": "The host's runtime directory.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "socket": {
+          "description": "The client socket.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "cache": {
+          "description": "The cache directory.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      }
     },
     "SessionCloseResult": {
       "description": "Result of [`Method::SessionClose`].",

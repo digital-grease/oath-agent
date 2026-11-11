@@ -98,6 +98,10 @@
 //! among a binding's sources in [`inference`]; `IDLE` and `EVICTED` among a kernel's end reasons in
 //! [`kernel`]; the mount sources `TOOLCHAIN` and `BUILD_CACHE` in [`sandbox`]; and three benchmarks in
 //! [`eval`]. Each later unit builds what writes and reads them; are placed by the units that reach them.
+//! Added [`config_error`]: one shape for every configuration file's refusal,
+//! [`config_error::ConfigError`], its path, layer, line and column, key, kind and nearest known key,
+//! which quotes no value; and [`config_error::ConfigFault`], what a reader finds before its caller says
+//! which file, placed by the TOML parser's spans.
 
 #![forbid(unsafe_code)]
 
@@ -108,6 +112,7 @@ pub mod authority;
 pub mod budget;
 pub mod capability;
 pub mod checkpoint;
+pub mod config_error;
 pub mod context;
 pub mod egress;
 pub mod error;

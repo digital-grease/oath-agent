@@ -164,6 +164,10 @@ pub struct Daemon {
     /// begins, brought into line when a person enables or disables one, stopped
     /// when it winds down.
     plugins: std::sync::Mutex<Option<Arc<oath_runtime::plugins::PluginHost>>>,
+    /// The effective configuration the host read at its start, which
+    /// `config.inspect` answers. Set by the host after it is built; empty until
+    /// then.
+    configuration: std::sync::Mutex<Arc<oath_runtime::effective::Inspection>>,
     server_name: String,
     connections: AtomicU64,
     live: std::sync::Mutex<Vec<Arc<Connection>>>,
@@ -321,6 +325,7 @@ impl Daemon {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(host_lock);
         daemon.consolidate_when_idle(config.idle_consolidation);
+        daemon.configured(Arc::clone(&config.configuration));
         daemon.sweep_grants_every(config.grant_sweep);
         if let Some(every) = config.mining {
             daemon.mine_every(MiningSchedule {
@@ -479,6 +484,15 @@ impl Daemon {
         }
     }
 
+    /// Answer `config.inspect` with `inspection`, what the host read at its
+    /// start.
+    pub fn configured(&self, inspection: Arc<oath_runtime::effective::Inspection>) {
+        *self
+            .configuration
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = inspection;
+    }
+
     /// Consolidate a session once it has gone `idle` without work, or never
     /// for `None`. Takes effect when serving begins.
     pub fn consolidate_when_idle(&self, idle: Option<std::time::Duration>) {
@@ -540,6 +554,7 @@ impl Daemon {
             grant_sweep: std::sync::Mutex::new(None),
             mining: std::sync::Mutex::new(None),
             plugins: std::sync::Mutex::new(None),
+            configuration: std::sync::Mutex::new(Arc::default()),
             clock,
             server_name,
             connections: AtomicU64::new(0),
@@ -1350,7 +1365,26 @@ impl Daemon {
 
             // What a person may pin a session to: the models the host routes
             // to normally, by name and nothing of where or with what
-            // credential.
+            // credential. The effective configuration and its provenance, a
+            // person's to read on an identified connection: what the host read
+            // at its start, its files' paths and values among it, and never a
+            // credential, since none is configuration.
+            Request::ConfigInspect(oath_protocol::command::ConfigInspectParams {}) => {
+                identified(connection.principal)?;
+                let inspection = Arc::clone(
+                    &self
+                        .configuration
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner),
+                );
+                Ok((
+                    Response::ConfigInspect(crate::configuration::config_inspect_result(
+                        &inspection,
+                    )),
+                    None,
+                ))
+            }
+
             Request::ModelList(oath_protocol::command::ModelListParams {}) => {
                 let models = oath_store::repository::catalog::list_models(&self.db.reader()?)?
                     .into_iter()

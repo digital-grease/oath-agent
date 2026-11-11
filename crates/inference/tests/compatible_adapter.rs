@@ -479,9 +479,11 @@ async fn each_servers_failures_are_normalized() {
             ErrorClass::ContextOverflow,
             Some(9000),
         ),
+        // A model the server has not loaded is the deployment's, not the
+        // request's.
         (
             failing(404, json!({ "error": "model 'qwen3:8b' not found" })),
-            ErrorClass::InvalidRequest,
+            ErrorClass::NotFound,
             None,
         ),
         // Any other 4xx is the request's, never `UNKNOWN`.

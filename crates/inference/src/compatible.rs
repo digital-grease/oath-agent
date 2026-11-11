@@ -183,7 +183,9 @@ impl CompatibleAdapter {
                     .iter()
                     .map(|part| match part {
                         Part::Text(text) => json!({ "type": "text", "text": text }),
-                        Part::Image { media_type, data } => json!({
+                        Part::Image {
+                            media_type, data, ..
+                        } => json!({
                             "type": "image_url",
                             "image_url": { "url": format!("data:{media_type};base64,{data}") },
                         }),
@@ -726,7 +728,10 @@ impl crate::sse::Assembler for ChatStream {
 /// Whether `message` says the prompt did not fit the model's window. The
 /// format has no code for it, so each server's words are read, as the
 /// adapter classifies the failure: vLLM's and the format's own `maximum
-/// context length`, llama.cpp's `context size`, and the like.
+/// context length`, llama.cpp's `context size`, TGI's `inputs` tokens plus
+/// `max_new_tokens` past the bound, LM Studio's model loaded with too short
+/// a context, and the like. Read after [`crate::error::class_by_words`], so an
+/// out-of-memory is never one.
 fn says_overflow(message: &str) -> bool {
     let message = message.to_lowercase();
     [
@@ -735,6 +740,10 @@ fn says_overflow(message: &str) -> bool {
         "context size",
         "context window",
         "too many tokens",
+        "`inputs` tokens + `max_new_tokens` must be <=",
+        "inputs tokens + max_new_tokens must be <=",
+        "context the overflows",
+        "context length of only",
     ]
     .iter()
     .any(|phrase| message.contains(phrase))
@@ -762,9 +771,15 @@ fn counted_prompt(message: &str, error: &Value) -> Option<u64> {
 /// words name the window.
 const fn status_class(status: u16, overflow: bool) -> ErrorClass {
     match status {
-        400 | 413 if overflow => ErrorClass::ContextOverflow,
+        // TGI answers its validation errors, an overflow among them, `422`.
+        400 | 413 | 422 if overflow => ErrorClass::ContextOverflow,
         401 => ErrorClass::Authentication,
-        403 => ErrorClass::Authorization,
+        // An account that cannot pay is refused as one without permission, as
+        // the Messages API's is.
+        402 | 403 => ErrorClass::Authorization,
+        // A model or an endpoint the server does not have is the deployment's,
+        // a local server's that has not loaded it among them.
+        404 => ErrorClass::NotFound,
         408 | 504 => ErrorClass::Timeout,
         429 => ErrorClass::RateLimit,
         502 | 503 => ErrorClass::Overloaded,
@@ -785,7 +800,7 @@ fn error_from(response: &HttpResponse, request_id: Option<String>) -> ProviderEr
     } else {
         &body
     };
-    let message = bounded(
+    let mut message = bounded(
         error["message"]
             .as_str()
             .or_else(|| body["detail"].as_str())
@@ -797,9 +812,23 @@ fn error_from(response: &HttpResponse, request_id: Option<String>) -> ProviderEr
         .or_else(|| error["type"].as_str())
         .unwrap_or_default()
         .to_owned();
+    // Out of memory and an output cap are read in the words before an overflow
+    // is, and before the status says anything.
+    let by_words = crate::error::class_by_words(response.status, &message);
+    if let Some((_, said)) = by_words {
+        message = format!("{said}: {message}");
+    }
+    // A `401` with no error of the server's was likelier refused on the way
+    // than by the server.
+    if response.status == 401 && message.is_empty() && code.is_empty() {
+        message = crate::error::REFUSED_WITHOUT_ANSWER.to_owned();
+    }
     let overflow =
         says_overflow(&message) || code.contains("context") || code == "exceed_context_size_error";
-    let class = status_class(response.status, overflow);
+    let class = by_words.map_or_else(
+        || status_class(response.status, overflow),
+        |(class, _)| class,
+    );
     let mut normalized = ProviderError::new(
         class,
         format!(

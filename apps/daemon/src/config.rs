@@ -58,6 +58,11 @@ pub struct DaemonConfig {
     /// **Provisional.** An hour is late enough to cost nothing and early
     /// enough that a pass falling due overnight runs before morning.
     pub mining: Option<std::time::Duration>,
+    /// The effective configuration the host read at its start, which
+    /// `config.inspect` answers. Empty by default: a daemon built by a
+    /// library's caller or a test was given no files, and says it looked at
+    /// none.
+    pub configuration: std::sync::Arc<oath_runtime::effective::Inspection>,
 }
 
 /// The idle-consolidation interval a daemon takes unless told otherwise.
@@ -81,6 +86,7 @@ impl DaemonConfig {
             idle_consolidation: Some(DEFAULT_IDLE_CONSOLIDATION),
             grant_sweep: Some(DEFAULT_GRANT_SWEEP),
             mining: Some(DEFAULT_MINING_CHECK),
+            configuration: std::sync::Arc::default(),
         }
     }
 }

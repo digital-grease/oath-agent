@@ -4,6 +4,12 @@
 //! interchangeable: rate limits, overload, auth failure, context overflow,
 //! unsupported parameters, invalid tool schema, refusals, and network failure
 //! all mean different things and drive different fallback behaviour.
+//!
+//! A model or endpoint its provider says does not exist is a class of its own,
+//! [`ErrorClass::NotFound`]; a provider's words are read for an out-of-memory
+//! and an output cap before any status table ([`class_by_words`]); and each
+//! class has its one line of what to do next, [`next_step`], which every client
+//! and the guide share.
 
 use serde::{Deserialize, Serialize};
 
@@ -34,6 +40,13 @@ pub enum ErrorClass {
     UnsupportedParameter,
     /// The request was malformed.
     InvalidRequest,
+    /// The provider said the model, or the endpoint, does not exist: a
+    /// `404` from any adapter, and the Messages API's streamed
+    /// `not_found_error`. The deployment's fault and often a passing one, a
+    /// local server that has not loaded the model or a model being rolled out:
+    /// the chain falls back, never retrying the route, and [`crate::health`]
+    /// holds the deployment out for [`crate::health::NOT_FOUND_HOLD`].
+    NotFound,
     /// A tool schema was rejected.
     InvalidToolSchema,
     /// The provider failed internally.
@@ -72,6 +85,7 @@ impl From<ErrorClass> for oath_core::inference::RetryReason {
             ErrorClass::ContextOverflow => Self::ContextOverflow,
             ErrorClass::UnsupportedParameter => Self::UnsupportedParameter,
             ErrorClass::InvalidRequest => Self::InvalidRequest,
+            ErrorClass::NotFound => Self::NotFound,
             ErrorClass::InvalidToolSchema => Self::InvalidToolSchema,
             ErrorClass::ProviderInternal => Self::ProviderInternal,
             ErrorClass::Network => Self::Network,
@@ -121,7 +135,11 @@ impl ErrorClass {
             // retrying the same route cannot help. Neither can a plan that
             // reached its limit, which no reset time is given for; where the
             // work may go instead is the router's to say.
-            Self::Authentication | Self::Authorization | Self::UsageLimit => {
+            //
+            // A model or endpoint its provider says does not exist is the
+            // deployment's, as a credential is: another deployment may serve
+            // the model, and the same one would answer the same.
+            Self::Authentication | Self::Authorization | Self::UsageLimit | Self::NotFound => {
                 Retryability::TryAnotherDeployment
             }
             Self::ContextOverflow
@@ -154,6 +172,186 @@ impl ErrorClass {
     pub const fn prefers_compaction_over_rerouting(self) -> bool {
         matches!(self, Self::ContextOverflow)
     }
+
+    /// The class's name spells it, `NOT_FOUND`.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::RateLimit => "RATE_LIMIT",
+            Self::UsageLimit => "USAGE_LIMIT",
+            Self::Overloaded => "OVERLOADED",
+            Self::Authentication => "AUTHENTICATION",
+            Self::Authorization => "AUTHORIZATION",
+            Self::ContextOverflow => "CONTEXT_OVERFLOW",
+            Self::UnsupportedParameter => "UNSUPPORTED_PARAMETER",
+            Self::InvalidRequest => "INVALID_REQUEST",
+            Self::NotFound => "NOT_FOUND",
+            Self::InvalidToolSchema => "INVALID_TOOL_SCHEMA",
+            Self::ProviderInternal => "PROVIDER_INTERNAL",
+            Self::Network => "NETWORK",
+            Self::Timeout => "TIMEOUT",
+            Self::Cancelled => "CANCELLED",
+            Self::SafetyRefusal => "SAFETY_REFUSAL",
+            Self::ContentPolicy => "CONTENT_POLICY",
+            Self::Unknown => "UNKNOWN",
+        }
+    }
+}
+
+/// What a person can do next about a failure of `class` on `deployment`,
+/// which serves `model` at `host`: one line, the one table every client and
+/// the guide's troubleshooting page share. A command it names is one a person
+/// runs; nothing here runs one.
+#[must_use]
+pub fn next_step(class: ErrorClass, deployment: &str, model: &str, host: Option<&str>) -> String {
+    let probe = format!("`oath model probe {deployment}`");
+    match class {
+        ErrorClass::RateLimit => "wait, or add a deployment to fall back to".to_owned(),
+        ErrorClass::UsageLimit => {
+            "the plan's usage limit was reached: wait for it to reset, or add a deployment to \
+             fall back to"
+                .to_owned()
+        }
+        ErrorClass::Overloaded => {
+            "the provider is busy: try again shortly, or add a deployment to fall back to"
+                .to_owned()
+        }
+        ErrorClass::Authentication => "check the key: `oath model key status`".to_owned(),
+        ErrorClass::Authorization => {
+            "the account cannot use this model or has no credit".to_owned()
+        }
+        ErrorClass::ContextOverflow => format!(
+            "the context passed the model's window: check {deployment}'s context_limit, or add \
+             a deployment with a larger one"
+        ),
+        ErrorClass::UnsupportedParameter => format!(
+            "{deployment} does not take part of the request: check what models.toml declares \
+             it can do, its output_limit among them"
+        ),
+        ErrorClass::InvalidRequest => {
+            format!("the provider refused the request as malformed: {probe} checks what it takes")
+        }
+        ErrorClass::NotFound => format!(
+            "the provider does not serve `{model}` at `{}`: `oath model discover {deployment}`",
+            host.unwrap_or("its endpoint")
+        ),
+        ErrorClass::InvalidToolSchema => {
+            format!("the provider refused a tool's schema: {probe} checks what it takes")
+        }
+        ErrorClass::ProviderInternal => "the provider failed on its side: try again".to_owned(),
+        ErrorClass::Network => format!("is the server running? {probe}"),
+        ErrorClass::Timeout => format!("the provider did not answer in time: {probe}"),
+        ErrorClass::Cancelled => "the call was cancelled, and nothing is left to do".to_owned(),
+        ErrorClass::SafetyRefusal => {
+            "the model declined, and no other model is asked in its place".to_owned()
+        }
+        ErrorClass::ContentPolicy => "the provider's content policy blocked the request".to_owned(),
+        ErrorClass::Unknown => format!("the provider's answer was not understood: {probe}"),
+    }
+}
+
+/// The host of `endpoint`, as a turn's ending names an attempt's
+/// (`TurnAttempt.endpoint_host`): never its scheme, port, path, query or user
+/// part. Nothing for an endpoint that is no URL with a host, a scripted model's
+/// file among them.
+#[must_use]
+pub fn endpoint_host(endpoint: &str) -> Option<String> {
+    let uri: http::Uri = endpoint.parse().ok()?;
+    if !matches!(uri.scheme_str(), Some("http" | "https")) {
+        return None;
+    }
+    let host = uri.host()?;
+    let host = if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]")
+    } else {
+        host.to_owned()
+    };
+    (!host.is_empty()
+        && host.len() <= 255
+        && host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-.:[]_".contains(&b)))
+    .then_some(host)
+}
+
+/// What a person is told of a `401` the provider sent no error with: a body
+/// that is not the provider's error shape. A proxy or a gateway answering
+/// for the endpoint, not the provider, is the likelier cause than the key,
+/// so it is never "sign in again".
+pub const REFUSED_WITHOUT_ANSWER: &str = "refused with no answer from the provider: a proxy \
+     between here and the endpoint may be removing the credential";
+
+/// What a person is told of a server that ran out of memory.
+pub const OUT_OF_MEMORY: &str = "the server ran out of memory; a smaller context or batch may help";
+
+/// What a person is told of a provider refusing the output a request asked
+/// for.
+pub const OUTPUT_CAP: &str = "the provider refused the output asked for; the deployment's \
+     output_limit is likely more than the model allows";
+
+/// Whether a provider's `message` says the server ran out of memory: a
+/// failure to allocate or memory exhausted, whatever its status. Read before
+/// any overflow pattern, so a prefill that ran out of memory is never taken for
+/// a context that did not fit and never forces a checkpoint. `OOM` is matched
+/// as a word, in capitals, so a `room` or a `zoom` is not one.
+#[must_use]
+pub fn says_out_of_memory(message: &str) -> bool {
+    let lower = message.to_lowercase();
+    [
+        "out of memory",
+        "failed to allocate",
+        "cuda error",
+        "memory exhausted",
+    ]
+    .iter()
+    .any(|phrase| lower.contains(phrase))
+        || message
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .any(|word| word == "OOM")
+}
+
+/// Whether a provider's `message` says the output a request asked for is
+/// more than the model allows: `max_tokens must be less than` and its like, a
+/// capability mismatch the call's deployment is excluded for, never an overflow
+/// a checkpoint would cure.
+///
+/// **Provisional**, the wordings: the Messages API's, the Responses API's,
+/// vLLM's and the Chat Completions format's own, as their errors read when
+/// this was written; a wording not here falls to the adapter's status table.
+#[must_use]
+pub fn says_output_cap(message: &str) -> bool {
+    let lower = message.to_lowercase();
+    [
+        "max_tokens must be less than",
+        "max_tokens must be at most",
+        "max_tokens must be <=",
+        "max_completion_tokens must be less than",
+        "'max_tokens' or 'max_completion_tokens' is too large",
+        "max_tokens is too large",
+        "maximum allowed number of output tokens",
+        "'max_output_tokens': integer above maximum",
+    ]
+    .iter()
+    .any(|phrase| lower.contains(phrase))
+}
+
+/// The class a provider's words give a failure of HTTP `status`, before its
+/// status table is read, and what the person is told in front of the
+/// provider's words: out of memory first, whatever the status, then an
+/// output cap. A `429` is a rate whatever it says, a tokens-per-minute limit
+/// among them, so its words are not read here.
+#[must_use]
+pub fn class_by_words(status: u16, message: &str) -> Option<(ErrorClass, &'static str)> {
+    if status == 429 || (200..300).contains(&status) {
+        return None;
+    }
+    if says_out_of_memory(message) {
+        return Some((ErrorClass::ProviderInternal, OUT_OF_MEMORY));
+    }
+    if (400..500).contains(&status) && says_output_cap(message) {
+        return Some((ErrorClass::UnsupportedParameter, OUTPUT_CAP));
+    }
+    None
 }
 
 /// A normalized provider failure.
@@ -317,6 +515,141 @@ mod tests {
         // Mirrors: when the outcome is not understood, do not act as if it
         // were.
         assert_eq!(ErrorClass::Unknown.retryability(), Retryability::Terminal);
+    }
+
+    // A model or endpoint that does not exist falls back, never retrying its
+    // route, and is persisted as itself.
+    #[test]
+    fn a_missing_model_falls_back_and_is_recorded_as_itself() {
+        assert_eq!(
+            ErrorClass::NotFound.retryability(),
+            Retryability::TryAnotherDeployment
+        );
+        assert_eq!(
+            oath_core::inference::RetryReason::from(ErrorClass::NotFound),
+            oath_core::inference::RetryReason::NotFound
+        );
+        assert_eq!(
+            serde_json::to_value(ErrorClass::NotFound).unwrap(),
+            ErrorClass::NotFound.as_str()
+        );
+        assert!(!ErrorClass::NotFound.prefers_compaction_over_rerouting());
+    }
+
+    // Every class has its one line, and the lines settles say what it settles.
+    #[test]
+    fn every_class_has_a_next_step_of_its_own() {
+        let all = [
+            ErrorClass::RateLimit,
+            ErrorClass::UsageLimit,
+            ErrorClass::Overloaded,
+            ErrorClass::Authentication,
+            ErrorClass::Authorization,
+            ErrorClass::ContextOverflow,
+            ErrorClass::UnsupportedParameter,
+            ErrorClass::InvalidRequest,
+            ErrorClass::NotFound,
+            ErrorClass::InvalidToolSchema,
+            ErrorClass::ProviderInternal,
+            ErrorClass::Network,
+            ErrorClass::Timeout,
+            ErrorClass::Cancelled,
+            ErrorClass::SafetyRefusal,
+            ErrorClass::ContentPolicy,
+            ErrorClass::Unknown,
+        ];
+        let steps: std::collections::BTreeSet<String> = all
+            .iter()
+            .map(|class| next_step(*class, "box", "qwen3", Some("127.0.0.1")))
+            .collect();
+        assert_eq!(steps.len(), all.len(), "each class says its own");
+        assert!(
+            steps.iter().all(|step| !step.contains('\n')),
+            "one line each"
+        );
+        assert_eq!(
+            next_step(ErrorClass::Authentication, "box", "m", None),
+            "check the key: `oath model key status`"
+        );
+        assert_eq!(
+            next_step(ErrorClass::NotFound, "box", "qwen3", Some("127.0.0.1")),
+            "the provider does not serve `qwen3` at `127.0.0.1`: `oath model discover box`"
+        );
+        assert_eq!(
+            next_step(ErrorClass::Network, "box", "m", None),
+            "is the server running? `oath model probe box`"
+        );
+        assert_eq!(
+            next_step(ErrorClass::RateLimit, "box", "m", None),
+            "wait, or add a deployment to fall back to"
+        );
+    }
+
+    // An attempt names its endpoint's host alone.
+    #[test]
+    fn an_endpoints_host_is_named_without_its_path_port_or_credential() {
+        for (endpoint, host) in [
+            (
+                "https://api.anthropic.com/v1/messages",
+                Some("api.anthropic.com"),
+            ),
+            (
+                "http://127.0.0.1:8080/v1/chat/completions?key=x",
+                Some("127.0.0.1"),
+            ),
+            (
+                "https://user:secret@example.test:443/v1",
+                Some("example.test"),
+            ),
+            ("http://[::1]:11434/v1", Some("[::1]")),
+            ("ftp://example.test/models", None),
+            ("http://a!b.test/v1", None),
+            ("/home/me/script.json", None),
+            ("file:///etc/passwd", None),
+            ("", None),
+        ] {
+            assert_eq!(endpoint_host(endpoint).as_deref(), host, "{endpoint}");
+        }
+    }
+
+    // Out of memory is read first and whatever the status, a `429` is a rate
+    // whatever it says, and an output cap is the request's parameter, never an
+    // overflow.
+    #[test]
+    fn a_providers_words_class_memory_and_an_output_cap_before_its_status() {
+        assert_eq!(
+            class_by_words(400, "CUDA out of memory. Tried to allocate 2.00 GiB").map(|c| c.0),
+            Some(ErrorClass::ProviderInternal)
+        );
+        assert_eq!(
+            class_by_words(500, "llama_decode: failed to allocate KV cache").map(|c| c.0),
+            Some(ErrorClass::ProviderInternal)
+        );
+        assert_eq!(
+            class_by_words(503, "worker OOM while prefilling").map(|c| c.0),
+            Some(ErrorClass::ProviderInternal)
+        );
+        assert_eq!(
+            class_by_words(400, "the room is full"),
+            None,
+            "a word, not letters"
+        );
+        assert_eq!(
+            class_by_words(429, "out of memory"),
+            None,
+            "a rate is a rate"
+        );
+        assert_eq!(class_by_words(429, "too many tokens per minute"), None);
+        assert_eq!(
+            class_by_words(400, "max_tokens must be less than or equal to 4096").map(|c| c.0),
+            Some(ErrorClass::UnsupportedParameter)
+        );
+        assert_eq!(
+            class_by_words(500, "max_tokens must be less than 4096"),
+            None
+        );
+        assert_eq!(class_by_words(200, "out of memory"), None);
+        assert_eq!(class_by_words(400, "prompt is too long"), None);
     }
 
     #[test]

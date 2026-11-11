@@ -183,7 +183,9 @@ async fn the_request_carries_the_key_in_its_header_and_system_standing_only_for_
         "the key is never in the body"
     );
 
-    let system = sent.body["system"].as_str().unwrap();
+    // One block, marked for the provider's cache.
+    assert_eq!(sent.body["system"].as_array().unwrap().len(), 1);
+    let system = sent.body["system"][0]["text"].as_str().unwrap();
     assert!(system.contains("POLICY") && system.contains("CONTRACT"));
     for not_system in ["PROJECT", "MEMORY", "OBSERVATION", "USER"] {
         assert!(
@@ -604,6 +606,283 @@ async fn a_cancelled_call_returns_cancelled_promptly() {
         .unwrap()
         .unwrap_err();
     assert_eq!(error.class, ErrorClass::Cancelled);
+}
+
+// ── The prompt cache and a request's size ──────────
+
+/// A PNG's signature and header alone, `width` by `height`: what the host
+/// reads of an image to judge it (`oath_core::image::inspect`).
+fn png(width: u32, height: u32) -> Vec<u8> {
+    let mut bytes = b"\x89PNG\r\n\x1a\n".to_vec();
+    bytes.extend_from_slice(&13u32.to_be_bytes());
+    bytes.extend_from_slice(b"IHDR");
+    bytes.extend_from_slice(&width.to_be_bytes());
+    bytes.extend_from_slice(&height.to_be_bytes());
+    bytes.extend_from_slice(&[8, 2, 0, 0, 0, 0, 0, 0, 0]);
+    bytes.extend_from_slice(&0u32.to_be_bytes());
+    bytes.extend_from_slice(b"IEND");
+    bytes.extend_from_slice(&[0xAE, 0x42, 0x60, 0x82]);
+    bytes
+}
+
+/// A request whose observation shows `sides`, one image of each.
+fn with_images(sides: &[u32]) -> InferenceRequest {
+    let mut observation = message(SemanticRole::ToolObservation, "OBSERVATION: the views");
+    let mut contents = Vec::new();
+    for side in sides {
+        let artifact_id = oath_core::ids::ArtifactId::generate();
+        observation
+            .attachments
+            .push(oath_core::context::Attachment {
+                artifact_id,
+                modality: Modality::Image,
+                mime_type: "image/png".into(),
+                sensitivity: oath_core::sensitivity::Sensitivity::Normal,
+            });
+        contents.push(oath_inference::contract::AttachmentContent {
+            artifact_id,
+            media_type: "image/png".into(),
+            bytes: Arc::from(png(*side, 10)),
+        });
+    }
+    let mut request = InferenceRequest::new(
+        InvocationId::generate(),
+        SemanticContext::new(
+            ContextManifestId::generate(),
+            vec![
+                observation,
+                message(SemanticRole::CurrentUser, "USER: what do they show?"),
+            ],
+        ),
+        ReasoningIntensity::Off,
+    );
+    for content in contents {
+        request = request.with_attachment(content);
+    }
+    request
+}
+
+fn seeing() -> ModelConstraints {
+    let mut seeing = constraints(false);
+    seeing.supported_modalities.push(Modality::Image);
+    seeing
+}
+
+/// The blocks of a rendered request marked as cache breakpoints.
+fn breakpoints(body: &Value) -> Vec<Value> {
+    let mut marked = Vec::new();
+    let mut walk = |blocks: &Value| {
+        for block in blocks.as_array().into_iter().flatten() {
+            if block["cache_control"] == json!({ "type": "ephemeral" }) {
+                marked.push(block.clone());
+            }
+        }
+    };
+    walk(&body["system"]);
+    walk(&body["tools"]);
+    walk(&body["messages"][0]["content"]);
+    marked
+}
+
+// Two breakpoints, the system prompt's last block and the block the stable
+// fragments end in, which lead the user message whatever order they were
+// compiled in; the system content gains nothing by it.
+#[tokio::test]
+async fn a_request_marks_the_system_and_the_stable_fragments_for_the_cache() {
+    let mut marked_request = request();
+    marked_request.context.messages[2] = marked_request.context.messages[2].clone().stable();
+    // A stable fragment compiled after the person's words leads all the same.
+    let stable_late = message(SemanticRole::TaskState, "NOTE: the folder was restored").stable();
+    marked_request.context.messages.push(stable_late);
+    let (body, _) = adapter_at("http://127.0.0.1:1/v1/messages", Some(KEY))
+        .render(&marked_request)
+        .unwrap();
+    let marked = breakpoints(&body);
+    assert_eq!(marked.len(), 2, "{marked:?}");
+    assert_eq!(
+        marked[0], body["system"][0],
+        "the system prompt's last block"
+    );
+    let content = body["messages"][0]["content"].as_array().unwrap();
+    assert_eq!(marked[1], content[0], "the stable fragments' block, first");
+    let stable = content[0]["text"].as_str().unwrap();
+    assert!(
+        stable.starts_with("<project_instruction>\nPROJECT"),
+        "{stable}"
+    );
+    assert!(
+        stable.ends_with("NOTE: the folder was restored\n</task_state>"),
+        "{stable}"
+    );
+    let rest = content[1]["text"].as_str().unwrap();
+    assert!(rest.starts_with("\n\n<memory_evidence>"), "{rest}");
+    assert!(rest.contains("USER: count the files"));
+    assert!(content[1].get("cache_control").is_none());
+    let system = body["system"][0]["text"].as_str().unwrap();
+    assert!(!system.contains("PROJECT") && !system.contains("NOTE"));
+
+    // With no stable fragment, the user message is one block as it was,
+    // and only the system prompt is marked; with no system prompt, the last
+    // tool is.
+    let plain = request();
+    let (body, _) = adapter_at("http://127.0.0.1:1/v1/messages", Some(KEY))
+        .render(&plain)
+        .unwrap();
+    assert_eq!(breakpoints(&body), [body["system"][0].clone()]);
+    assert_eq!(body["messages"][0]["content"].as_array().unwrap().len(), 1);
+    let mut toolsome = plain;
+    toolsome.context.messages.retain(|m| {
+        !matches!(
+            m.role,
+            SemanticRole::SystemPolicy | SemanticRole::AgentContract
+        )
+    });
+    let (body, _) = adapter_at("http://127.0.0.1:1/v1/messages", Some(KEY))
+        .render(&toolsome)
+        .unwrap();
+    assert!(body.get("system").is_none());
+    assert_eq!(breakpoints(&body), [body["tools"][0].clone()]);
+}
+
+// A user input whose every fragment is stable is one block, marked; the stable
+// fragments' end is the input's end.
+#[tokio::test]
+async fn a_user_input_all_stable_is_one_marked_block() {
+    let mut all_stable = request();
+    all_stable.context.messages.retain(|m| {
+        matches!(
+            m.role,
+            SemanticRole::SystemPolicy | SemanticRole::ProjectInstruction
+        )
+    });
+    all_stable.context.messages[1] = all_stable.context.messages[1].clone().stable();
+    let (body, _) = adapter_at("http://127.0.0.1:1/v1/messages", Some(KEY))
+        .render(&all_stable)
+        .unwrap();
+    let content = body["messages"][0]["content"].as_array().unwrap();
+    assert_eq!(content.len(), 1);
+    assert_eq!(content[0]["cache_control"], json!({ "type": "ephemeral" }));
+}
+
+// The Messages API's streamed `not_found_error` is the deployment's missing
+// model, as a `404` is.
+#[tokio::test]
+async fn a_streamed_not_found_error_is_a_missing_model() {
+    use futures_util::StreamExt as _;
+    let server = Server::start(support::Reply::events(&[
+        json!({ "type": "message_start", "message": {
+            "id": "msg_1", "type": "message", "role": "assistant", "content": [],
+            "usage": { "input_tokens": 1, "output_tokens": 0 }
+        }}),
+        json!({ "type": "error", "error": {
+            "type": "not_found_error", "message": "model: claude-test-model"
+        }}),
+    ]))
+    .await;
+    let mut stream = adapter_at(&server.url, Some(KEY))
+        .stream(request())
+        .await
+        .unwrap();
+    let mut failed = None;
+    while let Some(event) = stream.next().await {
+        if let Err(error) = event {
+            failed = Some(error);
+        }
+    }
+    assert_eq!(failed.map(|e| e.class), Some(ErrorClass::NotFound));
+}
+
+// Past twenty images, none past 2,000 pixels a side is sent; this build has no
+// codec to scale one, so it is withheld, saying so, and the rest are sent
+// whole. Twenty is the bound, not past it.
+#[tokio::test]
+async fn a_request_of_more_than_twenty_images_sends_none_past_two_thousand_pixels() {
+    let adapter = AnthropicAdapter::new(
+        AnthropicDeployment {
+            model: "claude-test-model".into(),
+            endpoint: "http://127.0.0.1:1/v1/messages".into(),
+            constraints: seeing(),
+            binding: CredentialBinding::for_provider(
+                CredentialBindingId::generate(),
+                "anthropic",
+                "anthropic",
+                None,
+            ),
+            timeout: Duration::from_secs(10),
+        },
+        Arc::new(Env(Some(KEY))),
+        Arc::new(HyperTransport::new().unwrap()),
+    );
+    let images = |body: &Value| {
+        body["messages"][0]["content"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|b| b["type"] == "image")
+            .count()
+    };
+    let mut sides = vec![100; 20];
+    sides.push(2_001);
+    let (body, _) = adapter.render(&with_images(&sides)).unwrap();
+    assert_eq!(images(&body), 20, "the one past 2,000 pixels is not sent");
+    let text = body["messages"][0]["content"].to_string();
+    assert!(
+        text.contains("an image 2001 pixels on its longer side was not sent"),
+        "{text}"
+    );
+    sides.pop();
+    sides.push(2_000);
+    let (body, _) = adapter.render(&with_images(&sides)).unwrap();
+    assert_eq!(images(&body), 21, "2,000 pixels is within it");
+    let mut twenty = vec![100; 19];
+    twenty.push(2_001);
+    let (body, _) = adapter.render(&with_images(&twenty)).unwrap();
+    assert_eq!(images(&body), 20, "twenty images are not past the bound");
+}
+
+// A request too large stays the request's, and says how many of its bytes it
+// carried and how many were images.
+#[tokio::test]
+async fn a_request_too_large_says_its_bytes_and_its_images() {
+    let server = Server::start(Reply::error(413, "request_too_large", "too big")).await;
+    let adapter = AnthropicAdapter::new(
+        AnthropicDeployment {
+            model: "claude-test-model".into(),
+            endpoint: server.url.clone(),
+            constraints: seeing(),
+            binding: CredentialBinding::for_provider(
+                CredentialBindingId::generate(),
+                "anthropic",
+                "anthropic",
+                Some("ANTHROPIC_API_KEY".into()),
+            ),
+            timeout: Duration::from_secs(10),
+        },
+        Arc::new(Env(Some(KEY))),
+        Arc::new(HyperTransport::new().unwrap()),
+    );
+    let error = adapter.invoke(with_images(&[100, 100])).await.unwrap_err();
+    assert_eq!(error.class, ErrorClass::InvalidRequest);
+    let sent = server.requests()[0].body.to_string().len();
+    assert!(
+        error.message.contains("passed the provider's limit")
+            && error.message.contains("were 2 images"),
+        "{}",
+        error.message
+    );
+    let bytes: usize = error
+        .message
+        .split("request's ")
+        .nth(1)
+        .and_then(|rest| rest.split(' ').next())
+        .and_then(|n| n.parse().ok())
+        .unwrap();
+    // What the server parsed back is the same JSON, give or take its
+    // spacing; the count is the bytes the adapter sent.
+    assert!(
+        bytes >= sent.saturating_sub(64) && bytes <= sent + 64,
+        "{bytes} {sent}"
+    );
 }
 
 // ── Live, by hand ─────────────────────────────────────────────────────────

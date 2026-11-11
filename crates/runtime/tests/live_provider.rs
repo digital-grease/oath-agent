@@ -291,7 +291,8 @@ async fn a_credential_that_cannot_be_resolved_fails_the_turn_and_sends_nothing()
     let (_, outcome) = one_turn(&host, "are you ready?").await;
     assert_eq!(outcome.outcome, LoopOutcome::Failed);
     let failure = outcome.failure.unwrap_or_default();
-    assert!(failure.contains("Authentication"), "{failure}");
+    // Told in its class's next step.
+    assert!(failure.contains("check the key"), "{failure}");
     assert!(seen.lock().unwrap().is_empty(), "nothing left the host");
 }
 

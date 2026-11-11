@@ -254,6 +254,244 @@ async fn errors_normalize_the_same_way_on_every_wire() {
     }
 }
 
+/// One fixture of the error table: a provider's or a server's error body as it
+/// answers, the wires whose classifier reads it, its class, and words its message
+/// holds.
+struct Fixture {
+    name: &'static str,
+    status: u16,
+    body: Value,
+    wires: &'static [Wire],
+    class: ErrorClass,
+    says: &'static str,
+}
+
+/// The error table's fixtures. **Provisional**, the wordings: each server's
+/// as its errors read when they were written down, kept in its own shape.
+fn fixtures() -> Vec<Fixture> {
+    const ALL: &[Wire] = &Wire::ALL;
+    const COMPATIBLE: &[Wire] = &[Wire::ChatCompletions];
+    vec![
+        Fixture {
+            name: "TGI's overflow",
+            status: 422,
+            body: json!({
+                "error": "Input validation error: `inputs` tokens + `max_new_tokens` must be <= 4096. \
+                          Given: 4000 `inputs` tokens and 512 `max_new_tokens`",
+                "error_type": "validation"
+            }),
+            wires: COMPATIBLE,
+            class: ErrorClass::ContextOverflow,
+            says: "max_new_tokens",
+        },
+        Fixture {
+            name: "LM Studio's overflow",
+            status: 400,
+            body: json!({
+                "error": "Trying to keep the first 6000 tokens when context the overflows. However, \
+                          the model is loaded with context length of only 4096 tokens, which is \
+                          not enough. Try to load the model with a larger context length, or \
+                          provide a shorter input"
+            }),
+            wires: COMPATIBLE,
+            class: ErrorClass::ContextOverflow,
+            says: "context length of only",
+        },
+        Fixture {
+            name: "llama.cpp's out of memory",
+            status: 500,
+            body: json!({ "error": {
+                "code": 500,
+                "message": "failed to allocate compute buffers for the batch",
+                "type": "server_error"
+            }}),
+            wires: COMPATIBLE,
+            class: ErrorClass::ProviderInternal,
+            says: "ran out of memory",
+        },
+        Fixture {
+            name: "vLLM's out of memory",
+            status: 500,
+            body: json!({
+                "object": "error",
+                "message": "CUDA out of memory. Tried to allocate 2.00 GiB (GPU 0; 23.65 GiB total capacity)",
+                "type": "InternalServerError",
+                "code": 500
+            }),
+            wires: COMPATIBLE,
+            class: ErrorClass::ProviderInternal,
+            says: "ran out of memory",
+        },
+        Fixture {
+            name: "an out of memory in a prefill, worded as the window",
+            status: 400,
+            body: json!({ "error": {
+                "type": "invalid_request_error",
+                "message": "the maximum context length could not be served: out of memory"
+            }}),
+            wires: ALL,
+            class: ErrorClass::ProviderInternal,
+            says: "ran out of memory",
+        },
+        Fixture {
+            name: "max_tokens must be less than",
+            status: 400,
+            body: json!({ "error": {
+                "type": "invalid_request_error",
+                "message": "max_tokens must be less than or equal to 8192"
+            }}),
+            wires: ALL,
+            class: ErrorClass::UnsupportedParameter,
+            says: "output_limit",
+        },
+        Fixture {
+            name: "vLLM's output cap",
+            status: 400,
+            body: json!({
+                "object": "error",
+                "message": "'max_tokens' or 'max_completion_tokens' is too large: 10000. This \
+                            model's maximum context length is 8192 tokens and your request has \
+                            100 input tokens (10000 > 8192 - 100).",
+                "type": "BadRequestError",
+                "code": 400
+            }),
+            wires: COMPATIBLE,
+            class: ErrorClass::UnsupportedParameter,
+            says: "output_limit",
+        },
+        Fixture {
+            name: "the Messages API's request_too_large",
+            status: 413,
+            body: json!({ "type": "error", "error": {
+                "type": "request_too_large",
+                "message": "Request exceeds the maximum allowed number of bytes."
+            }}),
+            wires: &[Wire::Messages],
+            class: ErrorClass::InvalidRequest,
+            says: "passed the provider's limit",
+        },
+        Fixture {
+            name: "a compatible 413 naming tokens",
+            status: 413,
+            body: json!({ "error": {
+                "message": "Request too large: too many tokens in the prompt (9000 > 8192)"
+            }}),
+            wires: COMPATIBLE,
+            class: ErrorClass::ContextOverflow,
+            says: "too many tokens",
+        },
+        Fixture {
+            name: "a 429 saying too many tokens",
+            status: 429,
+            body: json!({ "error": {
+                "type": "rate_limit_error",
+                "message": "Rate limit reached: too many tokens per minute"
+            }}),
+            wires: ALL,
+            class: ErrorClass::RateLimit,
+            says: "per minute",
+        },
+        Fixture {
+            name: "a 402",
+            status: 402,
+            body: json!({ "error": {
+                "type": "billing_error",
+                "message": "payment required: the account has no credit"
+            }}),
+            wires: ALL,
+            class: ErrorClass::Authorization,
+            says: "no credit",
+        },
+        Fixture {
+            name: "a 404 for the model",
+            status: 404,
+            body: json!({ "error": {
+                "type": "not_found_error",
+                "code": "model_not_found",
+                "message": "model: contract-model was not found"
+            }}),
+            wires: ALL,
+            class: ErrorClass::NotFound,
+            says: "was not found",
+        },
+        Fixture {
+            name: "a 401 with the provider's error",
+            status: 401,
+            body: json!({ "error": {
+                "type": "authentication_error",
+                "message": "invalid x-api-key"
+            }}),
+            wires: ALL,
+            class: ErrorClass::Authentication,
+            says: "invalid x-api-key",
+        },
+        Fixture {
+            name: "a 401 with no error of the provider's",
+            status: 401,
+            body: json!({}),
+            wires: ALL,
+            class: ErrorClass::Authentication,
+            says: "a proxy between here and the endpoint may be removing the credential",
+        },
+        Fixture {
+            name: "the Messages API's overflow",
+            status: 400,
+            body: json!({ "type": "error", "error": {
+                "type": "invalid_request_error",
+                "message": "prompt is too long: 250000 tokens > 200000 maximum"
+            }}),
+            wires: &[Wire::Messages],
+            class: ErrorClass::ContextOverflow,
+            says: "prompt is too long",
+        },
+        Fixture {
+            name: "the Responses API's overflow",
+            status: 400,
+            body: json!({ "error": {
+                "type": "invalid_request_error",
+                "code": "context_length_exceeded",
+                "message": "Your input exceeds the context window of this model."
+            }}),
+            wires: &[Wire::Responses],
+            class: ErrorClass::ContextOverflow,
+            says: "context window",
+        },
+    ]
+}
+
+// Every fixture of the error table is classed as the table says by each adapter
+// that reads its wire, out of memory before any overflow, an output cap as the
+// request's parameter, a `429` as a rate whatever it says, and a `402` and a
+// `404` as the deployment's.
+#[tokio::test]
+async fn every_error_fixture_is_classed_as_the_table_says_on_its_wires() {
+    let ask = || {
+        request(vec![SemanticMessage::text(
+            SemanticRole::CurrentUser,
+            ContextAuthority::CurrentUserInstruction,
+            "hello",
+        )])
+    };
+    for fixture in fixtures() {
+        for wire in fixture.wires {
+            let server = Server::start_answering(*wire, fixture.status, fixture.body.clone()).await;
+            let adapted = adapter(*wire, &server.url, declared(), Duration::from_secs(5));
+            let error = adapted.invoke(ask()).await.unwrap_err();
+            assert_eq!(
+                error.class, fixture.class,
+                "{} on {wire:?}: {}",
+                fixture.name, error.message
+            );
+            assert!(
+                error.message.contains(fixture.says),
+                "{} on {wire:?}: {}",
+                fixture.name,
+                error.message
+            );
+        }
+    }
+}
+
 // What one provider began, another continues from the host's records: every
 // fragment of a context, a tool's result from a call another provider made
 // among them, reaches each wire format, and the policy alone has system

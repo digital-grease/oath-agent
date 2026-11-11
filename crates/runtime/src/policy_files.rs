@@ -49,6 +49,9 @@ use oath_core::capability::{
     Capability, GrantConstraints, PolicyEffect, PolicyLayer, PolicyMatcher, PolicyRule,
     PolicyScope, PolicySetting, ResourceMatch,
 };
+use oath_core::config_error::{
+    ConfigError, ConfigErrorKind, ConfigFault, ConfigLayer, KeyPath, unknown_keys,
+};
 use oath_core::event::{DomainEvent, NewEvent, PolicyRuleCreated, PolicyRuleRevoked, StreamRef};
 use oath_core::ids::PolicyRuleId;
 use oath_core::time::Clock;
@@ -214,21 +217,27 @@ pub fn load(
                     .map(|i| i.extension_id)
             })
         };
+    let mut warnings = Vec::new();
     for source in &sources {
         for file in policy_files(source)? {
+            let next_id = || writer.ids().next();
+            let minting = Minting {
+                next_id: &next_id,
+                now: clock.now(),
+            };
             loaded.extend(parse_file(
                 &file,
                 source,
-                writer,
-                clock,
+                &minting,
                 &integration,
-                &mut report.warnings,
+                &mut warnings,
                 &mut report.protected_paths,
                 (&mut report.secret_paths, &mut report.secret_paths_exempt),
             )?);
         }
     }
 
+    report.warnings = warnings.iter().map(ToString::to_string).collect();
     let stored = policy::list_file_rules_in_force(&db.reader()?)?;
     let mut used = vec![false; stored.len()];
     for rule in loaded {
@@ -482,65 +491,143 @@ fn project_policy_files(
     Ok(files)
 }
 
+/// Why one policy file was refused: the file itself, in the one shape every
+/// configuration reader refuses, or the store, while an integration a rule
+/// names was looked up.
+enum Failure {
+    File(Box<ConfigError>),
+    Runtime(RuntimeError),
+}
+
+impl From<RuntimeError> for Failure {
+    fn from(error: RuntimeError) -> Self {
+        Self::Runtime(error)
+    }
+}
+
+impl From<Failure> for RuntimeError {
+    fn from(failure: Failure) -> Self {
+        match failure {
+            Failure::File(error) => Self::Configuration(error.to_string()),
+            Failure::Runtime(error) => error,
+        }
+    }
+}
+
+/// The configuration layer a source's files belong.
+const fn config_layer(layer: PolicyLayer) -> ConfigLayer {
+    match layer {
+        PolicyLayer::System => ConfigLayer::System,
+        PolicyLayer::Workspace => ConfigLayer::Project,
+        _ => ConfigLayer::Person,
+    }
+}
+
 /// The text of the policy file at `path` and the provenance its rules
 /// record: a project's read through no-follow handles from its folder,
 /// bounded, and never through a link; any other by its name, as a person's own
 /// directories are read.
-fn read_policy_file(
-    path: &Path,
-    source: &Source,
-    fail: &dyn Fn(Option<usize>, &str) -> RuntimeError,
-) -> RuntimeResult<(String, String)> {
+fn read_policy_file(path: &Path, source: &Source) -> Result<(String, String), Failure> {
+    let layer = Some(config_layer(source.layer));
+    let fail = |kind: ConfigErrorKind, reason: &str| {
+        Failure::File(Box::new(ConfigError::of_file(path, layer, kind, reason)))
+    };
+    let unreadable = |reason: &str| fail(ConfigErrorKind::Syntax, reason);
     if let Some((root, relative)) = &source.project {
         let name = path
             .file_name()
             .and_then(|name| name.to_str())
-            .ok_or_else(|| fail(None, "the path is not UTF-8"))?;
+            .ok_or_else(|| unreadable("the path is not UTF-8"))?;
         let text = match oath_execution::isolation::read_project_file(
             root,
             &format!("{relative}/{name}"),
             MAX_POLICY_FILE_BYTES,
         )
-        .map_err(|e| fail(None, &e.to_string()))?
+        .map_err(|e| unreadable(&e.to_string()))?
         {
             oath_execution::isolation::Bounded::File {
                 content: Some(bytes),
                 ..
-            } => String::from_utf8(bytes).map_err(|_| fail(None, "the file is not UTF-8"))?,
+            } => String::from_utf8(bytes).map_err(|_| unreadable("the file is not UTF-8"))?,
             oath_execution::isolation::Bounded::File { content: None, .. } => {
-                return Err(fail(None, "larger than a policy file may be"));
+                return Err(fail(
+                    ConfigErrorKind::TooLarge,
+                    "larger than a policy file may be",
+                ));
             }
             oath_execution::isolation::Bounded::Other => {
-                return Err(fail(
-                    None,
+                return Err(unreadable(
                     "a project's policy files must be regular files, not links",
                 ));
             }
             oath_execution::isolation::Bounded::Absent => {
-                return Err(fail(None, "it is no longer there"));
+                return Err(unreadable("it is no longer there"));
             }
         };
         // The folder's own canonical path and names walked without a link,
         // so the path is already the file's canonical one.
         let provenance = path
             .to_str()
-            .ok_or_else(|| fail(None, "the path is not UTF-8"))?
+            .ok_or_else(|| unreadable("the path is not UTF-8"))?
             .to_owned();
         return Ok((text, provenance));
     }
     let size = std::fs::metadata(path)
-        .map_err(|e| fail(None, &e.to_string()))?
+        .map_err(|e| unreadable(&e.to_string()))?
         .len();
     if size > MAX_POLICY_FILE_BYTES {
-        return Err(fail(None, "larger than a policy file may be"));
+        return Err(fail(
+            ConfigErrorKind::TooLarge,
+            "larger than a policy file may be",
+        ));
     }
-    let text = std::fs::read_to_string(path).map_err(|e| fail(None, &e.to_string()))?;
+    let text = std::fs::read_to_string(path).map_err(|e| unreadable(&e.to_string()))?;
     let provenance = std::fs::canonicalize(path)
-        .map_err(|e| fail(None, &e.to_string()))?
+        .map_err(|e| unreadable(&e.to_string()))?
         .to_str()
-        .ok_or_else(|| fail(None, "the path is not UTF-8"))?
+        .ok_or_else(|| unreadable("the path is not UTF-8"))?
         .to_owned();
     Ok((text, provenance))
+}
+
+/// A policy file's text, parsed and its version checked, with what refuses
+/// it placed in the file.
+struct Parsed<'t> {
+    path: &'t Path,
+    layer: ConfigLayer,
+    text: &'t str,
+}
+
+impl Parsed<'_> {
+    fn refuse(&self, fault: ConfigFault) -> Failure {
+        Failure::File(Box::new(self.error(fault)))
+    }
+
+    fn error(&self, fault: ConfigFault) -> ConfigError {
+        ConfigError::in_file(self.path, Some(self.layer), self.text, fault)
+    }
+
+    /// The text as a table, its `schema_version` this build's.
+    fn table(&self) -> Result<toml::Table, Failure> {
+        // The parser's own message, never its rendering: the rendering
+        // quotes the line, and a project's file is a repository's text.
+        let table: toml::Table = toml::from_str(self.text)
+            .map_err(|e| self.refuse(ConfigFault::from_toml(self.text, &e)))?;
+        let version = KeyPath::of(&["schema_version"]);
+        match table.get("schema_version") {
+            Some(toml::Value::Integer(SCHEMA_VERSION)) => Ok(table),
+            Some(_) => Err(self.refuse(ConfigFault::new(
+                ConfigErrorKind::Version,
+                version,
+                "an unknown schema_version",
+            ))),
+            None => Err(self.refuse(ConfigFault::new(
+                ConfigErrorKind::Version,
+                KeyPath::top(),
+                "no schema_version",
+            ))),
+        }
+    }
 }
 
 /// The paths one file's `table` classifies, each added to its list: those
@@ -548,72 +635,56 @@ fn read_policy_file(
 fn classified_globs(
     table: &toml::Table,
     source: &Source,
-    fail: &dyn Fn(Option<usize>, &str) -> RuntimeError,
+    file: &Parsed<'_>,
     protected: &mut Vec<String>,
     (secret, exempt): (&mut Vec<String>, &mut Vec<String>),
-) -> RuntimeResult<()> {
+) -> Result<(), Failure> {
     // The paths it classifies as protected: each a glob relative to the root,
     // as `inspect.search`'s are. A malformed one refuses the file, since one
-    // dropped would leave a path writable that the file meant to protect.
-    if let Some(globs) = table.get("protected_paths") {
-        let globs = globs
-            .as_array()
-            .ok_or_else(|| fail(None, "`protected_paths` must be an array of strings"))?;
-        if globs.len() > oath_execution::protected::MAX_CLASSIFIED_GLOBS {
-            return Err(fail(
-                None,
-                &format!(
-                    "`protected_paths` names more than {} paths",
-                    oath_execution::protected::MAX_CLASSIFIED_GLOBS
-                ),
-            ));
-        }
-        for (index, glob) in globs.iter().enumerate() {
-            let glob = glob.as_str().ok_or_else(|| {
-                fail(
-                    None,
-                    &format!("protected path {} must be a string", index + 1),
-                )
-            })?;
-            oath_execution::protected::check_glob(glob)
-                .map_err(|why| fail(None, &format!("protected path {}: {why}", index + 1)))?;
-            protected.push(glob.to_owned());
-        }
-    }
-    // The secret paths it adds, honoured from any layer, a project's before
-    // trust, since one only restricts; and those it exempts from the
-    // built-in list, a system's or the person's alone, since an exemption
-    // widens. Each in `protected_paths`' syntax and bounds; a malformed one
-    // refuses the file, as a protected path's does.
-    for (key, into) in [("secret_paths", secret), ("secret_paths_exempt", exempt)] {
+    // dropped would leave a path writable that the file meant to protect. And
+    // the secret paths it adds, honoured from any layer, a project's before
+    // trust, since one only restricts; and those it exempts from the built-in
+    // list, a system's or the person's alone, since an exemption widens. Each
+    // in `protected_paths`' syntax and bounds; a malformed one refuses the
+    // file, as a protected path's does.
+    for (key, into) in [
+        ("protected_paths", protected),
+        ("secret_paths", secret),
+        ("secret_paths_exempt", exempt),
+    ] {
         let Some(globs) = table.get(key) else {
             continue;
         };
+        let at = KeyPath::of(&[key]);
         if key == "secret_paths_exempt" && source.layer == PolicyLayer::Workspace {
-            return Err(fail(
-                None,
+            return Err(file.refuse(ConfigFault::invalid(
+                at,
                 "`secret_paths_exempt` is a system's or the person's to set: a project's file \
                  may add secret paths, never take one away",
-            ));
+            )));
         }
-        let globs = globs
-            .as_array()
-            .ok_or_else(|| fail(None, &format!("`{key}` must be an array of strings")))?;
+        let globs = globs.as_array().ok_or_else(|| {
+            file.refuse(ConfigFault::wrong_type(
+                at.clone(),
+                format!("`{key}` must be an array of strings"),
+            ))
+        })?;
         if globs.len() > oath_execution::protected::MAX_CLASSIFIED_GLOBS {
-            return Err(fail(
-                None,
-                &format!(
+            return Err(file.refuse(ConfigFault::invalid(
+                at,
+                format!(
                     "`{key}` names more than {} paths",
                     oath_execution::protected::MAX_CLASSIFIED_GLOBS
                 ),
-            ));
+            )));
         }
         for (index, glob) in globs.iter().enumerate() {
-            let glob = glob
-                .as_str()
-                .ok_or_else(|| fail(None, &format!("{key} {} must be a string", index + 1)))?;
+            let here = at.clone().index(index);
+            let glob = glob.as_str().ok_or_else(|| {
+                file.refuse(ConfigFault::wrong_type(here.clone(), "must be a string"))
+            })?;
             oath_execution::protected::check_glob(glob)
-                .map_err(|why| fail(None, &format!("{key} {}: {why}", index + 1)))?;
+                .map_err(|why| file.refuse(ConfigFault::invalid(here, why)))?;
             into.push(glob.to_owned());
         }
     }
@@ -644,25 +715,18 @@ pub(crate) fn classified_paths(
     }
     let (mut protected, mut secret, mut exempt) = (Vec::new(), Vec::new(), Vec::new());
     for source in &sources(db, clock, root, directories)? {
-        for file in policy_files(source)? {
-            let shown = shown_path(&file.display().to_string());
-            let fail = |line: Option<usize>, reason: &str| {
-                RuntimeError::Configuration(match line {
-                    Some(line) => format!("policy file {shown}, line {line}: {reason}"),
-                    None => format!("policy file {shown}: {reason}"),
-                })
+        for path in policy_files(source)? {
+            let (text, _) = read_policy_file(&path, source)?;
+            let file = Parsed {
+                path: &path,
+                layer: config_layer(source.layer),
+                text: &text,
             };
-            let (text, _) = read_policy_file(&file, source, &fail)?;
-            let table: toml::Table = toml::from_str(&text).map_err(|e| fail(None, e.message()))?;
-            match table.get("schema_version") {
-                Some(toml::Value::Integer(SCHEMA_VERSION)) => {}
-                Some(_) => return Err(fail(None, "an unknown schema_version")),
-                None => return Err(fail(None, "no schema_version")),
-            }
+            let table = file.table()?;
             classified_globs(
                 &table,
                 source,
-                &fail,
+                &file,
                 &mut protected,
                 (&mut secret, &mut exempt),
             )?;
@@ -673,104 +737,123 @@ pub(crate) fn classified_paths(
     Ok(classified)
 }
 
+/// The keys a policy file's top holds.
+pub const FILE_KEYS: &[&str] = &[
+    "schema_version",
+    "rule",
+    "protected_paths",
+    "secret_paths",
+    "secret_paths_exempt",
+];
+
+/// The keys a policy file's `[[rule]]` holds.
+pub const RULE_KEYS: &[&str] = &[
+    "effect",
+    "capability",
+    "setting",
+    "priority",
+    "constraints",
+    "integration",
+    "tool",
+];
+
+/// The keys a rule's `constraints` holds, every one known, since one
+/// ignored would widen what the allow mints.
+pub const CONSTRAINT_KEYS: &[&str] = &[
+    "max_bytes",
+    "max_operations",
+    "read_only",
+    "rate_limit_per_minute",
+];
+
+/// How a rule read from a file is recorded: the identity it takes, and
+/// when.
+struct Minting<'a> {
+    next_id: &'a dyn Fn() -> PolicyRuleId,
+    now: oath_core::Timestamp,
+}
+
 /// The rules in one file, and the paths it classifies as protected, added to
 /// `protected`.
 #[allow(clippy::too_many_arguments)]
 fn parse_file(
     path: &Path,
     source: &Source,
-    writer: &EventWriter,
-    clock: &dyn Clock,
+    minting: &Minting<'_>,
     integration: &dyn Fn(&str, bool) -> RuntimeResult<Option<oath_core::ids::ExtensionId>>,
-    warnings: &mut Vec<String>,
+    warnings: &mut Vec<ConfigError>,
     protected: &mut Vec<String>,
     (secret, exempt): (&mut Vec<String>, &mut Vec<String>),
-) -> RuntimeResult<Vec<PolicyRule>> {
-    let shown = shown_path(&path.display().to_string());
-    let fail = |line: Option<usize>, reason: &str| {
-        RuntimeError::Configuration(match line {
-            Some(line) => format!("policy file {shown}, line {line}: {reason}"),
-            None => format!("policy file {shown}: {reason}"),
-        })
+) -> Result<Vec<PolicyRule>, Failure> {
+    let (text, provenance) = read_policy_file(path, source)?;
+    let file = Parsed {
+        path,
+        layer: config_layer(source.layer),
+        text: &text,
     };
-    let (text, provenance) = read_policy_file(path, source, &fail)?;
-    let line_of = |span: Option<std::ops::Range<usize>>| {
-        span.map(|span| text[..span.start.min(text.len())].matches('\n').count() + 1)
-    };
-    // The parser's own message, never its rendering: the rendering quotes the
-    // line, and a project's file is a repository's text.
-    let table: toml::Table =
-        toml::from_str(&text).map_err(|e| fail(line_of(e.span()), e.message()))?;
-
-    for key in table.keys() {
-        if !matches!(
-            key.as_str(),
-            "schema_version" | "rule" | "protected_paths" | "secret_paths" | "secret_paths_exempt"
-        ) {
-            warnings.push(format!(
-                "policy file {shown}: unknown key `{}` ignored",
-                self::shown(key)
-            ));
-        }
+    let table = file.table()?;
+    for fault in unknown_keys(&table, &KeyPath::top(), FILE_KEYS) {
+        warnings.push(file.error(ignored(fault)));
     }
-    match table.get("schema_version") {
-        Some(toml::Value::Integer(SCHEMA_VERSION)) => {}
-        Some(_) => return Err(fail(None, "an unknown schema_version")),
-        None => return Err(fail(None, "no schema_version")),
-    }
-    classified_globs(&table, source, &fail, protected, (secret, exempt))?;
+    classified_globs(&table, source, &file, protected, (secret, exempt))?;
     let Some(rules) = table.get("rule") else {
         return Ok(Vec::new());
     };
-    let rules = rules
-        .as_array()
-        .ok_or_else(|| fail(None, "`rule` must be an array of tables, [[rule]]"))?;
+    let rules = rules.as_array().ok_or_else(|| {
+        file.refuse(ConfigFault::wrong_type(
+            KeyPath::of(&["rule"]),
+            "`rule` must be an array of tables, [[rule]]",
+        ))
+    })?;
 
     let mut out = Vec::with_capacity(rules.len());
     for (index, rule) in rules.iter().enumerate() {
-        let number = index + 1;
-        let fail = |reason: &str| fail(None, &format!("rule {number}: {reason}"));
-        let rule = rule.as_table().ok_or_else(|| fail("not a table"))?;
-        for key in rule.keys() {
-            if !matches!(
-                key.as_str(),
-                "effect"
-                    | "capability"
-                    | "setting"
-                    | "priority"
-                    | "constraints"
-                    | "integration"
-                    | "tool"
-            ) {
-                warnings.push(format!(
-                    "policy file {shown}: rule {number}: unknown key `{}` ignored",
-                    self::shown(key)
+        let at = KeyPath::of(&["rule"]).index(index);
+        let fail = |key: Option<&str>, reason: &str| {
+            let here = key.map_or_else(|| at.clone(), |key| at.clone().key(key));
+            file.refuse(ConfigFault::invalid(here, reason))
+        };
+        let wrong = |key: &str, reason: &str| {
+            file.refuse(ConfigFault::wrong_type(at.clone().key(key), reason))
+        };
+        let rule = rule
+            .as_table()
+            .ok_or_else(|| file.refuse(ConfigFault::wrong_type(at.clone(), "not a table")))?;
+        for fault in unknown_keys(rule, &at, RULE_KEYS) {
+            warnings.push(file.error(ignored(fault)));
+        }
+        let effect = match rule.get("effect").map(|v| v.as_str()) {
+            Some(Some("allow")) => PolicyEffect::Allow,
+            Some(Some("deny")) => PolicyEffect::Deny,
+            Some(Some("require_approval")) => PolicyEffect::RequireApproval,
+            Some(Some(_)) => {
+                return Err(fail(
+                    Some("effect"),
+                    "effect is allow, deny or require_approval",
                 ));
             }
-        }
-        let effect = match rule.get("effect").and_then(toml::Value::as_str) {
-            Some("allow") => PolicyEffect::Allow,
-            Some("deny") => PolicyEffect::Deny,
-            Some("require_approval") => PolicyEffect::RequireApproval,
-            Some(_) => return Err(fail("effect is allow, deny or require_approval")),
-            None => return Err(fail("no effect")),
+            Some(None) => {
+                return Err(wrong("effect", "effect is allow, deny or require_approval"));
+            }
+            None => return Err(fail(None, "no effect")),
         };
         let matcher = match (rule.get("capability"), rule.get("setting")) {
             (Some(capability), None) => {
                 let name = capability
                     .as_str()
-                    .ok_or_else(|| fail("capability must be a string"))?;
+                    .ok_or_else(|| wrong("capability", "capability must be a string"))?;
                 let capability: Capability = name
                     .parse()
-                    .map_err(|_| fail("the capability does not exist"))?;
-                let resource = match integration_scope(rule, &capability, integration, &fail)? {
+                    .map_err(|_| fail(Some("capability"), "the capability does not exist"))?;
+                let resource = match integration_scope(rule, &capability, integration, &file, &at)?
+                {
                     Scoped::Any => ResourceMatch::Any,
                     Scoped::To(resource_scope) => ResourceMatch::Scope { resource_scope },
                     Scoped::Unknown => {
-                        warnings.push(format!(
-                            "policy file {shown}: rule {number}: no integration of that name is \
-                             recorded; the rule is not loaded"
-                        ));
+                        warnings.push(file.error(ConfigFault::invalid(
+                            at.clone().key("integration"),
+                            "no integration of that name is recorded; the rule is not loaded",
+                        )));
                         continue;
                     }
                 };
@@ -780,45 +863,54 @@ fn parse_file(
                 }
             }
             (None, Some(_)) if rule.contains_key("integration") || rule.contains_key("tool") => {
-                return Err(fail("a setting has no integration"));
+                return Err(fail(Some("setting"), "a setting has no integration"));
             }
             (None, Some(setting)) => {
                 let name = setting
                     .as_str()
-                    .ok_or_else(|| fail("setting must be a string"))?;
+                    .ok_or_else(|| wrong("setting", "setting must be a string"))?;
                 PolicyMatcher::Setting {
-                    setting: PolicySetting::from_name(name)
-                        .ok_or_else(|| fail("the policy setting does not exist"))?,
+                    setting: PolicySetting::from_name(name).ok_or_else(|| {
+                        fail(Some("setting"), "the policy setting does not exist")
+                    })?,
                 }
             }
             (Some(_), Some(_)) => {
-                return Err(fail("a rule names a capability or a setting, not both"));
+                return Err(file.refuse(ConfigFault::new(
+                    ConfigErrorKind::Conflict,
+                    at.clone().key("setting"),
+                    "a rule names a capability or a setting, not both",
+                )));
             }
-            (None, None) => return Err(fail("a rule names a capability or a setting")),
+            (None, None) => return Err(fail(None, "a rule names a capability or a setting")),
         };
         let priority = match rule.get("priority") {
             None => 0,
+            Some(value) if !value.is_integer() => {
+                return Err(wrong("priority", "priority must be a small integer"));
+            }
             Some(value) => value
                 .as_integer()
                 .and_then(|p| i32::try_from(p).ok())
-                .ok_or_else(|| fail("priority must be a small integer"))?,
+                .ok_or_else(|| fail(Some("priority"), "priority must be a small integer"))?,
         };
         let constraints = match rule.get("constraints") {
             None => GrantConstraints::default(),
             Some(_) if effect != PolicyEffect::Allow => {
                 return Err(fail(
+                    Some("constraints"),
                     "only an allow mints, so only an allow has constraints",
                 ));
             }
             Some(value) => {
                 let table = value
                     .as_table()
-                    .ok_or_else(|| fail("constraints must be a table"))?;
-                constraints(table, &fail)?
+                    .ok_or_else(|| wrong("constraints", "constraints must be a table"))?;
+                constraints(table, &file, &at.clone().key("constraints"))?
             }
         };
         out.push(PolicyRule {
-            id: writer.ids().next(),
+            id: (minting.next_id)(),
             scope: source.scope,
             effect,
             matcher,
@@ -828,80 +920,85 @@ fn parse_file(
             trusted: source.trusted,
             approved_by: None,
             provenance: Some(provenance.clone()),
-            created_at: clock.now(),
+            created_at: minting.now,
             revoked_at: None,
         });
     }
     Ok(out)
 }
 
+/// An unknown key's fault, saying it is ignored.
+fn ignored(mut fault: ConfigFault) -> ConfigFault {
+    fault.message.push_str(", ignored");
+    fault
+}
+
 /// A rule's constraints. Every key must be known: a constraint only narrows,
 /// so one ignored would widen what the allow mints.
 fn constraints(
     table: &toml::Table,
-    fail: &dyn Fn(&str) -> RuntimeError,
-) -> RuntimeResult<GrantConstraints> {
-    let count = |key: &str| -> RuntimeResult<Option<u64>> {
+    file: &Parsed<'_>,
+    at: &KeyPath,
+) -> Result<GrantConstraints, Failure> {
+    if let Some(mut fault) = unknown_keys(table, at, CONSTRAINT_KEYS).into_iter().next() {
+        fault.message = format!(
+            "{}; a constraint not understood would widen the allow",
+            fault.message.replace("unknown key", "unknown constraint")
+        );
+        return Err(file.refuse(fault));
+    }
+    let count = |key: &str| -> Result<Option<u64>, Failure> {
         table
             .get(key)
             .map(|value| {
-                value
-                    .as_integer()
-                    .and_then(|v| u64::try_from(v).ok())
-                    .ok_or_else(|| fail(&format!("{key} must be a non-negative integer")))
+                let here = at.clone().key(key);
+                let why = format!("{key} must be a non-negative integer");
+                match value.as_integer() {
+                    None => Err(file.refuse(ConfigFault::wrong_type(here, why))),
+                    Some(v) => {
+                        u64::try_from(v).map_err(|_| file.refuse(ConfigFault::invalid(here, why)))
+                    }
+                }
             })
             .transpose()
     };
-    for key in table.keys() {
-        if !matches!(
-            key.as_str(),
-            "max_bytes" | "max_operations" | "read_only" | "rate_limit_per_minute"
-        ) {
-            return Err(fail(&format!(
-                "unknown constraint `{}`; a constraint not understood would widen the allow",
-                shown(key)
-            )));
-        }
-    }
     Ok(GrantConstraints {
         max_bytes: count("max_bytes")?,
         max_operations: count("max_operations")?,
         read_only: match table.get("read_only") {
             None => false,
-            Some(value) => value
-                .as_bool()
-                .ok_or_else(|| fail("read_only must be true or false"))?,
+            Some(value) => value.as_bool().ok_or_else(|| {
+                file.refuse(ConfigFault::wrong_type(
+                    at.clone().key("read_only"),
+                    "read_only must be true or false",
+                ))
+            })?,
         },
         rate_limit_per_minute: count("rate_limit_per_minute")?
-            .map(|v| u32::try_from(v).map_err(|_| fail("rate_limit_per_minute is too large")))
+            .map(|v| {
+                u32::try_from(v).map_err(|_| {
+                    file.refuse(ConfigFault::invalid(
+                        at.clone().key("rate_limit_per_minute"),
+                        "rate_limit_per_minute is too large",
+                    ))
+                })
+            })
             .transpose()?,
     })
 }
 
-/// The longest key or path an error or warning names.
+/// The longest path an error or warning names.
 ///
-/// **Provisional.** Long enough to recognise a misspelled key or a file name,
-/// short enough that a repository cannot fill a terminal with one.
+/// **Provisional.** Long enough to recognise a file name, short enough that
+/// a repository cannot fill a terminal with one.
 const MAX_SHOWN_CHARS: usize = 80;
 
-/// `text`, a key, as an error or a warning may show it: escaped, so that a
-/// control character, a line break or a character no person can see from a
+/// `path` as an error or a warning may show it: escaped, so that a control
+/// character, a line break or a character no person can see from a
 /// repository's file cannot reach a terminal, forge a log line or hide
-/// ([`oath_core::text::reveal`]), and shortened from its end.
-fn shown(text: &str) -> String {
-    let escaped = oath_core::text::reveal(text);
-    if escaped.chars().count() <= MAX_SHOWN_CHARS {
-        return escaped.into_owned();
-    }
-    let mut short: String = escaped.chars().take(MAX_SHOWN_CHARS).collect();
-    short.push('…');
-    short
-}
-
-/// `path` as an error or a warning may show it: escaped as [`shown`]
-/// escapes a key, and shortened from its middle within the same bound, its
-/// file's name kept whole (`/home/…/policies/bad.toml`), since the name is
-/// the part a person acts on.
+/// ([`oath_core::text::reveal`]), and shortened from its middle, its file's
+/// name kept whole (`/home/…/policies/bad.toml`), since the name is the part a
+/// person acts on.
 fn shown_path(path: &str) -> String {
     oath_core::text::shorten_path(&oath_core::text::reveal(path), MAX_SHOWN_CHARS)
 }
@@ -926,24 +1023,36 @@ fn integration_scope(
     rule: &toml::Table,
     capability: &Capability,
     resolve: &dyn Fn(&str, bool) -> RuntimeResult<Option<oath_core::ids::ExtensionId>>,
-    fail: &dyn Fn(&str) -> RuntimeError,
-) -> RuntimeResult<Scoped> {
+    file: &Parsed<'_>,
+    at: &KeyPath,
+) -> Result<Scoped, Failure> {
+    let fail =
+        |key: &str, reason: &str| file.refuse(ConfigFault::invalid(at.clone().key(key), reason));
     let name = match rule.get("integration") {
-        None if rule.contains_key("tool") => return Err(fail("a `tool` needs its `integration`")),
+        None if rule.contains_key("tool") => {
+            return Err(fail("tool", "a `tool` needs its `integration`"));
+        }
         None => return Ok(Scoped::Any),
-        Some(value) => value
-            .as_str()
-            .ok_or_else(|| fail("`integration` must be a string"))?,
+        Some(value) => value.as_str().ok_or_else(|| {
+            file.refuse(ConfigFault::wrong_type(
+                at.clone().key("integration"),
+                "`integration` must be a string",
+            ))
+        })?,
     };
     let remote = match capability.to_string().as_str() {
         "integration.mcp.read" | "integration.mcp.write" => false,
         // A remote agent, delegated to as a whole: it has no tools.
         "integration.a2a.delegate" if rule.contains_key("tool") => {
-            return Err(fail("a remote agent has no tools for a rule to name"));
+            return Err(fail(
+                "tool",
+                "a remote agent has no tools for a rule to name",
+            ));
         }
         "integration.a2a.delegate" => true,
         _ => {
             return Err(fail(
+                "integration",
                 "only integration.mcp.read, integration.mcp.write and integration.a2a.delegate \
                  name an integration",
             ));
@@ -955,7 +1064,7 @@ fn integration_scope(
             value
                 .as_str()
                 .filter(|t| !t.is_empty())
-                .ok_or_else(|| fail("`tool` must be a tool's name"))?
+                .ok_or_else(|| fail("tool", "`tool` must be a tool's name"))?
                 .to_owned(),
         ),
     };
@@ -966,4 +1075,109 @@ fn integration_scope(
         }),
         None => Scoped::Unknown,
     })
+}
+
+/// What the policy files `directories` names say of themselves, read as
+/// [`load`] reads them for the folder at `folder` and recorded nowhere:
+/// each file's refusal, or the warnings it gives. For `oath config
+/// validate`, which starts no host and opens no store, so a rule's integration
+/// is taken to be recorded, and a project's files are read as untrusted, which
+/// judges the same text.
+#[must_use]
+pub fn check(directories: &PolicyDirectories, folder: Option<&Path>) -> Vec<Checked> {
+    let mut sources = Vec::new();
+    for (dir, layer) in [
+        (&directories.system, PolicyLayer::System),
+        (&directories.user, PolicyLayer::User),
+    ] {
+        if let Some(dir) = dir {
+            sources.push(Source {
+                dir: dir.clone(),
+                layer,
+                scope: PolicyScope::Global,
+                trusted: true,
+                regular_only: false,
+                project: None,
+            });
+        }
+    }
+    if directories.project
+        && let Some(folder) = folder
+    {
+        sources.push(Source {
+            dir: PolicyDirectories::project_dir(folder),
+            layer: PolicyLayer::Workspace,
+            scope: PolicyScope::Global,
+            trusted: false,
+            regular_only: true,
+            project: Some((folder.to_owned(), PROJECT_POLICIES)),
+        });
+    }
+    let mut out = Vec::new();
+    let minting = Minting {
+        next_id: &PolicyRuleId::generate,
+        now: oath_core::Timestamp::UNIX_EPOCH,
+    };
+    let recorded = |_: &str, _: bool| Ok(Some(oath_core::ids::ExtensionId::generate()));
+    for source in &sources {
+        let files = match policy_files(source) {
+            Ok(files) => files,
+            Err(error) => {
+                out.push(Checked {
+                    path: source.dir.clone(),
+                    layer: config_layer(source.layer),
+                    refusal: Some(ConfigError::of_file(
+                        &source.dir,
+                        Some(config_layer(source.layer)),
+                        ConfigErrorKind::Syntax,
+                        error.to_string(),
+                    )),
+                    warnings: Vec::new(),
+                });
+                continue;
+            }
+        };
+        for path in files {
+            let mut warnings = Vec::new();
+            let (mut protected, mut secret, mut exempt) = (Vec::new(), Vec::new(), Vec::new());
+            let refusal = match parse_file(
+                &path,
+                source,
+                &minting,
+                &recorded,
+                &mut warnings,
+                &mut protected,
+                (&mut secret, &mut exempt),
+            ) {
+                Ok(_) => None,
+                Err(Failure::File(error)) => Some(*error),
+                Err(Failure::Runtime(error)) => Some(ConfigError::of_file(
+                    &path,
+                    Some(config_layer(source.layer)),
+                    ConfigErrorKind::Syntax,
+                    error.to_string(),
+                )),
+            };
+            out.push(Checked {
+                path,
+                layer: config_layer(source.layer),
+                refusal,
+                warnings,
+            });
+        }
+    }
+    out
+}
+
+/// One policy file [`check`] read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Checked {
+    /// The file, or a directory that could not be listed.
+    pub path: PathBuf,
+    /// Whose.
+    pub layer: ConfigLayer,
+    /// Its refusal, which refuses a host's start.
+    pub refusal: Option<ConfigError>,
+    /// What it warned of.
+    pub warnings: Vec<ConfigError>,
 }

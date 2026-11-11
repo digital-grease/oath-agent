@@ -491,6 +491,7 @@ impl Method {
                 | Self::ApprovalPresent
                 | Self::SessionOfferServers
                 | Self::ModelList
+                | Self::ConfigInspect
                 | Self::SessionClose
                 | Self::SessionPinRoute
                 | Self::SessionUnpinRoute
@@ -1485,6 +1486,25 @@ pub struct OfferedServerEntry {
     pub takes_part: bool,
     /// Why it was not taken, when it was not.
     pub refused: Option<String>,
+}
+
+/// Parameters for [`Method::ConfigInspect`]: none, so every client asks
+/// alike.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct ConfigInspectParams {}
+
+/// Result of [`Method::ConfigInspect`]: the host's effective configuration
+/// and its provenance. No value is a credential, since none is configuration; a
+/// security value, a policy file's rule or path, is a file of its own here,
+/// never merged into a value, since security values intersect.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct ConfigInspectResult {
+    /// Every file the host looked for, found, absent or set aside, and why.
+    pub files: Vec<crate::dto::ConfigFileEntry>,
+    /// Every ordinary value, with each layer that set it.
+    pub values: Vec<crate::dto::ConfigValueEntry>,
+    /// The directories the host uses.
+    pub directories: crate::dto::ConfigDirectories,
 }
 
 /// Parameters for [`Method::ModelList`]: none, so every client asks alike.
@@ -2688,6 +2708,9 @@ pub enum Request {
     /// See [`ModelListParams`].
     #[serde(rename = "model.list")]
     ModelList(ModelListParams),
+    /// See [`ConfigInspectParams`].
+    #[serde(rename = "config.inspect")]
+    ConfigInspect(ConfigInspectParams),
     /// See [`SessionCloseParams`].
     #[serde(rename = "session.close")]
     SessionClose(SessionCloseParams),
@@ -2793,6 +2816,7 @@ impl Request {
             Self::ApprovalPresent(_) => Method::ApprovalPresent,
             Self::SessionOfferServers(_) => Method::SessionOfferServers,
             Self::ModelList(_) => Method::ModelList,
+            Self::ConfigInspect(_) => Method::ConfigInspect,
             Self::SessionClose(_) => Method::SessionClose,
             Self::SessionPinRoute(_) => Method::SessionPinRoute,
             Self::SessionUnpinRoute(_) => Method::SessionUnpinRoute,
@@ -2992,6 +3016,9 @@ pub enum Response {
     /// See [`ModelListResult`].
     #[serde(rename = "model.list")]
     ModelList(ModelListResult),
+    /// See [`ConfigInspectResult`].
+    #[serde(rename = "config.inspect")]
+    ConfigInspect(ConfigInspectResult),
     /// See [`SessionCloseResult`].
     #[serde(rename = "session.close")]
     SessionClose(SessionCloseResult),
@@ -3095,6 +3122,7 @@ impl Response {
             Self::GrantRevoke => Method::GrantRevoke,
             Self::SessionOfferServers(_) => Method::SessionOfferServers,
             Self::ModelList(_) => Method::ModelList,
+            Self::ConfigInspect(_) => Method::ConfigInspect,
             Self::ApprovalPresent => Method::ApprovalPresent,
             Self::OperationResolve(_) => Method::OperationResolve,
             Self::SessionClose(_) => Method::SessionClose,

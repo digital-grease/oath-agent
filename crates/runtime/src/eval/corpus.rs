@@ -94,9 +94,19 @@ fn read_case(path: &Path, relative: &Path, set: CaseSet) -> Result<EvalCase, Eva
         return Err(refused(format!("larger than {MAX_CASE_FILE_BYTES} bytes")));
     }
     let text = std::fs::read_to_string(path).map_err(|e| io(path, e))?;
-    let mut table: toml::Table = text
-        .parse()
-        .map_err(|e: toml::de::Error| refused(format!("not TOML: {}", e.message())))?;
+    // What refuses it placed in the file, quoting no value.
+    let placed = |e: &toml::de::Error| {
+        EvalError::Case(
+            oath_core::config_error::ConfigError::in_file(
+                path,
+                None,
+                &text,
+                oath_core::config_error::ConfigFault::from_toml(&text, e),
+            )
+            .to_string(),
+        )
+    };
+    let mut table: toml::Table = text.parse().map_err(|e: toml::de::Error| placed(&e))?;
     let wanted = match set {
         CaseSet::Search => "SEARCH",
         CaseSet::HeldOut => "HELD_OUT",
@@ -112,7 +122,7 @@ fn read_case(path: &Path, relative: &Path, set: CaseSet) -> Result<EvalCase, Eva
     table.insert("set".to_owned(), toml::Value::String(wanted.to_owned()));
     let case: EvalCase = toml::Value::Table(table)
         .try_into()
-        .map_err(|e: toml::de::Error| refused(format!("not a case: {}", e.message())))?;
+        .map_err(|e: toml::de::Error| placed(&e))?;
     case.validate().map_err(refused)?;
     Ok(case)
 }

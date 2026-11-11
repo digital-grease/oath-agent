@@ -50,6 +50,9 @@ use oath_cognition::context::instructions::{
 };
 use oath_core::Timestamp;
 use oath_core::artifact::ContentDigest;
+use oath_core::config_error::{
+    ConfigError, ConfigErrorKind, ConfigFault, ConfigLayer, KeyPath, unknown_keys,
+};
 use oath_core::event::{
     ContentRef, DomainEvent, NewEvent, StreamRef, WorkspaceInstructionAccepted,
     WorkspaceInstructionChanged,
@@ -117,7 +120,9 @@ impl InstructionNames {
                 && name != ".oath"
                 && !name.contains(['/', '\\', '\0']);
             if !plain {
-                return Err(format!("`{name}` is not a plain file name"));
+                // Never the name itself: a configuration error quotes no
+                // value.
+                return Err("is not a plain file name".to_owned());
             }
             if name != AGENTS_FILE && !out.contains(&name) {
                 out.push(name);
@@ -178,10 +183,54 @@ impl ConfigFiles {
             user: config.map(|dir| dir.join("oath").join(CONFIG_FILE)),
         }
     }
+
+    /// Each file, with its layer, the system's first.
+    #[must_use]
+    pub fn each(&self) -> Vec<(ConfigLayer, &Path)> {
+        [
+            (ConfigLayer::System, self.system.as_deref()),
+            (ConfigLayer::Person, self.user.as_deref()),
+        ]
+        .into_iter()
+        .filter_map(|(layer, path)| path.map(|p| (layer, p)))
+        .collect()
+    }
 }
 
-/// The names in effect, `[undo]` as the files give it, and what was set
-/// aside on the way.
+/// What became of one `config.toml` the host looked for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FileState {
+    /// It was read, and gives these values.
+    Found {
+        /// Its digest, of its bytes.
+        digest: ContentDigest,
+        /// What it gives.
+        values: Box<ConfigValues>,
+    },
+    /// It is not there.
+    Absent,
+    /// It was set aside whole, for this reason.
+    SetAside {
+        /// Why.
+        error: ConfigError,
+        /// Its digest, where its bytes could be read.
+        digest: Option<ContentDigest>,
+    },
+}
+
+/// One `config.toml` the host looked for, and what became of it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConfigFileRead {
+    /// Where.
+    pub path: PathBuf,
+    /// Whose.
+    pub layer: ConfigLayer,
+    /// What became of it.
+    pub state: FileState,
+}
+
+/// The names in effect, `[undo]` and the daily settings as the files give
+/// them, each file looked for, and what was set aside on the way.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Loaded {
     /// The names.
@@ -189,155 +238,330 @@ pub struct Loaded {
     /// Undo's settings: the defaults, the system's keys over them and the
     /// person's over those, each key on its own.
     pub undo: crate::restore_points::UndoSettings,
+    /// The daily settings, the same way.
+    pub settings: crate::settings::DailySettings,
+    /// Each file looked for, in layer order.
+    pub files: Vec<ConfigFileRead>,
     /// Each file set aside or key not read, and why, for the caller to
     /// report (unknown keys warn).
-    pub notices: Vec<String>,
+    pub notices: Vec<ConfigError>,
+    /// Why no host may start on these files: a file set aside whole that
+    /// names `[grants]`, whose narrowing setting it aside would drop
+    /// ([`crate::settings`]). `None` when a host may start.
+    pub refusal: Option<ConfigError>,
 }
 
 /// The names `files` give: the person's list when their file gives one,
 /// else the system's, else `AGENTS.md` alone (an ordinary value the more
-/// specific layer gives); and `[undo]`, each of its keys the person's where
-/// their file gives it, else the system's, else its default. A project's
-/// `config.toml` is never read for either: a repository neither names the files
-/// that instruct an agent nor narrows what a person's undo keeps. A file set
-/// aside whole gives nothing.
+/// specific layer gives); and `[undo]`, `[memory]`, `[grants]` and `[shell]`,
+/// each of their keys the person's where their file gives it, else the
+/// system's, else its default. A project's `config.toml` is never read for any
+/// of them: a repository neither names the files that instruct an agent,
+/// narrows what a person's undo keeps, nor names a source memory is sent to or
+/// the grants a session starts with. A file set aside whole gives nothing.
 #[must_use]
 pub fn load(files: &ConfigFiles) -> Loaded {
     let mut out = Loaded::default();
-    for path in [&files.system, &files.user].into_iter().flatten() {
-        if !path.exists() {
-            continue;
-        }
-        match read_config_values(path) {
-            Ok((values, notices)) => {
-                if let Some(names) = values.names {
-                    out.names = names;
+    for (layer, path) in files.each() {
+        let (state, notices) = read_config_file(path, layer);
+        out.notices.extend(notices);
+        match &state {
+            FileState::Found { values, .. } => {
+                if let Some(names) = &values.names {
+                    out.names = names.clone();
                 }
                 out.undo = out.undo.with(&values.undo);
-                out.notices.extend(
-                    notices
-                        .into_iter()
-                        .map(|n| format!("{}: {n}", path.display())),
-                );
+                out.settings = out
+                    .settings
+                    .with(&values.memory, &values.grants, &values.shell);
             }
-            Err(why) => out.notices.push(format!("{}: {why}", path.display())),
+            FileState::SetAside { error, .. } => {
+                out.notices.push(error.clone());
+                if out.refusal.is_none() && names_grants(path) {
+                    out.refusal = Some(ConfigError {
+                        message: format!(
+                            "{}; it names [grants], so no host starts until it is fixed, \
+                             since setting it aside would drop the narrowing it holds",
+                            error.message
+                        ),
+                        ..error.clone()
+                    });
+                }
+            }
+            FileState::Absent => {}
         }
+        out.files.push(ConfigFileRead {
+            path: path.to_owned(),
+            layer,
+            state,
+        });
     }
     out
 }
 
-/// What one `config.toml` gives: its `[instructions] compatible`, and its
-/// `[undo]` keys, each absent where it gives none.
+/// Whether the file at `path`, set aside, names `[grants]`: its table's
+/// key, or for a text that is not TOML, a line that begins with one.
+fn names_grants(path: &Path) -> bool {
+    let Ok(text) = read_bounded(path) else {
+        return false;
+    };
+    match toml::from_str::<toml::Table>(&text) {
+        Ok(table) => table.contains_key("grants"),
+        Err(_) => text.lines().any(|line| {
+            let line = line.trim_start();
+            line.starts_with("[grants") || line.starts_with("grants")
+        }),
+    }
+}
+
+/// What one `config.toml` gives: its `[instructions] compatible`, its
+/// `[undo]`, and its daily settings, each absent where it gives none.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ConfigValues {
     /// `[instructions] compatible`, with `AGENTS.md`.
     pub names: Option<InstructionNames>,
     /// `[undo]`'s keys.
     pub undo: crate::restore_points::UndoKeys,
+    /// `[memory]`'s keys.
+    pub memory: crate::settings::MemoryKeys,
+    /// `[grants]`'s keys.
+    pub grants: crate::settings::GrantKeys,
+    /// `[shell]`'s keys.
+    pub shell: crate::settings::ShellKeys,
 }
 
-/// Read one `config.toml`: its `[instructions] compatible`, if it gives
-/// one, and a notice for each key this build does not read.
-///
-/// # Errors
-///
-/// Says why the file is set aside whole: unreadable, too large, not UTF-8
-/// or TOML, a `schema_version` that is not [`CONFIG_FILE_VERSION`], a
-/// compatible name that is not a plain file name, or an `[undo]` value
-/// that is not one ([`parse_config_values`]).
-pub fn read_config(path: &Path) -> Result<(Option<InstructionNames>, Vec<String>), String> {
-    read_config_values(path).map(|(values, notices)| (values.names, notices))
+impl ConfigValues {
+    /// Each key this file gives, by its dotted path, as the inspection
+    /// shows it.
+    #[must_use]
+    pub fn entries(&self) -> Vec<(&'static str, serde_json::Value)> {
+        let mut out = Vec::new();
+        if let Some(names) = &self.names {
+            out.push((
+                "instructions.compatible",
+                names.compatible().to_vec().into(),
+            ));
+        }
+        let undo = &self.undo;
+        let mut put = |key, value: Option<serde_json::Value>| {
+            if let Some(value) = value {
+                out.push((key, value));
+            }
+        };
+        put("undo.enabled", undo.enabled.map(Into::into));
+        put("undo.keep_turns", undo.keep_turns.map(Into::into));
+        put("undo.keep_days", undo.keep_days.map(Into::into));
+        put("undo.keep_bytes", undo.keep_bytes.map(Into::into));
+        put(
+            "undo.keep_present_bytes",
+            undo.keep_present_bytes.map(Into::into),
+        );
+        put("undo.include", undo.include.clone().map(Into::into));
+        put("undo.exclude", undo.exclude.clone().map(Into::into));
+        out.extend(crate::settings::entries(
+            &self.memory,
+            &self.grants,
+            &self.shell,
+        ));
+        out
+    }
 }
 
-/// Read one `config.toml`, as [`read_config`] does, with its `[undo]`.
-///
-/// # Errors
-///
-/// As [`read_config`].
-pub fn read_config_values(path: &Path) -> Result<(ConfigValues, Vec<String>), String> {
+/// The compiled default of each `[instructions]` and `[undo]` key, by its
+/// dotted path.
+#[must_use]
+pub fn default_entries() -> Vec<(&'static str, serde_json::Value)> {
+    let undo = crate::restore_points::UndoSettings::host();
+    let mut out: Vec<(&'static str, serde_json::Value)> = vec![
+        (
+            "instructions.compatible",
+            serde_json::Value::Array(Vec::new()),
+        ),
+        ("undo.enabled", undo.enabled.into()),
+        ("undo.keep_turns", undo.keep_turns.into()),
+        ("undo.keep_days", undo.keep_days.into()),
+        ("undo.keep_bytes", undo.keep_bytes.into()),
+        ("undo.keep_present_bytes", undo.keep_present_bytes.into()),
+        ("undo.include", undo.include.clone().into()),
+        ("undo.exclude", undo.exclude.clone().into()),
+    ];
+    out.extend(crate::settings::defaults());
+    out
+}
+
+/// The top-level keys a `config.toml` holds that this build reads.
+pub const CONFIG_KEYS: &[&str] = &[
+    "schema_version",
+    "instructions",
+    "undo",
+    "memory",
+    "grants",
+    "shell",
+];
+
+/// The keys `[undo]` reads.
+pub const UNDO_KEYS: &[&str] = &[
+    "enabled",
+    "keep_turns",
+    "keep_days",
+    "keep_bytes",
+    "keep_present_bytes",
+    "include",
+    "exclude",
+];
+
+/// The text of the file at `path`, bounded by [`MAX_CONFIG_FILE_BYTES`].
+fn read_bounded(path: &Path) -> Result<String, (ConfigErrorKind, String)> {
     use std::io::Read as _;
     let mut bytes = Vec::new();
     std::fs::File::open(path)
         .and_then(|f| f.take(MAX_CONFIG_FILE_BYTES + 1).read_to_end(&mut bytes))
-        .map_err(|e| format!("cannot be read: {e}"))?;
+        .map_err(|e| (ConfigErrorKind::Syntax, format!("cannot be read: {e}")))?;
     if bytes.len() as u64 > MAX_CONFIG_FILE_BYTES {
-        return Err(format!("larger than {MAX_CONFIG_FILE_BYTES} bytes"));
+        return Err((
+            ConfigErrorKind::TooLarge,
+            format!("larger than {MAX_CONFIG_FILE_BYTES} bytes"),
+        ));
     }
-    let text = String::from_utf8(bytes).map_err(|_| "not UTF-8".to_owned())?;
-    parse_config_values(&text)
+    String::from_utf8(bytes).map_err(|_| (ConfigErrorKind::Syntax, "not UTF-8".to_owned()))
 }
 
-/// Read a `config.toml`'s text, as [`read_config`] does.
+/// Read the `config.toml` at `path`, of `layer`: what became of it, and a
+/// notice for each key this build does not read.
+#[must_use]
+pub fn read_config_file(path: &Path, layer: ConfigLayer) -> (FileState, Vec<ConfigError>) {
+    if !path.exists() {
+        return (FileState::Absent, Vec::new());
+    }
+    let text = match read_bounded(path) {
+        Ok(text) => text,
+        Err((kind, why)) => {
+            let digest = std::fs::read(path)
+                .ok()
+                .map(|bytes| oath_store::artifact::content_digest(&bytes));
+            return (
+                FileState::SetAside {
+                    error: ConfigError::of_file(path, Some(layer), kind, why),
+                    digest,
+                },
+                Vec::new(),
+            );
+        }
+    };
+    let digest = oath_store::artifact::content_digest(text.as_bytes());
+    let placed = |fault| ConfigError::in_file(path, Some(layer), &text, fault);
+    match parse_config_values(&text) {
+        Ok((values, notices)) => (
+            FileState::Found {
+                digest,
+                values: Box::new(values),
+            },
+            notices.into_iter().map(placed).collect(),
+        ),
+        Err(fault) => (
+            FileState::SetAside {
+                error: placed(fault),
+                digest: Some(digest),
+            },
+            Vec::new(),
+        ),
+    }
+}
+
+/// Read a `config.toml`'s text as [`parse_config_values`] does, for its
+/// `[instructions] compatible` alone.
 ///
 /// # Errors
 ///
-/// As [`read_config`].
-pub fn parse_config(text: &str) -> Result<(Option<InstructionNames>, Vec<String>), String> {
+/// As [`parse_config_values`].
+pub fn parse_config(
+    text: &str,
+) -> Result<(Option<InstructionNames>, Vec<ConfigFault>), ConfigFault> {
     parse_config_values(text).map(|(values, notices)| (values.names, notices))
 }
 
-/// Read a `config.toml`'s text: `[instructions]` and `[undo]`, a notice for
-/// each key this build does not read.
+/// Read a `config.toml`'s text: `[instructions]`, `[undo]`, `[memory]`,
+/// `[grants]` and `[shell]`, a notice for each key this build does not
+/// read, each naming its nearest known key.
 ///
 /// # Errors
 ///
-/// Says why the file is set aside whole, as [`read_config`]; and for an
-/// `[undo]` value of the wrong type, a count that is not a whole number
-/// from 1, a size that is not one ([`crate::restore_points::parse_size`]),
-/// or a glob that is not one (a value of the wrong type sets the file aside
-/// whole, as `[instructions]` is).
-pub fn parse_config_values(text: &str) -> Result<(ConfigValues, Vec<String>), String> {
-    let table: toml::Table =
-        toml::from_str(text).map_err(|e| format!("not a configuration file: {}", e.message()))?;
-    match table
-        .get("schema_version")
-        .and_then(toml::Value::as_integer)
-    {
-        Some(v) if v == i64::from(CONFIG_FILE_VERSION) => {}
-        Some(v) => return Err(format!("schema_version {v} is not {CONFIG_FILE_VERSION}")),
-        None => return Err("names no schema_version".to_owned()),
-    }
-    let mut notices = Vec::new();
-    for key in table.keys() {
-        if key != "schema_version" && key != "instructions" && key != "undo" {
-            notices.push(format!("`{key}` is not read by this build"));
+/// The fault that sets the file aside whole: not TOML, a `schema_version`
+/// that is not [`CONFIG_FILE_VERSION`], a compatible name that is not a
+/// plain file name, or a value of the wrong type or one its key does not
+/// take in any table (a value of the wrong type sets the file aside whole).
+pub fn parse_config_values(text: &str) -> Result<(ConfigValues, Vec<ConfigFault>), ConfigFault> {
+    let table: toml::Table = toml::from_str(text).map_err(|e| ConfigFault::from_toml(text, &e))?;
+    let version = KeyPath::of(&["schema_version"]);
+    match table.get("schema_version") {
+        Some(toml::Value::Integer(v)) if *v == i64::from(CONFIG_FILE_VERSION) => {}
+        Some(toml::Value::Integer(_)) => {
+            return Err(ConfigFault::new(
+                ConfigErrorKind::Version,
+                version,
+                format!("is not {CONFIG_FILE_VERSION}, the version this build reads"),
+            ));
+        }
+        Some(_) => return Err(ConfigFault::wrong_type(version, "is a whole number")),
+        None => {
+            return Err(ConfigFault::new(
+                ConfigErrorKind::Version,
+                KeyPath::top(),
+                "names no schema_version",
+            ));
         }
     }
-    let undo = match table.get("undo") {
-        Some(undo) => parse_undo(undo, &mut notices)?,
-        None => crate::restore_points::UndoKeys::default(),
-    };
-    let Some(instructions) = table.get("instructions") else {
-        return Ok((ConfigValues { names: None, undo }, notices));
-    };
-    let instructions = instructions
+    let mut notices = unknown_keys(&table, &KeyPath::top(), CONFIG_KEYS);
+    let mut values = ConfigValues::default();
+    if let Some(undo) = table.get("undo") {
+        values.undo = parse_undo(undo, &mut notices)?;
+    }
+    if let Some(memory) = table.get("memory") {
+        values.memory = crate::settings::parse_memory(memory, &mut notices)?;
+    }
+    if let Some(grants) = table.get("grants") {
+        values.grants = crate::settings::parse_grants(grants, &mut notices)?;
+    }
+    if let Some(shell) = table.get("shell") {
+        values.shell = crate::settings::parse_shell(shell, &mut notices)?;
+    }
+    if let Some(instructions) = table.get("instructions") {
+        values.names = parse_instructions(instructions, &mut notices)?;
+    }
+    Ok((values, notices))
+}
+
+/// `[instructions]`: its `compatible`, each a plain file name.
+fn parse_instructions(
+    value: &toml::Value,
+    notices: &mut Vec<ConfigFault>,
+) -> Result<Option<InstructionNames>, ConfigFault> {
+    let at = KeyPath::of(&["instructions"]);
+    let instructions = value
         .as_table()
-        .ok_or_else(|| "`instructions` is not a table".to_owned())?;
-    for key in instructions.keys() {
-        if key != "compatible" {
-            notices.push(format!("`instructions.{key}` is not read by this build"));
-        }
-    }
+        .ok_or_else(|| ConfigFault::wrong_type(at.clone(), "is a table"))?;
+    notices.extend(unknown_keys(instructions, &at, &["compatible"]));
     let Some(compatible) = instructions.get("compatible") else {
-        return Ok((ConfigValues { names: None, undo }, notices));
+        return Ok(None);
     };
-    let names = compatible
+    let at = at.key("compatible");
+    let items = compatible
         .as_array()
-        .ok_or_else(|| "`instructions.compatible` is not a list".to_owned())?
-        .iter()
-        .map(|v| {
-            v.as_str()
-                .map(str::to_owned)
-                .ok_or_else(|| "`instructions.compatible` lists something not a name".to_owned())
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-    Ok((
-        ConfigValues {
-            names: Some(InstructionNames::with_compatible(names)?),
-            undo,
-        },
-        notices,
-    ))
+        .ok_or_else(|| ConfigFault::wrong_type(at.clone(), "is a list of file names"))?;
+    let mut names = Vec::with_capacity(items.len());
+    for (index, item) in items.iter().enumerate() {
+        let here = at.clone().index(index);
+        let name = item
+            .as_str()
+            .ok_or_else(|| ConfigFault::wrong_type(here.clone(), "is a file's name"))?;
+        // Each judged alone, so the refusal says which.
+        InstructionNames::with_compatible([name.to_owned()])
+            .map_err(|why| ConfigFault::invalid(here, why))?;
+        names.push(name.to_owned());
+    }
+    InstructionNames::with_compatible(names)
+        .map(Some)
+        .map_err(|why| ConfigFault::invalid(at, why))
 }
 
 /// `[undo]`'s keys: `enabled`, `keep_turns`, `keep_days`, `keep_bytes`,
@@ -345,28 +569,32 @@ pub fn parse_config_values(text: &str) -> Result<(ConfigValues, Vec<String>), St
 /// notice.
 fn parse_undo(
     undo: &toml::Value,
-    notices: &mut Vec<String>,
-) -> Result<crate::restore_points::UndoKeys, String> {
+    notices: &mut Vec<ConfigFault>,
+) -> Result<crate::restore_points::UndoKeys, ConfigFault> {
+    let at = KeyPath::of(&["undo"]);
     let undo = undo
         .as_table()
-        .ok_or_else(|| "`undo` is not a table".to_owned())?;
+        .ok_or_else(|| ConfigFault::wrong_type(at.clone(), "is a table"))?;
+    notices.extend(unknown_keys(undo, &at, UNDO_KEYS));
     let mut keys = crate::restore_points::UndoKeys::default();
     for (key, value) in undo {
-        let wrong = |what: &str| format!("`undo.{key}` {what}");
+        let here = at.clone().key(key);
         match key.as_str() {
             "enabled" => {
                 keys.enabled = Some(
                     value
                         .as_bool()
-                        .ok_or_else(|| wrong("is not true or false"))?,
+                        .ok_or_else(|| ConfigFault::wrong_type(here, "is true or false"))?,
                 );
             }
             "keep_turns" | "keep_days" => {
-                let count = value
-                    .as_integer()
-                    .and_then(|n| u32::try_from(n).ok())
+                let Some(n) = value.as_integer() else {
+                    return Err(ConfigFault::wrong_type(here, "is a whole number from 1"));
+                };
+                let count = u32::try_from(n)
+                    .ok()
                     .filter(|n| *n > 0)
-                    .ok_or_else(|| wrong("is not a whole number from 1"))?;
+                    .ok_or_else(|| ConfigFault::invalid(here, "is a whole number from 1"))?;
                 if key == "keep_turns" {
                     keys.keep_turns = Some(count);
                 } else {
@@ -374,7 +602,13 @@ fn parse_undo(
                 }
             }
             "keep_bytes" | "keep_present_bytes" => {
-                let bytes = crate::restore_points::parse_size(value).map_err(|why| wrong(&why))?;
+                let bytes = crate::restore_points::parse_size(value).map_err(|why| {
+                    if value.is_integer() || value.is_str() {
+                        ConfigFault::invalid(here.clone(), why)
+                    } else {
+                        ConfigFault::wrong_type(here.clone(), why)
+                    }
+                })?;
                 if key == "keep_bytes" {
                     keys.keep_bytes = Some(bytes);
                 } else {
@@ -382,31 +616,31 @@ fn parse_undo(
                 }
             }
             "include" | "exclude" => {
-                let globs = value
+                let items = value
                     .as_array()
-                    .ok_or_else(|| wrong("is not a list"))?
-                    .iter()
-                    .map(|v| {
-                        v.as_str()
-                            .map(str::to_owned)
-                            .ok_or_else(|| wrong("lists something not a glob"))
-                    })
-                    .collect::<Result<Vec<_>, _>>()?;
+                    .ok_or_else(|| ConfigFault::wrong_type(here.clone(), "is a list"))?;
+                let mut globs = Vec::with_capacity(items.len());
+                for (index, item) in items.iter().enumerate() {
+                    let at = here.clone().index(index);
+                    let glob = item
+                        .as_str()
+                        .ok_or_else(|| ConfigFault::wrong_type(at.clone(), "is a glob"))?;
+                    // Each glob checked as a scan will match it, so a file
+                    // whose globs are not globs is set aside whole rather
+                    // than read in part.
+                    oath_execution::isolation::restore::UndoPaths::new(&[glob.to_owned()], &[])
+                        .map_err(|why| ConfigFault::invalid(at, why))?;
+                    globs.push(glob.to_owned());
+                }
                 if key == "include" {
                     keys.include = Some(globs);
                 } else {
                     keys.exclude = Some(globs);
                 }
             }
-            _ => notices.push(format!("`undo.{key}` is not read by this build")),
+            _ => {}
         }
     }
-    // Each glob checked as a scan will match it, so a file whose globs are
-    // not globs is set aside whole rather than read in part.
-    oath_execution::isolation::restore::UndoPaths::new(
-        keys.include.as_deref().unwrap_or_default(),
-        keys.exclude.as_deref().unwrap_or_default(),
-    )?;
     Ok(keys)
 }
 

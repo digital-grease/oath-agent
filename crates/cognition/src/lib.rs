@@ -80,6 +80,14 @@
 //!   identities and the others counted, so the fragment is bounded however
 //!   long the session, and a cheaper rendering for a route too small for them.
 //!
+//! # Scope
+//!
+//! * [`context`]: each compiled message carries whether its fragment is
+//!   stable, `SemanticMessage::stable`, so a renderer can put the stable
+//!   fragments of its user input first and mark them for a provider's
+//!   prompt cache; the order compiled, and every fragment's standing, are
+//!   unchanged.
+//!
 //! # What is deliberately absent
 //!
 //! Context checkpoints are assembled by the runtime, which holds the records

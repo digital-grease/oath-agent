@@ -13,13 +13,16 @@
 //!    │      a quarter of the window failed ─▶ DEGRADED
 //!    │      a rate limit ────────────────────▶ COOLDOWN, until its hint
 //!    └──── three availability failures ──────▶ OPEN_CIRCUIT, held, then
-//!                                              one trial call decides
+//!          a model or endpoint not found ─────▶ one trial call decides
 //! ```
 //!
 //! Only an availability failure counts against a deployment: a refusal, a
 //! cancellation or a request that was wrong anywhere says nothing about it.
 //! A rejected credential is not a state but a mark the deployment keeps for
-//! the host's life.
+//! the host's life. A model or endpoint the provider says does not exist opens
+//! the circuit at once, for [`NOT_FOUND_HOLD`], and is recorded as every change
+//! is: the deployment's own fault, unlike a credential's, and often a passing
+//! one.
 //!
 //! The window also holds how long each answered call took, and
 //! [`Health::latency`] is their median: what a latency weight weighs
@@ -100,6 +103,14 @@ pub const PLAN_PAUSE: Duration = Duration::from_secs(600);
 /// before one trial. **Provisional**, and the same: a person who signs in
 /// again is served within it, with no restart.
 pub const PLAN_CREDENTIAL_HOLD: Duration = Duration::from_secs(600);
+
+/// How long a deployment whose provider said its model or endpoint does not
+/// exist is held out, its circuit open, before one trial call.
+///
+/// **Provisional**: long enough that a session does not ask a retired model
+/// every turn, and short enough that a model a person pulls onto a local
+/// server is used within ten minutes.
+pub const NOT_FOUND_HOLD: Duration = Duration::from_secs(600);
 
 /// The least estimate a silent overflow is judged at.
 ///
@@ -221,6 +232,9 @@ struct Track {
     /// When an open circuit's one trial call was admitted, while it is
     /// claimed.
     trial: Option<Timestamp>,
+    /// Whether the circuit is open because the provider said the model or
+    /// endpoint does not exist, so its refusal says so.
+    not_found: bool,
 }
 
 impl Default for Track {
@@ -231,6 +245,7 @@ impl Default for Track {
             consecutive_failures: 0,
             until: None,
             trial: None,
+            not_found: false,
         }
     }
 }
@@ -367,6 +382,11 @@ impl Health {
         match track.state {
             HealthState::Cooldown if !passed => Admission::Refused(
                 "COOLDOWN: its provider limited its rate, and the limit has not passed".to_owned(),
+            ),
+            HealthState::OpenCircuit if !passed && track.not_found => Admission::Refused(
+                "OPEN_CIRCUIT: its provider said its model or endpoint does not exist, and it is \
+                 held out for a while"
+                    .to_owned(),
             ),
             HealthState::OpenCircuit if !passed => Admission::Refused(
                 "OPEN_CIRCUIT: it failed repeatedly, and its circuit is held open".to_owned(),
@@ -508,6 +528,30 @@ impl Health {
                 book.credential_failed.insert(deployment);
                 return None;
             }
+            // A model or endpoint its provider says does not exist holds the
+            // deployment out at once, for a while, then one trial: a failed
+            // trial holds it again.
+            Observed::Failed {
+                class: ErrorClass::NotFound,
+                ..
+            } => {
+                let track = book.tracks.entry(deployment).or_default();
+                let from = track.state;
+                track.push(Call {
+                    answered: false,
+                    latency: None,
+                });
+                track.trial = None;
+                track.not_found = true;
+                track.until = Some(now.saturating_add(NOT_FOUND_HOLD));
+                track.state = HealthState::OpenCircuit;
+                return (from != HealthState::OpenCircuit).then_some(Transition {
+                    deployment_id: deployment,
+                    from,
+                    to: HealthState::OpenCircuit,
+                    error_class: Some(ErrorClass::NotFound),
+                });
+            }
             Observed::Failed { class, .. } if !is_availability_failure(class) => {
                 // It says nothing of the deployment, so a trial it was is
                 // given back for another call to decide.
@@ -530,6 +574,7 @@ impl Health {
                 track.consecutive_failures = 0;
                 track.until = None;
                 track.trial = None;
+                track.not_found = false;
                 // An open circuit's trial succeeding closes it outright.
                 if from == HealthState::OpenCircuit {
                     track.window.clear();
@@ -547,6 +592,7 @@ impl Health {
                 });
                 track.consecutive_failures = track.consecutive_failures.saturating_add(1);
                 track.trial = None;
+                track.not_found = false;
                 let to = if class == ErrorClass::RateLimit {
                     let hint = retry_after_ms.map_or(COOLDOWN_DEFAULT, Duration::from_millis);
                     track.until = Some(now.saturating_add(hint.min(COOLDOWN_MAX)));
@@ -945,6 +991,58 @@ mod tests {
             call(ANSWERED);
         }
         assert_eq!(health.state(d), HealthState::Healthy);
+    }
+
+    // A model or endpoint its provider says does not exist opens the circuit at
+    // once, recorded with its class; it is refused, saying why, until the hold
+    // has passed, then one trial is admitted; a trial that finds it missing
+    // again holds it again, and one that is answered closes it.
+    #[test]
+    fn a_missing_model_holds_its_deployment_out_then_tries_it_once() {
+        let health = Health::new();
+        let d = DeploymentId::generate();
+        assert_eq!(
+            health.record(d, failed(ErrorClass::NotFound), at(0)),
+            Some(Transition {
+                deployment_id: d,
+                from: HealthState::Unknown,
+                to: HealthState::OpenCircuit,
+                error_class: Some(ErrorClass::NotFound),
+            }),
+            "the first one opens it"
+        );
+        let hold = NOT_FOUND_HOLD.as_secs();
+        match health.admit(d, at(hold - 1)) {
+            Admission::Refused(why) => assert!(why.contains("does not exist"), "{why}"),
+            admitted => panic!("held out within the hold: {admitted:?}"),
+        }
+        assert_eq!(
+            health.admit(d, at(hold)),
+            Admission::Admitted(HealthState::OpenCircuit),
+            "one trial once the hold has passed"
+        );
+        assert!(matches!(health.admit(d, at(hold)), Admission::Refused(_)));
+        assert_eq!(
+            health.record(d, failed(ErrorClass::NotFound), at(hold + 1)),
+            None
+        );
+        assert!(
+            matches!(health.admit(d, at(2 * hold)), Admission::Refused(_)),
+            "a trial that finds it missing holds it again"
+        );
+        assert_eq!(
+            health.admit(d, at(2 * hold + 1)),
+            Admission::Admitted(HealthState::OpenCircuit)
+        );
+        assert_eq!(
+            health.record(d, ANSWERED, at(2 * hold + 2)).map(|t| t.to),
+            Some(HealthState::Healthy),
+            "an answered trial closes it"
+        );
+        assert!(
+            !matches!(health.admit(d, at(2 * hold + 3)), Admission::Refused(_)),
+            "and it is not held for the host's life, as a credential is"
+        );
     }
 
     // Only an availability failure counts; a refusal, an invalid request or a

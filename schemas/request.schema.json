@@ -548,6 +548,23 @@
       ]
     },
     {
+      "description": "See [`ConfigInspectParams`].",
+      "type": "object",
+      "properties": {
+        "method": {
+          "type": "string",
+          "const": "config.inspect"
+        },
+        "params": {
+          "$ref": "#/$defs/ConfigInspectParams"
+        }
+      },
+      "required": [
+        "method",
+        "params"
+      ]
+    },
+    {
       "description": "See [`SessionCloseParams`].",
       "type": "object",
       "properties": {
@@ -1925,6 +1942,10 @@
     },
     "ModelListParams": {
       "description": "Parameters for [`Method::ModelList`]: none, so every client asks alike.",
+      "type": "object"
+    },
+    "ConfigInspectParams": {
+      "description": "Parameters for [`Method::ConfigInspect`]: none, so every client asks alike.",
       "type": "object"
     },
     "SessionCloseParams": {

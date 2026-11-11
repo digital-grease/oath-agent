@@ -216,7 +216,9 @@ impl OpenaiAdapter {
         request: &InferenceRequest,
         images: Images,
     ) -> Result<(Value, HashMap<String, String>), ProviderError> {
-        let Rendered { system, user } = split(request, &self.deployment.constraints, images)?;
+        // The stable fragments' end is a cache mark this API takes none of:
+        // it caches a byte-identical prefix by itself.
+        let Rendered { system, user, .. } = split(request, &self.deployment.constraints, images)?;
         let (tools, names) = tool_names(request)?;
         let constraints = &self.deployment.constraints;
         let max_output_tokens = request
@@ -232,7 +234,9 @@ impl OpenaiAdapter {
             .into_iter()
             .map(|part| match part {
                 Part::Text(text) => json!({ "type": "input_text", "text": text }),
-                Part::Image { media_type, data } => json!({
+                Part::Image {
+                    media_type, data, ..
+                } => json!({
                     "type": "input_image",
                     "image_url": format!("data:{media_type};base64,{data}"),
                     "detail": "auto",
@@ -891,7 +895,7 @@ fn error_from(response: &HttpResponse, request_id: Option<String>) -> ProviderEr
     let kind = error["type"].as_str().unwrap_or_default();
     // A plan route refusing admission answers `{"detail": ...}`, diagnostic
     // text rather than a code (OpenAI's errors page).
-    let message = bounded(
+    let mut message = bounded(
         error["message"]
             .as_str()
             .or_else(|| body["detail"].as_str())
@@ -911,17 +915,34 @@ fn error_from(response: &HttpResponse, request_id: Option<String>) -> ProviderEr
         )
         .with_provider_code(code);
     }
+    // Out of memory and an output cap are read in the words, before the status
+    // says anything.
+    let by_words = crate::error::class_by_words(response.status, &message);
+    if let Some((_, said)) = by_words {
+        message = format!("{said}: {message}");
+    }
+    // A `401` with no error of the provider's was likelier refused on the way
+    // than by the provider.
+    if response.status == 401 && !error.is_object() && message.is_empty() {
+        message = crate::error::REFUSED_WITHOUT_ANSWER.to_owned();
+    }
     let class = match (response.status, code.as_str()) {
+        _ if by_words.is_some() => by_words.map_or(ErrorClass::Unknown, |(class, _)| class),
         // The window is said by the error's code, not its words.
         (400, "context_length_exceeded") => ErrorClass::ContextOverflow,
         (400, _) => ErrorClass::InvalidRequest,
         (401, _) => ErrorClass::Authentication,
-        (403, _) => ErrorClass::Authorization,
+        // An account that cannot pay is refused as one without permission, as
+        // the Messages API's is: no retry or change to the request fixes it,
+        // and another deployment may not share it.
+        (402 | 403, _) => ErrorClass::Authorization,
         // An account out of credit is not a rate to wait out: its deployment
         // is no good until a person acts, as with a rejected credential.
         (429, "insufficient_quota") => ErrorClass::Authorization,
         (429, _) => ErrorClass::RateLimit,
-        (404 | 413 | 422, _) => ErrorClass::InvalidRequest,
+        // A model or an endpoint that does not exist is the deployment's.
+        (404, _) => ErrorClass::NotFound,
+        (413 | 422, _) => ErrorClass::InvalidRequest,
         (502 | 503, _) => ErrorClass::Overloaded,
         (504, _) => ErrorClass::Timeout,
         (500..=599, _) => ErrorClass::ProviderInternal,

@@ -538,6 +538,14 @@ pub struct SemanticMessage {
     pub content: String,
     /// Non-text inputs referenced by identity rather than inlined.
     pub attachments: Vec<Attachment>,
+    /// Whether its fragment was compiled as stable, the same from one call
+    /// to the next while what it says holds: what a renderer keeps at the front
+    /// of its user input and marks for a provider's prompt cache. A placement,
+    /// never a standing: it moves nothing into the system content and grants
+    /// nothing. Omitted when false, so a message written before reads back as it
+    /// was.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub stable: bool,
 }
 
 impl SemanticMessage {
@@ -553,7 +561,15 @@ impl SemanticMessage {
             authority,
             content: content.into(),
             attachments: Vec::new(),
+            stable: false,
         }
+    }
+
+    /// The same message, marked stable.
+    #[must_use]
+    pub fn stable(mut self) -> Self {
+        self.stable = true;
+        self
     }
 }
 

@@ -11,6 +11,8 @@
 //! availability           the same route again, after a backoff or the
 //!                        provider's hint; twice, then the next step
 //! credential rejected    never the same route; the next step
+//! a model or endpoint    never the same route; the next step, the
+//!   not found            deployment held out by its health
 //! a parameter or a tool  never the same route, which would repeat it; the
 //!   schema rejected      deployment is out of the chain; the next step
 //! a stalled stream       the same route again once, then the next step
@@ -409,6 +411,7 @@ mod tests {
         for class in [
             ErrorClass::Authentication,
             ErrorClass::Authorization,
+            ErrorClass::NotFound,
             ErrorClass::UnsupportedParameter,
             ErrorClass::InvalidToolSchema,
             ErrorClass::ContextOverflow,

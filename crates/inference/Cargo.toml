@@ -54,6 +54,10 @@ tracing = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "test-util"] }
 # A test's own directory, removed when it ends.
 tempfile = { workspace = true }
+# A loopback server presenting a certificate no store trusts, for a
+# transport's failure told as the certificate's.
+rcgen = { workspace = true }
+tokio-rustls = { workspace = true }
 
 [[test]]
 name = "integration"

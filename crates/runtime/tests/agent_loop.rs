@@ -1604,7 +1604,8 @@ fn an_overflow_that_will_not_fit_gives_up_rather_than_looping() {
     assert_eq!(outcome.outcome, LoopOutcome::Failed);
     let failure = outcome.failure.unwrap();
     assert!(
-        failure.contains("still too many") && failure.contains("ContextOverflow"),
+        // Each attempt named by its class.
+        failure.contains("still too many") && failure.contains("CONTEXT_OVERFLOW"),
         "the failure names the provider's own reason: {failure}"
     );
     assert_eq!(

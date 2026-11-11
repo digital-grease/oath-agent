@@ -5396,3 +5396,217 @@ pub struct RestoreOutcome {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
 }
+
+/// Which configuration a file belongs to, as the wire describes it. A
+/// deliberate copy, for the reason given on [`SessionState`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum ConfigLayer {
+    /// The system's, `/etc/oath`.
+    System,
+    /// The person's, `$XDG_CONFIG_HOME/oath`.
+    Person,
+    /// A project's, `.oath/` in its folder.
+    Project,
+}
+
+impl From<oath_core::config_error::ConfigLayer> for ConfigLayer {
+    fn from(layer: oath_core::config_error::ConfigLayer) -> Self {
+        use oath_core::config_error::ConfigLayer as L;
+        match layer {
+            L::System => Self::System,
+            L::Person => Self::Person,
+            L::Project => Self::Project,
+        }
+    }
+}
+
+/// What kind of wrong a configuration file's refusal names, as the wire
+/// describes it. A deliberate copy, for the reason given on [`SessionState`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum ConfigErrorKind {
+    /// Not TOML, or not UTF-8.
+    Syntax,
+    /// A key the reader does not read.
+    UnknownKey,
+    /// A value of another type than its key takes.
+    WrongType,
+    /// A value its key does not take.
+    InvalidValue,
+    /// Larger than its reader reads.
+    TooLarge,
+    /// No `schema_version`, or one this build does not read.
+    Version,
+    /// What cannot both hold.
+    Conflict,
+}
+
+impl From<oath_core::config_error::ConfigErrorKind> for ConfigErrorKind {
+    fn from(kind: oath_core::config_error::ConfigErrorKind) -> Self {
+        use oath_core::config_error::ConfigErrorKind as K;
+        match kind {
+            K::Syntax => Self::Syntax,
+            K::UnknownKey => Self::UnknownKey,
+            K::WrongType => Self::WrongType,
+            K::InvalidValue => Self::InvalidValue,
+            K::TooLarge => Self::TooLarge,
+            K::Version => Self::Version,
+            K::Conflict => Self::Conflict,
+        }
+    }
+}
+
+/// A configuration file's refusal, as `config.inspect` shows it: where, what
+/// kind, why, never a value.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct ConfigErrorSummary {
+    /// The line, from 1, where it has a place.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line: Option<u32>,
+    /// The column, from 1, where it has a place.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub column: Option<u32>,
+    /// The key's dotted path.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<String>,
+    /// What kind of wrong.
+    pub kind: ConfigErrorKind,
+    /// Why.
+    pub message: String,
+    /// For an unknown key, the nearest known one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nearest: Option<String>,
+    /// The whole refusal as a person reads it:
+    /// `<path>:<line>:<column>: <key>: <message>`.
+    pub shown: String,
+}
+
+impl From<&oath_core::config_error::ConfigError> for ConfigErrorSummary {
+    fn from(error: &oath_core::config_error::ConfigError) -> Self {
+        Self {
+            line: error.line,
+            column: error.column,
+            key: error.key.clone(),
+            kind: error.kind.into(),
+            message: error.message.clone(),
+            nearest: error.nearest.clone(),
+            shown: error.to_string(),
+        }
+    }
+}
+
+/// Which configuration file a looked-for file is: a wire vocabulary of the
+/// protocol's own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum ConfigFileKind {
+    /// A `config.toml`.
+    Config,
+    /// A `models.toml`.
+    Models,
+    /// A `credentials.toml`.
+    Credentials,
+    /// A `harness.toml`.
+    Harness,
+    /// An `eval.toml`.
+    Eval,
+    /// A policy file.
+    Policy,
+}
+
+/// What became of a looked-for configuration file: a wire vocabulary of the
+/// protocol's own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum ConfigFileState {
+    /// Read.
+    Found,
+    /// Not there.
+    Absent,
+    /// Set aside, or refused, with its reason.
+    SetAside,
+}
+
+/// One configuration file the host looked for.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct ConfigFileEntry {
+    /// Its absolute path.
+    pub path: String,
+    /// Whose.
+    pub layer: ConfigLayer,
+    /// Which file.
+    pub kind: ConfigFileKind,
+    /// What became of it.
+    pub state: ConfigFileState,
+    /// Why it was set aside, or what it warned of.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reasons: Vec<ConfigErrorSummary>,
+    /// Whether what it holds refuses a host's start.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub refuses_start: bool,
+    /// Its digest, of its bytes, where they could be read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub digest: Option<String>,
+}
+
+/// Where a value came from, order: a wire vocabulary of the protocol's own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum ValueSource {
+    /// Compiled into this build.
+    Default,
+    /// The system's file.
+    System,
+    /// The person's file.
+    Person,
+    /// The host's command line.
+    Flag,
+}
+
+/// One layer's word on a value.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct ConfigValueLayer {
+    /// Which layer.
+    pub source: ValueSource,
+    /// What it set.
+    pub value: serde_json::Value,
+}
+
+/// One ordinary value in effect, and every layer that set it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct ConfigValueEntry {
+    /// Its dotted key, `memory.curator`.
+    pub key: String,
+    /// What is in effect: the last layer's.
+    pub effective: serde_json::Value,
+    /// Each layer that set it, in order.
+    pub layers: Vec<ConfigValueLayer>,
+}
+
+/// The directories a host uses. `log` is added by the unit that writes the
+/// daemon's log.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct ConfigDirectories {
+    /// The system's configuration directory.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config_system: Option<String>,
+    /// The person's configuration directory.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config_person: Option<String>,
+    /// Where the store and its artifacts are.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data: Option<String>,
+    /// Where the host's state is kept.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<String>,
+    /// The host's runtime directory.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime: Option<String>,
+    /// The client socket.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub socket: Option<String>,
+    /// The cache directory.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache: Option<String>,
+}

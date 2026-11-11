@@ -77,7 +77,12 @@
 //! `reach[]` ([`dto::ApprovalReach`]); `turn.completed`'s `ending` and `usage` on
 //! its body and the new `task.continuation.held`, exposed; and four wire
 //! vocabularies, [`dto::ProviderErrorClass`], [`dto::Priced`],
-//! [`dto::ContinuationHeldReason`] and [`dto::ReachLifetime`]. Declared
+//! [`dto::ContinuationHeldReason`] and [`dto::ReachLifetime`]. Its second gave
+//! `config.inspect` its shape, [`command::ConfigInspectResult`]: each file looked
+//! for with its placed reasons ([`dto::ConfigErrorSummary`]), each value with its
+//! layers and the host's directories, and five wire vocabularies,
+//! [`dto::ConfigLayer`], [`dto::ConfigErrorKind`], [`dto::ConfigFileKind`],
+//! [`dto::ConfigFileState`] and [`dto::ValueSource`]. Declared
 //! `session.restore_points` and `session.undo` with their shapes,
 //! [`dto::RestorePointListing`], [`dto::RestorePlan`] and [`dto::RestoreOutcome`],
 //! and the snapshot's `continued_in?`; the seven wire vocabularies a restore

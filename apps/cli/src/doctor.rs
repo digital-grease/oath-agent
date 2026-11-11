@@ -197,7 +197,7 @@ fn examine(
     oath_store::doctor::examine(db, &root, depth, &mut findings)?;
     oath_runtime::doctor::examine(db, &artifacts, data_dir, clock.now(), &mut findings)?;
     // The restore store's, measured against the person's `[undo]`.
-    let undo = crate::config_in_effect().undo;
+    let undo = crate::config_in_effect().undo.clone();
     oath_store::doctor::restore_store(
         db,
         &paths::restore_root(data_dir),

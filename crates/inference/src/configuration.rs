@@ -48,6 +48,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use oath_core::artifact::{ContentDigest, DigestAlgorithm};
+use oath_core::config_error::{ConfigErrorKind, ConfigFault, KeyPath};
 use oath_core::inference::{
     CapabilityClaim, CapabilityClaimSource, ClaimSubject, Modality, ModelLifecycle, PolicyTag,
     ProviderKind, ReasoningIntensity, WorkloadClass, WorkloadScore, capability, valid_catalog_name,
@@ -270,16 +271,35 @@ impl Declarations {
 
 /// Why a file, or what several declare together, is refused. It names
 /// entries and keys, never a value, so that a key pasted into the wrong
-/// place is not echoed.
+/// place is not echoed: a [`ConfigFault`], which the host places in its
+/// file.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("{0}")]
-pub struct ConfigurationError(String);
+pub struct ConfigurationError(ConfigFault);
 
 impl ConfigurationError {
-    fn new(reason: impl Into<String>) -> Self {
-        Self(reason.into())
+    const fn at(fault: ConfigFault) -> Self {
+        Self(fault)
+    }
+
+    /// What is wrong, and where in its text.
+    #[must_use]
+    pub const fn fault(&self) -> &ConfigFault {
+        &self.0
     }
 }
+
+/// The top-level keys a `models.toml` holds.
+pub const FILE_KEYS: &[&str] = &["schema_version", "models", "deployments", "routing"];
+
+/// The keys `[routing]` holds.
+pub const ROUTING_KEYS: &[&str] = &[
+    "preset",
+    "cost_weight",
+    "latency_weight",
+    "local_first_margin",
+    "minimum_quality",
+];
 
 type Result<T> = std::result::Result<T, ConfigurationError>;
 
@@ -292,32 +312,34 @@ type Result<T> = std::result::Result<T, ConfigurationError>;
 /// the wrong schema version, or holds an entry that is wrong in itself.
 pub fn read(text: &str) -> Result<Declarations> {
     let table: toml::Table = toml::from_str(text)
-        .map_err(|_| ConfigurationError::new("models.toml does not parse as TOML"))?;
+        .map_err(|e| ConfigurationError::at(ConfigFault::from_toml(text, &e)))?;
     if table
         .get("schema_version")
         .and_then(toml::Value::as_integer)
         != Some(SCHEMA_VERSION)
     {
-        return Err(ConfigurationError::new(
+        return Err(ConfigurationError::at(ConfigFault::new(
+            ConfigErrorKind::Version,
+            KeyPath::of(&["schema_version"]),
             "models.toml's `schema_version` is 1",
-        ));
-    }
-    if let Some(key) = table.keys().find(|k| {
-        !matches!(
-            k.as_str(),
-            "schema_version" | "models" | "deployments" | "routing"
-        )
-    }) {
-        return Err(ConfigurationError::new(format!(
-            "models.toml holds `schema_version`, `models`, `deployments` and `routing`, and not {}",
-            quoted_key(key)
         )));
+    }
+    if let Some(fault) = oath_core::config_error::unknown_keys(&table, &KeyPath::top(), FILE_KEYS)
+        .into_iter()
+        .next()
+    {
+        return Err(ConfigurationError::at(fault));
     }
     let mut out = Declarations {
         routing: match table.get("routing") {
             None => None,
             Some(toml::Value::Table(section)) => Some(routing(section)?),
-            Some(_) => return Err(ConfigurationError::new("`routing` is a table")),
+            Some(_) => {
+                return Err(ConfigurationError::at(ConfigFault::wrong_type(
+                    KeyPath::of(&["routing"]),
+                    "`routing` is a table",
+                )));
+            }
         },
         ..Declarations::default()
     };
@@ -374,19 +396,28 @@ pub fn merge(system: Declarations, user: Declarations) -> Result<Declarations> {
 /// Returns a [`ConfigurationError`] naming the first that does not.
 pub fn check(declarations: &Declarations) -> Result<()> {
     for deployment in &declarations.deployments {
+        let at = KeyPath::of(&["deployments", &deployment.name]);
         let Some(model) = declarations.model(&deployment.model) else {
-            return Err(ConfigurationError::new(format!(
-                "deployment `{}` serves model `{}`, which no models.toml declares",
-                deployment.name, deployment.model
+            return Err(ConfigurationError::at(ConfigFault::new(
+                ConfigErrorKind::Conflict,
+                at.key("model"),
+                format!(
+                    "deployment `{}` serves model `{}`, which no models.toml declares",
+                    deployment.name, deployment.model
+                ),
             )));
         };
         if deployment
             .context_limit
             .is_some_and(|limit| limit > model.context_limit)
         {
-            return Err(ConfigurationError::new(format!(
-                "deployment `{}` declares a context_limit wider than model `{}`'s",
-                deployment.name, model.name
+            return Err(ConfigurationError::at(ConfigFault::new(
+                ConfigErrorKind::Conflict,
+                at.key("context_limit"),
+                format!(
+                    "deployment `{}` declares a context_limit wider than model `{}`'s",
+                    deployment.name, model.name
+                ),
             )));
         }
     }
@@ -400,14 +431,15 @@ fn section<'t>(table: &'t toml::Table, key: &str) -> Result<Vec<(&'t String, &'t
             .iter()
             .map(|(name, entry)| match entry {
                 toml::Value::Table(entry) => Ok((name, entry)),
-                _ => Err(ConfigurationError::new(format!(
-                    "`{key}.{}` is a table",
-                    shown_name(name)
+                _ => Err(ConfigurationError::at(ConfigFault::wrong_type(
+                    KeyPath::of(&[key, name]),
+                    format!("`{key}.{}` is a table", shown_name(name)),
                 ))),
             })
             .collect(),
-        Some(_) => Err(ConfigurationError::new(format!(
-            "`{key}` is a table of entries"
+        Some(_) => Err(ConfigurationError::at(ConfigFault::wrong_type(
+            KeyPath::of(&[key]),
+            format!("`{key}` is a table of entries"),
         ))),
     }
 }
@@ -453,29 +485,57 @@ const DEPLOYMENT_KEYS: &[&str] = &[
 /// refusal.
 struct Entry<'t> {
     what: String,
+    at: KeyPath,
     table: &'t toml::Table,
 }
 
 impl<'t> Entry<'t> {
     fn new(kind: &str, name: &str, table: &'t toml::Table, known: &[&str]) -> Result<Self> {
+        let section = if kind == "model" {
+            "models"
+        } else {
+            "deployments"
+        };
+        let at = KeyPath::of(&[section, name]);
         if !valid_catalog_name(name) {
-            return Err(ConfigurationError::new(format!(
-                "a {kind}'s name is 1 to 64 lowercase letters, digits, `-`, `.` and `_`, \
-                 beginning with a letter or a digit"
+            return Err(ConfigurationError::at(ConfigFault::invalid(
+                at,
+                format!(
+                    "a {kind}'s name is 1 to 64 lowercase letters, digits, `-`, `.` and `_`, \
+                     beginning with a letter or a digit"
+                ),
             )));
         }
         let what = format!("{kind} `{name}`");
-        if let Some(key) = table.keys().find(|k| !known.contains(&k.as_str())) {
-            return Err(ConfigurationError::new(format!(
-                "{what} holds {}, which this build does not read",
-                quoted_key(key)
-            )));
+        if let Some(fault) = oath_core::config_error::unknown_keys(table, &at, known)
+            .into_iter()
+            .next()
+        {
+            return Err(ConfigurationError::at(fault));
         }
-        Ok(Self { what, table })
+        Ok(Self { what, at, table })
     }
 
     fn fail<T>(&self, reason: impl std::fmt::Display) -> Result<T> {
-        Err(ConfigurationError::new(format!("{}: {reason}", self.what)))
+        Err(ConfigurationError::at(ConfigFault::invalid(
+            self.at.clone(),
+            format!("{}: {reason}", self.what),
+        )))
+    }
+
+    /// `key`'s value is of another type than it takes, or one it does not
+    /// take, as `kind` says: the refusal placed at the key.
+    fn fail_at<T>(
+        &self,
+        key: &str,
+        kind: ConfigErrorKind,
+        reason: impl std::fmt::Display,
+    ) -> Result<T> {
+        Err(ConfigurationError::at(ConfigFault::new(
+            kind,
+            self.at.clone().key(key),
+            format!("{}: {reason}", self.what),
+        )))
     }
 
     fn text(&self, key: &str, max: usize) -> Result<Option<String>> {
@@ -486,7 +546,11 @@ impl<'t> Entry<'t> {
             {
                 Ok(Some(s.clone()))
             }
-            Some(_) => self.fail(format!("`{key}` is text of 1 to {max} characters")),
+            Some(value) => self.fail_at(
+                key,
+                kind_of(value.is_str()),
+                format!("`{key}` is text of 1 to {max} characters"),
+            ),
         }
     }
 
@@ -503,7 +567,11 @@ impl<'t> Entry<'t> {
             Some(toml::Value::Integer(n)) if *n > 0 && n.unsigned_abs() <= max => {
                 Ok(Some(n.unsigned_abs()))
             }
-            Some(_) => self.fail(format!("`{key}` is a whole number from 1 to {max}")),
+            Some(value) => self.fail_at(
+                key,
+                kind_of(value.is_integer()),
+                format!("`{key}` is a whole number from 1 to {max}"),
+            ),
         }
     }
 
@@ -518,7 +586,11 @@ impl<'t> Entry<'t> {
         match self.table.get(key) {
             None => Ok(None),
             Some(toml::Value::Boolean(b)) => Ok(Some(*b)),
-            Some(_) => self.fail(format!("`{key}` is true or false")),
+            Some(_) => self.fail_at(
+                key,
+                ConfigErrorKind::WrongType,
+                format!("`{key}` is true or false"),
+            ),
         }
     }
 
@@ -532,12 +604,20 @@ impl<'t> Entry<'t> {
             return Ok(None);
         };
         let Some(items) = value.as_array() else {
-            return self.fail(format!("`{key}` is a list of names"));
+            return self.fail_at(
+                key,
+                ConfigErrorKind::WrongType,
+                format!("`{key}` is a list of names"),
+            );
         };
         let mut out = Vec::new();
         for item in items {
             let Some(parsed) = item.as_str().and_then(vocabulary::<T>) else {
-                return self.fail(format!("`{key}` holds a name this build does not know"));
+                return self.fail_at(
+                    key,
+                    kind_of(item.is_str()),
+                    format!("`{key}` holds a name this build does not know"),
+                );
             };
             if !out.contains(&parsed) {
                 out.push(parsed);
@@ -552,6 +632,16 @@ impl<'t> Entry<'t> {
             structured_output: self.flag("structured_output")?,
             reasoning: self.names("reasoning")?,
         })
+    }
+}
+
+/// `INVALID_VALUE` for a value of the type its key takes, `WRONG_TYPE`
+/// for one of another.
+const fn kind_of(right_type: bool) -> ConfigErrorKind {
+    if right_type {
+        ConfigErrorKind::InvalidValue
+    } else {
+        ConfigErrorKind::WrongType
     }
 }
 
@@ -579,17 +669,18 @@ fn workload_scores(table: &toml::Table) -> std::result::Result<Vec<WorkloadScore
 const MAX_PERCENT: u64 = 100;
 
 fn routing(table: &toml::Table) -> Result<RoutingDeclaration> {
-    let what = |reason: &str| ConfigurationError::new(format!("`routing`: {reason}"));
-    if let Some(key) = table.keys().find(|k| {
-        !matches!(
-            k.as_str(),
-            "preset" | "cost_weight" | "latency_weight" | "local_first_margin" | "minimum_quality"
-        )
-    }) {
-        return Err(what(&format!(
-            "holds {}, which this build does not read",
-            quoted_key(key)
-        )));
+    let what = |reason: &str| {
+        ConfigurationError::at(ConfigFault::invalid(
+            KeyPath::of(&["routing"]),
+            format!("`routing`: {reason}"),
+        ))
+    };
+    if let Some(fault) =
+        oath_core::config_error::unknown_keys(table, &KeyPath::of(&["routing"]), ROUTING_KEYS)
+            .into_iter()
+            .next()
+    {
+        return Err(ConfigurationError::at(fault));
     }
     let mut preferences = match table.get("preset") {
         None => RoutingPreferences::default(),
@@ -964,21 +1055,6 @@ fn digest(table: &toml::Table) -> String {
     .to_string()
 }
 
-/// A key as a refusal shows it: named when it reads as one, since anything
-/// else may be a value pasted where a key belongs.
-fn quoted_key(key: &str) -> String {
-    let plain = key.len() <= 32
-        && key.starts_with(|c: char| c.is_ascii_lowercase())
-        && key
-            .chars()
-            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_');
-    if plain {
-        format!("`{key}`")
-    } else {
-        "a key".to_owned()
-    }
-}
-
 fn shown_name(name: &str) -> &str {
     if valid_catalog_name(name) {
         name
@@ -1128,7 +1204,7 @@ timeout_seconds = 120
             read(&unknown)
                 .unwrap_err()
                 .to_string()
-                .contains("`max_tokens`")
+                .contains("unknown key \"max_tokens\"")
         );
         let secret = format!("{}{}", "sk-ant-", "x".repeat(24));
         let pasted = with("", &format!("\"{secret}\" = 1\n"));

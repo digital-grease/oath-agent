@@ -7,6 +7,7 @@ mod agent_commands;
 mod approval_commands;
 mod authority_commands;
 mod changeset_commands;
+mod config_commands;
 mod daemon_client;
 mod detach_attach;
 mod doctor;

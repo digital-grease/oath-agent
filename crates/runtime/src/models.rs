@@ -78,36 +78,98 @@ const CURATOR_ANTHROPIC: &str = "anthropic-curator";
 pub fn read_declarations(
     directories: &oath_extensions::ExtensionDirectories,
 ) -> RuntimeResult<Declarations> {
-    let system = directories
-        .system
-        .as_deref()
-        .map(|dir| read_file(dir, "the system's"))
-        .transpose()?
-        .unwrap_or_default();
-    let user = directories
-        .user
-        .as_deref()
-        .map(|dir| read_file(dir, "your"))
-        .transpose()?
-        .unwrap_or_default();
-    configuration::merge(system, user).map_err(|e| configuration_error("models.toml", &e))
+    let read = |dir: Option<&Path>, layer| {
+        dir.map(|dir| read_file(dir, layer))
+            .transpose()
+            .map(Option::unwrap_or_default)
+    };
+    let (system, system_text) = read(
+        directories.system.as_deref(),
+        oath_core::config_error::ConfigLayer::System,
+    )?;
+    let (user, user_text) = read(
+        directories.user.as_deref(),
+        oath_core::config_error::ConfigLayer::Person,
+    )?;
+    configuration::merge(system, user).map_err(|e| {
+        // What the two files declare together is placed in the person's
+        // file where it names the key, else the system's.
+        let fault = e.fault().clone();
+        let placed = [
+            (
+                directories.user.as_deref(),
+                user_text,
+                oath_core::config_error::ConfigLayer::Person,
+            ),
+            (
+                directories.system.as_deref(),
+                system_text,
+                oath_core::config_error::ConfigLayer::System,
+            ),
+        ]
+        .into_iter()
+        .find_map(|(dir, text, layer)| {
+            let dir = dir?;
+            let text = text?;
+            oath_core::config_error::locate(&text, &fault.key).map(|_| {
+                oath_core::config_error::ConfigError::in_file(
+                    &dir.join(MODELS_FILE),
+                    Some(layer),
+                    &text,
+                    fault.clone(),
+                )
+            })
+        });
+        match placed {
+            Some(error) => RuntimeError::Configuration(error.to_string()),
+            None => RuntimeError::Configuration(format!("models.toml: {e}")),
+        }
+    })
 }
 
-fn read_file(dir: &Path, whose: &str) -> RuntimeResult<Declarations> {
-    let path = dir.join(MODELS_FILE);
-    let what = format!("{whose} {MODELS_FILE}");
-    let text = match read_bounded(&path, MAX_MODELS_BYTES) {
+/// The declarations in `dir`'s `models.toml`, of `layer`, and its text;
+/// nothing for a file that is not there.
+fn read_file(
+    dir: &Path,
+    layer: oath_core::config_error::ConfigLayer,
+) -> RuntimeResult<(Declarations, Option<String>)> {
+    check_file(&dir.join(MODELS_FILE), layer)
+        .map_err(|error| RuntimeError::Configuration(error.to_string()))
+}
+
+/// The declarations the `models.toml` at `path`, of `layer`, holds, and its
+/// text; nothing for a file that is not there. What refuses it is placed in
+/// the file.
+///
+/// # Errors
+///
+/// The [`oath_core::config_error::ConfigError`] that refuses the host.
+pub fn check_file(
+    path: &Path,
+    layer: oath_core::config_error::ConfigLayer,
+) -> Result<(Declarations, Option<String>), oath_core::config_error::ConfigError> {
+    use oath_core::config_error::{ConfigError, ConfigErrorKind};
+    let text = match read_bounded(path, MAX_MODELS_BYTES) {
         Ok(Some(text)) => text,
-        Ok(None) => return Ok(Declarations::default()),
+        Ok(None) => return Ok((Declarations::default(), None)),
         Err(reason) => {
-            return Err(RuntimeError::Configuration(format!("{what}: {reason}")));
+            let kind = if reason.starts_with("it is larger") {
+                ConfigErrorKind::TooLarge
+            } else {
+                ConfigErrorKind::Syntax
+            };
+            return Err(ConfigError::of_file(path, Some(layer), kind, reason));
         }
     };
-    configuration::read(&text).map_err(|e| configuration_error(&what, &e))
-}
-
-fn configuration_error(what: &str, error: &configuration::ConfigurationError) -> RuntimeError {
-    RuntimeError::Configuration(format!("{what}: {error}"))
+    match configuration::read(&text) {
+        Ok(declarations) => Ok((declarations, Some(text))),
+        Err(e) => Err(ConfigError::in_file(
+            path,
+            Some(layer),
+            &text,
+            e.fault().clone(),
+        )),
+    }
 }
 
 /// A file's text, `None` when it does not exist. A link is followed, as
@@ -295,6 +357,7 @@ enum AdapterPlan {
 }
 
 /// What a planned deployment became: its records and its adapter.
+#[derive(Clone)]
 struct Built {
     model: ModelDescriptor,
     deployment: DeploymentDescriptor,
@@ -347,6 +410,44 @@ pub(crate) fn load(
         }
         Some(shorthand) => Some(plan_shorthand(shorthand, Role::Curator)?),
     };
+    // `memory.curator`, unless the flags name a curator of their own: the
+    // one deployment of the host's `models.toml` that curates, which must
+    // declare a memory workload, since declaring one is the consent to send
+    // memory to it.
+    let named = config
+        .curator_deployment
+        .as_deref()
+        .filter(|_| config.curator.is_none());
+    let mut curator = curator;
+    let mut curator_from_file = false;
+    if let Some(name) = named {
+        let declared = if from_files {
+            agent
+                .iter()
+                .find(|p| p.deployment.name == name)
+                .map(|p| p.deployment.clone())
+        } else {
+            let mut declarations = read_declarations(&config.extension_directories)?;
+            declarations.deployments.retain(|d| d.name == name);
+            let planned = plan_declarations(declarations).into_iter().next();
+            let declared = planned.as_ref().map(|p| p.deployment.clone());
+            curator = planned;
+            curator_from_file = true;
+            declared
+        };
+        let Some(declared) = declared else {
+            return Err(RuntimeError::Configuration(format!(
+                "memory.curator names deployment `{name}`, which no models.toml declares"
+            )));
+        };
+        if !declared.workloads.iter().any(|w| is_memory(*w)) {
+            return Err(RuntimeError::Configuration(format!(
+                "memory.curator names deployment `{name}`, which declares no memory workload; \
+                 add MEMORY_EXTRACTION or MEMORY_CONSOLIDATION to its workloads in models.toml, \
+                 the consent to send memory to it"
+            )));
+        }
+    }
     if let Some(curator) = &curator
         && let Some(clash) = agent.iter().find(|p| p.model.name == curator.model.name)
         && !same_model(&clash.model, &curator.model)
@@ -381,6 +482,33 @@ pub(crate) fn load(
         mark_undeclared(db, writer, clock, &agent)?;
     }
 
+    // With `memory.curator`, the memory workloads reach the deployment it
+    // names and no other; one declared from the file for a host whose agent
+    // the flags name serves the memory workloads alone, so no agent's turn
+    // reaches it. A deployment left serving nothing is left out, since an
+    // empty list means every agent workload.
+    let restricted: Vec<Built> = built_agent
+        .iter()
+        .chain(&built_curator)
+        .filter_map(|b| {
+            let Some(name) = named else {
+                return Some(b.clone());
+            };
+            let mut b = b.clone();
+            let before = b.deployment.workloads.clone();
+            if b.deployment.name == name {
+                if curator_from_file && !from_files {
+                    b.deployment.workloads.retain(|w| is_memory(*w));
+                }
+            } else {
+                b.deployment.workloads.retain(|w| !is_memory(*w));
+                if b.deployment.workloads.is_empty() && !before.is_empty() {
+                    return None;
+                }
+            }
+            Some(b)
+        })
+        .collect();
     let registry = |built: &[&Built]| {
         ModelRegistry::new(
             built
@@ -408,7 +536,7 @@ pub(crate) fn load(
     // One registry for every workload: the curator's flags' deployment serves
     // the memory workloads alone, so no agent's turn reaches it, and a file's
     // deployments serve what each names.
-    let all: Vec<&Built> = built_agent.iter().chain(&built_curator).collect();
+    let all: Vec<&Built> = restricted.iter().collect();
     let curates = all.iter().any(|b| {
         b.deployment.serves(WorkloadClass::MemoryExtraction)
             || b.deployment.serves(WorkloadClass::MemoryConsolidation)
@@ -435,6 +563,14 @@ fn catalog_digest(
     }
     hasher.update(format!("{preferences:?}\n{minimums:?}").as_bytes());
     format!("blake3:{}", hasher.finalize().to_hex())
+}
+
+/// Whether `workload` is one of memory's.
+const fn is_memory(workload: WorkloadClass) -> bool {
+    matches!(
+        workload,
+        WorkloadClass::MemoryExtraction | WorkloadClass::MemoryConsolidation
+    )
 }
 
 fn same_model(a: &ModelDeclaration, b: &ModelDeclaration) -> bool {

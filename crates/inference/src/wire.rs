@@ -31,8 +31,23 @@ pub(crate) struct Rendered<'r> {
     /// characters no person can see removed ([`visible_to_a_person`]).
     pub system: Vec<Cow<'r, str>>,
     /// Every other fragment, each wrapped in its role's element, in parts:
-    /// text, and an image after the text of the result that showed it.
+    /// text, and an image after the text of the result that showed it. The
+    /// stable fragments first, in the order compiled, then the rest in the
+    /// order compiled ([`split`]).
     pub user: Vec<Part>,
+    /// Where the stable fragments of [`Self::user`] end, where any is
+    /// there: what a renderer marks for its provider's prompt cache.
+    pub stable_end: Option<StableEnd>,
+}
+
+/// Where a user input's stable fragments end.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct StableEnd {
+    /// The part the last of them ends in.
+    pub part: usize,
+    /// For a text part, the byte its stable text ends before; nothing for an
+    /// image, which ends whole.
+    pub at: Option<usize>,
 }
 
 impl Rendered<'_> {
@@ -58,6 +73,8 @@ pub(crate) enum Part {
         media_type: &'static str,
         /// Its bytes, as base64.
         data: String,
+        /// Its longer side, in pixels, as its bytes say.
+        side: u32,
     },
 }
 
@@ -73,6 +90,15 @@ pub(crate) enum Images {
 }
 
 /// Split `request`'s context by standing, for a deployment of `constraints`.
+///
+/// The user input holds the stable fragments first, each in the order the
+/// compiler gave it, then every other fragment in that order: so the bytes of a
+/// call's input agree with the next call's, and the next turn's, through the
+/// last stable fragment, which is what a provider's prompt cache keeps. A
+/// placement, never a standing: nothing moves into the system content, which
+/// only the two roles below reach, and what a fragment is wrapped as is
+/// unchanged. With no stable fragment in the user input, it is rendered as it
+/// always was.
 ///
 /// An image a message carries, `artifact.view`'s, follows that message's text
 /// as a part of the same user input, so it sits beside the result that names it
@@ -95,30 +121,59 @@ pub(crate) fn split<'r>(
     let mut system: Vec<Cow<'r, str>> = Vec::new();
     let mut user: Vec<Part> = Vec::new();
     let mut text = String::new();
-    for message in &request.context.messages {
+    let standing = |message: &oath_core::context::SemanticMessage| {
+        matches!(
+            message.role,
+            SemanticRole::SystemPolicy | SemanticRole::AgentContract
+        ) && message.attachments.is_empty()
+    };
+    for message in request.context.messages.iter().filter(|m| standing(m)) {
         // Every fragment's text, whatever its source and however it reached
         // the context: compiled now, reloaded from the store or condensed
         // by a compaction.
-        let content = visible_to_a_person(&message.content);
-        match message.role {
-            SemanticRole::SystemPolicy | SemanticRole::AgentContract
-                if message.attachments.is_empty() =>
-            {
-                system.push(content);
+        system.push(visible_to_a_person(&message.content));
+    }
+    let user_input = request.context.messages.iter().filter(|m| !standing(m));
+    let mut stable_end = None;
+    // Where the stable text rendered so far ends.
+    let ends_here = |text: &str, user: &[Part]| {
+        if text.is_empty() {
+            StableEnd {
+                part: user.len().saturating_sub(1),
+                at: None,
             }
-            role => {
-                let label = role_label(role);
-                if !text.is_empty() || !user.is_empty() {
-                    text.push_str("\n\n");
-                }
-                text.push_str(&format!("<{label}>\n{content}\n</{label}>"));
-                for attachment in &message.attachments {
-                    let image = image_part(request, constraints, attachment, images)?;
-                    user.push(Part::Text(std::mem::take(&mut text)));
-                    user.push(image);
-                }
+        } else {
+            StableEnd {
+                part: user.len(),
+                at: Some(text.len()),
             }
         }
+    };
+    let mut any_stable = false;
+    for (stable, message) in user_input
+        .clone()
+        .filter(|m| m.stable)
+        .map(|m| (true, m))
+        .chain(user_input.filter(|m| !m.stable).map(|m| (false, m)))
+    {
+        if !stable && any_stable && stable_end.is_none() {
+            stable_end = Some(ends_here(&text, &user));
+        }
+        any_stable |= stable;
+        let content = visible_to_a_person(&message.content);
+        let label = role_label(message.role);
+        if !text.is_empty() || !user.is_empty() {
+            text.push_str("\n\n");
+        }
+        text.push_str(&format!("<{label}>\n{content}\n</{label}>"));
+        for attachment in &message.attachments {
+            let image = image_part(request, constraints, attachment, images)?;
+            user.push(Part::Text(std::mem::take(&mut text)));
+            user.push(image);
+        }
+    }
+    if any_stable && stable_end.is_none() {
+        stable_end = Some(ends_here(&text, &user));
     }
     if !text.is_empty() {
         user.push(Part::Text(text));
@@ -129,7 +184,11 @@ pub(crate) fn split<'r>(
             "the compiled context has no content for the user turn",
         ));
     }
-    Ok(Rendered { system, user })
+    Ok(Rendered {
+        system,
+        user,
+        stable_end,
+    })
 }
 
 /// `text` as a model is sent it: every character a person cannot see or
@@ -232,6 +291,7 @@ fn image_part(
         })?;
     Ok(Part::Image {
         media_type: facts.media_type,
+        side: facts.width.max(facts.height),
         data: match images {
             Images::Sent => base64::engine::general_purpose::STANDARD.encode(&content.bytes),
             Images::Measured => String::new(),

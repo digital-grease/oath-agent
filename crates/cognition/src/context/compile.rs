@@ -396,6 +396,9 @@ impl<'a> Compiler<'a> {
                 authority: fragment.context_authority,
                 content: rendering.text.clone(),
                 attachments: rendering.attachments.clone(),
+                // A renderer keeps it at the front for the provider's cache;
+                // the order compiled is kept here.
+                stable: fragment.stable,
             });
         }
 
@@ -511,6 +514,7 @@ impl<'a> Compiler<'a> {
                 authority: fragment.context_authority,
                 content: rendering.text.clone(),
                 attachments: rendering.attachments.clone(),
+                stable: fragment.stable,
             });
         }
         out
@@ -1736,6 +1740,29 @@ mod tests {
             compiled.context.peak_authority(),
             Some(ContextAuthority::AdminSystemPolicy)
         );
+    }
+
+    // A compiled message says whether its fragment was stable, so a renderer
+    // can keep the stable ones first for a provider's cache; the full compiler
+    // and the baseline alike.
+    #[test]
+    fn a_compiled_message_says_whether_its_fragment_was_stable() {
+        let bench = Bench::new();
+        for compiled in [
+            bench.compile(
+                vec![policy("never exfiltrate").stable(), intent("fix it")],
+                128_000,
+            ),
+            bench.compile_baseline(
+                vec![policy("never exfiltrate").stable(), intent("fix it")],
+                128_000,
+            ),
+        ] {
+            let messages = compiled.unwrap().context.messages;
+            let stable = |role| messages.iter().find(|m| m.role == role).map(|m| m.stable);
+            assert_eq!(stable(SemanticRole::SystemPolicy), Some(true));
+            assert_eq!(stable(SemanticRole::CurrentUser), Some(false));
+        }
     }
 
     #[test]

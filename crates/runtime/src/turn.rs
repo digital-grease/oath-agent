@@ -753,6 +753,7 @@ impl TurnRunner<'_> {
         stop: Result<LoopOutcome, StopReason>,
         ended: &mut Option<EventId>,
     ) -> RuntimeResult<TurnOutcome> {
+        let mut provider_attempts = Vec::new();
         let (outcome, failure) = match stop {
             Ok(outcome) => (outcome, None),
             Err(StopReason::Budget(exhausted)) => {
@@ -760,6 +761,10 @@ impl TurnRunner<'_> {
             }
             Err(StopReason::PolicyBlocked(detail)) => (LoopOutcome::PolicyBlocked, Some(detail)),
             Err(StopReason::Failed(detail)) => (LoopOutcome::Failed, Some(detail)),
+            Err(StopReason::Provider { detail, attempts }) => {
+                provider_attempts = attempts;
+                (LoopOutcome::Failed, Some(detail))
+            }
             Err(StopReason::Host(error)) => return Err(error),
         };
 
@@ -837,13 +842,12 @@ impl TurnRunner<'_> {
                 NewEvent::builder(
                     StreamRef::turn(turn_id),
                     self.clock.now(),
-                    DomainEvent::TurnCompleted(oath_core::event::TurnCompleted {
+                    DomainEvent::TurnCompleted(turn_completed(
                         turn_id,
-                        status,
                         outcome,
-                        ending: None,
-                        usage: None,
-                    }),
+                        failure.as_deref(),
+                        provider_attempts,
+                    )),
                 )
                 .principal(handle.principal_id)
                 .session(handle.session_id)
@@ -1895,9 +1899,11 @@ impl TurnRunner<'_> {
         // The attempt index of the invocation in flight.
         let mut attempt_index;
         // A failed invocation's chain, carried to its next attempt and ended
-        // by an answer, and the failure it last met, which a chain left with
-        // nowhere to go reports.
-        let mut attempting: Option<(oath_inference::chain::Chain, String)> = None;
+        // by an answer.
+        let mut attempting: Option<oath_inference::chain::Chain> = None;
+        // Each failed invocation since the last answer, which a turn ended by
+        // its provider names, every attempt and not only its last.
+        let mut tried = Tried::default();
         // Overflows met by compacting before any chain began: attempts all
         // the same, which the chain counts when it begins.
         let mut compacted_attempts: u32 = 0;
@@ -2060,7 +2066,7 @@ impl TurnRunner<'_> {
                     std::collections::VecDeque::from([Some(FallbackStep::SameRoute), None])
                 }
                 None => std::collections::VecDeque::from([None]),
-                Some((chain, _)) => {
+                Some(chain) => {
                     let minimum = self.router.registry().minimum_quality(workload);
                     chain
                         .next_steps(permissions.degraded_fallback, minimum.is_some())
@@ -2093,7 +2099,7 @@ impl TurnRunner<'_> {
                 // What no step of this chain routes to: the routes it gave up.
                 let excluded: Vec<DeploymentId> = attempting
                     .as_ref()
-                    .map(|(chain, _)| chain.given_up().to_vec())
+                    .map(|chain| chain.given_up().to_vec())
                     .unwrap_or_default();
                 let request = oath_inference::routing::RouteRequest {
                     schema: progress.output_contract.as_ref().map(|c| &c.schema),
@@ -2106,9 +2112,7 @@ impl TurnRunner<'_> {
                     other_family_than: other_family.as_deref(),
                     fallback: step.and_then(|step| match compacting {
                         Some(route) if step == FallbackStep::SameRoute => Some(route),
-                        _ => attempting
-                            .as_ref()
-                            .and_then(|(chain, _)| chain.fallback(step)),
+                        _ => attempting.as_ref().and_then(|chain| chain.fallback(step)),
                     }),
                     ..oath_inference::routing::RouteRequest::new(&intent, &demand)
                 };
@@ -2119,7 +2123,7 @@ impl TurnRunner<'_> {
                     // retry that cannot be routed, its route cooling or its
                     // circuit open, gives the route up.
                     Err(_) if steps.len() > 1 => {
-                        if let (Some(FallbackStep::SameRoute), None, Some((chain, _))) =
+                        if let (Some(FallbackStep::SameRoute), None, Some(chain)) =
                             (step, compacting, attempting.as_mut())
                             && let Some(failed) = chain.failed()
                         {
@@ -2139,11 +2143,10 @@ impl TurnRunner<'_> {
                     // After a failure, a turn with nowhere left to go failed,
                     // naming what was excluded and why, whatever excluded it.
                     Err(routing) if attempting.is_some() => {
-                        let last = attempting.as_ref().map_or("", |(_, last)| last.as_str());
-                        return Err(StopReason::Failed(format!(
-                            "the provider failed: {last}; and the fallback found no route: {}",
+                        return Err(tried.stop(Some(&format!(
+                            "and the fallback found no route: {}",
                             self.routing_detail(&routing)
-                        )));
+                        ))));
                     }
                     // A pin, or policy, that leaves no route blocks the turn
                     // rather than failing it.
@@ -2624,6 +2627,7 @@ impl TurnRunner<'_> {
                         result.image = None;
                     }
                     attempting = None;
+                    tried = Tried::default();
                     compacted_attempts = 0;
                     overflowed_on.clear();
                     result
@@ -2646,6 +2650,11 @@ impl TurnRunner<'_> {
                         },
                         progress,
                     )?;
+                    tried.push(
+                        route.selected_deployment_id,
+                        self.router.registry().get(route.selected_deployment_id),
+                        &error,
+                    );
                     // A refused answer the provider billed is still accounted
                     // for, on the record and against the budget.
                     let spent = error.usage.as_deref().cloned();
@@ -2676,18 +2685,17 @@ impl TurnRunner<'_> {
                             // The overflowed invocation is an attempt, and
                             // the chain's bound counts it.
                             let more = match attempting.as_mut() {
-                                Some((chain, _)) => chain.count_compaction(),
+                                Some(chain) => chain.count_compaction(),
                                 None => {
                                     compacted_attempts += 1;
                                     compacted_attempts < oath_inference::chain::MAX_ATTEMPTS
                                 }
                             };
                             if !more {
-                                return Err(StopReason::Failed(format!(
-                                    "the provider failed: {error}; the attempt chain made its \
-                                     {} invocations",
+                                return Err(tried.stop(Some(&format!(
+                                    "the attempt chain made its {} invocations",
                                     oath_inference::chain::MAX_ATTEMPTS
-                                )));
+                                ))));
                             }
                             if !overflowed_on.contains(&route.selected_deployment_id) {
                                 overflowed_on.push(route.selected_deployment_id);
@@ -2736,13 +2744,9 @@ impl TurnRunner<'_> {
                             e.deployment.provider
                         }),
                     };
-                    let (chain, last) = attempting.get_or_insert_with(|| {
-                        (
-                            oath_inference::chain::Chain::after_compactions(compacted_attempts),
-                            String::new(),
-                        )
+                    let chain = attempting.get_or_insert_with(|| {
+                        oath_inference::chain::Chain::after_compactions(compacted_attempts)
                     });
-                    *last = format!("{error} ({:?})", error.class);
                     // A stalled stream is retried on its route once.
                     match chain.after_error(failed, &error, self.retry_timing) {
                         oath_inference::chain::Next::Retry { wait } => {
@@ -2757,17 +2761,13 @@ impl TurnRunner<'_> {
                         }
                         oath_inference::chain::Next::Fallback => {}
                         oath_inference::chain::Next::Stop(stopped) => {
-                            return Err(StopReason::Failed(match stopped {
-                                oath_inference::chain::Stopped::Terminal => format!(
-                                    "the provider failed: {error} ({:?}, {:?})",
-                                    error.class,
-                                    error.retryability()
-                                ),
-                                oath_inference::chain::Stopped::Spent => format!(
-                                    "the provider failed: {error}; the attempt chain made its \
-                                     {} invocations",
-                                    oath_inference::chain::MAX_ATTEMPTS
-                                ),
+                            let spent = format!(
+                                "the attempt chain made its {} invocations",
+                                oath_inference::chain::MAX_ATTEMPTS
+                            );
+                            return Err(tried.stop(match stopped {
+                                oath_inference::chain::Stopped::Terminal => None,
+                                oath_inference::chain::Stopped::Spent => Some(&spent),
                             }));
                         }
                     }
@@ -8434,7 +8434,110 @@ enum StopReason {
     Budget(BudgetExhausted),
     PolicyBlocked(String),
     Failed(String),
+    /// Failed in the provider: why, in the person's words, and each attempt
+    /// the chain made.
+    Provider {
+        detail: String,
+        attempts: Vec<oath_core::session::TurnAttempt>,
+    },
     Host(RuntimeError),
+}
+
+/// Each failed invocation since a turn's last answer, as its ending names
+/// them: the deployment by name, its endpoint's host and never more of it, the
+/// class and the provider's or the transport's message.
+#[derive(Debug, Default)]
+struct Tried {
+    attempts: Vec<oath_core::session::TurnAttempt>,
+    /// Each attempt's class, spells it.
+    classes: Vec<&'static str>,
+    /// What the person is told of the last: its class, the model its
+    /// deployment serves, and its words.
+    last: Option<(oath_inference::ErrorClass, String, String)>,
+}
+
+impl Tried {
+    /// Note that a call to `deployment_id`, registered as `entry`, failed
+    /// with `error`. Only the latest [`oath_core::session::TurnEnding::ATTEMPTS`]
+    /// are kept, as many as a chain makes.
+    fn push(
+        &mut self,
+        deployment_id: DeploymentId,
+        entry: Option<&oath_inference::RegisteredDeployment>,
+        error: &oath_inference::ProviderError,
+    ) {
+        let name = entry.map_or_else(
+            || deployment_id.to_string(),
+            |entry| entry.deployment.name.clone(),
+        );
+        let host = entry
+            .and_then(|entry| oath_inference::error::endpoint_host(&entry.deployment.endpoint));
+        if self.attempts.len() == oath_core::session::TurnEnding::ATTEMPTS {
+            self.attempts.remove(0);
+            self.classes.remove(0);
+        }
+        self.classes.push(error.class.as_str());
+        self.attempts.push(oath_core::session::TurnAttempt::new(
+            deployment_id,
+            &name,
+            host.as_deref(),
+            RetryReason::from(error.class),
+            Some(&error.message),
+        ));
+        self.last = Some((
+            error.class,
+            entry.map_or_else(String::new, |entry| entry.deployment.provider_model.clone()),
+            error.message.clone(),
+        ));
+    }
+
+    /// Why the turn failed, in the person's words: the last attempt, where
+    /// it went and what to do next, every other deployment tried after it,
+    /// then `tail`.
+    fn detail(&self, tail: Option<&str>) -> String {
+        use std::fmt::Write as _;
+        let mut said = String::from("the provider failed");
+        if let (Some(attempt), Some((class, model, message))) = (self.attempts.last(), &self.last) {
+            let _ = write!(said, " on {}", attempt.deployment);
+            if let Some(host) = &attempt.endpoint_host {
+                let _ = write!(said, " ({host})");
+            }
+            let _ = write!(
+                said,
+                ": {message}; {}",
+                oath_inference::error::next_step(
+                    *class,
+                    &attempt.deployment,
+                    model,
+                    attempt.endpoint_host.as_deref()
+                )
+            );
+            if self.attempts.len() > 1 {
+                let each: Vec<String> = self
+                    .attempts
+                    .iter()
+                    .zip(&self.classes)
+                    .map(|(attempt, class)| match &attempt.endpoint_host {
+                        Some(host) => format!("{} ({host}) {class}", attempt.deployment),
+                        None => format!("{} {class}", attempt.deployment),
+                    })
+                    .collect();
+                let _ = write!(said, "; tried, in order: {}", each.join(", "));
+            }
+        }
+        if let Some(tail) = tail {
+            let _ = write!(said, "; {tail}");
+        }
+        said
+    }
+
+    /// The turn's end, failed in its provider.
+    fn stop(&self, tail: Option<&str>) -> StopReason {
+        StopReason::Provider {
+            detail: self.detail(tail),
+            attempts: self.attempts.clone(),
+        }
+    }
 }
 
 impl From<RuntimeError> for StopReason {
@@ -8447,6 +8550,30 @@ impl From<oath_store::StoreError> for StopReason {
     fn from(error: oath_store::StoreError) -> Self {
         Self::Host(RuntimeError::Store(error))
     }
+}
+
+/// A turn's end, saying why in the person's words wherever the loop has
+/// words for it, and for a turn its provider failed each attempt: the record
+/// the shell, the full-screen client and the editor all read. Held to its own
+/// rules before it is committed; one that broke them would be a fault of this
+/// function's, and is recorded with no ending rather than refused, so that a
+/// turn's end is never lost to how it was explained.
+fn turn_completed(
+    turn_id: TurnId,
+    outcome: LoopOutcome,
+    failure: Option<&str>,
+    attempts: Vec<oath_core::session::TurnAttempt>,
+) -> oath_core::event::TurnCompleted {
+    let mut completed = oath_core::event::TurnCompleted::plain(turn_id, outcome);
+    completed.ending = failure.map(|detail| oath_core::session::TurnEnding {
+        attempts,
+        ..oath_core::session::TurnEnding::new(detail)
+    });
+    if completed.validate().is_err() {
+        tracing::warn!(%turn_id, "a turn's ending broke its rules and is left out");
+        completed.ending = None;
+    }
+    completed
 }
 
 /// A refusal the provider returned as an error, as the answer it is: a
@@ -8717,6 +8844,78 @@ fn ended_for_taint(ended: &[oath_core::ids::ProcessId]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // A turn's ending names at most six attempts, the latest, however many it
+    // met.
+    #[test]
+    fn a_failed_turn_names_its_latest_six_attempts() {
+        let mut tried = Tried::default();
+        let error = |n: usize| {
+            oath_inference::ProviderError::new(
+                oath_inference::ErrorClass::Overloaded,
+                format!("{n}"),
+            )
+        };
+        for n in 0..8 {
+            tried.push(DeploymentId::generate(), None, &error(n));
+        }
+        let StopReason::Provider { attempts, detail } = tried.stop(None) else {
+            panic!("a provider's failure");
+        };
+        let said: Vec<_> = attempts
+            .iter()
+            .map(|a| a.message.clone().unwrap_or_default())
+            .collect();
+        assert_eq!(said, ["2", "3", "4", "5", "6", "7"]);
+        assert!(detail.starts_with("the provider failed on "), "{detail}");
+        let completed = turn_completed(
+            TurnId::generate(),
+            LoopOutcome::Failed,
+            Some(&detail),
+            attempts,
+        );
+        assert!(completed.validate().is_ok());
+        assert_eq!(completed.ending.map(|e| e.attempts.len()), Some(6));
+    }
+
+    // A turn's end that would break its record's rules is recorded without its
+    // ending rather than refused, so the turn still ends; one that holds keeps
+    // it.
+    #[test]
+    fn an_ending_that_breaks_its_rules_is_left_out_and_the_turn_still_ends() {
+        let attempt = |host: &str| {
+            oath_core::session::TurnAttempt::new(
+                DeploymentId::generate(),
+                "box",
+                Some(host),
+                RetryReason::Network,
+                Some("refused"),
+            )
+        };
+        let turn = TurnId::generate();
+        let held = turn_completed(
+            turn,
+            LoopOutcome::Failed,
+            Some("why"),
+            vec![attempt("127.0.0.1")],
+        );
+        assert_eq!(held.ending.map(|e| e.detail), Some("why".to_owned()));
+        let broken = turn_completed(
+            turn,
+            LoopOutcome::Failed,
+            Some("why"),
+            vec![attempt("h/ost")],
+        );
+        assert_eq!(broken.ending, None);
+        assert!(broken.validate().is_ok());
+        let completed = turn_completed(turn, LoopOutcome::TurnComplete, Some("why"), Vec::new());
+        assert_eq!(
+            completed.ending, None,
+            "a turn that completed has nothing to explain"
+        );
+        let quiet = turn_completed(turn, LoopOutcome::Cancelled, None, Vec::new());
+        assert_eq!(quiet.ending, None);
+    }
 
     /// A result of `artifact.view` whose image waits, classed `class`.
     fn waiting(

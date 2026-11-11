@@ -77,7 +77,8 @@ pub const MAX_DESCRIPTION_CHARS: usize = 200;
 /// a dozen lines.
 pub const MAX_CONFIG_BYTES: u64 = 64 * 1024;
 
-const KNOWN: &[&str] = &[
+/// The keys an integration's configuration file holds; another warns.
+pub const KNOWN: &[&str] = &[
     "schema_version",
     "protocol",
     "card",

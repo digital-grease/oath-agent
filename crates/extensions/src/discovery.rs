@@ -307,7 +307,7 @@ fn read_host_dir(
         };
         let display = format!("integrations/{name}");
         let result = read_file(&path, integration::MAX_CONFIG_BYTES, false)
-            .and_then(|bytes| integration_of(stem, &bytes, publisher, &display, discovery))
+            .and_then(|bytes| integration_of(stem, &bytes, publisher, &path, source, discovery))
             .map(|(identity, name, config, invisible)| {
                 (identity, name, config, invisible, Vec::new())
             });
@@ -369,7 +369,8 @@ fn read_project(root: &ProjectRoot, supported: &BTreeSet<Capability>, discovery:
                 };
                 let result = read_file(&path, integration::MAX_CONFIG_BYTES, true)
                     .and_then(|bytes| {
-                        let read = integration_of(stem, &bytes, &publisher, &display, discovery)?;
+                        let read =
+                            integration_of(stem, &bytes, &publisher, &path, source, discovery)?;
                         Ok((bytes, read))
                     })
                     .and_then(|(bytes, (mut identity, name, config, invisible))| {
@@ -519,11 +520,13 @@ pub(crate) fn read_file(path: &Path, limit: u64, project: bool) -> Result<Vec<u8
 }
 
 /// An integration's identity, name and configuration from its file.
+#[allow(clippy::too_many_arguments)]
 fn integration_of(
     stem: &str,
     bytes: &[u8],
     publisher: &str,
-    display: &str,
+    path: &Path,
+    source: ExtensionSource,
     discovery: &mut Discovery,
 ) -> Result<
     (
@@ -541,11 +544,31 @@ fn integration_of(
     }
     let text = std::str::from_utf8(bytes)
         .map_err(|_| Refusal::Integration("the configuration is not UTF-8".into()))?;
+    // What refuses it, or a key it does not read, placed in the file: its
+    // path, line and column, the key's path and the nearest known key,
+    // quoting no value.
+    let layer = Some(match source {
+        ExtensionSource::System => oath_core::config_error::ConfigLayer::System,
+        ExtensionSource::User => oath_core::config_error::ConfigLayer::Person,
+        _ => oath_core::config_error::ConfigLayer::Project,
+    });
+    let placed = |fault| oath_core::config_error::ConfigError::in_file(path, layer, text, fault);
+    if let Err(error) = toml::from_str::<toml::Table>(text) {
+        return Err(Refusal::Integration(
+            placed(oath_core::config_error::ConfigFault::from_toml(
+                text, &error,
+            ))
+            .to_string(),
+        ));
+    }
     let read = integration::read(text)?;
     for key in &read.unknown_keys {
-        discovery
-            .warnings
-            .push(format!("{display}: unknown key `{}`", escape(key)));
+        let fault = oath_core::config_error::ConfigFault::unknown_key(
+            oath_core::config_error::KeyPath::top(),
+            key,
+            integration::KNOWN.iter().copied(),
+        );
+        discovery.warnings.push(placed(fault).to_string());
     }
     let digest = ContentDigest::new(
         DigestAlgorithm::Blake3,
@@ -564,13 +587,6 @@ fn integration_of(
         read.config,
         oath_core::text::invisible_in(text),
     ))
-}
-
-/// A key named in a warning: printable and short, since it is a file's
-/// text, every character no person can see written as its escape
-/// ([`oath_core::text::reveal`]).
-fn escape(key: &str) -> String {
-    oath_core::text::reveal(key).chars().take(64).collect()
 }
 
 /// The digest of an integration whose configuration file holds `file` and
@@ -1017,10 +1033,24 @@ fn read_credentials(
     if !path.exists() {
         return Declarations::default();
     }
+    let layer = if source == ExtensionSource::System {
+        oath_core::config_error::ConfigLayer::System
+    } else {
+        oath_core::config_error::ConfigLayer::Person
+    };
     let result = read_file(&path, credentials::MAX_CREDENTIALS_BYTES, false).and_then(|bytes| {
-        let text = std::str::from_utf8(&bytes)
-            .map_err(|_| Refusal::Credential("credentials.toml is not UTF-8".into()))?;
-        credentials::read(text)
+        let text = std::str::from_utf8(&bytes).map_err(|_| {
+            Refusal::Credential(
+                oath_core::config_error::ConfigError::of_file(
+                    &path,
+                    Some(layer),
+                    oath_core::config_error::ConfigErrorKind::Syntax,
+                    "not UTF-8",
+                )
+                .to_string(),
+            )
+        })?;
+        credentials::read_file(&path, layer, text)
     });
     match result {
         Ok(declared) => declared,

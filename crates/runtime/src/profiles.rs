@@ -31,6 +31,7 @@
 //! authority. Unknown keys are refused, as `skill.toml`'s are, since a typo must never quietly
 //! widen or drop anything.
 
+use oath_core::config_error::{ConfigError, ConfigErrorKind, ConfigFault, ConfigLayer, KeyPath};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
@@ -249,10 +250,19 @@ impl Profiles {
             .collect();
         files.sort();
         for file in files {
-            let read = read_file(&file, layer == ProfileLayer::Project)
-                .and_then(|definition| self.adopt(definition, layer, Some(file.clone())));
+            let config_layer = match layer {
+                ProfileLayer::System => ConfigLayer::System,
+                ProfileLayer::Project => ConfigLayer::Project,
+                _ => ConfigLayer::Person,
+            };
+            let read = read_file_in(&file, layer == ProfileLayer::Project, Some(config_layer))
+                .map_err(|error| error.to_string())
+                .and_then(|definition| {
+                    self.adopt(definition, layer, Some(file.clone()))
+                        .map_err(|why| format!("{}: {why}", file.display()))
+                });
             if let Err(why) = read {
-                self.notices.push(format!("{}: {why}", file.display()));
+                self.notices.push(why);
             }
         }
     }
@@ -456,27 +466,46 @@ pub fn normalized(mut definition: ProfileDefinition) -> ProfileDefinition {
 ///
 /// Returns why the text is not a profile.
 pub fn parse(text: &str, expected: Option<&str>) -> Result<ProfileDefinition, String> {
-    let file: File = toml::from_str(text).map_err(|e| format!("not a profile: {}", e.message()))?;
+    parse_faulted(text, expected).map_err(|fault| fault.to_string())
+}
+
+/// The definition a profile file's text declares, as [`parse`] reads it,
+/// what refuses it said as a [`ConfigFault`]: its kind, its key's path
+/// and the parser's span, never a value, which for a project's profile is
+/// a repository's text.
+///
+/// # Errors
+///
+/// The fault that refuses the file.
+pub fn parse_faulted(text: &str, expected: Option<&str>) -> Result<ProfileDefinition, ConfigFault> {
+    let file: File = toml::from_str(text).map_err(|e| ConfigFault::from_toml(text, &e))?;
     if file.schema_version != PROFILE_FILE_VERSION {
-        return Err(format!(
-            "schema_version {} is not {PROFILE_FILE_VERSION}",
-            file.schema_version
+        return Err(ConfigFault::new(
+            ConfigErrorKind::Version,
+            KeyPath::of(&["schema_version"]),
+            format!("is not {PROFILE_FILE_VERSION}, the version this build reads"),
         ));
     }
     if let Some(stem) = expected
         && stem != file.name
     {
-        return Err(format!(
-            "the file is named for `{stem}` and declares `{}`",
-            file.name
+        return Err(ConfigFault::new(
+            ConfigErrorKind::Conflict,
+            KeyPath::of(&["name"]),
+            "is not the name the file is named for",
         ));
     }
     let capability_ceiling = file
         .capability_ceiling
         .iter()
-        .map(|name| {
-            name.parse::<Capability>()
-                .map_err(|e| format!("`{name}` is not a capability: {e}"))
+        .enumerate()
+        .map(|(index, name)| {
+            name.parse::<Capability>().map_err(|_| {
+                ConfigFault::invalid(
+                    KeyPath::of(&["capability_ceiling"]).index(index),
+                    "is not a capability",
+                )
+            })
         })
         .collect::<Result<Vec<_>, _>>()?;
     let definition = ProfileDefinition {
@@ -497,7 +526,7 @@ pub fn parse(text: &str, expected: Option<&str>) -> Result<ProfileDefinition, St
         instructions: file.instructions,
     };
     let definition = normalized(definition);
-    validate(&definition)?;
+    validate(&definition).map_err(|why| ConfigFault::invalid(KeyPath::top(), why))?;
     Ok(definition)
 }
 
@@ -509,20 +538,44 @@ pub fn parse(text: &str, expected: Option<&str>) -> Result<ProfileDefinition, St
 ///
 /// Returns why it cannot be read or is not a profile.
 pub fn read_file(path: &Path, regular_only: bool) -> Result<ProfileDefinition, String> {
+    read_file_in(path, regular_only, None).map_err(|error| error.to_string())
+}
+
+/// The definition the profile file at `path`, of `layer`, declares, as
+/// [`read_file`] reads it, what refuses it placed in the file.
+///
+/// # Errors
+///
+/// The [`ConfigError`] that refuses it.
+pub fn read_file_in(
+    path: &Path,
+    regular_only: bool,
+    layer: Option<ConfigLayer>,
+) -> Result<ProfileDefinition, ConfigError> {
     use std::io::Read as _;
-    let metadata = std::fs::symlink_metadata(path).map_err(|e| format!("cannot be read: {e}"))?;
+    let unreadable = |why: String| ConfigError::of_file(path, layer, ConfigErrorKind::Syntax, why);
+    let metadata =
+        std::fs::symlink_metadata(path).map_err(|e| unreadable(format!("cannot be read: {e}")))?;
     if regular_only && !metadata.is_file() {
-        return Err("a link or a directory in a project is refused, never followed".to_owned());
+        return Err(unreadable(
+            "a link or a directory in a project is refused, never followed".to_owned(),
+        ));
     }
     let mut bytes = Vec::new();
     std::fs::File::open(path)
         .and_then(|f| f.take(MAX_PROFILE_FILE_BYTES + 1).read_to_end(&mut bytes))
-        .map_err(|e| format!("cannot be read: {e}"))?;
+        .map_err(|e| unreadable(format!("cannot be read: {e}")))?;
     if bytes.len() as u64 > MAX_PROFILE_FILE_BYTES {
-        return Err(format!("larger than {MAX_PROFILE_FILE_BYTES} bytes"));
+        return Err(ConfigError::of_file(
+            path,
+            layer,
+            ConfigErrorKind::TooLarge,
+            format!("larger than {MAX_PROFILE_FILE_BYTES} bytes"),
+        ));
     }
-    let text = String::from_utf8(bytes).map_err(|_| "not UTF-8".to_owned())?;
-    parse(&text, path.file_stem().and_then(|s| s.to_str()))
+    let text = String::from_utf8(bytes).map_err(|_| unreadable("not UTF-8".to_owned()))?;
+    parse_faulted(&text, path.file_stem().and_then(|s| s.to_str()))
+        .map_err(|fault| ConfigError::in_file(path, layer, &text, fault))
 }
 
 /// The text a file declaring `definition` is written as, which reads back

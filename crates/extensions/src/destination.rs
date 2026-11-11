@@ -65,6 +65,77 @@ fn refuse(reason: impl Into<String>) -> Refusal {
     Refusal::Destination(reason.into())
 }
 
+/// The keys a destination holds, never a credential's material.
+pub const DESTINATION_KEYS: &[&str] = &["url", "credential", "header"];
+
+/// Read the `plugins.toml` at `path`, of `layer`, whose text is `text`, as
+/// [`read`] does, each refusal placed in the file: its path, line and
+/// column, the key's path and, for an unknown key, the nearest known one,
+/// quoting no value.
+///
+/// # Errors
+///
+/// As [`read`].
+pub fn read_file(
+    path: &std::path::Path,
+    layer: oath_core::config_error::ConfigLayer,
+    text: &str,
+) -> Result<Destinations, Refusal> {
+    use oath_core::config_error::{
+        ConfigError, ConfigErrorKind, ConfigFault, KeyPath, unknown_keys,
+    };
+    let placed = |fault| refuse(ConfigError::in_file(path, Some(layer), text, fault).to_string());
+    let table: toml::Table =
+        toml::from_str(text).map_err(|e| placed(ConfigFault::from_toml(text, &e)))?;
+    if table
+        .get("schema_version")
+        .and_then(toml::Value::as_integer)
+        != Some(SCHEMA_VERSION)
+    {
+        return Err(placed(ConfigFault::new(
+            ConfigErrorKind::Version,
+            KeyPath::of(&["schema_version"]),
+            "plugins.toml's `schema_version` is 1",
+        )));
+    }
+    if let Some(fault) = unknown_keys(&table, &KeyPath::top(), &["schema_version", "exporters"])
+        .into_iter()
+        .next()
+    {
+        return Err(placed(fault));
+    }
+    let mut out = read(text)?;
+    // Each destination refused is placed at its entry, or at its key.
+    for (plugin, refusal) in &mut out.refused {
+        let at = KeyPath::of(&["exporters", plugin.as_str()]);
+        let entry = table
+            .get("exporters")
+            .and_then(|e| e.get(plugin.as_str()))
+            .and_then(toml::Value::as_table);
+        let fault = entry
+            .and_then(|entry| {
+                unknown_keys(entry, &at, DESTINATION_KEYS)
+                    .into_iter()
+                    .next()
+            })
+            .or_else(|| {
+                entry.and_then(|entry| {
+                    entry
+                        .iter()
+                        .find(|(key, value)| {
+                            DESTINATION_KEYS.contains(&key.as_str()) && !value.is_str()
+                        })
+                        .map(|(key, _)| {
+                            ConfigFault::wrong_type(at.clone().key(key), format!("`{key}` is text"))
+                        })
+                })
+            })
+            .unwrap_or_else(|| ConfigFault::invalid(at, refusal.to_string()));
+        *refusal = placed(fault);
+    }
+    Ok(out)
+}
+
 /// Read a `plugins.toml`.
 ///
 /// # Errors
@@ -206,11 +277,16 @@ pub fn load(directories: &ExtensionDirectories) -> Destinations {
         if !path.exists() {
             return Destinations::default();
         }
+        let layer = if Some(dir) == directories.system.as_deref() {
+            oath_core::config_error::ConfigLayer::System
+        } else {
+            oath_core::config_error::ConfigLayer::Person
+        };
         let read_one =
             crate::discovery::read_file(&path, MAX_PLUGINS_TOML_BYTES, false).and_then(|bytes| {
                 let text =
                     std::str::from_utf8(&bytes).map_err(|_| refuse("plugins.toml is not UTF-8"))?;
-                read(text)
+                read_file(&path, layer, text)
             });
         read_one.unwrap_or_else(|refusal| Destinations {
             destinations: Vec::new(),
