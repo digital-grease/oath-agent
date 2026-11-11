@@ -674,6 +674,16 @@ pub enum JournalChange {
     /// `PUT_BACK` from `ROLLING_BACK`, so the next start reads it rather than
     /// judging the folder again.
     FolderOutcome(FolderOutcome),
+    /// Settled, committed with the restore's last event: `COMPLETED` from
+    /// `OPEN`, its folder written, with `workspace.restored`; `ROLLED_BACK`
+    /// from `ROLLING_BACK`, with `workspace.restore.rolled_back`. Its end
+    /// recorded, and nothing changes it after.
+    Settled {
+        /// `COMPLETED` or `ROLLED_BACK`.
+        status: RestoreJournalStatus,
+        /// When it settled.
+        ended_at: Timestamp,
+    },
 }
 
 /// Apply `change` to restore `restore_id`'s journal, within a commit.
@@ -760,11 +770,25 @@ pub(crate) fn change_journal(
             }
             journal.folder_outcome = Some(*outcome);
         }
+        JournalChange::Settled { status, ended_at } => {
+            let from = match status {
+                RestoreJournalStatus::Completed => RestoreJournalStatus::Open,
+                RestoreJournalStatus::RolledBack => RestoreJournalStatus::RollingBack,
+                RestoreJournalStatus::Open | RestoreJournalStatus::RollingBack => {
+                    return refuse("settled as unsettled", &journal);
+                }
+            };
+            if journal.status != from {
+                return refuse("settled", &journal);
+            }
+            journal.status = *status;
+            journal.ended_at = Some(*ended_at);
+        }
     }
     journal.validate()?;
     let changed = tx.execute(
         "UPDATE restore_journals SET staging = ?2, own_point_id = ?3, status = ?4,
-             rollback_reason = ?5, rollback_point_id = ?6, folder_outcome = ?7
+             rollback_reason = ?5, rollback_point_id = ?6, folder_outcome = ?7, ended_at = ?8
          WHERE id = ?1 AND status IN ('OPEN', 'ROLLING_BACK')",
         params![
             restore_id.to_string(),
@@ -778,6 +802,7 @@ pub(crate) fn change_journal(
                 .as_ref()
                 .map(enum_to_sql)
                 .transpose()?,
+            journal.ended_at.map(|at| at.to_rfc3339()),
         ],
     )?;
     if changed != 1 {
@@ -1570,6 +1595,110 @@ fn opt_digest_from_sql(
     raw: Option<String>,
 ) -> StoreResult<Option<ContentDigest>> {
     raw.map(|r| digest_from_sql(table, column, &r)).transpose()
+}
+
+/// The folders `workspace_id`, and every recorded folder that holds it or
+/// that it holds, quoted for an `IN` list ('s whole set).
+fn folder_set(connection: &Connection, workspace_id: WorkspaceId) -> StoreResult<String> {
+    let mut folders = super::instruction::overlapping_folders(connection, workspace_id)?;
+    folders.push(workspace_id);
+    Ok(folders
+        .iter()
+        .map(|folder| format!("'{folder}'"))
+        .collect::<Vec<_>>()
+        .join(", "))
+}
+
+/// The unsettled restore journal of the folder `workspace_id`, or of a
+/// recorded folder that holds it or that it holds, `OPEN` or `ROLLING_BACK`,
+/// if one is: while it stands, the folder and its overlaps are refused to
+/// every turn and prompt and to a further restore.
+///
+/// # Errors
+///
+/// As [`blob`].
+pub fn unsettled_journal_of(
+    connection: &Connection,
+    workspace_id: WorkspaceId,
+) -> StoreResult<Option<RestoreJournal>> {
+    let among = folder_set(connection, workspace_id)?;
+    let id: Option<String> = connection
+        .query_row(
+            &format!(
+                "SELECT id FROM restore_journals WHERE workspace_id IN ({among})
+                   AND status IN ('OPEN', 'ROLLING_BACK') ORDER BY started_at, id LIMIT 1"
+            ),
+            [],
+            |row| row.get(0),
+        )
+        .optional()?;
+    match id {
+        Some(id) => journal(connection, id_from_sql(JOURNALS, "id", &id)?),
+        None => Ok(None),
+    }
+}
+
+/// A root turn running in the folder `workspace_id`, or in a recorded
+/// folder that holds it or that it holds: its span's agent may be writing,
+/// and no restore is made there. The first such turn, with its session.
+///
+/// # Errors
+///
+/// As [`blob`].
+pub fn turn_running_in(
+    connection: &Connection,
+    workspace_id: WorkspaceId,
+) -> StoreResult<Option<(SessionId, TurnId)>> {
+    let among = folder_set(connection, workspace_id)?;
+    let found: Option<(String, String)> = connection
+        .query_row(
+            &format!(
+                "SELECT t.session_id, t.id FROM turns t
+                 JOIN sessions s ON s.id = t.session_id
+                 JOIN agents a ON a.id = s.root_agent_id
+                 WHERE t.status = 'RUNNING' AND (t.agent_id IS NULL OR t.agent_id = t.root_agent_id)
+                   AND a.workspace_id IN ({among})
+                 ORDER BY t.started_at, t.id LIMIT 1"
+            ),
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    found
+        .map(|(session, turn)| {
+            Ok((
+                id_from_sql("turns", "session_id", &session)?,
+                id_from_sql("turns", "id", &turn)?,
+            ))
+        })
+        .transpose()
+}
+
+/// The restore `session_id`'s latest `session.archived` names, where it
+/// names one: the restore whose archive learns nothing, and which a
+/// rollback of it unarchives (step 9). `None` for a session never archived, or
+/// archived by its person.
+///
+/// # Errors
+///
+/// As [`blob`].
+pub fn archived_by(
+    connection: &Connection,
+    session_id: SessionId,
+) -> StoreResult<Option<RestoreId>> {
+    let named: Option<Option<String>> = connection
+        .query_row(
+            "SELECT json_extract(payload, '$.restore_id') FROM events
+             WHERE session_id = ?1 AND type = 'session.archived'
+             ORDER BY global_seq DESC LIMIT 1",
+            [session_id.to_string()],
+            |row| row.get(0),
+        )
+        .optional()?;
+    named
+        .flatten()
+        .map(|id| id_from_sql(JOURNALS, "id", &id))
+        .transpose()
 }
 
 #[cfg(test)]

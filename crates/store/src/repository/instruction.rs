@@ -147,6 +147,29 @@ pub fn unaccepted(
         .collect())
 }
 
+/// The digest of the content an instruction file was last accepted at,
+/// its record's `accepted_artifact_id?`, in its stored form: a file whose
+/// content is that again is followed, whatever wrote it since, since those
+/// are the bytes the person or the host accepted
+/// (a restore among the writers). `None` for an artifact the catalog does not
+/// hold.
+///
+/// # Errors
+///
+/// Returns the store's error if the catalog cannot be read.
+pub fn accepted_digest(
+    connection: &Connection,
+    artifact_id: oath_core::ids::ArtifactId,
+) -> StoreResult<Option<String>> {
+    Ok(connection
+        .query_row(
+            "SELECT digest FROM artifacts WHERE id = ?1",
+            [artifact_id.to_string()],
+            |row| row.get(0),
+        )
+        .optional()?)
+}
+
 /// Where the latest acceptance of a folder's file at `path` was committed,
 /// a person's or the host's: the position from which an agent's write
 /// makes a changed file not accepted. `None` when none was ever recorded. Each

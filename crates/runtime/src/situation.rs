@@ -94,6 +94,42 @@ pub fn transcript_tail(
     Ok(entries)
 }
 
+/// [`transcript_tail`], of what was said at or before the ledger position
+/// `until` alone, where one is given: what an undo kept, which a
+/// consolidation it owes reads, and never the turns it undid.
+///
+/// # Errors
+///
+/// As [`transcript_tail`].
+pub fn transcript_tail_until(
+    events: &dyn EventStore,
+    session_id: SessionId,
+    until: Option<oath_core::event::GlobalSeq>,
+) -> StoreResult<Vec<TranscriptEntry>> {
+    let mut entries = Vec::new();
+    for envelope in events.read(&EventQuery::for_session(session_id))? {
+        if until.is_some_and(|until| envelope.global_seq > until) {
+            break;
+        }
+        let entry = match &envelope.payload {
+            DomainEvent::UserMessageReceived(message) => TranscriptEntry {
+                speaker: "user",
+                text: render_message(message),
+            },
+            DomainEvent::AssistantMessageCompleted(message) => TranscriptEntry {
+                speaker: "assistant",
+                text: assistant_text(message),
+            },
+            _ => continue,
+        };
+        entries.push(entry);
+    }
+    if entries.len() > TRANSCRIPT_TAIL_MESSAGES {
+        entries.drain(..entries.len() - TRANSCRIPT_TAIL_MESSAGES);
+    }
+    Ok(entries)
+}
+
 /// What the transcript says of an assistant message: its text, marked where
 /// the provider cut it off at its output limit, so the model reads it as
 /// the clients show it.

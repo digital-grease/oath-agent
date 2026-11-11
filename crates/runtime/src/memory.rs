@@ -319,6 +319,8 @@ impl MemoryHost {
         session_id: SessionId,
         cancellation: &crate::Cancellation,
     ) -> RuntimeResult<usize> {
+        // Nothing an undone turn's evidence made is curated.
+        self.reject_undone(session_id)?;
         let Some(curator) = self.curator.clone() else {
             return Ok(0);
         };
@@ -450,9 +452,12 @@ impl MemoryHost {
         {
             return Ok(0);
         }
+        // What it reads ends at an undo's cut, as its range does: the undone
+        // turns are never learned.
+        let until = memory_repo::undo_bound(&reader, session_id)?.map(|(cut, _)| cut);
         drop(reader);
         let events = oath_store::SqliteEventStore::from_writer(&self.writer);
-        let tail = crate::situation::transcript_tail(&events, session_id, None)?;
+        let tail = crate::situation::transcript_tail_until(&events, session_id, until)?;
         if tail.is_empty() {
             return Ok(0);
         }
@@ -506,6 +511,64 @@ impl MemoryHost {
             }
         }
         Ok(proposed)
+    }
+
+    /// Reject, by the host, every proposal of `session_id` still `PROPOSED`
+    /// or `SHADOW` whose evidence lies after the cut of an undo that took the
+    /// session's conversation back (`memory_repo::undo_bound`), its reason naming
+    /// the restore, recorded as any rejection is: so neither curation nor
+    /// consolidation ever learns an undone turn. A proposal curated or
+    /// consolidated before the undo stands, among what no undo undoes. Returns how
+    /// many it rejected; none without such an undo.
+    ///
+    /// # Errors
+    ///
+    /// Returns the store's error.
+    pub fn reject_undone(&self, session_id: SessionId) -> RuntimeResult<usize> {
+        let reader = self.db.reader()?;
+        let Some((cut, restore)) = memory_repo::undo_bound(&reader, session_id)? else {
+            return Ok(0);
+        };
+        let mut pending = memory_repo::proposals_for_session(
+            &reader,
+            session_id,
+            Some(ProposalStatus::Proposed),
+        )?;
+        pending.extend(memory_repo::proposals_for_session(
+            &reader,
+            session_id,
+            Some(ProposalStatus::Shadow),
+        )?);
+        let mut undone = Vec::new();
+        for proposal in pending {
+            if memory_repo::sourced_after(&reader, proposal.id, cut)? {
+                undone.push(proposal);
+            }
+        }
+        drop(reader);
+        if undone.is_empty() {
+            return Ok(0);
+        }
+        let origin = self.session_origin(session_id)?;
+        for proposal in &undone {
+            self.apply(
+                &origin,
+                proposal,
+                &Decision {
+                    action: CurationAction::Reject,
+                    status: ProposalStatus::Rejected,
+                    reason: format!(
+                        "its evidence lies in a turn restore {restore} undid, which is never \
+                         learned"
+                    ),
+                    target: None,
+                    promotion: None,
+                },
+                None,
+                None,
+            )?;
+        }
+        Ok(undone.len())
     }
 
     /// What the curator is shown about a proposal: the words of the events it
@@ -1810,6 +1873,9 @@ impl MemoryHost {
     /// Returns [`RuntimeError::SessionNotFound`] for an unknown session, and
     /// the store's error otherwise.
     pub fn consolidate(&self, session_id: SessionId) -> RuntimeResult<Option<Consolidation>> {
+        // Nothing an undone turn's evidence made is consolidated, and its
+        // range ends at the undo's cut.
+        self.reject_undone(session_id)?;
         let origin = self.session_origin(session_id)?;
         let reader = self.db.reader()?;
         let Some((first, last)) = memory_repo::work_range(&reader, session_id)? else {

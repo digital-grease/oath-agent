@@ -1026,8 +1026,8 @@ pub struct SessionArchived {
     /// The restore whose archive this is, which ends what the session held
     /// and learns nothing, its owed consolidation ending at that restore's
     /// checkpoint cut. Additive and absent when absent, so an archive recorded
-    /// before reads back byte for byte; written by nothing until the
-    /// milestone's.
+    /// before reads back byte for byte; written by a restore's archive since
+    /// the milestone's.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub restore_id: Option<crate::ids::RestoreId>,
 }
@@ -3366,7 +3366,8 @@ pub struct RestorePointClosed {
 /// [`Self::POINTS_NAMED`] of the restore points it undoes, `points` counting
 /// them all, since the journal holds every one. Exposed to clients with a body
 /// naming identities and counts, never the plan's digest or its artifact.
-/// Payload only until the milestone's.
+/// Emitted since the milestone's, by a person's restore (`oath_runtime`'s
+/// `InProcessSessionRuntime::restore`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct RestoreStarted {
@@ -3446,7 +3447,8 @@ impl RestoreStarted {
 /// [`Self::INSTRUCTION_FILES_NAMED`] instruction files it wrote, each path
 /// kept as a protected path's listing keeps one, `instruction_files_written`
 /// counting them all. Exposed to clients, the one restore event whose body
-/// names an artifact, its difference. Payload only until the milestone's.
+/// names an artifact, its difference. Emitted since the milestone's, by a
+/// redo's completion; an undo's, which commits its fork, from the ninth.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct WorkspaceRestored {
@@ -3519,8 +3521,7 @@ impl WorkspaceRestored {
 /// recovery that settled it, or the restore's own start. Names the path
 /// that changed, kept as a protected path's listing keeps one, or none, and
 /// the host's words for why: the disk's reason, the archive's failure, a
-/// filesystem that refused the exchange. Exposed to clients. Payload only until
-/// the milestone's.
+/// filesystem that refused the exchange. Exposed to clients.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct RestoreRolledBack {

@@ -1728,3 +1728,149 @@ fn a_rolling_back_restore_is_in_flight_to_every_reader_of_its_state() {
         .unwrap();
     assert_eq!(refusal(fork.session_id), None, "settled, the fork may go");
 }
+
+// A journal settles once, committed with the restore's last event: `COMPLETED`
+// from `OPEN` alone, `ROLLED_BACK` from `ROLLING_BACK` alone, its end recorded,
+// and nothing changes it after; a folder's unsettled journal is found while it
+// is unsettled and not once it settles.
+#[test]
+fn a_journal_settles_once_from_the_state_its_end_leaves_from() {
+    let h = Harness::new();
+    let b = h.bootstrap();
+    let folder = folder(&h);
+    let scan = a_scan(&h, &folder, 1);
+    record_scan(&h, &b, &scan).unwrap();
+    let turn = turn(&h, &b);
+    let checkpoint = checkpoint(&h, &b);
+    let point = a_point(&h, b.session_id, &folder, turn, &scan);
+    take(&h, &point).unwrap();
+    let settle = |journal: &RestoreJournal, status: RestoreJournalStatus| {
+        restore::change_journal_alone(
+            &h.writer,
+            journal.id,
+            &restore::JournalChange::Settled {
+                status,
+                ended_at: h.now(),
+            },
+        )
+    };
+    let refused = |result: Result<RestoreJournal, StoreError>| {
+        matches!(result, Err(StoreError::InvalidTransition { .. }))
+    };
+    let first = a_journal(
+        &h,
+        (b.session_id, b.principal_id),
+        &folder,
+        turn,
+        checkpoint,
+        vec![point.id],
+    );
+    open(&h, &first, &["a"]).unwrap();
+    let unsettled = || restore::unsettled_journal_of(&h.db.reader().unwrap(), folder.id).unwrap();
+    assert_eq!(unsettled().map(|j| j.id), Some(first.id));
+    assert!(
+        refused(settle(&first, RestoreJournalStatus::RolledBack)),
+        "not from OPEN"
+    );
+    assert!(refused(settle(&first, RestoreJournalStatus::Open)));
+    assert!(refused(settle(&first, RestoreJournalStatus::RollingBack)));
+    let completed = settle(&first, RestoreJournalStatus::Completed).unwrap();
+    assert_eq!(completed.status, RestoreJournalStatus::Completed);
+    assert!(completed.ended_at.is_some(), "its end recorded");
+    assert!(
+        refused(settle(&first, RestoreJournalStatus::Completed)),
+        "once"
+    );
+    assert!(refused(restore::change_journal_alone(
+        &h.writer,
+        first.id,
+        &restore::JournalChange::RollingBack {
+            reason: "after".into()
+        },
+    )));
+    assert_eq!(unsettled(), None, "settled");
+    let second = a_journal(
+        &h,
+        (b.session_id, b.principal_id),
+        &folder,
+        turn,
+        checkpoint,
+        vec![point.id],
+    );
+    open(&h, &second, &["a"]).unwrap();
+    restore::change_journal_alone(
+        &h.writer,
+        second.id,
+        &restore::JournalChange::RollingBack {
+            reason: "a changed since the plan".into(),
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        unsettled().map(|j| j.id),
+        Some(second.id),
+        "ROLLING_BACK is unsettled"
+    );
+    assert!(
+        refused(settle(&second, RestoreJournalStatus::Completed)),
+        "never once rolling back"
+    );
+    let rolled = settle(&second, RestoreJournalStatus::RolledBack).unwrap();
+    assert_eq!(rolled.status, RestoreJournalStatus::RolledBack);
+    assert_eq!(
+        rolled.rollback_reason.as_deref(),
+        Some("a changed since the plan")
+    );
+    assert_eq!(unsettled(), None);
+}
+
+// Step 9: the restore a session's latest archive names is read from its
+// `session.archived`: none for a session never archived or archived by its
+// person, the restore for one an undo archived.
+#[test]
+fn the_restore_a_sessions_latest_archive_names_is_read_from_its_archive() {
+    let h = Harness::new();
+    let b = h.bootstrap();
+    assert_eq!(
+        restore::archived_by(&h.db.reader().unwrap(), b.session_id).unwrap(),
+        None
+    );
+    let archive = |restore_id: Option<oath_core::ids::RestoreId>| {
+        h.writer
+            .commit(
+                NewEvent::builder(
+                    StreamRef::session(b.session_id),
+                    h.now(),
+                    DomainEvent::SessionArchived(oath_core::event::SessionArchived {
+                        session_id: b.session_id,
+                        archived_from: oath_core::session::SessionStatus::Active,
+                        archived_by: b.principal_id,
+                        restore_id,
+                    }),
+                )
+                .id(h.world.next_id())
+                .session(b.session_id)
+                .build(),
+                Vec::new(),
+            )
+            .unwrap();
+    };
+    archive(None);
+    assert_eq!(
+        restore::archived_by(&h.db.reader().unwrap(), b.session_id).unwrap(),
+        None,
+        "the person's archive names none"
+    );
+    let undo: oath_core::ids::RestoreId = h.world.next_id();
+    archive(Some(undo));
+    assert_eq!(
+        restore::archived_by(&h.db.reader().unwrap(), b.session_id).unwrap(),
+        Some(undo)
+    );
+    archive(None);
+    assert_eq!(
+        restore::archived_by(&h.db.reader().unwrap(), b.session_id).unwrap(),
+        None,
+        "the latest archive is read"
+    );
+}

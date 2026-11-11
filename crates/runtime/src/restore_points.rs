@@ -64,7 +64,7 @@ use oath_execution::isolation::restore::{
     FolderLocks, RestoreScan, ScanBounds, ScanRequest, UndoPaths, reached,
 };
 use oath_execution::isolation::{WorkspaceError, WorkspaceService};
-use oath_store::repository::restore as rows;
+use oath_store::repository::restore::{self as rows, JournalChange};
 use oath_store::repository::restore_writers::{self, SpanChange};
 use oath_store::restore::{RestoreStore, ScanState, state};
 use oath_store::{Database, DeferredCause, EventStore as _, EventWriter, StateMutation};
@@ -257,9 +257,9 @@ pub(crate) enum SpanOf {
         /// The root agent.
         agent_id: AgentId,
     },
-    /// A restore's own span, taken by the milestone's: the seam is built here,
-    /// and nothing takes one yet.
-    #[allow(dead_code)]
+    /// A restore's own span, and the one around its rollback: taken and closed
+    /// under the locks the restore holds ([`RestorePoints::take_under`],
+    /// [`RestorePoints::close_under`]).
     Restore {
         /// The restore.
         restore_id: RestoreId,
@@ -331,8 +331,9 @@ pub(crate) struct Taking {
     pub(crate) workspace_id: WorkspaceId,
     pub(crate) of: SpanOf,
     /// The span's `turn.started` or `turn.resumed`, which the taking is
-    /// caused by.
-    pub(crate) caused_by: EventId,
+    /// caused by; for a restore's own span, its `workspace.restore.started`
+    /// or a host's `recovery.started`.
+    pub(crate) caused_by: Option<EventId>,
     pub(crate) at: Timestamp,
     /// Whether the span resumes a turn: its scan's time is then the
     /// resumed span's bound.
@@ -495,7 +496,7 @@ impl RestorePoints {
         principal_id: PrincipalId,
         workspace_id: WorkspaceId,
         of: SpanOf,
-        caused_by: EventId,
+        caused_by: Option<EventId>,
         resumed: bool,
     ) -> Taking {
         Taking {
@@ -615,14 +616,17 @@ impl RestorePoints {
             Err(error) => {
                 tracing::warn!(%error, folder = %taking.workspace_id,
                     "a restore point's folder could not be locked; it is recorded with nothing");
-                return (self.record_none(taking, &Why::of_workspace(&error)), None);
+                return (
+                    self.record_none(taking, &Why::of_workspace(&error), None),
+                    None,
+                );
             }
         };
         let after = match self.head() {
             Ok(after) => after,
             Err(error) => {
                 return (
-                    self.record_none(taking, &Why::of_store(&error)),
+                    self.record_none(taking, &Why::of_store(&error), None),
                     Some(locks),
                 );
             }
@@ -636,10 +640,13 @@ impl RestorePoints {
                 // The scan let its locks go: taken again for the record,
                 // on this thread, which holds none now.
                 let locks = self.workspaces.lock_folder(taking.workspace_id).ok();
-                return (self.record_none(taking, &Why::of_workspace(&error)), locks);
+                return (
+                    self.record_none(taking, &Why::of_workspace(&error), None),
+                    locks,
+                );
             }
         };
-        match self.commit_taken(taking, &scan) {
+        match self.commit_taken(taking, &scan, None) {
             Ok(recorded) => {
                 if let Err(error) = self.workspaces.remember_scan(&scan, &recorded) {
                     tracing::debug!(%error, "the folder's cache was not written; the next scan reads every file once");
@@ -660,7 +667,10 @@ impl RestorePoints {
                 tracing::warn!(%error, folder = %taking.workspace_id,
                     "a restore point's scan could not be recorded; it is recorded with nothing");
                 let locks = scan.release();
-                (self.record_none(taking, &Why::of_store(&error)), locks)
+                (
+                    self.record_none(taking, &Why::of_store(&error), None),
+                    locks,
+                )
             }
         }
     }
@@ -773,7 +783,7 @@ impl RestorePoints {
             .iter()
             .filter(|directory| directory.why == NotKept::Ignored)
             .count();
-        taking
+        let builder = taking
             .of
             .event(
                 taking.session_id,
@@ -793,9 +803,11 @@ impl RestorePoints {
                     left_out: u32::try_from(ignored).unwrap_or(u32::MAX),
                 }),
             )
-            .id(taking.event_id)
-            .caused_by(taking.caused_by)
-            .build()
+            .id(taking.event_id);
+        match taking.caused_by {
+            Some(cause) => builder.caused_by(cause).build(),
+            None => builder.build(),
+        }
     }
 
     /// Commit a taking's scan and its point, every content it reused
@@ -804,11 +816,18 @@ impl RestorePoints {
         &self,
         taking: &Taking,
         scan: &RestoreScan,
+        journal: Option<&StateMutation>,
     ) -> oath_store::StoreResult<WorkspaceScan> {
         let (row, mut mutations) = self.scan_record(scan, taking.scan_id, taking.at)?;
         let point = Self::point(taking, scan.coverage, scan.left_out.clone());
         let event = Self::taken_event(taking, &row, &point);
         mutations.push(StateMutation::InsertRestorePoint(Box::new(point)));
+        // A restore's own point, or the one around its rollback, is named
+        // by its journal in the point's own commit, so no kill leaves a
+        // restore's point its journal does not name.
+        if let Some(change) = journal {
+            mutations.push(change.clone());
+        }
         self.store.commit_naming(
             &self.writer,
             &scan.reused,
@@ -821,19 +840,27 @@ impl RestorePoints {
     /// Record `taking`'s point with coverage `NONE` and why, the span
     /// running. `None` where even that could not be recorded: the store is
     /// failing, and the span runs with no point.
-    fn record_none(&self, taking: &Taking, why: &Why) -> Option<Opened> {
+    fn record_none(
+        &self,
+        taking: &Taking,
+        why: &Why,
+        journal: Option<&StateMutation>,
+    ) -> Option<Opened> {
         let recorded = self
             .none_record(taking.workspace_id, taking.scan_id, why, taking.at)
             .and_then(|row| {
                 let point = Self::point(taking, RestoreCoverage::None, Vec::new());
                 let event = Self::taken_event(taking, &row, &point);
-                self.writer.commit(
-                    event,
-                    vec![
-                        StateMutation::InsertWorkspaceScan(Box::new(row)),
-                        StateMutation::InsertRestorePoint(Box::new(point)),
-                    ],
-                )
+                let mut mutations = vec![
+                    StateMutation::InsertWorkspaceScan(Box::new(row)),
+                    StateMutation::InsertRestorePoint(Box::new(point)),
+                ];
+                // Named by its journal in its own commit, as a scan's point
+                // is.
+                if let Some(change) = journal {
+                    mutations.push(change.clone());
+                }
+                self.writer.commit(event, mutations)
             });
         match recorded {
             Ok(_) => {
@@ -858,15 +885,124 @@ impl RestorePoints {
         }
     }
 
+    /// Take a restore's own restore point, or the one around its rollback,
+    /// under `locks` the restore holds from its first step to its last and goes
+    /// on holding: its scan asks for no lock (`scan_folder_under`), so none is
+    /// ever asked for twice on a thread that holds it. `change` is the
+    /// journal's naming of the point, [`JournalChange::OwnPoint`] or
+    /// [`JournalChange::RollbackPoint`], committed in the point's own commit,
+    /// its scan's or, for a scan that cannot be stored, its record with
+    /// nothing: so a host killed at any moment leaves either no such point or
+    /// one its journal names. `None` only where not even that could be
+    /// recorded, and the journal names none.
+    pub(crate) fn take_under(
+        &self,
+        taking: &Taking,
+        locks: &FolderLocks,
+        change: fn(RestorePointId) -> JournalChange,
+    ) -> Option<Opened> {
+        let SpanOf::Restore { restore_id } = taking.of else {
+            return None;
+        };
+        let journal = StateMutation::ChangeRestoreJournal {
+            restore_id,
+            change: change(taking.point_id),
+        };
+        let after = match self.head() {
+            Ok(after) => after,
+            Err(error) => return self.record_none(taking, &Why::of_store(&error), Some(&journal)),
+        };
+        let request = self.request(taking.workspace_id, false);
+        let mut scan = match self.workspaces.scan_folder_under(locks, &request) {
+            Ok(scan) => scan,
+            Err(error) => {
+                tracing::warn!(%error, folder = %taking.workspace_id,
+                    "a restore's own restore point could not be scanned; it is recorded with nothing");
+                return self.record_none(taking, &Why::of_workspace(&error), Some(&journal));
+            }
+        };
+        match self.commit_taken(taking, &scan, Some(&journal)) {
+            Ok(recorded) => {
+                if let Err(error) = self.workspaces.remember_scan(&scan, &recorded) {
+                    tracing::debug!(%error, "the folder's cache was not written; the next scan reads every file once");
+                }
+                Some(Opened {
+                    point_id: taking.point_id,
+                    session_id: taking.session_id,
+                    principal_id: taking.principal_id,
+                    workspace_id: taking.workspace_id,
+                    of: taking.of,
+                    cut: scan.cut(),
+                    state: Some(Arc::new(std::mem::take(&mut scan.state))),
+                    after,
+                })
+            }
+            Err(error) => {
+                tracing::warn!(%error, folder = %taking.workspace_id,
+                    "a restore's own restore point could not be recorded; it is recorded with nothing");
+                self.record_none(taking, &Why::of_store(&error), Some(&journal))
+            }
+        }
+    }
+
+    /// Close a restore's own restore point, or the one around its rollback,
+    /// by a scan under `locks` the restore goes on holding, as
+    /// [`Self::take_under`] takes it: `restored` the entry the restore, or
+    /// its rollback, left at each path it wrote, booked to it. Whether it was
+    /// closed; one that could not be is left open, for its journal's settling
+    /// at a later start.
+    pub(crate) fn close_under(
+        &self,
+        opened: &Opened,
+        closing: &Closing,
+        restored: &BTreeMap<String, Option<EntryState>>,
+        locks: &FolderLocks,
+    ) -> bool {
+        let request = self.request(opened.workspace_id, false);
+        let scanned = self.workspaces.scan_folder_under(locks, &request);
+        let until = self.head().ok();
+        let scan = match scanned {
+            Ok(scan) => scan,
+            Err(error) => {
+                tracing::warn!(%error, point = %opened.point_id,
+                    "a restore's own restore point's closing scan failed; it is closed with nothing");
+                return self.close_none(opened, closing, &Why::of_workspace(&error), until);
+            }
+        };
+        match self.commit_closed(opened, closing, restored, &scan, until) {
+            Ok(recorded) => {
+                if let Err(error) = self.workspaces.remember_scan(&scan, &recorded) {
+                    tracing::debug!(%error, "the folder's cache was not written; the next scan reads every file once");
+                }
+                true
+            }
+            Err(error) => {
+                tracing::warn!(%error, point = %opened.point_id,
+                    "a restore's own restore point's close could not be recorded; it is closed with nothing");
+                self.close_none(opened, closing, &Why::of_store(&error), until)
+            }
+        }
+    }
+
+    /// What closing the stored open restore point `point_id` needs, read
+    /// from the store: a restore's own, at a host's start.
+    pub(crate) fn opened(&self, point_id: RestorePointId) -> RuntimeResult<Option<Opened>> {
+        let point = rows::point(&self.db.reader()?, point_id)?;
+        match point {
+            Some(point) if point.status == RestorePointStatus::Open => self.opened_of(&point),
+            _ => Ok(None),
+        }
+    }
+
     /// Close `opened` by a scan of its folder: the span's changes, the
     /// difference between the scan that took it and this one, each with who
     /// could have made it, its change list stored and what undoing it needs,
     /// and the other sessions whose turns ran in the folder during it,
     /// committed in one last commit with the scan and
     /// `workspace.restore_point.closed`. `restored` is, for a restore's own
-    /// span, the entry the restore wrote at each path it wrote ('s). Returns
-    /// the locks given back for a caller that held them, and whether the point
-    /// was closed.
+    /// span, the entry the restore wrote at each path it wrote. Returns the
+    /// locks given back for a caller that held them, and whether the point was
+    /// closed.
     pub(crate) fn close_point(
         &self,
         opened: &Opened,
@@ -1101,10 +1237,11 @@ impl RestorePoints {
     /// the `turn.started` or `turn.resumed` that began it to now, so changes
     /// the person made while no host ran are counted with it (the person may
     /// name any to be left). A restore's own span is passed by: only the
-    /// settling of its restore's journal closes it ('s). Never stops the start:
-    /// a point whose folder cannot be reached, moved, unmounted or unreadable,
-    /// or whose state cannot be read, is left open and logged, for the next
-    /// start that reaches it and for `oath doctor`. Returns how many it closed.
+    /// settling of its restore's journal closes it (`crate::restores`). Never
+    /// stops the start: a point whose folder cannot be reached, moved,
+    /// unmounted or unreadable, or whose state cannot be read, is left open and
+    /// logged, for the next start that reaches it and for `oath doctor`.
+    /// Returns how many it closed.
     pub(crate) fn close_left_open(&self, cause: &DeferredCause) -> usize {
         let open = match self
             .db

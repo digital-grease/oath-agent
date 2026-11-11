@@ -227,6 +227,85 @@ impl InProcessSessionRuntime {
         })
     }
 
+    /// Archive `session` for a restore of its folder, learning nothing
+    /// (step 5): `session.archived` naming the restore, and then what the
+    /// session holds ended as an archive ends it, its remote tasks asked to
+    /// cancel, its servers, unrun children, scope questions and questions to
+    /// its person ended, its kernel saved and closed, its processes and leases
+    /// ended, and its grants swept, every change caused by the restore's
+    /// `workspace.restore.started`. No consolidation, no extraction, no
+    /// curation, and its root's working memory kept whole: an undo calls no
+    /// model and learns nothing of the turns it undoes; the consolidation the
+    /// session owes is paid later by idle consolidation, over the turns the
+    /// undo keeps. The caller checked that no turn of it runs or waits.
+    ///
+    /// # Errors
+    ///
+    /// The store's error refusing the archive's commit, or a question's
+    /// withdrawal or the grant sweep failing: the restore then rolls back.
+    pub(crate) async fn archive_for_restore(
+        &self,
+        by: PrincipalId,
+        session: &Session,
+        restore_id: oath_core::ids::RestoreId,
+        caused_by: EventId,
+        cancellation: &Cancellation,
+    ) -> RuntimeResult<()> {
+        let session_id = session.id;
+        if !session.status.may_be_archived() {
+            return Err(RuntimeError::Refused(format!(
+                "the session is {}; only a session that has started is archived",
+                status_word(session.status)
+            )));
+        }
+        // The archive about to commit: an `error` here stands for the store
+        // refusing it.
+        oath_core::failpoint!(
+            "restore.archiving",
+            |injected: oath_core::failpoint::Injected| RuntimeError::Store(
+                oath_store::StoreError::Io {
+                    path: "the session's archive".to_owned(),
+                    source: injected.io_error("restore.archiving"),
+                }
+            )
+        );
+        let archived_from = session.status;
+        let archived = self.writer.commit(
+            NewEvent::builder(
+                StreamRef::session(session_id),
+                self.clock.now(),
+                DomainEvent::SessionArchived(SessionArchived {
+                    session_id,
+                    archived_from,
+                    archived_by: by,
+                    restore_id: Some(restore_id),
+                }),
+            )
+            .principal(by)
+            .session(session_id)
+            .caused_by(caused_by)
+            .build(),
+            vec![StateMutation::ArchiveSession {
+                session_id,
+                archived_from,
+            }],
+        )?;
+        // Archived, what it held being ended, its own restore point not
+        // taken: a host killed here finds the endings swept as a killed
+        // archive's are.
+        oath_core::failpoint!("restore.archived");
+        self.end_held(by, session, false, Some(caused_by), cancellation)
+            .await?;
+        crate::grant_sweep::sweep_session(
+            &self.db,
+            &self.writer,
+            self.clock.as_ref(),
+            session_id,
+            Some(archived.id),
+        )?;
+        Ok(())
+    }
+
     /// Unarchive a session as `by`, restoring the status it was archived
     /// from, with `session.unarchived`. Nothing the archive ended is restarted:
     /// a session resumed after it starts its kernel from its save and its

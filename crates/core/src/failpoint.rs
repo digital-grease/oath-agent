@@ -294,6 +294,22 @@ pub const POINTS: &[(&str, &str)] = &[
         "restore.rollback_written",
         "a rollback's path put back, its undone.<n> not yet unlinked, a removal done or a directory's mode given back",
     ),
+    (
+        "restore.journal_opened",
+        "a restore's journal committed with its workspace.restore.started, its session not archived, nothing written: an abort, or a full disk",
+    ),
+    (
+        "restore.archiving",
+        "an undo's archive about to commit its session.archived, nothing it holds ended: an error standing for the store refusing it",
+    ),
+    (
+        "restore.archived",
+        "a restore's session.archived committed, what it held being ended, its own restore point not taken",
+    ),
+    (
+        "restore.folder_settled",
+        "recovery's folder half of a restore done and its outcome recorded on the journal, its completion or rollback not committed",
+    ),
 ];
 
 /// Every action a point can take, lists them: the four `OATH_FAILPOINT` sets, and `call`,

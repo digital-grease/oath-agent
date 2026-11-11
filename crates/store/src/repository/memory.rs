@@ -1671,12 +1671,18 @@ pub fn work_range(
     connection: &Connection,
     session: SessionId,
 ) -> StoreResult<Option<(EventId, EventId)>> {
+    // A session an undo took back is learned only up to the undo's cut:
+    // the undone turns never are.
+    let until = undo_bound(connection, session)?.map_or(i64::MAX, |(cut, _)| {
+        i64::try_from(cut.get()).unwrap_or(i64::MAX)
+    });
     let bound = |order: &str| -> StoreResult<Option<EventId>> {
         connection
             .query_row(
                 &format!(
                     "SELECT id FROM events
-                     WHERE session_id = ?1 AND type NOT LIKE 'memory.%' AND type <> 'session.closed'
+                     WHERE session_id = ?1 AND global_seq <= ?2
+                       AND type NOT LIKE 'memory.%' AND type <> 'session.closed'
                        AND NOT (turn_id IS NULL AND (type LIKE 'context.%' OR type LIKE 'inference.%'))
                        AND NOT (causation_id IS NOT NULL AND causation_id IN
                                 (SELECT id FROM events WHERE session_id = ?1 AND type = 'session.closed'))
@@ -1684,7 +1690,7 @@ pub fn work_range(
                        AND NOT (turn_id IS NULL AND causation_id IS NULL AND type LIKE 'capability.grant.%')
                      ORDER BY global_seq {order} LIMIT 1"
                 ),
-                [session.to_string()],
+                params![session.to_string(), until],
                 |row| row.get::<_, String>(0),
             )
             .optional()?
@@ -1692,6 +1698,71 @@ pub fn work_range(
             .transpose()
     };
     Ok(bound("ASC")?.zip(bound("DESC")?))
+}
+
+/// Where what a session's consolidation learns ends, when an undo took
+/// its conversation back: the earliest checkpoint cut among the `COMPLETED`
+/// undos that reversed any of the session's spans and were not themselves
+/// redone, with that undo. `None` where no such undo is. A restore still
+/// unsettled sets no bound: idle consolidation passes such a session by
+/// ([`archived_owing_consolidation`]).
+///
+/// # Errors
+///
+/// As [`get`].
+pub fn undo_bound(
+    connection: &Connection,
+    session: SessionId,
+) -> StoreResult<Option<(oath_core::event::GlobalSeq, oath_core::ids::RestoreId)>> {
+    let found: Option<(i64, String)> = connection
+        .query_row(
+            "SELECT c.at_global_seq, j.id FROM restore_journals j
+             JOIN runtime_checkpoints c ON c.id = j.checkpoint_id
+             WHERE j.status = 'COMPLETED' AND j.target <> 'RESTORE'
+               AND EXISTS (SELECT 1 FROM restore_journal_points jp
+                           JOIN restore_points p ON p.id = jp.restore_point_id
+                           WHERE jp.journal_id = j.id AND p.session_id = ?1)
+               AND NOT EXISTS (SELECT 1 FROM restore_journals r
+                               WHERE r.target_restore_id = j.id AND r.status = 'COMPLETED')
+             ORDER BY c.at_global_seq, j.id LIMIT 1",
+            [session.to_string()],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    found
+        .map(|(cut, restore)| {
+            Ok((
+                oath_core::event::GlobalSeq::new(u64::try_from(cut).unwrap_or(0)),
+                id_from_sql("restore_journals", "id", &restore)?,
+            ))
+        })
+        .transpose()
+}
+
+/// Whether any event `proposal` cites lies after the ledger position
+/// `cut`: a proposal an undone turn's evidence made, which an undo's
+/// consolidation rejects.
+///
+/// # Errors
+///
+/// As [`get`].
+pub fn sourced_after(
+    connection: &Connection,
+    proposal: MemoryProposalId,
+    cut: oath_core::event::GlobalSeq,
+) -> StoreResult<bool> {
+    Ok(connection
+        .query_row(
+            "SELECT 1 FROM memory_proposal_sources s JOIN events e ON e.id = s.event_id
+             WHERE s.proposal_id = ?1 AND e.global_seq > ?2 LIMIT 1",
+            params![
+                proposal.to_string(),
+                i64::try_from(cut.get()).unwrap_or(i64::MAX)
+            ],
+            |_| Ok(()),
+        )
+        .optional()?
+        .is_some())
 }
 
 /// The types and stream identities of the events `cause` caused.
@@ -1891,6 +1962,14 @@ pub fn archived_owing_consolidation(connection: &Connection) -> StoreResult<Vec<
                WHERE c.session_id = s.id AND c.type = 'memory.consolidation.completed'
                  AND c.global_seq > (SELECT MAX(a.global_seq) FROM events a
                                      WHERE a.session_id = s.id AND a.type = 'session.archived'))
+           -- An undo's archive still unsettled sets no bound yet, and a fork
+           -- a redo archived owes nothing.
+           AND NOT EXISTS (
+               SELECT 1 FROM restore_journals j
+               WHERE j.id = (SELECT json_extract(a.payload, '$.restore_id') FROM events a
+                             WHERE a.session_id = s.id AND a.type = 'session.archived'
+                             ORDER BY a.global_seq DESC LIMIT 1)
+                 AND (j.status IN ('OPEN', 'ROLLING_BACK') OR j.target = 'RESTORE'))
          ORDER BY s.id",
     )?;
     let mut rows = statement.query([])?;

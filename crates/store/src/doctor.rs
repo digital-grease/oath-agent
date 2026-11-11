@@ -178,6 +178,12 @@ pub enum FindingKind {
     /// every environment made from it after. The host makes it again, whole, the
     /// next time it is used; doctor changes nothing.
     EnvironmentLinkedToCache,
+    /// A restore journal a stopped host left unsettled, `OPEN` or
+    /// `ROLLING_BACK`: a restore of a person's folder that a host's start
+    /// completes or rolls back, or that waits for the person, its folder
+    /// unreachable or a temporary in it someone's. Its folder refuses turns and
+    /// prompts meanwhile.
+    RestoreOpen,
 }
 
 impl FindingKind {
@@ -226,6 +232,7 @@ impl FindingKind {
             Self::FilesystemUnsafe => "filesystem_unsafe",
             Self::GrantPublicSuffix => "grant_public_suffix",
             Self::EnvironmentLinkedToCache => "environment_linked_to_cache",
+            Self::RestoreOpen => "restore_open",
         }
     }
 

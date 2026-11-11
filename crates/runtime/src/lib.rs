@@ -313,7 +313,24 @@
 //! cut, and from the folder now, changing nothing; the target widened where a turn's checkpoint could not be written,
 //! and refused while a session whose span it would reverse is not archived; the checkpoint and the session the
 //! conversation forks from; what cannot be undone, what the archive ends and who else works in the folder; and the
-//! digest a restore of it is made at, which makes.
+//! digest a restore of it is made at.
+//!
+//! The restore itself ([`InProcessSessionRuntime::restore`], [`RestoreMade`]), the person's act at the digest of the
+//! plan they were shown: refused while a turn of the session runs or waits, a turn of any session runs in the folder,
+//! or another restore of it is unsettled; the folder's locks held from its first step to its last, by reference, so
+//! no scan of it asks for them again; the plan verified under them; the journal with `workspace.restore.started`; the
+//! staging directories probed; the session archived learning nothing, no model called and its working memory whole;
+//! its own restore point named by the journal in the point's own commit ([`restores`]); the plan verified once more
+//! from a look; the engine's writes; and its end, or on any stop a rollback recorded first,
+//! `workspace.restore.rolled_back` and the session unarchived. A host's start settles a restore a dead host left in
+//! two halves, the folder at step 4's end with the store and the execution layer alone, its outcome recorded on the
+//! journal, and the end in [`recovery`]'s `finish` before step 8; one whose folder it cannot reach is left, logged,
+//! and the host starts. While a restore is unsettled its folder, and every recorded folder overlapping it, refuses
+//! every turn and prompt. The consolidation an undo's original owes reads only what the undo kept, its proposals from
+//! undone turns rejected naming the restore ([`memory`]), and an instruction file whose content is the one last
+//! accepted is followed whatever wrote it since ([`instructions`]). **The fork is 's**: until it is built, an undo's
+//! completion waits, fail-closed, its folder put back and its outcome recorded, its journal unsettled and its session
+//! archived; a rollback and a redo's end are whole.
 //!
 //! # What is deliberately absent
 //!
@@ -382,6 +399,7 @@ pub mod remote_agents;
 pub mod remote_tasks;
 pub mod resources;
 pub mod restore_points;
+pub mod restores;
 pub mod roots;
 pub mod sdk;
 pub mod session;
@@ -471,8 +489,8 @@ pub use oath_execution::sandbox::landlock::{
 };
 pub use session::{
     AgentCancellation, AnsweredQuestion, Archived, ChangesetPublication, DeclinedSignIn, Deleted,
-    Forked, InProcessSessionRuntime, InitialTask, PendingSignIn, RestoreAsk, SessionHandle,
-    SessionRecords, SessionRuntime, checkpoint_task_state,
+    Forked, InProcessSessionRuntime, InitialTask, PendingSignIn, RestoreAsk, RestoreMade,
+    SessionHandle, SessionRecords, SessionRuntime, checkpoint_task_state,
 };
 pub use tools::{ToolCatalog, ToolOutcome};
 pub use turn::{Cancellation, TurnOutcome};

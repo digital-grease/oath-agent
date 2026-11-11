@@ -1,6 +1,8 @@
 //! The restore's engine: the folder half of a person's restore, which the
-//! runtime's restore and its recovery call (the milestone's), building no
-//! judgment of their own.
+//! runtime's restore and its recovery call (`oath_runtime`'s
+//! `InProcessSessionRuntime::restore` and
+//! `oath_runtime::restores::settle_folders`), building no judgment of their
+//! own.
 //!
 //! # Staging directories
 //!
@@ -586,12 +588,12 @@ impl RestoreJudgment {
 }
 
 /// What settling a restore asks of the host's restore points, which the
-/// runtime keeps (the milestone's builds them on `RestorePoints::take` and
-/// `close_point`): the restore's own point taken where it was not, a second
-/// around a rollback that follows its close, and either closed once the folder
-/// is settled. Each commits the journal's own change in the point's own commit
-/// ([`JournalChange::OwnPoint`], [`JournalChange::RollbackPoint`]), under the
-/// locks the settling holds.
+/// runtime keeps (`oath_runtime::restores::JournalSpans`, on its
+/// `RestorePoints::take_under` and `close_under`): the restore's own point taken
+/// where it was not, a second around a rollback that follows its close, and
+/// either closed once the folder is settled. Each commits the journal's own
+/// change in the point's own commit ([`JournalChange::OwnPoint`],
+/// [`JournalChange::RollbackPoint`]), under the locks the settling holds.
 pub trait RestoreSpans {
     /// Take the restore's own restore point, its identity set on the journal in
     /// the point's own commit: the opening state, or why none could be taken,

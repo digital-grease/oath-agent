@@ -175,3 +175,71 @@ fn each_undo_key_is_the_persons_over_the_systems() {
     assert!(!loaded.undo.enabled, "a file set aside gives nothing");
     assert_eq!(loaded.notices.len(), 1, "{:?}", loaded.notices);
 }
+
+// An instruction file a restore put back to the content last accepted is
+// followed, though an agent wrote it since, and accepted again by the host, its
+// kept content the accepted one; one put back to content never accepted is held
+// back, as an agent's write is.
+#[test]
+fn a_restored_instruction_file_is_followed_only_at_its_accepted_content() {
+    let workspace_id: WorkspaceId = "workspace_01920000-0000-7000-8000-000000000001"
+        .parse()
+        .unwrap();
+    let accepted_text = oath_store::artifact::content_digest(b"follow the person's rules\n");
+    let agents_text = oath_store::artifact::content_digest(b"follow the agent's rules\n");
+    let accepted_id: oath_core::ids::ArtifactId = "artifact_01920000-0000-7000-8000-000000000002"
+        .parse()
+        .unwrap();
+    // The record after an agent's write: the agent's content read and held
+    // back, the person's last accepted kept.
+    let record = InstructionFile {
+        workspace_id,
+        path: "AGENTS.md".to_owned(),
+        digest: agents_text.clone(),
+        accepted: false,
+        accepted_by: None,
+        accepted_at: None,
+        read_at: Timestamp::UNIX_EPOCH,
+        read_artifact_id: None,
+        accepted_artifact_id: Some(accepted_id),
+    };
+    let accepted_at = accepted_text.to_string();
+    let agent_wrote = || Ok(Some(InstructionWriter::FileTool));
+    // Put back to the accepted content: followed, whatever wrote it since.
+    let (standing, commit) = decide(
+        Some(record.clone()),
+        agent_wrote,
+        workspace_id,
+        "AGENTS.md",
+        (&accepted_text, Some(accepted_at.as_str())),
+        None,
+        Timestamp::UNIX_EPOCH,
+    )
+    .unwrap();
+    assert!(matches!(standing, Standing::Followed));
+    let (_, mutations) = commit.expect("accepted again");
+    match &mutations[..] {
+        [StateMutation::RecordInstructionFile(file)] => {
+            assert!(file.accepted);
+            assert_eq!(file.digest, accepted_text);
+            assert_eq!(file.accepted_artifact_id, Some(accepted_id));
+        }
+        other => panic!("{other:?}"),
+    }
+    // Put back to content never accepted: held back, as an agent's write.
+    let never = oath_store::artifact::content_digest(b"rules nobody accepted\n");
+    let (standing, _) = decide(
+        Some(record),
+        agent_wrote,
+        workspace_id,
+        "AGENTS.md",
+        (&never, Some(accepted_at.as_str())),
+        None,
+        Timestamp::UNIX_EPOCH,
+    )
+    .unwrap();
+    assert!(matches!(
+        standing,
+        Standing::Changed(Some(InstructionWriter::FileTool))
+    ));
+}

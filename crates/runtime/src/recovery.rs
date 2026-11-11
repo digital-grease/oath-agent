@@ -11,12 +11,16 @@
 //!    cgroup, what a remade environment set aside removed, then kernels, then the
 //!    supervisor's processes, ended lost, each lost process's writable folder walked for the
 //!    protected paths it created, then the runtime plugins' runs they served stopped, with
-//!    their grants;
+//!    their grants; and last, every sandbox ended, the folder half of each restore a dead
+//!    host left unsettled, its folder completed or put back and its outcome recorded on its
+//!    journal;
 //! 5. route leases ended;
 //! 6. memory's unwritten records written and its purges finished, and a
 //!    session's deletion finished: its artifacts' content and its
 //!    evaluation copies;
-//! 7. children left in flight ended lost;
+//! 7. children left in flight ended lost; then each restore whose folder
+//!    half step 4 settled ended as its outcome says, its archive committed
+//!    first where it was not, calling no model;
 //! 8. every turn still `RUNNING` ended `INTERRUPTED`, then every restore
 //!    point of a turn's span a dead host left open closed by a scan of its
 //!    folder, `RECOVERY`, one whose folder cannot be reached left open;
@@ -121,6 +125,10 @@ pub struct HostRecovery {
     /// The artifact store's root, once step 3 has run: where step 12's
     /// collection unlinks what it collects.
     artifact_root: Option<std::path::PathBuf>,
+    /// What the host's `[undo]` says, which a restore's own restore point
+    /// is scanned within at the end of step 4; bounds where the host gives
+    /// none.
+    undo: crate::restore_points::UndoSettings,
 }
 
 impl HostRecovery {
@@ -164,7 +172,19 @@ impl HostRecovery {
             counts: RecoveryCounts::default(),
             state_dir: None,
             artifact_root: None,
+            undo: crate::restore_points::UndoSettings::host(),
         })
+    }
+
+    /// The same recovery, a restore's own restore point scanned within
+    /// `undo`, the host's `[undo]`: its bounds, its `include` and its
+    /// `exclude`.
+    #[must_use]
+    pub fn with_undo(mut self, undo: Option<crate::restore_points::UndoSettings>) -> Self {
+        if let Some(undo) = undo {
+            self.undo = undo;
+        }
+        self
     }
 
     /// Steps 3 to 6: workspaces, processes, leases and memory, which need
@@ -249,6 +269,22 @@ impl HostRecovery {
             )?
             .len(),
         );
+        // And, at step 4's end, once every sandbox a dead host left is
+        // ended, the folder half of every restore a dead host left
+        // unsettled, with the store and the execution layer alone: its folder
+        // completed or put back and its outcome recorded on its journal, which
+        // `finish` ends. Where the sweep could not end every sandbox, none is
+        // settled at this start.
+        crate::restores::settle_folders(
+            &self.db,
+            &self.writer,
+            &self.artifacts,
+            &self.clock,
+            state_dir,
+            &self.undo,
+            &self.cause,
+            every_sandbox_ended,
+        )?;
         // 5. Route leases.
         self.counts.leases_ended = count(crate::leases::recover_leases(
             &self.db,
@@ -294,6 +330,10 @@ impl HostRecovery {
         self.counts.turns_interrupted = count(running.len());
         // 7. Children.
         self.counts.children_lost = count(runtime.recover_children(&self.cause)?.len());
+        // The rest of each restore whose folder half step 4 settled, before
+        // step 8: its archive committed where it was not, and its completion or
+        // its rollback's end. Calls no model.
+        runtime.finish_restores(&self.cause)?;
         // 8. Turns, then the restore points of their spans a dead host left
         //    open, each closed by a scan of its folder, `RECOVERY`: never
         //    stopping the start, a folder it cannot reach left open for the

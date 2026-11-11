@@ -622,12 +622,23 @@ impl Held {
                                     .as_ref()
                                     .filter(|(kept, _)| *kept == digest)
                                     .map(|(_, id)| *id);
+                                // The content last accepted, which is
+                                // followed again whatever wrote it since: a
+                                // restore that put the accepted file back
+                                // among them.
+                                let accepted_at = match record
+                                    .as_ref()
+                                    .and_then(|record| record.accepted_artifact_id)
+                                {
+                                    Some(id) => instruction_repo::accepted_digest(connection, id)?,
+                                    None => None,
+                                };
                                 let (standing, commit) = decide(
                                     record,
                                     writers,
                                     workspace_id,
                                     &path,
-                                    &digest,
+                                    (&digest, accepted_at.as_deref()),
                                     kept,
                                     now,
                                 )?;
@@ -793,21 +804,22 @@ fn as_recorded(record: &InstructionFile) -> Standing {
 }
 
 /// Decide whether the file at `path`, read now with `digest`, is followed,
-/// and what to commit for it, from its `record` and, for changed content,
-/// `writers`, what could have written it since its last acceptance: content the
-/// record holds is as the record says, and nothing is committed; changed
-/// content is accepted by the host when nothing could have written it, and
-/// otherwise recorded as changed, not followed until a person accepts it; a
-/// file already not accepted stays so until a person accepts it. Both are read,
-/// and what it decides committed, through [`EventWriter::commit_deciding`], so
-/// the acceptance's position in the ledger is the read's.
+/// and what to commit for it, from its `record` and, for changed content, `writers`,
+/// what could have written it since its last acceptance: content the record holds is as
+/// the record says, and nothing is committed; content that is the record's last
+/// accepted, `accepted_at`, is followed and accepted again by the host whatever wrote
+/// it; other changed content is accepted by the host when nothing could have written
+/// it, and otherwise recorded as changed, not followed until a person accepts it; a
+/// file already not accepted stays so until a person accepts it. Both are read, and
+/// what it decides committed, through [`EventWriter::commit_deciding`], so the
+/// acceptance's position in the ledger is the read's.
 #[allow(clippy::too_many_arguments)]
 fn decide(
     record: Option<InstructionFile>,
     writers: impl FnOnce() -> oath_store::StoreResult<Option<InstructionWriter>>,
     workspace_id: WorkspaceId,
     path: &str,
-    digest: &ContentDigest,
+    (digest, accepted_at): (&ContentDigest, Option<&str>),
     kept: Option<oath_core::ids::ArtifactId>,
     now: Timestamp,
 ) -> RuntimeResult<(Standing, Option<Commit>)> {
@@ -815,6 +827,26 @@ fn decide(
         && &record.digest == digest
     {
         return Ok((as_recorded(record), None));
+    }
+    // Content that is the record's last accepted is followed, whatever
+    // wrote it since: those are the bytes the person or the host accepted,
+    // and a restore that put the file back to them leaves it as accepted.
+    // Accepted again by the host on reading it, its kept content the accepted
+    // one.
+    if let Some(record) = &record
+        && accepted_at == Some(digest.to_string().as_str())
+    {
+        return Ok((
+            Standing::Followed,
+            Some(accepted(
+                workspace_id,
+                path,
+                digest,
+                None,
+                record.accepted_artifact_id,
+                now,
+            )),
+        ));
     }
     let writer = writers()?;
     let held_back = writer.is_some() || record.as_ref().is_some_and(|r| !r.accepted);

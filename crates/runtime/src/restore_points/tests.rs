@@ -363,7 +363,7 @@ async fn a_concurrent_write_during_a_restore_is_never_booked_to_it() {
         SpanOf::Restore {
             restore_id: journal.id,
         },
-        lab.writer.ids().next(),
+        Some(lab.writer.ids().next()),
         false,
     );
     let (opened, locks) = {
@@ -403,7 +403,7 @@ async fn a_concurrent_write_during_a_restore_is_never_booked_to_it() {
             task_id: None,
             agent_id: record.root_agent_id.unwrap(),
         },
-        lab.writer.ids().next(),
+        Some(lab.writer.ids().next()),
         false,
     );
     let passed = {
@@ -637,7 +637,7 @@ async fn a_redo_plans_the_restores_own_span_back_while_its_fork_is_untouched() {
         SpanOf::Restore {
             restore_id: journal.id,
         },
-        lab.writer.ids().next(),
+        Some(lab.writer.ids().next()),
         false,
     );
     let opened = {
@@ -721,4 +721,301 @@ async fn a_redo_plans_the_restores_own_span_back_while_its_fork_is_untouched() {
         .await
         .unwrap();
     assert!(refused(fork).contains("started a turn of its own"));
+}
+
+// A restore's own restore point is taken under the locks the restore holds, and
+// its journal's naming of it commits in the point's own commit, for a scan's
+// point and for one recorded with nothing alike: so a host killed at any moment
+// leaves no own point, or one its journal names, and never an `OPEN` point of a
+// restore that no journal names. A taking the journal refuses records no point
+// at all.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restores_own_point_is_always_named_by_its_journal() {
+    let lab = Lab::new(&[text("one")]);
+    let undone = lab.runtime.create_session("be undone").await.unwrap();
+    lab.runtime
+        .prompt(undone, "say one", crate::Cancellation::new())
+        .await
+        .unwrap();
+    let reader = lab.db.reader().unwrap();
+    let record = oath_store::repository::session::get(&reader, undone)
+        .unwrap()
+        .unwrap();
+    let turned = rows::points_for_session(&reader, undone).unwrap().remove(0);
+    drop(reader);
+    let plan = lab
+        .artifacts
+        .put(
+            b"{}",
+            PutRequest::new(ArtifactKind::Blob, "application/json"),
+        )
+        .unwrap();
+    let ids = DeterministicWorld::new(23);
+    let journal = |ids: &DeterministicWorld| RestoreJournal {
+        id: ids.next_id(),
+        session_id: undone,
+        workspace_id: turned.workspace_id,
+        requested_by: record.principal_id,
+        target: RestoreTarget::Turn {
+            turn_id: turned.turn_id.unwrap(),
+        },
+        plan_digest: oath_store::artifact::content_digest(b"{}"),
+        plan_artifact_id: plan.id,
+        point_ids: vec![turned.id],
+        own_point_id: None,
+        folder_outcome: None,
+        staging: Vec::new(),
+        rollback_reason: None,
+        rollback_point_id: None,
+        checkpoint_id: turned.checkpoint_id,
+        fork_session_id: Some(ids.next_id()),
+        unarchive_session_id: None,
+        status: RestoreJournalStatus::Open,
+        started_at: lab.clock.now(),
+        ended_at: None,
+    };
+    let open = |journal: &RestoreJournal| {
+        lab.writer
+            .commit(
+                NewEvent::builder(
+                    StreamRef::system(),
+                    lab.clock.now(),
+                    DomainEvent::RecoveryStarted(oath_core::event::RecoveryStarted {}),
+                )
+                .build(),
+                vec![StateMutation::InsertRestoreJournal {
+                    journal: Box::new(journal.clone()),
+                    paths: vec!["notes.md".to_owned()],
+                }],
+            )
+            .unwrap();
+    };
+    let first = journal(&ids);
+    open(&first);
+    let points = Arc::clone(lab.points());
+    let taking = |restore_id| {
+        points.taking(
+            undone,
+            record.principal_id,
+            turned.workspace_id,
+            SpanOf::Restore { restore_id },
+            None,
+            false,
+        )
+    };
+    let named = |restore_id: RestoreId| {
+        let reader = lab.db.reader().unwrap();
+        let journal = rows::journal(&reader, restore_id).unwrap().unwrap();
+        let points: Vec<RestorePoint> = rows::points_for_session(&reader, undone)
+            .unwrap()
+            .into_iter()
+            .filter(|point| point.restore_id == Some(restore_id))
+            .collect();
+        (journal, points)
+    };
+    // A scan's point, its naming in its own commit.
+    let own = {
+        let points = Arc::clone(&points);
+        let taking = taking(first.id);
+        tokio::task::spawn_blocking(move || {
+            let locks = points
+                .workspaces()
+                .lock_folder(taking.workspace_id)
+                .unwrap();
+            points.take_under(&taking, &locks, JournalChange::OwnPoint)
+        })
+        .await
+        .unwrap()
+        .expect("taken")
+    };
+    let (stored, of_it) = named(first.id);
+    assert_eq!(stored.own_point_id, Some(own.point_id));
+    assert_eq!(of_it.len(), 1);
+    assert!(own.state.is_some(), "a scan's point");
+    // A second own point the journal refuses: neither the point nor its
+    // record with nothing is committed.
+    let again = {
+        let points = Arc::clone(&points);
+        let taking = taking(first.id);
+        tokio::task::spawn_blocking(move || {
+            let locks = points
+                .workspaces()
+                .lock_folder(taking.workspace_id)
+                .unwrap();
+            points.take_under(&taking, &locks, JournalChange::OwnPoint)
+        })
+        .await
+        .unwrap()
+    };
+    assert!(again.is_none(), "refused whole");
+    assert_eq!(
+        named(first.id).1.len(),
+        1,
+        "no point its journal does not name"
+    );
+    // A point recorded with nothing, its scan refused for locks that are
+    // not its folder's, named by its journal in that record's own commit.
+    rusqlite::Connection::open(lab.db.path())
+        .unwrap()
+        .execute(
+            "UPDATE restore_journals SET status = 'ROLLED_BACK', ended_at = ?2,
+                 rollback_reason = 'by hand' WHERE id = ?1",
+            rusqlite::params![first.id.to_string(), lab.clock.now().to_rfc3339()],
+        )
+        .unwrap();
+    let second = journal(&ids);
+    open(&second);
+    let nothing = {
+        let points = Arc::clone(&points);
+        let taking = taking(second.id);
+        tokio::task::spawn_blocking(move || {
+            let elsewhere: oath_core::ids::WorkspaceId =
+                "workspace_01920000-0000-7000-8000-0000000000ff"
+                    .parse()
+                    .unwrap();
+            let locks = points.workspaces().lock_folder(elsewhere).unwrap();
+            points.take_under(&taking, &locks, JournalChange::OwnPoint)
+        })
+        .await
+        .unwrap()
+        .expect("recorded with nothing")
+    };
+    assert!(nothing.state.is_none(), "recorded NONE");
+    let (stored, of_it) = named(second.id);
+    assert_eq!(stored.own_point_id, Some(nothing.point_id));
+    assert_eq!(of_it.len(), 1);
+    assert_eq!(of_it[0].coverage, RestoreCoverage::None);
+}
+
+// Recovery's folder half settles no restore while a dead host's sandbox may
+// still write its folder (step 4's sweep could not end every one), leaving the
+// journal as it found it for the next start; once every sandbox is ended it
+// settles it and records its outcome.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restore_is_never_settled_while_a_dead_hosts_sandbox_may_write_its_folder() {
+    let lab = Lab::new(&[text("one")]);
+    let session = lab.runtime.create_session("be undone").await.unwrap();
+    lab.runtime
+        .prompt(session, "say one", crate::Cancellation::new())
+        .await
+        .unwrap();
+    let reader = lab.db.reader().unwrap();
+    let record = oath_store::repository::session::get(&reader, session)
+        .unwrap()
+        .unwrap();
+    let turned = rows::points_for_session(&reader, session)
+        .unwrap()
+        .remove(0);
+    drop(reader);
+    let plan = lab
+        .runtime
+        .plan_restore(
+            record.principal_id,
+            session,
+            &crate::RestoreAsk {
+                target: RestoreTarget::Turn {
+                    turn_id: turned.turn_id.unwrap(),
+                },
+                names: oath_core::restore::PlanNames::default(),
+                diff: false,
+            },
+        )
+        .unwrap();
+    let artifact = lab
+        .artifacts
+        .put(
+            &serde_json::to_vec(&plan).unwrap(),
+            PutRequest::new(ArtifactKind::Blob, "application/json"),
+        )
+        .unwrap();
+    let ids = DeterministicWorld::new(24);
+    let journal = RestoreJournal {
+        id: ids.next_id(),
+        session_id: session,
+        workspace_id: turned.workspace_id,
+        requested_by: record.principal_id,
+        target: plan.target,
+        plan_digest: plan.digest.clone(),
+        plan_artifact_id: artifact.id,
+        point_ids: plan.point_ids.clone(),
+        own_point_id: None,
+        folder_outcome: None,
+        staging: Vec::new(),
+        rollback_reason: None,
+        rollback_point_id: None,
+        checkpoint_id: plan.checkpoint_id,
+        fork_session_id: Some(ids.next_id()),
+        unarchive_session_id: None,
+        status: RestoreJournalStatus::Open,
+        started_at: lab.clock.now(),
+        ended_at: None,
+    };
+    lab.writer
+        .commit(
+            NewEvent::builder(
+                StreamRef::system(),
+                lab.clock.now(),
+                DomainEvent::RecoveryStarted(oath_core::event::RecoveryStarted {}),
+            )
+            .build(),
+            vec![StateMutation::InsertRestoreJournal {
+                journal: Box::new(journal.clone()),
+                paths: Vec::new(),
+            }],
+        )
+        .unwrap();
+    let cause = DeferredCause::new(Arc::clone(&lab.writer), {
+        let clock = lab.clock.clone();
+        move || {
+            NewEvent::builder(
+                StreamRef::system(),
+                clock.now(),
+                DomainEvent::RecoveryStarted(oath_core::event::RecoveryStarted {}),
+            )
+            .build()
+        }
+    });
+    let clock: Arc<dyn Clock> = lab.clock.clone();
+    let state = lab.dir.path().join("state");
+    let settle = |every_sandbox_ended: bool| {
+        std::thread::scope(|scope| {
+            scope
+                .spawn(|| {
+                    crate::restores::settle_folders(
+                        &lab.db,
+                        &lab.writer,
+                        &lab.artifacts,
+                        &clock,
+                        &state,
+                        &UndoSettings {
+                            bounds: ScanBounds {
+                                tick: Duration::ZERO,
+                                disk_floor: 0,
+                                ..ScanBounds::HOST
+                            },
+                            ..UndoSettings::host()
+                        },
+                        &cause,
+                        every_sandbox_ended,
+                    )
+                    .unwrap()
+                })
+                .join()
+                .unwrap()
+        })
+    };
+    assert_eq!(settle(false), 0);
+    let found = rows::journal(&lab.db.reader().unwrap(), journal.id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(found.folder_outcome, None, "left as it was found");
+    assert!(found.staging.is_empty(), "nothing made");
+    assert_eq!(settle(true), 1);
+    assert_eq!(
+        rows::journal(&lab.db.reader().unwrap(), journal.id)
+            .unwrap()
+            .unwrap()
+            .folder_outcome,
+        Some(oath_core::restore::FolderOutcome::Written)
+    );
 }

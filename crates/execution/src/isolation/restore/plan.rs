@@ -915,6 +915,15 @@ impl super::super::WorkspaceService {
         Ok((folder, (store, secrets)))
     }
 
+    /// Whether `workspace_id`'s root classifies `path` as protected, an
+    /// editor's settings among it whatever its policy files say: a path a
+    /// restore does not write while another session's process runs with the
+    /// folder writable, though the person included it.
+    #[must_use]
+    pub fn classifies(&self, workspace_id: WorkspaceId, path: &str) -> bool {
+        self.classified(workspace_id).classifies(path)
+    }
+
     /// What `workspace_id`'s root classifies as protected, an editor's
     /// settings among it whatever its policy files say.
     fn classified(&self, workspace_id: WorkspaceId) -> crate::protected::ClassifiedPaths {

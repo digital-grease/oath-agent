@@ -35,7 +35,10 @@
 //!   environment holding files that are `uv`'s cache's own, made before
 //!   every install copied, which is information: the host makes it again,
 //!   whole, the next time it is used, and doctor changes nothing
-//!   (`environment_linked_to_cache`).
+//!   (`environment_linked_to_cache`);
+//! - every restore journal a stopped host left unsettled, a defect, with
+//!   how many of its paths stand written as read from the folder and each
+//!   temporary that waits for the person (`restore_open`).
 //!
 //! Nothing here writes, and no event is recorded.
 
@@ -76,7 +79,150 @@ pub fn examine(
     if let Ok(state) = oath_execution::account::StateDirectory::host() {
         mcp_sessions(db, &state, findings)?;
     }
+    restore_open(db, artifacts, state_dir, findings)?;
     Ok(())
+}
+
+/// Every restore journal a stopped host left unsettled, `OPEN` or
+/// `ROLLING_BACK` (`restore_open`, a defect): naming the session, the restore,
+/// its state, how many of its paths stand written as read from the folder by
+/// the engine's own judgment, and each temporary that waits for the person,
+/// which a host's start completes or rolls back, or leaves for the person. Its
+/// folder refuses turns and prompts until it is settled. A folder that cannot
+/// be read is said. Nothing is changed: the judgment writes nothing, though
+/// taking the folder's locks may make their lock files.
+///
+/// # Errors
+///
+/// Returns the store's error when the journals cannot be read.
+pub fn restore_open(
+    db: &Arc<Database>,
+    artifacts: &dyn ArtifactStore,
+    state_dir: &Path,
+    findings: &mut Findings,
+) -> RuntimeResult<()> {
+    let unsettled = oath_store::repository::restore::unsettled_journals(&db.reader()?)?;
+    for journal in unsettled {
+        let paths = oath_store::repository::restore::journal_paths(&db.reader()?, journal.id)?;
+        let read = match judge_restore(db, artifacts, state_dir, &journal) {
+            Ok((written, held)) => {
+                let mut read = format!(
+                    "{written} of its {} paths stand written as read from the folder",
+                    paths.len()
+                );
+                for held in held {
+                    read.push_str(&format!(
+                        "; {} waits for the person{}",
+                        held.temporary,
+                        held.path
+                            .map(|path| format!(" (its path {path})"))
+                            .unwrap_or_default()
+                    ));
+                }
+                read
+            }
+            Err(error) => format!(
+                "its folder could not be read ({error}), so a host's start leaves it until \
+                 one reaches the folder"
+            ),
+        };
+        findings.push(Finding::new(
+            FindingKind::RestoreOpen,
+            format!("restore {}", journal.id),
+            format!(
+                "session {}'s restore of its folder is {}{}: {read}; a host's start completes \
+                 or rolls it back, and the folder refuses turns and prompts until it is settled",
+                journal.session_id,
+                match journal.status {
+                    oath_core::restore::RestoreJournalStatus::RollingBack => "rolling back",
+                    _ => "open",
+                },
+                match journal.folder_outcome {
+                    Some(oath_core::restore::FolderOutcome::Written) => ", its folder written",
+                    Some(oath_core::restore::FolderOutcome::PutBack) => ", its folder put back",
+                    None => "",
+                },
+            ),
+            Some(Repair::Recover),
+        ));
+    }
+    Ok(())
+}
+
+/// What `journal`'s folder holds, judged by the engine's own rules without
+/// acting: how many of its paths stand written, in an interim state or put
+/// back, and each temporary that is someone's.
+fn judge_restore(
+    db: &Arc<Database>,
+    artifacts: &dyn ArtifactStore,
+    state_dir: &Path,
+    journal: &oath_core::restore::RestoreJournal,
+) -> RuntimeResult<(
+    usize,
+    Vec<oath_execution::isolation::restore::engine::HeldTemporary>,
+)> {
+    use oath_execution::isolation::restore::engine::{PathState, RestoreFolder, TemporaryVerdict};
+    let (plan, paths) = crate::restores::stored_plan(db, artifacts, journal)?;
+    let clock: Arc<dyn oath_core::time::Clock> = Arc::new(oath_core::time::SystemClock);
+    let store = Arc::new(oath_store::restore::RestoreStore::open_existing(
+        oath_store::paths::restore_root(state_dir),
+        Arc::clone(db),
+        Arc::clone(&clock),
+    ));
+    let catalog: Arc<dyn ArtifactStore> =
+        Arc::new(oath_store::artifact::LocalCasArtifactStore::open_existing(
+            oath_store::paths::artifact_root(state_dir),
+            Arc::clone(db),
+            Arc::clone(&clock),
+        ));
+    let writer = Arc::new(oath_store::EventWriter::new(
+        Arc::clone(db),
+        Arc::clone(&clock),
+        1,
+    ));
+    let service = oath_execution::isolation::WorkspaceService::new(
+        Arc::clone(db),
+        writer,
+        catalog,
+        clock,
+        state_dir,
+    )
+    .map_err(oath_execution::isolation::WorkspaceError::from)?
+    .with_restore_store(store);
+    let own = service.own_state(journal)?;
+    let locks = service.lock_folder(journal.workspace_id)?;
+    let judged = service.judge_restore(
+        &locks,
+        RestoreFolder {
+            journal,
+            plan: &plan,
+            paths: &paths,
+            own: own.as_ref(),
+        },
+    )?;
+    let written = judged
+        .paths
+        .iter()
+        .filter(|judged| {
+            matches!(
+                judged.state,
+                PathState::Written | PathState::Interim(_) | PathState::PutBack
+            )
+        })
+        .count();
+    let held = judged
+        .temporaries
+        .iter()
+        .filter(|temporary| temporary.verdict == TemporaryVerdict::Someones)
+        .map(
+            |temporary| oath_execution::isolation::restore::engine::HeldTemporary {
+                temporary: temporary.temporary.clone(),
+                path: temporary.path.clone(),
+                why: "someone's".to_owned(),
+            },
+        )
+        .collect();
+    Ok((written, held))
 }
 
 /// The roots of the host's own directories, `data_dir`, the host's state

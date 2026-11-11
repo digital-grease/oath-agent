@@ -766,3 +766,92 @@ fn waited_agent(lab: &Lab, session: SessionId) -> oath_core::ids::AgentId {
         .root_agent_id
         .unwrap()
 }
+
+// A process of the session writing a planned path as the archive ends it
+// changes the folder after the plan was verified. Here the write is made at
+// `restore.archived`, the archive committed and what it held being ended, as
+// such a process's last write would land: the plan verified once more from a
+// look then differs, and the restore rolls back before its first write, saying
+// so, the session unarchived and the write left as it was made.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_process_writing_a_planned_path_as_the_archive_ends_it_rolls_the_restore_back() {
+    let lab = Lab::new();
+    std::fs::write(lab.workspace().join("notes.txt"), "the person's notes\n").unwrap();
+    let mut settings = oath_runtime::restore_points::UndoSettings::host();
+    settings.bounds.tick = Duration::ZERO;
+    settings.bounds.disk_floor = 0;
+    let config = RuntimeConfig::new(
+        lab.workspace(),
+        ModelSource::Scripted {
+            script: json!({ "turns": [
+                call("patch", json!({ "path": "notes.txt", "operations": [
+                    { "op": "REPLACE_RANGE", "first_line": 1, "last_line": 1,
+                      "content": "the agent's notes" }] })),
+                text("noted"),
+            ] })
+            .to_string(),
+        },
+    )
+    .with_disk_floor(oath_runtime::disk::DiskFloor::ample_for_tests())
+    .granting(tool_capabilities())
+    .unwrap()
+    .with_state_dir(lab.root.join("state"))
+    .with_undo(settings);
+    let host = InProcessSessionRuntime::new(
+        Arc::clone(&lab.db),
+        Arc::clone(&lab.writer),
+        Arc::clone(&lab.artifacts),
+        lab.clock.clone(),
+        config,
+    )
+    .unwrap();
+    let session = host.create_session("note it").await.unwrap();
+    host.prompt(session, "note it", Cancellation::new())
+        .await
+        .unwrap();
+    let turn = oath_store::repository::session::list_turns(&lab.db.reader().unwrap(), session)
+        .unwrap()
+        .remove(0)
+        .id;
+    let ask = oath_runtime::RestoreAsk {
+        target: oath_core::restore::RestoreTarget::Turn { turn_id: turn },
+        names: oath_core::restore::PlanNames::default(),
+        diff: false,
+    };
+    let plan = host.plan_restore(LOCAL_USER, session, &ask).unwrap();
+    let notes = lab.workspace().join("notes.txt");
+    let _late = oath_core::failpoint::call_at("restore.archived", move |_| {
+        std::fs::write(&notes, "late\n").unwrap();
+    });
+    let made = host
+        .restore(LOCAL_USER, session, &ask, &plan.digest)
+        .await
+        .unwrap();
+    match &made.end {
+        oath_runtime::restores::RestoreEnd::RolledBack { reason, .. } => {
+            assert!(
+                reason.contains("ending the session's processes"),
+                "{reason}"
+            );
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(
+        made.status,
+        oath_core::restore::RestoreJournalStatus::RolledBack
+    );
+    assert_eq!(
+        std::fs::read_to_string(lab.workspace().join("notes.txt")).unwrap(),
+        "late\n",
+        "nothing written over the process's write"
+    );
+    assert_eq!(
+        oath_store::repository::session::get(&lab.db.reader().unwrap(), session)
+            .unwrap()
+            .unwrap()
+            .status,
+        oath_core::session::SessionStatus::Active,
+        "unarchived"
+    );
+    host.shutdown().await;
+}

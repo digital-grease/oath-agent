@@ -33,10 +33,11 @@ use oath_core::event::GlobalSeq;
 use oath_core::ids::{CheckpointId, PrincipalId, SessionId, TurnId};
 use oath_core::restore::{
     ArchiveEnding, ChangeWriter, MAX_CANNOT_UNDO_NAMED, PlanNames, RestoreCoverage,
-    RestoreJournalStatus, RestorePlan, RestorePoint, RestorePointReason, RestorePointStatus,
-    RestoreTarget, UndoneOperation, WritableProcess,
+    RestoreDisposition, RestoreJournalStatus, RestorePlan, RestorePoint, RestorePointReason,
+    RestorePointStatus, RestoreTarget, UndoneOperation, WritableProcess,
 };
 use oath_core::session::{Session, SessionStatus};
+use oath_execution::isolation::restore::FolderLocks;
 use oath_execution::isolation::restore::plan::{FolderPlanRequest, PlanSpan, plan_digest};
 use oath_store::repository::{
     kernel as kernel_repo, process as process_repo, remote_task as remote_repo,
@@ -149,12 +150,26 @@ impl InProcessSessionRuntime {
     /// keeps no restore points, an archived session, a name that is no
     /// workspace path, and a target refused (module documentation), each
     /// saying why and how to go on; and the store's or the walk's error.
-    #[allow(clippy::too_many_lines)]
     pub fn plan_restore(
         &self,
         by: PrincipalId,
         session_id: SessionId,
         ask: &RestoreAsk,
+    ) -> RuntimeResult<RestorePlan> {
+        self.plan_restore_holding(by, session_id, ask, None)
+    }
+
+    /// [`Self::plan_restore`], its walk of the folder under `held`, the
+    /// folder's locks a restore holds from its first step, or under locks it
+    /// takes and lets go itself where `None`: so a restore verifies its plan
+    /// under the locks it goes on holding, and never asks for them again.
+    #[allow(clippy::too_many_lines)]
+    pub(crate) fn plan_restore_holding(
+        &self,
+        by: PrincipalId,
+        session_id: SessionId,
+        ask: &RestoreAsk,
+        held: Option<&FolderLocks>,
     ) -> RuntimeResult<RestorePlan> {
         let points = self.restore.as_ref().ok_or_else(|| {
             RuntimeError::Refused(
@@ -241,6 +256,7 @@ impl InProcessSessionRuntime {
                 return self.finish_plan(
                     &self.db,
                     points,
+                    held,
                     PlanParts {
                         session_id,
                         folder: folder.id,
@@ -258,6 +274,7 @@ impl InProcessSessionRuntime {
         self.finish_plan(
             &self.db,
             points,
+            held,
             PlanParts {
                 session_id,
                 folder: folder.id,
@@ -278,6 +295,7 @@ impl InProcessSessionRuntime {
         &self,
         db: &oath_store::Database,
         points: &crate::restore_points::RestorePoints,
+        held: Option<&FolderLocks>,
         parts: PlanParts<'_>,
     ) -> RuntimeResult<RestorePlan> {
         let reader = &db.reader()?;
@@ -335,8 +353,9 @@ impl InProcessSessionRuntime {
                     .collect(),
                 diff: ask.diff,
             },
-            None,
+            held,
         )?;
+        let mut planned = planned;
 
         // What cannot be undone: the undone turns' operations that reached
         // beyond the folder.
@@ -438,6 +457,26 @@ impl InProcessSessionRuntime {
             .into_iter()
             .collect();
 
+        // A protected path the person included is not written while another
+        // session's process runs with the folder writable: that process's
+        // protected-path watch would quarantine every protected path not
+        // the one bound at its launch, the restore's write among them.
+        if !processes.is_empty() {
+            for entry in &mut planned.entries {
+                if entry.written()
+                    && ask.names.include.contains(&entry.path)
+                    && points.workspaces().classifies(folder, &entry.path)
+                {
+                    entry.disposition = RestoreDisposition::Protected;
+                    entry.note = Some(
+                        "a protected path is not written while another session's process runs \
+                         with the folder writable: its protected-path watch would move what the \
+                         restore wrote there into the data directory"
+                            .to_owned(),
+                    );
+                }
+            }
+        }
         if planned
             .entries
             .iter()
@@ -509,6 +548,57 @@ impl InProcessSessionRuntime {
         };
         plan.digest = plan_digest(&plan);
         Ok(plan)
+    }
+}
+
+impl InProcessSessionRuntime {
+    /// The plan a restore stored, computed again from its inputs under the
+    /// restore's held `locks`: its target, its spans, its checkpoint, the turn
+    /// it returns to before and the names the person gave, read against the
+    /// folder now by a look that stores nothing. Never through
+    /// [`Self::plan_restore`], which refuses the session the archive has just
+    /// archived and takes the folder's locks itself, and never from the own
+    /// point's storing scan, whose entries a look's would differ from near the
+    /// disk floor or past the folder's bound.
+    pub(crate) fn replan(
+        &self,
+        stored: &RestorePlan,
+        locks: &FolderLocks,
+    ) -> RuntimeResult<RestorePlan> {
+        let points = self.restore.as_ref().ok_or_else(|| {
+            RuntimeError::Refused(
+                "this host keeps no restore points, so nothing can be undone".to_owned(),
+            )
+        })?;
+        let reader = self.db.reader()?;
+        // Oldest first, as a plan's spans are chosen.
+        let mut set = Vec::with_capacity(stored.point_ids.len());
+        for point_id in stored.point_ids.iter().rev() {
+            set.push(
+                restore_rows::point(&reader, *point_id)?
+                    .ok_or_else(|| RuntimeError::NotFound(format!("restore point {point_id}")))?,
+            );
+        }
+        drop(reader);
+        let ask = RestoreAsk {
+            target: stored.target,
+            names: stored.names.clone(),
+            diff: false,
+        };
+        self.finish_plan(
+            &self.db,
+            points,
+            Some(locks),
+            PlanParts {
+                session_id: stored.session_id,
+                folder: stored.workspace_id,
+                ask: &ask,
+                set,
+                checkpoint: stored.checkpoint_id,
+                returns_before: stored.returns_before,
+                notes: Vec::new(),
+            },
+        )
     }
 }
 

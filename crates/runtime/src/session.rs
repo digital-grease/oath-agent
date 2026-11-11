@@ -56,6 +56,7 @@ mod delete;
 mod fork;
 mod kernel_restart;
 mod lifecycle;
+mod restore;
 mod restore_plan;
 mod sign_in_waits;
 mod waits;
@@ -64,6 +65,7 @@ pub use checkpoints::checkpoint_task_state;
 pub use delete::{Deleted, finish_deletions};
 pub use fork::Forked;
 pub(crate) use fork::fork_notice;
+pub use restore::RestoreMade;
 pub use restore_plan::RestoreAsk;
 pub(crate) use sign_in_waits::code_hold_since;
 pub(crate) use sign_in_waits::held_calls as held_sign_in_calls;
@@ -870,6 +872,9 @@ pub struct InProcessSessionRuntime {
     /// The sign-ins its clients started that are in flight, one per
     /// integration.
     client_sign_ins: crate::client_sign_in::ClientSignIns,
+    /// The folders a person's restore is being made in by this host: no prompt
+    /// of a session working in one starts while it writes.
+    restoring: restore::Restoring,
 }
 
 /// The children a host is running now, by agent.
@@ -915,6 +920,10 @@ impl InProcessSessionRuntime {
         // Loaded from the store, never carried between calls. A restarted
         // process reaches exactly this code path.
         let identity = self.identity(session_id)?;
+        // No prompt starts while the session's folder is restored, or while
+        // a restore of it awaits settling, an answer to a waiting turn's
+        // question among them.
+        self.refuse_while_restoring(session_id)?;
         // A turn waiting on its person's answer takes their next prompt as
         // the answer rather than starting a new turn, so a shell or an
         // editor needs nothing new to answer it. Before the pause's refusal: a
@@ -1398,6 +1407,8 @@ impl InProcessSessionRuntime {
         cancellation: Cancellation,
     ) -> RuntimeResult<TurnOutcome> {
         let identity = self.identity(session_id)?;
+        // As a prompt is refused.
+        self.refuse_while_restoring(session_id)?;
         let reader = self.db.reader()?;
         let session = session_repo::get(&reader, session_id)?
             .ok_or(RuntimeError::SessionNotFound(session_id))?;
@@ -3514,6 +3525,7 @@ impl InProcessSessionRuntime {
             resolver,
             waits: crate::waits::ExecutionWaits::new(config_asks_a_person),
             client_sign_ins: crate::client_sign_in::ClientSignIns::default(),
+            restoring: restore::Restoring::default(),
         };
         built.python = built.python_host();
         built.launch_local_servers();
@@ -4589,6 +4601,9 @@ impl SessionRuntime for InProcessSessionRuntime {
         // start or after an answer; an archived one by nobody until it is
         // unarchived.
         self.refuse_unless_scheduled(session_id, "is not resumed by its host")?;
+        // No turn of a folder being restored, or whose restore awaits
+        // settling, is resumed.
+        self.refuse_while_restoring(session_id)?;
         // A question past its time is expired before a turn is judged
         // resumable: an expiry is an end, and resumes the turn.
         self.expire_lapsed_approvals()?;

@@ -695,7 +695,7 @@ impl TurnRunner<'_> {
                 task_id: Some(task_id),
                 agent_id: handle.agent_id,
             },
-            caused_by,
+            Some(caused_by),
             resumed,
         );
         Some(restore.points.open(taking))

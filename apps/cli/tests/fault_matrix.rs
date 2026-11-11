@@ -2538,6 +2538,529 @@ fn a_host_killed_before_a_spans_close_leaves_its_point_for_the_next_start_to_clo
     );
 }
 
+// ── A person's restore ──────────────────────
+
+/// A session whose one turn fixed line two of the lab's source, its span's
+/// restore point closed: the turn a row undoes.
+fn a_fixed_turn(lab: &Lab) -> (SessionId, TurnId) {
+    let session = lab.session();
+    let output = lab.prompt(session, &[fix_line_two(), answer("fixed")], None);
+    assert!(output.status.success(), "{output:?}");
+    assert!(source(lab).contains("a + b"), "the turn ran");
+    (session, first_turn(lab, session).id)
+}
+
+/// The undo of `turn`, planned and made at once at its plan's digest
+/// through the matrix's hidden command, with `failpoint` set, and `more`
+/// arguments.
+fn undo(
+    lab: &Lab,
+    session: SessionId,
+    turn: TurnId,
+    more: &[&str],
+    failpoint: Option<&str>,
+) -> Output {
+    let repo = lab.repo().display().to_string();
+    let (session, turn) = (session.to_string(), turn.to_string());
+    let mut arguments = vec![
+        "session",
+        "__undo",
+        session.as_str(),
+        "--turn",
+        turn.as_str(),
+        "--workspace",
+        repo.as_str(),
+    ];
+    arguments.extend_from_slice(more);
+    match failpoint {
+        Some(point) if !point.contains('=') => lab.crash(point, &arguments),
+        _ => lab.oath(&arguments, failpoint),
+    }
+}
+
+/// Every restore journal of the lab, oldest first.
+fn journals(lab: &Lab) -> Vec<oath_core::restore::RestoreJournal> {
+    let reader = lab.db().reader().unwrap();
+    let mut statement = reader
+        .prepare("SELECT id FROM restore_journals ORDER BY started_at, id")
+        .unwrap();
+    let ids: Vec<String> = statement
+        .query_map([], |row| row.get(0))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    ids.iter()
+        .map(|id| {
+            oath_store::repository::restore::journal(&reader, id.parse().unwrap())
+                .unwrap()
+                .unwrap()
+        })
+        .collect()
+}
+
+/// The one journal of the lab.
+fn the_journal(lab: &Lab) -> oath_core::restore::RestoreJournal {
+    let mut all = journals(lab);
+    assert_eq!(all.len(), 1, "{all:?}");
+    all.remove(0)
+}
+
+/// The session's status now.
+fn status(lab: &Lab, session: SessionId) -> oath_core::session::SessionStatus {
+    session_repo::get(&lab.db().reader().unwrap(), session)
+        .unwrap()
+        .unwrap()
+        .status
+}
+
+/// The lab's source as it was before the turn.
+const BEFORE: &str = "pub fn add(a: i32, b: i32) -> i32 {\n    a - b\n}\n";
+
+// An undo with no failpoint puts the folder back and, its fork being 's, waits
+// with its folder's outcome recorded; the session archived, learning nothing.
+#[test]
+fn an_undo_puts_the_folder_back_and_waits_for_its_fork() {
+    let lab = Lab::new();
+    let (session, turn) = a_fixed_turn(&lab);
+    let output = undo(&lab, session, turn, &[], None);
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(source(&lab), BEFORE);
+    assert!(staging(&lab).is_empty(), "its staging removed");
+    let journal = the_journal(&lab);
+    assert_eq!(
+        journal.status,
+        oath_core::restore::RestoreJournalStatus::Open
+    );
+    assert_eq!(
+        journal.folder_outcome,
+        Some(oath_core::restore::FolderOutcome::Written)
+    );
+    assert_eq!(
+        status(&lab, session),
+        oath_core::session::SessionStatus::Archived
+    );
+}
+
+/// A command of the turn that makes a file beside the source.
+fn make_a_file() -> Value {
+    call(
+        "exec",
+        json!({ "argv": ["/bin/sh", "-c", "echo made > made.txt"], "timeout_ms": 10_000 }),
+    )
+}
+
+/// A session whose one turn fixed line two of the lab's source and made
+/// `made.txt` by a command: two paths an undo writes, `made.txt` removed
+/// first (its removal the first write, `restore.file_written#1`) and the
+/// source written after.
+fn a_turn_of_two_changes(lab: &Lab) -> (SessionId, TurnId) {
+    let session = lab.session();
+    let output = lab.prompt(
+        session,
+        &[fix_line_two(), make_a_file(), answer("fixed")],
+        None,
+    );
+    assert!(output.status.success(), "{output:?}");
+    assert!(source(lab).contains("a + b"), "the patch ran");
+    assert!(lab.repo().join("made.txt").exists(), "the command ran");
+    (session, first_turn(lab, session).id)
+}
+
+/// A host's start over the data directory, which recovers, whose doctor
+/// may find the restore that waits for its fork, the ninth unit's, a
+/// defect: `oath doctor --repair` exits 0 or 1, never 2.
+fn start_a_host_past_a_waiting_restore(lab: &Lab) {
+    let output = lab.oath(&["doctor", "--repair"], None);
+    assert!(
+        matches!(output.status.code(), Some(0 | 1)),
+        "the host started: {output:?}"
+    );
+}
+
+/// A session whose one turn wrote `notes.txt`, which stood before it, by a
+/// command, and fixed line two of the source: two files an undo writes,
+/// `notes.txt` first (`restore.file_written#1`).
+fn a_turn_of_two_edits(lab: &Lab) -> (SessionId, TurnId) {
+    std::fs::write(lab.repo().join("notes.txt"), "first\n").unwrap();
+    let session = lab.session();
+    let output = lab.prompt(
+        session,
+        &[
+            fix_line_two(),
+            call(
+                "exec",
+                json!({ "argv": ["/bin/sh", "-c", "echo second > notes.txt"],
+                        "timeout_ms": 10_000 }),
+            ),
+            answer("fixed"),
+        ],
+        None,
+    );
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(
+        std::fs::read_to_string(lab.repo().join("notes.txt")).unwrap(),
+        "second\n"
+    );
+    (session, first_turn(lab, session).id)
+}
+
+/// The staging directories standing in the lab's folder.
+fn staging(lab: &Lab) -> Vec<String> {
+    std::fs::read_dir(lab.repo())
+        .unwrap()
+        .flatten()
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .filter(|name| name.starts_with(oath_core::restore::STAGING_PREFIX))
+        .collect()
+}
+
+/// The undo's folder written whole, its staging directories gone, its
+/// outcome recorded and its journal waiting for its fork, the ninth
+/// unit's; the session archived.
+fn written_and_waiting(lab: &Lab, session: SessionId) {
+    assert_eq!(source(lab), BEFORE, "the source is put back");
+    assert!(
+        !lab.repo().join("made.txt").exists(),
+        "what the turn made is gone"
+    );
+    assert!(staging(lab).is_empty(), "{:?}", staging(lab));
+    let journal = the_journal(lab);
+    assert_eq!(
+        journal.status,
+        oath_core::restore::RestoreJournalStatus::Open
+    );
+    assert_eq!(
+        journal.folder_outcome,
+        Some(oath_core::restore::FolderOutcome::Written)
+    );
+    assert!(journal.own_point_id.is_some(), "{journal:?}");
+    assert_eq!(
+        status(lab, session),
+        oath_core::session::SessionStatus::Archived
+    );
+}
+
+/// The undo rolled back whole: the turn's changes as it left them, the
+/// journal `ROLLED_BACK` with its `workspace.restore.rolled_back`, and the
+/// session active again where the restore had archived it.
+fn rolled_back_whole(lab: &Lab, session: SessionId) -> oath_core::event::RestoreRolledBack {
+    assert!(staging(lab).is_empty(), "{:?}", staging(lab));
+    let journal = the_journal(lab);
+    assert_eq!(
+        journal.status,
+        oath_core::restore::RestoreJournalStatus::RolledBack
+    );
+    assert_eq!(
+        status(lab, session),
+        oath_core::session::SessionStatus::Active
+    );
+    lab.events()
+        .into_iter()
+        .find_map(|event| match event.payload {
+            DomainEvent::RestoreRolledBack(rolled) if rolled.restore_id == journal.id => {
+                Some(rolled)
+            }
+            _ => None,
+        })
+        .expect("the rollback is recorded")
+}
+
+// `restore.journal_opened` with `abort`: a host killed once the journal and
+// `workspace.restore.started` committed, before its staging, its archive or any
+// write, leaves the folder as the turn left it; the next start records, makes
+// and probes the staging, takes the restore's own restore point and writes
+// every path, calling no model, and its `finish` archives the session alone.
+#[test]
+fn a_restore_killed_once_its_journal_opened_is_completed_at_the_next_start() {
+    let lab = Lab::new();
+    let (session, turn) = a_turn_of_two_changes(&lab);
+    undo(&lab, session, turn, &[], Some("restore.journal_opened"));
+    assert!(source(&lab).contains("a + b"), "nothing was written");
+    assert_eq!(
+        status(&lab, session),
+        oath_core::session::SessionStatus::Active
+    );
+    assert_eq!(the_journal(&lab).own_point_id, None);
+    start_a_host_past_a_waiting_restore(&lab);
+    written_and_waiting(&lab, session);
+    // Its archive, committed at the start, names the restore and is caused
+    // by the start's recovery.
+    let events = lab.events();
+    let archived = events
+        .iter()
+        .find(|event| {
+            matches!(&event.payload, DomainEvent::SessionArchived(a)
+            if a.restore_id == Some(the_journal(&lab).id))
+        })
+        .expect("the session's archive names the restore");
+    let cause = events
+        .iter()
+        .find(|event| Some(event.id) == archived.causation_id)
+        .unwrap();
+    assert_eq!(cause.event_type.as_str(), "recovery.started");
+}
+
+// `restore.journal_opened` with `full`: a full disk as the journal opens rolls
+// the restore back with the disk's reason, the session never archived and the
+// folder as it was.
+#[test]
+fn a_full_disk_as_a_restore_opens_rolls_it_back_with_the_disks_reason() {
+    let lab = Lab::new();
+    let (session, turn) = a_turn_of_two_changes(&lab);
+    let output = undo(
+        &lab,
+        session,
+        turn,
+        &[],
+        Some("restore.journal_opened=full"),
+    );
+    assert!(output.status.success(), "{output:?}");
+    assert!(source(&lab).contains("a + b"));
+    assert!(lab.repo().join("made.txt").exists());
+    let rolled = rolled_back_whole(&lab, session);
+    assert!(rolled.reason.contains("the disk is full"), "{rolled:?}");
+    assert!(
+        !lab.events()
+            .iter()
+            .any(|event| matches!(&event.payload, DomainEvent::SessionArchived(_))),
+        "never archived"
+    );
+}
+
+// `restore.archiving` with `error`: the store refusing the archive's commit
+// rolls the restore back, the session never archived and nothing written.
+#[test]
+fn an_archive_the_store_refuses_rolls_the_restore_back() {
+    let lab = Lab::new();
+    let (session, turn) = a_turn_of_two_changes(&lab);
+    let output = undo(&lab, session, turn, &[], Some("restore.archiving=error"));
+    assert!(output.status.success(), "{output:?}");
+    assert!(source(&lab).contains("a + b"), "nothing was written");
+    assert!(lab.repo().join("made.txt").exists());
+    let rolled = rolled_back_whole(&lab, session);
+    assert!(
+        rolled.reason.contains("could not be archived"),
+        "{rolled:?}"
+    );
+    assert!(rolled.path.is_none(), "no path changed: {rolled:?}");
+}
+
+// `restore.archived`: a host killed once the archive committed and what the
+// session held was being ended leaves its endings to the next start, swept as a
+// killed archive's are, which calls no model and completes the restore, the
+// folder being as the plan expected.
+#[test]
+fn a_restore_killed_after_its_archive_is_completed_calling_no_model() {
+    let lab = Lab::new();
+    let (session, turn) = a_turn_of_two_changes(&lab);
+    undo(&lab, session, turn, &[], Some("restore.archived"));
+    assert_eq!(
+        status(&lab, session),
+        oath_core::session::SessionStatus::Archived
+    );
+    assert!(source(&lab).contains("a + b"), "nothing was written");
+    start_a_host_past_a_waiting_restore(&lab);
+    written_and_waiting(&lab, session);
+    assert!(
+        !lab.events().iter().any(|event| event.event_type.as_str()
+            == "inference.invocation.started"
+            && event.session_id == Some(session)
+            && event.turn_id.is_none()),
+        "no model was called for the session outside a turn"
+    );
+}
+
+// `restore.exchange_probed` with `abort`: a host killed during a staging
+// directory's probe leaves `probe.a`; the next start removes it, then completes
+// the restore.
+#[test]
+fn a_restore_killed_probing_its_staging_is_completed_at_the_next_start() {
+    let lab = Lab::new();
+    let (session, turn) = a_turn_of_two_changes(&lab);
+    undo(&lab, session, turn, &[], Some("restore.exchange_probed"));
+    let stage = staging(&lab);
+    assert_eq!(stage.len(), 1, "{stage:?}");
+    assert!(lab.repo().join(&stage[0]).join("probe.a").exists());
+    start_a_host_past_a_waiting_restore(&lab);
+    written_and_waiting(&lab, session);
+}
+
+// `restore.exchange_probed` with `error`: a filesystem refusing
+// `RENAME_NOREPLACE` rolls the restore back, nothing archived and nothing
+// written.
+#[test]
+fn a_folder_that_cannot_rename_without_replacing_is_never_restored() {
+    let lab = Lab::new();
+    let (session, turn) = a_turn_of_two_changes(&lab);
+    let output = undo(
+        &lab,
+        session,
+        turn,
+        &[],
+        Some("restore.exchange_probed=error"),
+    );
+    assert!(output.status.success(), "{output:?}");
+    assert!(source(&lab).contains("a + b"));
+    let rolled = rolled_back_whole(&lab, session);
+    assert!(rolled.reason.contains("refuses to rename"), "{rolled:?}");
+    assert!(
+        !lab.events()
+            .iter()
+            .any(|event| matches!(&event.payload, DomainEvent::SessionArchived(_))),
+        "never archived"
+    );
+}
+
+// A host killed while a path's `new.<n>` is written at `0000`
+// (`restore.temporary_written`), with it whole before the path is moved
+// (`restore.resolved`), with the path moved away to its `old.<n>`
+// (`restore.moved_away`), and with the path placed and its moved entry not yet
+// unlinked (`restore.file_written#2`, the source's, after `made.txt`'s
+// removal): each next start judges the temporaries by their own names, then the
+// paths, and completes the restore, calling no model.
+#[test]
+fn a_restore_killed_at_each_of_its_writes_is_completed_at_the_next_start() {
+    for point in [
+        "restore.temporary_written",
+        "restore.resolved",
+        "restore.moved_away",
+        "restore.file_written#2",
+    ] {
+        let lab = Lab::new();
+        let (session, turn) = a_turn_of_two_changes(&lab);
+        undo(&lab, session, turn, &[], Some(point));
+        assert_eq!(staging(&lab).len(), 1, "{point}: the staging stands");
+        start_a_host_past_a_waiting_restore(&lab);
+        written_and_waiting(&lab, session);
+    }
+}
+
+// A, 15, 17, 18 and 21: a host killed after the first write (`notes.txt` put
+// back), the person then editing the source the restore had not yet written, so
+// the next start finds it foreign and rolls back, recording `ROLLING_BACK`
+// first; that start killed once `ROLLING_BACK` is committed
+// (`restore.rolling_back`), once the restore's entry is moved to its
+// `undone.<n>` (`restore.rollback_moved_away`), and once a path is put back
+// (`restore.rollback_written`): the start after continues the rollback, counts
+// a path put back as put back, and ends it, the session unarchived and the
+// person's edit left as they left it.
+#[test]
+fn a_rollback_killed_at_each_of_its_points_is_continued_at_the_next_start() {
+    for point in [
+        "restore.rolling_back",
+        "restore.rollback_moved_away",
+        "restore.rollback_written",
+    ] {
+        let lab = Lab::new();
+        let (session, turn) = a_turn_of_two_edits(&lab);
+        undo(&lab, session, turn, &[], Some("restore.file_written#1"));
+        assert_eq!(
+            std::fs::read_to_string(lab.repo().join("notes.txt")).unwrap(),
+            "first\n",
+            "{point}: the first write"
+        );
+        std::fs::write(lab.repo().join("src/lib.rs"), "the person's own\n").unwrap();
+        lab.crash(point, &["doctor", "--repair"]);
+        assert_eq!(
+            the_journal(&lab).status,
+            oath_core::restore::RestoreJournalStatus::RollingBack,
+            "{point}"
+        );
+        lab.start_a_host();
+        let rolled = rolled_back_whole(&lab, session);
+        assert_eq!(
+            std::fs::read_to_string(lab.repo().join("notes.txt")).unwrap(),
+            "second\n",
+            "{point}: put back"
+        );
+        assert_eq!(
+            source(&lab),
+            "the person's own\n",
+            "{point}: the person's edit left"
+        );
+        assert!(rolled.reason.contains("src/lib.rs"), "{point}: {rolled:?}");
+    }
+}
+
+// `restore.temporary_written` with `full`: a full disk mid-way, `notes.txt`
+// written and the source's `new.<n>` refused, rolls the restore back with the
+// disk's reason; the rollback's own temporary refused by the same full disk,
+// the journal stays `ROLLING_BACK` and the next start, the disk freed,
+// continues the rollback and ends it, every path as the turn left it and the
+// session unarchived.
+#[test]
+fn a_full_disk_mid_way_is_rolled_back_with_the_disks_reason() {
+    let lab = Lab::new();
+    let (session, turn) = a_turn_of_two_edits(&lab);
+    let output = undo(
+        &lab,
+        session,
+        turn,
+        &[],
+        Some("restore.temporary_written#2=full"),
+    );
+    assert!(output.status.success(), "{output:?}");
+    let journal = the_journal(&lab);
+    assert_eq!(
+        journal.status,
+        oath_core::restore::RestoreJournalStatus::RollingBack,
+        "its rollback's own write met the full disk too"
+    );
+    assert!(
+        journal
+            .rollback_reason
+            .as_deref()
+            .is_some_and(|reason| reason.contains("the disk is full")),
+        "{journal:?}"
+    );
+    lab.start_a_host();
+    let rolled = rolled_back_whole(&lab, session);
+    assert!(rolled.reason.contains("the disk is full"), "{rolled:?}");
+    assert_eq!(
+        std::fs::read_to_string(lab.repo().join("notes.txt")).unwrap(),
+        "second\n"
+    );
+    assert!(source(&lab).contains("a + b"));
+}
+
+// `restore.folder_settled`: a host killed once recovery's folder half recorded
+// its outcome, `PUT_BACK`, and before its `finish` leaves the journal unsettled
+// with its outcome; the next start passes the folder by, never judging it
+// again, and commits the rollback's end as recorded, naming no path the
+// rollback put back itself.
+#[test]
+fn a_kill_between_recoverys_halves_keeps_its_outcome() {
+    let lab = Lab::new();
+    let (session, turn) = a_turn_of_two_edits(&lab);
+    undo(&lab, session, turn, &[], Some("restore.file_written#1"));
+    std::fs::write(lab.repo().join("src/lib.rs"), "the person's own\n").unwrap();
+    lab.crash("restore.folder_settled", &["doctor", "--repair"]);
+    let journal = the_journal(&lab);
+    assert_eq!(
+        journal.status,
+        oath_core::restore::RestoreJournalStatus::RollingBack
+    );
+    assert_eq!(
+        journal.folder_outcome,
+        Some(oath_core::restore::FolderOutcome::PutBack)
+    );
+    assert_eq!(
+        std::fs::read_to_string(lab.repo().join("notes.txt")).unwrap(),
+        "second\n",
+        "put back"
+    );
+    // The person changes the put-back path before the next start: read as
+    // recorded, the folder is never judged again, and nothing is undone.
+    std::fs::write(lab.repo().join("notes.txt"), "changed again\n").unwrap();
+    lab.start_a_host();
+    let rolled = rolled_back_whole(&lab, session);
+    assert_ne!(rolled.path.as_deref(), Some("notes.txt"), "{rolled:?}");
+    assert_eq!(
+        std::fs::read_to_string(lab.repo().join("notes.txt")).unwrap(),
+        "changed again\n"
+    );
+}
+
 // Fourth criterion: a catalog row whose content was removed is reported
 // missing.
 #[test]
@@ -5243,21 +5766,11 @@ const CALLED_ONLY: &[&str] = &["restore_point.file_read"];
 
 /// The points placed with the code that reaches them whose rows come with
 /// the unit that drives them through the `oath` binary, each named with
-/// that unit. `restore_point.stored` left with the milestone's; the restore's
-/// engine's eight, placed by its seventh, whose kill tests reach each in
-/// `oath-execution`'s `handle_races`, await the eighth, which makes a restore
-/// of the runtime the binary can be killed. Each leaves this list when its row
-/// is written.
-const AWAITING_ROW: &[&str] = &[
-    "restore.exchange_probed",
-    "restore.temporary_written",
-    "restore.resolved",
-    "restore.moved_away",
-    "restore.file_written",
-    "restore.rolling_back",
-    "restore.rollback_moved_away",
-    "restore.rollback_written",
-];
+/// that unit. `restore_point.stored` left with the milestone's, and the
+/// restore's engine's eight with the eighth, which makes a restore of the
+/// runtime the binary can be killed. Each leaves this list when its row is
+/// written.
+const AWAITING_ROW: &[&str] = &[];
 
 // The list of points is the code's, and the matrix drives each.
 #[test]

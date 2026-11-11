@@ -1309,6 +1309,31 @@ enum SessionCommand {
         #[command(flatten)]
         run: RunArgs,
     },
+    /// Plan the undo of a turn and make it at once, at the plan's digest: in
+    /// a build for the fault injection matrix alone, which kills a host
+    /// while it restores. The person's `oath session undo`, which shows the
+    /// plan first, is the milestone's 's.
+    #[cfg(feature = "fault-injection")]
+    #[command(name = "__undo", hide = true)]
+    UndoAtOnce {
+        /// The session.
+        session: SessionId,
+        /// The turn to undo, with every later one.
+        #[arg(long)]
+        turn: oath_core::ids::TurnId,
+        /// A path to write though it changed since.
+        #[arg(long)]
+        overwrite: Vec<String>,
+        /// A path to write though none of the session's writers changed it.
+        #[arg(long)]
+        include: Vec<String>,
+        /// A path to leave as it is.
+        #[arg(long)]
+        leave: Vec<String>,
+
+        #[command(flatten)]
+        run: RunArgs,
+    },
     /// Delete a session and everything it holds, for good.
     ///
     /// Removes its history, records, kernel saves, checkpoints, working
@@ -1952,6 +1977,44 @@ fn run(cli: &Cli) -> Result<(), CliError> {
                 forked.forked_from,
                 oath_protocol::cursor::EventCursor::from_global_seq(forked.fork_cursor.global_seq),
                 forked.task_id,
+            );
+            Ok(())
+        }
+
+        #[cfg(feature = "fault-injection")]
+        Command::Session(SessionCommand::UndoAtOnce {
+            session,
+            turn,
+            overwrite,
+            include,
+            leave,
+            run,
+        }) => {
+            refuse_if_a_daemon_is_serving(cli)?;
+            let runtime = build_runtime(cli, run)?;
+            let ask = oath_runtime::RestoreAsk {
+                target: oath_core::restore::RestoreTarget::Turn { turn_id: *turn },
+                names: oath_core::restore::PlanNames {
+                    overwrite: overwrite.iter().cloned().collect(),
+                    include: include.iter().cloned().collect(),
+                    leave: leave.iter().cloned().collect(),
+                },
+                diff: false,
+            };
+            let plan = runtime.plan_restore(oath_core::principal::LOCAL_USER, *session, &ask)?;
+            println!("plan {}", plan.digest);
+            let made = run_then_shut_down(
+                &runtime,
+                runtime.restore(
+                    oath_core::principal::LOCAL_USER,
+                    *session,
+                    &ask,
+                    &plan.digest,
+                ),
+            )?;
+            println!(
+                "restore {} {:?} {:?}",
+                made.restore_id, made.status, made.end
             );
             Ok(())
         }
@@ -4233,7 +4296,9 @@ fn build_host(
         artifacts.clone(),
         clock.clone(),
     )
-    .map_err(CliError::Runtime)?;
+    .map_err(CliError::Runtime)?
+    // A restore a dead host left is settled within the host's `[undo]`.
+    .with_undo(config.undo.clone());
     recovery
         .before_runtime(&data_dir, &artifacts)
         .map_err(CliError::Runtime)?;
