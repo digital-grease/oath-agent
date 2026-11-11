@@ -40,11 +40,12 @@
 //! readable by that process until it ends, and one the process itself writes
 //! it already held.
 
+use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
 
 use oath_core::capability::Capability;
 
-use crate::capability::glob::matches_lowered;
+use crate::capability::glob::Lowered;
 
 /// The built-in secret globs, at the system layer.
 ///
@@ -121,22 +122,31 @@ pub fn secret_path_read() -> Capability {
 pub struct SecretRules {
     added: Vec<String>,
     exempt: Vec<String>,
+    /// `added` and `exempt`, each compiled once ([`Lowered`]), for a walk
+    /// that judges every path it meets.
+    compiled: Compiled,
 }
 
-/// The built-in globs and exemptions, in one case, for matching many paths.
-fn built_in_lowered() -> &'static (Vec<String>, Vec<String>) {
-    static LOWERED: std::sync::OnceLock<(Vec<String>, Vec<String>)> = std::sync::OnceLock::new();
-    LOWERED.get_or_init(|| {
-        (
-            BUILT_IN_SECRET_GLOBS
-                .iter()
-                .map(|g| g.to_lowercase())
-                .collect(),
-            BUILT_IN_SECRET_EXEMPT
-                .iter()
-                .map(|g| g.to_lowercase())
-                .collect(),
-        )
+/// A rule set's globs compiled, in one case.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct Compiled {
+    added: Vec<Lowered>,
+    exempt: Vec<Lowered>,
+}
+
+/// The built-in globs and exemptions, in one case, compiled once, for
+/// matching many paths.
+fn built_in_lowered() -> &'static Compiled {
+    static LOWERED: std::sync::OnceLock<Compiled> = std::sync::OnceLock::new();
+    LOWERED.get_or_init(|| Compiled {
+        added: BUILT_IN_SECRET_GLOBS
+            .iter()
+            .map(|g| Lowered::new(&g.to_lowercase()))
+            .collect(),
+        exempt: BUILT_IN_SECRET_EXEMPT
+            .iter()
+            .map(|g| Lowered::new(&g.to_lowercase()))
+            .collect(),
     })
 }
 
@@ -158,9 +168,15 @@ impl SecretRules {
             globs.dedup();
             globs
         };
+        let (added, exempt) = (lowered(added), lowered(exempt));
+        let compiled = Compiled {
+            added: added.iter().map(|g| Lowered::new(g)).collect(),
+            exempt: exempt.iter().map(|g| Lowered::new(g)).collect(),
+        };
         Self {
-            added: lowered(added),
-            exempt: lowered(exempt),
+            added,
+            exempt,
+            compiled,
         }
     }
 
@@ -203,25 +219,64 @@ impl SecretRules {
 
     /// Whether `relative` is itself a secret path, not judging the
     /// directories it lies within: for a walk, which judged them on its way
-    /// down ([`SecretJudge`]).
-    fn judges_leaf(&self, relative: &str) -> bool {
+    /// down ([`SecretJudge`]). What the globs that read a name alone say of
+    /// each name is kept in `names`, so a name a walk meets again, a
+    /// `mod.rs` in every directory, is judged by them once; every other glob is
+    /// matched against the whole path each time.
+    fn judges_leaf(&self, relative: &str, names: &mut HashMap<String, Named>) -> bool {
         let lowered = relative.to_lowercase();
         let parts: Vec<&str> = lowered.split('/').collect();
-        self.judges(&parts)
+        let name = parts.last().copied().unwrap_or("");
+        let named = match names.get(name) {
+            Some(named) => *named,
+            None => {
+                let named = Named {
+                    added: self
+                        .compiled
+                        .added
+                        .iter()
+                        .filter(|g| g.reads_name_alone())
+                        .any(|g| g.matches(&parts, true)),
+                    built_in: built_in_lowered()
+                        .added
+                        .iter()
+                        .filter(|g| g.reads_name_alone())
+                        .any(|g| g.matches(&parts, true)),
+                };
+                names.insert(name.to_owned(), named);
+                named
+            }
+        };
+        if named.added
+            || self
+                .compiled
+                .added
+                .iter()
+                .filter(|g| !g.reads_name_alone())
+                .any(|g| g.matches(&parts, true))
+        {
+            return true;
+        }
+        (named.built_in
+            || built_in_lowered()
+                .added
+                .iter()
+                .filter(|g| !g.reads_name_alone())
+                .any(|g| g.matches(&parts, true)))
+            && !self.exempted(&parts)
     }
 
     /// Whether the path `parts` names, in one case, is secret itself: an
     /// added glob matches it, or a built-in one does and no exemption takes
     /// it away.
     fn judges(&self, parts: &[&str]) -> bool {
-        let path = parts.join("/");
-        if self.added.iter().any(|g| matches_lowered(g, &path, true)) {
+        if self.compiled.added.iter().any(|g| g.matches(parts, true)) {
             return true;
         }
         built_in_lowered()
-            .0
+            .added
             .iter()
-            .any(|g| matches_lowered(g, &path, true))
+            .any(|g| g.matches(parts, true))
             && !self.exempted(parts)
     }
 
@@ -230,12 +285,11 @@ impl SecretRules {
     /// name.
     fn exempted(&self, parts: &[&str]) -> bool {
         (1..=parts.len()).any(|n| {
-            let prefix = parts[..n].join("/");
             built_in_lowered()
-                .1
+                .exempt
                 .iter()
-                .chain(&self.exempt)
-                .any(|g| matches_lowered(g, &prefix, false))
+                .chain(&self.compiled.exempt)
+                .any(|g| g.matches(&parts[..n], false))
         })
     }
 }
@@ -251,6 +305,17 @@ pub struct SecretJudge {
     /// The directories on the way to the last path judged, each with
     /// whether it is, or lies within, a secret path.
     way: Vec<(String, bool)>,
+    /// What the globs that read a name alone said of each name met, in one
+    /// case.
+    names: HashMap<String, Named>,
+}
+
+/// What the globs that read a name alone say of one name: whether an added
+/// one matches it, and whether a built-in one does.
+#[derive(Debug, Clone, Copy)]
+struct Named {
+    added: bool,
+    built_in: bool,
 }
 
 impl SecretJudge {
@@ -260,6 +325,7 @@ impl SecretJudge {
         Self {
             rules,
             way: Vec::new(),
+            names: HashMap::new(),
         }
     }
 
@@ -276,7 +342,7 @@ impl SecretJudge {
             Some((directory, _)) => self.directory(directory),
             None => false,
         };
-        within || self.rules.judges_leaf(relative)
+        within || self.rules.judges_leaf(relative, &mut self.names)
     }
 
     /// Whether the directory `directory` is, or lies within, a secret path,
@@ -302,7 +368,7 @@ impl SecretJudge {
                 .map_or(directory.len(), |slash| at + slash);
             let prefix = &directory[..end];
             if !prefix.is_empty() {
-                secret = secret || self.rules.judges_leaf(prefix);
+                secret = secret || self.rules.judges_leaf(prefix, &mut self.names);
                 self.way.push((prefix.to_owned(), secret));
             }
             at = end + 1;
@@ -685,6 +751,87 @@ mod tests {
             "{:?}",
             started.elapsed()
         );
+    }
+
+    /// The rules judged a path, each glob matched on the joined path by the
+    /// uncompiled matcher: the reference the compiled rules are held.
+    fn reference_secret(rules: &SecretRules, relative: &str) -> Option<String> {
+        use crate::capability::glob::matches_lowered;
+        let judges = |parts: &[&str]| {
+            let path = parts.join("/");
+            if rules
+                .added()
+                .iter()
+                .any(|g| matches_lowered(g, &path, true))
+            {
+                return true;
+            }
+            let lowered = |globs: &[&str]| -> Vec<String> {
+                globs.iter().map(|g| g.to_lowercase()).collect()
+            };
+            let exempted = (1..=parts.len()).any(|n| {
+                let prefix = parts[..n].join("/");
+                lowered(BUILT_IN_SECRET_EXEMPT)
+                    .iter()
+                    .chain(rules.exempt())
+                    .any(|g| matches_lowered(g, &prefix, false))
+            });
+            lowered(BUILT_IN_SECRET_GLOBS)
+                .iter()
+                .any(|g| matches_lowered(g, &path, true))
+                && !exempted
+        };
+        let parts: Vec<&str> = relative
+            .split('/')
+            .filter(|p| !p.is_empty() && *p != ".")
+            .collect();
+        let lowered = parts.join("/").to_lowercase();
+        let lowered: Vec<&str> = lowered.split('/').collect();
+        (1..=parts.len())
+            .find(|&n| judges(&lowered[..n]))
+            .map(|n| parts[..n].join("/"))
+    }
+
+    // The compiled rules, and a walk's judge over them, say of every path of a
+    // varied corpus exactly what the rules said before their globs were
+    // compiled: the built-in list alone, and with globs added and exempted, a
+    // short name, a case and a name that is not ASCII among them, so no secret
+    // path is judged otherwise for a faster scan.
+    #[test]
+    fn the_compiled_rules_judge_every_path_as_the_rules_did() {
+        let (globs, paths) = crate::capability::glob::tests::corpus();
+        let sets = [
+            SecretRules::built_in(),
+            SecretRules::of(
+                vec!["vault".to_owned(), "**/deep/config".to_owned()],
+                vec!["fixtures/**".to_owned(), "*.pem".to_owned()],
+            ),
+            SecretRules::of(
+                globs.iter().take(18).cloned().collect(),
+                globs.iter().skip(18).cloned().collect(),
+            ),
+            SecretRules::of(vec!["**".to_owned()], vec!["**/test*".to_owned()]),
+            SecretRules::of(Vec::new(), vec!["*".to_owned(), "LEGACY".to_owned()]),
+        ];
+        for rules in sets {
+            let rules = Arc::new(rules);
+            let mut judge = SecretJudge::new(Arc::clone(&rules));
+            let mut sorted = paths.clone();
+            sorted.sort();
+            for path in paths.iter().chain(&sorted) {
+                let reference = reference_secret(&rules, path);
+                assert_eq!(rules.secret(path), reference, "{path:?} under {rules:?}");
+                // A walk's judge, which meets a path after the directories
+                // it lies within, over paths a walk could name.
+                if !path.split('/').any(str::is_empty) {
+                    assert_eq!(
+                        judge.is_secret(path),
+                        reference.is_some(),
+                        "{path:?} walked under {rules:?}"
+                    );
+                }
+            }
+        }
     }
 
     // What a policy file adds is secret, and an exemption takes a built-in

@@ -267,11 +267,6 @@ fn decide(
 
     // The folder's past versions within their bound, the oldest kept turn
     // or restore expiring first past it.
-    let held: BTreeSet<ContentDigest> = rows::contents_for_folder(connection, workspace_id)?
-        .into_iter()
-        .filter(|content| content.holders > 0)
-        .map(|content| content.digest)
-        .collect();
     let mut needs: BTreeMap<(SessionId, Of), Vec<ContentDigest>> = BTreeMap::new();
     let mut needed: BTreeMap<ContentDigest, u64> = BTreeMap::new();
     for (key, group) in &groups {
@@ -287,12 +282,18 @@ fn decide(
         }
         needs.insert(*key, digests.into_iter().collect());
     }
+    // Whether a path of the folder's latest state holds each content its
+    // kept points need, asked of that content alone, rather than reading
+    // every content the folder holds.
+    let mut held: BTreeSet<ContentDigest> = BTreeSet::new();
     let mut sizes: BTreeMap<ContentDigest, u64> = BTreeMap::new();
     let mut past = 0u64;
     for digest in needed.keys() {
         let size = rows::blob(connection, digest)?.map_or(0, |blob| blob.size);
         sizes.insert(digest.clone(), size);
-        if !held.contains(digest) {
+        if rows::content(connection, workspace_id, digest)?.is_some_and(|c| c.holders > 0) {
+            held.insert(digest.clone());
+        } else {
             past = past.saturating_add(size);
         }
     }

@@ -130,7 +130,7 @@ impl Lab {
         let latest = self.store.latest_state(folder).unwrap();
         let (whole, bytes) = state::next_blob(latest.as_ref(), state);
         let (digest, _) = self.store.put(&bytes).unwrap();
-        let before = latest.map_or_else(ScanState::new, |l| l.state);
+        let before = latest.map_or_else(ScanState::new, |l| (*l.state).clone());
         let scan = WorkspaceScan {
             id: self.h.world.next_id(),
             workspace_id: folder,
@@ -478,11 +478,11 @@ fn a_sequence_of_differences_reads_back_as_the_whole_state_it_describes() {
     );
     for (scan, expected) in scans.iter().zip(&states) {
         let read = lab.store.state_at(folder, scan.seq).unwrap();
-        assert_eq!(&read.state, expected, "scan #{}", scan.seq);
+        assert_eq!(&*read.state, expected, "scan #{}", scan.seq);
         assert_eq!(read.scan.id, scan.id);
     }
     let latest = lab.store.latest_state(folder).unwrap().unwrap();
-    assert_eq!(latest.state, states[4]);
+    assert_eq!(*latest.state, states[4]);
     assert!(!latest.whole_next);
     // A difference blob is only what changed.
     let StateBlobContent::Difference(difference) = state::decode_state(
@@ -517,7 +517,7 @@ fn a_sequence_of_differences_reads_back_as_the_whole_state_it_describes() {
     let whole = lab.scan(folder, &after_none);
     assert!(whole.whole, "whole after a scan that stored nothing");
     assert_eq!(
-        lab.store.state_at(folder, whole.seq).unwrap().state,
+        *lab.store.state_at(folder, whole.seq).unwrap().state,
         after_none
     );
 
@@ -534,11 +534,11 @@ fn a_sequence_of_differences_reads_back_as_the_whole_state_it_describes() {
         Err(StoreError::NotFound { .. })
     ));
     assert_eq!(
-        lab.store.state_at(folder, scans[1].seq).unwrap().state,
+        *lab.store.state_at(folder, scans[1].seq).unwrap().state,
         states[1]
     );
     assert_eq!(
-        lab.store.state_at(folder, scans[4].seq).unwrap().state,
+        *lab.store.state_at(folder, scans[4].seq).unwrap().state,
         states[4]
     );
 }
@@ -1244,4 +1244,119 @@ fn a_batch_that_fails_leaves_no_blob_that_no_row_names() {
         .store(vec![lab.store.stage(&first).unwrap()])
         .unwrap();
     assert_eq!(lab.store.read(&d1).unwrap(), first);
+}
+
+/// What a folder's latest state says, compared whole.
+fn said(
+    latest: Option<restore::FolderState>,
+) -> Option<(oath_core::ids::WorkspaceScanId, ScanState, u64, u64, bool)> {
+    latest.map(|latest| {
+        (
+            latest.scan.id,
+            (*latest.state).clone(),
+            latest.whole_entries,
+            latest.since_whole,
+            latest.whole_next,
+        )
+    })
+}
+
+// A restore store reads a folder's latest state on from the one it read last,
+// applying only the differences committed since, and says exactly what a store
+// reading the whole sequence says: through differences, a scan that stored
+// nothing, a state whole again, and a state it read made expired under it, the
+// sequence broken where it was read.
+#[test]
+fn a_folders_latest_state_read_on_from_the_last_is_the_sequences() {
+    let lab = Lab::new();
+    let folder = lab.folder("/repo");
+    let fresh = || {
+        RestoreStore::open_existing(
+            lab.h.dir.path().join("restore"),
+            Arc::clone(&lab.h.db),
+            lab.h.clock.clone(),
+        )
+    };
+    let same = |what: &str| {
+        let kept = lab.store.latest_state(folder);
+        let read = fresh().latest_state(folder);
+        match (kept, read) {
+            (Ok(kept), Ok(read)) => assert_eq!(said(kept), said(read), "{what}"),
+            (kept, read) => assert_eq!(kept.is_err(), read.is_err(), "{what}"),
+        }
+    };
+    same("a folder with no scan");
+    let mut state = state_of((0..12).map(|n| lab.file(&format!("f{n:02}"), &[n])));
+    let mut scans = vec![lab.scan(folder, &state)];
+    same("one whole state");
+    for n in 0..4u8 {
+        state
+            .insert(lab.file(&format!("f{n:02}"), &[100 + n]))
+            .unwrap();
+        scans.push(lab.scan(folder, &state));
+        same("read on through a difference");
+        same("and read again, unchanged");
+    }
+    lab.unstored(folder);
+    same("a scan that stored nothing after it");
+    state.insert(lab.file("g", b"g")).unwrap();
+    scans.push(lab.scan(folder, &state));
+    same("whole again after it");
+    state.insert(lab.file("h", b"h")).unwrap();
+    scans.push(lab.scan(folder, &state));
+    same("a difference after the whole one");
+    // The scan the store read last made expired under it, the sequence
+    // broken where it read: read whole, or refused, as the sequence says.
+    let c = rusqlite::Connection::open(lab.h.dir.path().join("state.db")).unwrap();
+    c.busy_timeout(Duration::from_secs(5)).unwrap();
+    let last = scans.last().unwrap().id;
+    state.insert(lab.file("i", b"i")).unwrap();
+    scans.push(lab.scan(folder, &state));
+    c.execute(
+        "UPDATE workspace_scans SET status = 'EXPIRED', state_digest = NULL WHERE id = ?1",
+        [last.to_string()],
+    )
+    .unwrap();
+    same("a state read last made expired, the sequence broken");
+}
+
+// The contents a scan's last commit finds gone, asked in one statement, are
+// exactly those with no blob row, in the order given, each as often as it was
+// given.
+#[test]
+fn the_contents_found_gone_at_a_commit_are_those_with_no_blob_row() {
+    let lab = Lab::new();
+    let kept: Vec<ContentDigest> = (0..5u8)
+        .map(|n| lab.file(&format!("f{n}"), &[n, n]).state.digest.unwrap())
+        .collect();
+    let gone: Vec<ContentDigest> = (0..5u8)
+        .map(|n| {
+            ContentDigest::new(
+                oath_core::artifact::DigestAlgorithm::Blake3,
+                vec![200 + n; 32],
+            )
+            .unwrap()
+        })
+        .collect();
+    let asked = vec![
+        gone[0].clone(),
+        kept[0].clone(),
+        gone[1].clone(),
+        kept[1].clone(),
+        gone[0].clone(),
+        kept[4].clone(),
+        gone[4].clone(),
+    ];
+    let reader = lab.h.db.reader().unwrap();
+    assert_eq!(
+        rows::missing_blobs(&reader, &asked).unwrap(),
+        vec![
+            gone[0].clone(),
+            gone[1].clone(),
+            gone[0].clone(),
+            gone[4].clone()
+        ]
+    );
+    assert!(rows::missing_blobs(&reader, &kept).unwrap().is_empty());
+    assert!(rows::missing_blobs(&reader, &[]).unwrap().is_empty());
 }

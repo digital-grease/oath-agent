@@ -115,7 +115,7 @@ fn scan_record(lab: &Lab, scan: &RestoreScan) -> (WorkspaceScan, Vec<StateMutati
         stored_bytes: scan.stored_bytes,
         taken_at: lab.world.now(),
     };
-    let before = latest.map_or_else(ScanState::new, |latest| latest.state.clone());
+    let before = latest.map_or_else(ScanState::new, |latest| (*latest.state).clone());
     let changes = before.holder_changes(&scan.state);
     let mutations = vec![
         StateMutation::InsertWorkspaceScan(Box::new(row.clone())),

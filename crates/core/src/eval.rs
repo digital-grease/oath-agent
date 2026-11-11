@@ -532,8 +532,8 @@ pub struct RoutingRegretRunEntry {
     pub run_id: String,
 }
 
-/// A runtime benchmark (initial nine). Closed: a benchmark joins this list with
-/// the code that runs it.
+/// A runtime benchmark (initial nine, and the tenth). Closed: a benchmark joins
+/// this list with the code that runs it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum Benchmark {
@@ -555,11 +555,13 @@ pub enum Benchmark {
     PythonHostCall,
     /// A one-shot `exec` in the sandbox, start to exit.
     SandboxExec,
+    /// A restore point's scans of a folder, each with its record.
+    RestorePoint,
 }
 
 impl Benchmark {
     /// Every benchmark, order.
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 10] = [
         Self::EventCommit,
         Self::EventFanout,
         Self::ContextCompilation,
@@ -569,6 +571,7 @@ impl Benchmark {
         Self::SessionAttach,
         Self::PythonHostCall,
         Self::SandboxExec,
+        Self::RestorePoint,
     ];
 }
 

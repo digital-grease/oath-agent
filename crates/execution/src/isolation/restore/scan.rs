@@ -15,7 +15,7 @@ use rustix::io::Errno;
 use oath_core::artifact::ContentDigest;
 use oath_core::restore::{
     EntryKind, EntryState, FileIdentity, LeftOutDirectory, MAX_LEFT_OUT_NAMED,
-    MAX_LINK_TARGET_BYTES, NotKept, PERMISSION_BITS, RestoreCoverage, ScanEntry,
+    MAX_LINK_TARGET_BYTES, NotKept, PERMISSION_BITS, RestoreCoverage,
 };
 use oath_core::workspace::check_workspace_path;
 use oath_store::repository::restore as restore_rows;
@@ -108,18 +108,19 @@ pub(crate) fn run(
         store: host.store,
         holding: host.store.holding()?,
         git: host.git,
-        previous: latest.as_ref().map(|latest| &latest.state),
-        previous_held: latest
+        previous: latest.as_ref().map(|latest| &*latest.state),
+        previous_at: latest
             .as_ref()
-            .map(|latest| latest.state.held().into_keys().collect())
+            .map(|latest| latest.state.iter().collect())
             .unwrap_or_default(),
+        previous_held: None,
         trusted_before,
         old: old.unwrap_or_default(),
         memory: Memory::default(),
         secrets: SecretJudge::new(Arc::clone(&host.secrets)),
         regions: Vec::new(),
         contexts: HashMap::new(),
-        verdicts: BTreeMap::new(),
+        verdicts: HashMap::new(),
         entries: BTreeMap::new(),
         stack: Vec::new(),
         to_enter: HashSet::new(),
@@ -193,11 +194,7 @@ pub(crate) fn run(
         linked,
         ..
     } = scanning;
-    let state = ScanState::from_entries(
-        entries
-            .into_iter()
-            .map(|(path, state)| ScanEntry { path, state }),
-    )?;
+    let state = ScanState::from_map(entries)?;
     let mut not_kept: BTreeMap<NotKept, u64> = BTreeMap::new();
     for (_, entry) in state.iter() {
         if let Some(why) = entry.not_kept {
@@ -229,11 +226,12 @@ pub(crate) fn run(
         RestoreCoverage::Whole
     };
     let left_out = left_out(&state, large, left);
-    let stored_set: BTreeSet<&ContentDigest> = stored.iter().collect();
+    let stored_set: HashSet<&ContentDigest> = stored.iter().collect();
     let reused = state
-        .held()
-        .into_keys()
+        .iter()
+        .filter_map(|(_, entry)| oath_store::restore::state::held(entry))
         .filter(|digest| !stored_set.contains(digest))
+        .cloned()
         .collect();
     let memory = Memory { verdicts, ..memory };
     Ok(RestoreScan {
@@ -399,8 +397,11 @@ struct Scanning<'a> {
     git: Option<&'a Git>,
     /// The folder's latest stored state.
     previous: Option<&'a ScanState>,
-    /// Every content it holds, in the store already.
-    previous_held: HashSet<ContentDigest>,
+    /// Its entries by path, for the lookup of each file the walk meets.
+    previous_at: HashMap<&'a str, &'a EntryState>,
+    /// Every content it holds, in the store already: read from it the
+    /// first time a file is read, since a scan that reads none needs none.
+    previous_held: Option<HashSet<ContentDigest>>,
     /// A change time before which the latest state's identity of a file is
     /// trusted: a tick before the scan that recorded it began, `None` where
     /// that is not known and every file is read.
@@ -412,7 +413,8 @@ struct Scanning<'a> {
     secrets: SecretJudge,
     regions: Vec<Region>,
     contexts: HashMap<String, Context>,
-    verdicts: BTreeMap<String, bool>,
+    /// Git's verdicts, as [`Memory::verdicts`] keeps them.
+    verdicts: HashMap<String, HashMap<String, bool>>,
     entries: BTreeMap<String, EntryState>,
     /// The directories entered and not yet left.
     stack: Vec<String>,
@@ -600,6 +602,15 @@ impl Scanning<'_> {
             .is_some_and(|before| identity.changed_nanos < before)
     }
 
+    /// Git's verdict on `path`, if it was asked or its last one stands.
+    fn verdict(&self, path: &str) -> Option<bool> {
+        let (directory, name) = path.rsplit_once('/').unwrap_or(("", path));
+        self.verdicts
+            .get(directory)
+            .and_then(|verdicts| verdicts.get(name))
+            .copied()
+    }
+
     fn put(&mut self, path: String, state: EntryState) {
         self.entries.insert(path, state);
     }
@@ -637,7 +648,7 @@ impl Scanning<'_> {
             return Some(reason);
         }
         let git = self.git;
-        let verdict = self.verdicts.get(path).copied();
+        let verdict = self.verdict(path);
         let region = &mut self.regions[context.region];
         let reason = match (&region.kind, verdict) {
             (Kind::NoRepository, _) => return None,
@@ -687,8 +698,9 @@ impl Scanning<'_> {
         budget: &mut Budget,
     ) -> std::io::Result<()> {
         let unchanged = self
-            .previous
-            .and_then(|previous| previous.get(&path))
+            .previous_at
+            .get(path.as_str())
+            .copied()
             .filter(|previous| {
                 previous.kind == EntryKind::File
                     && previous.not_kept.is_none()
@@ -817,9 +829,21 @@ impl Scanning<'_> {
     ) -> std::io::Result<()> {
         let digest = manifest::hash_bytes(bytes);
         let size = bytes.len() as u64;
+        let previous = self.previous;
+        let previous_held = self.previous_held.get_or_insert_with(|| {
+            previous
+                .map(|previous| {
+                    previous
+                        .iter()
+                        .filter_map(|(_, entry)| oath_store::restore::state::held(entry))
+                        .cloned()
+                        .collect()
+                })
+                .unwrap_or_default()
+        });
         let known = self.present.contains(&digest)
             || self.staged_digests.contains(&digest)
-            || self.previous_held.contains(&digest)
+            || previous_held.contains(&digest)
             || self.carry(self.holding.contains(&digest))?;
         if !known {
             if self.present_bytes.saturating_add(size) > self.bounds.folder_bytes {
@@ -1082,7 +1106,13 @@ impl Visitor for Scanning<'_> {
                 return Admit::Skip;
             }
         }
-        if name.to_str().is_none() || check_workspace_path(&written(shown)).is_err() {
+        // The directory it is listed in was admitted, as every directory a
+        // scan enters is, so its path is a workspace path and this one is
+        // exactly when its name is.
+        if name
+            .to_str()
+            .is_none_or(|name| check_workspace_path(name).is_err())
+        {
             Admit::Other
         } else {
             Admit::Judge
@@ -1135,27 +1165,39 @@ impl Visitor for Scanning<'_> {
             let key = self.regions[context.region].key(&directory);
             context.verdicts_valid &= self.stands(&key, identity);
             self.memory.ignore_files.insert(key, identity);
+            // The verdicts the last scan was given for the directory's
+            // entries, where they stand, each carried over for an entry it
+            // lists still; the rest asked.
+            let mut stood = if context.verdicts_valid {
+                self.old.verdicts.remove(&directory).unwrap_or_default()
+            } else {
+                HashMap::new()
+            };
+            let mut verdicts = HashMap::with_capacity(names.len());
             let mut asking = Vec::new();
             for name in names {
                 let Some(name) = name.to_str() else { continue };
                 if manifest::skipped(OsStr::new(name)) {
                     continue;
                 }
-                let path = join(&directory, name);
-                if check_workspace_path(&path).is_err() {
+                // The directory's path is a workspace path, as every
+                // directory a scan lists is (`admit`): its entry's path is
+                // one exactly when its name is.
+                if check_workspace_path(name).is_err() {
                     continue;
                 }
-                if context.verdicts_valid
-                    && let Some(verdict) = self.old.verdicts.get(&path)
-                {
-                    self.verdicts.insert(path, *verdict);
+                if let Some((name, verdict)) = stood.remove_entry(name) {
+                    verdicts.insert(name, verdict);
                     continue;
                 }
-                asking.push(path);
+                asking.push(name);
             }
             if !asking.is_empty() {
                 let region = &mut self.regions[context.region];
-                let under: Vec<String> = asking.iter().map(|path| region.under_top(path)).collect();
+                let under: Vec<String> = asking
+                    .iter()
+                    .map(|name| region.under_top(&join(&directory, name)))
+                    .collect();
                 let answered = match &mut region.kind {
                     Kind::Judged(asked) => {
                         asked.ask_all(&under.iter().map(String::as_str).collect::<Vec<_>>())
@@ -1164,12 +1206,15 @@ impl Visitor for Scanning<'_> {
                 };
                 match answered {
                     Ok(answers) => {
-                        for (path, ignored) in asking.into_iter().zip(answers) {
-                            self.verdicts.insert(path, ignored);
+                        for (name, ignored) in asking.into_iter().zip(answers) {
+                            verdicts.insert(name.to_owned(), ignored);
                         }
                     }
                     Err(error) => region.unanswered(error.to_string()),
                 }
+            }
+            if !verdicts.is_empty() {
+                self.verdicts.insert(directory.clone(), verdicts);
             }
         }
         self.contexts.insert(directory, context);
@@ -1220,7 +1265,7 @@ impl Visitor for Scanning<'_> {
             self.put(path.clone(), directory_entry(mode, None));
             return Ok(self.enter(path, context));
         }
-        let verdict = self.verdicts.get(&path).copied();
+        let verdict = self.verdict(&path);
         let reason = match (&self.regions[context.region].kind, verdict) {
             (Kind::NoRepository, _) | (Kind::Judged(_) | Kind::Unanswered(_), Some(false)) => None,
             (_, Some(true)) => Some(NotKept::Ignored),

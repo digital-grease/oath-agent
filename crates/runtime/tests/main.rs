@@ -57,6 +57,7 @@ mod extensions_acceptance;
 mod extensions_seams;
 mod follow_ups_acceptance;
 mod hardening_acceptance;
+mod undo_acceptance;
 mod python_acceptance;
 mod memory_acceptance;
 mod context_compiler_acceptance;

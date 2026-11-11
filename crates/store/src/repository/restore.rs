@@ -978,17 +978,23 @@ pub fn contents_for_folder(
     connection: &Connection,
     workspace_id: WorkspaceId,
 ) -> StoreResult<Vec<RestoreContent>> {
-    let mut statement = connection
-        .prepare("SELECT digest FROM restore_contents WHERE workspace_id = ?1 ORDER BY digest")?;
-    let digests: Vec<String> = statement
-        .query_map([workspace_id.to_string()], |row| row.get(0))?
-        .collect::<Result<_, _>>()?;
-    let mut out = Vec::with_capacity(digests.len());
-    for raw in digests {
-        let digest = digest_from_sql(CONTENTS, "digest", &raw)?;
-        if let Some(found) = content(connection, workspace_id, &digest)? {
-            out.push(found);
-        }
+    // One statement, each row read as `content` reads it.
+    let mut statement = connection.prepare(
+        "SELECT digest, holders, released_seq FROM restore_contents
+         WHERE workspace_id = ?1 ORDER BY digest",
+    )?;
+    let mut rows = statement.query([workspace_id.to_string()])?;
+    let mut out = Vec::new();
+    while let Some(row) = rows.next()? {
+        out.push(RestoreContent {
+            workspace_id,
+            digest: digest_from_sql(CONTENTS, "digest", &column::<String>(row, 0)?)?,
+            holders: u64_from_sql(CONTENTS, "holders", column(row, 1)?)?,
+            released_seq: row
+                .get::<_, Option<i64>>(2)?
+                .map(|seq| u64_from_sql(CONTENTS, "released_seq", seq))
+                .transpose()?,
+        });
     }
     Ok(out)
 }
@@ -1035,16 +1041,48 @@ pub(crate) fn remove_blob_row(tx: &Transaction<'_>, digest: &ContentDigest) -> S
 /// # Errors
 ///
 /// Returns the store's error if the rows cannot be read.
+///
+/// Asked in one statement, the digests given as one array, so a scan of
+/// fifty thousand files that reused as many checks them all at once rather
+/// than by as many statements: each is looked up in `restore_blobs` by its key,
+/// the same lookup one by one made.
 pub fn missing_blobs<'a>(
     connection: &Connection,
     digests: impl IntoIterator<Item = &'a ContentDigest>,
 ) -> StoreResult<Vec<ContentDigest>> {
-    let mut statement = connection.prepare("SELECT 1 FROM restore_blobs WHERE digest = ?1")?;
-    let mut gone = Vec::new();
-    for digest in digests {
-        if !statement.exists([digest.to_string()])? {
-            gone.push(digest.clone());
+    let digests: Vec<&ContentDigest> = digests.into_iter().collect();
+    if digests.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut asked = String::with_capacity(digests.len() * 74 + 2);
+    asked.push('[');
+    for (n, digest) in digests.iter().enumerate() {
+        if n > 0 {
+            asked.push(',');
         }
+        // A digest's text is `<algorithm>:<hex>`, which JSON writes as it
+        // is.
+        asked.push('"');
+        asked.push_str(&digest.to_string());
+        asked.push('"');
+    }
+    asked.push(']');
+    let mut statement = connection.prepare(
+        "SELECT CAST(asked.key AS INTEGER) FROM json_each(?1) AS asked
+         WHERE NOT EXISTS (SELECT 1 FROM restore_blobs WHERE digest = asked.value)
+         ORDER BY asked.key",
+    )?;
+    let mut rows = statement.query([asked])?;
+    let mut gone = Vec::new();
+    while let Some(row) = rows.next()? {
+        let at: i64 = row.get(0)?;
+        let digest = usize::try_from(at)
+            .ok()
+            .and_then(|at| digests.get(at))
+            .ok_or_else(|| {
+                StoreError::corrupt("restore_blobs", "digest", "a digest asked of none given")
+            })?;
+        gone.push((*digest).clone());
     }
     Ok(gone)
 }

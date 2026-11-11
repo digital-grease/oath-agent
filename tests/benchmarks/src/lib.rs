@@ -16,11 +16,12 @@
 //! * a regression is reported per dimension against a stored baseline, and
 //!   accepting one is a recorded act with a reason ([`compare`]).
 //!
-//! # The nine
+//! # The ten
 //!
-//! Initial benchmarks, each at a smoke size small enough for CI (`tests/smoke.rs`) and a
-//! full size run by hand on controlled hardware ([`benches`]). Results go to an
-//! evaluation store, `eval.db`, and to JSON ([`result`]).
+//! Initial nine, and the tenth added, a restore point's scans of a folder, each at a
+//! smoke size small enough for CI (`tests/smoke.rs`) and a full size run by hand on
+//! controlled hardware ([`benches`]). Results go to an evaluation store, `eval.db`, and
+//! to JSON ([`result`]).
 //!
 //! This crate is a workspace member beside the provider contract suite and
 //! never part of the installed binary; it measures the host from outside,

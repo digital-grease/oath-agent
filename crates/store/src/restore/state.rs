@@ -14,6 +14,7 @@
 //! the same bytes and the same digest. Neither is an artifact: no event
 //! names one, and they go with the restore store's rows.
 
+use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
@@ -22,6 +23,7 @@ use oath_core::artifact::ContentDigest;
 use oath_core::restore::{
     ChangeCounts, ChangeListEntry, EntryKind, EntryState, ScanEntry, WorkspaceScan,
 };
+use oath_core::workspace::check_workspace_path;
 
 use crate::error::{StoreError, StoreResult};
 
@@ -97,6 +99,22 @@ impl ScanState {
         Ok(state)
     }
 
+    /// A state of `entries`, already one by path, each validated as
+    /// [`Self::from_entries`] validates it: for a scan, which records its
+    /// entries by path as it walks, without building the map again.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Domain`] for an entry that does not hold
+    /// together.
+    pub fn from_map(entries: BTreeMap<String, EntryState>) -> StoreResult<Self> {
+        for (path, state) in &entries {
+            check_workspace_path(path)?;
+            state.validate()?;
+        }
+        Ok(Self { entries })
+    }
+
     /// Record `entry`, validated, in place of what its path held.
     ///
     /// # Errors
@@ -107,6 +125,15 @@ impl ScanState {
         entry.validate()?;
         self.entries.insert(entry.path, entry.state);
         Ok(())
+    }
+
+    /// Every path of this state and of `other`, once each in path order,
+    /// with what each holds there: the two walked together.
+    pub fn merged<'a>(
+        &'a self,
+        other: &'a Self,
+    ) -> impl Iterator<Item = (&'a str, Option<&'a EntryState>, Option<&'a EntryState>)> + 'a {
+        merged(&self.entries, &other.entries)
     }
 
     /// What the state holds at `path`.
@@ -137,17 +164,21 @@ impl ScanState {
     /// What changed from this state to `newer`: every path whose entry
     /// differs in anything, a file's identity included, since the next
     /// scan reuses a file's content by its identity.
+    ///
+    /// The two states walked together in path order, each path compared
+    /// once.
     #[must_use]
     pub fn difference(&self, newer: &Self) -> StateDifference {
         let mut out = StateDifference::default();
-        for (path, entry) in &newer.entries {
-            if self.entries.get(path) != Some(entry) {
-                out.changed.insert(path.clone(), entry.clone());
-            }
-        }
-        for path in self.entries.keys() {
-            if !newer.entries.contains_key(path) {
-                out.removed.insert(path.clone());
+        for (path, was, now) in merged(&self.entries, &newer.entries) {
+            match (was, now) {
+                (_, Some(now)) if was != Some(now) => {
+                    out.changed.insert(path.to_owned(), now.clone());
+                }
+                (Some(_), None) => {
+                    out.removed.insert(path.to_owned());
+                }
+                _ => {}
             }
         }
         out
@@ -180,18 +211,63 @@ impl ScanState {
     /// many more paths hold it, or fewer, in digest order and leaving out
     /// those that do not move: what a scan's commit records with
     /// [`crate::StateMutation::HoldRestoreContents`].
+    ///
+    /// Each path's own move summed: one more for what it holds now, one
+    /// fewer for what it held, the two states walked together in path
+    /// order, so a scan that changed two hundred paths of fifty thousand
+    /// counts two hundred moves rather than every content twice; the sum is the
+    /// difference of the two states' `held`.
     #[must_use]
     pub fn holder_changes(&self, newer: &Self) -> Vec<(ContentDigest, i64)> {
-        let (before, after) = (self.held(), newer.held());
         let mut moved: BTreeMap<ContentDigest, i64> = BTreeMap::new();
-        for (digest, n) in &after {
-            *moved.entry(digest.clone()).or_default() += i64::try_from(*n).unwrap_or(i64::MAX);
-        }
-        for (digest, n) in &before {
-            *moved.entry(digest.clone()).or_default() -= i64::try_from(*n).unwrap_or(i64::MAX);
+        let mut moves = |was: Option<&EntryState>, now: Option<&EntryState>| {
+            let (was, now) = (was.and_then(held), now.and_then(held));
+            if was == now {
+                return;
+            }
+            if let Some(digest) = now {
+                *moved.entry(digest.clone()).or_default() += 1;
+            }
+            if let Some(digest) = was {
+                *moved.entry(digest.clone()).or_default() -= 1;
+            }
+        };
+        for (_, was, now) in merged(&self.entries, &newer.entries) {
+            moves(was, now);
         }
         moved.into_iter().filter(|(_, delta)| *delta != 0).collect()
     }
+}
+
+/// Every path of `before` and of `after`, once each in path order, with
+/// what each holds there: the two walked together.
+fn merged<'a>(
+    before: &'a BTreeMap<String, EntryState>,
+    after: &'a BTreeMap<String, EntryState>,
+) -> impl Iterator<Item = (&'a str, Option<&'a EntryState>, Option<&'a EntryState>)> + 'a {
+    let mut before = before.iter().peekable();
+    let mut after = after.iter().peekable();
+    std::iter::from_fn(move || {
+        let order = match (before.peek(), after.peek()) {
+            (None, None) => return None,
+            (Some(_), None) => Ordering::Less,
+            (None, Some(_)) => Ordering::Greater,
+            (Some((path, _)), Some((other, _))) => path.cmp(other),
+        };
+        Some(match order {
+            Ordering::Less => before
+                .next()
+                .map(|(path, was)| (path.as_str(), Some(was), None))?,
+            Ordering::Greater => after
+                .next()
+                .map(|(path, now)| (path.as_str(), None, Some(now)))?,
+            Ordering::Equal => {
+                let (path, was) = before.next()?;
+                let (_, now) = after.next()?;
+                (path.as_str(), Some(was), Some(now))
+            }
+        })
+    })
 }
 
 fn twice() -> StoreError {
@@ -342,8 +418,9 @@ pub const WHOLE_AGAIN_PAST: (u64, u64) = (1, 2);
 pub struct FolderState {
     /// The scan whose state it is.
     pub scan: WorkspaceScan,
-    /// Its state.
-    pub state: ScanState,
+    /// Its state, shared: the restore store keeps the latest it read of a
+    /// folder (`super::RestoreStore::latest_state`).
+    pub state: std::sync::Arc<ScanState>,
     /// The entries of the last whole state at or before it.
     pub whole_entries: u64,
     /// The entries every difference since that whole state holds, this
@@ -506,6 +583,115 @@ mod tests {
         .unwrap()
     }
 
+    /// States of up to forty paths, each a file of one of four contents,
+    /// one not kept, a directory, or absent, from a fixed sequence: a
+    /// corpus for holding the states' walks to what they replace.
+    fn states() -> Vec<ScanState> {
+        let mut seed: u64 = 0x5ca9_0013;
+        let mut next = |bound: u64| {
+            seed = seed
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (seed >> 33) % bound
+        };
+        (0..60)
+            .map(|_| {
+                let mut entries = Vec::new();
+                for n in 0..40 {
+                    let path = format!("d{}/f{n:02}", n % 3);
+                    let mut entry = file(&path, 0);
+                    match next(7) {
+                        0 | 1 => continue,
+                        2 => {
+                            entry.state.not_kept = Some(oath_core::restore::NotKept::TooLarge);
+                            entry.state.digest = None;
+                        }
+                        3 => {
+                            entry.state = EntryState {
+                                kind: EntryKind::Directory,
+                                mode: Some(0o755),
+                                size: None,
+                                digest: None,
+                                link_target: None,
+                                identity: None,
+                                not_kept: None,
+                            };
+                        }
+                        k => {
+                            entry = file(&path, u8::try_from(k + next(2)).unwrap());
+                        }
+                    }
+                    entries.push(entry);
+                }
+                ScanState::from_entries(entries).unwrap()
+            })
+            .collect()
+    }
+
+    // Walking two states together finds exactly what the path-by-path
+    // comparison found: a difference that changes and removes the same paths,
+    // and holders moved by each content's count in the newer state less its
+    // count in the older, whatever the two hold.
+    #[test]
+    fn walking_two_states_together_finds_what_comparing_each_path_found() {
+        let states = states();
+        for older in &states {
+            for newer in states.iter().take(12) {
+                let mut changed = BTreeMap::new();
+                let mut removed = BTreeSet::new();
+                for (path, entry) in &newer.entries {
+                    if older.entries.get(path) != Some(entry) {
+                        changed.insert(path.clone(), entry.clone());
+                    }
+                }
+                for path in older.entries.keys() {
+                    if !newer.entries.contains_key(path) {
+                        removed.insert(path.clone());
+                    }
+                }
+                assert_eq!(
+                    older.difference(newer),
+                    StateDifference { changed, removed }
+                );
+                let mut moved: BTreeMap<ContentDigest, i64> = BTreeMap::new();
+                for (digest, n) in newer.held() {
+                    *moved.entry(digest).or_default() += i64::try_from(n).unwrap();
+                }
+                for (digest, n) in older.held() {
+                    *moved.entry(digest).or_default() -= i64::try_from(n).unwrap();
+                }
+                moved.retain(|_, delta| *delta != 0);
+                assert_eq!(
+                    older.holder_changes(newer),
+                    moved.into_iter().collect::<Vec<_>>()
+                );
+                let mut applied = older.clone();
+                applied.apply(&older.difference(newer));
+                assert_eq!(&applied, newer);
+            }
+        }
+    }
+
+    // A state made of a scan's map of entries holds them as one made entry by
+    // entry does, each validated.
+    #[test]
+    fn a_state_of_a_scans_map_is_validated_as_one_of_its_entries() {
+        for state in states() {
+            assert_eq!(ScanState::from_map(state.entries.clone()).unwrap(), state);
+        }
+        let mut bad = BTreeMap::new();
+        bad.insert(".git/config".to_owned(), file("x", 1).state);
+        assert!(ScanState::from_map(bad).is_err(), "no workspace path");
+        let mut torn = BTreeMap::new();
+        let mut entry = file("x", 1).state;
+        entry.mode = None;
+        torn.insert("x".to_owned(), entry);
+        assert!(
+            ScanState::from_map(torn).is_err(),
+            "an entry that does not hold together"
+        );
+    }
+
     // A state's blob is read only as the form its scan's row records, in this
     // build's form, its entries in path order and each once, a whole one
     // removing nothing and a difference never changing and removing one path at
@@ -570,7 +756,7 @@ mod tests {
         assert!(next_blob(None, &first).0, "a folder's first");
         let latest = |since_whole, whole_next| FolderState {
             scan: scan(1, true),
-            state: first.clone(),
+            state: std::sync::Arc::new(first.clone()),
             whole_entries: 4,
             since_whole,
             whole_next,

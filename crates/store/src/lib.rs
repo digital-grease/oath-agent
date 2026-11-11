@@ -103,7 +103,15 @@
 //! orphans removed at a host's start, its temporaries and, past the grace, what
 //! no row names; and doctor's `restore_content_missing`, `restore_points_held`
 //! and `holders` checked as `index_stale` and rebuilt
-//! ([`doctor::restore_store`], [`doctor::rebuild_restore_holders`]).
+//! ([`doctor::restore_store`], [`doctor::rebuild_restore_holders`]). Made a
+//! scan's record cheaper with no rule loosened: a folder's latest state read on
+//! from the one the store read last, the rows from its whole state checked as
+//! [`restore::RestoreStore::state_at`] checks them ([`restore::STATES_KEPT`]); a
+//! batch's temporaries synced at once before the writer is taken, and its shards
+//! under it ([`restore::SYNCED_AT_ONCE`]); a commit's reused contents checked in
+//! one statement ([`repository::restore::missing_blobs`]); two states compared
+//! by walking them together ([`restore::ScanState::merged`]); and an expiry pass
+//! asking only of the contents its kept points need.
 //!
 //! # The shape of the thing
 //!

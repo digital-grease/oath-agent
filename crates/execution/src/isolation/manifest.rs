@@ -173,13 +173,17 @@ struct Scanning {
     secret_files: std::collections::HashSet<(u64, u64)>,
 }
 
-/// `shown` as a manifest writes it, `/`-separated.
+/// `shown` as a manifest writes it, `/`-separated: each of its
+/// components, lossily, joined by `/`, written into one string.
 pub(crate) fn written(shown: &Path) -> String {
-    shown
-        .iter()
-        .map(|name| name.to_string_lossy())
-        .collect::<Vec<_>>()
-        .join("/")
+    let mut out = String::with_capacity(shown.as_os_str().len());
+    for (n, name) in shown.iter().enumerate() {
+        if n > 0 {
+            out.push('/');
+        }
+        out.push_str(&name.to_string_lossy());
+    }
+    out
 }
 
 impl Visitor for Scanning {
@@ -258,6 +262,35 @@ mod tests {
     use std::os::unix::fs::PermissionsExt as _;
 
     use super::*;
+
+    // A path is written in one string exactly as its components joined by `/`
+    // wrote it, a root, a `.`, a doubled separator and a name that is not UTF-8
+    // among them.
+    #[test]
+    fn a_path_is_written_as_its_components_joined() {
+        use std::os::unix::ffi::OsStrExt as _;
+        let before = |shown: &Path| {
+            shown
+                .iter()
+                .map(|name| name.to_string_lossy())
+                .collect::<Vec<_>>()
+                .join("/")
+        };
+        let odd = std::path::PathBuf::from(std::ffi::OsStr::from_bytes(b"a/\xff\xfe/b"));
+        for shown in [
+            Path::new(""),
+            Path::new("a"),
+            Path::new("a/b/c.rs"),
+            Path::new("/abs/x"),
+            Path::new("a/./b"),
+            Path::new("a//b/"),
+            Path::new("./a"),
+            Path::new("ключ/файл"),
+            odd.as_path(),
+        ] {
+            assert_eq!(written(shown), before(shown), "{shown:?}");
+        }
+    }
 
     #[test]
     fn a_scan_skips_git_metadata_and_policy_in_any_case_at_every_depth_and_follows_no_link() {

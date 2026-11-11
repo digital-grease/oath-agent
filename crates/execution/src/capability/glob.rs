@@ -62,8 +62,9 @@ pub fn matches_any_case(pattern: &str, path: &str) -> bool {
 }
 
 /// As [`matches_folded`], or as [`matches_any_case`] without
-/// `short_names`, for a pattern and a path already in one case: for a
-/// caller matching many paths against the same patterns.
+/// `short_names`, for a pattern and a path already in one case: the
+/// reference [`Lowered`] is held to.
+#[cfg(test)]
 pub(crate) fn matches_lowered(pattern: &str, path: &str, short_names: bool) -> bool {
     if short_names {
         matches_by(pattern, path, |p, s| {
@@ -72,6 +73,249 @@ pub(crate) fn matches_lowered(pattern: &str, path: &str, short_names: bool) -> b
     } else {
         matches_by(pattern, path, match_one)
     }
+}
+
+/// A pattern already in one case, compiled once for a caller matching many
+/// paths against it, as the secret rules match every path a walk meets
+/// (`crate::secret_paths`): its segments split and each segment's characters
+/// read once, and a path given as its segments, already split, so judging one
+/// allocates nothing for a path of ASCII names.
+///
+/// It answers exactly as [`matches_folded`] and [`matches_any_case`] answer
+/// for the same pattern and path in one case, by the same rules in the same
+/// order (`matches_by`, `match_segments`, `match_one`, `short_name_matches`):
+/// a test holds the two equal over a varied corpus of patterns and paths.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Lowered {
+    shape: Shape,
+}
+
+/// How a compiled pattern matches, as `matches_by` decides it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Shape {
+    /// The empty pattern, which matches nothing.
+    Never,
+    /// One segment, `**`, which matches any name.
+    Any,
+    /// One segment, matched against a path's name alone.
+    Name(Segment),
+    /// Segments with no `**` but perhaps a leading one: matched against as
+    /// many of the path's last segments as it has, and, without the
+    /// leading `**`, only a path of exactly as many.
+    Tail { leading: bool, rest: Vec<Segment> },
+    /// Segments with a `**` past the first: matched segment by segment.
+    General(Vec<Segment>),
+}
+
+/// One segment of a compiled pattern.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Segment {
+    /// As written, for the short-name matcher.
+    text: String,
+    /// Its characters, read once.
+    chars: Vec<char>,
+    /// How `match_one` reads it, judged once.
+    form: Form,
+}
+
+/// The forms of a segment `match_one` reads without backtracking, each
+/// answering exactly as it does: a literal matches itself alone; a star
+/// then a literal, a name ending in the literal; a literal then a star, a
+/// name beginning with it. Any other, a `?` or a second star among them,
+/// is matched by `match_one`'s own backtracking.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Form {
+    Literal,
+    EndsWith(String),
+    BeginsWith(String),
+    Backtracking,
+}
+
+impl Form {
+    fn of(text: &str) -> Self {
+        let wild = |c: char| c == '*' || c == '?';
+        if !text.contains(wild) {
+            Self::Literal
+        } else if let Some(rest) = text.strip_prefix('*')
+            && !rest.contains(wild)
+        {
+            Self::EndsWith(rest.to_owned())
+        } else if let Some(rest) = text.strip_suffix('*')
+            && !rest.contains(wild)
+        {
+            Self::BeginsWith(rest.to_owned())
+        } else {
+            Self::Backtracking
+        }
+    }
+}
+
+impl Segment {
+    fn of(text: &str) -> Self {
+        Self {
+            text: text.to_owned(),
+            chars: text.chars().collect(),
+            form: Form::of(text),
+        }
+    }
+
+    fn is_double_star(&self) -> bool {
+        self.text == "**"
+    }
+
+    /// Whether the path segment `segment` matches it, by a short name too
+    /// where `short_names`, as `matches_lowered`'s `one` decides. A short
+    /// name holds a `~`, without which `short_name_matches` says no.
+    fn matches(&self, segment: &str, short_names: bool) -> bool {
+        let matched = match &self.form {
+            Form::Literal => self.text == segment,
+            Form::EndsWith(literal) => segment.ends_with(literal.as_str()),
+            Form::BeginsWith(literal) => segment.starts_with(literal.as_str()),
+            Form::Backtracking => match_one_compiled(&self.chars, segment),
+        };
+        matched || (short_names && segment.contains('~') && short_name_matches(&self.text, segment))
+    }
+}
+
+impl Lowered {
+    /// `pattern`, already in one case, compiled.
+    pub(crate) fn new(pattern: &str) -> Self {
+        let shape = if pattern.is_empty() {
+            Shape::Never
+        } else if !pattern.contains('/') {
+            if pattern == "**" {
+                Shape::Any
+            } else {
+                Shape::Name(Segment::of(pattern))
+            }
+        } else {
+            let segments: Vec<Segment> = pattern.split('/').map(Segment::of).collect();
+            let leading = segments.first().is_some_and(Segment::is_double_star);
+            let rest = if leading {
+                &segments[1..]
+            } else {
+                &segments[..]
+            };
+            if rest.iter().any(Segment::is_double_star) {
+                Shape::General(segments)
+            } else {
+                Shape::Tail {
+                    leading,
+                    rest: rest.to_vec(),
+                }
+            }
+        };
+        Self { shape }
+    }
+
+    /// Whether it reads the path's name alone: a pattern of one segment,
+    /// which matches a path exactly when it matches the path's last
+    /// segment ([`Self::matches`]).
+    pub(crate) const fn reads_name_alone(&self) -> bool {
+        matches!(self.shape, Shape::Never | Shape::Any | Shape::Name(_))
+    }
+
+    /// Whether the path whose segments, in one case, are `path` matches,
+    /// by a short name too where `short_names`: as
+    /// `matches_lowered(pattern, &path.join("/"), short_names)`.
+    pub(crate) fn matches(&self, path: &[&str], short_names: bool) -> bool {
+        match &self.shape {
+            Shape::Never => false,
+            Shape::Any => true,
+            Shape::Name(segment) => {
+                let name = path.last().copied().unwrap_or("");
+                segment.matches(name, short_names)
+            }
+            Shape::Tail { leading, rest } => {
+                // As many of the path's last segments as the pattern has,
+                // each matching; and, without a leading `**`, no more.
+                // A path of fewer segments than the pattern has meets a
+                // missing one, which nothing matches.
+                if path.len() < rest.len() {
+                    return false;
+                }
+                let tail = &path[path.len() - rest.len()..];
+                rest.iter()
+                    .zip(tail)
+                    .all(|(pattern, segment)| pattern.matches(segment, short_names))
+                    && (*leading || path.len() == rest.len())
+            }
+            Shape::General(segments) => match_compiled(segments, path, short_names),
+        }
+    }
+}
+
+/// [`match_segments`] over compiled segments.
+fn match_compiled(pattern: &[Segment], path: &[&str], short_names: bool) -> bool {
+    let mut failed = vec![vec![false; path.len() + 1]; pattern.len() + 1];
+    match_compiled_from(pattern, path, 0, 0, &mut failed, short_names)
+}
+
+fn match_compiled_from(
+    pattern: &[Segment],
+    path: &[&str],
+    p: usize,
+    s: usize,
+    failed: &mut Vec<Vec<bool>>,
+    short_names: bool,
+) -> bool {
+    if failed[p][s] {
+        return false;
+    }
+    let matched = match pattern.get(p) {
+        None => s == path.len(),
+        Some(head) if head.is_double_star() => (s..=path.len())
+            .any(|skip| match_compiled_from(pattern, path, p + 1, skip, failed, short_names)),
+        Some(head) => match path.get(s) {
+            Some(segment) if head.matches(segment, short_names) => {
+                match_compiled_from(pattern, path, p + 1, s + 1, failed, short_names)
+            }
+            _ => false,
+        },
+    };
+    if !matched {
+        failed[p][s] = true;
+    }
+    matched
+}
+
+/// [`match_one`], the pattern's characters read already and the segment's
+/// read in place where it is ASCII, each of its bytes then one character.
+fn match_one_compiled(pattern: &[char], segment: &str) -> bool {
+    if segment.is_ascii() {
+        let bytes = segment.as_bytes();
+        match_chars(pattern, bytes.len(), |i| char::from(bytes[i]))
+    } else {
+        let chars: Vec<char> = segment.chars().collect();
+        match_chars(pattern, chars.len(), |i| chars[i])
+    }
+}
+
+/// `match_one`'s iterative backtracking, over a segment of `len`
+/// characters read by `at`.
+fn match_chars(pattern: &[char], len: usize, at: impl Fn(usize) -> char) -> bool {
+    let (mut p, mut s) = (0usize, 0usize);
+    let (mut star, mut resume) = (None, 0usize);
+    while s < len {
+        if p < pattern.len() && (pattern[p] == '?' || pattern[p] == at(s)) {
+            p += 1;
+            s += 1;
+        } else if p < pattern.len() && pattern[p] == '*' {
+            star = Some(p);
+            resume = s;
+            p += 1;
+        } else if let Some(star_at) = star {
+            p = star_at + 1;
+            resume += 1;
+            s = resume;
+        } else {
+            return false;
+        }
+    }
+    while p < pattern.len() && pattern[p] == '*' {
+        p += 1;
+    }
+    p == pattern.len()
 }
 
 fn matches_by(pattern: &str, path: &str, one: fn(&str, &str) -> bool) -> bool {
@@ -278,7 +522,7 @@ fn match_one(pattern: &str, segment: &str) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -351,6 +595,130 @@ mod tests {
         let subject = "a".repeat(4000);
         assert!(!matches(&pattern, &subject));
         assert!(matches(&pattern, &(subject + "b")));
+    }
+
+    /// A varied corpus of patterns and of paths, in one case, for holding
+    /// [`Lowered`] to the matcher it compiles: literals, stars and question
+    /// marks, `**` at the start, in the middle and at the end, an empty
+    /// segment, a pattern of `**` alone and an empty one, 8.3 short names,
+    /// names that are not ASCII, and paths of one to six segments, some empty.
+    pub(crate) fn corpus() -> (Vec<String>, Vec<String>) {
+        let patterns = [
+            "",
+            "**",
+            "*",
+            "?",
+            ".env",
+            ".env.*",
+            "*.pem",
+            "id_rsa.*",
+            "credentials",
+            "**/.aws/credentials",
+            "**/.kube/config",
+            "vault",
+            "**/deep/config",
+            "config/*.json",
+            "src/**/mod.rs",
+            "**/*.rs",
+            "a**b",
+            "**/**/x",
+            "*/*/z",
+            "x?y.*",
+            "fixtures/**",
+            "**/test*",
+            "docs/*.key",
+            "a//b",
+            "/abs",
+            "trailing/",
+            "ключ*",
+            "**/ключ/*.txt",
+            "*.tfstate",
+            "src/**",
+            "**/a/**/b/*",
+            "?*?",
+            "**/.git-credentials",
+            "*~1",
+        ];
+        let segments = [
+            "",
+            ".env",
+            ".ENV",
+            "env~1",
+            "env~1.loc",
+            "creden~1.jso",
+            "credentials",
+            ".aws",
+            "aws~1",
+            ".kube",
+            "config",
+            "config.json",
+            ".docker",
+            "a",
+            "b",
+            "x",
+            "z",
+            "src",
+            "mod.rs",
+            "lib.rs",
+            "vault",
+            "deep",
+            "fixtures",
+            "test_x",
+            "docs",
+            "tls.key",
+            "server.pem",
+            "id_rsa",
+            "id_rsa.pub",
+            "ключ",
+            "ключ.txt",
+            "x1y.z",
+            "xy.",
+            "ab",
+            "aab",
+            "prod.tfstate",
+            "terraf~1.tfs",
+            "~1",
+            "netrc~1",
+            "old_id_rsa.bak",
+            "the_ключ",
+            "x_.env.local",
+        ];
+        // A fixed sequence, so the corpus is the same on every run.
+        let mut seed: u64 = 0x2022_0013;
+        let mut next = |bound: usize| {
+            seed = seed
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            usize::try_from(seed >> 33).unwrap_or(0) % bound
+        };
+        let mut paths: Vec<String> = segments.iter().map(|s| (*s).to_owned()).collect();
+        for _ in 0..6_000 {
+            let depth = 1 + next(6);
+            let path: Vec<&str> = (0..depth).map(|_| segments[next(segments.len())]).collect();
+            paths.push(path.join("/"));
+        }
+        (patterns.iter().map(|p| (*p).to_owned()).collect(), paths)
+    }
+
+    // A compiled pattern answers exactly as the matcher it stands for, with
+    // short names and without, for every pattern and path of a varied corpus;
+    // the secret rules judge every path a walk meets through it.
+    #[test]
+    fn a_compiled_pattern_answers_as_the_matcher_it_compiles() {
+        let (patterns, paths) = corpus();
+        for pattern in &patterns {
+            let compiled = Lowered::new(pattern);
+            for path in &paths {
+                let parts: Vec<&str> = path.split('/').collect();
+                for short_names in [true, false] {
+                    assert_eq!(
+                        compiled.matches(&parts, short_names),
+                        matches_lowered(pattern, path, short_names),
+                        "{pattern:?} against {path:?}, short names {short_names}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

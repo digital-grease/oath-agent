@@ -117,8 +117,49 @@ pub struct RestoreStore {
     root: PathBuf,
     db: Arc<Database>,
     clock: Arc<dyn Clock>,
+    /// The latest state each folder's [`Self::latest_state`] read, kept by
+    /// the scan whose state it is ([`Read`]).
+    read: std::sync::Mutex<std::collections::HashMap<WorkspaceId, Read>>,
     #[cfg(feature = "fault-injection")]
     observer: Option<Observer>,
+}
+
+/// The most temporaries a restore store syncs at once before it places
+/// them ([`RestoreStore::store`]).
+///
+/// **Provisional**: measured on the development host's encrypted btrfs, one
+/// file's sync took about 5 ms alone; two hundred took about 60 ms on 64
+/// threads and 200 ms on 16, two thousand about 0.5 s on 64 and 2 s on 16; and
+/// a shard directory's, after the renames into it, about 12 ms alone.
+/// Sixty-four threads, each a share of the batch, take most of that gain at the
+/// cost of threads that wait on the disk.
+pub const SYNCED_AT_ONCE: usize = 64;
+
+/// How many folders' latest states a restore store keeps read
+/// ([`RestoreStore::latest_state`]).
+///
+/// **Provisional**: a host works in a few folders at a time, and each kept
+/// state is as large as its folder's listing; one let go costs its next
+/// scan one whole read of its sequence.
+pub const STATES_KEPT: usize = 8;
+
+/// A folder's state as [`RestoreStore::latest_state`] last read it from the
+/// sequence, with the place of the whole state it was read from.
+///
+/// A scan's state is fixed once committed: its row names its blob by
+/// digest, and nothing changes either but expiry, which clears a row's
+/// digest and never another's. So the state read at a scan is the state at
+/// that scan for as long as the rows from the whole state it was read from
+/// to it still name the same scans and blobs, and the next read of the
+/// folder starts from it, applying only the differences committed since,
+/// rather than decoding the whole sequence again: a scan of fifty thousand
+/// files reads two hundred entries rather than fifty thousand. Each read checks
+/// the rows as [`RestoreStore::state_at`] does, and one that finds them changed
+/// reads the sequence whole.
+#[derive(Debug, Clone)]
+struct Read {
+    /// The state, at its scan.
+    state: FolderState,
 }
 
 impl std::fmt::Debug for RestoreStore {
@@ -250,6 +291,7 @@ impl RestoreStore {
             root: root.into(),
             db,
             clock,
+            read: std::sync::Mutex::default(),
             #[cfg(feature = "fault-injection")]
             observer: None,
         }
@@ -287,13 +329,15 @@ impl RestoreStore {
     }
 
     /// Write `bytes` to a temporary of their own, compressed where they are
-    /// text, and sync it, taking no lock of the store's: the costly part of
-    /// storing a content, done before the writer is taken.
+    /// text, taking no lock of the store's: the costly part of storing a
+    /// content, done before the writer is taken. It is synced when it is
+    /// placed, before the writer is taken ([`Self::store`]), with the rest of
+    /// its batch at once.
     ///
     /// # Errors
     ///
-    /// Returns [`StoreError::Io`] when the temporary cannot be written or
-    /// synced, and then nothing of it is left.
+    /// Returns [`StoreError::Io`] when the temporary cannot be written, and
+    /// then nothing of it is left.
     pub fn stage(&self, bytes: &[u8]) -> StoreResult<Staged> {
         let digest = crate::artifact::content_digest(bytes);
         let compression = if std::str::from_utf8(bytes).is_ok() {
@@ -317,19 +361,62 @@ impl RestoreStore {
             temporary,
             placed: false,
         };
-        // Synced before it is renamed: a rename that lands before the data
-        // would leave a row naming an empty file after a crash. A failure
-        // drops `staged`, which removes the temporary.
+        // A failure drops `staged`, which removes the temporary.
         file.write_all(&encoded)
             .map_err(|e| StoreError::io(staged.temporary.display(), e))?;
-        self.sync_file(&file, &staged.temporary)?;
         drop(file);
         Ok(staged)
     }
 
-    /// Sync a temporary's content, and say so to an observer.
-    fn sync_file(&self, file: &std::fs::File, at: &Path) -> StoreResult<()> {
-        file.sync_all()
+    /// Sync every temporary of `batch`, off the writer and before any is
+    /// renamed into place: a rename that landed before its data would leave
+    /// a row naming an empty file after a crash. At most
+    /// [`SYNCED_AT_ONCE`] at a time, each on a thread of its own, since a
+    /// disk takes many syncs together in little more than the time of one; each
+    /// is synced whole all the same.
+    fn sync_staged(&self, batch: &[Staged]) -> StoreResult<()> {
+        self.at_once(batch, |staged| self.sync_temporary(&staged.temporary))
+    }
+
+    /// `sync` each of `items`, at most [`SYNCED_AT_ONCE`] at a time, each
+    /// share on a thread of its own: every one synced, and the first error
+    /// returned once all have ended.
+    fn at_once<T: Sync>(
+        &self,
+        items: &[T],
+        sync: impl Fn(&T) -> StoreResult<()> + Sync,
+    ) -> StoreResult<()> {
+        if items.len() <= 1 {
+            return items.iter().try_for_each(&sync);
+        }
+        let share = items.len().div_ceil(SYNCED_AT_ONCE);
+        let sync = &sync;
+        std::thread::scope(|scope| {
+            let syncing: Vec<_> = items
+                .chunks(share)
+                .map(|chunk| scope.spawn(move || chunk.iter().try_for_each(sync)))
+                .collect();
+            let mut first = Ok(());
+            for thread in syncing {
+                let ended = thread.join().unwrap_or_else(|_| {
+                    Err(StoreError::io(
+                        self.root.display(),
+                        std::io::Error::other("a sync did not finish"),
+                    ))
+                });
+                if first.is_ok() {
+                    first = ended;
+                }
+            }
+            first
+        })
+    }
+
+    /// Sync the temporary at `at`, opened again, and say so to an
+    /// observer.
+    fn sync_temporary(&self, at: &Path) -> StoreResult<()> {
+        std::fs::File::open(at)
+            .and_then(|file| file.sync_all())
             .map_err(|e| StoreError::io(at.display(), e))?;
         self.step(Step::TemporarySynced, at);
         Ok(())
@@ -430,6 +517,8 @@ impl RestoreStore {
         let mut staged = staged.into_iter().peekable();
         while staged.peek().is_some() {
             let batch: Vec<Staged> = staged.by_ref().take(BATCH_BLOBS).collect();
+            // Synced before the writer is taken, so no commit waits on it.
+            self.sync_staged(&batch)?;
             self.store_batch(batch, content, &mut out)?;
         }
         Ok(out)
@@ -477,9 +566,9 @@ impl RestoreStore {
             }
             // Every shard a rename touched, once, then the root once for a
             // shard made new: each rename durable before any row names it.
-            for shard in &shards {
-                self.sync_directory(shard)?;
-            }
+            // The shards at once, as a batch's temporaries are synced.
+            let shards: Vec<PathBuf> = shards.into_iter().collect();
+            self.at_once(&shards, |shard| self.sync_directory(shard))?;
             if new_shard {
                 self.sync_directory(&self.root)?;
             }
@@ -555,17 +644,17 @@ impl RestoreStore {
     /// and `restage` cannot give it again, or gives other content, or
     /// still after the last attempt; otherwise whatever the commit or the
     /// store returns.
-    pub fn commit_naming(
+    pub fn commit_naming<'a>(
         &self,
         writer: &EventWriter,
-        reused: &BTreeSet<ContentDigest>,
+        reused: impl IntoIterator<Item = &'a ContentDigest> + Clone,
         restage: &mut dyn FnMut(&ContentDigest) -> StoreResult<Option<Staged>>,
         batch: &mut dyn FnMut() -> Vec<(NewEvent, Vec<StateMutation>)>,
     ) -> StoreResult<Vec<EventEnvelope>> {
         let mut gone = Vec::new();
         for _ in 0..COMMIT_ATTEMPTS {
             let result = writer.commit_deciding(|connection| {
-                let missing = rows::missing_blobs(connection, reused)?;
+                let missing = rows::missing_blobs(connection, reused.clone())?;
                 if !missing.is_empty() {
                     return Err(StoreError::RestoreContentGone { digests: missing });
                 }
@@ -640,6 +729,12 @@ impl RestoreStore {
     /// [`StoreError::CorruptRow`] for a blob that is not the state its row
     /// says.
     pub fn state_at(&self, workspace_id: WorkspaceId, seq: u64) -> StoreResult<FolderState> {
+        self.read_at(workspace_id, seq).map(|read| read.state)
+    }
+
+    /// As [`Self::state_at`], with the place of the whole state it was read
+    /// from.
+    fn read_at(&self, workspace_id: WorkspaceId, seq: u64) -> StoreResult<Read> {
         let connection = self.db.reader()?;
         let not_kept = |what: String| StoreError::NotFound {
             entity: "scan state",
@@ -691,13 +786,90 @@ impl RestoreStore {
         let whole_next = rows::scans_for_folder(&connection, workspace_id, seq + 1)?
             .iter()
             .any(|later| later.state_digest.is_none());
-        Ok(FolderState {
-            scan: at,
-            state,
-            whole_entries,
-            since_whole,
-            whole_next,
+        Ok(Read {
+            state: FolderState {
+                scan: at,
+                state: Arc::new(state),
+                whole_entries,
+                since_whole,
+                whole_next,
+            },
         })
+    }
+
+    /// Keep `read` as the state this store read last of `workspace_id`,
+    /// within [`STATES_KEPT`] folders: past the bound, another folder's is
+    /// let go, its next read whole, since a folder's state is as large as
+    /// the folder.
+    fn keep_read(&self, workspace_id: WorkspaceId, read: Read) {
+        let mut kept = self
+            .read
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !kept.contains_key(&workspace_id)
+            && kept.len() >= STATES_KEPT
+            && let Some(other) = kept.keys().next().copied()
+        {
+            kept.remove(&other);
+        }
+        kept.insert(workspace_id, read);
+    }
+
+    /// The state at `seq` read on from `read`, the state this store read
+    /// last of the folder, applying each difference committed after it:
+    /// `None` where `read` is not one the sequence still reads through to
+    /// `seq` ([`Read`]), and the sequence is then read whole. Checks the
+    /// rows from the whole state to `seq` as [`Self::state_at`] does.
+    fn read_on(
+        &self,
+        connection: &Connection,
+        workspace_id: WorkspaceId,
+        seq: u64,
+        mut read: Read,
+    ) -> StoreResult<Option<Read>> {
+        let Some(whole) = rows::whole_at_or_before(connection, workspace_id, seq)? else {
+            return Ok(None);
+        };
+        let from = read.state.scan.seq;
+        if from > seq || from < whole.seq {
+            return Ok(None);
+        }
+        let mut chain = rows::scans_for_folder(connection, workspace_id, whole.seq)?;
+        chain.retain(|scan| scan.seq <= seq);
+        // The rows from the whole state to `seq` as `state_at` reads them:
+        // each a kept difference of the scan just before it, the whole one
+        // first; the scan it was read at among them, a row a folder's
+        // sequence never replaces, so still the state it was read as.
+        let mut at = whole.seq;
+        for scan in &chain {
+            let expected = if scan.seq == whole.seq {
+                scan.id == whole.id
+            } else {
+                scan.seq == at + 1
+                    && !scan.whole
+                    && scan.status == WorkspaceScanStatus::Kept
+                    && scan.state_digest.is_some()
+            };
+            if !expected {
+                return Ok(None);
+            }
+            at = scan.seq;
+        }
+        if at != seq {
+            return Ok(None);
+        }
+        for scan in chain.into_iter().filter(|scan| scan.seq > from) {
+            let StateBlobContent::Difference(difference) = self.decode_scan(&scan)? else {
+                return Ok(None);
+            };
+            read.state.since_whole += difference.len() as u64;
+            Arc::make_mut(&mut read.state.state).apply(&difference);
+            read.state.scan = scan;
+        }
+        // Whether a later scan stored nothing is the caller's to say:
+        // `seq` is the folder's latest stored scan (`latest_state`).
+        read.state.whole_next = false;
+        Ok(Some(read))
     }
 
     /// A folder's latest stored state: the latest scan that stored one,
@@ -710,23 +882,33 @@ impl RestoreStore {
     /// As [`Self::state_at`].
     pub fn latest_state(&self, workspace_id: WorkspaceId) -> StoreResult<Option<FolderState>> {
         let connection = self.db.reader()?;
-        let mut stored = None;
-        let mut later_unstored = false;
-        for scan in rows::scans_for_folder(&connection, workspace_id, 1)?
-            .into_iter()
-            .rev()
-        {
-            if scan.state_digest.is_some() {
-                stored = Some(scan.seq);
-                break;
-            }
-            later_unstored = true;
-        }
-        drop(connection);
-        let Some(seq) = stored else {
+        // The latest scan that stored a state, and whether any came after
+        // it, each one row read rather than the folder's whole sequence.
+        let Some(stored) = rows::latest_stored_scan(&connection, workspace_id)? else {
             return Ok(None);
         };
-        let mut latest = self.state_at(workspace_id, seq)?;
+        let seq = stored.seq;
+        let later_unstored =
+            rows::latest_scan(&connection, workspace_id)?.is_some_and(|latest| latest.seq > seq);
+        // The state read last of the folder, taken so it is shared with no
+        // other while differences are applied to it, read on from where it
+        // stands, or the sequence read whole.
+        let kept = self
+            .read
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&workspace_id);
+        let read = match kept {
+            Some(kept) => self.read_on(&connection, workspace_id, seq, kept)?,
+            None => None,
+        };
+        drop(connection);
+        let read = match read {
+            Some(read) => read,
+            None => self.read_at(workspace_id, seq)?,
+        };
+        self.keep_read(workspace_id, read.clone());
+        let mut latest = read.state;
         latest.whole_next |= later_unstored;
         Ok(Some(latest))
     }
@@ -925,4 +1107,97 @@ pub fn leave_out_of_backup(connection: &mut Connection) -> StoreResult<usize> {
     }
     tx.commit()?;
     Ok(removed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+
+    fn store(dir: &Path) -> RestoreStore {
+        let db =
+            Arc::new(Database::open(crate::DatabaseConfig::new(dir.join("state.db"))).unwrap());
+        RestoreStore::open(
+            dir.join("restore"),
+            db,
+            Arc::new(oath_core::time::FixedClock::new(
+                oath_core::Timestamp::UNIX_EPOCH,
+                1,
+            )),
+        )
+        .unwrap()
+    }
+
+    // A batch's syncs, made at once on threads of their own, each run once, and
+    // a sync that fails fails the batch, its error returned once every thread
+    // has ended, never lost to another's success.
+    #[test]
+    fn a_batchs_syncs_each_run_once_and_a_failure_fails_the_batch() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(dir.path());
+        let items: Vec<usize> = (0..200).collect();
+        let ran = AtomicUsize::new(0);
+        store
+            .at_once(&items, |_| {
+                ran.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(ran.load(Ordering::SeqCst), 200, "each once");
+        for failing in [0, 7, 199] {
+            let failed = store.at_once(&items, |n| {
+                if *n == failing {
+                    Err(StoreError::io(
+                        "a sync",
+                        std::io::Error::other(n.to_string()),
+                    ))
+                } else {
+                    Ok(())
+                }
+            });
+            assert!(failed.is_err(), "item {failing}'s failure fails the batch");
+        }
+        let one = store.at_once(&[1], |_| {
+            Err(StoreError::io("a sync", std::io::Error::other("alone")))
+        });
+        assert!(one.is_err(), "a batch of one fails too");
+    }
+
+    // The states a store keeps read are bounded by folders, the one read last
+    // always among them.
+    #[test]
+    fn a_store_keeps_the_states_it_read_of_at_most_its_bound_of_folders() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(dir.path());
+        let world = oath_core::testing::DeterministicWorld::new(13);
+        for _ in 0..STATES_KEPT + 3 {
+            let workspace_id: WorkspaceId = world.next_id();
+            let read = Read {
+                state: FolderState {
+                    scan: oath_core::restore::WorkspaceScan {
+                        id: world.next_id(),
+                        workspace_id,
+                        seq: 1,
+                        whole: true,
+                        state_digest: None,
+                        status: WorkspaceScanStatus::Kept,
+                        coverage: oath_core::restore::RestoreCoverage::Whole,
+                        not_kept: std::collections::BTreeMap::new(),
+                        entries: 0,
+                        stored_bytes: 0,
+                        taken_at: oath_core::Timestamp::UNIX_EPOCH,
+                    },
+                    state: Arc::new(ScanState::new()),
+                    whole_entries: 0,
+                    since_whole: 0,
+                    whole_next: false,
+                },
+            };
+            store.keep_read(workspace_id, read.clone());
+            store.keep_read(workspace_id, read);
+            let kept = store.read.lock().unwrap();
+            assert!(kept.len() <= STATES_KEPT, "{} kept", kept.len());
+            assert!(kept.contains_key(&workspace_id), "the one read last");
+        }
+    }
 }

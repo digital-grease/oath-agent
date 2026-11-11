@@ -24,15 +24,15 @@ use oath_store::{Database, DatabaseConfig, EventQuery, EventStore, EventWriter};
 
 const SEED: u64 = 9;
 
-struct Lab {
+pub(crate) struct Lab {
     dir: crate::scratch::Scratch,
-    db: Arc<Database>,
+    pub(crate) db: Arc<Database>,
     writer: Arc<EventWriter>,
     artifacts: Arc<dyn ArtifactStore>,
     clock: Arc<oath_core::time::FixedClock>,
     /// Whether its hosts take restore points, as a host serving a person
     /// does.
-    undo: std::cell::Cell<bool>,
+    pub(crate) undo: std::cell::Cell<bool>,
 }
 
 impl Lab {
@@ -68,7 +68,7 @@ impl Lab {
         }
     }
 
-    fn workspace_path(&self, relative: &str) -> std::path::PathBuf {
+    pub(crate) fn workspace_path(&self, relative: &str) -> std::path::PathBuf {
         self.dir.path().join("workspace").join(relative)
     }
 
@@ -173,7 +173,7 @@ impl Lab {
     }
 }
 
-fn answer(text: &str) -> serde_json::Value {
+pub(crate) fn answer(text: &str) -> serde_json::Value {
     serde_json::json!({
         "kind": "RESPOND",
         "finish_reason": "STOP",
@@ -761,9 +761,9 @@ async fn what_git_ignores_is_left_out_of_an_implementers_change_set_and_listed()
 /// The identities a script names: the implementer's task, its change set, and
 /// the verifier's task.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Named {
+pub(crate) struct Named {
     implementer: oath_core::ids::TaskId,
-    changeset: oath_core::ids::ChangeSetId,
+    pub(crate) changeset: oath_core::ids::ChangeSetId,
     verifier: oath_core::ids::TaskId,
     second_verifier: oath_core::ids::TaskId,
     result: oath_core::ids::AgentResultId,
@@ -849,7 +849,7 @@ async fn run_naming(
 
 /// As [`run_naming`], keeping the host, so a session left waiting can be
 /// answered and resumed by the host whose script it is.
-async fn run_naming_host(
+pub(crate) async fn run_naming_host(
     prepare: impl Fn(&Lab),
     turns: impl Fn(Named) -> Vec<serde_json::Value>,
 ) -> (Lab, SessionId, Named, InProcessSessionRuntime) {
@@ -903,7 +903,9 @@ fn verdict(task_id: oath_core::ids::TaskId, verdict: &str) -> serde_json::Value 
 
 /// An implementer that adds notes, then a verifier of its change set that
 /// reads them and gives `given`.
-fn implement_then_verify(given: &'static str) -> impl Fn(Named) -> Vec<serde_json::Value> {
+pub(crate) fn implement_then_verify(
+    given: &'static str,
+) -> impl Fn(Named) -> Vec<serde_json::Value> {
     move |named: Named| {
         vec![
             delegate("implementer"),
@@ -1182,14 +1184,14 @@ async fn a_verifier_is_not_handed_a_change_set_its_parents_children_did_not_make
 
 // ── Publishing ──────────────────────────────
 
-fn publish(changeset: oath_core::ids::ChangeSetId) -> serde_json::Value {
+pub(crate) fn publish(changeset: oath_core::ids::ChangeSetId) -> serde_json::Value {
     call(
         "changeset.publish",
         serde_json::json!({ "changeset_id": changeset.to_string() }),
     )
 }
 
-fn desk(lab: &Lab) -> oath_execution::ApprovalDesk {
+pub(crate) fn desk(lab: &Lab) -> oath_execution::ApprovalDesk {
     oath_execution::ApprovalDesk::new(
         Arc::clone(&lab.db),
         Arc::clone(&lab.writer),
@@ -2733,7 +2735,7 @@ async fn a_childs_patch_of_its_view_holds_back_no_edit_of_the_persons_folder() {
 // ── Publishes within a span ──────────────────────────
 
 /// Who the latest span of `session_id`'s that changed `path` says changed it.
-fn span_writer(
+pub(crate) fn span_writer(
     lab: &Lab,
     session_id: SessionId,
     path: &str,

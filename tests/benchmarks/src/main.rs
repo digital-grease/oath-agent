@@ -93,6 +93,7 @@ enum Name {
     SessionAttach,
     PythonHostCall,
     SandboxExec,
+    RestorePoint,
 }
 
 impl Name {
@@ -107,6 +108,7 @@ impl Name {
             Self::SessionAttach => Benchmark::SessionAttach,
             Self::PythonHostCall => Benchmark::PythonHostCall,
             Self::SandboxExec => Benchmark::SandboxExec,
+            Self::RestorePoint => Benchmark::RestorePoint,
         }
     }
 }

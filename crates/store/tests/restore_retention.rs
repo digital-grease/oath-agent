@@ -139,7 +139,7 @@ fn span(lab: &Lab, b: &Bootstrap, folder: WorkspaceId, left: &ScanState) -> Rest
         .store
         .latest_state(folder)
         .unwrap()
-        .map_or_else(ScanState::new, |latest| latest.state);
+        .map_or_else(ScanState::new, |latest| (*latest.state).clone());
     let opened = lab.scan(folder, &found);
     let id = lab.take_in(b, folder, &opened);
     let closing = lab.scan(folder, left);
@@ -152,7 +152,7 @@ fn span(lab: &Lab, b: &Bootstrap, folder: WorkspaceId, left: &ScanState) -> Rest
 fn resumed(lab: &Lab, first: RestorePointId, left: &ScanState) -> RestorePointId {
     let first = point(lab, first);
     let folder = first.workspace_id;
-    let found = lab.store.latest_state(folder).unwrap().unwrap().state;
+    let found = (*lab.store.latest_state(folder).unwrap().unwrap().state).clone();
     let opened = lab.scan(folder, &found);
     let again = RestorePoint {
         id: lab.h.world.next_id(),
@@ -305,7 +305,7 @@ fn an_open_restore_points_turn_is_never_expired() {
     );
     lab.h.clock.advance(Duration::from_secs(31 * 24 * 60 * 60));
     // Its turn resumed, its span open now.
-    let found = lab.store.latest_state(folder).unwrap().unwrap().state;
+    let found = (*lab.store.latest_state(folder).unwrap().unwrap().state).clone();
     let opened = lab.scan(folder, &found);
     let open = RestorePoint {
         id: lab.h.world.next_id(),
@@ -477,7 +477,7 @@ fn expiry_removes_nothing_a_kept_or_open_restore_point_needs() {
         folder,
         &holding(&lab, &[("a.txt", &version(0)), ("c.txt", b"w")]),
     );
-    let found = lab.store.latest_state(folder).unwrap().unwrap().state;
+    let found = (*lab.store.latest_state(folder).unwrap().unwrap().state).clone();
     let opened = lab.scan(folder, &found);
     let open = lab.take_in(&other, folder, &opened);
     let lets_go = span(
@@ -639,7 +639,7 @@ fn an_unsettled_journals_restore_points_are_never_expired() {
     );
     restore_records::open(&lab.h, &journal, &["a.txt"]).unwrap();
     // Its own span, opened at a scan of the folder now, then closed.
-    let found = lab.store.latest_state(folder).unwrap().unwrap().state;
+    let found = (*lab.store.latest_state(folder).unwrap().unwrap().state).clone();
     let opened = lab.scan(folder, &found);
     let own = RestorePoint {
         id: lab.h.world.next_id(),

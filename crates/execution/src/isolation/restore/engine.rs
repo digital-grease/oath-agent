@@ -3148,7 +3148,7 @@ impl WorkspaceService {
             return Ok(None);
         }
         match store.state_at(scan.workspace_id, scan.seq) {
-            Ok(state) => Ok(Some(state.state)),
+            Ok(state) => Ok(Some(std::sync::Arc::unwrap_or_clone(state.state))),
             Err(oath_store::StoreError::NotFound { .. }) => Ok(None),
             Err(error) => Err(error.into()),
         }

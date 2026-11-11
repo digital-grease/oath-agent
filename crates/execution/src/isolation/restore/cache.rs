@@ -14,7 +14,7 @@
 //! folder's latest is set aside, and the next scan reads every file once,
 //! asks Git again and measures again.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
@@ -24,7 +24,9 @@ use oath_core::ids::{WorkspaceId, WorkspaceScanId};
 use oath_core::restore::FileIdentity;
 
 /// The form the cache is written in: one of another form is set aside.
-const FORM: u32 = 1;
+/// Form 2 keeps Git's verdicts by directory and name; a cache of form 1 is set
+/// aside, its next scan reading every file once.
+const FORM: u32 = 2;
 
 /// A large ignored directory's last measure: remembered by its device,
 /// inode and change time, and left as it was measured while they stand, or
@@ -42,9 +44,11 @@ pub(crate) struct Measure {
 /// What a scan remembers for the next beyond the folder's state.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Memory {
-    /// Git's verdict on each path it was asked about, by its path in the
-    /// folder: whether it is ignored.
-    pub(crate) verdicts: BTreeMap<String, bool>,
+    /// Git's verdict on each path it was asked about, by the directory
+    /// holding it, by its path in the folder, then by its name: whether it
+    /// is ignored. Kept by directory so a scan carries a directory's
+    /// verdicts over whole where they stand, rather than path by path.
+    pub(crate) verdicts: HashMap<String, HashMap<String, bool>>,
     /// The identity of each ignore file Git reads for them, by a key naming
     /// the repository and the directory, `None` where there is none.
     pub(crate) ignore_files: BTreeMap<String, Option<FileIdentity>>,

@@ -1020,6 +1020,103 @@ async fn a_restore_is_never_settled_while_a_dead_hosts_sandbox_may_write_its_fol
     );
 }
 
+// A written restore whose completion cannot be committed at the act, its fork
+// refused (here a journal leaving the line's later span, as no plan the act
+// makes would), records its folder's outcome `WRITTEN` and waits, unsettled, so
+// no later start judges the folder again. At a host's start the folder half has
+// recorded it already.
+#[tokio::test]
+async fn a_completion_that_waits_records_its_folder_written() {
+    let lab = Lab::new(&[text("one"), text("two")]);
+    let session = lab.runtime.create_session("be undone").await.unwrap();
+    for prompt in ["say one", "say two"] {
+        lab.runtime
+            .prompt(session, prompt, crate::Cancellation::new())
+            .await
+            .unwrap();
+    }
+    let reader = lab.db.reader().unwrap();
+    let record = oath_store::repository::session::get(&reader, session)
+        .unwrap()
+        .unwrap();
+    let first = rows::points_for_session(&reader, session)
+        .unwrap()
+        .remove(0);
+    drop(reader);
+    let mut plan = lab
+        .runtime
+        .plan_restore(
+            record.principal_id,
+            session,
+            &crate::RestoreAsk {
+                target: RestoreTarget::Turn {
+                    turn_id: first.turn_id.unwrap(),
+                },
+                names: oath_core::restore::PlanNames::default(),
+                diff: false,
+            },
+        )
+        .unwrap();
+    assert_eq!(plan.point_ids.len(), 2, "both turns' spans");
+    plan.point_ids.truncate(1);
+    let artifact = lab
+        .artifacts
+        .put(
+            &serde_json::to_vec(&plan).unwrap(),
+            PutRequest::new(ArtifactKind::Blob, "application/json"),
+        )
+        .unwrap();
+    let ids = DeterministicWorld::new(25);
+    let journal = RestoreJournal {
+        id: ids.next_id(),
+        session_id: session,
+        workspace_id: first.workspace_id,
+        requested_by: record.principal_id,
+        target: plan.target,
+        plan_digest: plan.digest.clone(),
+        plan_artifact_id: artifact.id,
+        point_ids: plan.point_ids.clone(),
+        own_point_id: None,
+        folder_outcome: None,
+        staging: Vec::new(),
+        rollback_reason: None,
+        rollback_point_id: None,
+        checkpoint_id: plan.checkpoint_id,
+        fork_session_id: Some(ids.next_id()),
+        unarchive_session_id: None,
+        status: RestoreJournalStatus::Open,
+        started_at: lab.clock.now(),
+        ended_at: None,
+    };
+    lab.writer
+        .commit(
+            NewEvent::builder(
+                StreamRef::system(),
+                lab.clock.now(),
+                DomainEvent::RecoveryStarted(oath_core::event::RecoveryStarted {}),
+            )
+            .build(),
+            vec![StateMutation::InsertRestoreJournal {
+                journal: Box::new(journal.clone()),
+                paths: Vec::new(),
+            }],
+        )
+        .unwrap();
+    let end = lab.runtime.ends().written(&journal, &plan, None).unwrap();
+    assert!(
+        matches!(end, crate::restores::RestoreEnd::Waiting { .. }),
+        "{end:?}"
+    );
+    let found = rows::journal(&lab.db.reader().unwrap(), journal.id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        found.folder_outcome,
+        Some(oath_core::restore::FolderOutcome::Written)
+    );
+    assert_eq!(found.status, RestoreJournalStatus::Open, "unsettled");
+}
+
 // A scan's state is a blob its commit names that the store may have found
 // stored already and reused, and an expiry pass of another folder may take a
 // reused blob's row before that commit, when nothing else names it. The commit
@@ -1048,6 +1145,15 @@ async fn a_state_an_expiry_took_before_its_commit_is_stored_again() {
         .scan_record(&scan, lab.writer.ids().next(), lab.clock.now(), &mut owns)
         .unwrap();
     let digest = row.state_digest.clone().unwrap();
+    // Placed, as the commit places it first.
+    points
+        .store
+        .store(
+            owns.iter_mut()
+                .filter_map(|own| own.staged.take())
+                .collect(),
+        )
+        .unwrap();
     // Taken since by another folder's pass, its row and then its file.
     rusqlite::Connection::open(lab.dir.path().join("state.db"))
         .unwrap()
@@ -1069,7 +1175,7 @@ async fn a_state_an_expiry_took_before_its_commit_is_stored_again() {
     )
     .build();
     points
-        .commit_scan(&scan, &owns, &event, &mutations)
+        .commit_scan(&scan, &mut owns, &event, &mutations)
         .unwrap();
     assert!(points.store.read(&digest).is_ok(), "its state stored again");
     assert!(points.store.state_at(folder, row.seq).is_ok());

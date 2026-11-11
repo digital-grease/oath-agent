@@ -97,13 +97,47 @@ impl ContentDigest {
     /// Lowercase hex of the digest bytes, without the algorithm label.
     #[must_use]
     pub fn to_hex(&self) -> String {
-        self.bytes.iter().map(|b| format!("{b:02x}")).collect()
+        let mut hex = String::with_capacity(self.bytes.len() * 2);
+        for byte in &self.bytes {
+            hex.push(char::from(HEX[usize::from(byte >> 4)]));
+            hex.push(char::from(HEX[usize::from(byte & 0x0f)]));
+        }
+        hex
+    }
+}
+
+/// The lowercase hex digits, by value.
+const HEX: &[u8; 16] = b"0123456789abcdef";
+
+/// The value of one lowercase or uppercase hex digit, as `u8::from_str_radix`
+/// reads it.
+const fn hex_value(digit: u8) -> Option<u8> {
+    match digit {
+        b'0'..=b'9' => Some(digit - b'0'),
+        b'a'..=b'f' => Some(digit - b'a' + 10),
+        b'A'..=b'F' => Some(digit - b'A' + 10),
+        _ => None,
     }
 }
 
 impl fmt::Display for ContentDigest {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}:{}", self.algorithm.label(), self.to_hex())
+        // Written in one piece, the canonical form: a state of fifty
+        // thousand files names as many digests.
+        let mut text = [0u8; 128];
+        let label = self.algorithm.label().as_bytes();
+        let length = label.len() + 1 + self.bytes.len() * 2;
+        if length > text.len() {
+            return write!(f, "{}:{}", self.algorithm.label(), self.to_hex());
+        }
+        text[..label.len()].copy_from_slice(label);
+        text[label.len()] = b':';
+        for (n, byte) in self.bytes.iter().enumerate() {
+            let at = label.len() + 1 + n * 2;
+            text[at] = HEX[usize::from(byte >> 4)];
+            text[at + 1] = HEX[usize::from(byte & 0x0f)];
+        }
+        f.write_str(std::str::from_utf8(&text[..length]).map_err(|_| fmt::Error)?)
     }
 }
 
@@ -132,34 +166,50 @@ impl FromStr for ContentDigest {
                 });
             }
         };
+        let malformed = || DomainError::UnknownVariant {
+            kind: "ContentDigest",
+            value: s.to_owned(),
+        };
         if hex.len() % 2 != 0 {
-            return Err(DomainError::UnknownVariant {
-                kind: "ContentDigest",
-                value: s.to_owned(),
-            });
+            return Err(malformed());
         }
-        let bytes = (0..hex.len())
-            .step_by(2)
-            .map(|i| u8::from_str_radix(&hex[i..i + 2], 16))
-            .collect::<Result<Vec<u8>, _>>()
-            .map_err(|_| DomainError::UnknownVariant {
-                kind: "ContentDigest",
-                value: s.to_owned(),
-            })?;
+        let bytes = hex
+            .as_bytes()
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|pair| match pair {
+                // As `u8::from_str_radix` reads a pair, which takes a sign.
+                [b'+', low] => hex_value(*low),
+                [high, low] => Some((hex_value(*high)? << 4) | hex_value(*low)?),
+            })
+            .collect::<Option<Vec<u8>>>()
+            .ok_or_else(malformed)?;
         Self::new(algorithm, bytes)
     }
 }
 
 impl Serialize for ContentDigest {
     fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-        s.serialize_str(&self.to_string())
+        s.collect_str(self)
     }
 }
 
 impl<'de> Deserialize<'de> for ContentDigest {
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        let raw = String::deserialize(d)?;
-        raw.parse().map_err(serde::de::Error::custom)
+        /// Reads the text borrowed where the input allows and owned
+        /// otherwise, parsing either as the canonical form.
+        struct Text;
+        impl serde::de::Visitor<'_> for Text {
+            type Value = ContentDigest;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a content digest, `<algorithm>:<lowercase hex>`")
+            }
+            fn visit_str<E: serde::de::Error>(self, text: &str) -> Result<Self::Value, E> {
+                text.parse().map_err(E::custom)
+            }
+        }
+        d.deserialize_str(Text)
     }
 }
 
@@ -377,6 +427,73 @@ mod tests {
         let d = digest();
         assert!(d.to_string().starts_with("blake3:"));
         assert_eq!(d.to_string().parse::<ContentDigest>().unwrap(), d);
+    }
+
+    // A digest's text is written and read in one piece, a state of fifty
+    // thousand files naming as many, and says exactly what its form said
+    // before: the same canonical text for every digest, and the same reading of
+    // every text, a sign and capitals as `u8::from_str_radix` read them, a text
+    // that is not hex refused, and one that is not ASCII refused rather than
+    // cut through a character.
+    #[test]
+    fn a_digests_text_is_written_and_read_as_it_always_was() {
+        let before_hex =
+            |bytes: &[u8]| bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
+        let before_read = |text: &str| -> Option<Vec<u8>> {
+            let hex = text.strip_prefix("blake3:")?;
+            if hex.len() % 2 != 0 || !hex.is_ascii() {
+                return None;
+            }
+            let bytes = (0..hex.len())
+                .step_by(2)
+                .map(|i| u8::from_str_radix(&hex[i..i + 2], 16))
+                .collect::<Result<Vec<u8>, _>>()
+                .ok()?;
+            (bytes.len() == 32).then_some(bytes)
+        };
+        for seed in 0..=255u8 {
+            let bytes: Vec<u8> = (0..32u8)
+                .map(|n| n.wrapping_mul(37).wrapping_add(seed))
+                .collect();
+            let digest = ContentDigest::new(DigestAlgorithm::Blake3, bytes.clone()).unwrap();
+            let text = format!("blake3:{}", before_hex(&bytes));
+            assert_eq!(digest.to_string(), text);
+            assert_eq!(digest.to_hex(), before_hex(&bytes));
+            assert_eq!(
+                serde_json::to_string(&digest).unwrap(),
+                format!("\"{text}\"")
+            );
+            let read: ContentDigest = serde_json::from_str(&format!("\"{text}\"")).unwrap();
+            assert_eq!(read, digest);
+            let escaped = format!("\"\\u0062lake3:{}\"", before_hex(&bytes));
+            assert_eq!(
+                serde_json::from_str::<ContentDigest>(&escaped).unwrap(),
+                digest
+            );
+        }
+        let zeros = "0".repeat(62);
+        for text in [
+            format!("blake3:+f{zeros}"),
+            format!("blake3:FF{zeros}"),
+            format!("blake3:Ab{zeros}"),
+            format!("blake3:-f{zeros}"),
+            format!("blake3:++{zeros}"),
+            format!("blake3:f+{zeros}"),
+            format!("blake3:zz{zeros}"),
+            format!("blake3:0{zeros}"),
+            format!("blake3:0{zeros}00"),
+            format!("blake3:\u{e9}{}", "0".repeat(61)),
+            format!("blake3:{zeros}"),
+            "blake3:".to_owned(),
+        ] {
+            assert_eq!(
+                text.parse::<ContentDigest>()
+                    .ok()
+                    .map(|d| d.bytes().to_vec()),
+                before_read(&text),
+                "{text}"
+            );
+        }
     }
 
     #[test]

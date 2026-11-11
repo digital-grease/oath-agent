@@ -1032,6 +1032,39 @@ mod tests {
         );
     }
 
+    // As the milestone's amends it: what stands at a path now that the
+    // restore's own restore point could not keep makes writing over it
+    // NOT_REDOABLE, an entry of another kind among them. The plan leaves such
+    // an entry before it asks, so this holds the rule where moving that check
+    // would leave it alone.
+    #[test]
+    fn what_the_restores_own_point_cannot_keep_is_unredoable() {
+        let state = |kind, not_kept| EntryState {
+            kind,
+            mode: None,
+            size: None,
+            digest: None,
+            link_target: None,
+            identity: None,
+            not_kept,
+        };
+        assert_eq!(unredoable(None), None);
+        assert_eq!(unredoable(Some(&state(EntryKind::Directory, None))), None);
+        assert_eq!(
+            unredoable(Some(&state(EntryKind::Other, None))),
+            Some(NotKept::OtherKind)
+        );
+        assert_eq!(unredoable(Some(&state(EntryKind::File, None))), None);
+        assert_eq!(
+            unredoable(Some(&state(EntryKind::File, Some(NotKept::TooLarge)))),
+            Some(NotKept::TooLarge)
+        );
+        assert_eq!(
+            unredoable(Some(&state(EntryKind::Link, Some(NotKept::Unreadable)))),
+            Some(NotKept::Unreadable)
+        );
+    }
+
     fn written(path: &str) -> PlanEntry {
         PlanEntry {
             path: path.to_owned(),

@@ -394,6 +394,12 @@ pub const EVAL_MIGRATIONS: &[Migration] = &[
         sql: include_str!("migrations/eval/0010_forgetting_a_session.sql"),
         rebuilds_tables: false,
     },
+    Migration {
+        version: 11,
+        name: "restore_point_benchmark",
+        sql: include_str!("migrations/eval/0011_restore_point_benchmark.sql"),
+        rebuilds_tables: true,
+    },
 ];
 
 /// Which database a file is: the operational store or the evaluation store.

@@ -183,7 +183,7 @@ impl Lab {
         let latest = scan.latest.as_ref();
         let (whole, bytes) = state::next_blob(latest, &scan.state);
         let (digest, _) = self.store.put(&bytes).unwrap();
-        let before = latest.map_or_else(ScanState::new, |latest| latest.state.clone());
+        let before = latest.map_or_else(ScanState::new, |latest| (*latest.state).clone());
         let seq = rows::latest_scan(&self.world.db.reader().unwrap(), self.root)
             .unwrap()
             .map_or(1, |latest| latest.seq + 1);

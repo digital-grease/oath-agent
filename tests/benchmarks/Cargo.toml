@@ -15,6 +15,13 @@ workspace = true
 name = "oath-bench"
 path = "src/main.rs"
 
+[features]
+# The restore-point benchmark's count of the files each scan reads at the
+# failpoint `restore_point.file_read`, and of each ignored directory's
+# measure, for its test (`tests/restore_point.rs`); a timed run is built
+# without it, as every host is.
+fault-injection = ["oath-core/fault-injection", "oath-execution/fault-injection"]
+
 [dependencies]
 oath-cognition = { workspace = true }
 oath-core = { workspace = true }

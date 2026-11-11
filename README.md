@@ -242,6 +242,33 @@ What works today:
   compiled at the project's standing once the folder is trusted; skills and MCP
   tools handed to a child by name; and `network` and `env` declared by a local
   server or a skill, granted at each launch;
+- undo of the main agent's edits: a restore point for each span of a root
+  turn's work in its folder, taken through the folder's handles before the
+  span's first operation and closed when the turn waits or ends, storing only
+  what changed since the folder's last scan in a restore store of its own; what
+  Git ignores kept within the set bounds, a large ignored directory, a
+  `.toolstate/` among them, named as left out with the `[undo] include` line
+  that keeps it, and a folder in no repository kept whole within its bounds;
+  each change booked to who could have made it, the session's file tools,
+  commands, kernel, local servers and skills, its publish, the person, another
+  session or no one. `oath session undo` undoes a turn and every later one,
+  `--before` restores to before a chosen turn, its own or one it inherited, and
+  `oath session redo` undoes an undo; each prints its plan first, every path
+  with what it would do and why, what reached beyond the folder and cannot be
+  undone, what the archive ends and who else works there, and is made only at
+  that plan's digest, with `--yes` or a yes at the terminal. The folder is put
+  back through its handles, all or nothing against a host killed at any point,
+  never over a file someone other than the session's agent changed unless the
+  person names it, and the conversation goes back with it: the session
+  continues in a fork from the checkpoint before the earliest undone turn, the
+  original archived, its processes and kernel ended, no model called and
+  nothing learned of the undone turns. `oath session restore-points` lists a
+  session's turns, what each changed and how far back undo reaches; the shell's
+  `:undo`, `:redo` and `:restore` and an editor's `/undo` and `/redo` offer the
+  same, following the session the conversation continues in; restore points are
+  kept for each session's latest 50 turns and 30 days within a folder's 2 GiB
+  of past versions; and `oath doctor` says what they hold and leave out, and
+  any restore a host left unsettled;
 - security and correctness hardening: one resolver for every workspace path,
   walking from the folder's handle and never following a link out of it, and
   bounded walkers for the host's scans; secret-looking files, a `.git/config`
@@ -427,8 +454,8 @@ quotas, providers beyond the three, a local inference server the harness
 manages, and learned routing; workers in processes of their own with
 heartbeats, processes that outlive their host, a tool a person declares safe
 to query or retry, and a file system shim for store faults; rewinding a
-session to an earlier point, forking its workspace or its memory as of a cut,
-or with another model to compare, waits on a time or an outside event, a pause
+session to an earlier point but by undoing its turns, forking its workspace
+or its memory as of a cut, or with another model to compare, waits on a time or an outside event, a pause
 that stops processes, and deleting one turn, one event or by age; plugin
 interfaces other than the telemetry exporter, push notifications from a
 remote agent, and the editor's own file and terminal methods; measured capability scores a person
@@ -436,7 +463,13 @@ adopts into routing, graph retrieval, and resuming an interrupted experiment;
 learned retrieval, learned routing and automatic profile refinement, which
 places after the evaluation loop; and subscription accounts for Anthropic,
 exporting a ChatGPT account to another host, and signing in to ChatGPT from an
-editor rather than a terminal..
+editor rather than a terminal. Undo does not put back what reached beyond the
+folder (a network call, an MCP call, a remote task), a file's times, owner,
+extended attributes or access lists, a file over 64 MiB or a secret path's
+content, or what a large ignored directory held; it cannot undo an older turn
+while keeping a newer one, undo inside a child's view, or be asked by the model
+of its own turn; and a session line is deleted one session at a time, newest
+first..
 
 ## Building
 

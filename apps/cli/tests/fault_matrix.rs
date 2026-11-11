@@ -2393,7 +2393,7 @@ fn killed_asking_git_what_a_view_ignores_leaves_no_git_and_no_change_set() {
     };
     // A view's change set is what asks Git here, not a span's scan, which
     // would reach the point first (the scan's own row is
-    // `restore_point.stored`'s and the milestone's last unit's).
+    // `killed_asking_git_during_a_spans_scan_leaves_no_record_of_it_and_no_git`).
     let scenario = |lab: &Lab, names: &Names| {
         lab.without_undo();
         a_git_project(lab);
@@ -2439,6 +2439,58 @@ fn killed_asking_git_what_a_view_ignores_leaves_no_git_and_no_change_set() {
     assert_eq!(all.len(), 1, "{all:?}");
     assert_eq!(all[0].0.status, oath_core::agent::AgentStatus::Lost);
     assert!(!git_running_for(&lab));
+}
+
+// ("while Git is asked, a Git ended by its `timeout`"), row for
+// `git.ignore_asked` with `abort`: killed where host Git is about to be asked
+// what a span's restore point's scan ignores, as a turn begins in a repository,
+// before the span's first operation. The Git the dead host started had its
+// questions closed with it and ends, no `git` or `timeout` left long before
+// `timeout`'s 70 seconds; the next start finds no record of the scan, no scan
+// row and no restore point, the patch never ran, by the gate, and the turn is
+// interrupted and continues in a new one, whose own span takes its point.
+#[test]
+fn killed_asking_git_during_a_spans_scan_leaves_no_record_of_it_and_no_git() {
+    let lab = Lab::new();
+    a_git_project(&lab);
+    let session = lab.session();
+    let before = source(&lab);
+    lab.prompt(
+        session,
+        &[fix_line_two(), answer("fixed")],
+        Some("git.ignore_asked"),
+    );
+    assert!(
+        within_twenty_seconds(|| !git_running_for(&lab)),
+        "a dead host's Git ends with it"
+    );
+    let scans = || -> i64 {
+        lab.db()
+            .reader()
+            .unwrap()
+            .query_row("SELECT count(*) FROM workspace_scans", [], |row| row.get(0))
+            .unwrap()
+    };
+    assert_eq!(scans(), 0, "no record of the scan");
+    assert!(restore_points(&lab, session).is_empty(), "nor of its point");
+    let turn = first_turn(&lab, session);
+    assert!(
+        !lab.events().iter().any(|event| matches!(&event.payload,
+            DomainEvent::OperationStarted(_) if event.turn_id == Some(turn.id))),
+        "no operation of the span started"
+    );
+    assert_eq!(source(&lab), before, "the patch never ran");
+    lab.start_a_host();
+    assert_eq!(lab.outcome(turn.id), LoopOutcome::Interrupted);
+    assert_eq!(scans(), 0, "a start records no scan of its own for it");
+    assert!(!git_running_for(&lab));
+    continues(&lab, session, turn.id);
+    let points = restore_points(&lab, session);
+    assert_eq!(
+        points.len(),
+        1,
+        "the continuation's span takes its point: {points:?}"
+    );
 }
 
 // ── Restore points ─────────────────────────────────────────
@@ -5502,10 +5554,14 @@ fn an_answer_given_once_survives_a_host_killed_before_using_it() {
     let tracker = Tracker::start();
     let lab = Lab::new();
     let session = waiting_to_close_an_issue(&lab, &tracker);
-    // The resume's fifth commit is the answer's spend, and the four before
-    // it, the host's start and the turn's resumption, stand. The two
+    // The resume's ninth commit is the answer's spend, with the call's
+    // dispatch, and the eight before it stand: the host's start (its
+    // `recovery.started`, the lease it ends and its `recovery.completed`),
+    // the turn's resumption, its span's restore point (which moved the spend
+    // from the fifth), and the call's authorization, its start and the
+    // catalog's update. Recounted by killing at each commit in turn. The two
     // assertions below fail if a change moves that boundary.
-    lab.resume_crashing(session, &[answer("closed")], "store.commit#5");
+    lab.resume_crashing(session, &[answer("closed")], "store.commit#9");
     let running = lab.turns(session).into_iter().last().unwrap();
     assert_eq!(running.status, TurnStatus::Running, "the resumed turn ran");
     assert_eq!(

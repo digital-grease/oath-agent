@@ -357,6 +357,10 @@
 //! that continues it; and a person's publish says beforehand whether it would wait for its folder
 //! ([`InProcessSessionRuntime::publish_would_wait`]).
 //!
+//! The restore-point benchmark's seam: a resumed span of a recorded turn taken and closed by the host's own code
+//! ([`restore_points::MeasuredSpan`], hidden, for `oath-bench` alone), each scan saying how many files it read; and a
+//! scan's record placing its state and its change list in one batch at its commit.
+//!
 //! # What is deliberately absent
 //!
 //! * **Orchestration past depth one.** Children run while their parent

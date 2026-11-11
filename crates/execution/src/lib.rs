@@ -117,7 +117,9 @@
 //!   a rollback from the restore's own restore point, recorded `ROLLING_BACK` first; and the judgment of what a host killed at
 //!   any point leaves, each temporary by its own name and state and then each path, with the settling a start makes of it
 //!   ([`isolation::WorkspaceService::settle_restore`]); every scan and the plan's walk passing by the staging directories a
-//!   journal records;
+//!   journal records; and since its thirteenth, a scan made to meet with no rule loosened: secret paths' globs compiled once,
+//!   what those reading a name alone say of a name kept for a walk, and Git's verdicts carried over by directory where their
+//!   ignore files stand;
 //! * [`package`] — an extension's package, read through the same no-follow
 //!   directory handles, so a link in it is refused rather than followed, as a project's instruction file is too;
 //! * [`credential`] — the host's credential resolver, over the Secret Service

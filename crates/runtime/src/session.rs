@@ -56,6 +56,7 @@ mod delete;
 mod fork;
 mod kernel_restart;
 mod lifecycle;
+mod measured_span;
 mod restore;
 mod restore_listing;
 mod restore_plan;

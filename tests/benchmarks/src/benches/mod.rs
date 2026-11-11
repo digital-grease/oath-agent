@@ -1,4 +1,4 @@
-//! Nine initial benchmarks, each at a smoke size and a full one.
+//! Nine initial benchmarks and the tenth, each at a smoke size and a full one.
 //!
 //! Each runs over fixtures it builds in a scratch directory of its own, so a
 //! run measures the code and never the state of a machine's own data. The
@@ -22,6 +22,7 @@ mod context;
 mod daemon;
 mod fanout;
 mod python;
+pub mod restore;
 mod retrieval;
 mod sandbox;
 mod world;
@@ -79,6 +80,7 @@ pub fn run(benchmark: Benchmark, size: BenchmarkSize, context: &Context) -> Benc
         Benchmark::SessionAttach => attach::run(size, dir),
         Benchmark::PythonHostCall => python::run(size, dir, &context.python_data),
         Benchmark::SandboxExec => sandbox::run(size, dir),
+        Benchmark::RestorePoint => restore::run(size, dir),
     }
 }
 

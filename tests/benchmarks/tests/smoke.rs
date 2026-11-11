@@ -1,6 +1,6 @@
 //! A fast smoke of every benchmark, for CI.
 //!
-//! Each nine runs at its smoke size, measures every dimension it names, and its
+//! Each ten runs at its smoke size, measures every dimension it names, and its
 //! result is kept and read back, its environment recorded. The numbers are not
 //! compared: CI's machines are not controlled hardware, and a smoke size says
 //! that a benchmark runs and roughly how fast, not whether it regressed. A host

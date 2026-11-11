@@ -590,7 +590,7 @@ impl InProcessSessionRuntime {
     }
 
     /// The commits that end a restore, over this host's store.
-    fn ends(&self) -> Ends<'_> {
+    pub(crate) fn ends(&self) -> Ends<'_> {
         Ends {
             runtime: self,
             db: &self.db,
