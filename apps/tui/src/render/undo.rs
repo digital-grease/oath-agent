@@ -433,6 +433,117 @@ pub fn listing_lines(listing: &RestorePointListing) -> Vec<String> {
     out
 }
 
+/// What a person's publish says once the host answers that it waited for
+/// its folder: the command line's words, and the shell's.
+pub const PUBLISH_WAITED: &str = "the publish waited for the folder: a scan for a turn's restore \
+                                  point, a restore or another publish held it";
+
+/// What the shell's `:publish` says of a person's publish: that it waited for
+/// its folder, when it did, and then whether it was written or which paths
+/// conflicted, each revealed.
+#[must_use]
+pub fn published_lines(
+    result: &oath_protocol::command::ChangesetPublishResult,
+    changeset: oath_core::ids::ChangeSetId,
+) -> Vec<String> {
+    let mut out = Vec::new();
+    if result.waited {
+        out.push(format!("({PUBLISH_WAITED})"));
+    }
+    if result.conflicts.is_empty() {
+        out.push(format!("(change set {changeset} {})", word(&result.status)));
+    } else {
+        out.push(format!(
+            "(change set {changeset} {}: the folder moved under it at {})",
+            word(&result.status),
+            result
+                .conflicts
+                .iter()
+                .map(|path| reveal(path).into_owned())
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+    }
+    out
+}
+
+/// What the shell says as a turn's span begins: when its restore point holds
+/// the folder in part, or not at all, so the turn can be put back only so far.
+/// A point that holds the whole says nothing, and a large ignored directory it
+/// left out is named from the listing, with its line ([`left_out_line`]).
+#[must_use]
+pub fn span_taken_lines(frame: &oath_protocol::envelope::EventFrame) -> Vec<String> {
+    let coverage = frame
+        .data
+        .get("coverage")
+        .and_then(|value| serde_json::from_value::<RestoreCoverage>(value.clone()).ok());
+    match coverage {
+        Some(RestoreCoverage::Partial) => {
+            let by: Vec<String> = frame
+                .data
+                .get("not_kept_by")
+                .and_then(serde_json::Value::as_object)
+                .map(|counts| {
+                    counts
+                        .iter()
+                        .map(|(why, count)| format!("{count} {}", reveal(why)))
+                        .collect()
+                })
+                .unwrap_or_default();
+            vec![format!(
+                "  (this turn's restore point holds the folder in part{}: what it did not reach \
+                 or judge cannot be put back; `:undo list` names what its points leave out)",
+                if by.is_empty() {
+                    String::new()
+                } else {
+                    format!(", {} path(s) not kept", by.join(", "))
+                }
+            )]
+        }
+        Some(RestoreCoverage::None) => vec![
+            "  (no restore point holds this turn's folder: what it changes there cannot be put \
+             back)"
+                .to_owned(),
+        ],
+        _ => Vec::new(),
+    }
+}
+
+/// What the shell says as a turn's span ends having changed paths: how many,
+/// and `:undo`. `None` for a span that changed nothing.
+#[must_use]
+pub fn span_closed_line(frame: &oath_protocol::envelope::EventFrame) -> Option<String> {
+    let changed = frame
+        .data
+        .get("changed")
+        .and_then(serde_json::Value::as_u64)
+        .filter(|changed| *changed > 0)?;
+    Some(format!(
+        "  (this turn changed {changed} path(s) in the folder: `:undo` shows how it would put \
+         them back)"
+    ))
+}
+
+/// A directory a folder's restore points leave out, as the shell names it
+/// once in a session: why, its size as far as it was measured, and the `[undo]`
+/// line that would change it, revealed.
+#[must_use]
+pub fn left_out_line(directory: &oath_protocol::dto::LeftOutDirectory) -> String {
+    format!(
+        "  ({} is left out of this folder's restore points, {}, {} entries and {} bytes as far as \
+         measured; to change that, add to [undo] in your config.toml: {})",
+        reveal(&directory.path),
+        match directory.why {
+            NotKeptReason::Ignored => "a large directory Git ignores",
+            NotKeptReason::FolderBound => "past the folder's bound of kept content",
+            _ => "past the walk's entries",
+        },
+        directory.entries,
+        directory.bytes,
+        reveal(&directory.line)
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -581,6 +692,50 @@ mod tests {
         let text = outcome_lines(&waiting, oath_core::ids::SessionId::generate(), false).join("\n");
         assert!(!text.contains(HIDDEN), "{text}");
         assert!(text.contains("not settled"), "{text}");
+    }
+
+    // The shell's publish says it waited for its folder, in the command line's
+    // words, and names each conflicting path revealed.
+    #[test]
+    fn a_publish_says_it_waited_and_names_its_conflicts_revealed() {
+        let changeset = oath_core::ids::ChangeSetId::generate();
+        let waited = oath_protocol::command::ChangesetPublishResult {
+            status: oath_protocol::dto::ChangesetState::Conflicted,
+            conflicts: vec![format!("src/a{HIDDEN}.rs")],
+            waited: true,
+        };
+        let text = published_lines(&waited, changeset).join("\n");
+        assert!(text.contains(PUBLISH_WAITED), "{text}");
+        assert!(text.contains("src/a\\u{202E}.rs"), "{text}");
+        assert!(!text.contains(HIDDEN), "{text}");
+        let quick = oath_protocol::command::ChangesetPublishResult {
+            status: oath_protocol::dto::ChangesetState::Published,
+            conflicts: Vec::new(),
+            waited: false,
+        };
+        let text = published_lines(&quick, changeset).join("\n");
+        assert!(!text.contains("waited"), "{text}");
+        assert!(text.contains("PUBLISHED"), "{text}");
+    }
+
+    // A directory left out is named with why and the line that would change it,
+    // both revealed.
+    #[test]
+    fn a_directory_left_out_is_named_with_its_line_revealed() {
+        let line = left_out_line(&LeftOutDirectory {
+            path: format!(".dev{HIDDEN}loop"),
+            why: NotKeptReason::Ignored,
+            entries: 2_001,
+            bytes: 9,
+            line: format!("include = [\".dev{HIDDEN}loop/\"]"),
+        });
+        assert!(!line.contains(HIDDEN), "{line}");
+        assert!(line.contains(".dev\\u{202E}loop is left out"), "{line}");
+        assert!(line.contains("a large directory Git ignores"), "{line}");
+        assert!(
+            line.contains("include = [\".dev\\u{202E}loop/\"]"),
+            "{line}"
+        );
     }
 
     // After an undo the person is told which session the conversation continues

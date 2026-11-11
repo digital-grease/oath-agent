@@ -5,6 +5,13 @@
 //! session then attached again from the last position it was shown. Every
 //! frame the host sends is read in order by one task, so what the editor is
 //! shown keeps the order the host recorded; requests run beside it.
+//!
+//! An editor's session is named by its own identity and works in the host
+//! session the host's `continued_in` names for it: itself until a restore
+//! continues its conversation elsewhere, then that session, followed for
+//! every request sent for it and again on every reconnect and
+//! `session/load`. What is held of it here is the followed session's, and every
+//! update the editor is sent names the editor's.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -16,10 +23,11 @@ use oath_protocol::command::{
     ApprovalPresentParams, ApprovalResolveParams, ArtifactGetParams, EditorServer, ModelListParams,
     NamedValue, PromptAttachment, Request, Response, SessionArchiveParams, SessionAttachParams,
     SessionCancelParams, SessionCreateParams, SessionDetachParams, SessionListParams,
-    SessionOfferServersParams, SessionPinRouteParams, SessionPromptParams, SessionUnpinRouteParams,
+    SessionOfferServersParams, SessionPinRouteParams, SessionPromptParams,
+    SessionRestorePointsParams, SessionUndoParams, SessionUndoResult, SessionUnpinRouteParams,
 };
 use oath_protocol::cursor::EventCursor;
-use oath_protocol::dto::{RouteTarget, SessionSnapshot};
+use oath_protocol::dto::{RestorePointListing, RouteTarget, SessionSnapshot, UndoTarget};
 use oath_protocol::envelope::EventFrame;
 use oath_protocol::error::ProtocolErrorCode;
 use serde::Deserialize;
@@ -37,8 +45,8 @@ use crate::wire::{
     ListSessionsResponse, Marker, McpCapabilities, NewSessionRequest, NewSessionResponse,
     PROTOCOL_VERSION, PermissionResponse, PermissionToolCall, PromptCapabilities, PromptRequest,
     PromptResponse, ReopenSessionRequest, RequestPermission, SessionCapabilities, SessionInfo,
-    SessionNotification, SessionRequest, SessionUpdate, SetConfigOptionRequest, ToolCallContent,
-    ToolCallStatus, ToolCallUpdate,
+    SessionNotification, SessionRequest, SessionUpdate, SetConfigOptionRequest, StopReason,
+    ToolCall, ToolCallContent, ToolCallStatus, ToolCallUpdate, ToolKind,
 };
 
 /// What this adapter calls itself to the host, before the editor says
@@ -70,6 +78,15 @@ const MAX_DIFF_BYTES: usize = 256 * 1024;
 /// ledger's inline bound; this is far past that, and an answer longer still
 /// is shown cut, saying so.
 const MAX_MESSAGE_BYTES: usize = 1024 * 1024;
+
+/// How long after a turn of the session ended an undo whose plan the host
+/// refuses asks for it again, since the turn's span is closed right after
+/// its ending and a plan asked before is refused.
+///
+/// **Provisional.** A steady-state close takes well under a second, and a
+/// first scan of a large folder a few; a refusal that is not the span's,
+/// asked so soon after a turn, is said this much later.
+const SPAN_CLOSE_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// The model option's id, and the value that leaves routing to the host.
 const MODEL_OPTION: &str = "model";
@@ -216,7 +233,11 @@ impl Adapter {
         else {
             return;
         };
-        let commands = commands(&listed.extensions, session_id);
+        // Undo and redo beside the MCP prompts; an editor's servers are offered
+        // to the session it works in.
+        let mut commands = commands(&listed.extensions, self.host_of(session_id));
+        commands.extend(crate::undo::commands());
+        commands.sort_by(|a, b| a.name.cmp(&b.name));
         self.update(
             session_id,
             SessionUpdate::AvailableCommandsUpdate {
@@ -307,6 +328,9 @@ impl Adapter {
         };
         let session_id = created.session.session_id;
         let snapshot = self.attach(&client, session_id, cwd, None, false).await?;
+        if let Some(session) = self.state().sessions.get_mut(&session_id) {
+            session.servers = Some(servers.clone());
+        }
         let notices = self.offer(&client, session_id, servers).await;
         Ok(Reply {
             result: Ok(to_value(&NewSessionResponse {
@@ -339,16 +363,31 @@ impl Adapter {
                 cwd.display()
             )));
         }
+        // The session it works in, as the host says it now: a load shows that
+        // session's history, the turns an undo took back gone from it.
+        let followed = self.continuation(&client, session_id).await?;
+        let mut notices: Vec<Notice> = followed
+            .as_ref()
+            .map(|(continues, _)| continued(*continues))
+            .into_iter()
+            .collect();
+        notices.extend(self.continuation_deleted(session_id).map(|deleted| Notice {
+            severity: "warning",
+            title: deleted.message,
+            description: None,
+        }));
         let snapshot = if load {
             self.attach(&client, session_id, cwd, Some(EventCursor::BEGINNING), true)
                 .await?
         } else {
-            first
+            followed.map_or(first, |(_, snapshot)| snapshot)
         };
-        let notices = match servers {
-            Some(servers) => self.offer(&client, session_id, servers).await,
-            None => Vec::new(),
-        };
+        if let Some(servers) = servers {
+            if let Some(session) = self.state().sessions.get_mut(&session_id) {
+                session.servers = Some(servers.clone());
+            }
+            notices.extend(self.offer(&client, self.host_of(session_id), servers).await);
+        }
         Ok(Reply {
             result: Ok(to_value(&ConfigOptionsResponse {
                 config_options: self.config_options(&client, &snapshot).await,
@@ -357,8 +396,9 @@ impl Adapter {
         })
     }
 
-    /// Attach to a session from `cursor`, holding it here, and wait until
-    /// the replay is all read: shown, when `show`, as the history it is.
+    /// Attach to the session the editor's `session_id` works in from
+    /// `cursor`, holding it here, and wait until the replay is all read:
+    /// shown, when `show`, as the history it is.
     async fn attach(
         self: &Arc<Self>,
         client: &Arc<Client>,
@@ -368,7 +408,7 @@ impl Adapter {
         show: bool,
     ) -> Result<SessionSnapshot, RpcError> {
         let (done, replayed) = oneshot::channel();
-        let held = {
+        let (held, host) = {
             let mut state = self.state();
             let held = state.sessions.contains_key(&session_id);
             let session = state
@@ -383,11 +423,12 @@ impl Adapter {
                 show,
                 done: Some(done),
             });
-            held
+            (held, session.host)
         };
+        // The session the editor's works.
         let attached = client
             .call(Request::SessionAttach(SessionAttachParams {
-                session_id,
+                session_id: host,
                 cursor,
             }))
             .await;
@@ -423,9 +464,15 @@ impl Adapter {
 
     /// Stop holding a session here, and stop receiving it.
     async fn forget(&self, client: &Client, session_id: SessionId) {
-        self.state().sessions.remove(&session_id);
+        let host = self
+            .state()
+            .sessions
+            .remove(&session_id)
+            .map_or(session_id, |session| session.host);
         let _ = client
-            .call(Request::SessionDetach(SessionDetachParams { session_id }))
+            .call(Request::SessionDetach(SessionDetachParams {
+                session_id: host,
+            }))
             .await;
     }
 
@@ -521,13 +568,14 @@ impl Adapter {
         let request: SessionRequest = parse(params)?;
         let session_id = session_id(&request.session_id)?;
         let client = self.host(None).await?;
-        let (running, withdrawn) = {
+        let (running, withdrawn, host) = {
             let mut state = self.state();
             let Some(mut session) = state.sessions.remove(&session_id) else {
                 return Err(RpcError::not_found(format!(
                     "session {session_id} is not open here"
                 )));
             };
+            let host = session.host;
             let running = session.prompt.is_some();
             if let Some(prompt) = session.prompt.as_mut() {
                 prompt.cancelled = true;
@@ -538,16 +586,18 @@ impl Adapter {
                 .values()
                 .filter_map(|asked| asked.request)
                 .collect();
-            (running, withdrawn)
+            (running, withdrawn, host)
         };
         if running {
-            self.cancel_on_host(&client, session_id).await;
+            self.cancel_on_host(&client, host).await;
         }
         for request in withdrawn {
             self.withdraw(request).await;
         }
         let _ = client
-            .call(Request::SessionDetach(SessionDetachParams { session_id }))
+            .call(Request::SessionDetach(SessionDetachParams {
+                session_id: host,
+            }))
             .await;
         Ok(Reply::of(&json!({})))
     }
@@ -557,16 +607,29 @@ impl Adapter {
     /// not, so the session is let go of here, as a close lets go of it, and
     /// archived, hidden from the list and still the person's to delete with
     /// `oath session delete` or to unarchive.
+    ///
+    /// The session archived is the one the editor's works in, read from the
+    /// host as it is now: the fork an undo continued it in, and never the
+    /// archived original; one whose continuation was deleted is refused,
+    /// naming it.
     async fn delete(self: &Arc<Self>, params: Value) -> Result<Reply, RpcError> {
         let request: SessionRequest = parse(params.clone())?;
         let session_id = session_id(&request.session_id)?;
+        let client = self.host(None).await?;
+        let listed = listing(&client, session_id).await?;
+        if let Some(deleted) = listed.continuation_deleted {
+            return Err(deleted_continuation(session_id, deleted));
+        }
+        let follows = listed.continued_in.unwrap_or(session_id);
         let open = self.state().sessions.contains_key(&session_id);
         if open {
+            self.continuation(&client, session_id).await?;
             self.close(params).await?;
         }
-        let client = self.host(None).await?;
         client
-            .call(Request::SessionArchive(SessionArchiveParams { session_id }))
+            .call(Request::SessionArchive(SessionArchiveParams {
+                session_id: follows,
+            }))
             .await
             .map_err(host_error)?;
         Ok(Reply::of(&json!({})))
@@ -586,6 +649,9 @@ impl Adapter {
         };
         self.held(session_id)?;
         let client = self.host(None).await?;
+        // On the session the editor's works.
+        self.refollow(&client, session_id).await?;
+        let session_id = self.usable(session_id)?;
         // The person's pin, as `oath session pin` sets it.
         let changed = if value == AUTOMATIC {
             client
@@ -691,6 +757,10 @@ impl Adapter {
         if text.trim().is_empty() && attachments.is_empty() {
             return Err(RpcError::invalid_params("a prompt says something"));
         }
+        // Undo and redo, the person's, never sent as their words.
+        if let Some(command) = crate::undo::command(&text) {
+            return self.undo(session_id, command?).await;
+        }
         // One of the commands offered, an MCP prompt the person invokes
         // with their words after `--`.
         let (text, integration_prompt) = match oath_protocol::prompt_command::parse(&text) {
@@ -699,6 +769,10 @@ impl Adapter {
             None => (text, None),
         };
         let client = self.host(None).await?;
+        // To the session the editor's works in, as the host says it now.
+        self.held(session_id)?;
+        self.refollow(&client, session_id).await?;
+        let host = self.usable(session_id)?;
         let (done, ended) = oneshot::channel();
         let serial;
         {
@@ -706,7 +780,7 @@ impl Adapter {
             let Some(session) = state.sessions.get_mut(&session_id) else {
                 return Err(not_open(session_id));
             };
-            if session.prompt.is_some() {
+            if session.prompt.is_some() || session.undoing {
                 return Err(RpcError::invalid_params(
                     "a prompt is already running in this session",
                 ));
@@ -721,7 +795,7 @@ impl Adapter {
             // turn's ending, read from its frames, is what ends the prompt.
             let sent = client
                 .call(Request::SessionPrompt(SessionPromptParams {
-                    session_id,
+                    session_id: host,
                     text,
                     attachments,
                     integration_prompt,
@@ -762,8 +836,9 @@ impl Adapter {
                 .map(|prompt| prompt.cancelled = true)
                 .is_some()
         };
+        // The session its prompt went.
         if running && let Ok(client) = self.host(None).await {
-            self.cancel_on_host(&client, session_id).await;
+            self.cancel_on_host(&client, self.host_of(session_id)).await;
         }
     }
 
@@ -821,6 +896,11 @@ impl Adapter {
                 .attach(&client, session_id, cwd, cursor, true)
                 .await
                 .is_ok();
+            // Followed again: a restore made while the connection was down
+            // continues the conversation elsewhere.
+            if shown && let Err(error) = self.refollow(&client, session_id).await {
+                tracing::warn!(%session_id, error = %error.message, "the session's continuation could not be read");
+            }
             if shown {
                 let me = Arc::clone(self);
                 let client = Arc::clone(&client);
@@ -862,18 +942,24 @@ impl Adapter {
             self.lost(client).await;
             return;
         }
-        let Some(session_id) = frame.session_id else {
+        let Some(host) = frame.session_id else {
             return;
         };
-        let effects = {
+        // Each editor's session working in the frame's session, named as
+        // the editor names it.
+        let effects: Vec<(SessionId, Vec<Effect>)> = {
             let mut state = self.state();
-            let Some(session) = state.sessions.get_mut(&session_id) else {
-                return;
-            };
-            session.observe(&frame)
+            state
+                .sessions
+                .values_mut()
+                .filter(|session| session.host == host)
+                .map(|session| (session.id, session.observe(&frame)))
+                .collect()
         };
-        for effect in effects {
-            self.apply(client, session_id, effect).await;
+        for (session_id, effects) in effects {
+            for effect in effects {
+                self.apply(client, session_id, effect).await;
+            }
         }
     }
 
@@ -1357,7 +1443,7 @@ impl Adapter {
                 .call(Request::IntegrationSignInDecline(
                     oath_protocol::command::IntegrationSignInDeclineParams {
                         integration_id: ask.integration_id,
-                        session_id: Some(session_id),
+                        session_id: Some(self.host_of(session_id)),
                     },
                 ))
                 .await
@@ -1546,6 +1632,317 @@ impl Adapter {
         self.peer
             .notify("$/cancel_request", json!({ "requestId": request }))
             .await;
+    }
+
+    // ---- undo -----------------------------------------------------------------------
+
+    /// The host session the editor's `session_id` works in: itself, unless
+    /// a restore continued its conversation elsewhere.
+    fn host_of(&self, session_id: SessionId) -> SessionId {
+        self.state()
+            .sessions
+            .get(&session_id)
+            .map_or(session_id, |session| session.host)
+    }
+
+    /// The host session a request for the editor's `session_id` is sent
+    /// for, or the refusal naming the continuation that was deleted, which
+    /// sends nothing.
+    fn usable(&self, session_id: SessionId) -> Result<SessionId, RpcError> {
+        match self.continuation_deleted(session_id) {
+            Some(refused) => Err(refused),
+            None => Ok(self.host_of(session_id)),
+        }
+    }
+
+    /// The refusal of every request for the editor's `session_id` once the
+    /// session its conversation continued in, or one on the way to it, was
+    /// deleted.
+    fn continuation_deleted(&self, session_id: SessionId) -> Option<RpcError> {
+        self.state()
+            .sessions
+            .get(&session_id)
+            .and_then(|session| session.continuation_deleted)
+            .map(|deleted| deleted_continuation(session_id, deleted))
+    }
+
+    /// Follow the host's `continued_in` for the editor's `session_id`, as the
+    /// host's listing says it now: when it names another session than the one
+    /// worked in, what is held here of that one is let go of, its requests to
+    /// the editor withdrawn and a prompt in flight ended, and the session named
+    /// is attached, the editor's servers offered to it; the session and its
+    /// snapshot are answered. A continuation that was deleted is kept, for
+    /// [`Self::usable`] to refuse.
+    async fn continuation(
+        self: &Arc<Self>,
+        client: &Arc<Client>,
+        session_id: SessionId,
+    ) -> Result<Option<(SessionId, SessionSnapshot)>, RpcError> {
+        let listed = listing(client, session_id).await?;
+        let continues = listed.continued_in.unwrap_or(session_id);
+        let (left, withdrawn, cwd, still_held) = {
+            let mut state = self.state();
+            let Some(session) = state.sessions.get_mut(&session_id) else {
+                return Err(not_open(session_id));
+            };
+            session.continuation_deleted = listed.continuation_deleted;
+            if listed.continuation_deleted.is_some() || session.host == continues {
+                return Ok(None);
+            }
+            let left = session.host;
+            session.finish_prompt(Err(RpcError::invalid_params(format!(
+                "a restore continued this session's conversation in session {continues}; prompt \
+                 again"
+            ))));
+            let withdrawn = session.requests();
+            *session = session.following(continues);
+            let cwd = session.cwd.clone();
+            let still_held = state.sessions.values().any(|other| other.host == left);
+            (left, withdrawn, cwd, still_held)
+        };
+        for request in withdrawn {
+            self.withdraw(request).await;
+        }
+        if !still_held {
+            let _ = client
+                .call(Request::SessionDetach(SessionDetachParams {
+                    session_id: left,
+                }))
+                .await;
+        }
+        let snapshot = self.attach(client, session_id, cwd, None, false).await?;
+        let servers = self
+            .state()
+            .sessions
+            .get(&session_id)
+            .and_then(|session| session.servers.clone());
+        if let Some(servers) = servers {
+            for notice in self.offer(client, continues, servers).await {
+                self.tell(session_id, notice).await;
+            }
+        }
+        Ok(Some((continues, snapshot)))
+    }
+
+    /// [`Self::continuation`], telling the person when the conversation
+    /// moved.
+    async fn refollow(
+        self: &Arc<Self>,
+        client: &Arc<Client>,
+        session_id: SessionId,
+    ) -> Result<(), RpcError> {
+        if let Some((continues, _)) = self.continuation(client, session_id).await? {
+            self.tell(session_id, continued(continues)).await;
+        }
+        Ok(())
+    }
+
+    /// `/undo` or `/redo` typed in the editor: the host's plan put to the
+    /// editor as a permission request, made at its digest when the person
+    /// chooses "Restore" and not otherwise, and the restore shown as a tool
+    /// call with each restored text file's difference; the editor's session
+    /// then works in the session the conversation continues in. The prompt ends
+    /// when the command does.
+    async fn undo(
+        self: &Arc<Self>,
+        session_id: SessionId,
+        command: crate::undo::Command,
+    ) -> Result<PromptResponse, RpcError> {
+        self.held(session_id)?;
+        let client = self.host(None).await?;
+        self.refollow(&client, session_id).await?;
+        let host = self.usable(session_id)?;
+        {
+            let mut state = self.state();
+            let Some(session) = state.sessions.get_mut(&session_id) else {
+                return Err(not_open(session_id));
+            };
+            if session.prompt.is_some() || session.undoing {
+                return Err(RpcError::invalid_params(
+                    "a prompt or an undo is already running in this session",
+                ));
+            }
+            session.undoing = true;
+        }
+        let asked = self.undo_in(&client, session_id, host, command).await;
+        if let Some(session) = self.state().sessions.get_mut(&session_id) {
+            session.undoing = false;
+        }
+        let made = asked?;
+        if made {
+            // Where the conversation continues now: the tool call said so.
+            self.continuation(&client, session_id).await?;
+        }
+        Ok(PromptResponse {
+            stop_reason: StopReason::EndTurn,
+        })
+    }
+
+    /// The plan asked of `host`, put to the editor, and made only at its
+    /// digest when "Restore" is chosen; whether a restore was made.
+    async fn undo_in(
+        self: &Arc<Self>,
+        client: &Arc<Client>,
+        session_id: SessionId,
+        host: SessionId,
+        command: crate::undo::Command,
+    ) -> Result<bool, RpcError> {
+        use crate::undo::Command;
+        let listed = listing(client, host).await?;
+        let unnamed = |name: &str| {
+            RpcError::invalid_params(format!(
+                "no turn of this session is named {}: name one by its position (#12) or its \
+                 identity",
+                oath_core::text::reveal(name)
+            ))
+        };
+        let target = match command {
+            Command::Undo(None) => listed
+                .latest_turn()
+                .map(|turn| UndoTarget::Turn(turn.turn_id))
+                .ok_or_else(|| RpcError::invalid_params("this session has no turn to undo"))?,
+            Command::Undo(Some(name)) => listed
+                .turn_named(&name)
+                .map(UndoTarget::Turn)
+                .ok_or_else(|| unnamed(&name))?,
+            Command::Before(name) => listed
+                .turn_named(&name)
+                .map(UndoTarget::Before)
+                .ok_or_else(|| unnamed(&name))?,
+            Command::Redo => listed
+                .latest_undo(host)
+                .map(UndoTarget::Restore)
+                .ok_or_else(|| {
+                    RpcError::invalid_params(
+                        "there is no undo to redo whose conversation continues in this session",
+                    )
+                })?,
+        };
+        let mut params = SessionUndoParams {
+            session_id: host,
+            target,
+            overwrite: Vec::new(),
+            include: Vec::new(),
+            leave: Vec::new(),
+            diff: true,
+            plan: None,
+        };
+        // A turn that just ended has its span's close still to come, right
+        // after its ending, and a plan asked before it is refused: asked
+        // again while the refusal may be that, within the bound.
+        let plan = loop {
+            match client.call(Request::SessionUndo(params.clone())).await {
+                Ok(Response::SessionUndo(SessionUndoResult::Plan(plan))) => break *plan,
+                Ok(_) => return Err(mismatched("session.undo")),
+                Err(ClientError::Server(error))
+                    if error.code == ProtocolErrorCode::Conflict
+                        && self
+                            .state()
+                            .sessions
+                            .get(&session_id)
+                            .is_some_and(|session| session.turn_ended_within(SPAN_CLOSE_WAIT)) =>
+                {
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                }
+                Err(error) => return Err(host_error(error)),
+            }
+        };
+        let cwd = self
+            .state()
+            .sessions
+            .get(&session_id)
+            .map(|session| session.cwd.clone())
+            .unwrap_or_default();
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let tool_call_id = format!(
+            "undo-{}",
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        );
+        let title = crate::undo::title(&plan.target);
+        self.update(
+            session_id,
+            SessionUpdate::ToolCall(ToolCall {
+                tool_call_id: tool_call_id.clone(),
+                title: title.trim_end_matches('?').to_owned(),
+                kind: ToolKind::Edit,
+                status: ToolCallStatus::Pending,
+                locations: Vec::new(),
+                raw_input: None,
+            }),
+        )
+        .await;
+        let (_request, answer) = self
+            .peer
+            .request(
+                "session/request_permission",
+                to_value(&RequestPermission {
+                    session_id: session_id.to_string(),
+                    tool_call: PermissionToolCall {
+                        tool_call_id: tool_call_id.clone(),
+                        title,
+                        status: ToolCallStatus::Pending,
+                        content: crate::undo::plan_content(&plan, &cwd),
+                    },
+                    options: crate::undo::options(),
+                }),
+            )
+            .await;
+        // "Restore" alone makes it; "Cancel", a cancelled request and an
+        // option not offered restore nothing.
+        let chosen = answer
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .and_then(|value| serde_json::from_value::<PermissionResponse>(value).ok())
+            .and_then(|response| match response.outcome {
+                crate::wire::PermissionOutcome::Selected { option_id } => Some(option_id),
+                _ => None,
+            });
+        if !chosen.as_deref().is_some_and(crate::undo::makes) {
+            self.update(
+                session_id,
+                SessionUpdate::ToolCallUpdate(ToolCallUpdate {
+                    tool_call_id,
+                    status: Some(ToolCallStatus::Failed),
+                    content: Some(vec![ToolCallContent::text("Nothing was restored.")]),
+                }),
+            )
+            .await;
+            return Ok(false);
+        }
+        // At the digest of the plan shown, and no other.
+        params.plan = Some(plan.digest.clone());
+        let (status, content, made) = match client.call(Request::SessionUndo(params)).await {
+            Ok(Response::SessionUndo(SessionUndoResult::Restored(outcome))) => {
+                let (status, content) = crate::undo::restored(&plan, &outcome, host, &cwd);
+                (status, content, true)
+            }
+            Ok(_) => (
+                ToolCallStatus::Failed,
+                vec![ToolCallContent::text(
+                    "The host answered something else; nothing is known to be restored.",
+                )],
+                false,
+            ),
+            Err(error) => (
+                ToolCallStatus::Failed,
+                vec![ToolCallContent::text(format!(
+                    "Nothing was restored: {}. /undo or /redo shows the plan as it stands now.",
+                    refusal(error)
+                ))],
+                false,
+            ),
+        };
+        self.update(
+            session_id,
+            SessionUpdate::ToolCallUpdate(ToolCallUpdate {
+                tool_call_id,
+                status: Some(status),
+                content: Some(content),
+            }),
+        )
+        .await;
+        Ok(made)
     }
 
     fn held(&self, session_id: SessionId) -> Result<(), RpcError> {
@@ -1867,6 +2264,50 @@ fn client_name(editor: Option<&Implementation>) -> String {
     format!("{CLIENT_NAME} ({})", &shown[..end])
 }
 
+/// A session's history as undo sees it, from the host: what the session
+/// continues in, and the turns and restores an undo and a redo are named from.
+async fn listing(client: &Client, session_id: SessionId) -> Result<RestorePointListing, RpcError> {
+    match client
+        .call(Request::SessionRestorePoints(SessionRestorePointsParams {
+            session_id,
+        }))
+        .await
+        .map_err(host_error)?
+    {
+        Response::SessionRestorePoints(listing) => Ok(*listing),
+        _ => Err(mismatched("session.restore_points")),
+    }
+}
+
+/// The host's refusal of a restore as its tool call says it: revealed,
+/// since a refusal may quote a path or a name.
+fn refusal(error: ClientError) -> String {
+    oath_core::text::reveal(&host_error(error).message).into_owned()
+}
+
+/// The refusal of a request for the editor's `session_id` whose
+/// continuation, `deleted`, was deleted: nothing is sent.
+fn deleted_continuation(session_id: SessionId, deleted: SessionId) -> RpcError {
+    RpcError::invalid_params(format!(
+        "session {deleted}, where a restore continued this session's conversation, was deleted, \
+         so nothing is sent; session {session_id} stays archived: `oath session unarchive \
+         {session_id}` brings it back, or open a new session"
+    ))
+}
+
+/// What the person is told when the editor's session goes on in another.
+fn continued(continues: SessionId) -> Notice {
+    Notice {
+        severity: "info",
+        title: format!("This session's conversation continues in session {continues}"),
+        description: Some(
+            "A restore took it there: what this editor shows after the point it went back to is \
+             no longer the agent's."
+                .to_owned(),
+        ),
+    }
+}
+
 fn folder(cwd: &str) -> Result<PathBuf, RpcError> {
     let path = PathBuf::from(cwd);
     if path.is_absolute() {
@@ -1920,6 +2361,18 @@ fn host_error(error: ClientError) -> RpcError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // A restore's refusal the editor is shown is revealed.
+    #[test]
+    fn a_restores_refusal_the_editor_is_shown_is_revealed() {
+        let said = refusal(ClientError::Server(
+            oath_protocol::error::ProtocolError::new(
+                ProtocolErrorCode::Conflict,
+                "a\u{202E}b changed\r",
+            ),
+        ));
+        assert_eq!(said, "a\\u{202E}b changed\\r");
+    }
 
     // The name an answer records is held to the host's bound, with nothing in
     // it the host would refuse.

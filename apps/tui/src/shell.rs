@@ -30,15 +30,36 @@
 //! `/mcp.<integration>.<prompt> [name=value ...] [-- words]` sends the
 //! invocation with their words, which the host gets before it records the
 //! message, and `:prompts` lists the prompts the host's integrations offer.
+//!
+//! Undo is the person's, and the host's to judge: `:undo` prints the plan of
+//! undoing the session's latest turn no restore undid, `:undo <turn>` and `:undo
+//! before <turn>` another's, named by its identity or its position (`#12`),
+//! `:undo list` the session's history as undo sees it, and `:redo` the plan of
+//! redoing the latest undo this session continues; `:restore` makes the plan the
+//! shell last printed, at its digest, and a plan it has not printed not at all,
+//! as `:accept` accepts only what `:show` printed. After a restore the shell
+//! attaches to the session the conversation continues in, the fork after an undo
+//! and the original after a redo, and says so, its replay that session's
+//! history, the undone turns gone from it. As a turn's span ends having changed
+//! paths it says how many, and `:undo`; as one begins with its restore point
+//! partial or holding nothing, or leaving out a directory the shell has not
+//! named in this run, it says so, with the `[undo]` line that would change it.
+//! `:publish <change set>` publishes the person's change set, saying when it
+//! waited for its folder. Every path and line it prints is revealed.
 
 use std::sync::Arc;
 
-use oath_core::ids::{ExtensionId, SessionId};
+use std::collections::HashSet;
+
+use oath_core::ids::{ChangeSetId, ExtensionId, SessionId};
 use oath_protocol::client::{Client, ClientError, EventStream};
 use oath_protocol::command::{
     Request, Response, SessionAttachParams, SessionDetachParams, SessionPromptParams,
+    SessionUndoParams, SessionUndoResult,
 };
 use oath_protocol::cursor::EventCursor;
+use oath_protocol::dto::{LeftOutDirectory, RestorePointListing, UndoTarget};
+use oath_protocol::envelope::EventFrame;
 use tokio::io::AsyncBufReadExt;
 
 use crate::render::Renderer;
@@ -59,6 +80,10 @@ pub enum ShellError {
 /// What one shell session leaves behind.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ShellOutcome {
+    /// The session the shell was attached to last, whose history
+    /// [`Self::cursor`] is a position in: the one it was started on, or the
+    /// one a restore continued the conversation.
+    pub session_id: SessionId,
     /// The last durable position the shell saw.
     ///
     /// Handed back on the next attach, which is what turns a reopened client
@@ -116,7 +141,11 @@ impl Shell {
                 cursor: resume_from,
             }))
             .await?;
+        // The session the shell is attached to: the one it was started on,
+        // until a restore continues the conversation in another.
+        let mut session_id = self.session_id;
         let mut outcome = ShellOutcome {
+            session_id,
             cursor: resume_from,
             events_seen: 0,
             prompts_sent: 0,
@@ -161,6 +190,16 @@ impl Shell {
         // was shown, when it showed content that is not yet accepted.
         let (shown_tx, mut shown_rx) =
             tokio::sync::mpsc::channel::<(Vec<String>, Option<(String, String)>)>(8);
+        // What an undo command came.
+        let (undo_tx, mut undo_rx) = tokio::sync::mpsc::channel::<UndoSaid>(8);
+        // The plan the shell last printed, which `:restore` makes, and only
+        // it: none until one is printed, none again once one is asked for
+        // anew, made or the shell attaches elsewhere.
+        let mut printed: Option<Printed> = None;
+        let mut spans = Spans::default();
+        // When a turn of the session last ended, as shown: its span's close
+        // follows, and a plan asked before it is refused.
+        let mut turn_ended: Option<tokio::time::Instant> = None;
         let mut input_open = true;
         // A prompt sent but not yet answered. Input ending does not end the
         // shell while one is outstanding: the person asked for something, and
@@ -175,7 +214,7 @@ impl Shell {
 
                 frame = events.next() => match frame {
                     Some(frame) => {
-                        let mine = frame.session_id.is_none_or(|id| id == self.session_id);
+                        let mine = frame.session_id.is_none_or(|id| id == session_id);
                         if mine && let Some(integration) = sign_in_waited_on(&frame) {
                             waiting_sign_in = Some(integration);
                         }
@@ -200,8 +239,24 @@ impl Shell {
                                  replays what is missing)",
                             );
                         }
+                        // A span's restore point, shown as the shell says it
+                        // rather than as its line.
+                        let span = if mine { spans.of(&frame) } else { None };
+                        if mine && frame.event.as_str() == "turn.completed" {
+                            turn_ended = Some(tokio::time::Instant::now());
+                        }
+                        if let Some(span) = &span
+                            && span.left_out
+                        {
+                            let client = Arc::clone(&self.client);
+                            let said = undo_tx.clone();
+                            tokio::spawn(async move {
+                                let directories = left_out(&client, session_id).await;
+                                let _ = said.send(UndoSaid::LeftOut(directories)).await;
+                            });
+                        }
                         if let Some(cursor) = frame.cursor
-                            && frame.session_id == Some(self.session_id)
+                            && frame.session_id == Some(session_id)
                         {
                             // Kept, not compared: a client's only operations on a
                             // cursor are "keep the newest one I was given" and
@@ -211,13 +266,13 @@ impl Shell {
                                 outcome.cursor = Some(cursor);
                             }
                             outcome.events_seen += 1;
-                            renderer.event(&frame);
+                            present(renderer, &frame, span.as_ref());
                             continue;
                         }
                         if mine {
                             // A frame may carry no session, and a client must
                             // not discard one that does not.
-                            renderer.event(&frame);
+                            present(renderer, &frame, span.as_ref());
                         }
                     }
                     None => {
@@ -229,6 +284,76 @@ impl Shell {
                 Some(said) = said_rx.recv() => {
                     for line in said {
                         renderer.line(&line);
+                    }
+                },
+
+                Some(said) = undo_rx.recv() => match said {
+                    UndoSaid::Planned { lines, plan } => {
+                        for line in lines {
+                            renderer.line(&line);
+                        }
+                        // The plan printed last is the one `:restore`
+                        // makes, and none when the last asked for none.
+                        printed = plan;
+                    }
+                    UndoSaid::Restored { lines, continues, redo } => {
+                        for line in lines {
+                            renderer.line(&line);
+                        }
+                        if let Some(continues) = continues
+                            && continues != session_id
+                        {
+                            // The shell goes where the conversation continues,
+                            // its replay that session's history, the undone
+                            // turns gone from it; the session it leaves is let
+                            // go of once it is attached.
+                            match self
+                                .client
+                                .call(Request::SessionAttach(SessionAttachParams {
+                                    session_id: continues,
+                                    cursor: Some(EventCursor::BEGINNING),
+                                }))
+                                .await
+                            {
+                                Ok(Response::SessionAttach(result)) => {
+                                    let _ = self
+                                        .client
+                                        .call(Request::SessionDetach(SessionDetachParams {
+                                            session_id,
+                                        }))
+                                        .await;
+                                    renderer.line(&attached_elsewhere(session_id, continues, redo));
+                                    session_id = continues;
+                                    outcome.session_id = continues;
+                                    folder.clone_from(&result.snapshot.session.workspace);
+                                    waiting_sign_in = result
+                                        .snapshot
+                                        .pending_sign_ins
+                                        .first()
+                                        .map(|pending| pending.integration_id);
+                                    renderer.snapshot(&result.snapshot, result.replay_available);
+                                    outcome.cursor = Some(if result.replay_available {
+                                        EventCursor::BEGINNING
+                                    } else {
+                                        result.snapshot.cursor
+                                    });
+                                }
+                                Ok(_) => renderer.line("(the host answered something else)"),
+                                Err(error) => renderer.line(&format!(
+                                    "(the conversation continues in session {continues}, which \
+                                     could not be attached: {error}; `oath session attach \
+                                     {continues}` attaches to it)"
+                                )),
+                            }
+                        }
+                    }
+                    UndoSaid::LeftOut(directories) => {
+                        for directory in directories {
+                            // Each named once in this run.
+                            if spans.named.insert(directory.path.clone()) {
+                                renderer.line(&crate::render::left_out_line(&directory));
+                            }
+                        }
                     }
                 },
 
@@ -277,7 +402,6 @@ impl Shell {
                                 continue;
                             };
                             let client = Arc::clone(&self.client);
-                            let session_id = self.session_id;
                             let said = said_tx.clone();
                             tokio::spawn(async move {
                                 let lines = act.run(&client, session_id, integration).await;
@@ -321,6 +445,57 @@ impl Shell {
                             }
                             continue;
                         }
+                        // Undo, the person's, never a prompt.
+                        if let Some(command) = undo_command(&line) {
+                            let command = match command {
+                                Ok(command) => command,
+                                Err(why) => {
+                                    renderer.line(&format!("({why})"));
+                                    continue;
+                                }
+                            };
+                            let client = Arc::clone(&self.client);
+                            let said = undo_tx.clone();
+                            if command == UndoCommand::Restore {
+                                // The plan the shell printed, at its digest,
+                                // and no other.
+                                let Some(plan) = printed.take() else {
+                                    renderer.line(UNPRINTED_RESTORE);
+                                    continue;
+                                };
+                                tokio::spawn(async move {
+                                    let _ = said.send(make_restore(&client, plan).await).await;
+                                });
+                            } else {
+                                // A plan asked for anew replaces the one
+                                // printed: nothing is made until it is shown.
+                                printed = None;
+                                let retry_until = turn_ended.map(|ended| ended + SPAN_CLOSE_WAIT);
+                                tokio::spawn(async move {
+                                    let planned =
+                                        ask_plan(&client, session_id, command, retry_until).await;
+                                    let _ = said.send(planned).await;
+                                });
+                            }
+                            continue;
+                        }
+                        // The person's publish.
+                        if let Some(named) = publish_command(&line) {
+                            let Some(changeset) = named else {
+                                renderer.line(
+                                    "(name the change set: `:publish <change set>` publishes one \
+                                     of this session's, as the snapshot lists them)",
+                                );
+                                continue;
+                            };
+                            let client = Arc::clone(&self.client);
+                            let said = said_tx.clone();
+                            tokio::spawn(async move {
+                                let lines = publish(&client, session_id, changeset).await;
+                                let _ = said.send(lines).await;
+                            });
+                            continue;
+                        }
                         // The prompts the host's integrations offer.
                         if line == ":prompts" {
                             let client = Arc::clone(&self.client);
@@ -347,7 +522,6 @@ impl Shell {
                         // Sent from its own task so the session keeps rendering
                         // while the turn runs.
                         let client = Arc::clone(&self.client);
-                        let session_id = self.session_id;
                         let sent = sent_tx.clone();
                         tokio::spawn(async move {
                             let call = client
@@ -380,9 +554,7 @@ impl Shell {
         // died without detaching is the ordinary case the host already handles.
         let _ = self
             .client
-            .call(Request::SessionDetach(SessionDetachParams {
-                session_id: self.session_id,
-            }))
+            .call(Request::SessionDetach(SessionDetachParams { session_id }))
             .await;
         Ok(outcome)
     }
@@ -449,6 +621,396 @@ async fn offered_prompts(client: &Client) -> Vec<String> {
         );
     }
     lines
+}
+
+/// What `:restore` says when the shell has printed no plan to make: it makes
+/// only the plan it printed last.
+const UNPRINTED_RESTORE: &str = "(nothing was restored: `:undo`, `:undo <turn>`, `:undo before \
+                                 <turn>` or `:redo` prints a plan first, and `:restore` makes \
+                                 only the plan the shell printed last)";
+
+/// How long after a turn of the session ended a plan the host refuses is
+/// asked for again: the turn's span is closed right after its ending.
+///
+/// **Provisional**, the editor adapter's number: a steady-state close takes
+/// well under a second, and a refusal that is not the span's, asked so soon
+/// after a turn, is said this much later.
+const SPAN_CLOSE_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// A person's undo command.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum UndoCommand {
+    /// `:undo` or `:undo <turn>`: the plan of undoing a turn, and every
+    /// later one; with none named, the newest no restore undid.
+    Undo(Option<String>),
+    /// `:undo before <turn>`: the plan of going back to before it.
+    Before(String),
+    /// `:undo list`: the session's history as undo sees it.
+    List,
+    /// `:redo`: the plan of redoing the latest undo this session continues.
+    Redo,
+    /// `:restore`: make the plan the shell printed last.
+    Restore,
+}
+
+/// A person's `:undo ...`, `:redo` or `:restore`, or words that do not
+/// read as one; `None` for a line that is none of them.
+fn undo_command(line: &str) -> Option<Result<UndoCommand, String>> {
+    let after = |name: &str| -> Option<&str> {
+        let rest = line.strip_prefix(name)?;
+        (rest.is_empty() || rest.starts_with(char::is_whitespace)).then(|| rest.trim())
+    };
+    if let Some(rest) = after(":restore") {
+        return Some(if rest.is_empty() {
+            Ok(UndoCommand::Restore)
+        } else {
+            Err("`:restore` takes nothing: it makes the plan the shell printed last".to_owned())
+        });
+    }
+    if let Some(rest) = after(":redo") {
+        return Some(if rest.is_empty() {
+            Ok(UndoCommand::Redo)
+        } else {
+            Err(
+                "`:redo` takes nothing: it redoes the latest undo this session continues"
+                    .to_owned(),
+            )
+        });
+    }
+    let rest = after(":undo")?;
+    let words: Vec<&str> = rest.split_whitespace().collect();
+    Some(match words.as_slice() {
+        [] => Ok(UndoCommand::Undo(None)),
+        ["list"] => Ok(UndoCommand::List),
+        ["before", turn] => Ok(UndoCommand::Before((*turn).to_owned())),
+        ["before"] => Err(
+            "name the turn: `:undo before <turn>`, by its identity or its position (`#12`)"
+                .to_owned(),
+        ),
+        [turn] => Ok(UndoCommand::Undo(Some((*turn).to_owned()))),
+        _ => Err("write `:undo`, `:undo <turn>`, `:undo before <turn>` or `:undo list`".to_owned()),
+    })
+}
+
+/// A plan the shell printed: what `:restore` sends, at the digest printed.
+#[derive(Debug, Clone)]
+struct Printed {
+    /// The request that made it, its `plan` the digest printed.
+    params: SessionUndoParams,
+    /// Whether it is a redo's.
+    redo: bool,
+}
+
+/// What an undo command came to, for the shell's loop.
+#[derive(Debug)]
+enum UndoSaid {
+    /// A plan printed, or why none was.
+    Planned {
+        lines: Vec<String>,
+        plan: Option<Printed>,
+    },
+    /// A restore made, or refused, and the session the conversation
+    /// continues in once it completed.
+    Restored {
+        lines: Vec<String>,
+        continues: Option<SessionId>,
+        redo: bool,
+    },
+    /// The directories the folder's restore points leave out.
+    LeftOut(Vec<LeftOutDirectory>),
+}
+
+/// What the shell knows of the spans it was shown.
+#[derive(Debug, Default)]
+struct Spans {
+    /// The restore points of restores, taken and not yet closed, whose
+    /// spans are no turn's and say nothing.
+    own: HashSet<String>,
+    /// The directories left out that this run has named.
+    named: HashSet<String>,
+}
+
+/// How a span's restore point is shown in place of its frame's line.
+#[derive(Debug, Default)]
+struct Span {
+    lines: Vec<String>,
+    /// Whether it left out a large ignored directory, which the listing
+    /// names.
+    left_out: bool,
+}
+
+impl Spans {
+    /// How `frame` is shown, when it is a span's restore point; `None` for
+    /// any other frame.
+    fn of(&mut self, frame: &EventFrame) -> Option<Span> {
+        let point = frame
+            .data
+            .get("restore_point_id")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned);
+        match frame.event.as_str() {
+            "workspace.restore_point.taken" => {
+                if frame.data.get("restore_id").is_some() {
+                    self.own.extend(point);
+                    return Some(Span::default());
+                }
+                Some(Span {
+                    lines: crate::render::span_taken_lines(frame),
+                    left_out: frame
+                        .data
+                        .get("left_out")
+                        .and_then(serde_json::Value::as_u64)
+                        .is_some_and(|left| left > 0),
+                })
+            }
+            "workspace.restore_point.closed" => {
+                if point.is_some_and(|point| self.own.remove(&point)) {
+                    return Some(Span::default());
+                }
+                Some(Span {
+                    lines: crate::render::span_closed_line(frame).into_iter().collect(),
+                    left_out: false,
+                })
+            }
+            _ => None,
+        }
+    }
+}
+
+/// Show `frame`: as its span says, when it is a span's restore point, and
+/// as the renderer reads it otherwise.
+fn present<R: Renderer>(renderer: &mut R, frame: &EventFrame, span: Option<&Span>) {
+    match span {
+        Some(span) => {
+            for line in &span.lines {
+                renderer.line(line);
+            }
+        }
+        None => renderer.event(frame),
+    }
+}
+
+/// The session's history as undo sees it, or the refusal to show.
+async fn listing(client: &Client, session_id: SessionId) -> Result<RestorePointListing, String> {
+    match client
+        .call(Request::SessionRestorePoints(
+            oath_protocol::command::SessionRestorePointsParams { session_id },
+        ))
+        .await
+    {
+        Ok(Response::SessionRestorePoints(listing)) => Ok(*listing),
+        Ok(_) => Err("(the host answered something else)".to_owned()),
+        Err(error) => Err(format!("(refused: {})", said_by_host(&error))),
+    }
+}
+
+/// What a plan command prints, and the plan `:restore` may then make: the
+/// host's plan for the turn named, the latest no restore undid when none
+/// is, or for a redo of the latest undo the session continues, asked of
+/// the session the conversation continues in as `oath session redo` asks
+/// it. `:undo list` prints the listing alone.
+///
+/// A plan refused before `retry_until`, the bound after the session's last
+/// turn ended, is asked for again, since that turn's span is closed right
+/// after its ending and a plan asked before is refused.
+async fn ask_plan(
+    client: &Client,
+    session_id: SessionId,
+    command: UndoCommand,
+    retry_until: Option<tokio::time::Instant>,
+) -> UndoSaid {
+    let none = |lines: Vec<String>| UndoSaid::Planned { lines, plan: None };
+    let listed = match listing(client, session_id).await {
+        Ok(listed) => listed,
+        Err(why) => return none(vec![why]),
+    };
+    let mut lines = Vec::new();
+    let (asked_of, listed) = match (&command, listed.continued_in) {
+        (UndoCommand::Redo, Some(continues)) if continues != session_id => {
+            lines.push(format!(
+                "(the conversation of this session continues in session {continues}; the redo \
+                 is asked of it)"
+            ));
+            match listing(client, continues).await {
+                Ok(listed) => (continues, listed),
+                Err(why) => return none(vec![why]),
+            }
+        }
+        _ => (session_id, listed),
+    };
+    let unnamed = |name: &str| {
+        format!(
+            "(no listed turn is named {}: `:undo list` lists them by position)",
+            oath_core::text::reveal(name)
+        )
+    };
+    let redo = command == UndoCommand::Redo;
+    let target = match command {
+        UndoCommand::List => return none(crate::render::listing_lines(&listed)),
+        UndoCommand::Restore => return none(Vec::new()),
+        UndoCommand::Undo(None) => listed
+            .latest_turn()
+            .map(|turn| UndoTarget::Turn(turn.turn_id))
+            .ok_or_else(|| "(this session has no turn to undo)".to_owned()),
+        UndoCommand::Undo(Some(name)) => listed
+            .turn_named(&name)
+            .map(UndoTarget::Turn)
+            .ok_or_else(|| unnamed(&name)),
+        UndoCommand::Before(name) => listed
+            .turn_named(&name)
+            .map(UndoTarget::Before)
+            .ok_or_else(|| unnamed(&name)),
+        UndoCommand::Redo => listed
+            .latest_undo(asked_of)
+            .map(UndoTarget::Restore)
+            .ok_or_else(|| {
+                "(there is no undo to redo whose conversation continues in this session)".to_owned()
+            }),
+    };
+    let target = match target {
+        Ok(target) => target,
+        Err(why) => {
+            lines.push(why);
+            return none(lines);
+        }
+    };
+    let params = SessionUndoParams {
+        session_id: asked_of,
+        target,
+        overwrite: Vec::new(),
+        include: Vec::new(),
+        leave: Vec::new(),
+        diff: false,
+        plan: None,
+    };
+    let answered = loop {
+        match client.call(Request::SessionUndo(params.clone())).await {
+            Err(ClientError::Server(error))
+                if error.code == oath_protocol::error::ProtocolErrorCode::Conflict
+                    && retry_until.is_some_and(|until| tokio::time::Instant::now() < until) =>
+            {
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+            answered => break answered,
+        }
+    };
+    match answered {
+        Ok(Response::SessionUndo(SessionUndoResult::Plan(shown))) => {
+            lines.extend(crate::render::plan_lines(&shown));
+            lines.push(format!(
+                "(nothing is restored until `:restore`, which makes this plan, at {})",
+                shown.digest
+            ));
+            UndoSaid::Planned {
+                lines,
+                plan: Some(Printed {
+                    params: SessionUndoParams {
+                        plan: Some(shown.digest.clone()),
+                        ..params
+                    },
+                    redo,
+                }),
+            }
+        }
+        Ok(_) => {
+            lines.push("(the host answered something else)".to_owned());
+            none(lines)
+        }
+        Err(error) => {
+            lines.push(format!("(refused: {})", said_by_host(&error)));
+            none(lines)
+        }
+    }
+}
+
+/// Make the plan the shell printed, at its digest, and say what came of it: the
+/// host refuses it if the folder changed since.
+async fn make_restore(client: &Client, printed: Printed) -> UndoSaid {
+    let session = printed.params.session_id;
+    let redo = printed.redo;
+    match client.call(Request::SessionUndo(printed.params)).await {
+        // The host names a continuation only for a restore that completed.
+        Ok(Response::SessionUndo(SessionUndoResult::Restored(outcome))) => UndoSaid::Restored {
+            lines: crate::render::outcome_lines(&outcome, session, redo),
+            continues: outcome.continued_in,
+            redo,
+        },
+        Ok(_) => UndoSaid::Restored {
+            lines: vec!["(the host answered something else)".to_owned()],
+            continues: None,
+            redo,
+        },
+        Err(error) => UndoSaid::Restored {
+            lines: vec![format!(
+                "(nothing was restored: {}; `:undo` or `:redo` prints the plan as it stands now)",
+                said_by_host(&error)
+            )],
+            continues: None,
+            redo,
+        },
+    }
+}
+
+/// The directories the session's folder's restore points leave out, as the
+/// listing names them; none when it cannot be read.
+async fn left_out(client: &Client, session_id: SessionId) -> Vec<LeftOutDirectory> {
+    listing(client, session_id)
+        .await
+        .map(|listed| listed.left_out)
+        .unwrap_or_default()
+}
+
+/// What the shell says as it attaches where the conversation continues.
+fn attached_elsewhere(left: SessionId, continues: SessionId, redo: bool) -> String {
+    if redo {
+        format!(
+            "(the conversation continues in session {continues}, which the redo brought back; \
+             the shell is attached to it now, its history replayed below, and session {left} \
+             is archived)"
+        )
+    } else {
+        format!(
+            "(the conversation continues in session {continues}; the shell is attached to it \
+             now, its history replayed below without the undone turns, and session {left} is \
+             archived)"
+        )
+    }
+}
+
+/// A person's `:publish <change set>`: `None` for a line that is not the
+/// command, `Some(None)` for one that names no change set by its identity.
+fn publish_command(line: &str) -> Option<Option<ChangeSetId>> {
+    let rest = line.strip_prefix(":publish")?;
+    if !rest.is_empty() && !rest.starts_with(char::is_whitespace) {
+        return None;
+    }
+    Some(rest.trim().parse().ok())
+}
+
+/// Publish the person's change set and say what came of it, that it waited
+/// for its folder among it.
+async fn publish(client: &Client, session_id: SessionId, changeset: ChangeSetId) -> Vec<String> {
+    match client
+        .call(Request::ChangesetPublish(
+            oath_protocol::command::ChangesetPublishParams {
+                session_id,
+                changeset_id: changeset,
+            },
+        ))
+        .await
+    {
+        Ok(Response::ChangesetPublish(result)) => {
+            crate::render::published_lines(&result, changeset)
+        }
+        Ok(_) => vec!["(the host answered something else)".to_owned()],
+        Err(error) => vec![format!("(not published: {})", said_by_host(&error))],
+    }
+}
+
+/// The host's refusal as the shell prints it: revealed, since a refusal
+/// may quote a path or a name.
+fn said_by_host(error: &ClientError) -> String {
+    oath_core::text::reveal(&error.to_string()).into_owned()
 }
 
 /// The two instruction file commands.
@@ -773,6 +1335,156 @@ mod tests {
         );
         let (_, accepts) = shown_lines(&shown(Some("Skip.\n"), true), "AGENTS.md".into());
         assert_eq!(accepts, None, "accepted already");
+    }
+
+    // `:undo`, `:undo <turn>`, `:undo before
+    // <turn>`, `:undo list`, `:redo` and `:restore` are commands, never
+    // prompts, and words that do not read as one are refused rather than
+    // sent; `:publish` names a change set by its identity.
+    #[test]
+    fn undo_and_its_kin_are_commands_and_never_prompts() {
+        use UndoCommand as C;
+        assert_eq!(undo_command(":undo"), Some(Ok(C::Undo(None))));
+        assert_eq!(
+            undo_command(":undo #3"),
+            Some(Ok(C::Undo(Some("#3".into()))))
+        );
+        assert_eq!(undo_command(":undo   list "), Some(Ok(C::List)));
+        assert_eq!(
+            undo_command(":undo before 2"),
+            Some(Ok(C::Before("2".into())))
+        );
+        assert_eq!(undo_command(":redo"), Some(Ok(C::Redo)));
+        assert_eq!(undo_command(":restore"), Some(Ok(C::Restore)));
+        for refused in [":undo before", ":undo 1 2", ":redo it", ":restore abc"] {
+            assert!(matches!(undo_command(refused), Some(Err(_))), "{refused}");
+        }
+        for words in [":undoing", ":restored", ":redone", "undo", "please :undo"] {
+            assert_eq!(undo_command(words), None, "{words}");
+        }
+        let changeset = ChangeSetId::generate();
+        assert_eq!(
+            publish_command(&format!(":publish {changeset}")),
+            Some(Some(changeset))
+        );
+        assert_eq!(publish_command(":publish"), Some(None));
+        assert_eq!(publish_command(":publish the change"), Some(None));
+        assert_eq!(publish_command(":published"), None);
+        assert!(UNPRINTED_RESTORE.contains("makes only the plan the shell printed last"));
+    }
+
+    fn span_frame(event: &str, data: serde_json::Value) -> EventFrame {
+        EventFrame {
+            protocol: 1,
+            cursor: None,
+            event: oath_protocol::event_name::PublicEvent::Unrecognised(event.to_owned()),
+            session_id: None,
+            turn_id: None,
+            agent_id: None,
+            recorded_at: None,
+            data,
+        }
+    }
+
+    // A turn's span closing having changed paths says how many, and `:undo`;
+    // one that changed nothing says nothing; a restore's own span, taken and
+    // closed, says nothing of a turn; a point partial or holding nothing says
+    // so as it is taken, and one leaving out a directory asks the listing to
+    // name it.
+    #[test]
+    fn a_turns_span_says_what_it_changed_and_a_restores_says_nothing() {
+        let mut spans = Spans::default();
+        let closed = |point: &str, changed: u64| {
+            span_frame(
+                "workspace.restore_point.closed",
+                serde_json::json!({ "restore_point_id": point, "changed": changed }),
+            )
+        };
+        let turn = spans.of(&closed("a", 3)).unwrap();
+        assert_eq!(turn.lines.len(), 1);
+        assert!(
+            turn.lines[0].contains("changed 3 path(s)"),
+            "{:?}",
+            turn.lines
+        );
+        assert!(turn.lines[0].contains("`:undo`"), "{:?}", turn.lines);
+        assert!(spans.of(&closed("a", 0)).unwrap().lines.is_empty());
+
+        let own = span_frame(
+            "workspace.restore_point.taken",
+            serde_json::json!({ "restore_point_id": "r", "restore_id": "x",
+                                "coverage": "WHOLE", "left_out": 1 }),
+        );
+        let taken = spans.of(&own).unwrap();
+        assert!(taken.lines.is_empty() && !taken.left_out);
+        assert!(
+            spans.of(&closed("r", 5)).unwrap().lines.is_empty(),
+            "a restore's own"
+        );
+        assert!(
+            !spans.of(&closed("r", 5)).unwrap().lines.is_empty(),
+            "only its own close is quiet"
+        );
+
+        let partial = span_frame(
+            "workspace.restore_point.taken",
+            serde_json::json!({ "restore_point_id": "p", "turn_id": "t",
+                                "coverage": "PARTIAL", "not_kept_by": { "PAST_BOUND": 4 },
+                                "left_out": 1 }),
+        );
+        let taken = spans.of(&partial).unwrap();
+        assert!(taken.left_out);
+        assert!(
+            taken.lines[0].contains("in part, 4 PAST_BOUND"),
+            "{:?}",
+            taken.lines
+        );
+        let none = span_frame(
+            "workspace.restore_point.taken",
+            serde_json::json!({ "restore_point_id": "n", "coverage": "NONE", "left_out": 0 }),
+        );
+        let taken = spans.of(&none).unwrap();
+        assert!(!taken.left_out);
+        assert!(
+            taken.lines[0].contains("cannot be put back"),
+            "{:?}",
+            taken.lines
+        );
+        let whole = span_frame(
+            "workspace.restore_point.taken",
+            serde_json::json!({ "restore_point_id": "w", "coverage": "WHOLE", "left_out": 0 }),
+        );
+        assert!(spans.of(&whole).unwrap().lines.is_empty());
+        assert!(
+            spans
+                .of(&span_frame("turn.completed", serde_json::json!({})))
+                .is_none()
+        );
+    }
+
+    // A refusal the shell prints of undo or a publish is revealed, since it may
+    // quote a path.
+    #[test]
+    fn a_refusal_the_shell_prints_is_revealed() {
+        let refused = ClientError::Server(oath_protocol::error::ProtocolError::new(
+            oath_protocol::error::ProtocolErrorCode::Conflict,
+            "a\u{202E}b changed\r",
+        ));
+        let said = said_by_host(&refused);
+        assert!(said.contains("a\\u{202E}b changed\\r"), "{said}");
+        assert!(!said.contains('\u{202E}') && !said.contains('\r'), "{said}");
+    }
+
+    // Attaching where the conversation continues says so, the undone turns gone
+    // from the replay, or the original brought back by a redo.
+    #[test]
+    fn attaching_where_the_conversation_continues_says_so() {
+        let (left, continues) = (SessionId::generate(), SessionId::generate());
+        let undone = attached_elsewhere(left, continues, false);
+        assert!(undone.contains(&format!("continues in session {continues}")));
+        assert!(undone.contains("without the undone turns"));
+        assert!(undone.contains(&format!("session {left} is archived")));
+        assert!(attached_elsewhere(left, continues, true).contains("the redo brought back"));
     }
 
     // `:signin` and `:decline` are commands, never prompts, each naming the

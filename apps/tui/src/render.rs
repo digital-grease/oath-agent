@@ -11,7 +11,10 @@ use oath_protocol::dto::{ApprovalArguments, SessionSnapshot};
 use oath_protocol::envelope::EventFrame;
 
 mod undo;
-pub use undo::{listing_lines, outcome_lines, plan_lines, target_text};
+pub use undo::{
+    PUBLISH_WAITED, left_out_line, listing_lines, outcome_lines, plan_lines, published_lines,
+    span_closed_line, span_taken_lines, target_text,
+};
 
 /// Where the shell's output goes.
 ///
@@ -176,6 +179,14 @@ pub trait Renderer: Send {
             self.line(&format!(
                 "process   {} started by {} at {}",
                 process.process_id, process.agent_id, process.started_at
+            ));
+        }
+        // A session a restore archived names the session its conversation
+        // continues.
+        if let Some(continues) = snapshot.continued_in {
+            self.line(&format!(
+                "continued a restore archived this session: its conversation continues in \
+                 session {continues} (`oath session attach {continues}`)"
             ));
         }
         self.line(&format!(
@@ -452,6 +463,44 @@ pub fn describe(frame: &EventFrame) -> String {
                      it, `:decline` declines it"
                 )
             }),
+        // A person's restore, as it begins, completes or is rolled back:
+        // identities and counts, and a rollback's path and reason revealed.
+        "workspace.restore.started" => {
+            let field = |name: &str| frame.data.get(name).and_then(|value| value.as_str());
+            field("restore_id").map(|restore| {
+                format!(
+                    "  restore {restore} began{}",
+                    field("fork_session_id")
+                        .map(|fork| format!(", to continue in session {fork}"))
+                        .unwrap_or_default()
+                )
+            })
+        }
+        "workspace.restored" => {
+            let field = |name: &str| frame.data.get(name).and_then(|value| value.as_str());
+            field("restore_id").map(|restore| {
+                format!(
+                    "  restore {restore} completed{}",
+                    field("continued_in")
+                        .map(|session| format!(": the conversation continues in session {session}"))
+                        .unwrap_or_default()
+                )
+            })
+        }
+        "workspace.restore.rolled_back" => {
+            let field = |name: &str| frame.data.get(name).and_then(|value| value.as_str());
+            field("restore_id").map(|restore| {
+                format!(
+                    "  restore {restore} was rolled back{}{}",
+                    field("path")
+                        .map(|path| format!(" at {}", reveal(path)))
+                        .unwrap_or_default(),
+                    field("reason")
+                        .map(|why| format!(": {}", reveal(why)))
+                        .unwrap_or_default()
+                )
+            })
+        }
         "turn.completed" => frame
             .data
             .get("outcome")
@@ -1610,6 +1659,52 @@ mod tests {
             serde_json::json!({ "observation": { "text": "ok\u{200B}" } }),
         ));
         assert_eq!(observed, "  ok: ok\\u{200B}");
+    }
+
+    // A restore's frames read as what they are, a rollback's path and reason
+    // revealed; and a snapshot of a session a restore archived names the
+    // session that continues it.
+    #[test]
+    fn a_restores_frames_and_its_continuation_are_said() {
+        let rolled = describe(&frame(
+            PublicEvent::Unrecognised("workspace.restore.rolled_back".to_owned()),
+            serde_json::json!({ "restore_id": "r1", "path": "a\u{202E}b",
+                                "reason": "changed\r\u{202E}" }),
+        ));
+        assert!(
+            rolled.contains("restore r1 was rolled back at a\\u{202E}b"),
+            "{rolled}"
+        );
+        assert!(
+            !rolled.contains('\u{202E}') && !rolled.contains('\r'),
+            "{rolled}"
+        );
+        let restored = describe(&frame(
+            PublicEvent::Unrecognised("workspace.restored".to_owned()),
+            serde_json::json!({ "restore_id": "r1", "continued_in": "s2" }),
+        ));
+        assert!(
+            restored.contains("restore r1 completed: the conversation continues in session s2"),
+            "{restored}"
+        );
+        let started = describe(&frame(
+            PublicEvent::Unrecognised("workspace.restore.started".to_owned()),
+            serde_json::json!({ "restore_id": "r1", "fork_session_id": "s2" }),
+        ));
+        assert!(started.contains("to continue in session s2"), "{started}");
+
+        let mut snapshot = snapshot_with(Vec::new());
+        let continues = oath_core::ids::SessionId::generate();
+        snapshot.continued_in = Some(continues);
+        let mut lines = Lines(Vec::new());
+        lines.snapshot(&snapshot, false);
+        assert!(
+            lines.0.iter().any(|line| line.contains(&format!(
+                "its conversation continues in session {continues}"
+            ))),
+            "{:?}",
+            lines.0
+        );
     }
 
     fn snapshot_with(pending: Vec<oath_protocol::dto::PendingApproval>) -> SessionSnapshot {

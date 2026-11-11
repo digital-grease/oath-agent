@@ -2670,6 +2670,100 @@ mod tests {
         );
     }
 
+    // The shell and an editor name a turn by its identity or its position, and
+    // undo with none named the newest turn no restore undid; a redo with none
+    // named redoes the newest completed undo the session continues, and never
+    // one already redone or one still open.
+    #[test]
+    fn a_listing_names_the_turn_an_undo_takes_and_the_undo_a_redo_takes() {
+        let (session, other) = (SessionId::generate(), SessionId::generate());
+        let restore = oath_core::ids::RestoreId::generate;
+        let turn = |position: u32, undone_by: Option<oath_core::ids::RestoreId>| RestorableTurn {
+            turn_id: TurnId::generate(),
+            session_id: session,
+            position,
+            began_at: Timestamp::UNIX_EPOCH,
+            first_line: String::new(),
+            coverage: RestoreCoverage::Whole,
+            changed: std::collections::BTreeMap::new(),
+            reached_beyond: 0,
+            undone_by,
+            expired: false,
+        };
+        let summary = |target: UndoTarget, status: RestoreState, continued_in| RestoreSummary {
+            restore_id: restore(),
+            target,
+            status,
+            continued_in,
+        };
+        let (newest, older) = (turn(2, Some(restore())), turn(1, None));
+        let mut listing = RestorePointListing {
+            enabled: true,
+            turns: vec![newest.clone(), older.clone()],
+            unlisted_turns: 0,
+            restores: Vec::new(),
+            unlisted_restores: 0,
+            continued_in: None,
+            continuation_deleted: None,
+            left_out: Vec::new(),
+            reaches_back_to: Some(1),
+        };
+        assert_eq!(
+            listing.latest_turn().map(|t| t.turn_id),
+            Some(older.turn_id)
+        );
+        assert_eq!(listing.turn_named("#2"), Some(newest.turn_id));
+        assert_eq!(listing.turn_named(" 1 "), Some(older.turn_id));
+        assert_eq!(listing.turn_named("3"), None, "no such position");
+        assert_eq!(listing.turn_named("the first"), None);
+        let unlisted = TurnId::generate();
+        assert_eq!(
+            listing.turn_named(&unlisted.to_string()),
+            Some(unlisted),
+            "an identity is the host's to judge"
+        );
+
+        let open = summary(
+            UndoTarget::Turn(older.turn_id),
+            RestoreState::Open,
+            Some(session),
+        );
+        let elsewhere = summary(
+            UndoTarget::Turn(older.turn_id),
+            RestoreState::Completed,
+            Some(other),
+        );
+        let undone = summary(
+            UndoTarget::Turn(older.turn_id),
+            RestoreState::Completed,
+            Some(session),
+        );
+        listing.restores = vec![open, elsewhere.clone(), undone.clone()];
+        assert_eq!(listing.latest_undo(session), Some(undone.restore_id));
+        // A redo not completed puts nothing back.
+        listing.restores.insert(
+            0,
+            summary(
+                UndoTarget::Restore(undone.restore_id),
+                RestoreState::RolledBack,
+                None,
+            ),
+        );
+        assert_eq!(listing.latest_undo(session), Some(undone.restore_id));
+        let redo = summary(
+            UndoTarget::Restore(undone.restore_id),
+            RestoreState::Completed,
+            Some(other),
+        );
+        listing.restores.insert(0, redo);
+        assert_eq!(listing.latest_undo(session), None, "redone already");
+        assert_eq!(
+            listing.latest_undo(other),
+            Some(elsewhere.restore_id),
+            "a redo is never itself redone"
+        );
+    }
+
     // Each restore vocabulary that crosses the boundary is the domain's
     // converted member for member, spelled as the domain spells it.
     #[test]
@@ -4547,6 +4641,58 @@ pub struct RestorePointListing {
     /// none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reaches_back_to: Option<u32>,
+}
+
+impl RestorePointListing {
+    /// The newest listed turn no restore undid: what an undo that names no
+    /// turn undoes, the shell's `:undo` and an editor's `/undo` reading it as
+    /// `oath session undo` does.
+    #[must_use]
+    pub fn latest_turn(&self) -> Option<&RestorableTurn> {
+        self.turns.iter().find(|turn| turn.undone_by.is_none())
+    }
+
+    /// The turn a person names ("a turn is named by its identity or its
+    /// position in the history"): its identity, listed or not, which the host's
+    /// plan judges; or its position, or `#12`, among the listed turns. `None`
+    /// for words that name neither.
+    #[must_use]
+    pub fn turn_named(&self, name: &str) -> Option<TurnId> {
+        let name = name.trim();
+        if let Ok(turn) = name.parse::<TurnId>() {
+            return Some(turn);
+        }
+        let position: u32 = name.strip_prefix('#').unwrap_or(name).parse().ok()?;
+        self.turns
+            .iter()
+            .find(|turn| turn.position == position)
+            .map(|turn| turn.turn_id)
+    }
+
+    /// The newest completed undo whose conversation continues in `session`
+    /// and that no completed redo has put back: what a redo that names no
+    /// restore redoes, asked of `session`, the fork.
+    #[must_use]
+    pub fn latest_undo(&self, session: SessionId) -> Option<oath_core::ids::RestoreId> {
+        let redone: Vec<oath_core::ids::RestoreId> = self
+            .restores
+            .iter()
+            .filter(|restore| restore.status == RestoreState::Completed)
+            .filter_map(|restore| match restore.target {
+                UndoTarget::Restore(undone) => Some(undone),
+                UndoTarget::Turn(_) | UndoTarget::Before(_) => None,
+            })
+            .collect();
+        self.restores
+            .iter()
+            .find(|restore| {
+                !matches!(restore.target, UndoTarget::Restore(_))
+                    && restore.status == RestoreState::Completed
+                    && restore.continued_in == Some(session)
+                    && !redone.contains(&restore.restore_id)
+            })
+            .map(|restore| restore.restore_id)
+    }
 }
 
 /// One entry as a plan shows it: what a person compares, never a file's

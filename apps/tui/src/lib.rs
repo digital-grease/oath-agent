@@ -50,7 +50,14 @@
 //! sees it and what a restore came to, every path and line revealed
 //! ([`render::plan_lines`], [`render::listing_lines`],
 //! [`render::outcome_lines`]), which `oath session undo`, `redo` and
-//! `restore-points` print.
+//! `restore-points` print. The shell prints them for `:undo`, `:undo
+//! <turn>`, `:undo before <turn>`, `:redo` and `:undo list`, and after
+//! `:restore`, which makes only the plan it printed last, at its digest,
+//! and attaches to the session the conversation continues in, saying so;
+//! it says how many paths a turn's span changed, with `:undo`, and when a
+//! restore point is partial, holds nothing or leaves a directory out, with
+//! the `[undo]` line that would change it; and `:publish <change set>` says
+//! when a person's publish waited for its folder.
 
 #![forbid(unsafe_code)]
 

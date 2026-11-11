@@ -309,11 +309,14 @@ async fn an_editor_is_offered_each_prompt_as_a_command_and_runs_it_as_the_person
     let first = editor
         .until(|m| m["params"]["update"]["sessionUpdate"] == "available_commands_update")
         .await;
-    assert_eq!(
-        first["params"]["update"]["availableCommands"],
-        json!([]),
-        "no server reached yet"
-    );
+    // Undo and redo alone, every session's: no server reached yet.
+    let names: Vec<&str> = first["params"]["update"]["availableCommands"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|command| command["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["redo", "undo"], "no server reached yet");
 
     let id = editor
         .ask(

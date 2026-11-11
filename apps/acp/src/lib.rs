@@ -42,6 +42,19 @@
 //! and a title's quote and the name the host records write or leave out every
 //! character no person can see by the table `oath_core::text` keeps.
 //!
+//! - `/undo`, `/undo <turn>`, `/undo before <turn>` and `/redo` are offered
+//!   as commands beside the MCP prompts and, typed as a prompt, taken as
+//!   the command and never sent as the person's words: the host's plan is
+//!   put to the editor as a permission request, "Restore" making it at its
+//!   digest and "Cancel" restoring nothing, and the restore shown as a tool
+//!   call with each restored text file's difference. The editor's session
+//!   keeps its identity and works in the session the host's `continued_in`
+//!   names, the fork after an undo and the original after a redo: every
+//!   prompt, cancel, answer and model pin goes there, and the editor's
+//!   delete archives it, never an archived original, followed again on
+//!   every reconnect and `session/load`; a continuation that was deleted
+//!   refuses every request, naming it.
+//!
 //! It never calls the editor's file or terminal methods: the agent keeps its
 //! own tools, under the host's one privilege system, and it has no more reach
 //! into the host than the shell has.
@@ -65,6 +78,7 @@ mod adapter;
 mod rpc;
 mod session;
 mod translate;
+mod undo;
 mod wire;
 
 pub use adapter::CLIENT_NAME;

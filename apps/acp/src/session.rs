@@ -51,8 +51,29 @@ pub(crate) type Ending = Result<StopReason, RpcError>;
 /// A session the editor has open through this adapter.
 #[derive(Debug)]
 pub(crate) struct Session {
-    /// Its identity.
+    /// Its identity: the editor's session, by which the editor names it
+    /// and every update it is sent names it, whichever host session it
+    /// works in.
     pub(crate) id: SessionId,
+    /// The host's session the editor's works in now: itself, or the one a
+    /// restore continued its conversation in, following the host's
+    /// `continued_in`. Every request for the editor's session is sent for it,
+    /// and everything else held here is of it.
+    pub(crate) host: SessionId,
+    /// The session a restore continued this one's conversation in, or one
+    /// on the way to it, when it was deleted: every request for the
+    /// editor's session is then refused, naming it.
+    pub(crate) continuation_deleted: Option<SessionId>,
+    /// Whether an undo or a redo is waiting for the person's answer, or
+    /// being made: no prompt starts meanwhile, nor another undo.
+    pub(crate) undoing: bool,
+    /// The MCP servers the editor offered for it, offered again to the
+    /// session a restore continues it in.
+    pub(crate) servers: Option<Vec<oath_protocol::command::EditorServer>>,
+    /// When a turn of its root last ended or waited, as shown live: the turn's
+    /// span is closed right after, and an undo asked before the close is
+    /// refused.
+    turn_ended: Option<std::time::Instant>,
     /// The folder it works in, as the editor named it.
     pub(crate) cwd: PathBuf,
     /// The agent the person talks to.
@@ -533,6 +554,11 @@ impl Session {
     pub(crate) fn new(id: SessionId, cwd: PathBuf) -> Self {
         Self {
             id,
+            host: id,
+            continuation_deleted: None,
+            undoing: false,
+            servers: None,
+            turn_ended: None,
             cwd,
             root: None,
             ancestors: HashSet::new(),
@@ -552,6 +578,27 @@ impl Session {
             ended: VecDeque::new(),
             displays: HashMap::new(),
         }
+    }
+
+    /// The editor's session working in `host` from now on: nothing held of
+    /// the session it worked in before is kept but what is the editor's,
+    /// its identity, its folder and its servers. The requests it had put to the
+    /// editor are the caller's to withdraw.
+    pub(crate) fn following(&self, host: SessionId) -> Self {
+        let mut next = Self::new(self.id, self.cwd.clone());
+        next.host = host;
+        next.servers.clone_from(&self.servers);
+        next
+    }
+
+    /// Every request this session has put to the editor and not seen
+    /// answered.
+    pub(crate) fn requests(&self) -> Vec<i64> {
+        self.asked
+            .values()
+            .filter_map(|asked| asked.request)
+            .chain(self.sign_ins.values().filter_map(|asked| asked.request))
+            .collect()
     }
 
     /// Take in the questions a snapshot shows waiting, as asked but not yet
@@ -812,6 +859,13 @@ impl Session {
         }
     }
 
+    /// Whether a turn of its root ended or waited within `window`, so its
+    /// span's close may be still to come.
+    pub(crate) fn turn_ended_within(&self, window: std::time::Duration) -> bool {
+        self.turn_ended
+            .is_some_and(|ended| ended.elapsed() < window)
+    }
+
     /// What `frame` means for the editor.
     pub(crate) fn observe(&mut self, frame: &EventFrame) -> Vec<Effect> {
         if let Some(cursor) = frame.cursor {
@@ -923,6 +977,9 @@ impl Session {
                     effects.extend(self.end_sign_ins(body.turn_id, None));
                 }
                 if let (true, Some(body)) = (from_root, body::<bodies::TurnEnded>(frame)) {
+                    if live {
+                        self.turn_ended = Some(std::time::Instant::now());
+                    }
                     remember(&mut self.endings, (body.turn_id, body.outcome));
                     self.settle_prompt();
                 }

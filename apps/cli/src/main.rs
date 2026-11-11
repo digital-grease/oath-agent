@@ -137,9 +137,8 @@ use oath_store::{
 const FAILURE: u8 = 1;
 
 /// What a person's publish says once a daemon answers that it waited for
-/// its folder.
-const PUBLISH_WAITED: &str = "the publish waited for the folder: a scan for a turn's restore \
-                              point, a restore or another publish held it";
+/// its folder: the shell's words, so the two say it alike.
+const PUBLISH_WAITED: &str = oath_tui::render::PUBLISH_WAITED;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -3511,9 +3510,12 @@ fn run(cli: &Cli) -> Result<(), CliError> {
             })?;
             // The position is the client's own state, kept beside the client
             // rather than in the ledger: puts nothing a frontend owns into
-            // canonical state, makes the cursor opaque to us.
+            // canonical state, makes the cursor opaque to us. Kept for the
+            // session the shell was attached to last, whose history the
+            // position is in: the one a restore continued the conversation in,
+            // where it did.
             if let Some(cursor) = outcome.cursor {
-                write_cursor(&data_dir, *session, cursor)?;
+                write_cursor(&data_dir, outcome.session_id, cursor)?;
             }
             Ok(())
         }

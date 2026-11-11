@@ -31,6 +31,8 @@ pub(crate) struct Host {
     pub(crate) endpoint: Endpoint,
     shutdown: Shutdown,
     server: tokio::task::JoinHandle<()>,
+    /// What undo keeps, when it takes restore points, kept across a restart.
+    undo: Option<oath_runtime::restore_points::UndoSettings>,
 }
 
 impl Host {
@@ -40,10 +42,29 @@ impl Host {
 
     /// Stop this host and start another over its data and socket, as a
     /// restart does.
-    async fn restart(self, script: &str) -> Self {
+    pub(crate) async fn restart(self, script: &str) -> Self {
         self.shutdown.trigger();
         let _ = tokio::time::timeout(WAIT, self.server).await;
-        Self::start_in(self.dir, script).await
+        Self::start_full(self.dir, script, false, None, None, self.undo).await
+    }
+
+    /// A host that takes a restore point before each span of a turn's
+    /// work, as one `oath` builds for a person does, keeping what `settings`
+    /// says; [`undo_settings`] are the host's, a scan's clock tick and disk
+    /// floor set aside.
+    pub(crate) async fn start_with_undo(
+        script: &str,
+        settings: oath_runtime::restore_points::UndoSettings,
+    ) -> Self {
+        Self::start_full(
+            crate::scratch::tempdir().unwrap(),
+            script,
+            false,
+            None,
+            None,
+            Some(settings),
+        )
+        .await
     }
 
     async fn start_in(dir: crate::scratch::Scratch, script: &str) -> Self {
@@ -115,6 +136,17 @@ impl Host {
         user: Option<PathBuf>,
         sessions: Option<oath_runtime::mcp_sign_in::McpSessions>,
     ) -> Self {
+        Self::start_full(dir, script, python, user, sessions, None).await
+    }
+
+    async fn start_full(
+        dir: crate::scratch::Scratch,
+        script: &str,
+        python: bool,
+        user: Option<PathBuf>,
+        sessions: Option<oath_runtime::mcp_sign_in::McpSessions>,
+        undo: Option<oath_runtime::restore_points::UndoSettings>,
+    ) -> Self {
         let data = dir.path().join("data");
         let own = dir.path().join("host");
         std::fs::create_dir_all(&data).unwrap();
@@ -150,6 +182,9 @@ impl Host {
         if let Some(sessions) = sessions {
             runtime = runtime.with_mcp_sessions(sessions);
         }
+        if let Some(settings) = undo.clone() {
+            runtime = runtime.with_undo(settings);
+        }
         if python {
             let runtimes = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("oath-python");
             oath_runtime::python::install(&runtimes)
@@ -169,6 +204,7 @@ impl Host {
             endpoint,
             shutdown,
             server,
+            undo,
         }
     }
 
@@ -207,6 +243,17 @@ impl Host {
         self.shutdown.trigger();
         let _ = tokio::time::timeout(WAIT, self.server).await;
     }
+}
+
+/// What undo keeps on a test's host: the host's own, a scan's clock tick
+/// and disk floor set aside so a file changed within the tick is read
+/// again and a test's small temporary filesystem stores what it changes
+/// (as the daemon's own tests set them, `Harness::start_with_undo`).
+pub(crate) fn undo_settings() -> oath_runtime::restore_points::UndoSettings {
+    let mut settings = oath_runtime::restore_points::UndoSettings::host();
+    settings.bounds.tick = Duration::ZERO;
+    settings.bounds.disk_floor = 0;
+    settings
 }
 
 /// Connects to the test's daemon, starting none.
