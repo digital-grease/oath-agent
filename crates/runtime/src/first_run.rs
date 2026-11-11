@@ -1,0 +1,518 @@
+//! A person's first run, their keys and what an endpoint serves: what `oath
+//! setup`, `oath model key`, `oath model discover` and `oath model add` need of
+//! the host, re-exported and joined here so the command line reaches the
+//! keyring, the protected key files, the catalog and discovery without
+//! depending on the crates that hold them.
+//!
+//! - **Keys.** [`store_key`] keeps a key in the keyring entry its binding
+//!   names where the Secret Service is judged reachable, and otherwise in
+//!   the binding's protected file, saying which; [`remove_key`] removes
+//!   both; [`key_status`] says where each declared binding's material is
+//!   found, reading it through the host's own resolver and dropping it
+//!   unread, never a value, a prefix or a length.
+//! - **Models.** [`list_models`] asks an endpoint what it serves, and
+//!   [`discovery::draft`] joins that with the shipped catalog
+//!   ([`known_models`]) into a `models.toml` entry for the person to accept.
+//! - **Nothing to serve.** [`no_model_configured`] is the refusal a command
+//!   gives before recording anything when no deployment is declared: the
+//!   files the host looked in, and `oath setup`.
+
+use std::sync::Arc;
+
+use oath_core::inference::{CredentialSource, CredentialType};
+use oath_execution::account::AccountKeyring;
+use oath_execution::credential::{HostCredentialResolver, SecretServiceKeyring};
+use oath_extensions::ExtensionDirectories;
+use oath_extensions::credentials::BindingTarget;
+
+pub use oath_core::inference::ProviderKind;
+pub use oath_core::secret::{CredentialError, Secret};
+pub use oath_execution::credential::{
+    FoundIn, KEYS_DIRECTORY, KeyFileError, KeyFiles, KeyPlace, RemovedKey, SESSION_BUS_VARIABLE,
+    StoredKey,
+};
+pub use oath_inference::discovery::{self, DiscoveryError, Draft, Listed, Listing};
+pub use oath_inference::known_models::{self, KnownModel};
+
+/// The file deployments are declared in.
+pub const MODELS_FILE: &str = "models.toml";
+
+/// The file credential bindings are declared in.
+pub const CREDENTIALS_FILE: &str = "credentials.toml";
+
+/// The keyring service a binding's conventional entry is under.
+pub const KEYRING_SERVICE: &str = oath_inference::credential::KEYRING_SERVICE;
+
+/// The Responses endpoint an OpenAI deployment uses when it names none.
+pub const OPENAI_ENDPOINT: &str = oath_inference::openai::DEFAULT_ENDPOINT;
+
+/// Whether `name` is a binding's name, which a deployment `oath setup`
+/// writes takes too, its binding being named after it: lowercase letters,
+/// digits and single hyphens.
+#[must_use]
+pub fn valid_binding_name(name: &str) -> bool {
+    oath_core::extension::valid_skill_name(name) && oath_core::inference::valid_catalog_name(name)
+}
+
+/// What `oath model discover` asks.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiscoveryTarget {
+    /// The provider whose listing it is.
+    pub provider: ProviderKind,
+    /// The endpoint asked.
+    pub endpoint: String,
+    /// Whether it is confined to this host's network.
+    pub local_network: bool,
+    /// The binding whose material the listing is asked with, and its
+    /// sources.
+    pub binding: Option<(String, Vec<CredentialSource>)>,
+}
+
+/// The deployment `target` names in the system's or the person's
+/// `models.toml`, with its binding; or, for an `http` or `https` URL, the
+/// compatible server there, asked with no credential.
+///
+/// # Errors
+///
+/// Why it names nothing discovery can ask: a deployment no file declares, a
+/// scripted one, a plan's, or a file that does not read.
+pub fn discovery_target(
+    directories: &ExtensionDirectories,
+    target: &str,
+) -> Result<DiscoveryTarget, String> {
+    if target.contains("://") {
+        discovery::origin(target)
+            .ok_or_else(|| format!("{target:?} is not an http or https URL"))?;
+        return Ok(DiscoveryTarget {
+            provider: ProviderKind::OpenaiCompatible,
+            endpoint: target.to_owned(),
+            local_network: false,
+            binding: None,
+        });
+    }
+    let declared = crate::models::read_declarations(directories).map_err(|e| e.to_string())?;
+    let deployment = declared
+        .deployments
+        .iter()
+        .find(|d| d.name == target)
+        .ok_or_else(|| {
+            format!("no models.toml declares a deployment `{target}`; name one, or a server's URL")
+        })?;
+    if deployment.provider == ProviderKind::Scripted {
+        return Err(format!(
+            "deployment `{target}` is scripted and serves no listing"
+        ));
+    }
+    let binding = match &deployment.credential {
+        None => None,
+        Some(name) => {
+            let bindings = oath_extensions::discover_credentials(directories).credentials;
+            let found = bindings
+                .bindings
+                .iter()
+                .find(|b| &b.name == name)
+                .ok_or_else(|| {
+                    format!(
+                        "deployment `{target}` names credential `{name}`, which no \
+                         credentials.toml declares"
+                    )
+                })?;
+            if found.credential_type != CredentialType::ApiKey {
+                return Err(format!(
+                    "deployment `{target}` is on a plan or a sign-in; `oath model catalog` lists \
+                     a plan's models"
+                ));
+            }
+            Some((found.name.clone(), found.storage_ref.clone()))
+        }
+    };
+    Ok(DiscoveryTarget {
+        provider: deployment.provider,
+        endpoint: deployment.endpoint.clone(),
+        local_network: deployment.local_network,
+        binding,
+    })
+}
+
+/// The variable that, in a build with the `test-unconfigured` feature
+/// alone, lets `oath session new` record a session with no deployment
+/// declared, as it did: so the command line's tests that are not about a first
+/// run need no `models.toml`. A test of the refusal removes it.
+pub const UNCONFIGURED_FOR_TESTS_VARIABLE: &str = "OATH_TEST_UNCONFIGURED";
+
+/// Whether a command naming no model refuses when no deployment is
+/// declared: always, but in a test build with
+/// [`UNCONFIGURED_FOR_TESTS_VARIABLE`] set.
+#[must_use]
+pub fn refuses_unconfigured() -> bool {
+    #[cfg(feature = "test-unconfigured")]
+    if std::env::var_os(UNCONFIGURED_FOR_TESTS_VARIABLE).is_some() {
+        return false;
+    }
+    true
+}
+
+/// The refusal a command that needs a deployment gives when none is
+/// declared and none is named by a flag: the files the host looked in, and
+/// the command that writes one.
+#[must_use]
+pub fn no_model_configured(directories: &ExtensionDirectories) -> String {
+    let looked: Vec<String> = [&directories.system, &directories.user]
+        .into_iter()
+        .flatten()
+        .map(|dir| dir.join(MODELS_FILE).display().to_string())
+        .collect();
+    let looked = if looked.is_empty() {
+        "nowhere: no configuration directory could be found".to_owned()
+    } else {
+        format!("in {}", looked.join(" and "))
+    };
+    format!("no model is configured: oath looked {looked}; run `oath setup`")
+}
+
+/// The host's keyring: the Secret Service, over the session bus.
+#[must_use]
+pub fn keyring() -> Arc<dyn AccountKeyring> {
+    Arc::new(SecretServiceKeyring::new())
+}
+
+/// Keep `material` as `binding`'s key, in the keyring entry `service` and
+/// `account` where the keyring is judged reachable and takes it, else in the
+/// binding's protected file under the host's state directory.
+///
+/// # Errors
+///
+/// Returns why the file could not be written, or why there is no state
+/// directory to write it in.
+pub fn store_key(
+    binding: &str,
+    service: &str,
+    account: &str,
+    material: &Secret,
+) -> Result<StoredKey, KeyFileError> {
+    let files = KeyFiles::host()?;
+    oath_execution::credential::store_key(
+        keyring().as_ref(),
+        &files,
+        binding,
+        service,
+        account,
+        material,
+    )
+}
+
+/// Remove `binding`'s key from its keyring entry, where the keyring can be
+/// reached, and from its protected file.
+///
+/// # Errors
+///
+/// Returns why the file could not be removed.
+pub fn remove_key(binding: &str, service: &str, account: &str) -> Result<RemovedKey, KeyFileError> {
+    let files = KeyFiles::host()?;
+    oath_execution::credential::remove_key(keyring().as_ref(), &files, binding, service, account)
+}
+
+/// Where a binding's material is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum KeySource {
+    /// Found in one of its sources.
+    Found(FoundIn),
+    /// Found nowhere, each source's reason kept.
+    Nowhere(Vec<String>),
+    /// A source refused it, as a file not the person's alone.
+    Refused(String),
+    /// A plan's account, and whether it is signed in.
+    Account {
+        /// The account.
+        account: String,
+        /// Its state, in words.
+        state: String,
+    },
+    /// An MCP server's OAuth session, signed in with `oath extension login`.
+    Session,
+}
+
+/// One declared binding and where its material is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeyStatus {
+    /// The binding's name.
+    pub binding: String,
+    /// What it is for, in words: `deployment sonnet`.
+    pub target: String,
+    /// Where its material is.
+    pub source: KeySource,
+}
+
+/// What a binding is for, in words.
+#[must_use]
+pub fn target_words(target: &BindingTarget) -> String {
+    match target {
+        BindingTarget::Deployment(name) => format!("deployment {name}"),
+        BindingTarget::Integration(name) => format!("integration {name}"),
+        BindingTarget::Plugin(name) => format!("plugin {name}"),
+        BindingTarget::Process(_) => "processes".to_owned(),
+    }
+}
+
+/// Every binding the system's and the person's `credentials.toml` declare,
+/// and where its material is found, read through the host's resolver and
+/// dropped unread; and the bindings the files refused, with why. Records
+/// nothing.
+#[must_use]
+pub fn key_status(directories: &ExtensionDirectories) -> (Vec<KeyStatus>, Vec<(String, String)>) {
+    let declared = oath_extensions::discover_credentials(directories).credentials;
+    let resolver = HostCredentialResolver::system();
+    let accounts = oath_execution::account::AccountStore::host().ok();
+    let statuses = declared
+        .bindings
+        .iter()
+        .map(|binding| {
+            let source = match (binding.credential_type, binding.storage_ref.as_slice()) {
+                (CredentialType::Subscription, [CredentialSource::Account { account }]) => {
+                    let state = match accounts.as_ref().map(|store| store.read(account)) {
+                        None => "no state directory".to_owned(),
+                        Some(Ok(Some(record))) if record.tokens.is_some() => "signed in".to_owned(),
+                        Some(Ok(Some(_))) => "signed out".to_owned(),
+                        Some(Ok(None)) => "not signed in".to_owned(),
+                        Some(Err(error)) => error.to_string(),
+                    };
+                    KeySource::Account {
+                        account: account.clone(),
+                        state,
+                    }
+                }
+                (CredentialType::OAuth, _) => KeySource::Session,
+                (_, sources) => match resolver.find(&binding.name, sources) {
+                    Ok((found, material)) => {
+                        drop(material);
+                        KeySource::Found(found)
+                    }
+                    Err(CredentialError::Missing { reasons, .. }) => KeySource::Nowhere(reasons),
+                    Err(error) => KeySource::Refused(error.to_string()),
+                },
+            };
+            KeyStatus {
+                binding: binding.name.clone(),
+                target: target_words(&binding.target),
+                source,
+            }
+        })
+        .collect();
+    let refused = declared
+        .refused
+        .iter()
+        .map(|(name, refusal)| (name.clone(), refusal.to_string()))
+        .collect();
+    (statuses, refused)
+}
+
+/// Where `oath model key set` keeps the key of the binding named `name`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum KeyEntry {
+    /// No file declares it: its conventional entry, service `oath` and
+    /// account its name, as `oath setup` declares one.
+    Undeclared,
+    /// Declared, with the keyring entry it names.
+    Keyring {
+        /// The service.
+        service: String,
+        /// The account.
+        account: String,
+    },
+    /// Declared, reading no keyring entry, so a key stored for it would be
+    /// read from nowhere: refused.
+    NoKeyring,
+    /// A plan's account or an MCP session, signed in rather than given a
+    /// key: refused.
+    SignedIn,
+}
+
+/// Where the binding `name`, as the system's and the person's
+/// `credentials.toml` declare it, keeps a key.
+#[must_use]
+pub fn key_entry(directories: &ExtensionDirectories, name: &str) -> KeyEntry {
+    let declared = oath_extensions::discover_credentials(directories).credentials;
+    let Some(binding) = declared.bindings.iter().find(|b| b.name == name) else {
+        return KeyEntry::Undeclared;
+    };
+    if matches!(
+        binding.credential_type,
+        CredentialType::Subscription | CredentialType::OAuth
+    ) {
+        return KeyEntry::SignedIn;
+    }
+    binding
+        .storage_ref
+        .iter()
+        .find_map(|source| match source {
+            CredentialSource::Keyring { service, account } => Some(KeyEntry::Keyring {
+                service: service.clone(),
+                account: account.clone(),
+            }),
+            _ => None,
+        })
+        .unwrap_or(KeyEntry::NoKeyring)
+}
+
+/// The material of the binding `name`, its sources `sources`, read by the
+/// host's resolver: for asking an endpoint's listing.
+///
+/// # Errors
+///
+/// Returns why no source answered.
+pub fn resolve_key(name: &str, sources: &[CredentialSource]) -> Result<Secret, CredentialError> {
+    use oath_core::secret::CredentialResolver as _;
+    HostCredentialResolver::system().resolve(name, sources)
+}
+
+/// Ask `provider`'s endpoint what it serves, with `credential` where it
+/// needs one: HTTPS anywhere and plain HTTP to loopback, or, for a
+/// compatible deployment on this host's network, that network alone.
+///
+/// # Errors
+///
+/// Returns [`DiscoveryError`] when the listing cannot be had.
+pub async fn list_models(
+    provider: ProviderKind,
+    endpoint: &str,
+    credential: Option<&Secret>,
+    local_network: bool,
+) -> Result<Listing, DiscoveryError> {
+    let transport =
+        oath_inference::http::HyperTransport::new().map_err(|e| DiscoveryError::Transport {
+            url: endpoint.to_owned(),
+            detail: e.to_string(),
+        })?;
+    let reach = if local_network {
+        oath_inference::http::Reach::ThisNetwork { plain_http: true }
+    } else {
+        oath_inference::http::Reach::Anywhere
+    };
+    discovery::list(&transport, provider, endpoint, credential, reach).await
+}
+
+/// Whether `text`, as the person's `models.toml` at `path`, is read by the
+/// host beside the system's file in `system`: alone, merged, and every
+/// deployment naming a model either declares (a file is parsed with the host's
+/// own reader before it is written). The reason, placed in the file, when it is
+/// not.
+///
+/// # Errors
+///
+/// The reason it would refuse a host's start.
+pub fn check_models(
+    system: Option<&std::path::Path>,
+    path: &std::path::Path,
+    text: &str,
+) -> Result<(), String> {
+    use oath_core::config_error::{ConfigError, ConfigLayer};
+    use oath_inference::configuration;
+    let user = configuration::read(text).map_err(|e| {
+        ConfigError::in_file(path, Some(ConfigLayer::Person), text, e.fault().clone()).to_string()
+    })?;
+    let system = match system {
+        Some(dir) => {
+            crate::models::check_file(&dir.join(MODELS_FILE), ConfigLayer::System)
+                .map_err(|e| e.to_string())?
+                .0
+        }
+        None => configuration::Declarations::default(),
+    };
+    configuration::merge(system, user).map(|_| ()).map_err(|e| {
+        ConfigError::in_file(path, Some(ConfigLayer::Person), text, e.fault().clone()).to_string()
+    })
+}
+
+/// Whether `text`, as the person's `credentials.toml` at `path`, is read by
+/// the host whole: the file, and every binding in it. The first refusal,
+/// placed in the file, when it is not.
+///
+/// # Errors
+///
+/// The reason the file, or a binding of it, is refused.
+pub fn check_credentials(path: &std::path::Path, text: &str) -> Result<(), String> {
+    let read = oath_extensions::credentials::read_file(
+        path,
+        oath_core::config_error::ConfigLayer::Person,
+        text,
+    )
+    .map_err(|e| e.to_string())?;
+    match read.refused.first() {
+        Some((name, refusal)) => Err(format!("binding `{name}`: {refusal}")),
+        None => Ok(()),
+    }
+}
+
+/// A probe's failure in a provider failure's terms: the deployment, its
+/// endpoint's host, what failed and the next step.
+#[must_use]
+pub fn probe_failure(
+    error: &crate::RuntimeError,
+    deployment: &str,
+    model: &str,
+    endpoint: &str,
+) -> String {
+    use oath_inference::error::{endpoint_host, next_step};
+    use oath_inference::probe::ProbeError;
+    let host = endpoint_host(endpoint);
+    let at = host
+        .as_deref()
+        .map_or_else(String::new, |host| format!(" ({host})"));
+    match error {
+        crate::RuntimeError::Probe(ProbeError::Inconclusive { check, error }) => format!(
+            "the probe of {deployment}{at} could not be concluded at its {check} check: {} \
+             {}; {}",
+            error.class.as_str(),
+            error.message,
+            next_step(error.class, deployment, model, host.as_deref())
+        ),
+        other => format!("the probe of {deployment}{at} failed: {other}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // A file setup would write is read by the host's own readers first; a
+    // binding refused, or a model a deployment names that neither file
+    // declares, refuses it.
+    #[test]
+    fn a_file_the_host_would_refuse_is_never_written() {
+        let path = std::path::Path::new("/home/someone/.config/oath/credentials.toml");
+        let good = "schema_version = 1\n[credentials.a]\ndeployment = \"a\"\n\
+                    keyring = { service = \"oath\", account = \"a\" }\n";
+        assert!(check_credentials(path, good).is_ok());
+        let bad = good.replace("deployment = \"a\"", "deployment = \"a\"\ntoken = \"x\"");
+        assert!(
+            check_credentials(path, &bad)
+                .unwrap_err()
+                .contains("binding `a`")
+        );
+        let models = std::path::Path::new("/home/someone/.config/oath/models.toml");
+        let dangling = "schema_version = 1\n[deployments.d]\nmodel = \"nowhere\"\n\
+                        provider = \"openai_compatible\"\nprovider_model = \"m\"\n\
+                        endpoint = \"http://127.0.0.1:1/v1/chat/completions\"\n";
+        assert!(check_models(None, models, dangling).is_err());
+        let declared = format!(
+            "{dangling}[models.nowhere]\nfamily = \"f\"\nversion = \"1\"\n\
+             context_limit = 10\noutput_limit = 1\n"
+        );
+        assert!(check_models(None, models, &declared).is_ok());
+    }
+
+    // The refusal names both files the host looked in, and `oath setup`.
+    #[test]
+    fn nothing_configured_names_where_oath_looked_and_setup() {
+        let directories = ExtensionDirectories {
+            system: Some("/etc/oath".into()),
+            user: Some("/home/someone/.config/oath".into()),
+            project: false,
+        };
+        assert_eq!(
+            no_model_configured(&directories),
+            "no model is configured: oath looked in /etc/oath/models.toml and \
+             /home/someone/.config/oath/models.toml; run `oath setup`"
+        );
+    }
+}

@@ -5126,6 +5126,69 @@ fn a_task_interrupted_three_times_in_a_row_is_not_continued_by_itself() {
     assert!(resumed.contains("a person asked me to go on"), "{resumed}");
 }
 
+// A daemon killed after its `daemon.stop` was answered, before its wind-down
+// interrupted anything, leaves its running turn as a host's death leaves one:
+// the stop's command still sees it end, and the next start recovers the turn
+// `INTERRUPTED` and continues the task by itself.
+#[test]
+fn a_daemon_killed_after_answering_its_stop_leaves_its_turn_to_be_continued() {
+    const MARKER: &str = "29.0417";
+    let marked = || {
+        std::fs::read_dir("/proc").unwrap().flatten().any(|entry| {
+            std::fs::read(entry.path().join("cmdline"))
+                .is_ok_and(|line| line == format!("sleep\0{MARKER}\0").into_bytes())
+        })
+    };
+    let lab = Lab::new();
+    let session = lab.session();
+    let sleep = call(
+        "exec",
+        json!({ "argv": ["sleep", MARKER], "timeout_ms": 120_000 }),
+    );
+    let (mut daemon, said) =
+        lab.daemon_at(&[sleep, answer("slept")], Some("daemon.stop_requested"));
+    // Answered when its turn ends, which this one never does.
+    let _prompting = Started::new(
+        lab.command(
+            &[
+                "--daemon",
+                "session",
+                "prompt",
+                &session.to_string(),
+                "go on",
+            ],
+            None,
+        )
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap(),
+    );
+    until("the turn's command runs", marked);
+    let stop = lab.oath(&["daemon", "stop"], None);
+    daemon.ended_at("daemon.stop_requested", &said);
+    assert!(
+        stop.status.success(),
+        "{}",
+        String::from_utf8_lossy(&stop.stderr)
+    );
+    let turns = lab.turns(session);
+    assert_eq!(turns.len(), 1);
+    assert_eq!(
+        turns[0].status,
+        TurnStatus::Running,
+        "nothing was interrupted"
+    );
+    let _next = lab.daemon(&[answer("continued after the stop")]);
+    until("the next daemon continues the task", || {
+        lab.turns(session)
+            .iter()
+            .any(|turn| turn.status == TurnStatus::Completed)
+    });
+    assert_eq!(lab.outcome(turns[0].id), LoopOutcome::Interrupted);
+    until("the dead host's command is ended", || !marked());
+}
+
 // ── A runtime plugin (first and second criteria) ───
 
 /// An exporter that echoes each batch it is given as its body. Started with

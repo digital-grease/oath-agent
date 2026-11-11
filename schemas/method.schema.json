@@ -304,7 +304,7 @@
       "const": "integration.tools.accept"
     },
     {
-      "description": "Stop the daemon: its running root turns interrupted at their next safe\nboundary, never cancelled, its kernels saved, no sandbox left; answered once\nthe wind-down has begun. An act on the host by the local user, sent only by\nan identified connection whose peer is the daemon's own user. Declared with\nno shape, answered `NOT_IMPLEMENTED` until its fifth serves it.",
+      "description": "Stop the daemon: its running root turns interrupted at their next safe\nboundary, never cancelled, its kernels saved, no sandbox left; answered once\nthe wind-down has begun. An act on the host by the local user, sent only by\nan identified connection whose peer is the daemon's own user. Declared and\nserved from its fifth.",
       "type": "string",
       "const": "daemon.stop"
     }

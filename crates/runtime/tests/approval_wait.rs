@@ -517,6 +517,39 @@ fn a_cancelled_turn_never_leaves_a_question_open() {
     }
 }
 
+// A host's stop is not a cancel. Wherever it lands, a turn ends `INTERRUPTED`
+// with nothing left open, or one about to wait waits with its question open,
+// and none ends `CANCELLED`.
+#[test]
+fn a_hosts_stop_never_cancels_a_turn_and_one_about_to_wait_waits() {
+    let mut waited = false;
+    for checks in 0..12 {
+        let lab = Lab::new();
+        let runtime = lab.runtime(&[two_reads(), text("done")]);
+        let session_id = block_on(runtime.create_session("read twice")).unwrap();
+        let outcome = block_on(runtime.prompt(
+            session_id,
+            "read it twice",
+            Cancellation::interrupt_after(checks),
+        ))
+        .unwrap();
+        let open = lab
+            .questions(session_id)
+            .into_iter()
+            .filter(|q| q.status == ApprovalStatus::Pending)
+            .count();
+        assert_ne!(outcome.outcome, LoopOutcome::Cancelled, "after {checks}");
+        match outcome.outcome {
+            LoopOutcome::Waiting => {
+                waited = true;
+                assert!(open > 0, "after {checks}: waiting on nothing");
+            }
+            _ => assert_eq!(open, 0, "after {checks}: {outcome:?} left a question open"),
+        }
+    }
+    assert!(waited, "a stop landing as the turn waits leaves it waiting");
+}
+
 #[test]
 fn a_question_past_its_time_is_expired_and_the_call_refused() {
     // (owner, 2026-10-01): a request is answerable for `APPROVAL_LIFETIME`;

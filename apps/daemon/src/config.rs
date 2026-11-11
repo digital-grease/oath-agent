@@ -65,6 +65,13 @@ pub struct DaemonConfig {
     pub configuration: std::sync::Arc<oath_runtime::effective::Inspection>,
 }
 
+/// The daemon's log, under the host's state directory `state`:
+/// `log/daemon.log`, which `oath daemon status` names.
+#[must_use]
+pub fn log_path(state: &std::path::Path) -> PathBuf {
+    state.join("log").join("daemon.log")
+}
+
 /// The idle-consolidation interval a daemon takes unless told otherwise.
 pub const DEFAULT_IDLE_CONSOLIDATION: std::time::Duration = std::time::Duration::from_secs(30 * 60);
 

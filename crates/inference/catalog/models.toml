@@ -1,0 +1,117 @@
+# Well-known models, a source of drafts for `oath setup`, `oath model add`
+# and `oath model discover`. Embedded in the binary. Routing never reads it, and
+# it names no model for any profile: an entry becomes a person's declared claim
+# only when they accept the draft it gives, and the probe verifies what it can.
+#
+# Each entry is one model of a provider whose API serves a published list,
+# every provider treated alike: the provider, the identifier its API knows,
+# a family and version, the two limits, the capabilities its documentation
+# states and nothing it does not, the page it was checked against, and
+# `checked`, the date someone read that page. Refreshed by hand, as the
+# public suffix list is; `scripts/check_model_catalog.py` checks its shape.
+# A draft from an entry checked more than 180 days before says so.
+#
+# Limits are tokens. A page that says "1M" or "128K" is read as 1,000,000
+# and 128,000, the smaller of its two readings.
+
+schema_version = 1
+
+[[model]]
+provider = "anthropic"
+model = "claude-fable-5-2"
+family = "claude"
+version = "fable-5.2"
+context_limit = 1000000
+output_limit = 128000
+modalities = ["TEXT", "IMAGE"]
+tools = true
+documentation = "https://platform.claude.com/docs/en/about-claude/models/overview"
+checked = 2026-11-10
+
+[[model]]
+provider = "anthropic"
+model = "claude-opus-5-5"
+family = "claude"
+version = "opus-5.5"
+context_limit = 1000000
+output_limit = 128000
+modalities = ["TEXT", "IMAGE"]
+tools = true
+documentation = "https://platform.claude.com/docs/en/models/opus-5-5/overview"
+checked = 2026-11-10
+
+[[model]]
+provider = "anthropic"
+model = "claude-sonnet-5-5"
+family = "claude"
+version = "sonnet-5.5"
+context_limit = 1000000
+output_limit = 128000
+modalities = ["TEXT", "IMAGE"]
+tools = true
+documentation = "https://platform.claude.com/docs/en/about-claude/models/overview"
+checked = 2026-11-10
+
+[[model]]
+provider = "anthropic"
+model = "claude-haiku-5-5"
+family = "claude"
+version = "haiku-5.5"
+context_limit = 1000000
+output_limit = 128000
+modalities = ["TEXT", "IMAGE"]
+tools = true
+documentation = "https://platform.claude.com/docs/en/about-claude/models/overview"
+checked = 2026-11-10
+
+[[model]]
+provider = "openai"
+model = "gpt-6-astra"
+family = "gpt"
+version = "6-astra"
+context_limit = 1050000
+output_limit = 128000
+modalities = ["TEXT", "IMAGE"]
+tools = true
+structured_output = true
+documentation = "https://developers.openai.com/api/docs/models/gpt-6-astra"
+checked = 2026-11-10
+
+[[model]]
+provider = "openai"
+model = "gpt-6.1-sol"
+family = "gpt"
+version = "6.1-sol"
+context_limit = 1050000
+output_limit = 128000
+modalities = ["TEXT", "IMAGE"]
+tools = true
+structured_output = true
+documentation = "https://developers.openai.com/api/docs/models/gpt-6.1-sol"
+checked = 2026-11-10
+
+[[model]]
+provider = "openai"
+model = "gpt-6.1-terra"
+family = "gpt"
+version = "6.1-terra"
+context_limit = 1050000
+output_limit = 128000
+modalities = ["TEXT", "IMAGE"]
+tools = true
+structured_output = true
+documentation = "https://developers.openai.com/api/docs/models/gpt-6.1-terra"
+checked = 2026-11-10
+
+[[model]]
+provider = "openai"
+model = "gpt-6-luna"
+family = "gpt"
+version = "6-luna"
+context_limit = 1050000
+output_limit = 128000
+modalities = ["TEXT", "IMAGE"]
+tools = true
+structured_output = true
+documentation = "https://developers.openai.com/api/docs/models/gpt-6-luna"
+checked = 2026-11-10

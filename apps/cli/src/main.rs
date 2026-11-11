@@ -80,6 +80,22 @@
 //! __undo` is gone, its rows run on these. `oath changeset publish` through a
 //! daemon says when it waited for its folder.
 //!
+//! Adds a first run: `oath setup` ([`setup`]), one flow for the four kinds of
+//! provider by answers or flags, writing the person's `models.toml` and
+//! `credentials.toml` after a difference and a yes and probing to a shown
+//! answer; `oath model key set`, `remove` and `status` ([`keys`]), a key never
+//! an argument; `oath model discover` and `add`; and `oath session new`
+//! refusing, naming where the host looked, when nothing is configured.
+//!
+//! ([`daemon`]) makes the daemon the default: a command that runs or changes a
+//! session's work goes through a serving daemon with no flag and starts one
+//! where none serves, from the installed binary with its fixed environment, or
+//! through the user service; a read uses a serving one and otherwise works in
+//! process; `--in-process` keeps a command here, refused while a daemon serves.
+//! `oath daemon stop`, `--signal`, `restart`, `install-service` and
+//! `uninstall-service` join `run` and `status`, which now names the daemon's
+//! pid, start, executable and log.
+//!
 //! `__egress-forwarder` is the hidden subcommand an egress forwarder runs as
 //! inside a sandbox (one installed executable).
 //!
@@ -101,14 +117,17 @@
 mod accounts;
 mod acp;
 mod configuration;
+mod daemon;
 mod descriptors;
 mod doctor;
 mod dumps;
 mod eval;
 mod instructions;
+mod keys;
 mod mcp_accounts;
 mod profile;
 mod python_packages;
+mod setup;
 mod undo;
 
 use std::path::PathBuf;
@@ -173,9 +192,16 @@ struct Cli {
     #[arg(long, global = true, value_name = "PATH")]
     socket: Option<PathBuf>,
 
-    /// Use the daemon at its default socket.
+    /// Use the daemon at its default socket, as a command that runs a
+    /// session's work does without it.
     #[arg(long, global = true, conflicts_with = "socket")]
     daemon: bool,
+
+    /// Run the command in this process, as its own host, rather than
+    /// through a daemon; refused while a daemon serves this data directory.
+    /// For tests, evaluations and recovery.
+    #[arg(long, global = true, conflicts_with_all = ["socket", "daemon"])]
+    in_process: bool,
 
     #[command(subcommand)]
     command: Command,
@@ -305,6 +331,18 @@ enum Command {
     /// outcome is unknown, one a waiting turn holds, and a leftover
     /// temporary are listed for information and fail nothing.
     Doctor(doctor::DoctorArgs),
+
+    /// Set up a model, from nothing to a verified answer.
+    ///
+    /// Asks, in order: the provider (an Anthropic API key, a ChatGPT plan,
+    /// an OpenAI API key or an OpenAI-compatible server), the deployment's
+    /// name, its key, sign-in or endpoint, and the model, drafted from the
+    /// endpoint's own list and the catalog of well-known models. It shows
+    /// what it will write to your models.toml and credentials.toml and asks
+    /// first, stores the key in your keyring or a protected file, then
+    /// probes the deployment and shows what it answered. Every answer can be
+    /// given as a flag; the key only on standard input, with --key-stdin.
+    Setup(setup::SetupArgs),
 
     /// The egress forwarder a sandbox with network runs inside, before its
     /// command, relaying the proxy's port to its gateway's socket. Run only by
@@ -1059,8 +1097,32 @@ enum DaemonCommand {
         #[arg(long)]
         detached: bool,
     },
-    /// Report whether a daemon is reachable, and what it negotiated.
+    /// Report whether a daemon is reachable, what it negotiated, its pid,
+    /// when it started, its executable and its log.
     Status,
+    /// Stop the daemon: each running turn is interrupted at its next safe
+    /// boundary and continued when a daemon next starts, never cancelled;
+    /// its kernels are saved, and no sandbox is left.
+    Stop {
+        /// Send SIGTERM to the pid the data directory's lock records, for a
+        /// daemon that does not answer.
+        #[arg(long)]
+        signal: bool,
+    },
+    /// Stop the daemon, and start one again.
+    Restart,
+    /// Write a systemd user service that runs the daemon, its sandboxes in
+    /// its own delegated cgroup.
+    InstallService {
+        /// Write over a different service file, shown first.
+        #[arg(long)]
+        force: bool,
+        /// Enable the service and start it now.
+        #[arg(long)]
+        enable: bool,
+    },
+    /// Stop, disable and remove the user service.
+    UninstallService,
 }
 
 /// What `session new` needs: somewhere to work, and nothing else.
@@ -1071,9 +1133,10 @@ enum DaemonCommand {
 /// does not is worse than no flag at all.
 #[derive(Debug, clap::Args)]
 struct NewArgs {
-    /// The directory the agent works in.
-    #[arg(long, value_name = "DIR", default_value = ".")]
-    workspace: PathBuf,
+    /// The directory the agent works in: this one in process, and through
+    /// a daemon the daemon's own unless named.
+    #[arg(long, value_name = "DIR")]
+    workspace: Option<PathBuf>,
 }
 
 /// How one continuation reaches a model, a workspace, and its authority.
@@ -1621,6 +1684,20 @@ enum ModelCommand {
         #[arg(long, value_enum, default_value = "keyring")]
         store: accounts::Store,
     },
+    /// Store, remove and find a binding's API key.
+    #[command(subcommand)]
+    Key(keys::KeyCommand),
+    /// Ask an endpoint what it serves, and draft models.toml entries for it.
+    ///
+    /// A deployment's endpoint is asked with its key; a compatible server's
+    /// URL with none. A limit the endpoint did not report and the catalog of
+    /// well-known models does not give is left out and marked required, and
+    /// the host refuses the entry until it is filled. Printed, or offered to
+    /// your models.toml with --write.
+    Discover(setup::DiscoverArgs),
+    /// Add one model and one deployment for it, drafted as `oath setup`
+    /// drafts them: for a second deployment after setup.
+    Add(setup::AddArgs),
 }
 
 #[derive(Debug, Subcommand)]
@@ -1725,8 +1802,9 @@ fn main() -> ExitCode {
 fn run(cli: &Cli) -> Result<(), CliError> {
     // Resolved once: every session command needs to know whether it is a client
     // of a daemon or the host itself, and the two must not disagree within one
-    // invocation.
-    let remote = connection(cli)?;
+    // invocation. A command that needs a daemon and finds none starts one
+    // here.
+    let remote = daemon::route(cli)?;
     match &cli.command {
         Command::Status => {
             let data = paths::data_dir(cli.data_dir.clone()).ok_or(CliError::NoDataDirectory)?;
@@ -3057,6 +3135,21 @@ fn run(cli: &Cli) -> Result<(), CliError> {
 
         Command::Session(SessionCommand::New { objective, run }) if remote.is_some() => {
             let endpoint = remote.clone().expect("guarded above");
+            // The folder it names: a session through the daemon works where
+            // the person said, and in the daemon's own folder when they
+            // named none, as it did with `--daemon`.
+            let folder = run
+                .workspace
+                .as_deref()
+                .map(|workspace| {
+                    std::path::absolute(workspace)
+                        .map(|folder| folder.display().to_string())
+                        .map_err(|source| CliError::Io {
+                            what: workspace.display().to_string(),
+                            source,
+                        })
+                })
+                .transpose()?;
             let created = block_on_client(&endpoint, |client| async move {
                 client
                     .call(Request::SessionCreate(SessionCreateParams {
@@ -3065,14 +3158,13 @@ fn run(cli: &Cli) -> Result<(), CliError> {
                         // choose the subject its work runs.
                         principal_id: None,
                         objective: objective.clone(),
-                        workspace: None,
+                        workspace: folder,
                     }))
                     .await
             })?;
             if let Response::SessionCreate(result) = created {
                 println!("{}", result.session.session_id);
             }
-            let _ = run;
             Ok(())
         }
 
@@ -3106,6 +3198,11 @@ fn run(cli: &Cli) -> Result<(), CliError> {
         }
 
         Command::Session(SessionCommand::New { objective, run }) => {
+            // Nothing is recorded that nothing can serve: `session new` names
+            // no model, so one must be declared.
+            if oath_runtime::first_run::refuses_unconfigured() {
+                refuse_without_a_deployment(false)?;
+            }
             refuse_if_a_daemon_is_serving(cli)?;
             // Creating a session records a principal, a root agent, a workspace
             // identity and a task contract. It invokes no model, so it is given
@@ -3114,7 +3211,7 @@ fn run(cli: &Cli) -> Result<(), CliError> {
             let runtime = build_runtime(
                 cli,
                 &RunArgs {
-                    workspace: run.workspace.clone(),
+                    workspace: run.workspace.clone().unwrap_or_else(|| PathBuf::from(".")),
                     model_script: None,
                     anthropic_model: None,
                     anthropic_endpoint: oath_runtime::live::DEFAULT_ENDPOINT.to_owned(),
@@ -3237,6 +3334,10 @@ fn run(cli: &Cli) -> Result<(), CliError> {
             store,
         }) => accounts::login(account, *no_browser, *store),
         Command::Model(ModelCommand::Logout { account }) => accounts::logout(account),
+        Command::Model(ModelCommand::Key(command)) => keys::run(command),
+        Command::Model(ModelCommand::Discover(args)) => setup::discover(args),
+        Command::Model(ModelCommand::Add(args)) => setup::add(args),
+        Command::Setup(args) => setup::setup(cli, args),
         Command::Model(ModelCommand::Accounts) => accounts::list(),
         Command::Model(ModelCommand::Catalog { account }) => accounts::catalog(account),
         Command::Model(ModelCommand::Import {
@@ -3537,6 +3638,7 @@ fn run(cli: &Cli) -> Result<(), CliError> {
             let connector = Arc::new(acp::Starting {
                 endpoint,
                 data_dir,
+                data_dir_named: cli.data_dir.is_some(),
                 socket: cli.socket.clone(),
                 log: cli.log.clone(),
             });
@@ -3555,6 +3657,9 @@ fn run(cli: &Cli) -> Result<(), CliError> {
             idle_consolidation_minutes,
             detached,
         }) => {
+            // Before anything else, as whatever started it: the daemon's
+            // fixed environment.
+            daemon::fix_own_environment(run)?;
             if *detached {
                 // Fails only for a process that already leads a process
                 // group, which one started as a child does not.
@@ -3616,37 +3721,7 @@ fn run(cli: &Cli) -> Result<(), CliError> {
             })
         }
 
-        Command::Daemon(DaemonCommand::Status) => {
-            let endpoint = match remote.clone() {
-                Some(endpoint) => endpoint,
-                None => default_endpoint(cli)?,
-            };
-            match block_on_multi(async move {
-                let (client, _events) =
-                    Client::connect(&endpoint, "oath daemon status", Vec::new()).await?;
-                let negotiated = client.negotiated().clone();
-                client.close().await;
-                Ok(negotiated)
-            }) {
-                Ok(negotiated) => {
-                    println!("server   {}", negotiated.server_name);
-                    println!(
-                        "protocol {}.{}",
-                        negotiated.protocol.major, negotiated.protocol.minor
-                    );
-                    for capability in &negotiated.capabilities {
-                        println!("offers   {capability:?}");
-                    }
-                    Ok(())
-                }
-                Err(error) => {
-                    // Not reachable is an answer, not a crash: asking whether a
-                    // daemon is running is the point of the command.
-                    println!("not running ({error})");
-                    Ok(())
-                }
-            }
-        }
+        Command::Daemon(command) => daemon::run(cli, command),
 
         Command::Task(TaskCommand::Show { task }) => {
             let db = open_database(cli)?;
@@ -3986,6 +4061,9 @@ fn print_snapshot(snapshot: &oath_protocol::dto::SessionSnapshot) {
 /// with `--socket` or `--daemon`, or the default one when something answers
 /// on it.
 pub(crate) fn serving_daemon(cli: &Cli) -> Option<Endpoint> {
+    if cli.in_process {
+        return None;
+    }
     if let Ok(Some(endpoint)) = connection(cli) {
         return Some(endpoint);
     }
@@ -4429,19 +4507,32 @@ fn invoked_prompt(
     }))
 }
 
+/// Refuse, naming where the host looked and `oath setup`, when neither
+/// `models.toml` declares a deployment. A file that is refused refuses the
+/// command, naming why.
+fn refuse_without_a_deployment(flags: bool) -> Result<(), CliError> {
+    let directories = oath_runtime::extensions::ExtensionDirectories::host();
+    if oath_runtime::models::read_declarations(&directories)?
+        .deployments
+        .is_empty()
+    {
+        let refused = oath_runtime::first_run::no_model_configured(&directories);
+        return Err(if flags {
+            CliError::ModelRequired(refused)
+        } else {
+            CliError::NoModel(refused)
+        });
+    }
+    Ok(())
+}
+
 /// The model a command that runs a turn must have: the flags' deployment, or
 /// at least one `models.toml` declares. A file that is refused refuses the
 /// command, naming why.
 fn required_model(run: &RunArgs) -> Result<ModelSource, CliError> {
     let model = host_model(run)?;
-    if model == ModelSource::Configured
-        && oath_runtime::models::read_declarations(
-            &oath_runtime::extensions::ExtensionDirectories::host(),
-        )?
-        .deployments
-        .is_empty()
-    {
-        return Err(CliError::ModelRequired);
+    if model == ModelSource::Configured {
+        refuse_without_a_deployment(true)?;
     }
     Ok(model)
 }
@@ -4463,7 +4554,7 @@ pub(crate) fn open_database(cli: &Cli) -> Result<Database, CliError> {
 /// The data directory's host lock, held by an embedded host for the rest of
 /// the process: the host below runs recovery, which only one host at a time
 /// may.
-static HOST_LOCK: std::sync::OnceLock<std::fs::File> = std::sync::OnceLock::new();
+static HOST_LOCK: std::sync::OnceLock<oath_daemon::HostLock> = std::sync::OnceLock::new();
 
 fn build_runtime(cli: &Cli, run: &RunArgs) -> Result<InProcessSessionRuntime, CliError> {
     Ok(build_host(cli, run)?.0)
@@ -4529,7 +4620,12 @@ fn build_host(
 ) -> Result<(InProcessSessionRuntime, oath_runtime::recovery::Recovered), CliError> {
     let data_dir = paths::data_dir(cli.data_dir.clone()).ok_or(CliError::NoDataDirectory)?;
     if HOST_LOCK.get().is_none() {
-        let lock = oath_daemon::hold_host_lock(&data_dir).map_err(CliError::Daemon)?;
+        let lock = oath_daemon::hold_host_lock(
+            &data_dir,
+            oath_daemon::HostRole::Command,
+            Arc::new(SystemClock),
+        )
+        .map_err(CliError::Daemon)?;
         let _ = HOST_LOCK.set(lock);
     }
     secure_host_roots(&data_dir)?;
@@ -4608,6 +4704,31 @@ fn build_host(
 /// One async runtime for both: what the turn started (a kernel, a
 /// long-running process) is supervised by tasks on the runtime it started on,
 /// and a shutdown on another would find them gone rather than ask them to end.
+/// Probe the deployment `deployment` that `models.toml` declares, in this
+/// process: what `oath setup` verifies.
+fn probe_configured(cli: &Cli, deployment: &str) -> Result<oath_runtime::probe::Probed, CliError> {
+    let run = RunArgs {
+        workspace: PathBuf::from("."),
+        model_script: None,
+        anthropic_model: None,
+        anthropic_endpoint: oath_runtime::live::DEFAULT_ENDPOINT.to_owned(),
+        context_limit: None,
+        output_limit: None,
+        reasoning: vec!["medium".to_owned()],
+        structured_output: false,
+        credential: "anthropic".to_owned(),
+        credential_env: "ANTHROPIC_API_KEY".to_owned(),
+        allow: vec!["filesystem.read".to_owned()],
+        embedding: EmbeddingArgs::default(),
+        curator: CuratorArgs::default(),
+    };
+    let runtime = build_runtime(cli, &run)?;
+    run_then_shut_down(
+        &runtime,
+        runtime.probe(oath_core::principal::LOCAL_USER, deployment),
+    )
+}
+
 /// What a probe found and recorded, a line each.
 fn print_probe(probed: &oath_runtime::probe::Probed) {
     println!(
@@ -6519,12 +6640,17 @@ enum CliError {
     #[error("the turn ended {outcome} rather than completing")]
     TurnDidNotComplete { outcome: String },
 
+    /// No deployment is declared and none is named by a flag: where the
+    /// host looked, and `oath setup`.
     #[error(
-        "this command runs the agent in this process and needs a deployment: declare one in \
-         models.toml, or name one with --model-script or --anthropic-model; with --socket the \
-         daemon supplies the model"
+        "{0}, or name one with --model-script or --anthropic-model; with --socket the daemon \
+         supplies the model"
     )]
-    ModelRequired,
+    ModelRequired(String),
+
+    /// No deployment is declared, for a command that names none.
+    #[error("{0}")]
+    NoModel(String),
 
     #[error(
         "--anthropic-model needs --context-limit and --output-limit: the model's limits are \
@@ -6542,10 +6668,16 @@ enum CliError {
     UnknownReasoning(String),
 
     #[error(
-        "a daemon is already serving this state at {endpoint}; run the command with --daemon, \
-         or stop the daemon to work in this process"
+        "a daemon is already serving this state at {endpoint}; run the command without \
+         --in-process or the flags that make it its own host, and it goes through the daemon, \
+         or stop the daemon (`oath daemon stop`) to work in this process"
     )]
     DaemonIsServing { endpoint: String },
+
+    /// No daemon serves and none could be started, or a daemon's own
+    /// command could not do what it was asked.
+    #[error("{0}")]
+    DaemonStart(String),
 
     #[error(
         "say where to remember it with --project or --everywhere; there is no terminal to ask at"

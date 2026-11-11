@@ -84,6 +84,18 @@ pub enum CredentialError {
         /// How many sources were tried.
         sources: usize,
     },
+    /// No source held the material, each source's reason kept, as the
+    /// host's resolver says it: "the keyring could not be reached (...); no
+    /// protected file; `ANTHROPIC_API_KEY` is not set", and the next step. A
+    /// resolver with nothing to say returns [`CredentialError::NotFound`].
+    #[error("credential binding {binding} has no material: {}", .reasons.join("; "))]
+    Missing {
+        /// The binding's name.
+        binding: String,
+        /// Why each source gave nothing, in the order tried, then the next
+        /// step; never a value.
+        reasons: Vec<String>,
+    },
     /// A source held something that is not usable material.
     #[error("credential binding {binding}: {detail}")]
     Invalid {

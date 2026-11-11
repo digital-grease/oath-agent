@@ -937,6 +937,23 @@
         "method",
         "params"
       ]
+    },
+    {
+      "description": "See [`DaemonStopParams`].",
+      "type": "object",
+      "properties": {
+        "method": {
+          "type": "string",
+          "const": "daemon.stop"
+        },
+        "params": {
+          "$ref": "#/$defs/DaemonStopParams"
+        }
+      },
+      "required": [
+        "method",
+        "params"
+      ]
     }
   ],
   "$defs": {
@@ -2685,6 +2702,10 @@
         "integration_id",
         "digest"
       ]
+    },
+    "DaemonStopParams": {
+      "description": "Parameters for [`Method::DaemonStop`]: none. Who asks is the connection's\nidentified principal, never a field.",
+      "type": "object"
     }
   }
 }

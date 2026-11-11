@@ -65,17 +65,21 @@ impl Env {
 
     /// Sign `account` in, playing the browser.
     fn login(&self, account: &str) -> String {
+        self.signing_in(self.command().args([
+            "model",
+            "login",
+            "--account",
+            account,
+            "--no-browser",
+            "--store",
+            "file",
+        ]))
+    }
+
+    /// Run `command`, which signs in, playing the browser; what it said.
+    fn signing_in(&self, command: &mut Command) -> String {
         let mut login = Started::new(
-            self.command()
-                .args([
-                    "model",
-                    "login",
-                    "--account",
-                    account,
-                    "--no-browser",
-                    "--store",
-                    "file",
-                ])
+            command
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
                 .spawn()
@@ -305,4 +309,54 @@ fn a_moved_record_is_imported_with_this_hosts_identity() {
     assert!(!record.contains("access-moved"), "{record}");
     let host = std::fs::read_to_string(env.dir.path().join("state/oath/host-id")).unwrap();
     assert!(record.contains(host.trim()), "{record}");
+}
+
+// A ChatGPT plan's setup by flags, as equal as the other kinds': the sign-in
+// played in the browser, its tokens kept in a protected file with no session
+// bus, the model from the plan's own list, the binding naming the account and
+// no key, the model drafted from the catalog, the deployment probed through the
+// plan and its answer shown.
+#[test]
+fn setup_on_a_chatgpt_plan_signs_in_and_ends_in_a_verified_answer() {
+    let env = Env::new();
+    let said = env.signing_in(
+        env.command()
+            .args([
+                "setup",
+                "--provider",
+                "chatgpt",
+                "--model",
+                "gpt-6.1-terra",
+                "--no-browser",
+                "--yes",
+            ])
+            .env_remove("DBUS_SESSION_BUS_ADDRESS"),
+    );
+    assert!(said.contains("Signed in to ChatGPT"), "{said}");
+    assert!(said.contains("chatgpt answered:"), "{said}");
+    assert!(env.accounts_dir().join("chatgpt.tokens.json").exists());
+    let config = env.dir.path().join("config/oath");
+    let credentials = std::fs::read_to_string(config.join("credentials.toml")).unwrap();
+    assert!(
+        credentials.contains("type = \"SUBSCRIPTION\""),
+        "{credentials}"
+    );
+    assert!(
+        credentials.contains("account = \"chatgpt\""),
+        "{credentials}"
+    );
+    let models = std::fs::read_to_string(config.join("models.toml")).unwrap();
+    assert!(
+        models.contains(&format!("endpoint = \"{}/v1/responses\"", env.base)),
+        "{models}"
+    );
+    assert!(
+        !env.dir.path().join("state/oath/keys").exists(),
+        "a plan keeps no key"
+    );
+
+    // The fake plan answers in words alone, so its probe found it calls no
+    // tool and no agent turn routes to it; a turn on a plan whose model calls
+    // them is `a_turn_through_the_binary_is_answered_on_the_plan`'s.
+    assert!(said.contains("recorded   tools DISCOVERED false"), "{said}");
 }

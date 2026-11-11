@@ -316,6 +316,22 @@
 //! provenance, every file looked for and every ordinary value with each layer that set it, which `config.inspect` and
 //! `oath config` show and `oath config validate` checks, starting no host.
 //!
+//! # A first run
+//!
+//! [`first_run`] is what `oath setup`, `oath model key`, `oath model discover` and `oath model add` need of the host,
+//! so the command line reaches none of the crates beneath: a key kept in the keyring judged reachable or in its
+//! protected file, and where each binding's material is found; an endpoint's listing and the catalog's drafts; the
+//! person's two files read with the host's own readers before they are written; a probe's failure in a provider
+//! failure's terms; and the refusal, naming where the host looked, when no deployment is declared.
+//!
+//! # A daemon's stop
+//!
+//! A host that is stopping raises a turn's cancellation as [`Cancellation::interrupt`], and the turn ends at its next
+//! safe boundary `INTERRUPTED`, never `CANCELLED`, its ending naming the stop's time as its host's last sign of life,
+//! and one about to wait waits ([`turn`]). [`TEST_BUILD_VARIABLES`] are what a daemon's fixed environment keeps of a
+//! build for tests, none in a person's, and [`in_process_for_tests`] keeps the command line's tests in process unless
+//! they name a daemon, in a build with `test-in-process` alone.
+//!
 //! # Restore points
 //!
 //! Every root turn of a host built for a person takes a restore point at each span of its work in its folder
@@ -417,6 +433,7 @@ pub mod effective;
 pub mod error;
 pub mod eval;
 pub mod extensions;
+pub mod first_run;
 pub mod gateway;
 pub mod grant_sweep;
 pub mod grants;
@@ -502,6 +519,41 @@ pub use kernels::{KernelRestarted, KernelSaved};
 /// an overflow. Four times the debug need, and `execution_waits` holds the
 /// path to half of it.
 pub const HOST_THREAD_STACK_BYTES: usize = 8 << 20;
+
+/// The variables this build's test features read, and none in a build that
+/// serves a person: what a daemon's fixed environment keeps beside its
+/// closed list, so a test's daemon reads what its test set, and a person's
+/// build keeps none.
+pub const TEST_BUILD_VARIABLES: &[&str] = &[
+    #[cfg(feature = "test-disk-floor")]
+    disk::AMPLE_FOR_TESTS_VARIABLE,
+    #[cfg(feature = "test-issuer")]
+    "OATH_TEST_ISSUER",
+    #[cfg(feature = "fault-injection")]
+    "OATH_FAILPOINT",
+    #[cfg(feature = "fault-injection")]
+    "OATH_ID_SEED",
+    #[cfg(feature = "test-unconfigured")]
+    first_run::UNCONFIGURED_FOR_TESTS_VARIABLE,
+];
+
+/// The variable that, in a build with the `test-in-process` feature alone,
+/// runs a command of the command line's tests in process, as
+/// `--in-process` does, unless it names a daemon with `--socket` or
+/// `--daemon`: how a test that is not about which host a command uses starts no
+/// daemon. A build that serves a person never reads it.
+pub const IN_PROCESS_FOR_TESTS_VARIABLE: &str = "OATH_TEST_IN_PROCESS";
+
+/// Whether [`IN_PROCESS_FOR_TESTS_VARIABLE`] keeps this process's command in
+/// process: never outside a build with the `test-in-process` feature.
+#[must_use]
+pub fn in_process_for_tests() -> bool {
+    #[cfg(feature = "test-in-process")]
+    if std::env::var_os(IN_PROCESS_FOR_TESTS_VARIABLE).is_some() {
+        return true;
+    }
+    false
+}
 
 /// A runtime of the kind a host binary runs on, multi-threaded or on the
 /// calling thread alone, every thread it starts, its workers and its

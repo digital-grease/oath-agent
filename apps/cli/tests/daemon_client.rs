@@ -366,8 +366,11 @@ fn a_client_command_with_no_daemon_says_so() {
     assert!(!attach.status.success());
     let mut stderr = std::io::stderr();
     let _ = stderr.flush();
+    // A command that needs a daemon and finds none starts one at the socket it
+    // names, and says why that one stopped: here, with no model to serve.
     assert!(
-        String::from_utf8_lossy(&attach.stderr).contains("connecting to"),
-        "and a client that cannot connect says what it could not reach"
+        String::from_utf8_lossy(&attach.stderr).contains("the daemon started for this stopped"),
+        "and a client that cannot reach one says why: {}",
+        String::from_utf8_lossy(&attach.stderr)
     );
 }

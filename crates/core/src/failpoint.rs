@@ -318,6 +318,10 @@ pub const POINTS: &[(&str, &str)] = &[
         "restore_point.expiring",
         "an expiry pass's rows committed with its workspace.restore_point.expired, the blobs whose rows went not yet unlinked",
     ),
+    (
+        "daemon.stop_requested",
+        "a client's daemon.stop answered and written, the wind-down's first interruption not begun",
+    ),
 ];
 
 /// Every action a point can take, lists them: the four `OATH_FAILPOINT` sets, and `call`,

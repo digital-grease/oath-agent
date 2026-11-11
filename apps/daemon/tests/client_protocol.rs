@@ -876,12 +876,9 @@ async fn cancelling_a_session_is_answered_whether_or_not_it_was_working() {
     harness.stop().await;
 }
 
-// The four methods usage readiness declares are answered `NOT_IMPLEMENTED`
-// until the units that serve them, a daemon's stop among them: declaring one
-// serves nothing, stops nothing and withdraws nothing. `config.inspect` is
-// served, answering on an identified connection with what the host read at its
-// start: each file, placed refusal and all, each value with its layers, and the
-// directories.
+// `config.inspect` is served, answering on an identified connection with what
+// the host read at its start: each file, placed refusal and all, each value
+// with its layers, and the directories.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn config_inspect_answers_with_what_the_host_read_at_its_start() {
     let harness = Harness::start().await;
@@ -944,15 +941,13 @@ async fn config_inspect_answers_with_what_the_host_read_at_its_start() {
     harness.stop().await;
 }
 
+// The methods usage readiness declares are answered `NOT_IMPLEMENTED` until the
+// units that serve them: declaring one serves nothing and withdraws nothing.
+// `daemon.stop` is served (`daemon_stop`).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn usage_readinesss_methods_are_answered_not_implemented_until_they_are_served() {
     let harness = Harness::start().await;
-    for method in [
-        "daemon.stop",
-        "policy.rules",
-        "policy.rule.revoke",
-        "grant.list",
-    ] {
+    for method in ["policy.rules", "policy.rule.revoke", "grant.list"] {
         let response = harness
             .raw_call(
                 method,

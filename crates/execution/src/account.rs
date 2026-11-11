@@ -941,7 +941,7 @@ fn euid() -> u32 {
 
 /// [`private_dir`], and refused, too, when anyone else may list it: a kind's
 /// own directory, whose names are the person's alone.
-fn sign_ins_dir(dir: &Path) -> Result<(), StoreError> {
+pub(crate) fn sign_ins_dir(dir: &Path) -> Result<(), StoreError> {
     use std::os::unix::fs::MetadataExt as _;
     private_dir(dir)?;
     let mode = std::fs::symlink_metadata(dir)

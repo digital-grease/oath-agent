@@ -606,10 +606,15 @@ async fn a_live_deployment_uses_the_binding_declared_for_it_and_its_providers_na
         asked,
         [(
             "work-key".to_owned(),
-            vec![CredentialSource::Keyring {
-                service: "oath".into(),
-                account: "work".into()
-            }]
+            // A keyring entry's next source is the binding's protected
+            // file.
+            vec![
+                CredentialSource::Keyring {
+                    service: "oath".into(),
+                    account: "work".into()
+                },
+                CredentialSource::ProtectedFile
+            ]
         )]
     );
     let request = seen.lock().unwrap()[0].clone();

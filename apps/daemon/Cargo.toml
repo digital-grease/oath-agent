@@ -22,6 +22,9 @@ fault-injection = ["oath-runtime/fault-injection"]
 [dependencies]
 oath-core = { workspace = true }
 oath-execution = { workspace = true }
+# The credential bindings whose variables a daemon's fixed environment
+# keeps.
+oath-extensions = { workspace = true }
 oath-protocol = { workspace = true }
 oath-runtime = { workspace = true }
 oath-store = { workspace = true }
@@ -29,13 +32,14 @@ oath-telemetry = { workspace = true }
 
 # `artifact.get`'s bytes, base64 on the wire.
 base64 = { workspace = true }
+# The host lock's record.
+serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }
 
 [dev-dependencies]
-oath-extensions = { workspace = true }
 tempfile = { workspace = true }
 # The fake MCP server and authorization server a held call's sign-in is
 # made against; never in a build that serves a person.

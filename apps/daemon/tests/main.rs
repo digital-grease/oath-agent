@@ -10,6 +10,7 @@ mod artifact_scope;
 mod authority_methods;
 mod changeset_methods;
 mod client_protocol;
+mod daemon_stop;
 mod editor_adapter;
 mod editor_approvals;
 mod editor_context;

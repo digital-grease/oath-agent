@@ -1,0 +1,166 @@
+#!/usr/bin/env python3
+"""Check the shape of the catalog of well-known models.
+
+The catalog, `crates/inference/catalog/models.toml`, is embedded in the
+binary as a source of drafts for `oath setup`, `oath model add` and `oath
+model discover`. It is refreshed by hand against each provider's own
+documentation, as the public suffix list is. This script holds its shape:
+the keys an entry may and must hold, each value's form, the two limits, a
+`checked` date that is a date and not in the future, a documentation page
+over HTTPS, no entry twice, nothing a credential could be, and the list of
+keys equal to the one the Rust reader holds (`ENTRY_KEYS` in
+`crates/inference/src/known_models.rs`). An entry checked more than 180 days
+ago is reported, not failed: its draft says so.
+
+    python3 scripts/check_model_catalog.py              # check the catalog
+    python3 scripts/check_model_catalog.py --self-test  # check the checker
+"""
+
+from __future__ import annotations
+
+import datetime
+import pathlib
+import re
+import sys
+import tomllib
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+CATALOG = ROOT / "crates/inference/catalog/models.toml"
+READER = ROOT / "crates/inference/src/known_models.rs"
+
+REQUIRED = {
+    "provider", "model", "family", "version", "context_limit", "output_limit",
+    "documentation", "checked",
+}
+OPTIONAL = {"modalities", "tools", "structured_output"}
+PROVIDERS = {"anthropic", "openai"}
+MODALITIES = {"TEXT", "IMAGE", "AUDIO", "DOCUMENT"}
+STALE_DAYS = 180
+# Shapes a credential takes; none belongs in a catalog.
+SECRET = re.compile(r"(sk-[A-Za-z0-9_-]{8,}|ghp_|xox[abpr]-|AIza|-----BEGIN|Bearer )")
+
+
+def problems_in(text: str, today: datetime.date) -> tuple[list[str], list[str]]:
+    """The catalog's problems, and the entries old enough to say so."""
+    problems: list[str] = []
+    stale: list[str] = []
+    try:
+        data = tomllib.loads(text)
+    except tomllib.TOMLDecodeError as error:
+        return [f"not TOML: {error}"], stale
+    if data.get("schema_version") != 1:
+        problems.append("schema_version is not 1")
+    extra = set(data) - {"schema_version", "model"}
+    if extra:
+        problems.append(f"unknown top-level keys {sorted(extra)}")
+    entries = data.get("model")
+    if not isinstance(entries, list) or not entries:
+        return problems + ["no [[model]] entries"], stale
+    if SECRET.search(text):
+        problems.append("something shaped like a credential is in the catalog")
+    seen: set[tuple[str, str]] = set()
+    for index, entry in enumerate(entries, start=1):
+        at = f"entry {index}"
+        if not isinstance(entry, dict):
+            problems.append(f"{at}: not a table")
+            continue
+        missing = REQUIRED - set(entry)
+        unknown = set(entry) - REQUIRED - OPTIONAL
+        if missing:
+            problems.append(f"{at}: missing {sorted(missing)}")
+        if unknown:
+            problems.append(f"{at}: unknown keys {sorted(unknown)}")
+        if entry.get("provider") not in PROVIDERS:
+            problems.append(f"{at}: provider is not one of {sorted(PROVIDERS)}")
+        for key in ("model", "family", "version"):
+            value = entry.get(key)
+            if not isinstance(value, str) or not value or len(value) > 256:
+                problems.append(f"{at}: {key} is not text")
+        limits = {}
+        for key in ("context_limit", "output_limit"):
+            value = entry.get(key)
+            if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+                problems.append(f"{at}: {key} is not a positive whole number")
+            else:
+                limits[key] = value
+        if len(limits) == 2 and limits["output_limit"] > limits["context_limit"]:
+            problems.append(f"{at}: output_limit is past context_limit")
+        modalities = entry.get("modalities", ["TEXT"])
+        if not isinstance(modalities, list) or not set(modalities) <= MODALITIES or not modalities:
+            problems.append(f"{at}: modalities are not among {sorted(MODALITIES)}")
+        for key in ("tools", "structured_output"):
+            if key in entry and not isinstance(entry[key], bool):
+                problems.append(f"{at}: {key} is not true or false")
+        page = entry.get("documentation")
+        if not isinstance(page, str) or not page.startswith("https://"):
+            problems.append(f"{at}: documentation is not an https:// page")
+        checked = entry.get("checked")
+        if type(checked) is not datetime.date:
+            problems.append(f"{at}: checked is not a date, YYYY-MM-DD")
+        elif checked > today:
+            problems.append(f"{at}: checked {checked} is in the future")
+        elif (today - checked).days > STALE_DAYS:
+            stale.append(f"{entry.get('provider')} {entry.get('model')} (checked {checked})")
+        key = (entry.get("provider"), entry.get("model"))
+        if key in seen:
+            problems.append(f"{at}: {key[0]} {key[1]} twice")
+        seen.add(key)
+    return problems, stale
+
+
+def reader_keys() -> set[str]:
+    """The keys the Rust reader takes, from its ENTRY_KEYS."""
+    source = READER.read_text()
+    block = re.search(r"pub const ENTRY_KEYS: &\[&str\] = &\[(.*?)\];", source, re.S)
+    if not block:
+        return set()
+    return set(re.findall(r'"([a-z_]+)"', block.group(1)))
+
+
+def self_test() -> int:
+    today = datetime.date(2026, 11, 10)
+    good = (
+        'schema_version = 1\n[[model]]\nprovider = "openai"\nmodel = "m"\nfamily = "f"\n'
+        'version = "1"\ncontext_limit = 100\noutput_limit = 10\n'
+        'documentation = "https://example.com"\nchecked = 2026-11-01\n'
+    )
+    assert problems_in(good, today) == ([], []), problems_in(good, today)
+    for broken in (
+        good.replace('"openai"', '"openai_compatible"'),
+        good.replace("output_limit = 10", "output_limit = 1000"),
+        good.replace("checked = 2026-11-01", 'checked = "soon"'),
+        good.replace("checked = 2026-11-01", "checked = 2027-01-01"),
+        good.replace("https://", "http://"),
+        good.replace('family = "f"', 'family = "sk-abcdefghijklmnop"'),
+        good + good[len("schema_version = 1\n"):],
+        good.replace('family = "f"\n', ""),
+    ):
+        assert problems_in(broken, today)[0], broken
+    old = good.replace("2026-11-01", "2026-01-01")
+    assert problems_in(old, today) == ([], ["openai m (checked 2026-01-01)"])
+    print("ok  check_model_catalog self-test")
+    return 0
+
+
+def main() -> int:
+    if "--self-test" in sys.argv[1:]:
+        return self_test()
+    problems, stale = problems_in(CATALOG.read_text(), datetime.date.today())
+    keys = reader_keys()
+    if keys != REQUIRED | OPTIONAL:
+        problems.append(
+            f"the Rust reader's ENTRY_KEYS {sorted(keys)} differ from this script's "
+            f"{sorted(REQUIRED | OPTIONAL)}"
+        )
+    for entry in stale:
+        print(f"note: {entry} was checked more than {STALE_DAYS} days ago; refresh it")
+    if problems:
+        for problem in problems:
+            print(f"FAIL  {problem}")
+        return 1
+    print(f"ok  model catalog ({CATALOG.relative_to(ROOT)})")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

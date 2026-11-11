@@ -125,6 +125,13 @@ jobs:
           python3 scripts/refresh_public_suffix_list.py --self-test
           python3 scripts/refresh_public_suffix_list.py --check
 
+      # The catalog of well-known models, a source of drafts refreshed by
+      # hand against each provider's documentation: its shape. Offline.
+      - name: Model catalog
+        run: |
+          python3 scripts/check_model_catalog.py --self-test
+          python3 scripts/check_model_catalog.py
+
       # The design suite in docs/ is kept out of the repository, so the check
       # runs wherever it is present and is skipped here when it is not.
       - name: Specification conformance

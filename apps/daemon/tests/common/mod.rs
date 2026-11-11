@@ -624,6 +624,12 @@ impl Harness {
         .expect("the server answered or closed within the deadline")
     }
 
+    /// Whether the daemon has ended serving, as one a client's
+    /// `daemon.stop` stopped does by itself.
+    pub fn server_finished(&self) -> bool {
+        self.server.is_finished()
+    }
+
     /// Ask the daemon to stop, and wait for it.
     ///
     /// The wait is asserted rather than swallowed: a daemon that never winds

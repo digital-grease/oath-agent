@@ -158,17 +158,17 @@ pub(crate) fn run(cli: &Cli, command: &ConfigCommand) -> Result<(), CliError> {
 /// The daemon to ask, if one serves: the one `--socket` or `--daemon`
 /// names, else the default endpoint's when something listens there.
 fn serving(cli: &Cli) -> Option<oath_protocol::transport::Endpoint> {
+    // A read: a serving daemon's answer, or this process's with
+    // `--in-process` or none serving; it starts no daemon.
+    if cli.in_process {
+        return None;
+    }
     if let Ok(Some(endpoint)) = crate::connection(cli) {
         return Some(endpoint);
     }
-    let endpoint = crate::default_endpoint(cli).ok()?;
-    #[cfg(unix)]
-    if let oath_protocol::transport::Endpoint::UnixSocket(path) = &endpoint
-        && std::os::unix::net::UnixStream::connect(path).is_ok()
-    {
-        return Some(endpoint);
-    }
-    None
+    crate::default_endpoint(cli)
+        .ok()
+        .filter(crate::daemon::serving)
 }
 
 const fn kind_word(kind: ConfigFileKind) -> &'static str {

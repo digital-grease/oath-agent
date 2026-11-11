@@ -48,6 +48,18 @@
 //! [`DaemonConfig::configuration`], through [`config_inspect_result`], the one
 //! projection `oath config show` uses in process too.
 //!
+//! Serves `daemon.stop`, an act on the host by its user, answered with what it
+//! ends before the wind-down begins; a stop, by `daemon.stop` or a signal,
+//! interrupts each running root turn at its next safe boundary rather than
+//! cancelling it ([`STOP_GRACE`]), and the failpoint `daemon.stop_requested`
+//! lies between the answer and the first interruption. The host lock moves to
+//! [`host_lock`] and holds a record of its holder, its pid, start time,
+//! executable and heartbeat, read before it is written over
+//! ([`HostLock::previous`], for the recovery); [`environment`] is the daemon's
+//! fixed environment, which `oath daemon run` and every starter apply;
+//! [`service`] is the user service's file; and a socket path too long for
+//! `sun_path` is refused before anything of a start ([`check_endpoint`]).
+//!
 //! # Why this is a library with no binary
 //!
 //! The design prefers **one** installed executable with subcommands. The design
@@ -70,10 +82,13 @@
 
 pub mod config;
 pub mod configuration;
+pub mod environment;
 pub mod error;
+pub mod host_lock;
 pub mod inspect;
 pub mod registry;
 pub mod server;
+pub mod service;
 pub mod snapshot;
 pub mod undo;
 
@@ -82,9 +97,10 @@ pub use config::{
 };
 pub use configuration::config_inspect_result;
 pub use error::{DaemonError, DaemonResult};
+pub use host_lock::{HostLock, HostRecord, HostRole, hold_host_lock, hold_host_lock_as_found};
 pub use registry::{SessionRegistry, SessionWorker, WorkerStatus};
 pub use server::{
-    Daemon, MiningSchedule, SHUTDOWN_EVENT, Shutdown, answer_authority_request,
-    answer_extension_fetch, answer_extension_request, answer_memory_request, hold_host_lock,
-    hold_host_lock_as_found, restart_result,
+    Daemon, MiningSchedule, SHUTDOWN_EVENT, STOP_GRACE, Shutdown, answer_authority_request,
+    answer_extension_fetch, answer_extension_request, answer_memory_request, check_endpoint,
+    restart_result,
 };

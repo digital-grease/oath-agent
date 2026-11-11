@@ -530,7 +530,12 @@ fn doctor_exits_two_when_it_cannot_look() {
     assert!(!scenario.data().exists(), "and it created nothing");
 
     scenario.a_session();
-    let held = oath_daemon::hold_host_lock(&scenario.data()).unwrap();
+    let held = oath_daemon::hold_host_lock(
+        &scenario.data(),
+        oath_daemon::HostRole::Command,
+        std::sync::Arc::new(oath_core::time::SystemClock),
+    )
+    .unwrap();
     let (code, _, stderr) = scenario.doctor(&[]);
     assert_eq!(code, 2, "{stderr}");
     assert!(stderr.contains("another oath host"), "{stderr}");

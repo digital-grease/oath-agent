@@ -2023,6 +2023,7 @@ dependencies = [
  "thiserror 2.0.20",
  "tokio",
  "toml",
+ "toml_edit",
  "tracing",
 ]
 
@@ -2077,6 +2078,7 @@ dependencies = [
  "oath-runtime",
  "oath-store",
  "oath-telemetry",
+ "serde",
  "serde_json",
  "tempfile",
  "thiserror 2.0.20",
@@ -3401,6 +3403,7 @@ dependencies = [
  "indexmap",
  "toml_datetime 1.1.1+spec-1.1.0",
  "toml_parser",
+ "toml_writer",
  "winnow 1.0.4",
 ]
 

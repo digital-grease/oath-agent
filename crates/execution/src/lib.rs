@@ -124,7 +124,9 @@
 //!   directory handles, so a link in it is refused rather than followed, as a project's instruction file is too;
 //! * [`credential`] — the host's credential resolver, over the Secret Service
 //!   keyring and the environment, which the provider adapter and the MCP
-//!   gateway share;
+//!   gateway share over a key's protected file too, `keys/<binding>.key` in the state directory ([`credential::KeyFiles`]),
+//!   read after the keyring and before the variable, a key kept there by [`credential::store_key`] where the keyring is judged
+//!   unreachable before the write, and a binding with no material failing with why each source gave nothing;
 //! * [`process_secrets`] and [`scrub`]: a process's secret references, the `process:<name>` bindings they name, the record that
 //!   a value was asked for and the value read at its launch; and the scrubbing of every value a process holds out of what it
 //!   prints;

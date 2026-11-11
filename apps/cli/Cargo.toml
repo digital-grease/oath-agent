@@ -45,12 +45,14 @@ oath-tui = { workspace = true }
 
 async-trait = { workspace = true }
 clap = { workspace = true }
-rustix = { workspace = true }
+# The terminal's echo, turned off while a key is typed.
+rustix = { workspace = true, features = ["termios"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
 toml = { workspace = true }
+toml_edit = { workspace = true }
 tracing = { workspace = true }
 
 [dev-dependencies]
@@ -62,8 +64,9 @@ base64 = { workspace = true }
 rusqlite = { workspace = true }
 tempfile = { workspace = true }
 # The fake ChatGPT issuer the account commands sign in against, and a floor
-# of free space the tests' executable reads as ample when told.
-oath-runtime = { workspace = true, features = ["test-issuer", "test-disk-floor"] }
+# of free space the tests' executable reads as ample when told, and its commands
+# run in process unless a test names a daemon.
+oath-runtime = { workspace = true, features = ["test-issuer", "test-disk-floor", "test-in-process", "test-unconfigured"] }
 
 # The fault injection matrix: the real binary, killed at named failpoints,
 # needs them compiled in (item 19), so a plain `cargo test --workspace` skips

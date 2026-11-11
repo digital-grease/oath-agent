@@ -1,0 +1,819 @@
+//! A person's first run through the installed binary: `oath setup` for each
+//! kind with a key and for a compatible server, by flags and by answers, from
+//! empty directories to a verified answer and a session's first prompt
+//! answered; what it refuses and what it never writes; `oath model key`;
+//! discovery's drafts; and the refusal when nothing is configured. Every run
+//! has no session bus, so no real keyring is ever reached and a key lands in
+//! its protected file; the ChatGPT plan's setup is in `plan_accounts`, beside
+//! its test issuer.
+
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+
+use serde_json::json;
+
+use crate::stub_providers::{Stub, Wire};
+
+/// A key no real provider issued, long enough to be found wherever it went.
+const KEY: &str = "sk-firstrun-0123456789-abcdefghij-KEY";
+
+struct Person {
+    dir: crate::scratch::Scratch,
+}
+
+impl Person {
+    fn new() -> Self {
+        let dir = crate::scratch::tempdir().unwrap();
+        for sub in ["home", "config", "state", "run", "work"] {
+            std::fs::create_dir_all(dir.path().join(sub)).unwrap();
+        }
+        Self { dir }
+    }
+
+    fn path(&self, sub: &str) -> PathBuf {
+        self.dir.path().join(sub)
+    }
+
+    fn config(&self) -> PathBuf {
+        self.path("config/oath")
+    }
+
+    fn command(&self) -> Command {
+        let mut command = crate::scratch::oath_command();
+        command
+            .arg("--data-dir")
+            .arg(self.path("data"))
+            .current_dir(self.path("work"))
+            .env("HOME", self.path("home"))
+            .env("XDG_CONFIG_HOME", self.path("config"))
+            .env("XDG_STATE_HOME", self.path("state"))
+            .env("XDG_RUNTIME_DIR", self.path("run"))
+            .env_remove("DBUS_SESSION_BUS_ADDRESS")
+            .env_remove("ANTHROPIC_API_KEY")
+            .env_remove("OPENAI_API_KEY")
+            .env_remove("STUB_KEY")
+            .env_remove(oath_runtime::first_run::UNCONFIGURED_FOR_TESTS_VARIABLE)
+            .stdin(Stdio::null());
+        command
+    }
+
+    fn run(&self, args: &[&str], stdin: Option<&str>) -> Output {
+        let mut command = self.command();
+        command.args(args);
+        let Some(input) = stdin else {
+            return command.output().expect("run oath");
+        };
+        let mut child = crate::scratch::Started::new(
+            command
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap(),
+        );
+        child
+            .child()
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(input.as_bytes())
+            .unwrap();
+        child.wait_with_output()
+    }
+
+    fn file(&self, name: &str) -> String {
+        std::fs::read_to_string(self.config().join(name)).unwrap_or_default()
+    }
+
+    fn key_file(&self, binding: &str) -> PathBuf {
+        self.path("state/oath/keys").join(format!("{binding}.key"))
+    }
+}
+
+fn said(output: &Output) -> String {
+    format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    )
+}
+
+fn ok(output: &Output) -> String {
+    let text = said(output);
+    assert!(output.status.success(), "{text}");
+    text
+}
+
+fn mode(path: &Path) -> u32 {
+    use std::os::unix::fs::MetadataExt as _;
+    std::fs::metadata(path).unwrap().mode() & 0o777
+}
+
+/// Every file under `root` holding `needle`, the link targets not followed.
+fn holding(root: &Path, needle: &[u8]) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(meta) = std::fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if meta.is_dir() {
+                stack.push(path);
+            } else if meta.is_file()
+                && std::fs::read(&path)
+                    .is_ok_and(|bytes| bytes.windows(needle.len()).any(|w| w == needle))
+            {
+                out.push(path);
+            }
+        }
+    }
+    out
+}
+
+fn anthropic_stub() -> Stub {
+    Stub::start(
+        Wire::Messages,
+        json!([{ "id": "claude-opus-5-5", "display_name": "Claude Opus 5.5" },
+               { "id": "claude-unlisted-1", "max_input_tokens": 200000, "max_tokens": 32000 }]),
+        Some(KEY),
+        None,
+    )
+}
+
+/// The prompt's answer through a session the person starts in the folder.
+fn a_session_is_answered(person: &Person) {
+    let work = person.path("work");
+    let work = work.to_str().unwrap();
+    let session = ok(&person.run(
+        &[
+            "--in-process",
+            "session",
+            "new",
+            "--objective",
+            "say hello",
+            "--workspace",
+            work,
+        ],
+        None,
+    ))
+    .trim()
+    .to_owned();
+    let answered = ok(&person.run(
+        &[
+            "--in-process",
+            "session",
+            "prompt",
+            &session,
+            "say hello",
+            "--workspace",
+            work,
+            "--allow",
+            "filesystem.read",
+        ],
+        None,
+    ));
+    assert!(answered.contains("READY"), "{answered}");
+}
+
+// From empty directories an Anthropic key's setup, every answer a flag and the
+// key on standard input, writes the person's two files, keeps the key in its
+// protected file with no session bus, probes and shows the answer; a session's
+// first prompt is answered; and the key is in no file but the protected one, in
+// no output, and in neither file setup wrote.
+#[test]
+fn setup_by_flags_ends_in_a_verified_answer_and_keeps_the_key_in_one_file() {
+    let person = Person::new();
+    let stub = anthropic_stub();
+    let endpoint = stub.endpoint(Wire::Messages);
+    let args = [
+        "setup",
+        "--provider",
+        "anthropic",
+        "--model",
+        "claude-opus-5-5",
+        "--endpoint",
+        &endpoint,
+        "--key-stdin",
+        "--yes",
+    ];
+    assert!(!args.contains(&KEY));
+    let output = person.run(&args, Some(&format!("{KEY}\n")));
+    let text = ok(&output);
+    assert!(text.contains("anthropic answered: \"READY\""), "{text}");
+    assert!(text.contains("check      pass basic"), "{text}");
+    assert!(
+        text.contains("could not be reached"),
+        "the keyring's absence is said: {text}"
+    );
+    assert!(
+        text.contains("drafted from the model catalog, checked"),
+        "{text}"
+    );
+    let key_file = person.key_file("anthropic");
+    assert_eq!(std::fs::read_to_string(&key_file).unwrap(), KEY);
+    assert_eq!(mode(&key_file), 0o600);
+    assert_eq!(mode(key_file.parent().unwrap()), 0o700);
+    let models = person.file("models.toml");
+    assert_eq!(mode(&person.config().join("models.toml")), 0o600);
+    assert!(models.contains("[models.claude-opus-5-5]"), "{models}");
+    assert!(models.contains("context_limit = 1000000"), "{models}");
+    assert!(models.contains("credential = \"anthropic\""), "{models}");
+    let credentials = person.file("credentials.toml");
+    assert!(
+        credentials.contains("keyring = { service = \"oath\", account = \"anthropic\" }"),
+        "{credentials}"
+    );
+    assert!(
+        stub.seen()
+            .iter()
+            .any(|s| s.line.starts_with("GET /v1/models")),
+        "the endpoint's own list was asked"
+    );
+
+    a_session_is_answered(&person);
+
+    // Nowhere else: not the configuration, the store, its log or any
+    // record, and nothing either command printed.
+    assert_eq!(holding(person.dir.path(), KEY.as_bytes()), [key_file]);
+    assert!(!text.contains(KEY));
+    assert!(
+        !person.path("work/.oath").exists(),
+        "a project's directory is never written"
+    );
+}
+
+// The same flow by answers, in its order: the kind from the alphabetical list,
+// the name, the key, the model from the listing and the catalog, the
+// difference, and a yes.
+#[test]
+fn setup_by_answers_asks_in_order_and_ends_in_a_verified_answer() {
+    let person = Person::new();
+    let stub = Stub::start(
+        Wire::Responses,
+        json!([{ "id": "gpt-6.1-terra" }, { "id": "text-embedding-9" }]),
+        Some(KEY),
+        None,
+    );
+    let endpoint = stub.endpoint(Wire::Responses);
+    let output = person.run(
+        &["setup", "--endpoint", &endpoint],
+        Some(&format!("3\nwork-gpt\n{KEY}\n1\ny\n")),
+    );
+    let text = ok(&output);
+    let order = [
+        "1) Anthropic API key",
+        "2) ChatGPT plan",
+        "3) OpenAI API key",
+        "4) OpenAI-compatible server",
+        "Deployment name [openai]",
+        "OpenAI API key (not shown)",
+        "1) gpt-6.1-terra",
+        "Write these changes?",
+        "work-gpt answered: \"READY\"",
+    ];
+    let mut at = 0;
+    for step in order {
+        let found = text[at..]
+            .find(step)
+            .unwrap_or_else(|| panic!("{step:?} in order: {text}"));
+        at += found + step.len();
+    }
+    assert!(
+        person
+            .file("models.toml")
+            .contains("[deployments.work-gpt]")
+    );
+    assert!(person.key_file("work-gpt").exists());
+    a_session_is_answered(&person);
+    assert!(!text.contains(KEY));
+}
+
+// A compatible server with no key; its window as vLLM's listing reports it, its
+// output limit asked for since nothing reports it.
+#[test]
+fn setup_for_a_compatible_server_takes_its_reported_window_and_asks_the_rest() {
+    let person = Person::new();
+    let stub = Stub::start(
+        Wire::ChatCompletions,
+        json!([{ "id": "Qwen/Qwen3-8B", "owned_by": "vllm", "max_model_len": 32768 }]),
+        None,
+        None,
+    );
+    let output = person.run(
+        &["setup"],
+        Some(&format!("4\nlocal\n{}\nn\n1\n4096\ny\n", stub.base)),
+    );
+    let text = ok(&output);
+    assert!(
+        text.contains("context_limit as the endpoint reported it"),
+        "{text}"
+    );
+    assert!(
+        text.contains("The model's output_limit, in tokens"),
+        "{text}"
+    );
+    assert!(text.contains("local answered: \"READY\""), "{text}");
+    let models = person.file("models.toml");
+    assert!(models.contains("context_limit = 32768"), "{models}");
+    assert!(models.contains("output_limit = 4096"), "{models}");
+    assert!(
+        models.contains("provider = \"openai_compatible\""),
+        "{models}"
+    );
+    assert!(!models.contains("credential"), "{models}");
+    assert!(person.file("credentials.toml").is_empty());
+    a_session_is_answered(&person);
+
+    // By flags, a limit nothing gives is refused until it is given.
+    let person = Person::new();
+    let refused = person.run(
+        &[
+            "setup",
+            "--provider",
+            "compatible",
+            "--endpoint",
+            &stub.base,
+            "--no-key",
+            "--model",
+            "Qwen/Qwen3-8B",
+            "--yes",
+        ],
+        None,
+    );
+    assert!(!refused.status.success());
+    assert!(
+        said(&refused).contains("--output-limit"),
+        "{}",
+        said(&refused)
+    );
+    assert!(!person.config().join("models.toml").exists());
+}
+
+// Setup refuses a configuration directory inside the current folder or a
+// repository it is in, and a file it cannot parse, writing nothing; and changes
+// a file that exists only after showing the difference and a yes, an entry of
+// the same name only when told to.
+#[test]
+fn setup_harms_nothing_it_was_not_told_to_change() {
+    let stub = anthropic_stub();
+    let endpoint = stub.endpoint(Wire::Messages);
+    let flags = |extra: &[&'static str]| {
+        let mut args = vec![
+            "setup".to_owned(),
+            "--provider".into(),
+            "anthropic".into(),
+            "--model".into(),
+            "claude-opus-5-5".into(),
+            "--endpoint".into(),
+            endpoint.clone(),
+            "--key-stdin".into(),
+        ];
+        args.extend(extra.iter().map(|s| (*s).to_owned()));
+        args
+    };
+    let run = |person: &Person, extra: &[&'static str], env: Option<(&str, PathBuf)>| {
+        let mut command = person.command();
+        command.args(flags(extra));
+        if let Some((name, value)) = env {
+            command.env(name, value);
+        }
+        let mut child = crate::scratch::Started::new(
+            command
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap(),
+        );
+        child
+            .child()
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(format!("{KEY}\n").as_bytes())
+            .unwrap();
+        child.wait_with_output()
+    };
+
+    // Inside the current folder, and inside a repository it is in.
+    let person = Person::new();
+    let inside = person.path("work/conf");
+    let refused = run(
+        &person,
+        &["--yes"],
+        Some(("XDG_CONFIG_HOME", inside.clone())),
+    );
+    assert!(!refused.status.success());
+    assert!(
+        said(&refused).contains("inside the current folder"),
+        "{}",
+        said(&refused)
+    );
+    std::fs::create_dir_all(person.path("work/.git")).unwrap();
+    std::fs::create_dir_all(person.path("work/sub")).unwrap();
+    let mut command = person.command();
+    command.current_dir(person.path("work/sub"));
+    let repo_config = person.path("work/elsewhere");
+    let refused = command
+        .args(flags(&["--yes"]))
+        .env("XDG_CONFIG_HOME", &repo_config)
+        .output()
+        .unwrap();
+    assert!(!refused.status.success());
+    assert!(
+        said(&refused).contains("inside the repository"),
+        "{}",
+        said(&refused)
+    );
+    assert!(!inside.exists() && !repo_config.exists());
+    assert!(
+        !person.key_file("anthropic").exists(),
+        "no key is kept for a refused setup"
+    );
+
+    // A file that does not parse is never written over.
+    let person = Person::new();
+    std::fs::create_dir_all(person.config()).unwrap();
+    for broken in [
+        "schema_version = 1\n[models.x\n",
+        // TOML, and still refused by the host's own reader.
+        "schema_version = 1\n[models.x]\nfamily = 3\n",
+    ] {
+        std::fs::write(person.config().join("models.toml"), broken).unwrap();
+        let refused = run(&person, &["--yes"], None);
+        assert!(!refused.status.success());
+        assert!(
+            said(&refused).contains("models.toml does not parse, so it is not written over"),
+            "{}",
+            said(&refused)
+        );
+        assert_eq!(person.file("models.toml"), broken);
+    }
+
+    // An existing file: the difference shown and asked; no answer, nothing.
+    let person = Person::new();
+    std::fs::create_dir_all(person.config()).unwrap();
+    let mine = "schema_version = 1\n# my own note\n[models.mine]\nfamily = \"m\"\nversion = \"1\"\n\
+                context_limit = 1000\noutput_limit = 100\n";
+    std::fs::write(person.config().join("models.toml"), mine).unwrap();
+    let mut command = person.command();
+    let mut child = crate::scratch::Started::new(
+        command
+            .args([
+                "setup",
+                "--provider",
+                "anthropic",
+                "--model",
+                "claude-opus-5-5",
+                "--endpoint",
+                &endpoint,
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    child
+        .child()
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(format!("\n{KEY}\nn\n").as_bytes())
+        .unwrap();
+    let declined = child.wait_with_output();
+    let text = ok(&declined);
+    assert!(text.contains("+ [models.claude-opus-5-5]"), "{text}");
+    assert!(text.contains("Nothing was written."), "{text}");
+    assert_eq!(person.file("models.toml"), mine);
+    assert!(!person.key_file("anthropic").exists());
+
+    // With a yes it is changed, the person's own lines kept.
+    let written = run(&person, &["--yes"], None);
+    ok(&written);
+    let models = person.file("models.toml");
+    assert!(models.contains("# my own note\n[models.mine]"), "{models}");
+    assert!(models.contains("[deployments.anthropic]"), "{models}");
+
+    // An entry of the same name, different, is replaced only when told to.
+    let before = person.file("models.toml");
+    let other = Stub::start(Wire::Messages, json!([]), Some(KEY), None);
+    let mut args = flags(&["--yes"]);
+    let at = args.iter().position(|a| a == &endpoint).unwrap();
+    args[at] = other.endpoint(Wire::Messages);
+    let mut command = person.command();
+    let mut child = crate::scratch::Started::new(
+        command
+            .args(&args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    child
+        .child()
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(format!("{KEY}\n").as_bytes())
+        .unwrap();
+    let refused = child.wait_with_output();
+    assert!(!refused.status.success());
+    assert!(
+        said(&refused).contains("[deployments.anthropic] already exists"),
+        "{}",
+        said(&refused)
+    );
+    assert_eq!(person.file("models.toml"), before);
+    args.push("--replace".to_owned());
+    let mut command = person.command();
+    let mut child = crate::scratch::Started::new(
+        command
+            .args(&args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    child
+        .child()
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(format!("{KEY}\n").as_bytes())
+        .unwrap();
+    ok(&child.wait_with_output());
+    assert!(
+        person
+            .file("models.toml")
+            .contains(&other.endpoint(Wire::Messages))
+    );
+    assert!(!person.path("work/.oath").exists());
+}
+
+// With no session bus a key is kept in its protected file, and a call whose
+// binding has no material says the keyring could not be reached, that there is
+// no protected file, and that its variable is not set; status names each
+// binding's source and no byte of any key.
+#[test]
+fn keys_are_kept_found_and_said_where_without_a_keyring() {
+    let person = Person::new();
+    let stub = anthropic_stub();
+    std::fs::create_dir_all(person.config()).unwrap();
+    std::fs::write(
+        person.config().join("models.toml"),
+        format!(
+            "schema_version = 1\n[models.opus]\nfamily = \"claude\"\nversion = \"5\"\n\
+             context_limit = 100000\noutput_limit = 1000\n\
+             [deployments.stored]\nmodel = \"opus\"\nprovider = \"anthropic\"\n\
+             provider_model = \"claude-opus-5-5\"\nendpoint = \"{e}\"\ncredential = \"stored\"\n\
+             [deployments.missing]\nmodel = \"opus\"\nprovider = \"anthropic\"\n\
+             provider_model = \"claude-opus-5-5\"\nendpoint = \"{e}\"\ncredential = \"missing\"\n\
+             [deployments.variable]\nmodel = \"opus\"\nprovider = \"anthropic\"\n\
+             provider_model = \"claude-opus-5-5\"\nendpoint = \"{e}\"\ncredential = \"variable\"\n",
+            e = stub.endpoint(Wire::Messages)
+        ),
+    )
+    .unwrap();
+    let binding = |name: &str| {
+        format!(
+            "[credentials.{name}]\ndeployment = \"{name}\"\n\
+             keyring = {{ service = \"oath\", account = \"{name}\" }}\nenvironment = \"STUB_KEY\"\n"
+        )
+    };
+    std::fs::write(
+        person.config().join("credentials.toml"),
+        format!(
+            "schema_version = 1\n{}{}{}",
+            binding("stored"),
+            binding("missing"),
+            binding("variable")
+        ),
+    )
+    .unwrap();
+
+    let set = ok(&person.run(&["model", "key", "set", "stored", "--stdin"], Some(KEY)));
+    assert!(set.contains("protected file"), "{set}");
+    assert!(set.contains("DBUS_SESSION_BUS_ADDRESS"), "{set}");
+    assert_eq!(
+        std::fs::read_to_string(person.key_file("stored")).unwrap(),
+        KEY
+    );
+    let refused = person.run(&["model", "key", "set", "stored"], Some(""));
+    assert!(!refused.status.success(), "an empty key is refused");
+    assert!(
+        set.contains("DBUS_SESSION_BUS_ADDRESS is not set"),
+        "the keyring was judged before the write: {set}"
+    );
+    let path = person.config().join("credentials.toml");
+    let mut text = std::fs::read_to_string(&path).unwrap();
+    text.push_str(
+        "[credentials.only-variable]\ndeployment = \"stored\"\nenvironment = \"STUB_KEY\"\n",
+    );
+    std::fs::write(&path, &text).unwrap();
+    let refused = person.run(
+        &["model", "key", "set", "only-variable", "--stdin"],
+        Some(KEY),
+    );
+    assert!(!refused.status.success());
+    assert!(
+        said(&refused).contains("names no keyring entry"),
+        "{}",
+        said(&refused)
+    );
+    assert!(!person.key_file("only-variable").exists());
+    std::fs::write(
+        &path,
+        text.replace(
+            "[credentials.only-variable]\ndeployment = \"stored\"\nenvironment = \"STUB_KEY\"\n",
+            "",
+        ),
+    )
+    .unwrap();
+
+    let mut status = person.command();
+    let status = status
+        .args(["model", "key", "status"])
+        .env("STUB_KEY", "from-the-environment-0123456789")
+        .output()
+        .unwrap();
+    let shown = ok(&status);
+    assert!(shown.contains("stored  deployment stored  file"), "{shown}");
+    assert!(
+        shown.contains("variable  deployment variable  environment"),
+        "{shown}"
+    );
+    assert!(
+        !shown.contains(KEY) && !shown.contains("from-the-environment"),
+        "{shown}"
+    );
+    let shown = ok(&person.run(&["model", "key", "status"], None));
+    assert!(
+        shown.contains("missing  deployment missing  none: the keyring could not be reached"),
+        "{shown}"
+    );
+    assert!(shown.contains("`STUB_KEY` is not set"), "{shown}");
+
+    // A call through the binding with no material says why each source gave
+    // nothing.
+    let probed = person.run(&["--in-process", "model", "probe", "missing"], None);
+    assert!(!probed.status.success());
+    let text = said(&probed);
+    assert!(text.contains("the keyring could not be reached"), "{text}");
+    assert!(text.contains("DBUS_SESSION_BUS_ADDRESS"), "{text}");
+    assert!(text.contains("no protected file"), "{text}");
+    assert!(text.contains("`STUB_KEY` is not set"), "{text}");
+    // The stored key reaches its provider from its file.
+    ok(&person.run(&["--in-process", "model", "probe", "stored"], None));
+
+    let removed = ok(&person.run(&["model", "key", "remove", "stored"], None));
+    assert!(removed.contains("Removed its protected file"), "{removed}");
+    assert!(!person.key_file("stored").exists());
+    assert!(holding(person.dir.path(), KEY.as_bytes()).is_empty());
+}
+
+// A discovery draft from a server's listing leaves a limit it did not report
+// absent and marked required, and the host refuses the draft until it is
+// filled.
+#[test]
+fn a_discovery_draft_leaves_an_unreported_limit_absent_until_filled() {
+    let person = Person::new();
+    let stub = Stub::start(
+        Wire::ChatCompletions,
+        json!([{ "id": "model.gguf", "owned_by": "llamacpp" }]),
+        None,
+        Some(json!({ "default_generation_settings": { "n_ctx": 8192 } })),
+    );
+    let printed = ok(&person.run(&["model", "discover", &stub.base], None));
+    assert!(printed.contains("[models.\"model.gguf\"]"), "{printed}");
+    assert!(printed.contains("context_limit = 8192"), "{printed}");
+    assert!(printed.contains("# output_limit = <required>"), "{printed}");
+    assert!(
+        !person.config().join("models.toml").exists(),
+        "printed, not written"
+    );
+
+    ok(&person.run(&["model", "discover", &stub.base, "--write", "--yes"], None));
+    let validated = person.run(&["config", "validate"], None);
+    assert!(!validated.status.success());
+    assert!(
+        said(&validated).contains("output_limit"),
+        "{}",
+        said(&validated)
+    );
+    let path = person.config().join("models.toml");
+    let filled = std::fs::read_to_string(&path)
+        .unwrap()
+        .replace("# output_limit = <required>", "output_limit = 2048");
+    std::fs::write(&path, filled).unwrap();
+    ok(&person.run(&["config", "validate"], None));
+}
+
+// With no deployment declared, `session new` records nothing and names the
+// files the host looked in and `oath setup`.
+#[test]
+fn nothing_is_recorded_that_nothing_can_serve() {
+    let person = Person::new();
+    let work = person.path("work");
+    let refused = person.run(
+        &[
+            "--in-process",
+            "session",
+            "new",
+            "--objective",
+            "x",
+            "--workspace",
+            work.to_str().unwrap(),
+        ],
+        None,
+    );
+    assert!(!refused.status.success());
+    let text = said(&refused);
+    assert!(
+        text.contains("no model is configured: oath looked in /etc/oath/models.toml and"),
+        "{text}"
+    );
+    assert!(
+        text.contains(&format!(
+            "{}; run `oath setup`",
+            person.config().join("models.toml").display()
+        )),
+        "{text}"
+    );
+    assert!(
+        !person.path("data").exists(),
+        "nothing was recorded: {:?}",
+        person.path("data")
+    );
+
+    // A turn in this process names the same files, and its two flags.
+    let refused = person.run(
+        &[
+            "--in-process",
+            "session",
+            "prompt",
+            "session_01a1c4c4-080a-7af0-844c-7f2a25127fd1",
+            "hello",
+            "--workspace",
+            work.to_str().unwrap(),
+        ],
+        None,
+    );
+    assert!(!refused.status.success());
+    let text = said(&refused);
+    assert!(
+        text.contains("no model is configured: oath looked in"),
+        "{text}"
+    );
+    assert!(text.contains("--model-script"), "{text}");
+    assert!(!person.path("data").exists());
+}
+
+// A probe whose credential is refused leaves the files written and says the
+// failure in a provider failure's terms, its class and the next step, exiting
+// non-zero.
+#[test]
+fn a_refused_key_leaves_the_files_and_says_the_next_step() {
+    let person = Person::new();
+    let stub = anthropic_stub();
+    let endpoint = stub.endpoint(Wire::Messages);
+    let output = person.run(
+        &[
+            "setup",
+            "--provider",
+            "anthropic",
+            "--model",
+            "claude-opus-5-5",
+            "--endpoint",
+            &endpoint,
+            "--key-stdin",
+            "--yes",
+        ],
+        Some("sk-not-the-stubs-key-0123456789\n"),
+    );
+    assert!(!output.status.success());
+    let text = said(&output);
+    assert!(
+        text.contains("the probe of anthropic (127.0.0.1)"),
+        "{text}"
+    );
+    assert!(text.contains("AUTHENTICATION"), "{text}");
+    assert!(
+        text.contains("check the key: `oath model key status`"),
+        "{text}"
+    );
+    assert!(
+        person
+            .file("models.toml")
+            .contains("[deployments.anthropic]")
+    );
+    assert!(person.key_file("anthropic").exists());
+}

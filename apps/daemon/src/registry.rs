@@ -131,6 +131,21 @@ impl SessionWorker {
         held.len()
     }
 
+    /// Ask every continuation this worker holds to stop because its host is
+    /// stopping, and report how many there were: each running turn ends at
+    /// its next safe boundary `INTERRUPTED`, never `CANCELLED`, and one about
+    /// to wait waits.
+    pub fn interrupt(&self) -> usize {
+        let held = self
+            .in_flight
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for (_, cancellation) in held.iter() {
+            cancellation.interrupt();
+        }
+        held.len()
+    }
+
     /// Whether this worker holds any continuation, queued or running.
     #[must_use]
     pub fn status(&self) -> WorkerStatus {

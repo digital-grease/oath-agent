@@ -612,10 +612,8 @@ async fn an_editors_answer_and_cancel_reach_the_session_it_follows() {
         .expect("the turn ends");
     assert_eq!(read(&notes), "goodbye\n");
     let (request, seen) = undo(&mut editor, &session, "/undo", "restore").await;
-    assert_eq!(
-        ending(&request, &seen)["params"]["update"]["status"],
-        "completed"
-    );
+    let ended = ending(&request, &seen);
+    assert_eq!(ended["params"]["update"]["status"], "completed", "{ended}");
     assert_eq!(read(&notes), "hello\n");
     let (person, _events) = host.person().await;
     let fork = listing(&person, original).await.continued_in.unwrap();

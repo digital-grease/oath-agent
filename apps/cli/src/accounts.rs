@@ -218,8 +218,10 @@ pub(crate) fn list() -> Result<(), CliError> {
     Ok(())
 }
 
-/// `oath model catalog`.
-pub(crate) fn catalog(account: &str) -> Result<(), CliError> {
+/// The models `account`'s plan may use, as its plan lists them.
+pub(crate) fn plan_models(
+    account: &str,
+) -> Result<Vec<oath_runtime::accounts::PlanModel>, CliError> {
     let plan = PlanAccount::new(
         store()?,
         account,
@@ -227,10 +229,20 @@ pub(crate) fn catalog(account: &str) -> Result<(), CliError> {
         transport()?,
         Arc::new(oath_core::time::SystemClock),
     );
-    let models =
-        crate::block_on_multi(
-            async move { accounts::catalog(&plan).await.map_err(account_error) },
-        )?;
+    crate::block_on_multi(async move { accounts::catalog(&plan).await.map_err(account_error) })
+}
+
+/// Whether `account` is kept here and signed in.
+pub(crate) fn signed_in(account: &str) -> bool {
+    store()
+        .ok()
+        .and_then(|accounts| accounts.read(account).ok().flatten())
+        .is_some_and(|record| record.tokens.is_some())
+}
+
+/// `oath model catalog`.
+pub(crate) fn catalog(account: &str) -> Result<(), CliError> {
+    let models = plan_models(account)?;
     if models.is_empty() {
         println!("The account's plan lists no models.");
     }

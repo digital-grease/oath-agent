@@ -7,7 +7,7 @@
 default: check
 
 # Everything CI runs, in the order CI runs it.
-check: fmt-check lint deps public-suffix-check conformance test schema-check doc
+check: fmt-check lint deps public-suffix-check model-catalog conformance test schema-check doc
 
 # Build every crate.
 build:
@@ -60,6 +60,12 @@ conformance:
 public-suffix-check:
     python3 scripts/refresh_public_suffix_list.py --self-test
     python3 scripts/refresh_public_suffix_list.py --check
+
+# The catalog of well-known models' shape
+# (`crates/inference/catalog/models.toml`), refreshed by hand. Offline.
+model-catalog:
+    python3 scripts/check_model_catalog.py --self-test
+    python3 scripts/check_model_catalog.py
 
 # Fetch the public suffix list again and rewrite the vendored file and its
 # record, by hand: nothing fetches it at run time. Review the diff.

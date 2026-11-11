@@ -87,6 +87,12 @@
 //! binding rather than warning, so a secret pasted into the file is never read, stored or
 //! recorded. Bindings come from the system's and the user's configuration only, never a
 //! project's.
+//!
+//! A binding that names a `keyring` entry is read from it, then from its
+//! protected key file, `keys/<binding>.key` in the host's state directory,
+//! then from its `environment` variable, so its `storage_ref` is
+//! `[KEYRING, PROTECTED_FILE]` or `[KEYRING, PROTECTED_FILE, ENVIRONMENT]`
+//! with nothing more written in the file.
 
 use std::collections::BTreeMap;
 
@@ -484,6 +490,10 @@ fn binding(name: &str, entry: &toml::Value) -> Result<Declared, Refusal> {
             return Err(refuse("`keyring` is `{ service, account }`"));
         };
         storage_ref.push(CredentialSource::Keyring { service, account });
+        // A keyring entry's next source is the binding's protected key
+        // file, read before any variable, with no change to the file: where no
+        // keyring can be reached, `oath model key set` keeps the key there.
+        storage_ref.push(CredentialSource::ProtectedFile);
     }
     if let Some(variable) = entry.get("environment") {
         let variable = variable
@@ -741,10 +751,39 @@ mod tests {
                     service: "oath".into(),
                     account: "github".into()
                 },
+                CredentialSource::ProtectedFile,
                 CredentialSource::Environment {
                     variable: "GITHUB_TOKEN".into()
                 }
             ]
+        );
+    }
+
+    // A keyring entry's next source is the binding's protected file, with
+    // nothing written for it; a binding with no keyring entry has none, and
+    // neither has a subscription.
+    #[test]
+    fn a_keyring_entrys_next_source_is_its_protected_file() {
+        let keyring = "schema_version = 1\n[credentials.anthropic]\ndeployment = \"claude\"\n\
+                       keyring = { service = \"oath\", account = \"anthropic\" }\n";
+        let declared = read(keyring).unwrap();
+        assert_eq!(
+            declared.bindings[0].storage_ref,
+            [
+                CredentialSource::Keyring {
+                    service: "oath".into(),
+                    account: "anthropic".into()
+                },
+                CredentialSource::ProtectedFile,
+            ]
+        );
+        let variable = "schema_version = 1\n[credentials.anthropic]\ndeployment = \"claude\"\n\
+                        environment = \"ANTHROPIC_API_KEY\"\n";
+        assert_eq!(
+            read(variable).unwrap().bindings[0].storage_ref,
+            [CredentialSource::Environment {
+                variable: "ANTHROPIC_API_KEY".into()
+            }]
         );
     }
 

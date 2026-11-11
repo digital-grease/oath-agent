@@ -307,8 +307,7 @@ pub enum Method {
     /// safe boundary, never cancelled, its kernels saved, no sandbox left;
     /// answered once the wind-down has begun. An act on the host by the local
     /// user, sent only by an identified connection whose peer is the daemon's
-    /// own user. Declared with no shape, answered `NOT_IMPLEMENTED` until its
-    /// fifth serves it.
+    /// own user. Declared and served from its fifth.
     #[serde(rename = "daemon.stop")]
     DaemonStop,
 }
@@ -514,6 +513,7 @@ impl Method {
                 | Self::InstructionsShow
                 | Self::ApprovalInspect
                 | Self::IntegrationToolsAccept
+                | Self::DaemonStop
         )
     }
 }
@@ -2458,6 +2458,25 @@ pub struct InstructionsShowResult {
     pub accepted_content: Option<String>,
 }
 
+/// Parameters for [`Method::DaemonStop`]: none. Who asks is the
+/// connection's identified principal, never a field.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct DaemonStopParams {}
+
+/// Result of [`Method::DaemonStop`], answered once the wind-down has begun:
+/// what the stop is ending. The host then stops accepting work, interrupts each
+/// running root turn at its next safe boundary, saves and ends its kernels and
+/// ends every sandbox; a client waits for the socket to close to know it has.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct DaemonStopResult {
+    /// The daemon's process.
+    pub pid: u32,
+    /// The sessions whose running turn the stop interrupts, each continued
+    /// at a later start as an interrupted task is; empty when none ran.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub interrupting: Vec<SessionId>,
+}
+
 /// One instruction file an acceptance names.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct AcceptedInstruction {
@@ -2777,6 +2796,9 @@ pub enum Request {
     /// See [`IntegrationToolsAcceptParams`].
     #[serde(rename = "integration.tools.accept")]
     IntegrationToolsAccept(IntegrationToolsAcceptParams),
+    /// See [`DaemonStopParams`].
+    #[serde(rename = "daemon.stop")]
+    DaemonStop(DaemonStopParams),
 }
 
 impl Request {
@@ -2839,6 +2861,7 @@ impl Request {
             Self::InstructionsShow(_) => Method::InstructionsShow,
             Self::ApprovalInspect(_) => Method::ApprovalInspect,
             Self::IntegrationToolsAccept(_) => Method::IntegrationToolsAccept,
+            Self::DaemonStop(_) => Method::DaemonStop,
         }
     }
 
@@ -2909,6 +2932,8 @@ impl Request {
                 // every session again, and lets a person's standing answers
                 // for it cover it.
                 | Self::IntegrationToolsAccept(_)
+                // Stopping the daemon is an act on the host by its user.
+                | Self::DaemonStop(_)
         )
     }
 }
@@ -3085,6 +3110,9 @@ pub enum Response {
     /// See [`IntegrationToolsAcceptResult`].
     #[serde(rename = "integration.tools.accept")]
     IntegrationToolsAccept(IntegrationToolsAcceptResult),
+    /// See [`DaemonStopResult`].
+    #[serde(rename = "daemon.stop")]
+    DaemonStop(DaemonStopResult),
 }
 
 impl Response {
@@ -3147,6 +3175,7 @@ impl Response {
             Self::InstructionsShow(_) => Method::InstructionsShow,
             Self::ApprovalInspect(_) => Method::ApprovalInspect,
             Self::IntegrationToolsAccept(_) => Method::IntegrationToolsAccept,
+            Self::DaemonStop(_) => Method::DaemonStop,
         }
     }
 }
@@ -3342,13 +3371,12 @@ mod tests {
     // undo the person's act on authority; an undo names one target by one key,
     // its lists and flags absent when empty, and with no plan it is a preview;
     // its answer is a plan or a restore, each by its own key. The four methods
-    // usage readiness adds are declared under their wire names and have no
-    // shape yet, so a daemon answers each `NOT_IMPLEMENTED` until the unit that
-    // serves it, whatever it is sent.
+    // usage readiness adds are declared under their wire names; those with no
+    // shape yet are answered `NOT_IMPLEMENTED` by a daemon until the unit that
+    // serves them, whatever they are sent. `daemon.stop` has its shape (below).
     #[test]
     fn usage_readinesss_methods_are_declared_and_shaped_by_their_units() {
         for (method, name) in [
-            (Method::DaemonStop, "daemon.stop"),
             (Method::PolicyRules, "policy.rules"),
             (Method::PolicyRuleRevoke, "policy.rule.revoke"),
             (Method::GrantList, "grant.list"),
@@ -3369,6 +3397,41 @@ mod tests {
                 "{name} parses as no typed request"
             );
         }
+    }
+
+    // `daemon.stop` takes nothing, is an act on the host that only an
+    // identified connection sends, and answers with the daemon's process and
+    // the sessions whose running turn it interrupts, the list left out when
+    // empty.
+    #[test]
+    fn a_daemon_stop_is_an_act_of_its_user_and_names_what_it_interrupts() {
+        let request: Request = serde_json::from_value(serde_json::json!({
+            "method": "daemon.stop",
+            "params": {}
+        }))
+        .unwrap();
+        assert_eq!(request.method(), Method::DaemonStop);
+        assert!(Method::DaemonStop.has_typed_shape());
+        assert!(request.acts_on_authority(), "only an identified connection");
+        let session = SessionId::generate();
+        let answered = Response::DaemonStop(DaemonStopResult {
+            pid: 7,
+            interrupting: vec![session],
+        });
+        assert_eq!(answered.method(), Method::DaemonStop);
+        assert_eq!(
+            serde_json::to_value(&answered).unwrap(),
+            serde_json::json!({
+                "method": "daemon.stop",
+                "result": { "pid": 7, "interrupting": [session.to_string()] }
+            })
+        );
+        let idle = serde_json::to_value(DaemonStopResult {
+            pid: 7,
+            interrupting: Vec::new(),
+        })
+        .unwrap();
+        assert_eq!(idle, serde_json::json!({ "pid": 7 }));
     }
 
     #[test]

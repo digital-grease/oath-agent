@@ -128,11 +128,17 @@ pub struct TurnOutcome {
 /// provider asked to stop, and a running process tree is ended by the
 /// supervisor. Child agents, and the grace period before cleanup, belong to the
 /// orchestration.
+///
+/// A host that is stopping raises it as [`Cancellation::interrupt`]: the loop
+/// stops at the same boundaries, and its turn ends `INTERRUPTED` rather than
+/// `CANCELLED`.
 #[derive(Debug, Clone)]
 pub struct Cancellation(
     Arc<AtomicBool>,
     Arc<std::sync::atomic::AtomicUsize>,
     Arc<tokio::sync::watch::Sender<bool>>,
+    /// Whether it was raised because the host is stopping.
+    Arc<AtomicBool>,
 );
 
 impl Default for Cancellation {
@@ -141,6 +147,7 @@ impl Default for Cancellation {
             Arc::new(AtomicBool::new(false)),
             Arc::new(0.into()),
             Arc::new(tokio::sync::watch::channel(false).0),
+            Arc::new(AtomicBool::new(false)),
         )
     }
 }
@@ -170,7 +177,18 @@ impl Cancellation {
             Arc::new(AtomicBool::new(false)),
             Arc::new(checks.into()),
             Arc::new(tokio::sync::watch::channel(false).0),
+            Arc::new(AtomicBool::new(false)),
         )
+    }
+
+    /// [`Self::after`], raised as a host's stop ([`Self::interrupt`]) when
+    /// it raises itself: the same testing affordance for a stop landing at
+    /// a reproducible point.
+    #[must_use]
+    pub fn interrupt_after(checks: usize) -> Self {
+        let signal = Self::after(checks);
+        signal.3.store(true, Ordering::SeqCst);
+        signal
     }
 
     /// Ask the loop to stop at its next safe boundary, and whatever is in
@@ -178,6 +196,22 @@ impl Cancellation {
     pub fn cancel(&self) {
         self.0.store(true, Ordering::SeqCst);
         self.2.send_replace(true);
+    }
+
+    /// Ask the loop to stop as [`Self::cancel`] does, because its host is
+    /// stopping: the turn ends `INTERRUPTED`, as a host's stop is defined to
+    /// end it, and one about to wait waits, since stopping the
+    /// host is not the person cancelling their task.
+    pub fn interrupt(&self) {
+        self.3.store(true, Ordering::SeqCst);
+        self.cancel();
+    }
+
+    /// Whether it is a host's stop: raised by [`Self::interrupt`], or made
+    /// by [`Self::interrupt_after`] to be raised as one.
+    #[must_use]
+    pub fn is_interrupted(&self) -> bool {
+        self.3.load(Ordering::SeqCst)
     }
 
     /// A receiver that becomes `true` when cancellation is requested, for
@@ -769,11 +803,24 @@ impl TurnRunner<'_> {
         };
 
         // Cancelled while it held a call: the cancellation wins, and the
-        // question is withdrawn below rather than left waiting.
-        let outcome = if outcome == LoopOutcome::Waiting && self.cancellation.is_cancelled() {
-            LoopOutcome::Cancelled
+        // question is withdrawn below rather than left waiting. A host's stop
+        // is not a cancel: a turn about to wait waits, and one the stop ended
+        // is `INTERRUPTED`, continued as a host's death leaves one.
+        let interrupted = self.cancellation.is_interrupted();
+        let outcome = match outcome {
+            LoopOutcome::Waiting if !interrupted && self.cancellation.is_cancelled() => {
+                LoopOutcome::Cancelled
+            }
+            LoopOutcome::Cancelled if interrupted => LoopOutcome::Interrupted,
+            other => other,
+        };
+        let (failure, stopped_at) = if outcome == LoopOutcome::Interrupted {
+            (
+                Some("its host was stopped while it ran".to_owned()),
+                Some(self.clock.now()),
+            )
         } else {
-            outcome
+            (failure, None)
         };
         let status = outcome.turn_status();
         let mut progress = progress;
@@ -847,6 +894,7 @@ impl TurnRunner<'_> {
                         outcome,
                         failure.as_deref(),
                         provider_attempts,
+                        stopped_at,
                     )),
                 )
                 .principal(handle.principal_id)
@@ -8563,10 +8611,14 @@ fn turn_completed(
     outcome: LoopOutcome,
     failure: Option<&str>,
     attempts: Vec<oath_core::session::TurnAttempt>,
+    host_last_alive_at: Option<oath_core::time::Timestamp>,
 ) -> oath_core::event::TurnCompleted {
     let mut completed = oath_core::event::TurnCompleted::plain(turn_id, outcome);
+    // A turn its host's stop interrupted names the stop's own time as its
+    // host's last sign of life.
     completed.ending = failure.map(|detail| oath_core::session::TurnEnding {
         attempts,
+        host_last_alive_at,
         ..oath_core::session::TurnEnding::new(detail)
     });
     if completed.validate().is_err() {
@@ -8873,6 +8925,7 @@ mod tests {
             LoopOutcome::Failed,
             Some(&detail),
             attempts,
+            None,
         );
         assert!(completed.validate().is_ok());
         assert_eq!(completed.ending.map(|e| e.attempts.len()), Some(6));
@@ -8898,6 +8951,7 @@ mod tests {
             LoopOutcome::Failed,
             Some("why"),
             vec![attempt("127.0.0.1")],
+            None,
         );
         assert_eq!(held.ending.map(|e| e.detail), Some("why".to_owned()));
         let broken = turn_completed(
@@ -8905,16 +8959,54 @@ mod tests {
             LoopOutcome::Failed,
             Some("why"),
             vec![attempt("h/ost")],
+            None,
         );
         assert_eq!(broken.ending, None);
         assert!(broken.validate().is_ok());
-        let completed = turn_completed(turn, LoopOutcome::TurnComplete, Some("why"), Vec::new());
+        let completed = turn_completed(
+            turn,
+            LoopOutcome::TurnComplete,
+            Some("why"),
+            Vec::new(),
+            None,
+        );
         assert_eq!(
             completed.ending, None,
             "a turn that completed has nothing to explain"
         );
-        let quiet = turn_completed(turn, LoopOutcome::Cancelled, None, Vec::new());
+        let quiet = turn_completed(turn, LoopOutcome::Cancelled, None, Vec::new(), None);
         assert_eq!(quiet.ending, None);
+    }
+
+    // A turn its host's stop interrupted says so, and names the stop's own time
+    // as its host's last sign of life.
+    #[test]
+    fn a_turn_its_hosts_stop_interrupted_names_the_stops_time() {
+        let at = oath_core::time::Timestamp::from_unix_nanos(1_800_000_000_000_000_000).unwrap();
+        let interrupted = turn_completed(
+            TurnId::generate(),
+            LoopOutcome::Interrupted,
+            Some("its host was stopped while it ran"),
+            Vec::new(),
+            Some(at),
+        );
+        assert!(interrupted.validate().is_ok());
+        assert_eq!(
+            interrupted.ending.and_then(|e| e.host_last_alive_at),
+            Some(at)
+        );
+    }
+
+    // A host's stop is raised as a cancel is, and says so.
+    #[test]
+    fn a_hosts_stop_cancels_and_is_told_from_a_persons_cancel() {
+        let stop = Cancellation::new();
+        let clone = stop.clone();
+        stop.interrupt();
+        assert!(clone.is_cancelled() && clone.is_interrupted());
+        let cancel = Cancellation::new();
+        cancel.cancel();
+        assert!(cancel.is_cancelled() && !cancel.is_interrupted());
     }
 
     /// A result of `artifact.view` whose image waits, classed `class`.

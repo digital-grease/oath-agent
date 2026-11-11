@@ -33,9 +33,31 @@ use std::time::{Duration, Instant};
 /// full the machine's temporary filesystem is. The floor itself is tested
 /// in-process, in `oath-runtime`'s `disk_floor`, with stand-ins for the free
 /// space.
+///
+/// Its commands run in process, as `--in-process` makes them, unless they
+/// name a daemon with `--socket` or `--daemon`
+/// (`oath_runtime::IN_PROCESS_FOR_TESTS_VARIABLE`, read by a build with the
+/// `test-in-process` feature alone): a test that is not about which host a
+/// command uses starts no daemon. A test of that removes the variable
+/// ([`oath_routed`]).
 pub(crate) fn oath_command() -> std::process::Command {
     let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_oath"));
     command.env(oath_runtime::disk::AMPLE_FOR_TESTS_VARIABLE, "1");
+    command.env(oath_runtime::IN_PROCESS_FOR_TESTS_VARIABLE, "1");
+    // A session is recorded with no deployment declared; a test of the refusal
+    // removes it.
+    command.env(
+        oath_runtime::first_run::UNCONFIGURED_FOR_TESTS_VARIABLE,
+        "1",
+    );
+    command
+}
+
+/// [`oath_command`], its commands routed as a person's are: through a
+/// serving daemon, one started where a command needs one and finds none.
+pub(crate) fn oath_routed() -> std::process::Command {
+    let mut command = oath_command();
+    command.env_remove(oath_runtime::IN_PROCESS_FOR_TESTS_VARIABLE);
     command
 }
 

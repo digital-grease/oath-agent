@@ -36,7 +36,7 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use oath_core::event::{DomainEvent, EventEnvelope, GlobalSeq};
 use oath_core::ids::{ExtensionId, PrincipalId, SessionId};
@@ -79,6 +79,7 @@ use oath_store::{
 
 use crate::config::DaemonConfig;
 use crate::error::{DaemonError, DaemonResult};
+use crate::host_lock::{HostLock, HostRole, hold_host_lock};
 use crate::registry::SessionRegistry;
 use crate::snapshot;
 
@@ -130,6 +131,41 @@ const MAX_CLIENT_NAME_BYTES: usize = 128;
 pub const SHUTDOWN_EVENT: oath_protocol::event_name::PublicEvent =
     oath_protocol::event_name::PublicEvent::DaemonStopping;
 
+/// How long a stopping daemon waits for its running turns to reach their
+/// next safe boundary and end `INTERRUPTED`.
+///
+/// **Provisional.** Within the minute `oath daemon stop` waits for the whole
+/// stop, leaving the rest of it for kernels' saves and processes' ends; a
+/// turn that has not reached a boundary by then is left as a host's death
+/// leaves one, and the next start's recovery ends it `INTERRUPTED` too.
+pub const STOP_GRACE: std::time::Duration = std::time::Duration::from_secs(45);
+
+/// The longest Unix socket path a host binds, in bytes: `sun_path` holds
+/// 108, its last the terminating zero.
+pub const SOCKET_PATH_MAX: usize = 107;
+
+/// Refuse an endpoint the host could not bind: a Unix socket's path longer
+/// than [`SOCKET_PATH_MAX`], said with its length and the way to a shorter
+/// one, before anything else of a start is done.
+///
+/// # Errors
+///
+/// [`DaemonError::Configuration`] for a path too long.
+pub fn check_endpoint(endpoint: &oath_protocol::transport::Endpoint) -> DaemonResult<()> {
+    if let oath_protocol::transport::Endpoint::UnixSocket(path) = endpoint {
+        let length = path.as_os_str().len();
+        if length > SOCKET_PATH_MAX {
+            return Err(DaemonError::Configuration(format!(
+                "the client socket's path {} is {length} bytes, longer than the \
+                 {SOCKET_PATH_MAX} a Unix socket's path can hold; set a shorter \
+                 XDG_RUNTIME_DIR, or name a shorter socket with --socket",
+                path.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// A running host.
 #[derive(Debug)]
 pub struct Daemon {
@@ -147,8 +183,16 @@ pub struct Daemon {
     authority: HostAuthority,
     registry: SessionRegistry,
     /// The data directory's host lock, held from opening until serving ends: no
-    /// embedded host runs, or recovers, beside it.
-    host_lock: std::sync::Mutex<Option<std::fs::File>>,
+    /// embedded host runs, or recovers, beside it. Its record says which
+    /// process holds it and beats each minute.
+    host_lock: std::sync::Mutex<Option<HostLock>>,
+    /// Whether a client's `daemon.stop` asked for the stop, answered before
+    /// the wind-down began ('s `daemon.stop_requested`).
+    stop_asked: AtomicBool,
+    /// Where its deployments are declared, when its model is what
+    /// `models.toml` declares: a session is created only while one is. `None`
+    /// for a model its flags named, or a daemon built by a library's caller.
+    declared_models: std::sync::Mutex<Option<oath_runtime::extensions::ExtensionDirectories>>,
     /// How long a session goes without work before it is consolidated, if
     /// ever. Set by the host after it is built.
     idle_consolidation: std::sync::Mutex<Option<std::time::Duration>>,
@@ -251,9 +295,12 @@ impl Daemon {
     /// Returns [`DaemonError::Store`] if the database or artifact store cannot
     /// be opened, and [`DaemonError::Runtime`] if the runtime cannot be built.
     pub fn open(config: &DaemonConfig) -> DaemonResult<Arc<Self>> {
-        // First: recovery below assumes no other host works here.
-        let host_lock = hold_host_lock(&config.data_dir)?;
+        // An endpoint it could not bind refuses the start before anything
+        // is done.
+        check_endpoint(&config.endpoint)?;
         let clock: Arc<dyn Clock> = Arc::new(SystemClock);
+        // First: recovery below assumes no other host works here.
+        let host_lock = hold_host_lock(&config.data_dir, HostRole::Daemon, Arc::clone(&clock))?;
         let db = Arc::new(Database::open(DatabaseConfig::new(paths::database_path(
             &config.data_dir,
         )))?);
@@ -325,6 +372,13 @@ impl Daemon {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(host_lock);
         daemon.consolidate_when_idle(config.idle_consolidation);
+        if config.runtime.model == oath_runtime::ModelSource::Configured {
+            *daemon
+                .declared_models
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                Some(config.runtime.extension_directories.clone());
+        }
         daemon.configured(Arc::clone(&config.configuration));
         daemon.sweep_grants_every(config.grant_sweep);
         if let Some(every) = config.mining {
@@ -550,6 +604,8 @@ impl Daemon {
             authority,
             registry: SessionRegistry::new(Arc::clone(&clock)),
             host_lock: std::sync::Mutex::new(None),
+            stop_asked: AtomicBool::new(false),
+            declared_models: std::sync::Mutex::new(None),
             idle_consolidation: std::sync::Mutex::new(None),
             grant_sweep: std::sync::Mutex::new(None),
             mining: std::sync::Mutex::new(None),
@@ -581,6 +637,71 @@ impl Daemon {
     #[must_use]
     pub fn caught_up(&self) -> u64 {
         self.caught_up.load(Ordering::Relaxed)
+    }
+
+    /// The record the host lock held when this daemon took it: the last
+    /// sign of life of the host before it, which its recovery keeps with the
+    /// turns it interrupts. `None` for a daemon built with no lock, or when the
+    /// lock held no record this build reads.
+    #[must_use]
+    pub fn previous_host(&self) -> Option<crate::host_lock::HostRecord> {
+        self.host_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .and_then(|lock| lock.previous().cloned())
+    }
+
+    /// Refuse a session when its model is what `models.toml` declares and
+    /// neither file declares a deployment now, but in a test build that lets
+    /// one be recorded ([`oath_runtime::first_run::refuses_unconfigured`]).
+    fn refuse_unconfigured(&self) -> DaemonResult<()> {
+        let directories = self
+            .declared_models
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let Some(directories) = directories else {
+            return Ok(());
+        };
+        if oath_runtime::first_run::refuses_unconfigured()
+            && oath_runtime::models::read_declarations(&directories)?
+                .deployments
+                .is_empty()
+        {
+            return Err(DaemonError::Runtime(oath_runtime::RuntimeError::Refused(
+                oath_runtime::first_run::no_model_configured(&directories),
+            )));
+        }
+        Ok(())
+    }
+
+    /// Stop as a client's `daemon.stop` asked, once its answer is written:
+    /// both handles are triggered, as a signal's stop triggers the caller's.
+    fn stop_as_asked(&self) {
+        self.stop_asked.store(true, Ordering::SeqCst);
+        self.shutdown.trigger();
+        if let Some(linked) = self
+            .linked
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+        {
+            linked.trigger();
+        }
+    }
+
+    /// The sessions whose worker holds a running continuation now.
+    fn running_sessions(&self) -> Vec<SessionId> {
+        let mut running: Vec<SessionId> = self
+            .registry
+            .live()
+            .into_iter()
+            .filter(|worker| worker.status() == crate::registry::WorkerStatus::Running)
+            .map(|worker| worker.session_id)
+            .collect();
+        running.sort();
+        running
     }
 
     /// Whether a stop has been asked for, on either handle.
@@ -711,10 +832,27 @@ impl Daemon {
         // point already. The fifth is deferred rather than forgotten: the
         // database writer closes when the process exits, since every commit is
         // already durable on its own (`synchronous=NORMAL`) and there is no
-        // buffered write for a close to flush. "Pause or terminate workers per
-        // policy" is a cancel here because there is no policy engine to ask.
+        // buffered write for a close to flush.
+        //
+        // "Pause or terminate workers per policy" is an interruption: a running
+        // root turn ends at its next safe boundary `INTERRUPTED`, the outcome a
+        // turn whose host stopped while it ran, never `CANCELLED`, since
+        // stopping the daemon is not the person cancelling their task; the next
+        // start continues it as a host's death leaves one. A turn about to wait
+        // waits. What a call in flight was doing is settled as a cancel settles
+        // it.
+        if self.stop_asked.load(Ordering::SeqCst) {
+            // Answered, and nothing yet interrupted.
+            oath_core::failpoint!("daemon.stop_requested");
+        }
         for worker in self.registry.live() {
-            worker.cancel();
+            worker.interrupt();
+        }
+        // Each turn is given its boundary, within the grace; one past it is
+        // left as a host's death leaves it.
+        let deadline = tokio::time::Instant::now() + STOP_GRACE;
+        while !self.running_sessions().is_empty() && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
         // Plugins are asked to stop and their runs recorded stopped, before
         // the runtime's processes end with it.
@@ -834,8 +972,16 @@ impl Daemon {
                     .dispatch(&connection, &id, protocol, &method, params)
                     .await;
                 connection.send_response(&response).await;
-                if let Some(action) = after {
-                    connection.after_response(action);
+                match after {
+                    // Answered once the wind-down has begun: the answer is
+                    // written before the stop starts, so the client is told
+                    // what it ends.
+                    Some(PostResponse::Stop) => {
+                        connection.written(STOP_ANSWER_WRITE).await;
+                        daemon.stop_as_asked();
+                    }
+                    Some(action) => connection.after_response(action),
+                    None => {}
                 }
                 drop(permit);
             });
@@ -964,6 +1110,20 @@ impl Daemon {
         request: Request,
     ) -> DaemonResult<(Response, Option<PostResponse>)> {
         match request {
+            // An act on the host by its user: only an identified connection,
+            // whose peer is the daemon's own user, stops it. Answered with what
+            // the stop ends; the stop begins once the answer is written.
+            Request::DaemonStop(_) => {
+                identified(connection.principal)?;
+                tracing::info!("a client asked the daemon to stop");
+                Ok((
+                    Response::DaemonStop(oath_protocol::command::DaemonStopResult {
+                        pid: std::process::id(),
+                        interrupting: self.running_sessions(),
+                    }),
+                    Some(PostResponse::Stop),
+                ))
+            }
             Request::ConnectionHello(hello) => {
                 // A client speaking another major is refused rather than served
                 // something it will misread. The check lives here because
@@ -1019,6 +1179,10 @@ impl Daemon {
                             .to_owned(),
                     ));
                 }
+                // Nothing is recorded that nothing can serve: refused, naming
+                // where the host looked and `oath setup`, as `oath session new`
+                // in process refuses.
+                self.refuse_unconfigured()?;
                 // A folder the session's agent will be granted is the
                 // person's to name: a connection with no peer identity opens
                 // a session on the host's own folder only.
@@ -2642,6 +2806,8 @@ impl Daemon {
                     Some(PostResponse::Detach { session_id }) => {
                         attached.remove(&session_id);
                     }
+                    // The connection's task stops the host itself.
+                    Some(PostResponse::Stop) => {}
                     None => break,
                 },
                 // A transient frame, to the session's attached clients only,
@@ -2779,6 +2945,8 @@ enum PostResponse {
     Detach {
         session_id: SessionId,
     },
+    /// The host stops, once this answer is written (`daemon.stop`).
+    Stop,
 }
 
 /// `path` with its directory's links resolved, as a session's folder is, so
@@ -2807,7 +2975,7 @@ fn attach_position(held: Option<GlobalSeq>, from: EventCursor, resumed: bool) ->
 #[derive(Debug)]
 struct Connection {
     id: u64,
-    outbound: tokio::sync::mpsc::Sender<serde_json::Value>,
+    outbound: tokio::sync::mpsc::Sender<Outbound>,
     attach: tokio::sync::mpsc::UnboundedSender<PostResponse>,
     /// How many of this connection's requests may be in flight at once.
     in_flight: Arc<tokio::sync::Semaphore>,
@@ -2843,10 +3011,34 @@ struct Connection {
     attached: std::sync::Mutex<std::collections::HashSet<SessionId>>,
 }
 
+/// What a connection's writer is given.
+#[derive(Debug)]
+enum Outbound {
+    /// A frame to write.
+    Frame(serde_json::Value),
+    /// A mark answered once every frame queued before it is written.
+    Written(tokio::sync::oneshot::Sender<()>),
+}
+
+/// How long a connection's answer to `daemon.stop` is given to be written
+/// before the stop goes on without it.
+///
+/// **Provisional**: a client that stopped reading must not hold the stop
+/// up, and one reading takes a frame in far less.
+const STOP_ANSWER_WRITE: std::time::Duration = std::time::Duration::from_secs(2);
+
 impl Connection {
     async fn send_response(&self, response: &ResponseEnvelope) {
         if let Ok(value) = serde_json::to_value(response) {
-            let _ = self.outbound.send(value).await;
+            let _ = self.outbound.send(Outbound::Frame(value)).await;
+        }
+    }
+
+    /// Wait, at most `within`, until every frame queued so far is written.
+    async fn written(&self, within: std::time::Duration) {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        if self.outbound.send(Outbound::Written(tx)).await.is_ok() {
+            let _ = tokio::time::timeout(within, rx).await;
         }
     }
 
@@ -2857,7 +3049,7 @@ impl Connection {
     /// exactly what permits dropping for a slow client.
     fn try_send_frame(&self, frame: &EventFrame) {
         if let Ok(value) = serde_json::to_value(frame) {
-            let _ = self.outbound.try_send(value);
+            let _ = self.outbound.try_send(Outbound::Frame(value));
         }
     }
 
@@ -2865,7 +3057,7 @@ impl Connection {
         if let Ok(value) = serde_json::to_value(frame) {
             // Awaited rather than dropped: this backs up the fan-out task, not
             // the runtime, and the bus is where the slow-client relief happens.
-            let _ = self.outbound.send(value).await;
+            let _ = self.outbound.send(Outbound::Frame(value)).await;
         }
     }
 
@@ -2942,9 +3134,16 @@ impl Connection {
 
 async fn write_loop(
     mut writer: FrameWriter<Box<dyn tokio::io::AsyncWrite + Send + Unpin>>,
-    mut outbound: tokio::sync::mpsc::Receiver<serde_json::Value>,
+    mut outbound: tokio::sync::mpsc::Receiver<Outbound>,
 ) {
-    while let Some(frame) = outbound.recv().await {
+    while let Some(next) = outbound.recv().await {
+        let frame = match next {
+            Outbound::Frame(frame) => frame,
+            Outbound::Written(written) => {
+                let _ = written.send(());
+                continue;
+            }
+        };
         match writer.write(&frame).await {
             Ok(()) => {}
             // One frame that will not fit is not a reason to stop writing every
@@ -3518,67 +3717,6 @@ fn consolidated(done: Option<oath_runtime::memory::Consolidation>) -> MemoryCons
             duplicates_merged: 0,
             memories_expired: 0,
         },
-    }
-}
-
-/// The principal the host identified.
-/// The data directory's host lock: one host works in a data directory at a
-/// time, because each runs recovery when it starts, and recovery ends as lost
-/// what no live host is running. A daemon takes it for as long as it serves,
-/// and an embedded command for its whole run; a second is refused rather than
-/// allowed to recover over the first.
-///
-/// The data directory is judged first, before anything is made in it: made
-/// `0700` where it is not there, and refused where it is a link or another
-/// user's. One open to others is tightened by the store that opens in it next,
-/// which says so ([`oath_store::Database::notices`]).
-///
-/// # Errors
-///
-/// Returns [`DaemonError::Configuration`] when another host holds it, the
-/// data directory is refused, or the lock file cannot be opened.
-pub fn hold_host_lock(data_dir: &std::path::Path) -> DaemonResult<std::fs::File> {
-    oath_store::paths::make_root(data_dir).map_err(|error| {
-        DaemonError::Configuration(format!("the data directory cannot be used: {error}"))
-    })?;
-    lock_host(data_dir)
-}
-
-/// [`hold_host_lock`] for a reader that changes nothing, `oath doctor`: the
-/// data directory, which must be there, is refused where it is a link or
-/// another user's, and left as it is found otherwise, so doctor can say a root
-/// open to others rather than tighten it first.
-///
-/// # Errors
-///
-/// As [`hold_host_lock`].
-pub fn hold_host_lock_as_found(data_dir: &std::path::Path) -> DaemonResult<std::fs::File> {
-    oath_store::paths::check_root(data_dir).map_err(|error| {
-        DaemonError::Configuration(format!("the data directory cannot be used: {error}"))
-    })?;
-    lock_host(data_dir)
-}
-
-fn lock_host(data_dir: &std::path::Path) -> DaemonResult<std::fs::File> {
-    let path = data_dir.join("host.lock");
-    let file = std::fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(&path)
-        .map_err(|error| {
-            DaemonError::Configuration(format!("{} cannot be opened: {error}", path.display()))
-        })?;
-    match file.try_lock() {
-        Ok(()) => Ok(file),
-        Err(std::fs::TryLockError::WouldBlock) => Err(DaemonError::Configuration(format!(
-            "another oath host is working in {}; wait for it to finish, or use its daemon",
-            data_dir.display()
-        ))),
-        Err(std::fs::TryLockError::Error(error)) => Err(DaemonError::Configuration(format!(
-            "{} cannot be locked: {error}",
-            path.display()
-        ))),
     }
 }
 

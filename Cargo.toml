@@ -92,6 +92,10 @@ tempfile = "3"
 thiserror = "2"
 # Policy files. Parsing only: nothing here writes TOML.
 toml = { version = "0.9", default-features = false, features = ["std", "parse", "serde"] }
+# A person's own `models.toml` and `credentials.toml`, edited by `oath setup`
+# and `oath model add` with their comments and order kept: the toml crate's own
+# editing half, already in the build beneath it.
+toml_edit = { version = "0.25", default-features = false, features = ["parse", "display"] }
 time = { version = "0.3", features = ["formatting", "parsing", "macros"] }
 tokio = { version = "1", features = [
     "rt",

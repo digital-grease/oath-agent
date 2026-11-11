@@ -145,6 +145,15 @@
 //! side in a request of more than 20 ([`anthropic::MANY_IMAGES`]), there being no
 //! codec here to scale one.
 
+//! # Drafts for a first run
+//!
+//! [`known_models`] is the catalog of well-known models, a dated data file embedded
+//! in the binary, and [`discovery`] asks an endpoint's own listing what it serves,
+//! a compatible server's window read only as its listing's shape says which server
+//! it is; the two join in a [`discovery::Draft`], a `models.toml` entry for a
+//! person to accept, a limit neither gives left out so the host refuses it until it
+//! is filled. Routing reads neither.
+
 #![forbid(unsafe_code)]
 
 pub mod anthropic;
@@ -155,11 +164,13 @@ pub mod compatible;
 pub mod configuration;
 pub mod contract;
 pub mod credential;
+pub mod discovery;
 pub mod embedding;
 pub mod error;
 pub mod fallback;
 pub mod health;
 pub mod http;
+pub mod known_models;
 pub mod oauth;
 pub mod openai;
 pub mod probe;

@@ -905,6 +905,23 @@
         "method",
         "result"
       ]
+    },
+    {
+      "description": "See [`DaemonStopResult`].",
+      "type": "object",
+      "properties": {
+        "method": {
+          "type": "string",
+          "const": "daemon.stop"
+        },
+        "result": {
+          "$ref": "#/$defs/DaemonStopResult"
+        }
+      },
+      "required": [
+        "method",
+        "result"
+      ]
     }
   ],
   "$defs": {
@@ -8216,6 +8233,28 @@
         "tool",
         "digest",
         "recorded"
+      ]
+    },
+    "DaemonStopResult": {
+      "description": "Result of [`Method::DaemonStop`], answered once the wind-down has begun:\nwhat the stop is ending. The host then stops accepting work, interrupts each\nrunning root turn at its next safe boundary, saves and ends its kernels and\nends every sandbox; a client waits for the socket to close to know it has.",
+      "type": "object",
+      "properties": {
+        "pid": {
+          "description": "The daemon's process.",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "interrupting": {
+          "description": "The sessions whose running turn the stop interrupts, each continued at a\nlater start as an interrupted task is; empty when none ran.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/SessionId"
+          }
+        }
+      },
+      "required": [
+        "pid"
       ]
     }
   }
