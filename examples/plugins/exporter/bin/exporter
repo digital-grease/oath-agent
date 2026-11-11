@@ -1,0 +1,4 @@
+#!/bin/sh
+# The plugin's program: a stand-in that answers nothing. A real exporter
+# reads JSON-RPC requests on standard input and answers on standard output.
+exit 0

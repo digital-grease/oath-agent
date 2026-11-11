@@ -1,0 +1,99 @@
+# The sandbox
+
+Every command an agent runs, every Python kernel, every skill that runs
+code and every MCP server run on this machine runs in a sandbox of its own,
+built with bubblewrap. A host that cannot build one runs nothing: it never
+runs a command unconfined.
+
+## What a sandbox sees
+
+- **The folder the session works in**, writable where the grants allow it,
+  read-only where they do not. Inside it, `.git` and `.oath` are never
+  writable, nor is any path a policy file protects.
+- **The system's directories**, `/usr`, `/bin`, `/lib` and the like,
+  read-only.
+- **Not your home.** Nothing else of the machine: no `~/.ssh`, no other
+  project, no oath data.
+- **Secret paths masked**: `.env` files, private keys and other credential
+  files in the folder are there but empty, whatever the grants. A policy
+  file's `secret_paths` adds to the list.
+- **No network** unless a grant allows a destination; then only that
+  destination, through an egress proxy that checks each connection, and a
+  credential the agent never sees, swapped in at the proxy.
+- **Its own limits**: memory, processes and CPU, in a cgroup of the host's.
+
+## Your toolchain
+
+A sandbox shows no home, so a toolchain installed there (`~/.rustup`,
+`~/.cargo`, `~/.local/share/uv`, `~/go`) is not there unless you list it in
+your `config.toml`:
+
+```toml
+[sandbox]
+toolchains = ["~/.rustup", "~/.cargo"]
+path = ["~/.cargo/bin"]
+cache = true
+```
+
+- `toolchains` are shown read-only, never writable, each judged at the
+  host's start and at each launch. One that is your home, holds it, is
+  one of oath's own directories, or links out of itself is left out, and
+  the daemon's log says why. A project can never declare one.
+- Secret paths are masked inside a toolchain folder too:
+  `~/.cargo/credentials.toml` is empty in the sandbox. A cargo
+  configuration (`~/.cargo/config.toml`) is judged by its content: a
+  registry's token, secret key or credential provider is taken out and
+  the rest kept. Its `[env]` section is not judged: if it holds a secret,
+  add the file to a policy file's `secret_paths`, and it is masked whole.
+- `path` puts entries inside those folders on the sandbox's `PATH`.
+- `cache = true` gives every sandbox one writable build cache,
+  `~/.cache/oath/build-cache`, outside every folder, with `CARGO_HOME`,
+  `UV_CACHE_DIR`, `PIP_CACHE_DIR`, `npm_config_cache`, `GOMODCACHE` and
+  `GOCACHE` pointed into it, so a second build needs no download.
+  `cache_environment` names others. Every session's sandboxes share it.
+  `oath sandbox cache clear` empties it, and `oath doctor` says how large
+  it is.
+
+A change applies at `oath daemon restart`. `oath doctor --run cargo`
+runs `cargo --version` in a sandbox with your toolchain laid over it and
+says whether it ran.
+
+## Python kernels
+
+A session's Python kernel runs in a sandbox like any command. In your
+`config.toml`:
+
+```toml
+[python]
+idle_minutes = 30
+max_kernels = 4
+```
+
+A kernel unused for `idle_minutes` is saved and ended, and the next
+execution starts a new one with its variables restored; one running an
+execution or waiting on you is never ended. No more than `max_kernels` run
+at once: past that, the least recently used is saved and ended to make
+room. The result of the next execution says which happened, beginning
+"the kernel was ended after 30 minutes idle" or "the kernel was ended to
+make room for another session's, this host running at most 4 at once",
+and how many variables were restored. A change applies at `oath daemon
+restart`; `oath status` shows the live kernels and both bounds.
+
+## Asking you first
+
+What a turn is granted is printed before it runs. A call it is not
+granted asks you: `deny`, `once`, `task` (for the rest of the task),
+`session` (for the rest of the session), or `policy` (from now on, a rule
+of yours). An answer covers the resource it was asked for and no other.
+
+- `oath policy rules` lists every rule in effect, yours, the system's and
+  a trusted project's, with the file or the answer it came from.
+- `oath policy withdraw <rule>` takes back a rule an answer made; the next
+  identical call asks again.
+- `oath grant list` lists the live grants held with your authority, and
+  `oath grant revoke <grant>` ends one.
+- `oath approval show <approval>` prints everything a waiting call would
+  send.
+
+Approval never turns the sandbox off: an allowed call runs in the same
+sandbox, with what it was allowed.

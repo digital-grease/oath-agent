@@ -10,6 +10,8 @@ on:
   push:
     branches: [main]
   pull_request:
+  # The release workflow runs this whole gate on its tag first.
+  workflow_call:
 
 env:
   CARGO_TERM_COLOR: always
@@ -170,10 +172,11 @@ jobs:
       # feature; the binary is pointed at a fake ChatGPT issuer only under
       # test-issuer, which fault-injection implies. The file tools' and the
       # walkers' swaps are made at their failpoints too, and an artifact's write
-      # is read in order at the store's.
+      # is read in order at the store's. `oath uninstall` is run after a whole
+      # first run, a ChatGPT sign-in among it.
       - name: Fault injection matrix and ChatGPT accounts
         run: |
-          cargo nextest run -p oath-cli --features fault-injection --test fault_matrix --test plan_accounts --profile ci
+          cargo nextest run -p oath-cli --features fault-injection --test fault_matrix --test plan_accounts --test uninstall --profile ci
           cargo nextest run -p oath-execution --features fault-injection --test handle_races --profile ci
           cargo nextest run -p oath-runtime --features fault-injection --test handle_races --profile ci
           cargo nextest run -p oath-store --features fault-injection --test artifact_durability --profile ci
@@ -187,6 +190,19 @@ jobs:
         run: cargo doc --workspace --no-deps
         env:
           RUSTDOCFLAGS: -D warnings
+
+  # The workflows themselves, the release's among them, which runs only on
+  # a tag: checked here by actionlint at a pinned version.
+  workflows:
+    name: workflows
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: actionlint
+        run: |
+          set -eu
+          bash <(curl -sSfL https://raw.githubusercontent.com/rhysd/actionlint/v1.7.7/scripts/download-actionlint.bash) 1.7.7
+          ./actionlint -color
 
   supply-chain:
     name: licences and advisories

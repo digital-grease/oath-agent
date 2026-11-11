@@ -10,7 +10,12 @@ use oath_core::text::{reveal, reveal_keeping_lines};
 use oath_protocol::dto::{ApprovalArguments, SessionSnapshot};
 use oath_protocol::envelope::EventFrame;
 
+mod answers;
 mod undo;
+pub use answers::{
+    answer_letter, answer_named, answer_word, answerable, approval_whole_lines, budget_lines,
+    reach_lines, reach_words, status_lines, usage_lines,
+};
 pub use undo::{
     PUBLISH_WAITED, left_out_line, listing_lines, outcome_lines, plan_lines, published_lines,
     span_closed_line, span_taken_lines, target_text,
@@ -18,13 +23,25 @@ pub use undo::{
 
 /// Where the shell's output goes.
 ///
-/// The seam a real interface replaces. It deliberately has no notion of a
-/// cursor, a region, or a colour: a `Renderer` that did would make the shell's
-/// logic un-testable without a terminal, and would bake in the library
-/// has not chosen.
+/// The seam between the session loop and what draws it: the line shell's
+/// [`LineRenderer`], and the full-screen client's renderer
+/// (`crate::client::ClientRenderer`), which hands every line, snapshot and
+/// frame to its screen. It deliberately has no notion of a cursor, a region, or
+/// a colour: a `Renderer` that did would make the shell's logic un-testable
+/// without a terminal.
 pub trait Renderer: Send {
     /// Show one line.
     fn line(&mut self, text: &str);
+
+    /// Show `lines` apart from the session's history, under `title`: what
+    /// `:status`, `:usage`, `:context` and `:show approval` asked for. The
+    /// full-screen client opens an overlay; the line shell prints the lines.
+    fn overlay(&mut self, title: &str, lines: &[String]) {
+        let _ = title;
+        for line in lines {
+            self.line(line);
+        }
+    }
 
     /// Show what a session looks like on attach.
     ///
@@ -68,6 +85,10 @@ pub trait Renderer: Send {
                     ))
                     .unwrap_or_default(),
             ));
+            // Each answer with what it reaches.
+            for line in reach_lines(&pending.capability, &pending.reach) {
+                self.line(&line);
+            }
             if let Some(arguments) = &pending.arguments {
                 for line in sends(arguments, &pending.approval_id.to_string()) {
                     self.line(&line);
@@ -217,6 +238,51 @@ pub trait Renderer: Send {
     }
 }
 
+/// The tool that changes a workspace's file, whose call names the file and
+/// the lines it changes (`crates/runtime`'s `patch`).
+pub const PATCH_TOOL: &str = "patch";
+
+/// The file a `patch` call's frame changes, as its arguments name it in
+/// the session's folder, and its first changed line: the least
+/// `first_line` or `before_line` its operations name, 1 for a file made
+/// whole; a renamed file at its new name. `None` for any other frame, a
+/// call whose arguments are kept as an artifact rather than carried, one
+/// that deletes its file, and one that cannot be read.
+#[must_use]
+pub fn changed_file(frame: &EventFrame) -> Option<(String, u32)> {
+    if frame.event.as_str() != "tool.call.requested"
+        || frame.data.get("tool_name").and_then(|v| v.as_str()) != Some(PATCH_TOOL)
+    {
+        return None;
+    }
+    let arguments = frame
+        .data
+        .get("arguments")
+        .and_then(|a| a.get("text"))
+        .and_then(|t| t.as_str())?;
+    let arguments: serde_json::Value = serde_json::from_str(arguments).ok()?;
+    let mut path = arguments.get("path")?.as_str()?.to_owned();
+    let operations = arguments.get("operations")?.as_array()?;
+    let mut line: Option<u64> = None;
+    for operation in operations {
+        match operation.get("op").and_then(|op| op.as_str()) {
+            Some("DELETE_FILE") => return None,
+            Some("RENAME") => path = operation.get("to")?.as_str()?.to_owned(),
+            _ => {}
+        }
+        for named in ["first_line", "before_line"] {
+            if let Some(at) = operation.get(named).and_then(serde_json::Value::as_u64) {
+                line = Some(line.map_or(at, |least| least.min(at)));
+            }
+        }
+    }
+    if path.is_empty() {
+        return None;
+    }
+    let line = u32::try_from(line.unwrap_or(1)).unwrap_or(u32::MAX).max(1);
+    Some((path, line))
+}
+
 /// How one frame reads.
 ///
 /// Kept a free function so it can be tested without a renderer, and written as a
@@ -268,11 +334,16 @@ pub fn describe(frame: &EventFrame) -> String {
                 format!("< {text}")
             }
         }),
+        // A file a patch changes is named with its first changed line, so
+        // the full-screen client opens it there.
         "tool.call.requested" => frame
             .data
             .get("tool_name")
             .and_then(|value| value.as_str())
-            .map(|tool| format!("  tool {tool}")),
+            .map(|tool| match changed_file(frame) {
+                Some((path, line)) => format!("  tool {tool} {}:{line}", reveal(&path)),
+                None => format!("  tool {tool}"),
+            }),
         "operation.completed" => Some(format!(
             "  ok{}",
             text_of(frame, "observation").map_or_else(String::new, |seen| format!(": {seen}"))
@@ -340,6 +411,20 @@ pub fn describe(frame: &EventFrame) -> String {
                     } else {
                         ""
                     },
+                );
+                // Each answer with what it reaches, before it is chosen,
+                // and how to give it here.
+                let reach: Vec<oath_protocol::dto::ApprovalReach> = frame
+                    .data
+                    .get("reach")
+                    .and_then(|value| serde_json::from_value(value.clone()).ok())
+                    .unwrap_or_default();
+                for line in reach_lines(capability, &reach) {
+                    shown.push('\n');
+                    shown.push_str(&line);
+                }
+                shown.push_str(
+                    "\n    `:a <letter>` answers it here; a policy answer is sent with `:a p yes`",
                 );
                 if let Some(arguments) = frame.data.get("arguments").and_then(|value| {
                     serde_json::from_value::<ApprovalArguments>(value.clone()).ok()
@@ -1836,8 +1921,10 @@ mod tests {
             .position(|l| l.starts_with("approval"))
             .unwrap();
         assert!(lines.0[at].contains("\\u{1B}[2J"), "{}", lines.0[at]);
-        assert_eq!(lines.0[at + 1], "  sends:");
-        assert_eq!(lines.0[at + 2], "  │ {");
+        // Its answers before what it sends: no reach given, `deny` alone.
+        assert_eq!(lines.0[at + 1], "    d  deny");
+        assert_eq!(lines.0[at + 3], "  sends:");
+        assert_eq!(lines.0[at + 4], "  │ {");
     }
 
     // A model's answer and a tool's observation are printed with every

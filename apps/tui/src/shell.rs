@@ -49,7 +49,9 @@
 //!
 //! A task a daemon did not continue by itself after its host's stop or
 //! death is shown with the snapshot and as its hold arrives, saying why, and
-//! `:resume` continues it, as `oath session resume` does.
+//! `:resume` continues it, as `oath session resume` does. `:cancel` cancels the
+//! running turn, as `oath session cancel` does, before the shell reads its next
+//! line; the full-screen client's Ctrl-C sends it.
 
 use std::sync::Arc;
 
@@ -58,8 +60,8 @@ use std::collections::HashSet;
 use oath_core::ids::{ChangeSetId, ExtensionId, SessionId};
 use oath_protocol::client::{Client, ClientError, EventStream};
 use oath_protocol::command::{
-    Request, Response, SessionAttachParams, SessionDetachParams, SessionPromptParams,
-    SessionResumeParams, SessionUndoParams, SessionUndoResult,
+    Request, Response, SessionAttachParams, SessionCancelParams, SessionDetachParams,
+    SessionPromptParams, SessionResumeParams, SessionUndoParams, SessionUndoResult,
 };
 use oath_protocol::cursor::EventCursor;
 use oath_protocol::dto::{LeftOutDirectory, RestorePointListing, UndoTarget};
@@ -109,6 +111,10 @@ pub struct ShellOutcome {
     /// last exchange rather than the whole history. Kept as [`Self::cursor`]
     /// is, beside the client.
     pub recap_from: Option<EventCursor>,
+    /// Whether the person left the session for a new one in its folder,
+    /// by `:new`, which their next prompt starts: the session goes on, and the
+    /// opening asks for that prompt.
+    pub new_session: bool,
 }
 
 /// How many lines a recap of the last exchange shows.
@@ -117,6 +123,53 @@ pub struct ShellOutcome {
 /// on one screen, leaving the rest of it for the person to scroll to with
 /// `--from-start`.
 pub const RECAP_LINES: usize = 20;
+
+/// Where the shell's input comes from: what the person gave, a line or a
+/// prompt at a time.
+///
+/// A stream of lines is one, as the line shell reads standard input; the
+/// full-screen client's input box is another, handing over each prompt
+/// whole, however many lines it holds.
+pub trait LineSource: Send {
+    /// The next line or prompt the person gave, without its line ending;
+    /// `None` once their input ended.
+    ///
+    /// Cancel safe: the shell waits on it beside the session's frames, and
+    /// a call dropped before it completes loses nothing the person gave.
+    fn next_line(&mut self) -> impl Future<Output = std::io::Result<Option<String>>> + Send;
+}
+
+impl<R: tokio::io::AsyncBufRead + Unpin + Send> LineSource for tokio::io::Lines<R> {
+    fn next_line(&mut self) -> impl Future<Output = std::io::Result<Option<String>>> + Send {
+        tokio::io::Lines::next_line(self)
+    }
+}
+
+impl<S: LineSource> LineSource for &mut S {
+    fn next_line(&mut self) -> impl Future<Output = std::io::Result<Option<String>>> + Send {
+        (**self).next_line()
+    }
+}
+
+/// A buffered reader read a line at a time where nothing waits beside it:
+/// what is not yet read stays in the reader, for the shell after it.
+struct ReadLines<'a, I>(&'a mut tokio::io::BufReader<I>);
+
+impl<I: tokio::io::AsyncRead + Unpin + Send> LineSource for ReadLines<'_, I> {
+    async fn next_line(&mut self) -> std::io::Result<Option<String>> {
+        let mut line = String::new();
+        if self.0.read_line(&mut line).await? == 0 {
+            return Ok(None);
+        }
+        if line.ends_with('\n') {
+            line.pop();
+            if line.ends_with('\r') {
+                line.pop();
+            }
+        }
+        Ok(Some(line))
+    }
+}
 
 /// The presentation client.
 #[derive(Debug)]
@@ -170,13 +223,60 @@ impl Shell {
     /// throw away a person's session.
     pub async fn run<I, R>(
         &self,
-        mut events: EventStream,
+        events: EventStream,
         input: I,
         renderer: &mut R,
         resume_from: Option<EventCursor>,
     ) -> Result<ShellOutcome, ShellError>
     where
         I: tokio::io::AsyncRead + Unpin + Send,
+        R: Renderer,
+    {
+        self.run_from(
+            events,
+            tokio::io::BufReader::new(input).lines(),
+            renderer,
+            resume_from,
+        )
+        .await
+    }
+
+    /// [`Self::run`], its input any [`LineSource`]: the full-screen
+    /// client's input box, which hands over each prompt whole, as well as a
+    /// stream of lines.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::run`].
+    pub async fn run_from<S, R>(
+        &self,
+        mut events: EventStream,
+        lines: S,
+        renderer: &mut R,
+        resume_from: Option<EventCursor>,
+    ) -> Result<ShellOutcome, ShellError>
+    where
+        S: LineSource,
+        R: Renderer,
+    {
+        self.run_on(&mut events, lines, renderer, resume_from).await
+    }
+
+    /// [`Self::run_from`] on a connection's frames it borrows, so that
+    /// after `:new` the same connection serves the session that follows.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::run`].
+    pub async fn run_on<S, R>(
+        &self,
+        events: &mut EventStream,
+        mut lines: S,
+        renderer: &mut R,
+        resume_from: Option<EventCursor>,
+    ) -> Result<ShellOutcome, ShellError>
+    where
+        S: LineSource,
         R: Renderer,
     {
         let attached = self
@@ -196,6 +296,7 @@ impl Shell {
             prompts_sent: 0,
             incomplete: false,
             recap_from: None,
+            new_session: false,
         };
         // A recap's frames, held until the replay is caught up, and the root
         // agent whose answers it shows.
@@ -210,7 +311,15 @@ impl Shell {
         let mut folder: Option<String> = None;
         let mut shown_digests: std::collections::HashMap<String, String> =
             std::collections::HashMap::new();
+        // The questions the session waits on its person for, which `:a` and
+        // `:answer` name; whether each frame is shown raw as well (`:verbose`);
+        // and how many `session.caught_up` frames are of an attach made only to
+        // read the session, not shown.
+        let mut questions = crate::questions::Questions::default();
+        let mut verbose = false;
+        let mut quiet_caught_up = 0u32;
         if let Response::SessionAttach(result) = attached {
+            questions.from_snapshot(&result.snapshot);
             folder.clone_from(&result.snapshot.session.workspace);
             root_agent = result
                 .snapshot
@@ -242,7 +351,6 @@ impl Shell {
             }
         }
 
-        let mut lines = tokio::io::BufReader::new(input).lines();
         let (sent_tx, mut sent_rx) = tokio::sync::mpsc::channel::<Result<(), String>>(8);
         let (said_tx, mut said_rx) = tokio::sync::mpsc::channel::<Vec<String>>(8);
         // What `:show` printed: the lines, and the file and digest a person
@@ -251,6 +359,9 @@ impl Shell {
             tokio::sync::mpsc::channel::<(Vec<String>, Option<(String, String)>)>(8);
         // What an undo command came.
         let (undo_tx, mut undo_rx) = tokio::sync::mpsc::channel::<UndoSaid>(8);
+        // What a command shows apart from the session's history, under its
+        // title.
+        let (overlay_tx, mut overlay_rx) = tokio::sync::mpsc::channel::<(String, Vec<String>)>(8);
         // The plan the shell last printed, which `:restore` makes, and only
         // it: none until one is printed, none again once one is asked for
         // anew, made or the shell attaches elsewhere.
@@ -286,6 +397,18 @@ impl Shell {
                         let mine = frame.session_id.is_none_or(|id| id == session_id);
                         if mine && let Some(integration) = sign_in_waited_on(&frame) {
                             waiting_sign_in = Some(integration);
+                        }
+                        if mine {
+                            questions.frame(&frame);
+                        }
+                        // The end of the replay of an attach made only to
+                        // read the session: nothing was replayed.
+                        if mine
+                            && quiet_caught_up > 0
+                            && frame.event.as_str() == "session.caught_up"
+                        {
+                            quiet_caught_up -= 1;
+                            continue;
                         }
                         // The position advances only for *this* session's
                         // frames. A cursor is a position in the history of the
@@ -334,6 +457,11 @@ impl Shell {
                                 held.push(frame);
                                 continue;
                             }
+                        }
+                        // Each frame raw as well, while the person asked
+                        // for it, revealed.
+                        if mine && verbose {
+                            renderer.line(&raw_line(&frame));
                         }
                         // A span's restore point, shown as the shell says it
                         // rather than as its line.
@@ -424,6 +552,7 @@ impl Shell {
                                     // A position in the history left.
                                     outcome.recap_from = None;
                                     folder.clone_from(&result.snapshot.session.workspace);
+                                    questions.from_snapshot(&result.snapshot);
                                     waiting_sign_in = result
                                         .snapshot
                                         .pending_sign_ins
@@ -455,6 +584,10 @@ impl Shell {
                     }
                 },
 
+                Some((title, lines)) = overlay_rx.recv() => {
+                    renderer.overlay(&title, &lines);
+                },
+
                 Some((said, shown)) = shown_rx.recv() => {
                     for line in said {
                         renderer.line(&line);
@@ -482,6 +615,157 @@ impl Shell {
                         }
                         if matches!(line.as_str(), ":quit" | ":q") {
                             break;
+                        }
+                        // A command is never sent as a prompt, a mistyped
+                        // one neither; one this shell does not offer says
+                        // why, from the one table.
+                        let command = oath_protocol::client_commands::named(&line);
+                        if command.is_none() && oath_protocol::client_commands::unknown(&line) {
+                            renderer.line(&unknown_command(&line));
+                            continue;
+                        }
+                        if let Some(command) = command
+                            && let oath_protocol::Offered::No(why) = command.line_shell
+                        {
+                            renderer.line(&format!("({} is not offered here: {why})", command.name));
+                            continue;
+                        }
+                        let rest = command.map_or("", |command| after_name(command, &line));
+                        match command.map(|command| command.name) {
+                            Some(":quit") => break,
+                            Some(":help") => {
+                                renderer.overlay("commands", &help_lines());
+                                continue;
+                            }
+                            Some(":verbose") => {
+                                verbose = !verbose;
+                                renderer.line(if verbose {
+                                    "(each frame is shown raw as well; `:verbose` again stops)"
+                                } else {
+                                    "(frames are shown in words alone)"
+                                });
+                                continue;
+                            }
+                            Some(":new") => {
+                                // The session goes on; the opening asks for
+                                // the prompt that starts the new one.
+                                outcome.new_session = true;
+                                break;
+                            }
+                            Some(":a") => {
+                                match approval_answer(&mut questions, rest) {
+                                    Err(why) => renderer.line(&format!("(not answered: {why})")),
+                                    Ok(Answering::Confirm(lines)) => {
+                                        for said in lines {
+                                            renderer.line(&said);
+                                        }
+                                    }
+                                    Ok(Answering::Send(approval, answer)) => {
+                                        let client = Arc::clone(&self.client);
+                                        let said = said_tx.clone();
+                                        tokio::spawn(async move {
+                                            let lines = resolve(&client, approval, answer).await;
+                                            let _ = said.send(lines).await;
+                                        });
+                                    }
+                                }
+                                continue;
+                            }
+                            Some(":answer") => {
+                                match question_answer(&mut questions, rest) {
+                                    Err(why) => renderer.line(&format!("(not answered: {why})")),
+                                    Ok((question, words)) => {
+                                        let client = Arc::clone(&self.client);
+                                        let said = said_tx.clone();
+                                        tokio::spawn(async move {
+                                            let lines = answer(&client, question, words).await;
+                                            let _ = said.send(lines).await;
+                                        });
+                                    }
+                                }
+                                continue;
+                            }
+                            Some(":show approval") => {
+                                match crate::questions::approval_named(
+                                    &questions,
+                                    Some(rest).filter(|rest| !rest.is_empty()),
+                                ) {
+                                    Err(why) => renderer.line(&format!("({why})")),
+                                    Ok(approval) => {
+                                        let client = Arc::clone(&self.client);
+                                        let shown = overlay_tx.clone();
+                                        tokio::spawn(async move {
+                                            let lines = inspect_approval(&client, approval).await;
+                                            let title = format!(
+                                                "approval …{}",
+                                                oath_core::ids::short_form(&approval)
+                                            );
+                                            let _ = shown.send((title, lines)).await;
+                                        });
+                                    }
+                                }
+                                continue;
+                            }
+                            Some(name @ (":status" | ":usage")) => {
+                                // A read of the session as it is now: an
+                                // attach that replays nothing and keeps
+                                // this connection's position.
+                                quiet_caught_up += 1;
+                                let client = Arc::clone(&self.client);
+                                let shown = overlay_tx.clone();
+                                let usage = name == ":usage";
+                                tokio::spawn(async move {
+                                    let lines = state_lines(&client, session_id, usage).await;
+                                    let title = if usage { "usage" } else { "status" };
+                                    let _ = shown.send((title.to_owned(), lines)).await;
+                                });
+                                continue;
+                            }
+                            Some(":context") => {
+                                let client = Arc::clone(&self.client);
+                                let shown = overlay_tx.clone();
+                                tokio::spawn(async move {
+                                    let lines = context_lines(&client, session_id).await;
+                                    let _ = shown.send(("context".to_owned(), lines)).await;
+                                });
+                                continue;
+                            }
+                            Some(name @ (":pause" | ":pin" | ":unpin")) => {
+                                let request = match name {
+                                    ":pause" => Ok(Request::SessionPause(
+                                        oath_protocol::command::SessionPauseParams { session_id },
+                                    )),
+                                    ":unpin" => Ok(Request::SessionUnpinRoute(
+                                        oath_protocol::command::SessionUnpinRouteParams {
+                                            session_id,
+                                        },
+                                    )),
+                                    _ if rest.is_empty() => Err(
+                                        "(name the model: `:pin <model>`, as `models.toml` names it)",
+                                    ),
+                                    _ => Ok(Request::SessionPinRoute(
+                                        oath_protocol::command::SessionPinRouteParams {
+                                            session_id,
+                                            target: oath_protocol::dto::RouteTarget::Model {
+                                                name: rest.to_owned(),
+                                            },
+                                        },
+                                    )),
+                                };
+                                match request {
+                                    Err(why) => renderer.line(why),
+                                    Ok(request) => {
+                                        let client = Arc::clone(&self.client);
+                                        let said = said_tx.clone();
+                                        tokio::spawn(async move {
+                                            let lines = session_act(&client, request).await;
+                                            let _ = said.send(lines).await;
+                                        });
+                                    }
+                                }
+                                continue;
+                            }
+                            _ => {}
                         }
                         // A sign-in started or declined, never a prompt.
                         if let Some(act) = SignInAct::parse(&line) {
@@ -617,6 +901,16 @@ impl Shell {
                             });
                             continue;
                         }
+                        // The person's cancel of the running turn, which
+                        // the full-screen client's Ctrl-C sends, never a
+                        // prompt. Asked before the next line is read, so a
+                        // `:quit` after it leaves only once the host has it.
+                        if line == ":cancel" {
+                            for said in cancel(&self.client, session_id).await {
+                                renderer.line(&said);
+                            }
+                            continue;
+                        }
                         // The prompts the host's integrations offer.
                         if line == ":prompts" {
                             let client = Arc::clone(&self.client);
@@ -624,6 +918,14 @@ impl Shell {
                             tokio::spawn(async move {
                                 let _ = said.send(offered_prompts(&client).await).await;
                             });
+                            continue;
+                        }
+                        // A command whose words none of the above read is
+                        // refused, never sent as a prompt.
+                        if let Some(command) = command
+                            && !command.name.starts_with('/')
+                        {
+                            renderer.line(&misread(command));
                             continue;
                         }
                         // An MCP prompt the person invokes, with their words
@@ -684,15 +986,38 @@ where
     I: tokio::io::AsyncRead + Unpin + Send,
     R: Renderer,
 {
+    first_prompt_from(client, folder, &mut ReadLines(input), renderer).await
+}
+
+/// [`first_prompt`], its input any [`LineSource`]: the full-screen
+/// client's input box as well as a stream of lines.
+///
+/// # Errors
+///
+/// [`ShellError::Input`] when the input cannot be read.
+pub async fn first_prompt_from<S, R>(
+    client: &Client,
+    folder: &str,
+    input: &mut S,
+    renderer: &mut R,
+) -> Result<Option<String>, ShellError>
+where
+    S: LineSource,
+    R: Renderer,
+{
     loop {
-        let mut line = String::new();
-        if input.read_line(&mut line).await? == 0 {
+        let Some(line) = input.next_line().await? else {
             return Ok(None);
-        }
+        };
         let line = line.trim();
         match line {
             "" => {}
             ":quit" | ":q" => return Ok(None),
+            ":help" => {
+                for said in help_lines() {
+                    renderer.line(&said);
+                }
+            }
             ":sessions" => {
                 for said in folder_sessions(client, Some(folder), None).await {
                     renderer.line(&said);
@@ -1288,6 +1613,331 @@ async fn resume(client: &Client, session_id: SessionId) -> Vec<String> {
     }
 }
 
+/// The person's cancel of the session's running turn (`session.cancel`),
+/// as `oath session cancel` asks it: what the turn came to arrives as its
+/// end.
+async fn cancel(client: &Client, session_id: SessionId) -> Vec<String> {
+    match client
+        .call(Request::SessionCancel(SessionCancelParams {
+            session_id,
+            reason: Some("the person cancelled it from the shell".to_owned()),
+        }))
+        .await
+    {
+        Ok(Response::SessionCancel) => vec!["(cancelling the turn)".to_owned()],
+        Ok(_) => vec!["(the host answered something else)".to_owned()],
+        Err(error) => vec![format!("(not cancelled: {})", said_by_host(&error))],
+    }
+}
+
+/// What follows a command's name on `line`: its arguments, trimmed.
+fn after_name<'a>(command: &oath_protocol::ClientCommand, line: &'a str) -> &'a str {
+    let line = line.trim();
+    std::iter::once(command.name)
+        .chain(command.aliases.iter().copied())
+        .filter(|name| !name.starts_with('/'))
+        .find_map(|name| line.strip_prefix(name))
+        .unwrap_or("")
+        .trim()
+}
+
+/// What the shell says of `:` and a letter that names no command: not sent, and
+/// where the commands are listed.
+fn unknown_command(line: &str) -> String {
+    let named = line.split_whitespace().next().unwrap_or(line);
+    format!(
+        "(no command {}: `:help` lists them; nothing was sent)",
+        oath_core::text::reveal(named)
+    )
+}
+
+/// What the shell says of a command whose words it could not read: how it
+/// is written, and nothing sent.
+fn misread(command: &oath_protocol::ClientCommand) -> String {
+    let typed = if command.arguments.is_empty() {
+        command.name.to_owned()
+    } else {
+        format!("{} {}", command.name, command.arguments)
+    };
+    format!(
+        "(write `{typed}`: {}; nothing was sent)",
+        command.help.replace('`', "")
+    )
+}
+
+/// `:help`'s lines in the line shell: every command it offers, from the
+/// one table.
+fn help_lines() -> Vec<String> {
+    let mut lines = vec!["Commands; a line that is none of them is a prompt:".to_owned()];
+    lines.extend(
+        oath_protocol::client_commands::help_lines(|command| command.line_shell)
+            .into_iter()
+            .map(|line| format!("  {line}")),
+    );
+    lines
+}
+
+/// A frame as `:verbose` shows it: its name and its body, on one line,
+/// every character no person can see written as its escape.
+fn raw_line(frame: &EventFrame) -> String {
+    oath_core::text::reveal(&format!(
+        "  [{}] {}",
+        frame.event.as_str(),
+        serde_json::to_string(&frame.data).unwrap_or_default()
+    ))
+    .into_owned()
+}
+
+/// What an `:a` came to: an answer to send, or the lines asking the person
+/// once more before a standing rule is made.
+enum Answering {
+    /// Send this answer to this approval.
+    Send(
+        oath_core::ids::ApprovalRequestId,
+        oath_protocol::dto::ApprovalAnswer,
+    ),
+    /// Show these lines, sending nothing.
+    Confirm(Vec<String>),
+}
+
+/// Read `:a [<approval>] <answer> [yes]`: which approval, the oldest
+/// waiting where none is named, and which answer. An answer whose reach
+/// the host did not give is refused, `deny` excepted, which makes nothing;
+/// a `policy` answer, a standing rule, is sent only with `yes`, the lines
+/// saying what it would make otherwise. An answer to send is marked sent.
+fn approval_answer(
+    questions: &mut crate::questions::Questions,
+    rest: &str,
+) -> Result<Answering, String> {
+    use crate::render::{answer_letter, answer_named, answer_word, answerable, reach_words};
+    use oath_protocol::dto::ApprovalAnswer;
+    let mut words: Vec<&str> = rest.split_whitespace().collect();
+    let confirmed = words.last() == Some(&"yes");
+    if confirmed {
+        words.pop();
+    }
+    let (written, answer) = match words.as_slice() {
+        [answer] => (None, *answer),
+        [approval, answer] => (Some(*approval), *answer),
+        _ => {
+            return Err(
+                "write `:a [<approval>] <d|o|t|s|p>`: deny, once, task, session or policy"
+                    .to_owned(),
+            );
+        }
+    };
+    let answer = answer_named(answer).ok_or_else(|| {
+        format!(
+            "{} is no answer: d, o, t, s or p",
+            oath_core::text::reveal(answer)
+        )
+    })?;
+    let approval = crate::questions::approval_named(questions, written)?;
+    let short = oath_core::ids::short_form(&approval);
+    let (capability, reach) = questions
+        .approval(approval)
+        .map(|a| (a.capability.clone(), a.reach.clone()))
+        .unwrap_or_default();
+    if !answerable(&reach, answer) {
+        return Err(format!(
+            "the host did not say what {} would allow for approval …{short}; `oath approval \
+             resolve {approval}` shows each answer's reach",
+            answer_word(answer)
+        ));
+    }
+    if answer == ApprovalAnswer::AllowedPolicy && !confirmed {
+        let mut lines = reach
+            .iter()
+            .filter(|reach| reach.answer == answer)
+            .map(|reach| format!("  policy makes {}", reach_words(&capability, reach)))
+            .collect::<Vec<_>>();
+        lines.push(format!(
+            "  (nothing sent yet: `:a {short} {} yes` makes this standing rule)",
+            answer_letter(answer)
+        ));
+        return Ok(Answering::Confirm(lines));
+    }
+    questions.sent_approval(approval, answer);
+    Ok(Answering::Send(approval, answer))
+}
+
+/// The person's answer to an approval, through `approval.resolve` on their
+/// own connection, and what it made; a standing rule names the command that
+/// withdraws it.
+async fn resolve(
+    client: &Client,
+    approval_id: oath_core::ids::ApprovalRequestId,
+    answer: oath_protocol::dto::ApprovalAnswer,
+) -> Vec<String> {
+    use oath_core::ids::short_form;
+    match client
+        .call(Request::ApprovalResolve(
+            oath_protocol::command::ApprovalResolveParams {
+                approval_id,
+                answer,
+            },
+        ))
+        .await
+    {
+        Ok(Response::ApprovalResolve(result)) => vec![match result.policy_rule_id {
+            Some(rule) => format!(
+                "(answered policy: a standing rule for you, …{}; `oath policy withdraw {}` \
+                 withdraws it)",
+                short_form(&rule),
+                short_form(&rule)
+            ),
+            None => format!(
+                "(answered {} for approval …{})",
+                crate::render::answer_word(answer),
+                short_form(&approval_id)
+            ),
+        }],
+        Ok(_) => vec!["(the host answered something else)".to_owned()],
+        Err(error) => vec![format!("(not answered: {})", said_by_host(&error))],
+    }
+}
+
+/// Read `:answer <question> <words>`: the waiting question named and the
+/// person's words, marked sent. An answer is words for one question,
+/// named, never the oldest by default.
+fn question_answer(
+    questions: &mut crate::questions::Questions,
+    rest: &str,
+) -> Result<(oath_core::ids::PersonQuestionId, String), String> {
+    let (written, words) = rest
+        .split_once(char::is_whitespace)
+        .map(|(written, words)| (written, words.trim()))
+        .unwrap_or((rest, ""));
+    if written.is_empty() || words.is_empty() {
+        return Err("write `:answer <question> <words>`".to_owned());
+    }
+    let question = crate::questions::asked_named(questions, written)?;
+    questions.sent_asked(question);
+    Ok((question, words.to_owned()))
+}
+
+/// The person's words for their agent's question, through
+/// `question.answer`.
+async fn answer(
+    client: &Client,
+    question_id: oath_core::ids::PersonQuestionId,
+    words: String,
+) -> Vec<String> {
+    match client
+        .call(Request::QuestionAnswer(
+            oath_protocol::command::QuestionAnswerParams {
+                question_id,
+                answer: words,
+            },
+        ))
+        .await
+    {
+        Ok(Response::QuestionAnswer(_)) => vec![format!(
+            "(answered question …{})",
+            oath_core::ids::short_form(&question_id)
+        )],
+        Ok(_) => vec!["(the host answered something else)".to_owned()],
+        Err(error) => vec![format!("(not answered: {})", said_by_host(&error))],
+    }
+}
+
+/// An approval whole, through `approval.inspect`, as `oath approval show`
+/// prints it, each answer's reach among it.
+async fn inspect_approval(
+    client: &Client,
+    approval_id: oath_core::ids::ApprovalRequestId,
+) -> Vec<String> {
+    match client
+        .call(Request::ApprovalInspect(
+            oath_protocol::command::ApprovalInspectParams { approval_id },
+        ))
+        .await
+    {
+        Ok(Response::ApprovalInspect(result)) => crate::render::approval_whole_lines(&result),
+        Ok(_) => vec!["(the host answered something else)".to_owned()],
+        Err(error) => vec![format!("(not shown: {})", said_by_host(&error))],
+    }
+}
+
+/// `:status`'s or, with `usage`, `:usage`'s lines, from the session as it
+/// is now: a snapshot an attach gives, with no cursor, so nothing is
+/// replayed and this connection's delivery keeps its position (the
+/// daemon's `attach_position`); and for `:status` the context's fill.
+async fn state_lines(client: &Client, session_id: SessionId, usage: bool) -> Vec<String> {
+    let snapshot = match client
+        .call(Request::SessionAttach(SessionAttachParams {
+            session_id,
+            cursor: None,
+        }))
+        .await
+    {
+        Ok(Response::SessionAttach(result)) => result.snapshot,
+        Ok(_) => return vec!["(the host answered something else)".to_owned()],
+        Err(error) => return vec![format!("(not read: {})", said_by_host(&error))],
+    };
+    if usage {
+        return crate::render::usage_lines(&snapshot.usage);
+    }
+    let mut lines = crate::render::status_lines(&snapshot);
+    if let Ok(Response::ContextInspect(result)) = client
+        .call(Request::ContextInspect(
+            oath_protocol::command::ContextInspectParams {
+                session_id,
+                turn_id: None,
+                manifest_id: None,
+            },
+        ))
+        .await
+        && result.budget.context_limit > 0
+    {
+        lines.push(format!(
+            "context   {} of {} tokens, {}%",
+            result.budget.spent,
+            result.budget.context_limit,
+            result.budget.spent.saturating_mul(100) / result.budget.context_limit
+        ));
+    }
+    lines
+}
+
+/// `:context`'s lines: the session's latest context budget, through
+/// `context.inspect`, as `oath context budget` prints it.
+async fn context_lines(client: &Client, session_id: SessionId) -> Vec<String> {
+    match client
+        .call(Request::ContextInspect(
+            oath_protocol::command::ContextInspectParams {
+                session_id,
+                turn_id: None,
+                manifest_id: None,
+            },
+        ))
+        .await
+    {
+        Ok(Response::ContextInspect(result)) => crate::render::budget_lines(&result),
+        Ok(_) => vec!["(the host answered something else)".to_owned()],
+        Err(error) => vec![format!("(no context yet: {})", said_by_host(&error))],
+    }
+}
+
+/// `:pause`, `:pin` and `:unpin`: the person's act on their session, and
+/// what came of it; the session's frames say the rest.
+async fn session_act(client: &Client, request: Request) -> Vec<String> {
+    let what = request.method().as_str();
+    match client.call(request).await {
+        Ok(Response::SessionPause(_)) => vec!["(pausing: `:resume` continues)".to_owned()],
+        Ok(Response::SessionPinRoute(result)) => vec![if result.changed {
+            "(pinned: the session's routing holds to it)".to_owned()
+        } else {
+            "(already pinned to it)".to_owned()
+        }],
+        Ok(Response::SessionUnpinRoute(_)) => {
+            vec!["(unpinned: routing chooses again)".to_owned()]
+        }
+        Ok(_) => vec!["(the host answered something else)".to_owned()],
+        Err(error) => vec![format!("({what} refused: {})", said_by_host(&error))],
+    }
+}
+
 /// The host's refusal as the shell prints it: revealed, since a refusal
 /// may quote a path or a name.
 fn said_by_host(error: &ClientError) -> String {
@@ -1835,5 +2485,159 @@ mod tests {
         assert!(SignInAct::parse(":signing in").is_none());
         assert!(SignInAct::parse("please :signin").is_none());
         assert!(SignInAct::parse("sign in to the tracker").is_none());
+    }
+
+    /// The session's questions: two approvals, the older one's reach given
+    /// and the newer one's not, their last digits shared, and the agent's
+    /// question.
+    fn questions() -> crate::questions::Questions {
+        use oath_protocol::dto::{ApprovalAnswer as A, ApprovalReach, ReachLifetime};
+        let mut questions = crate::questions::Questions::default();
+        let given: Vec<ApprovalReach> = [A::Denied, A::AllowedOnce, A::AllowedPolicy]
+            .into_iter()
+            .map(|answer| ApprovalReach {
+                answer,
+                lasts: ReachLifetime::of(answer),
+                resource: ReachLifetime::of(answer).map(|_| "workspace w".to_owned()),
+            })
+            .collect();
+        for (id, reach) in [
+            ("approval_018f2c1e-0000-7000-8000-0000a1b2c3d4", Some(given)),
+            ("approval_018f2c1e-0000-7000-8000-0001a1b2c3d4", None),
+        ] {
+            let mut data = serde_json::json!({
+                "approval_id": id, "capability": "process.exec",
+                "resource": "workspace w", "reason": "build it",
+            });
+            if let Some(reach) = reach {
+                data["reach"] = serde_json::to_value(reach).unwrap();
+            }
+            questions.frame(&frame(
+                oath_protocol::event_name::PublicEvent::ApprovalRequested,
+                data,
+            ));
+        }
+        questions.frame(&frame(
+            oath_protocol::event_name::PublicEvent::PersonQuestionAsked,
+            serde_json::json!({
+                "question_id": "question_018f2c1e-0000-7000-8000-0000e5f6a7b8",
+                "question": "which branch?",
+            }),
+        ));
+        questions
+    }
+
+    fn frame(event: oath_protocol::event_name::PublicEvent, data: serde_json::Value) -> EventFrame {
+        EventFrame {
+            protocol: 1,
+            cursor: None,
+            event,
+            session_id: None,
+            turn_id: None,
+            agent_id: None,
+            recorded_at: None,
+            data,
+        }
+    }
+
+    // `:a` answers the oldest approval, or the one its digits name, refusing
+    // digits two approvals share; an answer whose reach the host did not give
+    // is refused, deny excepted; a policy answer is sent only with `yes`, the
+    // lines saying what it would make; the same frame twice is one question.
+    #[test]
+    fn colon_a_answers_the_oldest_or_the_one_named_and_a_policy_only_with_yes() {
+        use oath_protocol::dto::ApprovalAnswer as A;
+        let older: oath_core::ids::ApprovalRequestId =
+            "approval_018f2c1e-0000-7000-8000-0000a1b2c3d4"
+                .parse()
+                .unwrap();
+        let newer: oath_core::ids::ApprovalRequestId =
+            "approval_018f2c1e-0000-7000-8000-0001a1b2c3d4"
+                .parse()
+                .unwrap();
+        let mut asked = questions();
+        assert!(!asked.frame(&frame(
+            oath_protocol::event_name::PublicEvent::ApprovalRequested,
+            serde_json::json!({ "approval_id": older.to_string() }),
+        )));
+        assert_eq!(
+            asked.approvals().count(),
+            2,
+            "the same question twice is one"
+        );
+        let sent = |result: Result<Answering, String>| match result {
+            Ok(Answering::Send(id, answer)) => Some((id, answer)),
+            _ => None,
+        };
+        assert_eq!(
+            sent(approval_answer(&mut asked, "o")),
+            Some((older, A::AllowedOnce))
+        );
+        assert!(
+            approval_answer(&mut asked, "a1b2c3d4 o").is_err(),
+            "two end so"
+        );
+        assert!(
+            approval_answer(&mut asked, "0001a1b2c3d4 o").is_err(),
+            "no reach given"
+        );
+        assert_eq!(
+            sent(approval_answer(&mut asked, "0001a1b2c3d4 d")),
+            Some((newer, A::Denied))
+        );
+        match approval_answer(&mut asked, "p") {
+            Ok(Answering::Confirm(lines)) => {
+                assert!(
+                    lines.iter().any(|l| l.contains("a standing rule for you")),
+                    "{lines:?}"
+                );
+                assert!(
+                    lines.iter().any(|l| l.contains("p yes` makes")),
+                    "{lines:?}"
+                );
+            }
+            _ => panic!("a policy answer without yes is asked again"),
+        }
+        assert_eq!(
+            sent(approval_answer(&mut asked, "p yes")),
+            Some((older, A::AllowedPolicy))
+        );
+        for refused in ["", "o t s", "x", "0000a1b2c3d4"] {
+            assert!(approval_answer(&mut asked, refused).is_err(), "{refused}");
+        }
+        assert!(
+            question_answer(&mut asked, "e5f6a7b8").is_err(),
+            "words alone answer"
+        );
+        assert!(question_answer(&mut asked, "").is_err());
+        assert_eq!(
+            question_answer(&mut asked, "e5f6a7b8 the release branch")
+                .unwrap()
+                .1,
+            "the release branch"
+        );
+        let mut none = crate::questions::Questions::default();
+        assert!(
+            approval_answer(&mut none, "o").is_err(),
+            "no approval waits"
+        );
+    }
+
+    // `:verbose` shows a frame raw, every character no person can see written
+    // as its escape.
+    #[test]
+    fn a_raw_frame_is_shown_with_its_controls_as_escapes() {
+        let raw = raw_line(&frame(
+            oath_protocol::event_name::PublicEvent::AssistantMessageCompleted,
+            serde_json::json!({ "content": { "text": "done\u{1b}[2J\u{202e}" } }),
+        ));
+        assert!(
+            raw.starts_with("  [session.assistant_message.completed] {"),
+            "{raw}"
+        );
+        assert!(
+            !raw.contains('\u{1b}') && !raw.contains('\u{202e}'),
+            "{raw}"
+        );
     }
 }

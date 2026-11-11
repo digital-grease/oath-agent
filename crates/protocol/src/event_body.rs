@@ -102,6 +102,31 @@ pub fn join_arguments(
     }
 }
 
+/// `body`, `event`'s frame's, with what each answer to it reaches, when
+/// `event` is an `approval.requested`: `reach`, as the snapshot's pending
+/// approval carries it ([`crate::dto::PendingApproval::with_reach`]), so
+/// the question a client is sent says what each answer would make before
+/// the person chooses one. `standing` is the scope a standing rule answering it
+/// would apply to, which the caller reads from the store, since this function
+/// reads nothing. Any other event's body is left as it is.
+pub fn join_reach(
+    event: &DomainEvent,
+    body: &mut Value,
+    standing: &oath_core::capability::ResourceScope,
+) {
+    if let DomainEvent::ApprovalRequested(asked) = event {
+        let taint = asked.taint;
+        let reach = crate::dto::ApprovalReach::of_each(
+            |answer| {
+                oath_core::capability::answer_offered_for(&asked.capability, taint, answer.into())
+            },
+            &crate::dto::describe_resource(&asked.resource_scope, None),
+            &crate::dto::describe_resource(standing, None),
+        );
+        body["reach"] = serde_json::to_value(reach).unwrap_or(Value::Null);
+    }
+}
+
 /// The body of the wire frame for `event`, or `None` if it has no projection.
 ///
 /// `None` rather than an empty object. An empty object is a body, and sending

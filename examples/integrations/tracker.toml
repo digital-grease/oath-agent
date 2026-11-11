@@ -1,0 +1,9 @@
+# An integration, here an MCP server run on this machine:
+# ~/.config/oath/integrations/<name>.toml, /etc/oath/integrations/, or a
+# trusted project's .oath/integrations/. It runs in a sandbox of its own,
+# reaching only the network it names. `oath extension list` shows it, and
+# `oath extension enable tracker` lets sessions use it.
+schema_version = 1
+transport = "stdio"
+command = ["/usr/local/bin/tracker-mcp", "--read-only"]
+network = ["tracker.example.com:443"]

@@ -329,6 +329,24 @@ fn look(cli: &Cli, args: &DoctorArgs) -> Result<Report, CliError> {
     })
 }
 
+/// The store's check alone, as `oath restore` runs it on what it put in
+/// place, printed as `oath doctor` prints it; how many defects it found. The
+/// restore holds the data directory's lock.
+pub(crate) fn check_restored(data_dir: &Path) -> Result<usize, CliError> {
+    let database = paths::database_path(data_dir);
+    let db = Arc::new(Database::open_existing(DatabaseConfig::new(&database))?);
+    let (findings, totals) = examine(&db, data_dir, ArtifactDepth::Rehash)?;
+    let report = Report {
+        database,
+        strict: false,
+        findings,
+        totals,
+        repaired: None,
+    };
+    print_text(&report);
+    Ok(report.defects())
+}
+
 /// Every check, the store's and then recovery's.
 fn examine(
     db: &Arc<Database>,

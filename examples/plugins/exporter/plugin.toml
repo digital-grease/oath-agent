@@ -1,0 +1,15 @@
+# A runtime plugin's manifest: ~/.config/oath/plugins/<name>/plugin.toml or
+# /etc/oath/plugins/<name>/plugin.toml, never a project's. Its program,
+# relative to this directory, speaks to the host on its standard streams
+# and offers the interfaces it lists. `oath extension list` shows it.
+schema_version = 1
+name = "exporter"
+version = "1.0.0"
+description = "Sends the host's traces to a collector."
+
+[launch]
+program = "bin/exporter"
+
+[[interfaces]]
+name = "TELEMETRY_EXPORTER"
+versions = [1]

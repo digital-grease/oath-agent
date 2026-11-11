@@ -1,0 +1,11 @@
+# An agent profile: ~/.config/oath/profiles/<name>.toml, /etc/oath/profiles/,
+# or a trusted project's .oath/profiles/. A profile is a role, never a
+# model: routing chooses the model. `oath profile list` lists the profiles
+# in effect, and `oath profile adopt <file>` adopts a version of one.
+schema_version = 1
+name = "reviewer"
+version = 1
+role = "Reviews a change"
+epistemic_role = "REVIEWER"
+capability_ceiling = ["filesystem.read"]
+instructions = "Read the change, run nothing, and cite the line for each finding."

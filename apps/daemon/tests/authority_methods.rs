@@ -1043,6 +1043,10 @@ async fn a_client_learns_what_a_turn_waits_for_from_the_socket_alone() {
         .unwrap();
     prompt_to_read(&client, session_id).await;
 
+    let requested = common::wait_for(&mut events, |frame| {
+        frame.session_id == Some(session_id) && frame.event.as_str() == "approval.requested"
+    })
+    .await;
     let waiting = common::wait_for(&mut events, |frame| {
         frame.session_id == Some(session_id) && frame.event.as_str() == "turn.waiting"
     })
@@ -1072,6 +1076,34 @@ async fn a_client_learns_what_a_turn_waits_for_from_the_socket_alone() {
     assert_eq!(pending[0].approval_id.to_string(), named[0]);
     assert_eq!(pending[0].capability, "filesystem.read");
     assert!(pending[0].expires_at.is_some());
+    // The question says what each answer reaches before one is chosen, the
+    // frame and the snapshot alike: every answer, the three grants over the
+    // resource asked about and the standing rule over the root it would be made
+    // for, here the same workspace.
+    let reach = &pending[0].reach;
+    assert_eq!(
+        reach.iter().map(|r| r.answer).collect::<Vec<_>>(),
+        [
+            ApprovalAnswer::Denied,
+            ApprovalAnswer::AllowedOnce,
+            ApprovalAnswer::AllowedTask,
+            ApprovalAnswer::AllowedSession,
+            ApprovalAnswer::AllowedPolicy
+        ]
+    );
+    assert!(
+        reach[1..]
+            .iter()
+            .all(|r| r.resource.as_deref() == Some(pending[0].resource.as_str())),
+        "{reach:?}"
+    );
+    assert_eq!(
+        serde_json::from_value::<Vec<oath_protocol::dto::ApprovalReach>>(
+            requested.data["reach"].clone()
+        )
+        .unwrap(),
+        *reach
+    );
 
     // And it can answer with nothing else.
     client

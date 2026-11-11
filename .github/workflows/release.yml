@@ -1,0 +1,115 @@
+# Release binaries, built on a pushed tag.
+#
+# On a tag `v<version>`, where `<version>` is the workspace's own: the whole
+# of CI's gate first, the same workflow called, then `oath` built with
+# `--release --locked` for x86_64 Linux on the oldest supported Ubuntu
+# runner, so its glibc reaches the most machines; the binary run once; and a
+# GitHub release holding the archive, its SHA-256 and a build provenance
+# attestation. Linux only, since the sandbox is Linux's. Nothing updates an
+# installed oath: a person downloads a release, or builds from a clone.
+
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: -D warnings
+
+jobs:
+  # The tag names the version the workspace declares, so a release is
+  # never built from sources that call themselves something else.
+  version:
+    name: the tag names the workspace's version
+    runs-on: ubuntu-22.04
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: version
+        name: Compare the tag and the workspace's version
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -eu
+          version="$(cargo metadata --no-deps --format-version 1 \
+            | python3 -c 'import json, sys; print(next(p["version"] for p in json.load(sys.stdin)["packages"] if p["name"] == "oath-cli"))')"
+          if [ "$TAG" != "v${version}" ]; then
+            echo "the tag ${TAG} is not v${version}, the workspace's version" >&2
+            exit 1
+          fi
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+
+  # Everything CI runs, run again on the tagged commit.
+  gate:
+    name: the CI gate
+    needs: version
+    uses: ./.github/workflows/ci.yml
+
+  build:
+    name: build and publish
+    needs: [version, gate]
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+      TARGET: x86_64-unknown-linux-gnu
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Show toolchain
+        run: rustc --version && cargo --version
+
+      - name: Build
+        env:
+          OATH_BUILD_COMMIT: ${{ github.sha }}
+        run: cargo build --release --locked -p oath-cli --target "$TARGET"
+
+      # The binary runs, and says what it was built from; doctor says what
+      # this runner lacks, and only a doctor that could not look (2) fails
+      # the release.
+      - name: Run it
+        run: |
+          set -u
+          binary="target/${TARGET}/release/oath"
+          "$binary" version
+          "$binary" version | grep -qx "oath ${VERSION}"
+          "$binary" version | grep -qx "commit ${GITHUB_SHA}"
+          status=0
+          "$binary" doctor --environment || status=$?
+          if [ "$status" -gt 1 ]; then
+            echo "oath doctor could not look (exit ${status})" >&2
+            exit 1
+          fi
+
+      - name: Package
+        run: |
+          set -eu
+          name="oath-${VERSION}-x86_64-linux"
+          mkdir -p "dist/${name}"
+          cp "target/${TARGET}/release/oath" "dist/${name}/oath"
+          cp README.md "dist/${name}/"
+          tar -C dist -czf "dist/${name}.tar.gz" "${name}"
+          (cd dist && sha256sum "${name}.tar.gz" > SHA256SUMS)
+          cat dist/SHA256SUMS
+
+      - name: Attest the build's provenance
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: dist/oath-${{ env.VERSION }}-x86_64-linux.tar.gz
+
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          gh release create "$TAG" \
+            "dist/oath-${VERSION}-x86_64-linux.tar.gz" \
+            dist/SHA256SUMS \
+            --title "oath ${VERSION}" \
+            --notes "oath ${VERSION} for x86_64 Linux. Check the archive against SHA256SUMS, and its provenance with \`gh attestation verify\`. See guide/install.md."

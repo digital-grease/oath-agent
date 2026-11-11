@@ -202,10 +202,10 @@ pub fn build(
 }
 
 /// One question as a client is shown it: the extension that asked, by its
-/// identity, the taint it is asked for, with its source, and what its call
-/// sends, its operation's recorded arguments joined. The one projection of a
-/// question from the store: the snapshot's, `oath session show`'s and
-/// `approval.inspect`'s.
+/// identity, the taint it is asked for, with its source, what its call sends,
+/// its operation's recorded arguments joined, and what each answer it offers
+/// reaches. The one projection of a question from the store: the snapshot's,
+/// `oath session show`'s and `approval.inspect`'s.
 ///
 /// # Errors
 ///
@@ -237,10 +237,21 @@ pub fn pending_approval(
         .map(|operation| requested_call(db, events, operation))
         .transpose()?
         .flatten();
+    let shown = PendingApproval::from_domain_with(request, extension.as_ref())
+        .with_taint(request, taint.as_ref(), source.as_ref())
+        .with_arguments(request, requested.as_ref());
+    // What each answer reaches, the standing rule's scope read by the
+    // function the approval desk makes that rule. A scope that cannot be read
+    // leaves the reach absent, and a client then offers no answer but `deny`,
+    // rather than one it cannot describe.
     Ok(
-        PendingApproval::from_domain_with(request, extension.as_ref())
-            .with_taint(request, taint.as_ref(), source.as_ref())
-            .with_arguments(request, requested.as_ref()),
+        match oath_execution::approval::standing_scope(db, &request.resource_scope) {
+            Ok(standing) => shown.with_reach(request, &standing, extension.as_ref()),
+            Err(error) => {
+                tracing::warn!(%error, "a question's reach could not be read");
+                shown
+            }
+        },
     )
 }
 

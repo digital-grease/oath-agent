@@ -1670,6 +1670,9 @@ impl EvalStore {
         if !self.db.scrub_on(&writer).unwrap_or(false) {
             tracing::debug!("the evaluation store's file was not rewritten; it is rewritten later");
         }
+        // Each copy taken before a migration holds the session's records
+        // too.
+        self.db.remove_migration_copies();
         Ok(forgotten)
     }
 

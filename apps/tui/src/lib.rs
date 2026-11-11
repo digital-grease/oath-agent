@@ -13,14 +13,25 @@
 //! presentation client that *cannot* become a second owner of state, whatever
 //! anyone later tries to do in it.
 //!
-//! # No UI library
+//! # Two clients, one renderer of words
 //!
-//! The design leaves the TUI library unresolved, for a "basic TUI shell" rather
-//! than a finished interface. Taking a dependency on Ratatui to draw a line of
-//! text would settle an `OPEN` decision for convenience, which the design
-//! forbids, so the shell writes lines and reads lines. [`Renderer`] is the seam
-//! a real interface replaces: everything the shell knows how to say goes through
-//! it, and none of it assumes a cursor position, a colour, or a frame rate.
+//! Left the TUI library open, so the shell wrote lines and read lines, and
+//! [`Renderer`] was the seam a real interface would replace. A full-screen
+//! client resolved for Ratatui on crossterm. The [`client`] is that interface:
+//! it drives the same session loop ([`Shell::run_from`], its input any
+//! [`LineSource`]) through a renderer of its own, and draws what the loop shows
+//! in the line shell's words, so the two clients cannot disagree about what
+//! happened. `ratatui` and `crossterm` are this crate's alone, never
+//! `oath-core`'s, and the crate's internal dependencies are unchanged. The line
+//! shell stays for input or output that is not a terminal, `TERM=dumb` and
+//! `--plain`.
+//!
+//! The client's keys are one table, [`KEY_BINDINGS`], which its dispatcher
+//! reads, its help shows and `guide/shell.md` holds; its input box, its
+//! history and opening a changed file in the person's editor are its own
+//! ([`client::input`], [`client::history`], [`client::editor`]). It reads no
+//! configuration file: the command line hands it `[shell]`, and the only files
+//! it reads are its history and the ones `:edit` makes.
 //!
 //! # What it demonstrates
 //!
@@ -74,10 +85,28 @@
 //! [`render::time_down`]), and `:resume` continues it, the person's
 //! `session.resume`, never a prompt.
 
+//! An approval, the agent's question and a sign-in waiting for the person
+//! are followed from the snapshot and the frames ([`questions`]) and
+//! answered by command, in both clients through the one session loop:
+//! `:a [<approval>] <answer> [yes]` through `approval.resolve`, a
+//! standing rule only with `yes`, an answer whose reach the host did not
+//! give refused but `deny` ([`render::reach_lines`]); `:answer <question>
+//! <words>` through `question.answer`; `:show approval` an approval whole,
+//! and `:status`, `:usage` and `:context` the session's state, each in the
+//! full-screen client's overlay ([`Renderer::overlay`]); `:pause`, `:pin`,
+//! `:unpin`, `:new` and `:verbose`. Every command is
+//! `oath_protocol::client_commands`'s, one not offered says why and `:` and
+//! a letter naming none is refused, never sent as a prompt. The full-screen
+//! client's questions panel lists them and answers each in place
+//! ([`client::panel`]).
+
 #![forbid(unsafe_code)]
 
+pub mod client;
+pub mod questions;
 pub mod render;
 pub mod shell;
 
+pub use client::keys::KEY_BINDINGS;
 pub use render::{LineRenderer, Renderer};
-pub use shell::{Shell, ShellError, ShellOutcome};
+pub use shell::{LineSource, Shell, ShellError, ShellOutcome};

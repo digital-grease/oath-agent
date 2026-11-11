@@ -1,0 +1,153 @@
+# Configuration
+
+Every file oath reads is TOML, starts with `schema_version = 1`, and lives
+in one of three places:
+
+| Layer | Where | Who it is for |
+| --- | --- | --- |
+| system | `/etc/oath/` | everyone on this machine, set up by its administrator |
+| yours | `~/.config/oath/` (`$XDG_CONFIG_HOME/oath/`) | you |
+| project | a folder's `.oath/`, read only once you trust the folder | the project, for what a project may say |
+
+For a daily setting yours wins over the system's, key by key, and a flag
+on the command line wins over both. A rule that restricts, a policy file's
+deny or a protected path, is never overridden: every layer's applies. A
+project's folder can only restrict. It can never name a model, a
+credential, a toolchain or a setting below.
+
+[`examples/`](../examples/README.md) holds a commented copy of each file.
+
+## When a file is wrong
+
+Every refusal names the file's absolute path, the line and column, and the
+key, and for a key oath does not know, the nearest one it does: "did you
+mean `idle_minutes`?". It never quotes a value, since a value may be a
+secret. A file with a key oath does not read is set aside with a warning,
+or, where ignoring it could widen what an agent may do, refused. The same
+words reach the shell and your editor when a daemon cannot start.
+
+```sh
+oath config validate   # every file, changing nothing; non-zero on what a start would refuse
+oath config show       # every file found, absent or set aside and why; every value and the layer that set it; every directory
+oath config paths      # where each file and directory is
+```
+
+A daemon reads its files when it starts: `oath status` says when one has
+changed since, and `oath daemon restart` applies it.
+
+## `config.toml`
+
+Yours and the system's, never a project's. Every key is optional.
+
+| Key | Default | What it does |
+| --- | --- | --- |
+| `[instructions] compatible` | none | other files besides `AGENTS.md` read as a folder's instructions |
+| `[memory] embedding` | none | an OpenAI-compatible embedding endpoint `{ endpoint, model, dimensions, credential }`, or `{ local = true }` for the model `oath memory install-embedder` fetched; without either, memory is searched by its words |
+| `[memory] curator` | none | the deployment that curates memory; without one the rules curate alone |
+| `[memory] idle_consolidation_minutes` | `30` | how long a daemon is idle before it consolidates memory, 0 to 10,080; 0 never does |
+| `[grants] default` | every capability the built-in tools use | what a turn may do when no `--allow` says; `[]` grants none. A file naming `[grants]` that cannot be read stops every start rather than being set aside |
+| `[shell] history` | `1000` | prompts kept in the shell's history, 0 to 100,000 |
+| `[shell] mouse`, `color`, `title`, `print_on_exit`, `open_wait` | `true` | the full-screen client's mouse, colour, terminal title, the transcript printed on exit, and whether opening a file waits for the editor |
+| `[shell] open` | `$VISUAL` or `$EDITOR` | how a file is opened from the shell, a program and its arguments, `{path}` and `{line}` filled in |
+| `[sandbox] toolchains` | none | folders shown read-only in every sandbox, `~/` or absolute, at most 16 ([Sandbox](sandbox.md)) |
+| `[sandbox] path` | none | `PATH` entries inside those folders, before the system's |
+| `[sandbox] cache` | `false` | one writable build cache for every sandbox, `~/.cache/oath/build-cache` |
+| `[sandbox] cache_environment` | six build tools' variables when `cache = true` | variables set to directories inside the cache |
+| `[python] idle_minutes` | `30` | a kernel unused this long is saved and ended, then restored at its next use, 1 to 10,080 |
+| `[python] max_kernels` | `4` | the most kernels a host runs at once, 1 to 64 |
+| `[undo] enabled` | `true` | a restore point before each turn's work |
+| `[undo] keep_turns`, `keep_days` | `50`, `30` | how many turns, and how many days, of restore points each session keeps |
+| `[undo] keep_bytes`, `keep_present_bytes` | `"2GiB"`, `"4GiB"` | how much of a folder's past versions, and of its present content, restore points keep |
+| `[undo] include`, `exclude` | none | globs of what Git ignores to keep anyway, and of what to leave out |
+
+A daemon applies a change to `[sandbox]`, `[python]` and `[memory]` at
+`oath daemon restart`.
+
+## `models.toml`
+
+Yours and the system's: your deployments, and routing's preferences. `oath
+setup` and `oath model add` write it. A file that cannot be read stops
+every start.
+
+A `[models.<name>]` entry says what a model can do: `family`, `version`,
+`context_limit` and `output_limit` (tokens, required), and as the provider
+documents them `modalities` (`TEXT`, `IMAGE`), `tools`,
+`structured_output`, `reasoning`, `lifecycle`, `quality` and
+`provider_agnostic_name`. Nothing is assumed: a capability not declared is
+not used.
+
+A `[deployments.<name>]` entry says where a model is served: `model` (the
+model entry's name), `provider` (`anthropic`, `openai` or
+`openai_compatible`), `provider_model` (the provider's own name for it),
+and as needed `endpoint` (HTTPS, or plain HTTP to this machine), `credential`
+(a binding in `credentials.toml`), `local_network` (plain HTTP to a server
+on this host's network), `context_limit` (narrower than the model's),
+`pricing` (`input_micros_per_mtok`, `output_micros_per_mtok` and the
+cached, cache-write and reasoning prices, in millionths per million
+tokens; without it a turn is "not priced"), `slots`, `region`,
+`service_tier`, `policy_tags`, `workloads`, `tools`, `structured_output`,
+`reasoning`, `timeout_seconds`, `first_event_seconds` and `stall_seconds`.
+
+`oath model probe <deployment>` checks what a deployment does against what
+it declares; `oath model discover <deployment>` lists what its endpoint
+serves.
+
+## `credentials.toml`
+
+Yours and the system's. A binding says where a credential is found, never
+the credential itself.
+
+| Binding | Keys |
+| --- | --- |
+| an API key | `deployment`, `keyring = { service = "oath", account = "<name>" }`, optionally `environment` as a fallback |
+| a ChatGPT plan | `deployment`, `type = "SUBSCRIPTION"`, `account` (the one `oath model login --account` signed in) |
+| a remote MCP server's sign-in | `integration`, `type = "OAUTH"`, optionally `issuer`, `client_id`, `redirect_port`, `scopes` |
+| a credential for a process | `process = true` and `reveal = true`, or `destinations` with `inject` (`bearer`, `basic` with `username`, or `header` with `header`) |
+
+A key is read from its keyring entry, then from
+`~/.local/state/oath/keys/<name>.key`, then from its environment variable.
+
+## `harness.toml` and `eval.toml`
+
+Yours and the system's. `harness.toml` tunes how the agent's context is put
+together: a `version` above the one beneath it, and any of `[ranking]`,
+`[recall]`, `[context]` and `[tools]`, each whole; unknown keys are refused
+and a file that cannot be read is set aside with a warning. `oath eval
+policy` shows what is in effect. `eval.toml` holds `[budget]`:
+`monthly_micros`, what evaluation's own agents may spend in a month, and
+`deployment`, the one they run on.
+
+## Policy files
+
+`policies/*.toml` in each layer, read in name order. Each `[[rule]]` has an
+`effect` (`allow`, `deny` or `require_approval`) and a `capability` or a
+`setting`, optionally a `priority` and `[rule.constraints]` (`max_bytes`,
+`max_operations`, `read_only`, `rate_limit_per_minute`). A file may also
+list `protected_paths`, globs an agent may never write, and
+`secret_paths`, globs it may never read, beside the built-in list. A
+project's file counts only once you trust the folder, but its protected
+and secret paths count at once, since they only restrict. A policy file
+that cannot be read stops the host rather than half-loading.
+
+The answers you give in the shell with `policy` are rules too, kept by the
+host: `oath policy rules` lists every rule with where it came from, `oath
+policy withdraw <rule>` takes one back, and `oath grant list` lists the live
+grants held with your authority. `oath policy explain` says why a call is
+decided as it is.
+
+## Profiles, integrations and plugins
+
+- `profiles/<name>.toml`: an agent profile, a role with a capability
+  ceiling and instructions, never a model. `oath profile list` lists them.
+- `integrations/<name>.toml`: an MCP server, run on this machine in a
+  sandbox (`transport = "stdio"`, `command`, `network`, `[env]` naming
+  bindings) or reached over the network, or a remote agent. `oath
+  extension list` shows each, and what it can reach.
+- `plugins/<name>/plugin.toml`: a runtime plugin's manifest, yours or the
+  system's, never a project's. `plugins.toml` says where plugins' exporters
+  send.
+
+## Where everything else is
+
+[Data](data.md) lists every directory oath writes. Nothing in them is
+configuration you need to edit.

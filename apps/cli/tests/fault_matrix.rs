@@ -8454,3 +8454,128 @@ fn a_host_killed_during_the_walk_after_a_process_leaves_its_planted_git_to_the_n
     lab.start_a_host();
     assert_eq!(attempts(&lab).len(), 1);
 }
+
+// ── data: the copy before a migration, and a backup ───────
+
+/// The lab's store at `version`, as the build that knew no later migration
+/// left it, holding one event, so its opening copies it first.
+fn store_left_at(lab: &Lab, version: i64) {
+    std::fs::create_dir_all(lab.data()).unwrap();
+    let connection = rusqlite::Connection::open(lab.data().join("state.db")).unwrap();
+    let _: String = connection
+        .query_row("PRAGMA journal_mode = WAL", [], |row| row.get(0))
+        .unwrap();
+    connection
+        .pragma_update(None, "foreign_keys", "ON")
+        .unwrap();
+    oath_store::migration::apply_schema_through(
+        &connection,
+        oath_store::migration::Schema::Operational,
+        version,
+    )
+    .unwrap();
+    connection
+        .execute_batch(
+            "INSERT INTO events (id, stream_kind, stream_id, stream_seq, type, schema_version,
+                 occurred_at, recorded_at, payload, sensitivity)
+             VALUES ('event_1', 'SESSION', 'session_1', 1, 'session.created', 1,
+                 '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', '{}', 'NORMAL');",
+        )
+        .unwrap();
+}
+
+/// The copies the lab's store has taken before its migrations, oldest
+/// first, each checked whole and read back at its schema.
+fn copies_whole(lab: &Lab) -> Vec<i64> {
+    oath_store::backup::migration_copies(&lab.data().join("backups"), "state")
+        .unwrap()
+        .into_iter()
+        .map(|copy| {
+            let schema = oath_store::backup::check_whole(&copy.path).unwrap();
+            assert_eq!(schema, copy.from, "{}", copy.path.display());
+            schema
+        })
+        .collect()
+}
+
+// `store.migration_copied`: a host killed after its store's copy and before its
+// first migration leaves the store unmigrated and the copy whole; the next
+// start takes a fresh copy and migrates.
+#[test]
+fn a_host_killed_after_its_stores_copy_copies_it_again_and_migrates() {
+    let lab = Lab::new();
+    let before = oath_store::migration::target_version() - 1;
+    store_left_at(&lab, before);
+    lab.crash("store.migration_copied", &["session", "list"]);
+    assert_eq!(
+        oath_store::backup::version_of(&lab.data().join("state.db")).unwrap(),
+        before,
+        "nothing was migrated"
+    );
+    assert_eq!(copies_whole(&lab), vec![before]);
+
+    lab.succeed(&["session", "list"]);
+    assert_eq!(
+        oath_store::backup::version_of(&lab.data().join("state.db")).unwrap(),
+        oath_store::migration::target_version()
+    );
+    assert_eq!(copies_whole(&lab), vec![before, before], "a fresh copy");
+    let status = lab.succeed(&["status"]);
+    assert!(
+        status.contains(&format!(
+            "moved from schema {before} to {}",
+            oath_store::migration::target_version()
+        )),
+        "{status}"
+    );
+}
+
+// `store.migration_applied`: a host killed between two migrations leaves the
+// store at the boundary of the one that committed and the copy taken before the
+// first whole; the next start copies it at that boundary and applies the rest.
+#[test]
+fn a_host_killed_between_two_migrations_leaves_the_store_at_a_boundary_and_its_copy_whole() {
+    let lab = Lab::new();
+    let target = oath_store::migration::target_version();
+    store_left_at(&lab, target - 2);
+    lab.crash("store.migration_applied", &["session", "list"]);
+    assert_eq!(
+        oath_store::backup::version_of(&lab.data().join("state.db")).unwrap(),
+        target - 1,
+        "at the first migration's boundary"
+    );
+    assert_eq!(copies_whole(&lab), vec![target - 2]);
+
+    lab.succeed(&["session", "list"]);
+    assert_eq!(
+        oath_store::backup::version_of(&lab.data().join("state.db")).unwrap(),
+        target
+    );
+    assert_eq!(copies_whole(&lab), vec![target - 2, target - 1]);
+}
+
+// `backup.stores_copied`: a backup killed after its stores' copies and before
+// its artifacts and its manifest leaves no manifest, and `oath restore` refuses
+// it as incomplete, changing nothing.
+#[test]
+fn a_backup_killed_after_its_stores_are_copied_is_refused_as_incomplete() {
+    let lab = Lab::new();
+    lab.session();
+    let backup = lab.dir.path().join("backup");
+    let at = backup.display().to_string();
+    lab.crash("backup.stores_copied", &["backup", &at]);
+    assert!(backup.join("state.db").is_file(), "the stores were copied");
+    assert!(!backup.join("backup.toml").exists(), "no manifest");
+
+    let refused = lab.oath(&["restore", &at, "--yes"], None);
+    assert!(!refused.status.success());
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert!(stderr.contains("incomplete"), "{stderr}");
+    assert!(
+        !std::fs::read_dir(lab.dir.path())
+            .unwrap()
+            .flatten()
+            .any(|e| e.file_name().to_string_lossy().contains(".replaced-")),
+        "nothing was moved aside"
+    );
+}

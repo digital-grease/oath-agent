@@ -576,7 +576,7 @@ impl ApprovalDesk {
     /// view, so a rule naming a view would never apply, and "always" means the
     /// workspace the person is working in.
     fn standing_rule(&self, request: &ApprovalRequest) -> Result<PolicyRule, ApprovalError> {
-        let resource_scope = crate::denial::root_scope(&self.db, &request.resource_scope)?;
+        let resource_scope = standing_scope(&self.db, &request.resource_scope)?;
         Ok(PolicyRule {
             id: self.writer.ids().next(),
             scope: PolicyScope::Principal {
@@ -643,6 +643,23 @@ impl ApprovalDesk {
         }
         .build())
     }
+}
+
+/// What a standing rule made by an `ALLOWED_POLICY` answer to a question
+/// over `asked` applies to: a view named by the root it was made from, as
+/// the rule the desk makes is scoped (`ApprovalDesk`'s `standing_rule`,
+/// which reads its scope here and nowhere else). A client shows a person
+/// this before they choose the answer, as `PendingApproval.reach[]`, so what
+/// they are shown and what is made cannot differ.
+///
+/// # Errors
+///
+/// The store's, when a workspace's record cannot be read.
+pub fn standing_scope(
+    db: &Database,
+    asked: &oath_core::capability::ResourceScope,
+) -> Result<oath_core::capability::ResourceScope, ApprovalError> {
+    Ok(crate::denial::root_scope(db, asked)?)
 }
 
 /// Whether `request` is past its `expires_at?` at `now`.

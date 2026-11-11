@@ -802,7 +802,7 @@
           ]
         },
         "reach": {
-          "description": "What each answer the host would take reaches, before it is chosen: the grant\nor the standing rule it would make, read from what the host would mint.\nAdditive and empty, so absent, on every question until the milestone's (10a)\nfills it.",
+          "description": "What each answer the host would take reaches, before it is chosen: the grant\nor the standing rule it would make, read from what the host would mint, one\nentry for each answer [`Self::offers`], in the order deny, once, task,\nsession, policy ([`Self::with_reach`]). Additive: empty, so absent, where\nthe host could not read what a standing rule would apply to, and from a\nhost. A client offers its person no answer whose reach it was not given,\n`deny` alone excepted, which makes nothing.",
           "type": "array",
           "items": {
             "$ref": "#/$defs/ApprovalReach"

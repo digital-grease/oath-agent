@@ -69,7 +69,17 @@
 //! write lock before it reads whether it is recorded
 //! ([`migration::apply_schema`]), so two hosts migrating one store at once, a
 //! command beside a daemon making its evaluation store, both succeed, the second
-//! waiting and finding each migration done. Named the machine's ten among
+//! waiting and finding each migration done. Added [`backup`]: a store that holds
+//! anything and has a migration to apply is copied whole by `VACUUM INTO`, once
+//! its copy's room above the disk's floor is checked, to `backups/` beside it
+//! before the first migration ([`Database::open`],
+//! [`migration::apply_schema_copying_first`]), and is refused, migrating
+//! nothing, where no whole copy can be taken; the latest three copies of each
+//! store are kept; a session's deletion removes them, since each holds it; and
+//! the store's half of `oath backup` and `oath restore`, a database copied from
+//! a read-only connection, the artifact and restore contents a copy names, each
+//! placed by a hard link or a copy checked against its digest, and the restore
+//! store left out of a copy. Named the machine's ten among
 //! [`doctor::FindingKind`], `sandbox_unavailable` to `configuration_changed`,
 //! each with its weight, which the runtime's machine checks report, and
 //! [`repository::workspace::root_paths`], every folder's root, which `oath
@@ -169,6 +179,7 @@
 #![forbid(unsafe_code)]
 
 pub mod artifact;
+pub mod backup;
 pub mod db;
 pub mod deletion;
 pub mod doctor;

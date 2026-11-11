@@ -104,7 +104,11 @@ pub(crate) const fn reach_of(command: &Command) -> Reach {
         Command::Open(_)
         | Command::Session(_)
         | Command::Grant(_)
-        | Command::Approval(crate::ApprovalCommand::Resolve { .. })
+        // An approval's reach, asked with no answer, is a read, and reaches its
+        // host as `oath approval show` does.
+        | Command::Approval(crate::ApprovalCommand::Resolve {
+            answer: Some(_), ..
+        })
         | Command::Operation(OperationCommand::Resolve { .. })
         | Command::Agent(AgentCommand::Cancel { .. })
         | Command::Changeset(ChangesetCommand::Publish { .. } | ChangesetCommand::Reject { .. })
@@ -901,8 +905,9 @@ fn install_service(force: bool, enable: bool) -> Result<(), CliError> {
     Ok(())
 }
 
-/// `oath daemon uninstall-service`: stopped, disabled and removed.
-fn uninstall_service() -> Result<(), CliError> {
+/// `oath daemon uninstall-service`: stopped, disabled and removed; and
+/// `oath uninstall`'s.
+pub(crate) fn uninstall_service() -> Result<(), CliError> {
     let home = config_home().ok_or_else(|| {
         CliError::Usage(
             "neither XDG_CONFIG_HOME nor HOME says where the person's configuration is".to_owned(),
@@ -954,6 +959,16 @@ fn write_whole(path: &Path, content: &str) -> std::io::Result<()> {
     std::fs::write(&temporary, content)?;
     std::fs::File::open(&temporary)?.sync_all()?;
     std::fs::rename(&temporary, path)
+}
+
+/// Stop the daemon serving `cli`'s endpoint, as `oath daemon stop` does:
+/// `oath uninstall`'s first step.
+pub(crate) fn stop_serving(cli: &Cli) -> Result<(), CliError> {
+    let endpoint = match crate::connection(cli)? {
+        Some(endpoint) => endpoint,
+        None => crate::default_endpoint(cli)?,
+    };
+    stop(cli, &endpoint, false).map(|_| ())
 }
 
 /// Run one of the daemon's own commands but `run`.

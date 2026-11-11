@@ -1,6 +1,6 @@
 [package]
 name = "oath-tui"
-description = "Terminal presentation client."
+description = "Terminal presentation client: the line shell and the full-screen client."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -15,10 +15,23 @@ workspace = true
 oath-core = { workspace = true }
 oath-protocol = { workspace = true }
 
+crossterm = { workspace = true }
+futures-util = { workspace = true }
+ratatui = { workspace = true }
+# The client's own process group stopped for Ctrl-Z, and the history file
+# opened never through a link and judged by its owner.
+rustix = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
+unicode-width = { workspace = true }
+
+[features]
+# A client that panics on purpose once its transcript shows the text
+# `OATH_TEST_CLIENT_PANIC` names, so a test can see the terminal restored
+# after a panic; for tests alone, never a build that serves a person.
+test-panic = []
 
 [dev-dependencies]
 tempfile = { workspace = true }

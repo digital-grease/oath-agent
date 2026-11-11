@@ -20,7 +20,7 @@
 use std::sync::Arc;
 
 use oath_core::inference::{CredentialSource, CredentialType};
-use oath_execution::account::AccountKeyring;
+pub use oath_execution::account::AccountKeyring;
 use oath_execution::credential::{HostCredentialResolver, SecretServiceKeyring};
 use oath_extensions::ExtensionDirectories;
 use oath_extensions::credentials::BindingTarget;
@@ -28,8 +28,8 @@ use oath_extensions::credentials::BindingTarget;
 pub use oath_core::inference::ProviderKind;
 pub use oath_core::secret::{CredentialError, Secret};
 pub use oath_execution::credential::{
-    FoundIn, KEYS_DIRECTORY, KeyFileError, KeyFiles, KeyPlace, RemovedKey, SESSION_BUS_VARIABLE,
-    StoredKey,
+    FoundIn, KEYS_DIRECTORY, KeyFileError, KeyFiles, KeyPlace, Keyring, RemovedKey,
+    SESSION_BUS_VARIABLE, StoredKey,
 };
 pub use oath_inference::discovery::{self, DiscoveryError, Draft, Listed, Listing};
 pub use oath_inference::known_models::{self, KnownModel};

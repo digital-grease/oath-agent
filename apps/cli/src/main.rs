@@ -110,6 +110,16 @@
 //! withdrawn; a rule and a grant are named by their short ids, resolved against
 //! those listings.
 //!
+//! Its sixteenth adds `oath uninstall` ([`uninstall`]), one list the dry run
+//! prints and the real run removes; `oath version`'s commit, target and profile
+//! (`build.rs`); and headless use ([`headless`]): a prompt or a resume through a
+//! daemon waits for its turn's end and every command that runs a turn exits by
+//! one closed table, `--json` writes JSON lines ending in a result, `--no-wait`
+//! ends at a wait on the person with `6`, `--detach` returns once the prompt is
+//! recorded, and `-` or a standard input that is no terminal gives the prompt. A
+//! test walks every command's help for a design citation (`help_text`), which
+//! belongs in a code comment.
+//!
 //! `__egress-forwarder` is the hidden subcommand an egress forwarder runs as
 //! inside a sandbox (one installed executable).
 //!
@@ -130,6 +140,7 @@
 
 mod accounts;
 mod acp;
+mod backup;
 mod configuration;
 mod daemon;
 mod daemon_log;
@@ -137,7 +148,10 @@ mod descriptors;
 mod doctor;
 mod dumps;
 mod eval;
+mod headless;
 mod held;
+#[cfg(test)]
+mod help_text;
 mod instructions;
 mod keys;
 mod mcp_accounts;
@@ -149,6 +163,7 @@ mod sandbox;
 mod setup;
 mod standing;
 mod undo;
+mod uninstall;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -210,11 +225,12 @@ struct Cli {
     #[arg(long, global = true, value_name = "FILTER")]
     log: Option<String>,
 
-    /// Send session commands to a running daemon over this socket.
+    // The embedded mode and the daemon's, one meaning.
+    /// Send session commands to the daemon serving this socket.
     ///
-    /// Without it, a session command opens the database in this process
-    /// (embedded mode). With it, the work happens in the daemon and this
-    /// process is a protocol client.
+    /// Without it, a command uses the daemon at its default socket, or runs
+    /// in this process where it needs none. With it, the work happens in
+    /// that daemon and this process is its client.
     #[arg(long, global = true, value_name = "PATH")]
     socket: Option<PathBuf>,
 
@@ -244,6 +260,11 @@ struct Cli {
     #[arg(long)]
     from_start: bool,
 
+    /// With no command: the line shell, a line per prompt, even on a
+    /// terminal, rather than the full-screen client.
+    #[arg(long)]
+    plain: bool,
+
     #[command(subcommand)]
     subcommand: Option<Command>,
 
@@ -262,13 +283,13 @@ impl Cli {
     /// A usage error for a session, `--new` or `--from-start` given beside
     /// a command, which none of them is for.
     fn finish(mut self) -> Result<Self, clap::Error> {
-        let opening = self.open.is_some() || self.new || self.from_start;
+        let opening = self.open.is_some() || self.new || self.from_start || self.plain;
         self.command = match self.subcommand.take() {
             Some(_) if opening => {
                 return Err(clap::Error::raw(
                     clap::error::ErrorKind::ArgumentConflict,
-                    "a session, --new and --from-start are for `oath` with no command; a \
-                     command takes its session after its own name\n",
+                    "a session, --new, --from-start and --plain are for `oath` with no command; \
+                     a command takes its session after its own name\n",
                 ));
             }
             Some(command) => command,
@@ -276,6 +297,7 @@ impl Cli {
                 session: self.open.take(),
                 new: self.new,
                 from_start: self.from_start,
+                plain: self.plain,
             }),
         };
         Ok(self)
@@ -293,6 +315,8 @@ struct OpenArgs {
     new: bool,
     /// The whole history rather than a recap of the last exchange.
     from_start: bool,
+    /// The line shell even on a terminal.
+    plain: bool,
 }
 
 /// No command named: the shell's opening.
@@ -446,9 +470,38 @@ enum Command {
     /// given as a flag; the key only on standard input, with --key-stdin.
     Setup(setup::SetupArgs),
 
+    /// Back up the store, its artifacts and your configuration.
+    ///
+    /// Taken while a daemon serves: each store copied as one moment saw it,
+    /// every artifact it holds, the evaluation store's files and your
+    /// configuration directory, and backup.toml written last. Leaves out
+    /// the managed Python, undo's restore points unless
+    /// --with-restore-points, and every token, key and keyring value unless
+    /// --with-credentials, saying so first. Without credentials it is what
+    /// you move to another machine.
+    Backup(backup::BackupArgs),
+
+    /// Restore a backup into the data directory.
+    ///
+    /// Needs no host working there. Refuses a backup with no backup.toml,
+    /// which is incomplete, or one whose store is newer than this build.
+    /// Onto a data directory that holds a store it asks first, then moves
+    /// what it replaces to `<data>.replaced-<time>`. Then checks the restored
+    /// store as `oath doctor` does and says what it found.
+    Restore(backup::RestoreArgs),
+
+    /// Remove everything oath made for you: its daemon and user service,
+    /// your configuration, its data, state, runtime and cache directories,
+    /// and its keyring entries, listed first and removed once you say so.
+    ///
+    /// `--dry-run` lists exactly what a run removes. /etc/oath is listed
+    /// and never removed, and the program itself is removed last by the
+    /// `cargo uninstall` the list ends with.
+    Uninstall(uninstall::UninstallArgs),
+
     /// The egress forwarder a sandbox with network runs inside, before its
-    /// command, relaying the proxy's port to its gateway's socket. Run only by
-    /// a sandbox's launch, so it is hidden.
+    /// command, relaying the proxy's port to its gateway's socket. Run only
+    /// by a sandbox's launch, so it is hidden.
     #[command(name = "__egress-forwarder", hide = true)]
     EgressForwarder {
         /// `start` or `serve`.
@@ -1067,13 +1120,15 @@ impl From<Answer> for oath_protocol::dto::ApprovalAnswer {
 
 #[derive(Debug, Subcommand)]
 enum ApprovalCommand {
-    /// Answer a pending approval request as the local user.
+    /// Answer a pending approval request as the local user; with no
+    /// answer, print what each answer it offers would allow, and change
+    /// nothing.
     Resolve {
         /// The request.
         approval: reference::Ref<oath_core::ids::ApprovalRequestId>,
         /// The answer.
         #[arg(value_enum)]
-        answer: Answer,
+        answer: Option<Answer>,
     },
     /// Show one of your approval requests and everything its call sends,
     /// which `oath session show` bounds: every character you could not see
@@ -1303,9 +1358,9 @@ struct RunArgs {
     ///
     /// Naming one here is the consent to send this workspace's content to the
     /// Anthropic API. Its limits are declared with `--context-limit` and
-    /// `--output-limit`, because nothing in this program assumes what a model
-    /// can do. The key is read from the keyring entry `oath`/`<--credential>`,
-    /// then from `--credential-env`.
+    /// `--output-limit`, because nothing in this program assumes what a
+    /// model can do. The key is read from the keyring entry
+    /// `oath`/`<--credential>`, then from `--credential-env`.
     #[arg(long, value_name = "MODEL")]
     anthropic_model: Option<String>,
 
@@ -1426,6 +1481,12 @@ enum SessionCommand {
     },
     /// Run one continuation.
     ///
+    /// Waits for the turn's end, printing what it shows, and exits with its
+    /// code: 0 when it completed, and for anything else the code
+    /// guide/headless.md lists, 7 for a failed turn, 8 for a rate or plan
+    /// limit, 6 for a wait on you under --no-wait. `-` reads the prompt from
+    /// standard input.
+    ///
     /// With `--mcp-prompt <integration>.<prompt>`, invoke an MCP prompt as
     /// you, with `--arg name=value` for each of its arguments: the host
     /// gets it before your message is recorded, and the agent is shown its
@@ -1435,8 +1496,8 @@ enum SessionCommand {
         /// The session.
         session: SessionRef,
 
-        /// What to say to the agent.
-        #[arg(required_unless_present = "mcp_prompt")]
+        /// What to say to the agent; `-`, or none with standard input not a
+        /// terminal, reads it from standard input.
         instruction: Option<String>,
 
         /// An MCP prompt to invoke, `<integration>.<prompt>`.
@@ -1446,6 +1507,14 @@ enum SessionCommand {
         /// An argument of the MCP prompt, `name=value`; repeat for each.
         #[arg(long = "arg", requires = "mcp_prompt")]
         args: Vec<String>,
+
+        #[command(flatten)]
+        output: headless::TurnOutput,
+
+        /// Through a daemon, return once the prompt is recorded, leaving
+        /// the turn to run there.
+        #[arg(long, conflicts_with = "no_wait")]
+        detach: bool,
 
         #[command(flatten)]
         run: RunArgs,
@@ -1459,6 +1528,9 @@ enum SessionCommand {
     Resume {
         /// The session.
         session: SessionRef,
+
+        #[command(flatten)]
+        output: headless::TurnOutput,
 
         #[command(flatten)]
         run: RunArgs,
@@ -1755,11 +1827,12 @@ enum SessionCommand {
         /// The session.
         session: SessionRef,
     },
+    // The basic shell.
     /// Watch a session and prompt it, through a daemon.
     ///
-    /// The basic shell. Closing it leaves the session running, and reopening it
-    /// hands back the position it left at, so the second run continues rather
-    /// than starting blank.
+    /// Closing it leaves the session running, and reopening it hands back
+    /// the position it left at, so the second run continues rather than
+    /// starting blank.
     Attach {
         /// The session.
         session: SessionRef,
@@ -1885,9 +1958,8 @@ enum SchemaCommand {
         #[arg(long, default_value = "schemas", value_name = "DIR")]
         out: PathBuf,
     },
+    // The CI drift check.
     /// Fail if the schemas on disk differ from what this build generates.
-    ///
-    /// The CI drift check.
     Check {
         /// Where the checked-in schemas live.
         #[arg(long, default_value = "schemas", value_name = "DIR")]
@@ -1967,9 +2039,27 @@ fn main() -> ExitCode {
             // Written to stderr rather than traced: a CLI failure is for the
             // person running it, not for the log pipeline.
             eprintln!("oath: {error}");
-            ExitCode::from(FAILURE)
+            // A command that runs a turn ends by the table a script reads;
+            // every other keeps 1.
+            if runs_a_turn(&cli.command) {
+                ExitCode::from(headless::error_code(&error))
+            } else {
+                ExitCode::from(FAILURE)
+            }
         }
     }
+}
+
+/// Whether `command` runs a turn, and so ends by [`headless::EXIT_CODES`].
+const fn runs_a_turn(command: &Command) -> bool {
+    matches!(
+        command,
+        Command::Session(
+            SessionCommand::Prompt { .. }
+                | SessionCommand::Resume { .. }
+                | SessionCommand::Answer { .. }
+        )
+    )
 }
 
 fn run(cli: &Cli) -> Result<(), CliError> {
@@ -2029,6 +2119,11 @@ fn run(cli: &Cli) -> Result<(), CliError> {
             if let Some(log) = daemon_log::path(&data) {
                 println!("log       {}", log.display());
             }
+            // Each store's latest move of schema, and the copy kept from
+            // before it.
+            for line in backup::status_lines(&data) {
+                println!("{line}");
+            }
             // The host's live kernels.
             for line in python_packages::live_kernel_lines(&data, 10) {
                 println!("{line}");
@@ -2078,6 +2173,10 @@ fn run(cli: &Cli) -> Result<(), CliError> {
         Command::Version => {
             let protocol = oath_protocol::ProtocolVersion::CURRENT;
             println!("oath {}", env!("CARGO_PKG_VERSION"));
+            // What was built, from what: `build.rs`.
+            println!("commit {}", env!("OATH_BUILD_COMMIT"));
+            println!("target {}", env!("OATH_BUILD_TARGET"));
+            println!("profile {}", env!("OATH_BUILD_PROFILE"));
             println!("protocol {}.{}", protocol.major, protocol.minor);
             println!("schema {}", oath_store::migration::target_version());
             Ok(())
@@ -2161,8 +2260,15 @@ fn run(cli: &Cli) -> Result<(), CliError> {
         }
 
         // A read, from the daemon serving or the store, as `oath session show`
-        // reads each.
-        Command::Approval(ApprovalCommand::Show { approval }) => {
+        // reads each. With no answer, `resolve` prints each answer's reach
+        // before one is chosen, from the same read.
+        Command::Approval(
+            shown @ (ApprovalCommand::Show { approval }
+            | ApprovalCommand::Resolve {
+                approval,
+                answer: None,
+            }),
+        ) => {
             let approval_id = approval.id();
             let inspected = match &remote {
                 Some(endpoint) => {
@@ -2207,7 +2313,11 @@ fn run(cli: &Cli) -> Result<(), CliError> {
                     .map_err(CliError::Daemon)?
                 }
             };
-            print_approval_whole(&inspected);
+            if matches!(shown, ApprovalCommand::Resolve { .. }) {
+                print_approval_reach(&inspected);
+            } else {
+                print_approval_whole(&inspected);
+            }
             Ok(())
         }
 
@@ -2616,7 +2726,7 @@ fn run(cli: &Cli) -> Result<(), CliError> {
             let outcome = run_turn_telling(cli, &runtime, |cancellation| {
                 SessionRuntime::resume(&runtime, session.id(), cancellation)
             })?;
-            report_turn(&outcome, session.id(), cli)
+            report_turn(&outcome, session.id(), cli, headless::TurnOutput::default())
         }
 
         Command::Session(SessionCommand::List {
@@ -3386,6 +3496,8 @@ fn run(cli: &Cli) -> Result<(), CliError> {
             instruction,
             mcp_prompt,
             args,
+            output,
+            detach,
             run,
         }) if remote.is_some() => {
             let endpoint = remote.clone().expect("guarded above");
@@ -3394,20 +3506,22 @@ fn run(cli: &Cli) -> Result<(), CliError> {
             // configure a daemon at `daemon run`, not one command at a time.
             let _ = run;
             let invoked = invoked_prompt(mcp_prompt.as_deref(), args)?;
-            let prompted = block_on_client(&endpoint, |client| async move {
-                client
-                    .call(Request::SessionPrompt(SessionPromptParams {
-                        session_id: session.id(),
-                        text: instruction.clone().unwrap_or_default(),
-                        attachments: Vec::new(),
-                        integration_prompt: invoked,
-                    }))
-                    .await
-            })?;
-            if let Response::SessionPrompt(result) = prompted {
-                println!("recorded at {}", result.cursor);
-            }
-            Ok(())
+            let text = headless::prompt_text(instruction.as_deref(), invoked.is_some())?;
+            // It waits for the turn's end and exits by the table, or with
+            // `--detach` returns once the prompt is recorded.
+            let watch = headless::Watch {
+                endpoint,
+                session: session.id(),
+                request: Request::SessionPrompt(SessionPromptParams {
+                    session_id: session.id(),
+                    text,
+                    attachments: Vec::new(),
+                    integration_prompt: invoked,
+                }),
+                output: *output,
+                detach: *detach,
+            };
+            block_on_multi(headless::watch(watch))
         }
 
         Command::Session(SessionCommand::New { objective, run }) => {
@@ -3449,9 +3563,19 @@ fn run(cli: &Cli) -> Result<(), CliError> {
             instruction,
             mcp_prompt,
             args,
+            output,
+            detach,
             run,
         }) => {
+            if *detach {
+                return Err(CliError::Usage(
+                    "--detach is for a prompt through a daemon: a command that is its own host \
+                     ends its turn with it"
+                        .to_owned(),
+                ));
+            }
             let invoked = invoked_prompt(mcp_prompt.as_deref(), args)?;
+            let instruction = headless::prompt_text(instruction.as_deref(), invoked.is_some())?;
             // This process is about to host the runtime, so it needs a model,
             // and it must not be the second host writing the same state.
             required_model(run)?;
@@ -3459,22 +3583,27 @@ fn run(cli: &Cli) -> Result<(), CliError> {
             let runtime = build_runtime(cli, run)?;
 
             // Printed before anything runs. Authorization auditable, and the
-            // person who typed the command is the audience.
+            // person who typed the command is the audience; under `--json` on
+            // standard error, which is the person's.
             let grants = runtime
                 .grants_for(session.id())
                 .map_err(CliError::Runtime)?;
-            if grants.is_empty() {
-                println!("granted: nothing");
+            let granted = if grants.is_empty() {
+                "granted: nothing".to_owned()
             } else {
                 let names: Vec<String> = grants.iter().map(|g| g.capability.to_string()).collect();
-                println!("granted: {}", names.join(", "));
+                format!("granted: {}", names.join(", "))
+            };
+            if output.json {
+                eprintln!("{granted}");
+            } else {
+                println!("{granted}");
             }
 
             // This host ends with the command: what it started ends with it.
             // A call from Python that asks its person, or needs their
             // sign-in, waits inside its execution, and so does this command,
             // saying so.
-            let instruction = instruction.clone().unwrap_or_default();
             let outcome = run_turn_telling(cli, &runtime, |cancellation| async {
                 match invoked {
                     // The person at their terminal invokes it, as the
@@ -3501,23 +3630,26 @@ fn run(cli: &Cli) -> Result<(), CliError> {
                     }
                 }
             });
-            report_turn(&outcome?, session.id(), cli)
+            report_turn(&outcome?, session.id(), cli, *output)
         }
 
-        Command::Session(SessionCommand::Resume { session, .. }) if remote.is_some() => {
+        Command::Session(SessionCommand::Resume {
+            session, output, ..
+        }) if remote.is_some() => {
             // `session.resume`: refused, naming the approvals, while any is
-            // still pending.
+            // still pending. The turn it continues is followed to its end, as a
+            // prompt's is.
             let endpoint = remote.clone().expect("guarded above");
             let session_id = session.id();
-            block_on_client(&endpoint, |client| async move {
-                client
-                    .call(Request::SessionResume(
-                        oath_protocol::command::SessionResumeParams { session_id },
-                    ))
-                    .await
-            })?;
-            println!("resumed; the turn's events say what it did");
-            Ok(())
+            block_on_multi(headless::watch(headless::Watch {
+                endpoint,
+                session: session_id,
+                request: Request::SessionResume(oath_protocol::command::SessionResumeParams {
+                    session_id,
+                }),
+                output: *output,
+                detach: false,
+            }))
         }
 
         Command::Session(SessionCommand::Cancel { session, .. }) if remote.is_some() => {
@@ -3557,6 +3689,9 @@ fn run(cli: &Cli) -> Result<(), CliError> {
         Command::Model(ModelCommand::Discover(args)) => setup::discover(args),
         Command::Model(ModelCommand::Add(args)) => setup::add(args),
         Command::Setup(args) => setup::setup(cli, args),
+        Command::Uninstall(args) => uninstall::run(cli, *args),
+        Command::Backup(args) => backup::backup(cli, args),
+        Command::Restore(args) => backup::restore(cli, args),
         Command::Model(ModelCommand::Accounts) => accounts::list(),
         Command::Model(ModelCommand::Catalog { account }) => accounts::catalog(account),
         Command::Model(ModelCommand::Import {
@@ -3575,7 +3710,11 @@ fn run(cli: &Cli) -> Result<(), CliError> {
             Ok(())
         }
 
-        Command::Session(SessionCommand::Resume { session, run }) => {
+        Command::Session(SessionCommand::Resume {
+            session,
+            output,
+            run,
+        }) => {
             required_model(run)?;
             refuse_if_a_daemon_is_serving(cli)?;
             let runtime = build_runtime(cli, run)?;
@@ -3584,7 +3723,7 @@ fn run(cli: &Cli) -> Result<(), CliError> {
                 runtime.resume_as(oath_core::principal::LOCAL_USER, session.id(), cancellation)
             })?;
             match outcome {
-                Some(outcome) => report_turn(&outcome, session.id(), cli),
+                Some(outcome) => report_turn(&outcome, session.id(), cli, *output),
                 None => {
                     println!("resumed; no turn was waiting");
                     Ok(())
@@ -4082,6 +4221,35 @@ fn print_approval_question(pending: &oath_protocol::dto::PendingApproval) {
             describe_taint(taint)
         );
     }
+}
+
+/// What `oath approval resolve` with no answer prints: the question, and each
+/// answer it offers with what it would allow, as the shell's panel shows them,
+/// and the command that gives one.
+fn print_approval_reach(inspected: &oath_protocol::command::ApprovalInspectResult) {
+    let pending = &inspected.approval;
+    print_approval_question(pending);
+    if !inspected.pending {
+        println!("          answered or ended: it no longer waits");
+        return;
+    }
+    println!("  answers, each with what it would allow:");
+    for line in oath_tui::render::reach_lines(&pending.capability, &pending.reach) {
+        println!("{line}");
+    }
+    let mut offered: Vec<&str> = pending
+        .reach
+        .iter()
+        .map(|reach| oath_tui::render::answer_word(reach.answer))
+        .collect();
+    if offered.is_empty() {
+        offered.push("deny");
+    }
+    println!(
+        "  answer with `oath approval resolve {} <{}>`",
+        pending.approval_id,
+        offered.join("|")
+    );
 }
 
 /// One approval whole, as `oath approval show` prints it: the question, whether
@@ -5801,12 +5969,82 @@ fn block_on<T>(
         .map_err(CliError::Runtime)
 }
 
-/// Print how a turn ended, and fail the command if it produced no result.
+/// Print how a turn ended, and end the command by the table a script reads
+/// ([`headless::EXIT_CODES`]): a turn that did not complete fails it with its
+/// code; one that waits ends it with `6` under `--no-wait`, and otherwise with
+/// `0`, as the module says. Under `--json` its frames, a `waiting` record for a
+/// wait and its `result` are written instead of these lines.
 fn report_turn(
     outcome: &oath_runtime::TurnOutcome,
     session: SessionId,
     cli: &Cli,
+    output: headless::TurnOutput,
 ) -> Result<(), CliError> {
+    let (frames, mut ended) =
+        headless::turn_of_store(&Arc::new(open_database(cli)?), session, outcome.turn_id)?;
+    let waits = outcome.status == oath_core::session::TurnStatus::Waiting;
+    if waits {
+        // A waiting turn has no `turn.completed` yet: it is not ended.
+        ended.outcome = Some(oath_protocol::dto::TurnOutcome::Waiting);
+    }
+    // A wait on a process or a child is no person's, so never `6`.
+    let on_person = outcome.paused
+        || outcome.waiting_on_question.is_some()
+        || outcome.waiting_on_sign_in.is_some()
+        || !outcome.waiting_on.is_empty();
+    let code = if waits {
+        if output.no_wait && on_person {
+            headless::WAITING
+        } else {
+            headless::COMPLETED
+        }
+    } else if ended.outcome.is_some() {
+        // The ledger's end, whose ending names the attempts' classes.
+        ended.code()
+    } else {
+        headless::turn_code(oath_protocol::dto::TurnOutcome::from(outcome.outcome), None)
+    };
+    let ends = |code: u8| -> Result<(), CliError> {
+        if code == headless::COMPLETED {
+            return Ok(());
+        }
+        Err(CliError::Ended {
+            code,
+            message: if code == headless::WAITING {
+                format!(
+                    "the turn waits on you, kept: once it is answered, `oath session resume \
+                     {session}` goes on"
+                )
+            } else {
+                format!(
+                    "the turn ended {:?} rather than completing (exit {code}: {})",
+                    outcome.outcome,
+                    headless::meaning(code)
+                )
+            },
+        })
+    };
+    if output.json {
+        for frame in &frames {
+            headless::record(&headless::frame_record(frame));
+        }
+        if waits {
+            headless::record(&serde_json::json!({
+                "type": "waiting",
+                "session": session,
+                "approvals": outcome.waiting_on,
+                "questions": outcome.waiting_on_question.into_iter().collect::<Vec<_>>(),
+                "sign_ins": outcome.waiting_on_sign_in.into_iter().collect::<Vec<_>>(),
+                "processes": outcome.waiting_on_processes,
+                "paused": outcome.paused,
+            }));
+        }
+        headless::record(&headless::result_record(session, &ended, code));
+        if let Some(failure) = &outcome.failure {
+            eprintln!("{failure}");
+        }
+        return ends(code);
+    }
     println!(
         "turn {} {:?} ({} model call(s), {} tool call(s))",
         outcome.turn_id, outcome.outcome, outcome.model_calls, outcome.tool_calls
@@ -5820,7 +6058,7 @@ fn report_turn(
         eprintln!("{failure}");
     }
     match outcome.status {
-        oath_core::session::TurnStatus::Completed => Ok(()),
+        oath_core::session::TurnStatus::Completed => ends(code),
         // Not a failure: the turn holds a call for an approval.
         oath_core::session::TurnStatus::Waiting if outcome.paused => {
             // The session was paused while the turn ran: what was in flight
@@ -5828,7 +6066,7 @@ fn report_turn(
             println!();
             println!("waiting   the session is paused");
             println!("run `oath session resume {session}` to continue it");
-            Ok(())
+            ends(code)
         }
         // The agent asked its person a question: its words, and how to answer.
         oath_core::session::TurnStatus::Waiting if outcome.waiting_on_question.is_some() => {
@@ -5851,7 +6089,7 @@ fn report_turn(
                 "answer with `oath session answer {session} {question_id} <answer>`, or \
                  prompt the session with your answer"
             );
-            Ok(())
+            ends(code)
         }
         // It waits for a background process to end: a host that stays up
         // resumes it when one does; this one ends its processes as it stops, so
@@ -5879,7 +6117,7 @@ fn report_turn(
                  `oath extension login {name}`, then run `oath session resume {session}`; \
                  or decline with `oath extension login {name} --decline`, which fails it"
             );
-            Ok(())
+            ends(code)
         }
         oath_core::session::TurnStatus::Waiting if !outcome.waiting_on_processes.is_empty() => {
             println!();
@@ -5890,7 +6128,7 @@ fn report_turn(
                 "the turn goes on once one ends; a daemon resumes it then, or run \
                  `oath session resume {session}`"
             );
-            Ok(())
+            ends(code)
         }
         oath_core::session::TurnStatus::Waiting => {
             println!();
@@ -5901,13 +6139,12 @@ fn report_turn(
                 "answer each with `oath approval resolve <approval>`, then run \
                  `oath session resume {session}`"
             );
-            Ok(())
+            ends(code)
         }
         // A turn that did not produce a result is a failed command, so a
-        // script driving this can tell without parsing the text.
-        _ => Err(CliError::TurnDidNotComplete {
-            outcome: format!("{:?}", outcome.outcome),
-        }),
+        // script driving this can tell without parsing the text, by its
+        // code.
+        _ => ends(code),
     }
 }
 
@@ -5927,7 +6164,10 @@ fn authority_request(command: &Command) -> Result<(Request, Option<PathBuf>), Cl
         Ok((path.display().to_string(), path))
     };
     Ok(match command {
-        Command::Approval(ApprovalCommand::Resolve { approval, answer }) => (
+        Command::Approval(ApprovalCommand::Resolve {
+            approval,
+            answer: Some(answer),
+        }) => (
             Request::ApprovalResolve(ApprovalResolveParams {
                 approval_id: approval.id(),
                 answer: (*answer).into(),
@@ -7016,8 +7256,10 @@ enum CliError {
     #[error("no {entity} with id {id}")]
     NotFound { entity: &'static str, id: String },
 
-    #[error("the turn ended {outcome} rather than completing")]
-    TurnDidNotComplete { outcome: String },
+    /// A turn that did not complete, with its exit code by the table
+    /// ([`headless::EXIT_CODES`]).
+    #[error("{message}")]
+    Ended { code: u8, message: String },
 
     /// No deployment is declared and none is named by a flag: where the
     /// host looked, and `oath setup`.
@@ -7069,6 +7311,11 @@ enum CliError {
     /// A command's arguments that do not say what it needs.
     #[error("{0}")]
     Usage(String),
+
+    /// A backup that could not be taken, or one that is not restored,
+    /// saying why.
+    #[error("{0}")]
+    Backup(String),
 
     /// An identifier a person wrote that names none, or more than one, saying
     /// which.
@@ -7217,7 +7464,8 @@ mod tests {
             Command::Open(OpenArgs {
                 session: None,
                 new: false,
-                from_start: false
+                from_start: false,
+                plain: false
             })
         ));
         assert!(matches!(

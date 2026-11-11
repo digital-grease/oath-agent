@@ -1,0 +1,13 @@
+# How the agent's context is put together: ~/.config/oath/harness.toml, or
+# /etc/oath/harness.toml. It must give a version above the policy beneath
+# it, the system's or the built-in one, version 1, and any of the tables
+# [ranking], [recall], [context] and [tools], each whole; the tables it
+# leaves out are the one beneath's. `oath eval policy` shows what is in
+# effect, and `oath eval promote` writes this file from an experiment.
+schema_version = 1
+version = 2
+
+[context]
+optional_cap_tokens = 12000
+optional_share = 0.5
+transcript_tail_messages = 20

@@ -1,0 +1,11 @@
+# What evaluation's own agents may spend: ~/.config/oath/eval.toml, or
+# /etc/oath/eval.toml, whose figure is a ceiling on yours. Never a
+# project's. Prices are the deployments' declared ones, in millionths of a
+# currency unit; without a budget only a deployment that costs nothing runs
+# them.
+schema_version = 1
+
+[budget]
+monthly_micros = 2000000
+# The deployment they run on; without one, the first that fits.
+deployment = "compatible"

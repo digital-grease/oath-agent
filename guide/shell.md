@@ -1,0 +1,317 @@
+# The shell
+
+`oath` with no command opens the shell on the folder you run it in: the
+latest active session there, or a new one that your first prompt starts.
+`oath --new` starts a new one whatever exists, and `oath <session>` opens
+the one you name, by its short id, six or more of its last digits, or
+`last`.
+
+On a terminal the shell is a full-screen client. Where it cannot be, it is
+the line shell, which reads a line per prompt and prints a line per event.
+
+## The screen
+
+From the top:
+
+- **The transcript**: everything the client has shown since it opened, a
+  recap of the session's last exchange first. Your prompts start with
+  `>`, the agent's answers with `<`, and an answer is drawn as it streams.
+- **The questions panel**, on the transcript's right when the terminal is
+  at least 120 columns wide; narrower, a box over the transcript's foot
+  while a question waits (see Questions and answers below).
+- **The input box**, where you type a prompt or a `:` command.
+- **The status bar**: the session's short id and its folder, and what the
+  client has to tell you, a search's count or a copy.
+
+From 60 columns by 16 rows the screen is as above. Below that the input box
+is one line and the status bar shows the short id alone; below 40 by 10 the
+client says the terminal is too small and draws everything again once it is
+larger. Nothing that arrives meanwhile is lost.
+
+## Typing
+
+Type a prompt in the input box and press Enter to send it, whatever lines
+it holds. An empty one sends nothing. Alt-Enter or Ctrl-J starts a new line,
+and so does Enter after a `\` at a line's end, the backslash dropped. A
+pasted block goes into the box whole, its lines kept, and is never sent by
+its own line breaks: Enter sends it. The box is three rows high and grows
+with what it holds to a third of the screen.
+
+It edits as a shell's line does, over several lines: the arrows, Home and
+End, Ctrl-A and Ctrl-E, Ctrl-W, Ctrl-U and Ctrl-K, Alt-B and Alt-F by words.
+A wide character takes the columns it is drawn in.
+
+Commands start with `:`, as in the line shell: `:quit` leaves, `:sessions`
+lists the folder's sessions, `:resume` continues a task the daemon held for
+you, `:cancel` cancels the running turn, and `:undo`, `:show`, `:accept`,
+`:signin` and the rest work as they do there. The client's own are never
+sent as a prompt:
+
+- `:edit` composes a prompt in your editor, as Ctrl-X Ctrl-E does with what
+  the box holds: `$VISUAL`, else `$EDITOR`, else `vi`, on a file only you
+  can read in the runtime directory. Once the editor ends the client takes
+  the screen again and sends what you saved, once, and nothing if you saved
+  nothing; the file is removed.
+- `:open <path>[:<line>]` opens a file of the session's folder in your
+  editor at a line, and `:open <n>` the `n`th that `:changes` lists.
+- `:changes` lists the files the latest turn changed, each with its first
+  changed line.
+- `:history clear` empties the history.
+- `:copy file` writes a copy to a file (see Copying below).
+- `:help` shows the keys and the commands, as F1 does.
+- `:drop` discards a prompt held while a question waits.
+
+Every command is in the table under Commands below.
+
+## Questions and answers
+
+Every question the session waits on you for, an approval, a question its
+agent asked you or a sign-in to an MCP server, is listed in the questions
+panel, oldest first, the selected one opened. A question arriving never
+takes the focus from the input box: the panel shows it, the status bar
+counts it, and you move to it with Tab, Ctrl-Q or a click. On a terminal
+narrower than 120 columns the panel opens over the transcript's foot when a
+question arrives and closes when none waits; Esc closes it and Ctrl-Q
+opens it again.
+
+An approval is shown with each answer it offers and what that answer would
+allow, before you choose it:
+
+```text
+? process.exec: build the crate
+  d  deny
+  o  once     this call only: process.exec on workspace ...
+  t  task     process.exec on workspace ... until this task ends
+  s  session  process.exec on workspace ... until this session ends
+  p  policy   a standing rule for you: process.exec on workspace ..., in every session, until you withdraw it
+  d o t s p to answer, Enter for all it sends
+```
+
+Press an answer's letter, or move to it with Up and Down and press Enter,
+or click it. `policy` makes a standing rule, so the panel asks once more:
+press `p` again to make it, or Esc to leave the approval unanswered. From
+the input box, `:a <letter>` answers the oldest approval and
+`:a <approval> <letter>` the one named by its short id; `:a p` asks once
+more in the panel, and `:a p yes` is your second yes. Enter on the approval
+itself, or `:show approval <approval>`, shows everything its call would
+send, scrolled with the arrows and searched with `/`; Esc closes it. An
+answer the host did not say the reach of is not offered; deny always is.
+`oath approval resolve <approval>` with no answer prints the same lines in
+another terminal, and `oath policy rules` lists the standing rules you
+made, `oath policy withdraw` withdrawing one.
+
+A prompt you type while a question waits is not taken for its answer: it is
+held, shown above the input box, and sent once the turn ends and nothing
+waits. `:drop` discards it.
+
+A question the agent asked you is answered in the input box, but only once
+you choose it: Enter on it in the panel turns the input box to its answer,
+labelled with the question; your next Enter sends it, and Esc turns the box
+back to a prompt. A sign-in is begun by Enter, as `:signin` begins it, and
+declined by `d`, as `:decline` declines it.
+
+In the line shell the same questions are printed with their answers, and
+answered with `:a`, `:a <letter> yes` for a standing rule, and
+`:answer <question> <words>`.
+
+## History
+
+Every prompt and command you send is kept in
+`$XDG_STATE_HOME/oath/shell_history` (`~/.local/state/oath/shell_history`),
+the latest 1,000, so the next client has them too. The file is yours alone,
+`0600` in a directory `0700`; a file or directory another user could read is
+not used, and the client says so. Up on the box's first line and Down on its
+last walk the history, and Down past the latest gives back what you were
+typing. Ctrl-R searches it: type to narrow, Ctrl-R or Up for an older match,
+Down for a newer, Enter puts the match in the box without sending it, Esc
+closes. `[shell] history = 0` keeps none.
+
+## Cancelling and leaving
+
+Ctrl-C clears the box. On an empty box with a turn running it cancels the
+turn, as `:cancel` does, and the status bar says so; a second Ctrl-C within
+two seconds leaves the client. Ctrl-D on an empty box leaves the client; the
+session goes on. Ctrl-Z leaves the screen and suspends the client; `fg`
+brings it back.
+
+## Opening a changed file
+
+A tool call that changed a file names it with its first changed line, as
+`tool patch src/lib.rs:12`. Select it in the transcript and press `o` to
+open the file in your editor at that line. The file is the session's folder
+joined with the path the call named, and one that resolves anywhere outside
+the folder, by `..` or a link, is not opened.
+
+The editor is `[shell] open`, a program and its arguments with `{path}` and
+`{line}` where the file and the line go, run without a shell. Without it the
+client runs `$VISUAL`, else `$EDITOR`, else `vi`, with `+{line} {path}`, the
+form vi, Vim, Neovim, nano and Emacs take; an editor taking another form is
+set with `open`. The client leaves the screen while a terminal editor runs
+and takes it again once the editor ends; with `[shell] open_wait = false` it
+starts a graphical editor and goes on.
+
+## Keys
+
+The client's keys are one table, the one F1 and `:help` show. Tab moves
+between the input box, the transcript and the questions panel, and Esc goes
+back to the input box.
+
+| Keys | Where | What they do |
+|---|---|---|
+| F1 | everywhere | show the keys; Esc closes |
+| `?` | the transcript, the panel | show the keys; in the input box it is a character of the prompt |
+| PageUp | everywhere | scroll the transcript a page up |
+| PageDown | everywhere | scroll it a page down |
+| Shift-Up | everywhere | scroll the transcript a line up |
+| Shift-Down | everywhere | scroll it a line down |
+| Tab | everywhere | move the focus: the input box, the transcript, the panel |
+| Shift-Tab | everywhere | move the focus back |
+| Esc | everywhere | close the search, the history or the keys; else back to the input box |
+| Ctrl-C | everywhere | clear the prompt; on an empty one cancel the running turn, and again within two seconds leave |
+| Ctrl-D | everywhere | on an empty prompt leave the client; the session goes on |
+| Ctrl-Z | everywhere | leave the screen and suspend; `fg` brings it back |
+| Enter | the input box | send the prompt, whatever lines it holds; after a `\` at a line's end, a new line |
+| Alt-Enter, Ctrl-J | the input box | add a line |
+| Left | the input box | a character back |
+| Right | the input box | a character forward |
+| Up | the input box | a line up; on the first line, the prompt sent before |
+| Down | the input box | a line down; on the last line, the prompt sent after |
+| Home, Ctrl-A | the input box | the line's start |
+| End, Ctrl-E | the input box | the line's end |
+| Alt-B, Ctrl-Left | the input box | a word back |
+| Alt-F, Ctrl-Right | the input box | a word forward |
+| Backspace, Ctrl-H | the input box | delete the character before the cursor |
+| Delete | the input box | delete the character under the cursor |
+| Ctrl-W | the input box | delete the word before the cursor |
+| Ctrl-U | the input box | delete to the line's start |
+| Ctrl-K | the input box | delete to the line's end |
+| Ctrl-R | the input box | search the prompts sent before: type to narrow, Ctrl-R or Up for an older one, Down a newer, Enter takes it, Esc closes |
+| Ctrl-X Ctrl-E | the input box | compose the prompt in your editor, as `:edit` does |
+| Up | the transcript | select the message above |
+| Down | the transcript | select the message below |
+| Home | the transcript | go to the transcript's start |
+| End | the transcript | go to its end |
+| `/` | the transcript | search it as you type; Enter keeps the search, Esc closes it |
+| `n` | the transcript | the next match |
+| `N` | the transcript | the previous match |
+| `y` | the transcript | copy the selected message |
+| `Y` | the transcript | copy the latest answer |
+| `o` | the transcript | open the file the selected tool call changed in your editor, at its line |
+| Ctrl-Q | everywhere | open the questions panel and move to it; a question arriving never takes the focus |
+| Up | the panel | the question or answer above |
+| Down | the panel | the question or answer below |
+| Enter | the panel | on an answer, give it; on an approval, show all its call sends; on a question, answer it in the input box; on a sign-in, sign in |
+| `d` | the panel | deny the selected approval, or decline the sign-in |
+| `o` | the panel | allow it once, this call only |
+| `t` | the panel | allow it for the task |
+| `s` | the panel | allow it for the session |
+| `p` | the panel | allow it from now on, a standing rule for you; `p` again makes it, Esc keeps it unanswered |
+
+## Commands
+
+A line that starts with `:` is a command, never sent as a prompt; one that
+names no command is refused, and `:help` lists them. The full-screen client
+takes every command the line shell does and its own; the editor offers the
+few it can as its `/` commands.
+
+| Command | Where | What it does |
+|---|---|---|
+| `:help` | both shells | list the commands, and in the full-screen client the keys |
+| `:quit` | both shells | leave; the session goes on |
+| `:a [<approval>] <d\|o\|t\|s\|p> [yes]` | both shells | answer the oldest pending approval, or the one named: deny, once, task, session or policy; a policy answer, a standing rule, is sent only with yes |
+| `:answer <question> <words>` | both shells | answer the agent's question named with your words |
+| `:drop` | the full-screen client | discard the prompt held while a question waits |
+| `:show approval <approval>` | both shells | show an approval whole, everything its call sends, as `oath approval show` does |
+| `:cancel` | both shells | cancel the running turn, as `oath session cancel` does |
+| `:pause` | both shells | pause the session: its turn stops at the next step, until `:resume` |
+| `:resume` | both shells | resume a paused session, or continue a task the daemon held for you |
+| `:status` | both shells | the session's state, route, pending questions, processes, usage and context |
+| `:usage` | both shells | the session's tokens and calls so far |
+| `:context` | both shells | the latest context budget, as `oath context budget` shows it |
+| `:pin <model>` | both shells | hold the session's routing to a model `models.toml` declares |
+| `:unpin` | both shells | let the session's routing choose again |
+| `:sessions` | both shells | list this folder's sessions |
+| `:new` | both shells | leave this session, going on, for a new one in this folder that your next prompt starts |
+| `:verbose` | both shells | show each frame raw as well, on and off |
+| `:signin [<integration>]` | both shells | sign in to the MCP server a call waits on, printing the address to open |
+| `:decline [<integration>]` | both shells | decline the sign-in a call waits on, for this session |
+| `:show <path>` | both shells | show an instruction file an agent may have changed, as the host read it |
+| `:accept <path>` | both shells | accept the instruction file `:show` showed, as it showed it |
+| `:undo [<turn> \| before <turn>]` | both shells, the editor | show the plan of undoing the latest turn, or the one named and every later one |
+| `:undo list` | both shells | the session's history as undo sees it |
+| `:redo` | both shells, the editor | show the plan of redoing the latest undo |
+| `:restore` | both shells | make the plan the shell printed last |
+| `:publish <change set>` | both shells | publish one of the session's change sets |
+| `:prompts` | both shells | list the prompts the MCP integrations offer |
+| `/mcp.<integration>.<prompt> [name=value ...] [-- words]` | both shells, the editor | invoke an MCP prompt, with your words after -- |
+| `:edit` | the full-screen client | compose a prompt in your editor, as Ctrl-X Ctrl-E does |
+| `:open <path>[:<line>] \| <n>` | the full-screen client | open a file of the folder in your editor at a line, or the nth of `:changes` |
+| `:changes` | the full-screen client | list the files the latest turn changed, numbered for `:open <n>` |
+| `:copy file` | the full-screen client | write the selected message, else the latest answer, to a file only you can read |
+| `:history clear` | the full-screen client | empty the prompts kept across clients |
+
+`:status`, `:usage`, `:context` and `:show approval` open a box over the
+transcript in the full-screen client, closed by Esc; the line shell prints
+them.
+
+## Reading the transcript
+
+New output follows the end of the transcript only while you are at the end;
+otherwise a marker counts what arrived below, and End takes you to it.
+
+A search ignores case unless it holds a capital. Its matches are
+highlighted, and the status bar counts them.
+
+## The mouse
+
+While the client takes the mouse, the wheel scrolls the transcript under
+it, and a click focuses the pane under it or selects the message there.
+
+## Copying
+
+`y` and `Y` copy a message whole, as plain text, through the terminal's
+clipboard escape (OSC 52). Most terminals take it; inside `tmux` it needs
+`set -g set-clipboard on`. No terminal says whether it took the escape, so
+the status bar says only that a copy was sent. `:copy file` writes the same
+text, the selected message or else the latest answer, to a file only you
+can read in the runtime directory, and names it.
+
+While the client takes the mouse, your terminal's own selection is Shift and
+drag in most terminals.
+
+## Leaving
+
+`:quit` or Ctrl-D leaves the client; the session goes on. However the client
+ends, by `:quit`, a hang-up, a terminate, the daemon going away or a crash, it gives
+the terminal back as it found it, and then prints the latest 2,000 lines of
+what it showed to the terminal's normal screen, so they are in your
+scrollback, closed by the `oath session show` command that prints the rest.
+
+## Settings
+
+In `~/.config/oath/config.toml` (or the system's `/etc/oath/config.toml`):
+
+```toml
+[shell]
+history = 1000        # prompts kept across clients; 0 keeps none
+mouse = true          # false leaves the mouse to the terminal
+color = true          # false draws no colour; so does NO_COLOR
+print_on_exit = true  # false prints only the closing line when the client leaves
+open = ["nvim", "+{line}", "{path}"]  # absent: $VISUAL or $EDITOR with +{line} {path}
+open_wait = true      # false starts a graphical editor and does not wait for it
+```
+
+The client uses the sixteen colours every terminal has, and no colour at all
+with `color = false` or the `NO_COLOR` variable set.
+
+## The line shell
+
+`oath` is the line shell when its input or its output is not a terminal,
+with `TERM=dumb`, and with `oath --plain`. It reads a line per prompt, so a
+script can pipe prompts to it:
+
+```sh
+printf 'summarise the open issues\n:quit\n' | oath
+```
+
+`oath session attach <session>` is always the line shell.

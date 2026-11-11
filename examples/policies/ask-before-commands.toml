@@ -1,0 +1,18 @@
+# A policy file: ~/.config/oath/policies/*.toml, /etc/oath/policies/*.toml,
+# or a trusted project's .oath/policies/*.toml, read in name order. A rule
+# allows, denies or asks before a capability; an answer you give in the
+# shell with `policy` writes its own rule, which `oath policy rules` lists
+# and `oath policy withdraw` takes back.
+schema_version = 1
+
+# Never write where releases are configured.
+protected_paths = [".github/workflows", "release/*.toml"]
+
+# More files the agent may never read, beside the built-in list (.env,
+# private keys and the like).
+secret_paths = ["config/production/*.yaml"]
+
+# Ask before every command the agent runs.
+[[rule]]
+effect = "require_approval"
+capability = "process.exec"

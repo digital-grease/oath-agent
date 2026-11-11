@@ -89,6 +89,14 @@ libc = "0.2"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 tempfile = "3"
+# The full-screen terminal client: Ratatui draws it, crossterm is its terminal (raw mode,
+# the alternate screen, bracketed paste, the mouse, resizes and the clipboard escape), both
+# MIT, `oath-tui`'s alone. Ratatui's defaults stay off: the client needs its core and
+# widgets on crossterm, not its macros, its calendar or its layout cache. `unicode-width`
+# measures a wide character's columns, as Ratatui does.
+ratatui = { version = "0.30", default-features = false, features = ["crossterm"] }
+crossterm = { version = "0.29", default-features = false, features = ["bracketed-paste", "event-stream", "osc52"] }
+unicode-width = "0.2"
 thiserror = "2"
 # Policy files. Parsing only: nothing here writes TOML.
 toml = { version = "0.9", default-features = false, features = ["std", "parse", "serde"] }

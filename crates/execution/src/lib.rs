@@ -21,7 +21,8 @@
 //! * [`policy`] — restrictive merge, with the explanation for. A pure function the broker calls;
 //! * [`ApprovalDesk`] — the approval flow: it raises a request when the broker
 //!   answers `APPROVAL_REQUIRED`, and records an answer together with what it
-//!   mints, a grant for once, the task or the session, or a standing rule;
+//!   mints, a grant for once, the task or the session, or a standing rule, whose scope [`approval::standing_scope`] reads for
+//!   the rule and for a person shown it before they answer;
 //! * [`delegation`] — child-grant derivation: the parent's delegable authority, intersected with the child's profile ceiling,
 //!   lifetime table. The broker checks a derived grant's whole chain at use;
 //! * [`SupportedCapabilities`] — what this build can enforce. Anything else

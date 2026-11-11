@@ -91,21 +91,28 @@
 //! `daemon.configuration_changed`, its body [`dto::ConfigurationChanged`]. Its
 //! fourteenth added `SessionSummary`'s `held?`, a [`dto::HeldTask`], the hold a
 //! daemon put a session's interrupted task under, which the listing and the
-//! snapshot's session carry while nothing has moved the task. Declared
-//! `session.restore_points` and `session.undo` with their shapes,
-//! [`dto::RestorePointListing`], [`dto::RestorePlan`] and [`dto::RestoreOutcome`],
-//! and the snapshot's `continued_in?`; the seven wire vocabularies a restore
-//! carries, each the domain's converted; and the five restore events a client is
-//! sent, each body naming identities and counts, with an expiry withheld. The daemon
-//! serves the methods, which bounded the listing to one frame
-//! ([`dto::MAX_LISTING_BYTES`], its older turns and restores counted), gave an
-//! outcome that did not complete its `path?` and `reason?`, a restore point's frame
-//! its `not_kept_by`, and `changeset.publish`'s answer `waited`, whether the publish
-//! waited behind a scan, a restore or another publish of its folder.
+//! snapshot's session carry while nothing has moved the task. Its tenth's first half
+//! filled `PendingApproval`'s `reach[]` ([`dto::PendingApproval::with_reach`],
+//! [`dto::ApprovalReach::of_each`]) and joined it to `approval.requested`'s frame
+//! ([`event_body::join_reach`]), the standing rule's scope given by the caller,
+//! which reads it as the approval desk does; and added [`client_commands`], the one
+//! table of every command a client offers, which the line shell, the full-screen
+//! client and the editor's adapter read. Declared `session.restore_points` and
+//! `session.undo` with their shapes, [`dto::RestorePointListing`],
+//! [`dto::RestorePlan`] and [`dto::RestoreOutcome`], and the snapshot's
+//! `continued_in?`; the seven wire vocabularies a restore carries, each the domain's
+//! converted; and the five restore events a client is sent, each body naming
+//! identities and counts, with an expiry withheld. The daemon serves the methods,
+//! which bounded the listing to one frame ([`dto::MAX_LISTING_BYTES`], its older
+//! turns and restores counted), gave an outcome that did not complete its `path?`
+//! and `reason?`, a restore point's frame its `not_kept_by`, and
+//! `changeset.publish`'s answer `waited`, whether the publish waited behind a scan,
+//! a restore or another publish of its folder.
 
 #![forbid(unsafe_code)]
 
 pub mod client;
+pub mod client_commands;
 pub mod command;
 pub mod cursor;
 pub mod dto;
@@ -118,6 +125,7 @@ pub mod schema;
 pub mod transport;
 
 pub use client::{Client, ClientError, EventStream};
+pub use client_commands::{CLIENT_COMMANDS, ClientCommand, Offered};
 pub use command::{Method, Request, Response};
 pub use cursor::EventCursor;
 pub use envelope::{
@@ -128,6 +136,7 @@ pub use error::ProtocolErrorCode;
 pub use event_body::body as event_body;
 pub use event_body::envelope_body as event_envelope_body;
 pub use event_body::join_arguments as join_approval_arguments;
+pub use event_body::join_reach as join_approval_reach;
 pub use event_body::transient_body;
 pub use event_name::public_name;
 pub use transport::{Endpoint, TransportError};

@@ -489,6 +489,15 @@ fn a_childs_question_about_its_view_is_answered_for_the_view_once_and_the_root_a
             }
         }
     );
+    // What a person is shown a policy answer reaches before they choose it is
+    // this rule's scope, read by the function the desk makes the rule with: the
+    // root, never the view.
+    assert_eq!(
+        oath_execution::approval::standing_scope(&w.db, &always.resource_scope).unwrap(),
+        ResourceScope::Workspace {
+            workspace_id: w.workspace_id
+        }
+    );
     // And it answers the child's writes in the view from now on.
     assert!(matches!(
         broker.authorize(&in_view()),

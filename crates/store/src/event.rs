@@ -860,6 +860,10 @@ pub struct DeletedSession {
     /// stops first leaves files no row names, which the restore store's
     /// orphans' removal takes.
     pub restore_blobs: Vec<oath_core::artifact::ContentDigest>,
+    /// The store's copies taken before migrations, each of which held the
+    /// session, removed once the deletion committed
+    /// (as built).
+    pub migration_copies_removed: Vec<std::path::PathBuf>,
 }
 
 /// Publish committed events to the live bus, in the order given: the
@@ -1238,7 +1242,7 @@ impl EventWriter {
         connection.pragma_update(None, "secure_delete", "ON")?;
         let result = self.delete_session_in(&mut connection, session_id, by, confidence, now);
         connection.pragma_update(None, "secure_delete", "OFF")?;
-        let (envelopes, outcome) = result?;
+        let (envelopes, mut outcome) = result?;
         // Until a checkpoint copies those frames in, the file keeps the pages
         // as they were, and the log's older frames keep the session's pages
         // as they were written; and a page rebuilt before now keeps stale
@@ -1248,6 +1252,8 @@ impl EventWriter {
         // holding either leaves the work queued, which finishing the deletions
         // does later, and the deletion stands.
         crate::deletion::scrub_on(&self.db, &connection);
+        // Each copy taken before a migration holds the session too.
+        outcome.migration_copies_removed = self.db.remove_migration_copies();
         // In ledger order, under the writer, as `commit_all`'s.
         publish(&self.bus, &envelopes);
         drop(connection);
@@ -1339,6 +1345,7 @@ impl EventWriter {
                 .flat_map(|(_, proposals)| proposals)
                 .collect(),
             restore_blobs: removal.restore_blobs,
+            migration_copies_removed: Vec::new(),
         };
         Ok((envelopes, outcome))
     }

@@ -471,6 +471,27 @@ while keeping a newer one, undo inside a child's view, or be asked by the model
 of its own turn; and a session line is deleted one session at a time, newest
 first..
 
+## Using oath
+
+[`guide/`](guide/README.md) is the person's guide, in plain words:
+
+```console
+$ just install          # oath into ~/.local/bin, then what this machine lacks
+$ oath setup            # a model: an Anthropic key, a ChatGPT plan, an OpenAI key or a compatible server
+$ cd ~/some/project && oath
+```
+
+It covers [installing](guide/install.md) and
+[uninstalling](guide/data.md#uninstall), the [first run](guide/first-run.md),
+[every configuration file](guide/configuration.md), [the shell](guide/shell.md),
+[your editor](guide/editor.md), [the sandbox](guide/sandbox.md),
+[where data lives](guide/data.md), [headless use](guide/headless.md) with its
+exit codes and JSON lines, and [troubleshooting](guide/troubleshooting.md).
+[`examples/`](examples/README.md) holds a commented example of each file the
+host reads, which a test reads with the host's own reader. A tag `v<version>`
+the maintainer pushes builds a release binary for x86_64 Linux with its
+checksum and provenance (`.github/workflows/release.yml`).
+
 ## Building
 
 Requires the toolchain pinned in `rust-toolchain.toml`, and on Linux,
@@ -509,7 +530,7 @@ which only a test build asks for, so neither runs without its feature
 (`fault-injection` implies `test-issuer`):
 
 ```console
-$ cargo nextest run -p oath-cli --features fault-injection --test fault_matrix --test plan_accounts
+$ cargo nextest run -p oath-cli --features fault-injection --test fault_matrix --test plan_accounts --test uninstall
 ```
 
 The file tools' and the host's walkers' races, a link swapped in at the
@@ -618,6 +639,8 @@ sdk/       generated client SDKs                 (+)
 schemas/   generated protocol JSON Schemas
 scripts/   repository checks
 tests/     cross-crate fixtures and suites
+guide/     the person's guide
+examples/  an example of each file the host reads
 docs/      the architecture and design suite
 ```
 

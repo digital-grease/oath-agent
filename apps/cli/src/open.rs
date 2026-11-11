@@ -16,17 +16,25 @@
 //! `--from-start` shows the whole history instead. Bare `oath` with no
 //! deployment declared refuses before anything, as `oath session new`
 //! does.
+//!
+//! On a terminal it opens the full-screen client, which drives the same session
+//! loop; with input or output that is not a terminal, `TERM=dumb` or `--plain`,
+//! the line shell, a line per prompt (`oath_tui::client::wanted`). The client's
+//! settings are `config.toml`'s `[shell]`, read here and handed over, the
+//! client reading no file but its history, whose place in the state directory
+//! is named here, and the files `:edit` makes.
 
+use std::io::IsTerminal as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use oath_core::ids::{SessionId, short_form};
-use oath_protocol::client::Client;
+use oath_protocol::client::{Client, EventStream};
 use oath_protocol::command::{Request, Response, SessionCreateParams, SessionListParams};
 use oath_protocol::cursor::EventCursor;
 use oath_protocol::dto::{SessionState, SessionSummary};
 use oath_protocol::transport::Endpoint;
-use oath_tui::Renderer as _;
+use oath_tui::{LineSource, Renderer};
 
 use crate::{Cli, CliError, OpenArgs};
 
@@ -150,6 +158,14 @@ pub(crate) fn run(cli: &Cli, remote: Option<&Endpoint>, open: &OpenArgs) -> Resu
     };
     let from_start = open.from_start;
     let kept = data_dir.clone();
+    // The full-screen client on a terminal, the line shell otherwise.
+    let full_screen = oath_tui::client::wanted(
+        open.plain,
+        std::io::stdin().is_terminal(),
+        std::io::stdout().is_terminal(),
+        std::env::var_os("TERM").as_deref(),
+    );
+    let settings = full_screen.then(|| client_settings(&data_dir));
     let outcome = crate::block_on_multi(async move {
         let (client, events) = Client::connect(
             &endpoint,
@@ -157,86 +173,48 @@ pub(crate) fn run(cli: &Cli, remote: Option<&Endpoint>, open: &OpenArgs) -> Resu
             vec![oath_protocol::envelope::ClientCapability::SupportsMarkdown],
         )
         .await?;
-        let client = Arc::new(client);
-        let mut renderer = oath_tui::LineRenderer::new(std::io::stdout());
-        let others = here
-            .iter()
-            .filter(|session| Some(session.session_id) != target)
-            .count();
-        let more = match others {
-            0 => String::new(),
-            1 => ", 1 more here: `:sessions`".to_owned(),
-            n => format!(", {n} more here: `:sessions`"),
+        let opening = Opening {
+            client: Arc::new(client),
+            events,
+            here,
+            target,
+            named_elsewhere,
+            folder,
+            from_start,
+            kept,
         };
-        let mut input = tokio::io::BufReader::new(tokio::io::stdin());
-        let shell = match target {
-            Some(session) => {
-                let in_here = here.iter().find(|summary| summary.session_id == session);
-                let opened = in_here.or(named_elsewhere.as_ref());
-                renderer.line(&format!(
-                    "session …{} in {}{}",
-                    short_form(&session),
-                    oath_core::text::reveal(
-                        opened
-                            .and_then(|summary| summary.workspace.as_deref())
-                            .unwrap_or("no folder of this host")
-                    ),
-                    if in_here.is_some() { more.as_str() } else { "" }
+        match settings {
+            None => {
+                let mut renderer = oath_tui::LineRenderer::new(std::io::stdout());
+                let mut input = tokio::io::AsyncBufReadExt::lines(tokio::io::BufReader::new(
+                    tokio::io::stdin(),
                 ));
-                let shell = oath_tui::Shell::new(Arc::clone(&client), session);
-                if from_start {
-                    (shell, EventCursor::BEGINNING)
-                } else {
-                    (shell.recapping(), read_recap(&kept, session))
+                opening.open(&mut renderer, &mut input).await
+            }
+            Some(settings) => {
+                let (running, renderer, input) =
+                    oath_tui::client::start(settings).map_err(|source| CliError::Io {
+                        what: "the terminal".to_owned(),
+                        source,
+                    })?;
+                // The renderer and the input end with the work, which
+                // ends the client's screen.
+                let work = async move {
+                    let (mut renderer, mut input) = (renderer, input);
+                    opening.open(&mut renderer, &mut input).await
+                };
+                match running.alongside(work).await {
+                    Ok(Some(opened)) => opened,
+                    // The client left first, by a signal: the session goes
+                    // on, and nothing of this run is kept.
+                    Ok(None) => Ok(None),
+                    Err(source) => Err(CliError::Io {
+                        what: "the terminal".to_owned(),
+                        source,
+                    }),
                 }
             }
-            None => {
-                renderer.line(&format!(
-                    "no session opened in {}{more}; your first prompt starts one",
-                    oath_core::text::reveal(&folder)
-                ));
-                let Some(prompt) =
-                    oath_tui::shell::first_prompt(&client, &folder, &mut input, &mut renderer)
-                        .await?
-                else {
-                    // Nothing recorded: the person left before a prompt.
-                    if let Ok(client) = Arc::try_unwrap(client) {
-                        client.close().await;
-                    }
-                    return Ok(None);
-                };
-                let created = client
-                    .call(Request::SessionCreate(SessionCreateParams {
-                        // The host mints the principal.
-                        principal_id: None,
-                        objective: objective_of(&prompt),
-                        workspace: Some(folder.clone()),
-                    }))
-                    .await?;
-                let Response::SessionCreate(created) = created else {
-                    return Err(CliError::UnexpectedResponse {
-                        method: created.method().as_str(),
-                    });
-                };
-                let session = created.session.session_id;
-                renderer.line(&format!(
-                    "session …{} started in {}",
-                    short_form(&session),
-                    oath_core::text::reveal(&folder)
-                ));
-                (
-                    oath_tui::Shell::new(Arc::clone(&client), session).with_first_prompt(prompt),
-                    // A new session: nothing before it to replay.
-                    EventCursor::BEGINNING,
-                )
-            }
-        };
-        let (shell, resume) = shell;
-        let outcome = shell
-            .run(events, input, &mut renderer, Some(resume))
-            .await
-            .map_err(CliError::from)?;
-        Ok(Some(outcome))
+        }
     })?;
     // The positions are the client's own, kept beside it, for the session it
     // was attached to last.
@@ -249,6 +227,170 @@ pub(crate) fn run(cli: &Cli, remote: Option<&Endpoint>, open: &OpenArgs) -> Resu
         }
     }
     Ok(())
+}
+
+/// The full-screen client's settings: `config.toml`'s `[shell]`, `NO_COLOR`,
+/// `$VISUAL` and `$EDITOR`, the runtime directory and the history's file.
+fn client_settings(data_dir: &Path) -> oath_tui::client::ClientSettings {
+    let shell = &crate::config_in_effect().settings.shell;
+    oath_tui::client::ClientSettings {
+        mouse: shell.mouse,
+        color: oath_tui::client::colour(shell.color, std::env::var_os("NO_COLOR").as_deref()),
+        print_on_exit: shell.print_on_exit,
+        runtime_dir: oath_store::paths::runtime_dir(None, data_dir),
+        history: shell.history,
+        history_file: history_file(),
+        open: shell.open.clone(),
+        open_wait: shell.open_wait,
+        visual: std::env::var_os("VISUAL"),
+        editor: std::env::var_os("EDITOR"),
+    }
+}
+
+/// Where the client's history is kept: `$XDG_STATE_HOME/oath/shell_history`, or
+/// `None` where there is no state directory. A test that names no state
+/// directory of its own never writes the machine's, as its daemon's log does
+/// not: its client keeps the history in memory alone.
+fn history_file() -> Option<PathBuf> {
+    let state_named = std::env::var_os("XDG_STATE_HOME")
+        .map(PathBuf::from)
+        .is_some_and(|path| path.is_absolute());
+    crate::accounts::state_root()
+        .filter(|_| state_named || !oath_runtime::log_in_data_for_tests())
+        .map(|state| state.join(oath_tui::client::history::FILE_NAME))
+}
+
+/// What `oath` opens, once connected: the same for the line shell and the
+/// full-screen client, which differ in their renderer and their input
+/// alone.
+struct Opening {
+    client: Arc<Client>,
+    events: EventStream,
+    here: Vec<SessionSummary>,
+    target: Option<SessionId>,
+    named_elsewhere: Option<SessionSummary>,
+    folder: String,
+    from_start: bool,
+    kept: PathBuf,
+}
+
+impl Opening {
+    /// The opening line, the first prompt where no session is open, and
+    /// the shell on the session; `None` when the person left before a
+    /// prompt, nothing recorded.
+    async fn open<R, S>(
+        self,
+        renderer: &mut R,
+        input: &mut S,
+    ) -> Result<Option<oath_tui::ShellOutcome>, CliError>
+    where
+        R: Renderer,
+        S: LineSource,
+    {
+        let Self {
+            client,
+            mut events,
+            here,
+            mut target,
+            mut named_elsewhere,
+            folder,
+            from_start,
+            kept,
+        } = self;
+        // Until the person leaves, or leaves a session for a new one in the
+        // folder by `:new`, which their next prompt starts.
+        loop {
+            let others = here
+                .iter()
+                .filter(|session| Some(session.session_id) != target)
+                .count();
+            let more = match others {
+                0 => String::new(),
+                1 => ", 1 more here: `:sessions`".to_owned(),
+                n => format!(", {n} more here: `:sessions`"),
+            };
+            let shell = match target {
+                Some(session) => {
+                    let in_here = here.iter().find(|summary| summary.session_id == session);
+                    let opened = in_here.or(named_elsewhere.as_ref());
+                    renderer.line(&format!(
+                        "session …{} in {}{}",
+                        short_form(&session),
+                        oath_core::text::reveal(
+                            opened
+                                .and_then(|summary| summary.workspace.as_deref())
+                                .unwrap_or("no folder of this host")
+                        ),
+                        if in_here.is_some() { more.as_str() } else { "" }
+                    ));
+                    let shell = oath_tui::Shell::new(Arc::clone(&client), session);
+                    if from_start {
+                        (shell, EventCursor::BEGINNING)
+                    } else {
+                        (shell.recapping(), read_recap(&kept, session))
+                    }
+                }
+                None => {
+                    renderer.line(&format!(
+                        "no session opened in {}{more}; your first prompt starts one",
+                        oath_core::text::reveal(&folder)
+                    ));
+                    let Some(prompt) =
+                        oath_tui::shell::first_prompt_from(&client, &folder, input, renderer)
+                            .await?
+                    else {
+                        // Nothing recorded: the person left before a prompt.
+                        if let Ok(client) = Arc::try_unwrap(client) {
+                            client.close().await;
+                        }
+                        return Ok(None);
+                    };
+                    let created = client
+                        .call(Request::SessionCreate(SessionCreateParams {
+                            // The host mints the principal.
+                            principal_id: None,
+                            objective: objective_of(&prompt),
+                            workspace: Some(folder.clone()),
+                        }))
+                        .await?;
+                    let Response::SessionCreate(created) = created else {
+                        return Err(CliError::UnexpectedResponse {
+                            method: created.method().as_str(),
+                        });
+                    };
+                    let session = created.session.session_id;
+                    renderer.line(&format!(
+                        "session …{} started in {}",
+                        short_form(&session),
+                        oath_core::text::reveal(&folder)
+                    ));
+                    (
+                        oath_tui::Shell::new(Arc::clone(&client), session)
+                            .with_first_prompt(prompt),
+                        // A new session: nothing before it to replay.
+                        EventCursor::BEGINNING,
+                    )
+                }
+            };
+            let (shell, resume) = shell;
+            let outcome = shell
+                .run_on(&mut events, &mut *input, renderer, Some(resume))
+                .await
+                .map_err(CliError::from)?;
+            if !outcome.new_session {
+                return Ok(Some(outcome));
+            }
+            // The session left goes on, its positions kept as on leaving.
+            if let Some(cursor) = outcome.cursor {
+                crate::write_cursor(&kept, outcome.session_id, cursor)?;
+            }
+            if let Some(recap) = outcome.recap_from {
+                write_recap(&kept, outcome.session_id, recap)?;
+            }
+            target = None;
+            named_elsewhere = None;
+        }
+    }
 }
 
 #[cfg(test)]

@@ -77,14 +77,25 @@ pub struct DatabaseConfig {
     /// `oath doctor`'s `disk_space_low`: [`crate::paths::free_bytes`], which
     /// a test replaces to stand in for a disk it cannot fill.
     pub free_space: fn(&Path) -> std::io::Result<u64>,
+    /// Where the store is copied before it is migrated: by default
+    /// [`crate::backup::COPIES_DIR`] beside its file, so `state.db` in the data
+    /// directory is copied to `<data>/backups/`. There is no setting that skips
+    /// the copy.
+    pub copies: PathBuf,
 }
 
 impl DatabaseConfig {
     /// A configuration for `path` with the defaults above.
     #[must_use]
     pub fn new(path: impl Into<PathBuf>) -> Self {
+        let path = path.into();
+        let copies = path
+            .parent()
+            .unwrap_or_else(|| Path::new(""))
+            .join(crate::backup::COPIES_DIR);
         Self {
-            path: path.into(),
+            path,
+            copies,
             busy_timeout: std::time::Duration::from_secs(5),
             synchronous: SynchronousMode::Full,
             check_integrity_on_open: false,
@@ -117,6 +128,7 @@ pub struct Database {
     writer: Mutex<Connection>,
     filesystem_warning: Option<String>,
     tightened: Option<u32>,
+    migrated: Option<migration::Migrated>,
 }
 
 impl Database {
@@ -127,7 +139,10 @@ impl Database {
     /// tightened, which [`Self::notices`] says, so a store opened at a path outside
     /// the data directory is held as the data directory is; and the store
     /// is refused on a filesystem whose shared memory SQLite documents as
-    /// unsafe for its write-ahead log, and opened with a warning on FUSE.
+    /// unsafe for its write-ahead log, and opened with a warning on FUSE. A store
+    /// that holds anything and has a migration to apply is copied whole to
+    /// [`DatabaseConfig::copies`] before the first, and its migrations are refused
+    /// where no whole copy can be taken, which [`Self::migrated`] then says.
     ///
     /// # Errors
     ///
@@ -135,8 +150,9 @@ impl Database {
     /// does not take, [`StoreError::Io`] if the parent directory cannot be
     /// created, [`StoreError::UnsafeDirectory`] for a directory that is a
     /// link or another user's, [`StoreError::UnsafeFilesystem`] for a
-    /// filesystem it refuses, and [`StoreError::Migration`] if a migration
-    /// fails.
+    /// filesystem it refuses, [`StoreError::MigrationNotCopied`] if a
+    /// migration is pending and the store cannot be copied first, and
+    /// [`StoreError::Migration`] if a migration fails.
     pub fn open(config: DatabaseConfig) -> StoreResult<Self> {
         let mut tightened = None;
         if let Some(parent) = config.path.parent()
@@ -166,7 +182,22 @@ impl Database {
             }
         }
 
-        migration::apply_schema(&connection, config.schema)?;
+        // Copied first where it holds anything and has a migration to
+        // apply, and refused, migrating nothing, where it cannot be.
+        let store = config
+            .path
+            .file_stem()
+            .map_or_else(|| "store".to_owned(), |s| s.to_string_lossy().into_owned());
+        let migrated = migration::apply_schema_copying_first(
+            &connection,
+            config.schema,
+            &config.path,
+            &crate::backup::CopyFirst {
+                directory: &config.copies,
+                store: &store,
+                free_space: config.free_space,
+            },
+        )?;
 
         Ok(Self {
             path: config.path.clone(),
@@ -174,6 +205,7 @@ impl Database {
             writer: Mutex::new(connection),
             filesystem_warning,
             tightened,
+            migrated,
         })
     }
 
@@ -212,6 +244,7 @@ impl Database {
             writer: Mutex::new(connection),
             filesystem_warning,
             tightened: None,
+            migrated: None,
         })
     }
 
@@ -219,6 +252,42 @@ impl Database {
     #[must_use]
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// Remove every copy of this store taken before a migration, best
+    /// effort, returning those removed: what a session's deletion does once
+    /// it commits, since each copy holds what the deletion removed.
+    ///
+    /// **Judgment**: a copy before a migration is a record naming the deleted
+    /// session, which a person's deletion removes with every other, so the
+    /// reading that keeps nothing the person asked to have forgotten removes
+    /// the copies, and with them the way back to the build before; a person's
+    /// own `oath backup` is theirs and is not touched.
+    pub(crate) fn remove_migration_copies(&self) -> Vec<PathBuf> {
+        let store = self
+            .path
+            .file_stem()
+            .map_or_else(|| "store".to_owned(), |s| s.to_string_lossy().into_owned());
+        let Ok(found) = crate::backup::migration_copies(&self.config.copies, &store) else {
+            return Vec::new();
+        };
+        let removed: Vec<PathBuf> = found
+            .into_iter()
+            .filter(|copy| std::fs::remove_file(&copy.path).is_ok())
+            .map(|copy| copy.path)
+            .collect();
+        if !removed.is_empty() {
+            tracing::info!(copies = removed.len(), directory = %self.config.copies.display(),
+                "a deletion removed the store's copies taken before migrations, which held what it removed");
+        }
+        removed
+    }
+
+    /// What its opening migrated, from which schema to which, and the copy
+    /// it took first; `None` when nothing was pending.
+    #[must_use]
+    pub fn migrated(&self) -> Option<&migration::Migrated> {
+        self.migrated.as_ref()
     }
 
     /// How this store reads its filesystem's type, as it was opened with it.

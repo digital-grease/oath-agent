@@ -719,3 +719,46 @@ fn the_evaluation_stores_forgetting_leaves_nothing_in_its_file_or_log() {
     assert_eq!(occurrences(&file, marker), 0);
     assert_eq!(occurrences(&log, marker), 0);
 }
+
+// (as built): each copy of the store taken before a migration holds the session
+// a person deletes, so the deletion removes every one of them once it commits;
+// another store's copies and any other file beside them stay, and the
+// evaluation store's forgetting removes its own.
+#[test]
+fn a_deletion_removes_the_stores_copies_taken_before_migrations() {
+    let h = Harness::new();
+    let a = h.bootstrap();
+    message(&h, &a, "a's words");
+    let backups = h.dir.path().join("backups");
+    std::fs::create_dir_all(&backups).unwrap();
+    let copy = |name: &str| {
+        let path = backups.join(name);
+        std::fs::write(&path, b"a's words").unwrap();
+        path
+    };
+    let older = copy("state-43-20260101T000000Z.db");
+    let newer = copy("state-44-20260201T000000Z.db");
+    let eval = copy("eval-11-20260201T000000Z.db");
+    let mine = copy("notes.txt");
+    let deleted = h
+        .writer
+        .delete_session(a.session_id, a.principal_id, &unit)
+        .unwrap();
+    assert_eq!(
+        deleted.migration_copies_removed,
+        vec![older.clone(), newer.clone()]
+    );
+    assert!(!older.exists() && !newer.exists());
+    assert!(
+        eval.exists() && mine.exists(),
+        "not the operational store's"
+    );
+
+    let eval_dir = h.dir.path().join("eval");
+    let store = EvalStore::open(&eval_dir).unwrap();
+    let eval_copies = eval_dir.join("backups");
+    std::fs::create_dir_all(&eval_copies).unwrap();
+    std::fs::write(eval_copies.join("eval-11-20260201T000000Z.db"), b"x").unwrap();
+    store.forget_session(&a.session_id.to_string()).unwrap();
+    assert!(!eval_copies.join("eval-11-20260201T000000Z.db").exists());
+}

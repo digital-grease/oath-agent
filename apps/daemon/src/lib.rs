@@ -28,21 +28,23 @@
 //! store, with what its call sends read from its operation's
 //! `tool.call.requested`, serves the snapshot, `oath session show` and
 //! `approval.inspect` ([`inspect::approval`]), and the `approval.requested`
-//! frame joins the same arguments as it is projected, live and in a replay. Its
-//! eighth answers `integration.tools.accept` beside the other extension methods,
-//! lists each tool held back with what it was and what it is, and puts in a
-//! session's snapshot the tools its agents selected that are held back
-//! ([`snapshot::held_back_tools`]). Its ninth answers `instructions.show`, an
-//! instruction file as the host read it ([`inspect::instruction`]), and
-//! `instructions.accept` of one file at the digest shown; and names a held-back
-//! file's hidden characters from the content the host kept. It serves undo
-//! ([`undo`]): `session.restore_points`, a session's history as undo sees it,
-//! and `session.undo`, a restore's plan and the restore made at its digest, each
-//! the identified person's, a plan and a restore run on a blocking thread and a
-//! restore through the session's worker; the same functions answer `oath session
-//! restore-points`, `undo` and `redo` in process. A person's publish says in its
-//! answer whether it waited behind a scan, a restore or another publish of its
-//! folder.
+//! frame joins the same arguments as it is projected, live and in a replay. Both
+//! carry what each answer reaches, the standing rule's scope read by
+//! `oath_execution::approval::standing_scope`, the function the approval desk
+//! makes the rule. Its eighth answers `integration.tools.accept` beside the
+//! other extension methods, lists each tool held back with what it was and what
+//! it is, and puts in a session's snapshot the tools its agents selected that
+//! are held back ([`snapshot::held_back_tools`]). Its ninth answers
+//! `instructions.show`, an instruction file as the host read it
+//! ([`inspect::instruction`]), and `instructions.accept` of one file at the
+//! digest shown; and names a held-back file's hidden characters from the content
+//! the host kept. It serves undo ([`undo`]): `session.restore_points`, a
+//! session's history as undo sees it, and `session.undo`, a restore's plan and
+//! the restore made at its digest, each the identified person's, a plan and a
+//! restore run on a blocking thread and a restore through the session's worker;
+//! the same functions answer `oath session restore-points`, `undo` and `redo` in
+//! process. A person's publish says in its answer whether it waited behind a
+//! scan, a restore or another publish of its folder.
 //!
 //! Serves `config.inspect` with what the host read at its start,
 //! [`DaemonConfig::configuration`], through [`config_inspect_result`], the one

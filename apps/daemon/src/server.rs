@@ -3347,7 +3347,7 @@ async fn send_delta(
 /// The wire frame for a durable event, if it has a public name. A question
 /// says what the call it stalls sends: `approval.requested`'s frame joins
 /// its operation's recorded arguments, read from `db` and `events`, as the
-/// snapshot's pending approval does.
+/// snapshot's pending approval does, and what each answer reaches.
 fn frame_for(
     db: &Database,
     events: &dyn EventStore,
@@ -3378,6 +3378,19 @@ fn frame_for(
             }
             Err(error) => {
                 tracing::warn!(%error, "a question's call could not be read for its frame");
+            }
+        }
+    }
+    // What each answer reaches, as the snapshot's question says it; one whose
+    // standing scope cannot be read is sent without it, and a client offers no
+    // answer it was not told the reach of but `deny`.
+    if let DomainEvent::ApprovalRequested(asked) = &envelope.payload {
+        match oath_execution::approval::standing_scope(db, &asked.resource_scope) {
+            Ok(standing) => {
+                oath_protocol::join_approval_reach(&envelope.payload, &mut data, &standing);
+            }
+            Err(error) => {
+                tracing::warn!(%error, "a question's reach could not be read for its frame");
             }
         }
     }

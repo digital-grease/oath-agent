@@ -2,30 +2,29 @@
 //!
 //! An editor launches it and speaks the Agent Client Protocol, version 1,
 //! on its standard streams; it speaks the client protocol to the daemon,
-//! over its socket, as the local user. It is a client like the shell, and the
-//! same boundary holds it: it reaches the host only through the protocol, so it
-//! can own no canonical state, and the editor closing it leaves every session
-//! running.
+//! over its socket, as the local user. It is a client like the shell, and the same boundary
+//! holds it: it reaches the host only through the protocol, so it can own no canonical
+//! state, and the editor closing it leaves every session running.
 //!
 //! # What it translates
 //!
-//! - A session opens on the folder the editor names, created at once, loaded
-//!   with its history replayed, or resumed without it; closing one in the
-//!   editor lets go of it here and ends nothing.
+//! - A session opens on the folder the editor names, created at once, loaded with its
+//!   history replayed, or resumed without it; closing one in the editor lets go of it here
+//!   and ends nothing.
 //! - A prompt is the person's words, with the files the editor attached as
-//!   editor context; the answer streams as it arrives, and the prompt ends when
-//!   the turn its message started ends.
+//!   editor context; the answer streams as it arrives, and the prompt ends when the turn its
+//!   message started ends.
 //! - Each operation is a tool call, a patch shown as a diff.
-//! - A question is put to the editor with once, for the task, or no, the answer
-//!   given as the person, recording this adapter as the client that gave it.
+//! - A question is put to the editor with once, for the task, or no, the answer given as the
+//!   person, recording this adapter as the client that gave it.
 //! - The editor's MCP servers are offered to the host, which takes each
 //!   only once a person enables it.
 //! - An image display is shown in its tool call, and any other as a link.
 //! - A pending sign-in is asked of the editor, to start or decline, its
 //!   address given as a link; each MCP prompt is offered as an available
-//!   command and run as the person's. A call from the agent's Python code held
-//!   for one is asked as it is held, saying so, and withdrawn once its held
-//!   calls start, fail or are cancelled.
+//!   command and run as the person's. A call from the agent's Python code held for one is
+//!   asked as it is held, saying so, and withdrawn once its held calls start, fail or are
+//!   cancelled.
 //! - A message the provider cut off at its output limit is followed, in the
 //!   same message, by a note saying so.
 //! - A held-back instruction file is put to the editor as the host read it
@@ -37,27 +36,27 @@
 //!   file whose content cannot be shown is not offered for acceptance there
 //!   (and its sweep).
 //!
-//! A question's permission request is unchanged by the arguments joins to it:
-//! it names the tool call whose `rawInput` is the call's recorded arguments,
-//! and a title's quote and the name the host records write or leave out every
-//! character no person can see by the table `oath_core::text` keeps.
+//! A question's permission request is unchanged by the arguments joins to it: it names the
+//! tool call whose `rawInput` is the call's recorded arguments, and a title's quote and the
+//! name the host records write or leave out every character no person can see by the table
+//! `oath_core::text` keeps.
 //!
 //! - `/undo`, `/undo <turn>`, `/undo before <turn>` and `/redo` are offered
-//!   as commands beside the MCP prompts and, typed as a prompt, taken as
-//!   the command and never sent as the person's words: the host's plan is
-//!   put to the editor as a permission request, "Restore" making it at its
-//!   digest and "Cancel" restoring nothing, and the restore shown as a tool
-//!   call with each restored text file's difference. The editor's session
-//!   keeps its identity and works in the session the host's `continued_in`
-//!   names, the fork after an undo and the original after a redo: every
-//!   prompt, cancel, answer and model pin goes there, and the editor's
-//!   delete archives it, never an archived original, followed again on
-//!   every reconnect and `session/load`; a continuation that was deleted
-//!   refuses every request, naming it.
+//!   as commands beside the MCP prompts, each by the name, help and
+//!   arguments of the one table of client commands, which says why the
+//!   editor offers no other (`oath_protocol::client_commands`), and, typed as a prompt,
+//!   taken as the command and never sent as the person's words: the host's plan is put to
+//!   the editor as a permission request, "Restore" making it at its digest and "Cancel"
+//!   restoring nothing, and the restore shown as a tool call with each restored text file's
+//!   difference. The editor's session keeps its identity and works in the session the host's
+//!   `continued_in` names, the fork after an undo and the original after a redo: every
+//!   prompt, cancel, answer and model pin goes there, and the editor's delete archives it,
+//!   never an archived original, followed again on every reconnect and `session/load`; a
+//!   continuation that was deleted refuses every request, naming it.
 //!
-//! It never calls the editor's file or terminal methods: the agent keeps its
-//! own tools, under the host's one privilege system, and it has no more reach
-//! into the host than the shell has.
+//! It never calls the editor's file or terminal methods: the agent keeps its own tools,
+//! under the host's one privilege system, and it has no more reach into the host than the
+//! shell has.
 //!
 //! # What it is not
 //!

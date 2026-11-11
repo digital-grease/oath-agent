@@ -13,6 +13,14 @@ check: fmt-check lint deps public-suffix-check model-catalog conformance test sc
 build:
     cargo build --workspace --all-targets
 
+# Install `oath` into ~/.local/bin, the one program a person runs, then say
+# what this machine still lacks for it (guide/install.md): what doctor finds
+# fails nothing here, since the install is done. `oath-bench` is a
+# developer's and is not installed; `oath uninstall` removes what oath made.
+install:
+    cargo install --path apps/cli --locked --root "$HOME/.local"
+    -"$HOME/.local/bin/oath" doctor --environment
+
 # Format the workspace.
 fmt:
     cargo fmt --all
@@ -34,7 +42,7 @@ lint:
 test:
     cargo nextest run --workspace --profile ci
     cargo test --workspace --doc
-    cargo nextest run -p oath-cli --features fault-injection --test fault_matrix --test plan_accounts --profile ci
+    cargo nextest run -p oath-cli --features fault-injection --test fault_matrix --test plan_accounts --test uninstall --profile ci
     cargo nextest run -p oath-execution --features fault-injection --test handle_races --profile ci
     cargo nextest run -p oath-runtime --features fault-injection --test handle_races --profile ci
     cargo nextest run -p oath-store --features fault-injection --test artifact_durability --profile ci

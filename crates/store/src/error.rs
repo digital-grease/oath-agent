@@ -141,6 +141,23 @@ pub enum StoreError {
         message: String,
     },
 
+    /// A store with migrations to apply could not be copied first, so none
+    /// was applied.
+    #[error(
+        "the store at {store} is at schema {from} and this build migrates it to {to}, copying it \
+         first; the copy could not be taken ({reason}), so nothing was migrated"
+    )]
+    MigrationNotCopied {
+        /// The store's file.
+        store: String,
+        /// The schema it is at.
+        from: i64,
+        /// The schema this build migrates it to.
+        to: i64,
+        /// Why no copy was taken.
+        reason: String,
+    },
+
     /// An artifact's bytes did not match its recorded digest.
     #[error("artifact {artifact_id} failed digest verification")]
     ArtifactCorrupt {

@@ -142,6 +142,33 @@ impl SecretServiceKeyring {
             .build(service, account, None)
             .map_err(|e| e.to_string())
     }
+
+    /// The account of every entry under `service`, by the Secret Service's
+    /// own search on its `service` attribute, sorted and each once.
+    pub(crate) fn search(&self, service: &str) -> Result<Vec<String>, String> {
+        use keyring_core::api::CredentialStoreApi as _;
+
+        bus_named()?;
+        let store = self
+            .store
+            .get_or_init(|| {
+                zbus_secret_service_keyring_store::Store::new().map_err(|e| e.to_string())
+            })
+            .as_ref()
+            .map_err(Clone::clone)?;
+        let found = store
+            .search(&std::collections::HashMap::from([("service", service)]))
+            .map_err(|e| e.to_string())?;
+        let mut accounts: Vec<String> = found
+            .iter()
+            .filter_map(keyring_core::Entry::get_specifiers)
+            .filter(|(of, _)| of == service)
+            .map(|(_, account)| account)
+            .collect();
+        accounts.sort();
+        accounts.dedup();
+        Ok(accounts)
+    }
 }
 
 impl Keyring for SecretServiceKeyring {

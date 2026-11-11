@@ -1151,8 +1151,12 @@ pub struct PendingApproval {
     pub arguments: Option<ApprovalArguments>,
     /// What each answer the host would take reaches, before it is chosen:
     /// the grant or the standing rule it would make, read from what the
-    /// host would mint. Additive and empty, so absent, on every question until
-    /// the milestone's (10a) fills it.
+    /// host would mint, one entry for each answer [`Self::offers`], in the
+    /// order deny, once, task, session, policy ([`Self::with_reach`]).
+    /// Additive: empty, so absent, where the host could not read what a
+    /// standing rule would apply to, and from a host. A client offers its
+    /// person no answer whose reach it was not given, `deny` alone excepted,
+    /// which makes nothing.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub reach: Vec<ApprovalReach>,
 }
@@ -1171,6 +1175,44 @@ pub struct ApprovalReach {
     /// What it would apply to, described; absent for a denial.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resource: Option<String>,
+}
+
+impl ApprovalReach {
+    /// Every answer `offered` takes, in the order deny, once, task,
+    /// session, policy, each with what it reaches: `asked`, the question's
+    /// resource described, for the three that mint a grant over it, and
+    /// `standing`, the standing rule's scope described, for `policy`. A denial
+    /// reaches nothing.
+    #[must_use]
+    pub fn of_each(
+        offered: impl Fn(ApprovalAnswer) -> bool,
+        asked: &str,
+        standing: &str,
+    ) -> Vec<Self> {
+        [
+            ApprovalAnswer::Denied,
+            ApprovalAnswer::AllowedOnce,
+            ApprovalAnswer::AllowedTask,
+            ApprovalAnswer::AllowedSession,
+            ApprovalAnswer::AllowedPolicy,
+        ]
+        .into_iter()
+        .filter(|answer| offered(*answer))
+        .map(|answer| {
+            let lasts = ReachLifetime::of(answer);
+            Self {
+                answer,
+                lasts,
+                resource: lasts.map(|lasts| match lasts {
+                    ReachLifetime::Standing => standing.to_owned(),
+                    ReachLifetime::Call | ReachLifetime::Task | ReachLifetime::Session => {
+                        asked.to_owned()
+                    }
+                }),
+            }
+        })
+        .collect()
+    }
 }
 
 /// How long what an answer makes lasts, as the wire describes it. A wire
@@ -1351,6 +1393,29 @@ impl PendingApproval {
         requested: Option<&oath_core::event::ToolCallRequested>,
     ) -> Self {
         self.arguments = ApprovalArguments::joined(request.operation_id, requested);
+        self
+    }
+
+    /// The same question, naming what each answer it offers reaches: `once`,
+    /// `task` and `session` the grant each mints, over the resource asked
+    /// about, and `policy` the standing rule it makes, over `standing`, the
+    /// scope the approval desk scopes that rule to
+    /// (`oath_execution::approval::standing_scope`, which the desk's rule reads
+    /// too), described as the question's resource is, naming `extension` when
+    /// it is the request's.
+    #[must_use]
+    pub fn with_reach(
+        mut self,
+        request: &ApprovalRequest,
+        standing: &ResourceScope,
+        extension: Option<&oath_core::extension::Extension>,
+    ) -> Self {
+        let extension = extension.filter(|e| request.extension_id == Some(e.id));
+        self.reach = ApprovalReach::of_each(
+            |answer| self.offers(answer),
+            &self.resource,
+            &describe_resource(standing, extension),
+        );
         self
     }
 
@@ -2176,6 +2241,114 @@ mod tests {
             resolved_via: None,
             taint: None,
         }
+    }
+
+    // A question names what each answer it offers reaches, deny first: the
+    // three grants over the resource asked about, for how long each lasts, and
+    // the standing rule over the scope the desk makes it with; a secret's value
+    // offers once and deny alone, a tainted task's send once, task and deny;
+    // `approval.requested`'s frame names the same.
+    #[test]
+    fn a_questions_reach_names_each_answer_it_offers_and_the_rules_own_scope() {
+        let view = oath_core::ids::WorkspaceId::generate();
+        let root = oath_core::ids::WorkspaceId::generate();
+        let standing = ResourceScope::Workspace { workspace_id: root };
+        let asked = request(ResourceScope::Workspace { workspace_id: view }, None);
+        let shown = PendingApproval::from_domain(&asked).with_reach(&asked, &standing, None);
+        let expected = vec![
+            ApprovalReach {
+                answer: ApprovalAnswer::Denied,
+                lasts: None,
+                resource: None,
+            },
+            ApprovalReach {
+                answer: ApprovalAnswer::AllowedOnce,
+                lasts: Some(ReachLifetime::Call),
+                resource: Some(format!("workspace {view}")),
+            },
+            ApprovalReach {
+                answer: ApprovalAnswer::AllowedTask,
+                lasts: Some(ReachLifetime::Task),
+                resource: Some(format!("workspace {view}")),
+            },
+            ApprovalReach {
+                answer: ApprovalAnswer::AllowedSession,
+                lasts: Some(ReachLifetime::Session),
+                resource: Some(format!("workspace {view}")),
+            },
+            ApprovalReach {
+                answer: ApprovalAnswer::AllowedPolicy,
+                lasts: Some(ReachLifetime::Standing),
+                resource: Some(format!("workspace {root}")),
+            },
+        ];
+        assert_eq!(shown.reach, expected);
+        let wire = serde_json::to_value(&shown).unwrap();
+        assert_eq!(
+            serde_json::from_value::<PendingApproval>(wire).unwrap(),
+            shown
+        );
+        // What each lasts is what the desk mints for it.
+        for reach in &expected {
+            let minted = ApprovalResolution::from(reach.answer).minted_lifetime();
+            assert_eq!(
+                reach
+                    .lasts
+                    .filter(|lasts| *lasts != ReachLifetime::Standing),
+                minted.map(|lifetime| match lifetime {
+                    oath_core::capability::GrantLifetime::OneUse => ReachLifetime::Call,
+                    oath_core::capability::GrantLifetime::Task => ReachLifetime::Task,
+                    _ => ReachLifetime::Session,
+                })
+            );
+        }
+        let event = oath_core::event::DomainEvent::ApprovalRequested(
+            oath_core::event::ApprovalRequested::from(&asked),
+        );
+        let mut body = crate::event_body(&event).unwrap();
+        crate::join_approval_reach(&event, &mut body, &standing);
+        assert_eq!(body["reach"], serde_json::to_value(&expected).unwrap());
+        let mut reveal = request(ResourceScope::Nothing, None);
+        reveal.capability = "secrets.reveal".parse().unwrap();
+        let offered: Vec<ApprovalAnswer> = PendingApproval::from_domain(&reveal)
+            .with_reach(&reveal, &ResourceScope::Nothing, None)
+            .reach
+            .iter()
+            .map(|reach| reach.answer)
+            .collect();
+        assert_eq!(
+            offered,
+            [ApprovalAnswer::Denied, ApprovalAnswer::AllowedOnce]
+        );
+        let mut tainted = request(ResourceScope::Nothing, None);
+        tainted.taint = Some(oath_core::task::TaintKind::PrivateData);
+        let event = oath_core::event::DomainEvent::ApprovalRequested(
+            oath_core::event::ApprovalRequested::from(&tainted),
+        );
+        let mut body = crate::event_body(&event).unwrap();
+        crate::join_approval_reach(&event, &mut body, &ResourceScope::Nothing);
+        let offered: Vec<ApprovalAnswer> =
+            serde_json::from_value::<Vec<ApprovalReach>>(body["reach"].clone())
+                .unwrap()
+                .iter()
+                .map(|reach| reach.answer)
+                .collect();
+        assert_eq!(
+            offered,
+            [
+                ApprovalAnswer::Denied,
+                ApprovalAnswer::AllowedOnce,
+                ApprovalAnswer::AllowedTask
+            ]
+        );
+        // Any other event's body is left as it is.
+        let other =
+            oath_core::event::DomainEvent::ApprovalExpired(oath_core::event::ApprovalExpired {
+                approval_id: asked.id,
+            });
+        let mut body = serde_json::json!({});
+        crate::join_approval_reach(&other, &mut body, &standing);
+        assert!(body.get("reach").is_none());
     }
 
     // A question names what its call sends, joined by its operation, the text

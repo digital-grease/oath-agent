@@ -82,28 +82,23 @@ pub(crate) fn command(text: &str) -> Option<Result<Command, RpcError>> {
     })
 }
 
-/// The two commands every session offers beside its MCP prompts.
+/// The commands every session offers beside its MCP prompts: those the one
+/// table of client commands marks the editor's, `/undo` and `/redo`, each with
+/// the table's help and arguments, so the editor offers what its parser takes
+/// and no other. The MCP prompts' own entry stands for each prompt an
+/// integration offers, which the adapter lists from the host.
 pub(crate) fn commands() -> Vec<AvailableCommand> {
-    vec![
-        AvailableCommand {
-            name: "redo".to_owned(),
-            description: "Show the plan of redoing the latest undo of this session, to make or \
-                          cancel"
-                .to_owned(),
-            input: None,
-        },
-        AvailableCommand {
-            name: "undo".to_owned(),
-            description: "Show the plan of undoing this session's latest turn, or a turn named, \
-                          and every later one, folder and conversation together, to make or \
-                          cancel"
-                .to_owned(),
-            input: Some(CommandInput {
-                hint: "[<turn> | before <turn>], a turn by its position (#12) or identity"
-                    .to_owned(),
+    oath_protocol::CLIENT_COMMANDS
+        .iter()
+        .filter(|command| command.editor.yes() && !command.name.starts_with("/mcp."))
+        .map(|command| AvailableCommand {
+            name: command.bare().to_owned(),
+            description: command.help.replace('`', ""),
+            input: (!command.arguments.is_empty()).then(|| CommandInput {
+                hint: command.arguments.to_owned(),
             }),
-        },
-    ]
+        })
+        .collect()
 }
 
 /// The option that makes the plan, and the one that leaves it.
@@ -429,10 +424,65 @@ mod tests {
         ] {
             assert!(command(words).is_none(), "{words} is the person's");
         }
-        let offered: Vec<String> = commands().into_iter().map(|c| c.name).collect();
+        let mut offered: Vec<String> = commands().into_iter().map(|c| c.name).collect();
+        offered.sort();
         assert_eq!(offered, ["redo", "undo"]);
         assert!(makes("restore"));
         assert!(!makes("cancel") && !makes("allow-once") && !makes(""));
+    }
+
+    // The editor's available commands are the one table's that it offers, each
+    // by the table's name, help and arguments; each of them, typed as the
+    // editor sends it, is read by the editor's parser as a command, and the MCP
+    // prompts' by the prompt parser; no command the table says the editor does
+    // not offer is read as one.
+    #[test]
+    fn the_editors_commands_are_the_one_tables_and_its_parser_reads_each() {
+        let offered: Vec<AvailableCommand> = commands();
+        let table: Vec<&oath_protocol::ClientCommand> = oath_protocol::CLIENT_COMMANDS
+            .iter()
+            .filter(|command| command.editor.yes())
+            .collect();
+        for command in &table {
+            let typed = format!("/{}", &command.example[1..]);
+            if command.name.starts_with("/mcp.") {
+                assert!(
+                    oath_protocol::prompt_command::parse(command.example).is_some(),
+                    "{typed}"
+                );
+                continue;
+            }
+            let shown = offered
+                .iter()
+                .find(|available| available.name == command.bare())
+                .unwrap_or_else(|| panic!("{} is not offered", command.name));
+            assert_eq!(shown.description, command.help.replace('`', ""));
+            assert_eq!(
+                shown.input.as_ref().map(|input| input.hint.as_str()),
+                (!command.arguments.is_empty()).then_some(command.arguments)
+            );
+            assert!(
+                matches!(command_of(&typed), Some(Ok(_))),
+                "{typed} is not read as a command"
+            );
+        }
+        assert_eq!(
+            offered.len(),
+            table.len() - 1,
+            "the editor offers a command the table does not give it"
+        );
+        for command in oath_protocol::CLIENT_COMMANDS
+            .iter()
+            .filter(|command| !command.editor.yes() && command.name.starts_with(':'))
+            .filter(|command| !command.name.contains(' '))
+        {
+            let typed = format!("/{}", command.bare());
+            assert!(command_of(&typed).is_none(), "{typed} is read as a command");
+        }
+    }
+
+    fn command_of(text: &str) -> Option<Result<Command, RpcError>> {
+        command(text)
     }
 
     fn plan() -> RestorePlan {

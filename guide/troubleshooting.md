@@ -1,0 +1,114 @@
+# Troubleshooting
+
+## Where every file lives
+
+| What | Where |
+| --- | --- |
+| your configuration | `~/.config/oath/`: `config.toml`, `models.toml`, `credentials.toml`, `harness.toml`, `eval.toml`, `policies/`, `profiles/`, `integrations/`, `plugins/` |
+| the system's configuration | `/etc/oath/`, the same files |
+| a project's | the folder's `.oath/`, read once you trust the folder |
+| the store | `~/.local/share/oath/state.db`, beside `artifacts/`, `restore/`, `python/`, `eval/` and `backups/` |
+| sign-ins and keys | `~/.local/state/oath/accounts/`, `oauth/` and `keys/`, or the keyring, service `oath` |
+| the daemon's log | `~/.local/state/oath/log/daemon.log` |
+| the daemon's socket | `$XDG_RUNTIME_DIR/oath/oath.sock` |
+| the build cache | `~/.cache/oath/build-cache/` |
+
+`oath config paths` prints each as this machine names them, and [Data](data.md)
+says what each holds.
+
+## First steps
+
+```sh
+oath status                  # the daemon, its log, its kernels, and what changed since it started
+oath doctor                  # the machine and the store, each finding with what it stops and its fix
+oath doctor --deployments    # also ask each deployment's provider for its model list
+oath config validate         # every configuration file, the line and key of anything wrong
+oath daemon log              # the end of the daemon's log; --follow to watch it
+```
+
+`oath doctor` runs beside a serving daemon: it checks the machine, and says
+the store's own check needs the daemon stopped (`oath daemon stop`) rather
+than refusing. It changes nothing; `oath doctor --repair` repairs what can
+be repaired without inventing anything.
+
+For a bug report, `oath doctor --json --redact` writes the report with
+every folder's path a short digest, the home `~`, and no credential.
+
+## What doctor finds about the machine
+
+| Finding | What it stops | Fix |
+| --- | --- | --- |
+| `sandbox_unavailable` | bubblewrap, or the shell that launches it, is missing, or a trivial sandbox did not run: no command, kernel, skill or server runs | install bubblewrap from the system's packages |
+| `user_namespaces_refused` | the kernel, or AppArmor, refuses unprivileged user namespaces: nothing runs | allow unprivileged user namespaces for bwrap; the finding names where it is set |
+| `cgroup_unavailable` | no delegated cgroup with the memory, pids and cpu controllers: nothing runs | run oath where a systemd user manager answers on the session bus (`loginctl enable-linger $USER` over SSH), or install the user service: `oath daemon install-service --enable` |
+| `prlimit_missing` | nothing runs, since prlimit applies each sandbox's limits | install util-linux |
+| `uv_missing` | Python, kernels and skills that run code | install uv in `/usr/local/bin` or another system directory |
+| `keyring_unreachable` | nothing: keys are kept in protected files instead | start a Secret Service in your session, with `DBUS_SESSION_BUS_ADDRESS` set, or keep the files |
+| `socket_path_too_long` | no daemon can start | set a shorter `XDG_RUNTIME_DIR`, or name a socket with `--socket` |
+| `deployment_unreachable` | a deployment whose provider did not list its model, with `--deployments` | `oath model probe <deployment>`; `oath model discover <deployment>` |
+| `executable_replaced` | nothing yet: the oath on disk is not the one the daemon runs | `oath daemon restart` |
+| `configuration_changed` | nothing yet: a file changed since the daemon started | `oath daemon restart`, after `oath config validate` |
+| `build_cache_size` | nothing: how much the build cache holds | `oath sandbox cache clear` |
+
+The store's findings (a turn left running, an operation whose outcome is
+unknown, an artifact missing or corrupt, a gap in the history, and the
+rest) are each printed with what they mean and what to do, most of them
+settled by the next host's start or by `oath doctor --repair`. An
+operation whose outcome is unknown is yours to settle: `oath operation
+list` and `oath operation resolve`.
+
+## When a provider fails
+
+A failed turn names the deployment, its endpoint's host, the class of the
+failure and the next step, and when it fell back, every deployment it
+tried. The same words are in `oath session show`, the shell and your
+editor.
+
+| Class | Next step |
+| --- | --- |
+| `AUTHENTICATION` | check the key: `oath model key status` |
+| `AUTHORIZATION` | the account cannot use this model or has no credit |
+| `NOT_FOUND` | the provider does not serve the model at that host: `oath model discover <deployment>` |
+| `NETWORK` | is the server running? `oath model probe <deployment>` |
+| `TIMEOUT` | the provider did not answer in time: `oath model probe <deployment>` |
+| `RATE_LIMIT` | wait, or add a deployment to fall back to |
+| `USAGE_LIMIT` | the plan's usage limit was reached: wait for it to reset, or add a deployment to fall back to |
+| `OVERLOADED` | the provider is busy: try again shortly, or add a deployment to fall back to |
+| `CONTEXT_OVERFLOW` | the context passed the model's window: check the deployment's `context_limit`, or add one with a larger window |
+| `UNSUPPORTED_PARAMETER` | the deployment does not take part of the request: check what `models.toml` declares it can do, its `output_limit` among them |
+| `INVALID_REQUEST` | the provider refused the request as malformed: `oath model probe <deployment>` checks what it takes |
+| `INVALID_TOOL_SCHEMA` | the provider refused a tool's schema: `oath model probe <deployment>` |
+| `PROVIDER_INTERNAL` | the provider failed on its side: try again |
+| `CANCELLED` | the call was cancelled, and nothing is left to do |
+| `SAFETY_REFUSAL` | the model declined, and no other model is asked in its place |
+| `CONTENT_POLICY` | the provider's content policy blocked the request |
+| `UNKNOWN` | the provider's answer was not understood: `oath model probe <deployment>` |
+
+A `401` with no answer from the provider itself usually means a proxy
+between here and the endpoint removed the credential, not that you must
+sign in again. A `402` and a missing model fall back to the next deployment
+and hold the failing one out for a while. A server that ran out of memory
+says so: a smaller context or batch may help.
+
+## A task that waits for you
+
+When a daemon was down for an hour or more while a turn ran, it does not
+continue that task by itself when it starts again: the intent may be stale,
+so the task waits for you. `oath status`, `oath session list` and the shell
+say so, and why ("the host was down 3 h 12 min, longer than an hour").
+`:resume` in the shell, or `oath session resume <session>`, continues it.
+A daemon that was down for less than an hour continues the task by itself.
+
+## Nothing is configured
+
+`oath` and `oath session new` say where they looked for a `models.toml`
+and to run `oath setup`: [First run](first-run.md).
+
+## A command cannot reach the daemon
+
+A command that needs a daemon starts one, and says so. When it cannot, it
+says why: the socket's path, a daemon that refused to start and its words,
+or the user service's status. `oath daemon status` shows the daemon's pid,
+its start, its executable and its log; `oath daemon stop` and `oath daemon
+restart` stop and restart it. `--in-process` runs a command in its own
+process instead, refused while a daemon serves the same data.

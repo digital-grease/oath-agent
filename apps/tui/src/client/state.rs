@@ -1,0 +1,1606 @@
+//! The client's state, and the one function that changes it.
+//!
+//! Everything the client shows is a function of this state, and the state
+//! a function of what reached it: what the session loop showed
+//! ([`Shown`]), the terminal's keys, mouse, pastes and resizes, and a tick.
+//! [`ClientState::update`] takes one of them and says what the loop must do
+//! outside the state ([`Effect`]); nothing in it reads the terminal, the clock
+//! or the host, so a screen is reproduced by replaying what made it.
+//!
+//! A key reaches it through the one table of keys ([`super::keys`]): the
+//! input box's editing (its buffer, [`super::input::InputBox`]), the
+//! history walked and searched, the help, Ctrl-C, Ctrl-D and Ctrl-Z, and
+//! the transcript's selection, search, copy and opening a changed file.
+
+use std::cell::RefCell;
+
+use crossterm::event::{
+    Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+};
+use oath_core::ids::{SessionId, short_form};
+use oath_protocol::dto::{ApprovalAnswer, SessionSnapshot};
+use oath_protocol::envelope::EventFrame;
+use oath_protocol::event_name::PublicEvent;
+use unicode_width::UnicodeWidthChar as _;
+
+use super::input::InputBox;
+use super::keys::{Action, Chord, Dispatched, Place};
+use super::layout::{Areas, areas_with};
+
+/// What the session loop showed: what the line shell would print, kept as
+/// what it is so the client can draw it as a block of its own.
+#[derive(Debug, Clone)]
+pub enum Shown {
+    /// A line of the shell's own words: a notice, a refusal, a listing's
+    /// line, a recap's line.
+    Line(String),
+    /// The session as it is on attach, its lines as the line shell prints
+    /// them.
+    Snapshot {
+        /// [`crate::Renderer::snapshot`]'s lines.
+        lines: Vec<String>,
+        /// The snapshot itself, for what the client knows of the session.
+        snapshot: Box<SessionSnapshot>,
+    },
+    /// One event frame, described by [`crate::render::describe`].
+    Frame(Box<EventFrame>),
+    /// Lines a command asked to see apart from the transcript, under a
+    /// title: `:status`, `:usage`, `:context`, an approval whole.
+    Overlay {
+        /// What they are.
+        title: String,
+        /// The lines.
+        lines: Vec<String>,
+    },
+}
+
+/// What one transcript message is, which decides how it is drawn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    /// The person's prompt.
+    Prompt,
+    /// The agent's answer, complete.
+    Answer,
+    /// The agent's answer as it streams, until its call completes.
+    Streaming,
+    /// A tool call and what it came to.
+    Tool,
+    /// A turn's end, or its waiting.
+    Turn,
+    /// Any other frame the session showed.
+    Event,
+    /// The shell's own words.
+    Note,
+    /// The session as it was on attach.
+    Snapshot,
+}
+
+/// One message of the transcript: a block of lines.
+#[derive(Debug)]
+pub struct Message {
+    /// What it is.
+    pub kind: Kind,
+    /// Its text as drawn: every character no person can see written as its
+    /// escape, line breaks kept and tabs made spaces.
+    pub text: String,
+    /// The model call a streaming answer belongs to.
+    invocation: Option<String>,
+    /// The file a tool call changed, and its first changed line, which
+    /// `o` opens.
+    pub change: Option<Change>,
+    /// Its rows at the width they were last wrapped to.
+    rows: RefCell<Option<(usize, Vec<Row>)>>,
+}
+
+/// One row of the transcript as drawn: a wrapped piece of one line of a
+/// message.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Row {
+    /// The message it belongs to.
+    pub message: usize,
+    /// Which of the message's lines.
+    pub line: usize,
+    /// The character in that line the row starts at.
+    pub start: usize,
+    /// The row's text.
+    pub text: String,
+}
+
+impl Message {
+    fn new(kind: Kind, text: &str) -> Self {
+        Self {
+            kind,
+            text: drawable(text),
+            invocation: None,
+            change: None,
+            rows: RefCell::new(None),
+        }
+    }
+
+    /// The message's rows at `width`, as wrapped once and kept.
+    fn rows(&self, index: usize, width: usize) -> Vec<Row> {
+        let mut kept = self.rows.borrow_mut();
+        if let Some((at, rows)) = kept.as_ref()
+            && *at == width
+        {
+            return rows.clone();
+        }
+        let mut rows = Vec::new();
+        for (line, text) in self.text.split('\n').enumerate() {
+            for (start, piece) in wrap(text, width) {
+                rows.push(Row {
+                    message: index,
+                    line,
+                    start,
+                    text: piece,
+                });
+            }
+        }
+        *kept = Some((width, rows.clone()));
+        rows
+    }
+}
+
+/// `text` as the client draws it: every character no person can see,
+/// a terminal's escape among them, written as its escape, as the line
+/// shell prints it, so nothing the host relays from a model, a tool or a server
+/// reaches the terminal as a control; its line breaks kept and its tabs four
+/// spaces.
+#[must_use]
+pub fn drawable(text: &str) -> String {
+    oath_core::text::reveal_keeping_lines(text).replace('\t', "    ")
+}
+
+/// `line` wrapped to rows of at most `width` columns, each with the
+/// character it starts at: broken after a space where one falls in the
+/// row, else at the width; a character wider than the row on a row of its
+/// own.
+#[must_use]
+pub fn wrap(line: &str, width: usize) -> Vec<(usize, String)> {
+    let chars: Vec<char> = line.chars().collect();
+    if chars.is_empty() || width == 0 {
+        return vec![(0, String::new())];
+    }
+    let mut rows = Vec::new();
+    let mut start = 0;
+    while start < chars.len() {
+        let mut used = 0;
+        let mut end = start;
+        let mut after_space = None;
+        while end < chars.len() {
+            let columns = chars[end].width().unwrap_or(0);
+            if used + columns > width && end > start {
+                break;
+            }
+            used += columns;
+            if chars[end] == ' ' {
+                after_space = Some(end + 1);
+            }
+            end += 1;
+        }
+        if end < chars.len()
+            && let Some(after) = after_space
+            && after > start
+        {
+            end = after;
+        }
+        rows.push((start, chars[start..end].iter().collect()));
+        start = end;
+    }
+    rows
+}
+
+/// Where the keys go.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Focus {
+    /// The input box: keys type a prompt.
+    Input,
+    /// The transcript: keys scroll, select, search and copy.
+    Transcript,
+    /// The questions panel, where it stands beside the transcript.
+    Panel,
+}
+
+/// A search of the transcript.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Search {
+    /// What is searched for.
+    pub query: String,
+    /// Whether the person is still typing it.
+    pub typing: bool,
+    /// Every match, in the transcript's order.
+    pub matches: Vec<Match>,
+    /// The match shown, an index into [`Self::matches`].
+    pub current: Option<usize>,
+}
+
+/// One match of a search: characters of one line of one message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Match {
+    /// The message.
+    pub message: usize,
+    /// The line of it.
+    pub line: usize,
+    /// The first character matched.
+    pub start: usize,
+    /// How many characters.
+    pub len: usize,
+}
+
+/// What the loop does outside the state.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Effect {
+    /// Hand the session loop a line the person sent: a prompt or a
+    /// command.
+    Send(String),
+    /// Copy text to the terminal's clipboard by its escape (OSC 52).
+    Copy(String),
+    /// Write text to a file of the person's own and name it (`:copy
+    /// file`).
+    CopyToFile(String),
+    /// Keep a prompt or command the person sent in the history file.
+    Remember(String),
+    /// Empty the history file (`:history clear`).
+    ForgetHistory,
+    /// Compose a prompt in the person's editor, on a file holding this
+    /// text (`:edit`, Ctrl-X Ctrl-E).
+    Compose(String),
+    /// Open a file the session changed in the person's editor, at a line
+    /// (`o`, `:open`).
+    Open {
+        /// The session's folder, which the path must resolve within.
+        folder: Option<String>,
+        /// The path, as the tool call named it in the folder.
+        path: String,
+        /// The line.
+        line: u32,
+    },
+    /// Leave the screen and suspend (Ctrl-Z).
+    Suspend,
+}
+
+/// A file a tool call changed: its path in the session's folder and its
+/// first changed line.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Change {
+    /// The path, as the call named it.
+    pub path: String,
+    /// The first line it changed, 1 for a file made or renamed whole.
+    pub line: u32,
+}
+
+/// A walk of the history with Up and Down: the entry shown, and what the
+/// person was typing before it began.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Walk {
+    /// The history entry the buffer shows.
+    pub at: usize,
+    /// The buffer as it was before the walk.
+    pub draft: String,
+}
+
+/// A search of the history (Ctrl-R).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Recall {
+    /// What is searched for.
+    pub query: String,
+    /// Which match is picked, 0 the newest.
+    pub picked: usize,
+}
+
+/// How many ticks a second Ctrl-C after a cancel leaves the client in: two
+/// seconds at the loop's tick.
+pub(crate) const AGAIN_TICKS: u64 = 8;
+
+/// What the client's settings let it do, from `config.toml`'s `[shell]`
+/// through the command line.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Look {
+    /// Whether it draws in colour: `[shell] color`, and no `NO_COLOR`.
+    pub color: bool,
+    /// Whether it takes the mouse: `[shell] mouse`.
+    pub mouse: bool,
+}
+
+/// How many rows the wheel scrolls.
+const WHEEL_ROWS: usize = 3;
+
+/// How many ticks a notice in the status bar stays: five seconds at the
+/// loop's tick.
+pub(crate) const NOTICE_TICKS: u64 = 20;
+
+/// The client's state.
+#[derive(Debug)]
+pub struct ClientState {
+    /// The transcript: everything the client has shown since it opened,
+    /// the recap first.
+    pub messages: Vec<Message>,
+    /// Rows the view stands above the transcript's end; 0 follows it.
+    pub offset: usize,
+    /// Messages arrived while the view stood above the end.
+    pub new_below: usize,
+    /// The message selected, with the transcript focused.
+    pub selected: Option<usize>,
+    /// Where keys go.
+    pub focus: Focus,
+    /// The prompt being typed, in the input box.
+    pub input: InputBox,
+    /// The prompts and commands sent, oldest first, the latest
+    /// [`Self::history_limit`] of them.
+    pub history: Vec<String>,
+    /// How many the history keeps; 0 keeps none.
+    pub history_limit: usize,
+    /// A walk of the history with Up and Down.
+    pub walk: Option<Walk>,
+    /// A search of the history, open.
+    pub recall: Option<Recall>,
+    /// The keys' overlay, open, and how far it is scrolled.
+    pub help: Option<usize>,
+    /// The first chord of a sequence the last key began (Ctrl-X).
+    pub pending: Option<Chord>,
+    /// Whether a turn of the session is running, as the frames say.
+    pub turn_running: bool,
+    /// The tick a Ctrl-C asked the turn to cancel at.
+    pub cancelled_at: Option<u64>,
+    /// The files the latest turn changed, in the order they were first
+    /// changed, for `:changes` and `:open <n>`.
+    pub changes: Vec<Change>,
+    /// The changes the turn's tool calls asked for, by their operation.
+    requested: Vec<(String, Change)>,
+    /// A search of the transcript, open or kept.
+    pub search: Option<Search>,
+    /// A notice in the status bar and the tick it goes at: a copy, a
+    /// file written.
+    pub notice: Option<(String, u64)>,
+    /// The terminal's size, columns and rows.
+    pub size: (u16, u16),
+    /// The session attached, once a snapshot named it.
+    pub session: Option<SessionId>,
+    /// Its folder.
+    pub folder: Option<String>,
+    /// What the settings let it do.
+    pub look: Look,
+    /// Ticks since the client opened.
+    pub ticks: u64,
+    /// The questions the session waits on its person for.
+    pub questions: crate::questions::Questions,
+    /// The panel that lists them, and what is selected in it.
+    pub panel: super::panel::Panel,
+    /// The agent's question the input box answers, once the person chose
+    /// it in the panel; `None` while the box holds a prompt.
+    pub answering: Option<oath_core::ids::PersonQuestionId>,
+    /// A prompt typed while a question waited, held rather than sent
+    /// where the host would take it for an answer.
+    pub held: Option<String>,
+    /// Whether a turn ended since the prompt was held, which, once nothing
+    /// waits, sends it.
+    pub turn_ended_since_held: bool,
+    /// An overlay a command opened.
+    pub overlay: Option<super::panel::Overlay>,
+}
+
+impl ClientState {
+    /// A client of `size` with nothing shown.
+    #[must_use]
+    pub const fn new(size: (u16, u16), look: Look) -> Self {
+        Self {
+            messages: Vec::new(),
+            offset: 0,
+            new_below: 0,
+            selected: None,
+            focus: Focus::Input,
+            input: InputBox::new(),
+            history: Vec::new(),
+            history_limit: 0,
+            walk: None,
+            recall: None,
+            help: None,
+            pending: None,
+            turn_running: false,
+            cancelled_at: None,
+            changes: Vec::new(),
+            requested: Vec::new(),
+            search: None,
+            notice: None,
+            size,
+            session: None,
+            folder: None,
+            look,
+            ticks: 0,
+            questions: crate::questions::Questions { items: Vec::new() },
+            panel: super::panel::Panel {
+                open: false,
+                selected: 0,
+                answer: None,
+                confirm: None,
+            },
+            answering: None,
+            held: None,
+            turn_ended_since_held: false,
+            overlay: None,
+        }
+    }
+
+    /// The client given the history the file held, and how many prompts
+    /// it keeps.
+    #[must_use]
+    pub fn with_history(mut self, history: Vec<String>, limit: usize) -> Self {
+        self.history = history;
+        self.history_limit = limit;
+        let kept = self.history.len().saturating_sub(limit);
+        self.history.drain(..kept);
+        self
+    }
+
+    /// Where each part of the screen is at the current size, the input box
+    /// as high as its buffer's rows.
+    #[must_use]
+    pub fn areas(&self) -> Areas {
+        let rows = self
+            .input
+            .drawn(usize::from(self.size.0.saturating_sub(2)))
+            .rows
+            .len();
+        areas_with(self.size, u16::try_from(rows).unwrap_or(u16::MAX))
+    }
+
+    /// The width the transcript wraps to.
+    fn width(&self) -> usize {
+        usize::from(self.areas().transcript.width).max(1)
+    }
+
+    /// Every row of the transcript at `width`.
+    #[must_use]
+    pub fn rows(&self, width: usize) -> Vec<Row> {
+        self.messages
+            .iter()
+            .enumerate()
+            .flat_map(|(index, message)| message.rows(index, width))
+            .collect()
+    }
+
+    fn total_rows(&self) -> usize {
+        let width = self.width();
+        self.messages
+            .iter()
+            .enumerate()
+            .map(|(index, message)| message.rows(index, width).len())
+            .sum()
+    }
+
+    /// The transcript's height in rows.
+    fn height(&self) -> usize {
+        usize::from(self.areas().transcript.height)
+    }
+
+    /// The first row the view shows.
+    fn top(&self) -> usize {
+        self.total_rows()
+            .saturating_sub(self.height() + self.offset)
+    }
+
+    /// The first row of the message at `index`.
+    fn row_start(&self, index: usize) -> usize {
+        let width = self.width();
+        self.messages[..index]
+            .iter()
+            .enumerate()
+            .map(|(at, message)| message.rows(at, width).len())
+            .sum()
+    }
+
+    /// The most the view can stand above the end.
+    fn max_offset(&self) -> usize {
+        self.total_rows().saturating_sub(self.height())
+    }
+
+    /// The short id and folder the status bar names.
+    #[must_use]
+    pub fn session_label(&self) -> Option<String> {
+        self.session
+            .map(|session| format!("…{}", short_form(&session)))
+    }
+
+    /// One input: what it changes, and what the loop must do.
+    pub fn update(&mut self, input: Input) -> Vec<Effect> {
+        match input {
+            Input::Shown(shown) => {
+                self.show(shown);
+                self.release_held()
+            }
+            Input::Terminal(event) => self.terminal(event),
+            Input::Tick => {
+                self.ticks += 1;
+                if let Some((_, until)) = &self.notice
+                    && self.ticks >= *until
+                {
+                    self.notice = None;
+                }
+                Vec::new()
+            }
+            Input::Said(notice) => {
+                self.say(notice);
+                Vec::new()
+            }
+            Input::Composed(composed) => self.composed(composed),
+        }
+    }
+
+    /// What the person's editor composed: sent once, as Enter sends, or
+    /// nothing, the status bar saying why.
+    fn composed(&mut self, composed: Result<Option<String>, String>) -> Vec<Effect> {
+        match composed {
+            Ok(Some(prompt)) => {
+                self.input.clear();
+                self.walk = None;
+                self.sent(prompt)
+            }
+            Ok(None) => {
+                self.input.clear();
+                self.say("nothing sent: the composed prompt was empty".to_owned());
+                Vec::new()
+            }
+            Err(why) => {
+                self.say(why);
+                Vec::new()
+            }
+        }
+    }
+
+    /// A prompt or command sent: kept in the history, then handed to the
+    /// session loop.
+    fn sent(&mut self, line: String) -> Vec<Effect> {
+        let mut effects = self.remember(&line);
+        effects.push(Effect::Send(line));
+        effects
+    }
+
+    /// `line` kept in the history, in memory and in its file, the latest
+    /// [`Self::history_limit`] alone, and none with a limit of 0.
+    fn remember(&mut self, line: &str) -> Vec<Effect> {
+        if self.history_limit == 0 {
+            return Vec::new();
+        }
+        self.history.push(line.to_owned());
+        let over = self.history.len().saturating_sub(self.history_limit);
+        self.history.drain(..over);
+        vec![Effect::Remember(line.to_owned())]
+    }
+
+    /// Put `notice` in the status bar for a while.
+    pub(crate) fn say(&mut self, notice: String) {
+        // Whatever it quotes, a path a tool call named among it, drawn
+        // with nothing a person cannot see.
+        let notice = oath_core::text::reveal(&notice).into_owned();
+        self.notice = Some((notice, self.ticks + NOTICE_TICKS));
+    }
+
+    fn show(&mut self, shown: Shown) {
+        match shown {
+            Shown::Line(text) => self.push(Message::new(Kind::Note, &text)),
+            Shown::Snapshot { lines, snapshot } => {
+                self.session = Some(snapshot.session.session_id);
+                self.turn_running = snapshot.current_turn_id.is_some();
+                self.folder.clone_from(&snapshot.session.workspace);
+                self.questions.from_snapshot(&snapshot);
+                let waiting = !self.questions.items.is_empty();
+                self.questions_changed(waiting);
+                self.push(Message::new(Kind::Snapshot, &lines.join("\n")));
+            }
+            Shown::Frame(frame) => {
+                let arrived = self.questions.frame(&frame);
+                self.questions_changed(arrived);
+                // A turn's end, its waiting aside, lets a held prompt go
+                // once nothing waits.
+                if frame.event == PublicEvent::TurnCompleted
+                    && self.held.is_some()
+                    && frame
+                        .data
+                        .get("outcome")
+                        .and_then(serde_json::Value::as_str)
+                        != Some("WAITING")
+                {
+                    self.turn_ended_since_held = true;
+                }
+                self.frame(&frame);
+            }
+            Shown::Overlay { title, lines } => {
+                self.overlay = Some(super::panel::Overlay {
+                    title,
+                    lines: lines.iter().map(|line| drawable(line)).collect(),
+                    top: 0,
+                    search: None,
+                });
+            }
+        }
+    }
+
+    fn frame(&mut self, frame: &EventFrame) {
+        let field = |name: &str| {
+            frame
+                .data
+                .get(name)
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned)
+        };
+        match frame.event {
+            // An answer as it streams, a block of its own until its call
+            // completes and the message it made arrives.
+            PublicEvent::AgentOutputDelta => {
+                let invocation = field("invocation_id");
+                let text = field("text").unwrap_or_default();
+                let width = self.width();
+                let streaming = self.messages.iter().rposition(|message| {
+                    message.kind == Kind::Streaming && message.invocation == invocation
+                });
+                if let Some(index) = streaming {
+                    let below_top = self.offset > 0 && self.row_start(index) >= self.top();
+                    let message = &mut self.messages[index];
+                    let before = message.rows(index, width).len();
+                    message.text.push_str(&drawable(&text));
+                    *message.rows.borrow_mut() = None;
+                    let after = message.rows(index, width).len();
+                    // Its rows grew within or beneath a view standing above
+                    // the end, which stays on what it showed.
+                    if below_top {
+                        self.offset += after.saturating_sub(before);
+                    }
+                    self.research();
+                } else {
+                    let mut message = Message::new(Kind::Streaming, &text);
+                    message.invocation = invocation;
+                    self.push(message);
+                }
+                return;
+            }
+            PublicEvent::InferenceInvocationCompleted => {
+                let invocation = field("invocation_id");
+                self.remove_streaming(|message| message.invocation == invocation);
+            }
+            PublicEvent::AssistantMessageCompleted => {
+                self.remove_streaming(|_| true);
+            }
+            // A Ctrl-C cancels a running turn; the turn's changed files are its
+            // own.
+            PublicEvent::TurnStarted => {
+                self.turn_running = true;
+                self.changes.clear();
+                self.requested.clear();
+            }
+            PublicEvent::TurnCompleted => self.turn_running = false,
+            _ => {}
+        }
+        // A change a tool call asked for, and the file it changed once its
+        // operation completed.
+        let change = match frame.event {
+            PublicEvent::ToolCallRequested => {
+                let change =
+                    crate::render::changed_file(frame).map(|(path, line)| Change { path, line });
+                if let (Some(change), Some(operation)) = (&change, field("operation_id")) {
+                    self.requested.push((operation, change.clone()));
+                }
+                change
+            }
+            PublicEvent::OperationCompleted => {
+                let operation = field("operation_id");
+                let change = self
+                    .requested
+                    .iter()
+                    .find(|(asked, _)| Some(asked) == operation.as_ref())
+                    .map(|(_, change)| change.clone());
+                if let Some(change) = &change {
+                    match self
+                        .changes
+                        .iter_mut()
+                        .find(|kept| kept.path == change.path)
+                    {
+                        Some(kept) => kept.line = change.line,
+                        None => self.changes.push(change.clone()),
+                    }
+                }
+                change
+            }
+            _ => None,
+        };
+        let kind = match frame.event.as_str() {
+            "session.user_message.received" => Kind::Prompt,
+            "session.assistant_message.completed" => Kind::Answer,
+            "tool.call.requested" | "operation.completed" | "operation.failed" => Kind::Tool,
+            name if name.starts_with("turn.") => Kind::Turn,
+            _ => Kind::Event,
+        };
+        let mut message = Message::new(kind, &crate::render::describe(frame));
+        message.change = change;
+        self.push(message);
+    }
+
+    /// Remove the streaming blocks `which` names, keeping the selection
+    /// and the search on the messages they named.
+    fn remove_streaming(&mut self, which: impl Fn(&Message) -> bool) {
+        let width = self.width();
+        let mut index = self.messages.len();
+        while index > 0 {
+            index -= 1;
+            if self.messages[index].kind == Kind::Streaming && which(&self.messages[index]) {
+                let rows = self.messages[index].rows(index, width).len();
+                let below_top = self.offset > 0 && self.row_start(index) >= self.top();
+                self.messages.remove(index);
+                // A view above the end stays on what it showed: rows gone
+                // from within or beneath it move its end, not its top.
+                if below_top {
+                    self.offset = self.offset.saturating_sub(rows);
+                }
+                self.selected = match self.selected {
+                    Some(selected) if selected == index => None,
+                    Some(selected) if selected > index => Some(selected - 1),
+                    other => other,
+                };
+                for message in &self.messages[index..] {
+                    *message.rows.borrow_mut() = None;
+                }
+            }
+        }
+        self.offset = self.offset.min(self.max_offset());
+        self.research();
+    }
+
+    /// Add a message at the end: the view follows it when it stands at the
+    /// end, and otherwise stays where it is, counting it.
+    fn push(&mut self, message: Message) {
+        let width = self.width();
+        let rows = message.rows(self.messages.len(), width).len();
+        self.messages.push(message);
+        if self.offset > 0 {
+            self.offset += rows;
+            self.new_below += 1;
+        }
+        self.research();
+    }
+
+    /// The search's matches found again, after the transcript changed.
+    fn research(&mut self) {
+        let Some(search) = &self.search else {
+            return;
+        };
+        let query = search.query.clone();
+        let current = search.current.and_then(|i| search.matches.get(i).copied());
+        let matches = find(&self.messages, &query);
+        let current = current
+            .and_then(|kept| matches.iter().position(|m| *m == kept))
+            .or_else(|| (!matches.is_empty()).then_some(0));
+        if let Some(search) = &mut self.search {
+            search.matches = matches;
+            search.current = current;
+        }
+    }
+
+    fn terminal(&mut self, event: Event) -> Vec<Effect> {
+        match event {
+            Event::Key(key) if key.kind != KeyEventKind::Release => self.key(key),
+            Event::Mouse(mouse) => self.mouse(mouse),
+            Event::Paste(text) => {
+                match (&mut self.search, self.focus) {
+                    (Some(search), _) if search.typing => {
+                        search.query.push_str(text.lines().next().unwrap_or(""));
+                        self.research();
+                    }
+                    (_, _) if self.recall.is_some() => {
+                        if let Some(recall) = &mut self.recall {
+                            recall.query.push_str(text.lines().next().unwrap_or(""));
+                            recall.picked = 0;
+                        }
+                    }
+                    // Whole, never sent by its own newlines: the input box
+                    // shows its lines, and Enter sends them all.
+                    (_, Focus::Input) if self.help.is_none() => self.input.insert_str(&text),
+                    _ => {}
+                }
+                Vec::new()
+            }
+            Event::Resize(columns, rows) => {
+                self.size = (columns, rows);
+                self.offset = self.offset.min(self.max_offset());
+                // A panel folded away takes the focus with it.
+                if self.focus == Focus::Panel && self.panel_area().is_none() {
+                    self.focus = Focus::Input;
+                }
+                Vec::new()
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    fn key(&mut self, key: KeyEvent) -> Vec<Effect> {
+        let control = key.modifiers.contains(KeyModifiers::CONTROL);
+        // The keys' overlay, while open, takes every key.
+        if self.help.is_some() {
+            self.help_key(key);
+            return Vec::new();
+        }
+        // So does an overlay a command opened.
+        if self.overlay.is_some() {
+            self.overlay_key(key);
+            return Vec::new();
+        }
+        // So does a search of the history.
+        if self.recall.is_some() {
+            self.recall_key(key);
+            return Vec::new();
+        }
+        // A search being typed takes every key.
+        if let Some(search) = &mut self.search
+            && search.typing
+        {
+            match key.code {
+                KeyCode::Esc => self.search = None,
+                KeyCode::Enter => {
+                    search.typing = false;
+                    self.reveal_match();
+                }
+                KeyCode::Backspace => {
+                    search.query.pop();
+                    self.research();
+                    self.reveal_match();
+                }
+                KeyCode::Char(c) if !control => {
+                    search.query.push(c);
+                    self.research();
+                    self.reveal_match();
+                }
+                _ => {}
+            }
+            return Vec::new();
+        }
+        let place = match self.focus {
+            Focus::Input => Place::Input,
+            Focus::Transcript => Place::Transcript,
+            Focus::Panel => Place::Panel,
+        };
+        // Every binding is the table's.
+        match super::keys::dispatch(self.pending.take(), &key, place) {
+            Dispatched::Prefix(first) => {
+                self.pending = Some(first);
+                Vec::new()
+            }
+            Dispatched::Action(action) => self.act(action),
+            // A character typed is the prompt's, Alt or Control with it
+            // nothing.
+            Dispatched::Unbound => {
+                if let KeyCode::Char(c) = key.code
+                    && self.focus == Focus::Input
+                    && !key
+                        .modifiers
+                        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+                {
+                    self.input.insert(c);
+                }
+                Vec::new()
+            }
+        }
+    }
+
+    /// What a binding's action does.
+    fn act(&mut self, action: Action) -> Vec<Effect> {
+        match action {
+            Action::Help => self.help = Some(0),
+            Action::PageUp => self.scroll_up(self.height().saturating_sub(1).max(1)),
+            Action::PageDown => self.scroll_down(self.height().saturating_sub(1).max(1)),
+            Action::LineUp => self.scroll_up(1),
+            Action::LineDown => self.scroll_down(1),
+            Action::FocusNext => {
+                self.focus = match self.focus {
+                    Focus::Input => Focus::Transcript,
+                    Focus::Transcript if self.panel_area().is_some() => Focus::Panel,
+                    Focus::Transcript | Focus::Panel => Focus::Input,
+                };
+            }
+            Action::FocusBack => {
+                self.focus = match self.focus {
+                    Focus::Input if self.panel_area().is_some() => Focus::Panel,
+                    Focus::Input | Focus::Panel => Focus::Transcript,
+                    Focus::Transcript => Focus::Input,
+                };
+            }
+            Action::Close => {
+                if self.search.is_some() {
+                    self.search = None;
+                } else if self.focus == Focus::Panel {
+                    self.panel_close();
+                } else if self.focus == Focus::Input && self.answering.take().is_some() {
+                    self.say("the input box holds a prompt again".to_owned());
+                } else {
+                    self.focus = Focus::Input;
+                }
+            }
+            Action::Questions => self.open_questions(),
+            Action::PanelUp => self.panel_move(false),
+            Action::PanelDown => self.panel_move(true),
+            Action::PanelEnter => return self.panel_enter(),
+            Action::AnswerDeny => return self.answer_selected(ApprovalAnswer::Denied),
+            Action::AnswerOnce => return self.answer_selected(ApprovalAnswer::AllowedOnce),
+            Action::AnswerTask => return self.answer_selected(ApprovalAnswer::AllowedTask),
+            Action::AnswerSession => return self.answer_selected(ApprovalAnswer::AllowedSession),
+            Action::AnswerPolicy => return self.answer_selected(ApprovalAnswer::AllowedPolicy),
+            Action::Interrupt => return self.interrupt(),
+            Action::Leave => {
+                if self.input.is_empty() {
+                    return vec![Effect::Send(":quit".to_owned())];
+                }
+                self.say("Ctrl-D leaves once the prompt is empty; Ctrl-C clears it".to_owned());
+            }
+            Action::Suspend => return vec![Effect::Suspend],
+            Action::Send => return self.enter(),
+            Action::Newline => self.input.insert('\n'),
+            Action::Left => self.input.left(),
+            Action::Right => self.input.right(),
+            Action::Up => {
+                if !self.input.up() {
+                    self.older();
+                }
+            }
+            Action::Down => {
+                if !self.input.down() {
+                    self.newer();
+                }
+            }
+            Action::LineStart => self.input.line_start(),
+            Action::LineEnd => self.input.line_end(),
+            Action::WordBack => self.input.word_back(),
+            Action::WordForward => self.input.word_forward(),
+            Action::DeleteBack => self.input.delete_back(),
+            Action::DeleteForward => self.input.delete_forward(),
+            Action::DeleteWord => self.input.delete_word(),
+            Action::DeleteToStart => self.input.delete_to_start(),
+            Action::DeleteToEnd => self.input.delete_to_end(),
+            Action::HistorySearch => {
+                if self.history.is_empty() {
+                    self.say("no prompt sent yet to search".to_owned());
+                } else {
+                    self.recall = Some(Recall::default());
+                }
+            }
+            Action::Compose => return vec![Effect::Compose(self.input.text())],
+            Action::SelectUp
+            | Action::SelectDown
+            | Action::Top
+            | Action::Bottom
+            | Action::Search
+            | Action::NextMatch
+            | Action::PreviousMatch
+            | Action::CopySelected
+            | Action::CopyAnswer
+            | Action::OpenChange => return self.reading(action),
+        }
+        Vec::new()
+    }
+
+    /// Ctrl-C: the prompt cleared; on an empty one a running turn asked to
+    /// cancel, as `:cancel` does; a second within two seconds of that the
+    /// person's "really", leaving the client as an in-process command's
+    /// second ends it. The status bar says which.
+    fn interrupt(&mut self) -> Vec<Effect> {
+        if !self.input.is_empty() {
+            self.input.clear();
+            self.walk = None;
+            self.say("cleared; Ctrl-C on an empty prompt cancels a running turn".to_owned());
+            return Vec::new();
+        }
+        if let Some(at) = self.cancelled_at
+            && self.ticks.saturating_sub(at) <= AGAIN_TICKS
+        {
+            self.say("leaving; the session goes on".to_owned());
+            return vec![Effect::Send(":quit".to_owned())];
+        }
+        if self.turn_running {
+            self.cancelled_at = Some(self.ticks);
+            self.say(
+                "cancelling the turn; Ctrl-C again within two seconds leaves the client".to_owned(),
+            );
+            return vec![Effect::Send(":cancel".to_owned())];
+        }
+        self.say("no turn is running; Ctrl-D or `:quit` leaves".to_owned());
+        Vec::new()
+    }
+
+    /// Enter in the input box: the buffer sent whole, whatever lines it
+    /// holds, an empty one nothing; a line ending in a backslash
+    /// continued instead; and the client's own commands kept here, never
+    /// sent as a prompt.
+    fn enter(&mut self) -> Vec<Effect> {
+        if self.input.continues() {
+            self.input.continue_line();
+            return Vec::new();
+        }
+        let line = self.input.take();
+        self.walk = None;
+        let said = line.trim();
+        if said.is_empty() {
+            return Vec::new();
+        }
+        let mut effects = Vec::new();
+        if said != ":history clear" {
+            effects.extend(self.remember(&line));
+        }
+        if said == ":copy file" {
+            effects.extend(self.copied().map(Effect::CopyToFile));
+            return effects;
+        }
+        if said == ":edit" {
+            effects.push(Effect::Compose(String::new()));
+            return effects;
+        }
+        if said == ":help" {
+            self.help = Some(0);
+            return effects;
+        }
+        // An answer typed, answered as the panel answers, a standing rule
+        // asked again in it.
+        if let Some(command) = oath_protocol::client_commands::named(said)
+            && command.name == ":a"
+        {
+            let rest = said[command.name.len()..].trim();
+            effects.extend(self.answer_typed(rest));
+            return effects;
+        }
+        if said == ":drop" {
+            match self.held.take() {
+                Some(_) => self.say("the held prompt is dropped".to_owned()),
+                None => self.say("no prompt is held".to_owned()),
+            }
+            return effects;
+        }
+        let command = oath_protocol::client_commands::named(said)
+            .is_some_and(|command| !command.name.starts_with('/'))
+            || said.starts_with(':');
+        // The input box turned to the agent's question answers it, and
+        // only then.
+        if !command && let Some(question) = self.answering.take() {
+            self.questions.sent_asked(question);
+            effects.push(Effect::Send(format!(":answer {question} {line}")));
+            return effects;
+        }
+        // A prompt typed while a question waits is held, never taken for
+        // its answer, and sent once a turn has ended and nothing waits.
+        if !command && self.questions.waiting() {
+            if self.held.is_some() {
+                self.input.set(&line);
+                self.say(
+                    "a prompt is held already: it is sent once the turn ends; `:drop` discards \
+                     it"
+                    .to_owned(),
+                );
+            } else {
+                self.held = Some(line);
+                self.turn_ended_since_held = false;
+                self.say(
+                    "held until the turn ends: a question waits; `:drop` discards it".to_owned(),
+                );
+            }
+            return effects;
+        }
+        if said == ":history clear" {
+            self.history.clear();
+            self.say("the history is empty".to_owned());
+            effects.push(Effect::ForgetHistory);
+            return effects;
+        }
+        if said == ":changes" {
+            let listing = self.changes_listing();
+            self.push(Message::new(Kind::Note, &listing));
+            return effects;
+        }
+        if let Some(rest) = said.strip_prefix(":open")
+            && (rest.is_empty() || rest.starts_with(char::is_whitespace))
+        {
+            match self.open_named(rest.trim()) {
+                Ok(open) => effects.push(open),
+                Err(why) => self.say(why),
+            }
+            return effects;
+        }
+        effects.push(Effect::Send(line));
+        effects
+    }
+
+    /// `:changes`' listing: the latest turn's changed files, numbered for
+    /// `:open <n>`.
+    fn changes_listing(&self) -> String {
+        if self.changes.is_empty() {
+            return "(no file changed in the latest turn)".to_owned();
+        }
+        let mut listing = "changed in the latest turn; `:open <n>` opens one:".to_owned();
+        for (index, change) in self.changes.iter().enumerate() {
+            listing.push_str(&format!(
+                "\n  {}  {}:{}",
+                index + 1,
+                change.path,
+                change.line
+            ));
+        }
+        listing
+    }
+
+    /// `:open <path>[:<line>]` or `:open <n>`: the file to open.
+    fn open_named(&self, named: &str) -> Result<Effect, String> {
+        if named.is_empty() {
+            return Err(
+                "name a file: `:open <path>[:<line>]`, or `:open <n>` of `:changes`".to_owned(),
+            );
+        }
+        let (path, line) = if named.chars().all(|c| c.is_ascii_digit()) {
+            let change = named
+                .parse::<usize>()
+                .ok()
+                .and_then(|n| n.checked_sub(1))
+                .and_then(|n| self.changes.get(n))
+                .ok_or_else(|| format!("no change {named}: `:changes` lists the latest turn's"))?;
+            (change.path.clone(), change.line)
+        } else {
+            match named.rsplit_once(':') {
+                Some((path, line))
+                    if !path.is_empty()
+                        && !line.is_empty()
+                        && line.chars().all(|c| c.is_ascii_digit()) =>
+                {
+                    (path.to_owned(), line.parse().unwrap_or(1).max(1))
+                }
+                _ => (named.to_owned(), 1),
+            }
+        };
+        Ok(Effect::Open {
+            folder: self.folder.clone(),
+            path,
+            line,
+        })
+    }
+
+    /// Up on the input box's first line: the prompt sent before the one
+    /// shown, the buffer as it was kept to come back to.
+    fn older(&mut self) {
+        if self.history.is_empty() {
+            return;
+        }
+        let at = match &self.walk {
+            None => {
+                self.walk = Some(Walk {
+                    at: self.history.len() - 1,
+                    draft: self.input.text(),
+                });
+                self.history.len() - 1
+            }
+            Some(walk) => walk.at.saturating_sub(1),
+        };
+        if let Some(walk) = &mut self.walk {
+            walk.at = at;
+        }
+        self.input.set(&self.history[at]);
+    }
+
+    /// Down on its last line: the prompt sent after, and after the latest
+    /// the buffer as it was.
+    fn newer(&mut self) {
+        let Some(walk) = &mut self.walk else {
+            return;
+        };
+        if walk.at + 1 < self.history.len() {
+            walk.at += 1;
+            let at = walk.at;
+            self.input.set(&self.history[at]);
+        } else {
+            let draft = std::mem::take(&mut walk.draft);
+            self.walk = None;
+            self.input.set(&draft);
+        }
+    }
+
+    /// The history's entries a search's query finds, newest first, by
+    /// their index: ignoring case unless the query holds a capital.
+    #[must_use]
+    pub fn recalled(&self) -> Vec<usize> {
+        let Some(recall) = &self.recall else {
+            return Vec::new();
+        };
+        let exact = recall.query.chars().any(char::is_uppercase);
+        let query = if exact {
+            recall.query.clone()
+        } else {
+            recall.query.to_lowercase()
+        };
+        (0..self.history.len())
+            .rev()
+            .filter(|at| {
+                let entry = &self.history[*at];
+                if exact {
+                    entry.contains(&query)
+                } else {
+                    entry.to_lowercase().contains(&query)
+                }
+            })
+            .collect()
+    }
+
+    /// A key while the history's search is open.
+    fn recall_key(&mut self, key: KeyEvent) {
+        let control = key.modifiers.contains(KeyModifiers::CONTROL);
+        let found = self.recalled();
+        let Some(recall) = &mut self.recall else {
+            return;
+        };
+        match key.code {
+            KeyCode::Esc => self.recall = None,
+            KeyCode::Char('g') if control => self.recall = None,
+            KeyCode::Enter => {
+                if let Some(at) = found.get(recall.picked) {
+                    let entry = self.history[*at].clone();
+                    self.input.set(&entry);
+                    self.walk = None;
+                }
+                self.recall = None;
+            }
+            KeyCode::Up => recall.picked = (recall.picked + 1).min(found.len().saturating_sub(1)),
+            KeyCode::Char('r') if control => {
+                recall.picked = (recall.picked + 1).min(found.len().saturating_sub(1));
+            }
+            KeyCode::Down => recall.picked = recall.picked.saturating_sub(1),
+            KeyCode::Backspace => {
+                recall.query.pop();
+                recall.picked = 0;
+            }
+            KeyCode::Char(c)
+                if !key
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+            {
+                recall.query.push(c);
+                recall.picked = 0;
+            }
+            _ => {}
+        }
+    }
+
+    /// The keys' overlay's lines at `width` columns: every binding of
+    /// [`super::keys::KEY_BINDINGS`], its keys, its help and where it acts,
+    /// the help wrapped beside the keys.
+    #[must_use]
+    pub fn help_lines(width: usize) -> Vec<String> {
+        const KEYS: usize = 18;
+        let mut lines: Vec<String> = wrap(
+            "Keys, then commands; Esc closes, Up and Down scroll.",
+            width,
+        )
+        .into_iter()
+        .map(|(_, row)| row)
+        .collect();
+        lines.push(String::new());
+        for binding in super::keys::KEY_BINDINGS {
+            let body = format!(
+                "{} ({})",
+                binding.help.replace('`', ""),
+                binding.where_words()
+            );
+            let rows = wrap(&body, width.saturating_sub(KEYS + 1).max(1));
+            for (index, (_, row)) in rows.into_iter().enumerate() {
+                let keys = if index == 0 {
+                    binding.keys.replace('`', "")
+                } else {
+                    String::new()
+                };
+                lines.push(format!("{keys:<KEYS$} {}", row.trim_end()));
+            }
+        }
+        // The commands beside the keys, from the one table.
+        lines.push(String::new());
+        lines.push("Commands; a line that is none of them is a prompt:".to_owned());
+        for command in oath_protocol::client_commands::CLIENT_COMMANDS
+            .iter()
+            .filter(|command| command.client.yes())
+        {
+            let typed = if command.arguments.is_empty() {
+                command.name.to_owned()
+            } else {
+                format!("{} {}", command.name, command.arguments)
+            };
+            for (_, row) in wrap(
+                &format!("{typed}  {}", command.help.replace('`', "")),
+                width,
+            ) {
+                lines.push(row.trim_end().to_owned());
+            }
+        }
+        lines
+    }
+
+    /// The width the keys' overlay wraps to: the transcript's, inside its
+    /// border.
+    #[must_use]
+    pub fn help_width(&self) -> usize {
+        usize::from(self.areas().transcript.width.saturating_sub(2)).max(1)
+    }
+
+    /// A key while the keys' overlay is open.
+    fn help_key(&mut self, key: KeyEvent) {
+        let lines = Self::help_lines(self.help_width()).len();
+        let page = self.height().saturating_sub(3).max(1);
+        let Some(top) = &mut self.help else {
+            return;
+        };
+        match key.code {
+            KeyCode::Esc | KeyCode::F(1) | KeyCode::Char('?' | 'q') => self.help = None,
+            KeyCode::Up => *top = top.saturating_sub(1),
+            KeyCode::Down => *top = (*top + 1).min(lines.saturating_sub(1)),
+            KeyCode::PageUp => *top = top.saturating_sub(page),
+            KeyCode::PageDown => *top = (*top + page).min(lines.saturating_sub(1)),
+            _ => {}
+        }
+    }
+
+    /// What a copy takes: the message selected, else the latest answer.
+    fn copied(&mut self) -> Option<String> {
+        let text = self
+            .selected
+            .and_then(|selected| self.messages.get(selected))
+            .or_else(|| self.latest_answer())
+            .map(|message| message.text.clone());
+        if text.is_none() {
+            self.say("nothing to copy: select a message, or wait for an answer".to_owned());
+        }
+        text
+    }
+
+    fn latest_answer(&self) -> Option<&Message> {
+        self.messages
+            .iter()
+            .rev()
+            .find(|message| message.kind == Kind::Answer)
+    }
+
+    /// An action with the transcript focused: scroll, select, search,
+    /// copy, open.
+    fn reading(&mut self, action: Action) -> Vec<Effect> {
+        match action {
+            Action::SelectUp => {
+                self.selected = match self.selected {
+                    None => self.messages.len().checked_sub(1),
+                    Some(selected) => Some(selected.saturating_sub(1)),
+                };
+                self.reveal_selected();
+            }
+            Action::SelectDown => {
+                if let Some(selected) = self.selected {
+                    self.selected = Some((selected + 1).min(self.messages.len().saturating_sub(1)));
+                    self.reveal_selected();
+                }
+            }
+            Action::Top => {
+                self.offset = self.max_offset();
+            }
+            Action::Bottom => {
+                self.offset = 0;
+                self.new_below = 0;
+            }
+            Action::Search => {
+                self.search = Some(Search {
+                    typing: true,
+                    ..Search::default()
+                });
+            }
+            Action::NextMatch => self.walk_matches(true),
+            Action::PreviousMatch => self.walk_matches(false),
+            Action::CopySelected => {
+                if let Some(message) = self.selected.and_then(|s| self.messages.get(s)) {
+                    let text = message.text.clone();
+                    return vec![self.copy(text)];
+                }
+                self.say("select a message to copy it: Up and Down".to_owned());
+            }
+            Action::CopyAnswer => match self.latest_answer().map(|m| m.text.clone()) {
+                Some(text) => return vec![self.copy(text)],
+                None => self.say("no answer to copy yet".to_owned()),
+            },
+            Action::OpenChange => {
+                match self
+                    .selected
+                    .and_then(|s| self.messages.get(s))
+                    .and_then(|message| message.change.clone())
+                {
+                    Some(change) => {
+                        return vec![Effect::Open {
+                            folder: self.folder.clone(),
+                            path: change.path,
+                            line: change.line,
+                        }];
+                    }
+                    None => self.say(
+                        "select a tool call that changed a file to open it; `:changes` lists \
+                         the latest turn's"
+                            .to_owned(),
+                    ),
+                }
+            }
+            _ => {}
+        }
+        Vec::new()
+    }
+
+    /// A copy: the loop writes its escape, and the status bar says so,
+    /// since no terminal says whether it took it.
+    fn copy(&mut self, text: String) -> Effect {
+        self.say(format!(
+            "copied {} characters (if this terminal takes OSC 52; `:copy file` writes a file)",
+            text.chars().count()
+        ));
+        Effect::Copy(text)
+    }
+
+    fn walk_matches(&mut self, forward: bool) {
+        if let Some(search) = &mut self.search
+            && !search.matches.is_empty()
+        {
+            let count = search.matches.len();
+            search.current = Some(match (search.current, forward) {
+                (None, _) => 0,
+                (Some(i), true) => (i + 1) % count,
+                (Some(i), false) => (i + count - 1) % count,
+            });
+            self.reveal_match();
+        }
+    }
+
+    fn scroll_up(&mut self, rows: usize) {
+        self.offset = (self.offset + rows).min(self.max_offset());
+    }
+
+    fn scroll_down(&mut self, rows: usize) {
+        self.offset = self.offset.saturating_sub(rows);
+        if self.offset == 0 {
+            self.new_below = 0;
+        }
+    }
+
+    /// The view moved so that the rows of `message`, the line `line` of it
+    /// where given, are on screen.
+    fn reveal(&mut self, message: usize, line: Option<(usize, usize)>) {
+        let rows = self.rows(self.width());
+        let total = rows.len();
+        let height = self.height();
+        let wanted: Vec<usize> = rows
+            .iter()
+            .enumerate()
+            .filter(|(_, row)| {
+                row.message == message
+                    && line.is_none_or(|(line, start)| {
+                        row.line == line
+                            && row.start <= start
+                            && start < row.start + row.text.chars().count().max(1)
+                    })
+            })
+            .map(|(at, _)| at)
+            .collect();
+        let (Some(&first), Some(&last)) = (wanted.first(), wanted.last()) else {
+            return;
+        };
+        let top = total.saturating_sub(height + self.offset);
+        if first < top {
+            self.offset = total.saturating_sub(height + first);
+        } else if last >= top + height {
+            self.offset = total.saturating_sub(last + 1);
+        }
+        self.offset = self.offset.min(self.max_offset());
+        if self.offset == 0 {
+            self.new_below = 0;
+        }
+    }
+
+    fn reveal_selected(&mut self) {
+        if let Some(selected) = self.selected {
+            self.reveal(selected, None);
+        }
+    }
+
+    fn reveal_match(&mut self) {
+        let found = self
+            .search
+            .as_ref()
+            .and_then(|search| search.current.and_then(|i| search.matches.get(i).copied()));
+        if let Some(found) = found {
+            self.reveal(found.message, Some((found.line, found.start)));
+        }
+    }
+
+    fn mouse(&mut self, mouse: MouseEvent) -> Vec<Effect> {
+        let areas = self.areas();
+        let at = ratatui::layout::Position::new(mouse.column, mouse.row);
+        // The panel first: on a narrow terminal it stands over the
+        // transcript's foot. Its first row is its border's.
+        if let MouseEventKind::Down(MouseButton::Left) = mouse.kind
+            && let Some(panel) = self.panel_area()
+            && panel.contains(at)
+        {
+            // Its first row is its title's, beside the transcript or over it.
+            return match usize::from(mouse.row - panel.y).checked_sub(1) {
+                Some(row) => self.panel_click(row),
+                None => {
+                    self.focus = Focus::Panel;
+                    Vec::new()
+                }
+            };
+        }
+        match mouse.kind {
+            MouseEventKind::ScrollUp if areas.transcript.contains(at) => self.scroll_up(WHEEL_ROWS),
+            MouseEventKind::ScrollDown if areas.transcript.contains(at) => {
+                self.scroll_down(WHEEL_ROWS);
+            }
+            MouseEventKind::Down(MouseButton::Left) => {
+                if areas.transcript.contains(at) {
+                    self.focus = Focus::Transcript;
+                    let rows = self.rows(self.width());
+                    let height = self.height();
+                    let top = rows.len().saturating_sub(height + self.offset);
+                    let index = top + usize::from(mouse.row - areas.transcript.y);
+                    if let Some(row) = rows.get(index) {
+                        self.selected = Some(row.message);
+                    }
+                } else if areas.input.contains(at) {
+                    self.focus = Focus::Input;
+                }
+            }
+            _ => {}
+        }
+        Vec::new()
+    }
+}
+
+/// One thing that reached the client.
+#[derive(Debug)]
+pub enum Input {
+    /// What the session loop showed.
+    Shown(Shown),
+    /// A key, a click, a paste or a resize.
+    Terminal(Event),
+    /// The loop's tick.
+    Tick,
+    /// A notice for the status bar, from an effect the loop carried out.
+    Said(String),
+    /// What the person's editor composed (`:edit`, Ctrl-X Ctrl-E): the
+    /// prompt, nothing for an empty file, or why nothing is sent.
+    Composed(Result<Option<String>, String>),
+}
+
+/// Every match of `query` in `messages`: ignoring case unless the query
+/// holds a capital.
+#[must_use]
+pub fn find(messages: &[Message], query: &str) -> Vec<Match> {
+    if query.is_empty() {
+        return Vec::new();
+    }
+    let exact = query.chars().any(char::is_uppercase);
+    let fold = |c: char| {
+        if exact {
+            c
+        } else {
+            c.to_lowercase().next().unwrap_or(c)
+        }
+    };
+    let needle: Vec<char> = query.chars().map(fold).collect();
+    let mut found = Vec::new();
+    for (message, held) in messages.iter().enumerate() {
+        for (line, text) in held.text.split('\n').enumerate() {
+            let hay: Vec<char> = text.chars().map(fold).collect();
+            let mut start = 0;
+            while start + needle.len() <= hay.len() {
+                if hay[start..start + needle.len()] == needle[..] {
+                    found.push(Match {
+                        message,
+                        line,
+                        start,
+                        len: needle.len(),
+                    });
+                    start += needle.len();
+                } else {
+                    start += 1;
+                }
+            }
+        }
+    }
+    found
+}

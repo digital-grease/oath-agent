@@ -326,6 +326,18 @@ pub const POINTS: &[(&str, &str)] = &[
         "kernel.idle_saved",
         "an idle kernel's namespace saved and recorded, the kernel not yet ended",
     ),
+    (
+        "store.migration_copied",
+        "a store with migrations to apply copied whole to its backups, the first migration not begun",
+    ),
+    (
+        "store.migration_applied",
+        "a store's migration committed, the next not begun, its subject the migration's name",
+    ),
+    (
+        "backup.stores_copied",
+        "a backup's stores copied, no artifact's content placed and no manifest written",
+    ),
 ];
 
 /// Every action a point can take, lists them: the four `OATH_FAILPOINT` sets, and `call`,

@@ -470,13 +470,69 @@ pub fn apply_all(connection: &Connection) -> StoreResult<()> {
 }
 
 /// Apply every pending migration of `schema`, as [`apply_all`] does the
-/// operational one's.
+/// operational one's, copying nothing first: for a store a test or a tool
+/// makes, never one a host opens, which [`crate::Database::open`] copies
+/// before it migrates.
 ///
 /// # Errors
 ///
 /// As [`apply_all`].
 pub fn apply_schema(connection: &Connection, schema: Schema) -> StoreResult<()> {
+    apply(connection, schema, schema.migrations(), None).map(drop)
+}
+
+/// Apply `schema`'s migrations up to and including version `last`, and
+/// refuse a store past it, as a build that knew no later migration would:
+/// how a test makes a store as an older build left it, and opens a copy as
+/// an older build would.
+///
+/// # Errors
+///
+/// As [`apply_all`], a store past `last` refused as ahead of the build.
+pub fn apply_schema_through(connection: &Connection, schema: Schema, last: i64) -> StoreResult<()> {
     let migrations = schema.migrations();
+    let known = migrations.partition_point(|m| m.version <= last);
+    apply(connection, schema, &migrations[..known], None).map(drop)
+}
+
+/// What opening a store found to migrate, and the copy taken first.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Migrated {
+    /// The schema the store was at.
+    pub from: i64,
+    /// The schema it is at now.
+    pub to: i64,
+    /// The copy taken before the first migration: `None` for a store that
+    /// held nothing, or one another host migrated meanwhile.
+    pub copy: Option<crate::backup::MigrationCopy>,
+}
+
+/// [`apply_schema`], the store copied first when it holds anything and has
+/// a migration to apply, and refused, migrating nothing, when no whole copy can
+/// be taken. `None` when nothing was pending.
+///
+/// # Errors
+///
+/// As [`apply_all`], and [`StoreError::MigrationNotCopied`].
+pub fn apply_schema_copying_first(
+    connection: &Connection,
+    schema: Schema,
+    store: &std::path::Path,
+    copy: &crate::backup::CopyFirst<'_>,
+) -> StoreResult<Option<Migrated>> {
+    apply(connection, schema, schema.migrations(), Some((store, copy)))
+}
+
+/// Apply `migrations`, the build's list or the start of it, to a store of
+/// `schema`, its recorded ones checked first, then the store copied where
+/// `copy` says, then each pending one in its own transaction.
+fn apply(
+    connection: &Connection,
+    schema: Schema,
+    migrations: &[Migration],
+    copy: Option<(&std::path::Path, &crate::backup::CopyFirst<'_>)>,
+) -> StoreResult<Option<Migrated>> {
+    let target = migrations.last().map_or(0, |m| m.version);
     connection.execute_batch(
         "CREATE TABLE IF NOT EXISTS schema_migrations (
              version    INTEGER PRIMARY KEY,
@@ -488,30 +544,52 @@ pub fn apply_schema(connection: &Connection, schema: Schema) -> StoreResult<()> 
 
     let applied = applied_migrations(connection)?;
 
-    if let Some((version, _, _)) = applied.last()
-        && *version > schema.target_version()
-    {
+    let from = applied.last().map_or(0, |(version, _, _)| *version);
+    if from > target {
         return Err(StoreError::Migration {
-            version: *version,
+            version: from,
             name: "<unknown>".to_owned(),
             message: format!(
-                "the database is at schema version {version} but this build only knows up to {}; \
-                 downgrading is not supported",
-                schema.target_version()
+                "the database is at schema version {from} but this build only knows up to \
+                 {target}; downgrading is not supported"
             ),
         });
     }
 
+    // Every recorded migration checked before anything is copied or
+    // applied: a store another build migrated is refused as it is found.
+    let mut pending = Vec::new();
     for migration in migrations {
         let checksum = checksum(migration.sql);
-        if let Some((_, name, recorded)) = applied
+        match applied
             .iter()
             .find(|(version, _, _)| *version == migration.version)
         {
-            matches_recorded(schema, migration, &checksum, name, recorded)?;
-            continue;
+            Some((_, name, recorded)) => {
+                matches_recorded(schema, migration, &checksum, name, recorded)?;
+            }
+            None => pending.push((migration, checksum)),
         }
+    }
+    if pending.is_empty() {
+        return Ok(None);
+    }
 
+    // The copy before the first migration: a store that holds anything is
+    // migrated only once a whole copy of it is kept.
+    let mut copied = None;
+    if let Some((store, copy)) = copy
+        && crate::backup::holds_anything(connection)?
+    {
+        copied = crate::backup::copy_before_migration(connection, store, copy, from, target)?;
+        if let Some(copied) = &copied {
+            tracing::info!(store = %store.display(), from, to = target,
+                copy = %copied.path.display(), "the store is copied before its migrations");
+        }
+        oath_core::failpoint!("store.migration_copied");
+    }
+
+    for (migration, checksum) in pending {
         if migration.rebuilds_tables {
             connection.pragma_update(None, "foreign_keys", "OFF")?;
         }
@@ -525,10 +603,26 @@ pub fn apply_schema(connection: &Connection, schema: Schema) -> StoreResult<()> 
                 name = migration.name,
                 "applied schema migration"
             );
+            // Committed, the next not begun: a host killed here leaves the
+            // store at this migration's boundary.
+            oath_core::failpoint!("store.migration_applied", at = migration.name);
         }
     }
 
-    Ok(())
+    let to = current_version(connection)?;
+    match &copied {
+        Some(copy) => tracing::info!(
+            "the store moved from schema {from} to {to}; a copy at {} is at {}",
+            copy.from,
+            copy.path.display()
+        ),
+        None => tracing::info!("the store moved from schema {from} to {to}"),
+    }
+    Ok(Some(Migrated {
+        from,
+        to,
+        copy: copied,
+    }))
 }
 
 /// Refuse a recorded migration that is not `migration` as this build

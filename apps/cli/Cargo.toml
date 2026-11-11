@@ -51,7 +51,8 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
-toml = { workspace = true }
+# A backup's manifest written as well as read.
+toml = { workspace = true, features = ["display"] }
 toml_edit = { workspace = true }
 tracing = { workspace = true }
 
@@ -59,6 +60,11 @@ tracing = { workspace = true }
 # A secret's base64 form, looked for in every record (the sandbox completion
 # acceptance).
 base64 = { workspace = true }
+# The full-screen client driven through a pseudo-terminal, its modes read
+# back with `tcgetattr`; and a client that panics on purpose when a test asks,
+# to see the terminal given back.
+rustix = { workspace = true, features = ["pty", "termios", "process"] }
+oath-tui = { workspace = true, features = ["test-panic"] }
 # A store left as an older build would have left it, written beneath the
 # repositories, which write only as this build does.
 rusqlite = { workspace = true }
@@ -85,4 +91,11 @@ path = "tests/main.rs"
 [[test]]
 name = "plan_accounts"
 path = "tests/plan_accounts.rs"
+required-features = ["test-issuer"]
+
+# `oath uninstall` after a whole first run, a ChatGPT sign-in at the same
+# fake issuer among it.
+[[test]]
+name = "uninstall"
+path = "tests/uninstall.rs"
 required-features = ["test-issuer"]

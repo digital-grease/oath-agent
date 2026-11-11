@@ -1,0 +1,64 @@
+# Your daily settings: ~/.config/oath/config.toml, or /etc/oath/config.toml
+# for everyone on this machine, yours over the system's key by key. A
+# project's folder never has one. Every key here is optional, and each is
+# shown with its default where it has one. `oath config show` lists what is
+# in effect and which file set it; `oath config validate` checks the file.
+schema_version = 1
+
+[memory]
+# How memories are found by meaning: an OpenAI-compatible embedding endpoint,
+# or `{ local = true }` for the model `oath memory install-embedder` fetched.
+# Without either, memory is searched by its words alone.
+# embedding = { endpoint = "http://127.0.0.1:8081/v1/embeddings", model = "nomic-embed-text", dimensions = 768 }
+# embedding = { local = true }
+
+# The deployment, from your models.toml, that curates memory. Without one
+# the rules curate alone.
+# curator = "compatible"
+
+# How long a daemon waits with nothing to do before it consolidates memory,
+# in minutes; 0 never does.
+idle_consolidation_minutes = 30
+
+[grants]
+# What a turn may do when no --allow says: these capabilities, each one a
+# process it runs inside its sandbox. Left out, every capability the
+# built-in tools use; `[]` grants none.
+default = ["filesystem.read", "filesystem.write", "process.exec"]
+
+[shell]
+# Prompts and commands kept for the shell's history; 0 keeps none.
+history = 1000
+mouse = true
+color = true
+title = true
+# Print the transcript to the terminal when the shell exits.
+print_on_exit = true
+# How a changed file is opened from the shell; `{path}` and `{line}` are
+# filled in. Without it, $VISUAL or $EDITOR.
+open = ["nvim", "+{line}", "{path}"]
+open_wait = true
+
+[sandbox]
+# Your toolchain, shown read-only inside every sandbox that runs a command
+# or a kernel. A change applies at `oath daemon restart`.
+toolchains = ["~/.rustup", "~/.cargo"]
+path = ["~/.cargo/bin"]
+# One writable build cache for every sandbox, ~/.cache/oath/build-cache.
+cache = true
+
+[python]
+# A kernel nothing has used for this many minutes is saved and ended, and
+# restored at its next use.
+idle_minutes = 30
+# The most kernels a host runs at once.
+max_kernels = 4
+
+[undo]
+# A restore point before each turn's work, so `oath session undo` can put a
+# folder back.
+enabled = true
+keep_turns = 50
+keep_days = 30
+keep_bytes = "2GiB"
+keep_present_bytes = "4GiB"

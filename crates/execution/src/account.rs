@@ -201,6 +201,19 @@ pub trait AccountKeyring: Keyring {
     ///
     /// The keyring's own account of why it could not.
     fn delete(&self, service: &str, account: &str) -> Result<(), String>;
+
+    /// The account of every entry kept under `service`: what a backup that
+    /// takes a person's credentials reads, each entry then read by its
+    /// account. A keyring that cannot list its entries says so, and nothing is
+    /// read from it.
+    ///
+    /// # Errors
+    ///
+    /// The keyring's own account of why it could not list them.
+    fn accounts(&self, service: &str) -> Result<Vec<String>, String> {
+        let _ = service;
+        Err("this keyring cannot list its entries".to_owned())
+    }
 }
 
 impl AccountKeyring for crate::credential::SecretServiceKeyring {
@@ -215,6 +228,10 @@ impl AccountKeyring for crate::credential::SecretServiceKeyring {
             Ok(()) | Err(keyring_core::Error::NoEntry) => Ok(()),
             Err(error) => Err(error.to_string()),
         }
+    }
+
+    fn accounts(&self, service: &str) -> Result<Vec<String>, String> {
+        self.search(service)
     }
 }
 

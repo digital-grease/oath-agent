@@ -1,0 +1,60 @@
+# Your models and deployments: ~/.config/oath/models.toml, or
+# /etc/oath/models.toml. `oath setup` writes one for you; this shows one of
+# each kind of provider. A model says what it can do; a deployment says
+# where it is served and with which credential, named in credentials.toml.
+# The limits are tokens, as the provider's documentation gives them.
+schema_version = 1
+
+# An Anthropic API key.
+[models.claude-sonnet-5-5]
+family = "claude"
+version = "sonnet-5.5"
+context_limit = 1000000
+output_limit = 128000
+modalities = ["TEXT", "IMAGE"]
+tools = true
+
+[deployments.anthropic]
+model = "claude-sonnet-5-5"
+provider = "anthropic"
+provider_model = "claude-sonnet-5-5"
+credential = "anthropic"
+
+# An OpenAI API key.
+[models.gpt-6-1-terra]
+family = "gpt"
+version = "6.1-terra"
+context_limit = 1050000
+output_limit = 128000
+modalities = ["TEXT", "IMAGE"]
+tools = true
+structured_output = true
+
+[deployments.openai]
+model = "gpt-6-1-terra"
+provider = "openai"
+provider_model = "gpt-6.1-terra"
+credential = "openai"
+
+# A ChatGPT plan, signed in with `oath model login --account chatgpt`: at
+# OpenAI's own endpoint, and declaring no price, since the plan covers it.
+[deployments.chatgpt]
+model = "gpt-6-1-terra"
+provider = "openai"
+provider_model = "gpt-6.1-terra"
+credential = "chatgpt"
+
+# An OpenAI-compatible server on this machine (Ollama, llama.cpp, vLLM):
+# plain HTTP to a loopback address needs no credential and no consent.
+[models.qwen3-coder]
+family = "qwen"
+version = "3-coder"
+context_limit = 32768
+output_limit = 8192
+tools = true
+
+[deployments.compatible]
+model = "qwen3-coder"
+provider = "openai_compatible"
+provider_model = "qwen3-coder"
+endpoint = "http://127.0.0.1:11434/v1/chat/completions"
