@@ -224,6 +224,17 @@ impl ClassifiedPaths {
         Self::default()
     }
 
+    /// Everything: every path protected and every path secret, what a root
+    /// whose policy files cannot be read is taken to classify by a caller
+    /// that must have an answer, so none of it is written, read whole or
+    /// stored by less than its files say.
+    #[must_use]
+    pub fn everything() -> Self {
+        let classified = Self::of(["**".to_owned()]);
+        classified.replace_secrets(vec!["**".to_owned()], Vec::new());
+        classified
+    }
+
     /// The secret paths, the built-in list until policy files are read.
     #[must_use]
     pub fn secrets(&self) -> &crate::secret_paths::SecretPaths {
@@ -313,9 +324,26 @@ fn classified_by(globs: &[String], relative: &str) -> bool {
 /// Where a host finds each root's classification: the runtime, which reads
 /// the policy files.
 pub trait Classifications: Send + Sync + std::fmt::Debug {
-    /// The paths `root`'s policy files classify, none for a root this host
-    /// has not opened.
+    /// The paths `root`'s policy files classify, read for a root this host
+    /// has not opened; where they cannot be read, everything
+    /// ([`ClassifiedPaths::everything`]).
     fn classified(&self, root: oath_core::ids::WorkspaceId) -> ClassifiedPaths;
+
+    /// As [`Self::classified`], or why the root's policy files cannot be
+    /// read: for a caller that stores, or shows, what it reads of the
+    /// folder by them, a scan, a plan or a publish's secret paths, which
+    /// refuses rather than read the folder by less than its files say. By
+    /// default what [`Self::classified`] says.
+    ///
+    /// # Errors
+    ///
+    /// Why the root's classification cannot be had.
+    fn classified_or_why(
+        &self,
+        root: oath_core::ids::WorkspaceId,
+    ) -> Result<ClassifiedPaths, String> {
+        Ok(self.classified(root))
+    }
 }
 
 /// Check one `protected_paths` glob: a relative, `/`-separated pattern with no

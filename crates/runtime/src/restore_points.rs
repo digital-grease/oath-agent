@@ -111,6 +111,10 @@ pub struct UndoSettings {
     /// The scan's other bounds: the host's ([`ScanBounds::HOST`]); a test
     /// gives smaller ones, so a rule is shown at a small bound.
     pub bounds: ScanBounds,
+    /// The most blobs one expiry pass removes: the host's
+    /// [`oath_store::restore::PASS_BLOBS`], no `[undo]` key; a test gives a
+    /// smaller one, so what runs pass after pass is shown at a few files.
+    pub pass_blobs: usize,
 }
 
 impl UndoSettings {
@@ -126,6 +130,7 @@ impl UndoSettings {
             include: Vec::new(),
             exclude: Vec::new(),
             bounds: ScanBounds::HOST,
+            pass_blobs: oath_store::restore::PASS_BLOBS,
         }
     }
 

@@ -458,6 +458,108 @@ fn a_subscriber_never_sees_an_uncommitted_event() {
     assert_eq!(delivered.global_seq, committed.global_seq);
 }
 
+/// Every event `subscriber` has been sent so far, in the order sent.
+fn drained(
+    subscriber: &mut tokio::sync::broadcast::Receiver<oath_store::CommittedEvent>,
+) -> Vec<GlobalSeq> {
+    let mut out = Vec::new();
+    while let Ok(event) = subscriber.try_recv() {
+        out.push(event.global_seq);
+    }
+    out
+}
+
+// Event model: a commit publishes its events before it lets the writer go, so
+// whichever writer holds it next sees every committed event already published,
+// and subscribers see the ledger's order. Published after the writer was let
+// go, a second writer's later event could be published first, and a live client
+// that has sent it passes the earlier one by as already sent. The second writer
+// looks from inside its own decision, the writer held: what is committed and
+// what is published then agree, for a batch of `commit_all` and for
+// `commit_deciding`.
+#[test]
+fn a_commit_publishes_before_the_next_writer_holds_the_ledger() {
+    const BATCH: usize = 4_000;
+    let h = Harness::new();
+    let b = h.bootstrap();
+    let writer = &oath_store::EventWriter::new(Arc::clone(&h.db), h.clock.clone(), 4 * BATCH);
+    let count = |connection: &rusqlite::Connection| -> usize {
+        connection
+            .query_row(
+                "SELECT COUNT(*) FROM events WHERE session_id = ?1",
+                [b.session_id.to_string()],
+                |row| row.get::<_, i64>(0),
+            )
+            .map(|n| usize::try_from(n).unwrap())
+            .unwrap()
+    };
+    let before = count(&h.db.reader().unwrap());
+    let mut everything = writer.subscribe();
+    for deciding in [false, true] {
+        // Identities the writer mints, as a host's are.
+        let message = |text: &str| {
+            let mut event = h.user_message(b.session_id, text);
+            event.id = NewEvent::UNASSIGNED;
+            event
+        };
+        let batch: Vec<_> = (0..BATCH)
+            .map(|n| (message(&format!("{n}")), Vec::new()))
+            .collect();
+        let after = message("after");
+        let mut probe = writer.subscribe();
+        let (holding, held) = std::sync::mpsc::channel();
+        let seen = std::thread::scope(|scope| {
+            let first = scope.spawn(move || {
+                if deciding {
+                    writer
+                        .commit_deciding(|_| -> Result<_, StoreError> {
+                            // The writer held: the second waits for it.
+                            holding.send(()).unwrap();
+                            std::thread::sleep(std::time::Duration::from_millis(20));
+                            Ok(((), batch))
+                        })
+                        .unwrap();
+                } else {
+                    writer.commit_all(batch).unwrap();
+                }
+            });
+            if deciding {
+                held.recv().unwrap();
+            } else {
+                // The batch's commit holds the writer well past this, so
+                // the second writer waits for it.
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            let second = scope.spawn(|| {
+                writer
+                    .commit_deciding(|connection| -> Result<_, StoreError> {
+                        let committed = count(connection);
+                        let published = drained(&mut probe).len();
+                        Ok(((committed, published), vec![(after, Vec::new())]))
+                    })
+                    .unwrap()
+                    .0
+            });
+            first.join().unwrap();
+            second.join().unwrap()
+        });
+        let (committed, published) = seen;
+        let committed_now = committed - before;
+        let earlier = if deciding { BATCH + 1 } else { 0 };
+        assert_eq!(
+            published + earlier,
+            committed_now,
+            "every committed event published before the next writer held the ledger (deciding: {deciding})"
+        );
+    }
+    let order = drained(&mut everything);
+    assert_eq!(order.len(), 2 * (BATCH + 1));
+    assert!(
+        order.windows(2).all(|pair| pair[0] < pair[1]),
+        "published in the ledger's order"
+    );
+}
+
 #[test]
 fn stream_sequences_are_dense_and_per_stream() {
     let h = Harness::new();

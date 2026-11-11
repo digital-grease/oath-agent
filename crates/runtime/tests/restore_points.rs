@@ -540,6 +540,90 @@ impl Lab {
         recovery.finish(&runtime).unwrap();
         runtime
     }
+
+    /// [`Self::start_in`], the host reading the policy files `policy`
+    /// names, its recovery and its runtime alike.
+    pub(crate) fn start_reading(
+        &self,
+        root: &Path,
+        policy: &oath_runtime::policy_files::PolicyDirectories,
+    ) -> InProcessSessionRuntime {
+        let mut recovery = HostRecovery::begin(
+            HostKind::Daemon,
+            Arc::clone(&self.db),
+            Arc::clone(&self.writer),
+            Arc::clone(&self.artifacts),
+            self.clock.clone(),
+        )
+        .unwrap()
+        .with_undo(Some(settings()))
+        .with_policy_directories(policy.clone());
+        recovery.before_runtime(&self.state(), &self.cas).unwrap();
+        let mut config = self
+            .config_with(&[], settings())
+            .with_policy_directories(policy.clone());
+        config.workspace_root = root.to_path_buf();
+        let runtime = self.build(config);
+        recovery.finish(&runtime).unwrap();
+        runtime
+    }
+
+    /// Whether the restore store holds `content`.
+    pub(crate) fn stores(&self, content: &[u8]) -> bool {
+        oath_store::restore::RestoreStore::open_existing(
+            oath_store::paths::restore_root(&self.state()),
+            Arc::clone(&self.db),
+            self.clock.clone(),
+        )
+        .contains(&oath_execution::isolation::manifest::hash_bytes(content))
+        .unwrap()
+    }
+
+    /// What the scan `scan_id` recorded at `path`.
+    pub(crate) fn scanned(
+        &self,
+        scan_id: oath_core::ids::WorkspaceScanId,
+        path: &str,
+    ) -> Option<oath_core::restore::EntryState> {
+        let scan = restore_repo::scan(&self.db.reader().unwrap(), scan_id)
+            .unwrap()
+            .unwrap();
+        oath_store::restore::RestoreStore::open_existing(
+            oath_store::paths::restore_root(&self.state()),
+            Arc::clone(&self.db),
+            self.clock.clone(),
+        )
+        .state_at(scan.workspace_id, scan.seq)
+        .unwrap()
+        .state
+        .get(path)
+        .cloned()
+    }
+}
+
+/// A project's policy file in the lab's folder that makes `vault/**`
+/// secret, and the person's token there, written while no host ran.
+pub(crate) fn a_secret_by_policy(lab: &Lab) -> &'static [u8] {
+    let policies = lab.workspace().join(".oath/policies");
+    std::fs::create_dir_all(&policies).unwrap();
+    std::fs::write(
+        policies.join("secrets.toml"),
+        "schema_version = 1\nsecret_paths = [\"vault/**\"]\n",
+    )
+    .unwrap();
+    std::fs::create_dir_all(lab.workspace().join("vault")).unwrap();
+    let token = b"the person's token\n";
+    std::fs::write(lab.workspace().join("vault/token"), token).unwrap();
+    token
+}
+
+/// The policy directories a host reads a project's files from, and no other.
+pub(crate) fn project_policy() -> oath_runtime::policy_files::PolicyDirectories {
+    oath_runtime::policy_files::PolicyDirectories {
+        system: None,
+        user: None,
+        project: true,
+    }
 }
 
 /// A host's settings for a test: the host's own bounds with no tick and no
@@ -1128,6 +1212,86 @@ async fn a_persons_edit_under_a_writable_process_is_the_sessions_residual() {
     );
 }
 
+// A person who saves a file the turn's patch changed while the turn's span is
+// still open leaves content no mark of the session's records, so the change is
+// `NONE`, never `FILE_TOOL`: the turn's undo lists it `NOT_THE_AGENTS` and
+// leaves it as the person left it, and puts back the rest.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_persons_edit_after_the_agents_patch_in_its_span_is_left_and_listed() {
+    let lab = Lab::new();
+    let hand = Hand::passing(0);
+    let host = lab.held_host(
+        &[
+            replace_notes("the agent's notes"),
+            create("made.txt", "made\n"),
+            held(),
+            text("done"),
+        ],
+        &hand,
+    );
+    let session_id = host.create_session("change the notes").await.unwrap();
+    let person = hand.act(|| {
+        assert_eq!(
+            std::fs::read_to_string(lab.workspace().join("notes.md")).unwrap(),
+            "the agent's notes\n",
+            "the person edits after the agent's patch"
+        );
+        lab.write("notes.md", "the person's edit\n");
+    });
+    let (turn, ()) = within(async {
+        tokio::join!(
+            host.prompt(session_id, "change", Cancellation::new()),
+            person
+        )
+    })
+    .await;
+    turn.unwrap();
+    let points = lab.points(session_id);
+    assert_eq!(points.len(), 1, "one span: {points:?}");
+    assert_eq!(
+        lab.writer_of(&points[0], "notes.md"),
+        Some(ChangeWriter::None)
+    );
+    assert_eq!(
+        lab.writer_of(&points[0], "made.txt"),
+        Some(ChangeWriter::FileTool)
+    );
+
+    let turn = crate::restore_conversation::turns(&lab, session_id)[0];
+    let undo = crate::restore_conversation::undo(turn);
+    let by = lab.record(session_id).principal_id;
+    let plan = host.plan_restore(by, session_id, &undo).unwrap();
+    let planned = |path: &str| {
+        plan.entries
+            .iter()
+            .find(|entry| entry.path == path)
+            .map(|entry| (entry.disposition, entry.writer))
+    };
+    assert_eq!(
+        planned("notes.md"),
+        Some((
+            oath_core::restore::RestoreDisposition::NotTheAgents,
+            Some(ChangeWriter::None)
+        )),
+        "{:?}",
+        plan.entries
+    );
+    assert_eq!(
+        planned("made.txt").map(|(disposition, _)| disposition),
+        Some(oath_core::restore::RestoreDisposition::Restore)
+    );
+    crate::restore_conversation::completed(&host, &lab, session_id, &undo).await;
+    assert!(
+        !lab.workspace().join("made.txt").exists(),
+        "the rest put back"
+    );
+    assert_eq!(
+        std::fs::read_to_string(lab.workspace().join("notes.md")).unwrap(),
+        "the person's edit\n",
+        "left as the person left it"
+    );
+}
+
 // "When both could have": two sessions in one folder in one host. The first
 // holds a background process with the folder writable; the second's patch of a
 // file during the first's span is `OTHER_SESSION` in the first's change list,
@@ -1578,6 +1742,42 @@ async fn a_point_whose_folder_cannot_be_reached_is_left_open_and_the_host_starts
     assert_eq!(
         lab.points(session_id)[0].closed_by,
         Some(RestorePointClosedBy::Recovery)
+    );
+}
+
+// M21: a host's start closes a restore point a dead host left open by its
+// folder's policy files, though no turn of the new host has opened the folder.
+// While a policy file of the folder cannot be read the point is left open,
+// never closed by the built-in list alone; once it can, the file the person's
+// policy makes secret, written while no host ran, is recorded a secret at the
+// close and its content is never stored.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_point_left_open_is_closed_by_its_folders_policy_files() {
+    let lab = Lab::new();
+    let session_id = left_open(&lab).await;
+    let token = a_secret_by_policy(&lab);
+    let broken = lab.workspace().join(".oath/policies/broken.toml");
+    std::fs::write(&broken, "schema_version = 1\nsecret_paths = \"vault\"\n").unwrap();
+    // The host itself started elsewhere, so nothing opens the folder.
+    let elsewhere = lab.dir.path().join("elsewhere");
+    std::fs::create_dir_all(&elsewhere).unwrap();
+    let host = lab.start_reading(&elsewhere, &project_policy());
+    assert_eq!(
+        lab.points(session_id)[0].status,
+        RestorePointStatus::Open,
+        "left open while its policy cannot be read"
+    );
+    assert!(!lab.stores(token));
+    drop(host);
+    std::fs::remove_file(&broken).unwrap();
+    let _host = lab.start_reading(&elsewhere, &project_policy());
+    let closed = lab.points(session_id).remove(0);
+    assert_eq!(closed.closed_by, Some(RestorePointClosedBy::Recovery));
+    assert!(!lab.stores(token), "a secret's content is never stored");
+    assert_eq!(
+        lab.scanned(closed.closed_scan_id.unwrap(), "vault/token")
+            .map(|entry| entry.kind),
+        Some(oath_core::restore::EntryKind::Secret)
     );
 }
 

@@ -11,7 +11,9 @@
 //! half recorded meanwhile, and removes at most
 //! [`oath_store::restore::PASS_BLOBS`] blobs, the rest left to the next: a
 //! turn's end waits for its span's close and then for that one pass, which
-//! never lengthens it without bound.
+//! never lengthens it without bound. A deletion runs passes until one leaves
+//! nothing more, each its own bounded commit, since no close in the folder may
+//! follow to run the next.
 //!
 //! **Judgment:** a pass after a close is the closed point's folder's alone.
 //! The bounds that move at a close, a session's count and a folder's bytes,
@@ -23,7 +25,7 @@
 
 use oath_core::ids::{EventId, WorkspaceId};
 use oath_store::DeferredCause;
-use oath_store::restore::{Expired, PASS_BLOBS, Retention};
+use oath_store::restore::{Expired, Retention};
 
 use super::{RestorePoints, UndoSettings};
 
@@ -54,6 +56,31 @@ impl RestorePoints {
         self.pass(workspace_id, &|| Ok(caused_by))
     }
 
+    /// Expiry passes over `workspace_id`, one after another, each under its
+    /// locks and caused by `caused_by`, until one leaves nothing for the
+    /// next: after a session's deletion, so its full purge leaves no copy
+    /// of a folder no other session's restore point needs however much of
+    /// it there was, each commit still bounded by the pass's blobs. A pass that
+    /// changes nothing, or cannot run, ends it, so it never turns without
+    /// progress. Returns how many passes changed something.
+    pub(crate) fn expire_all(
+        &self,
+        workspace_id: WorkspaceId,
+        caused_by: Option<EventId>,
+    ) -> usize {
+        let mut changed = 0;
+        while let Some(expired) = self.expire(workspace_id, caused_by) {
+            if expired.event_id.is_none() {
+                break;
+            }
+            changed += 1;
+            if !expired.more {
+                break;
+            }
+        }
+        changed
+    }
+
     /// One pass over `workspace_id`, its cause asked of `caused_by` only
     /// where it changes something.
     fn pass(
@@ -74,7 +101,7 @@ impl RestorePoints {
             workspace_id,
             &self.settings.retention(),
             self.clock.now(),
-            PASS_BLOBS,
+            self.settings.pass_blobs,
             caused_by,
         );
         let expired = match expired {

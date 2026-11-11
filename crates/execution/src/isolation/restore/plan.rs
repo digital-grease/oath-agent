@@ -940,13 +940,20 @@ impl super::super::WorkspaceService {
 /// rest: what stands now read from the folder through handles, what it
 /// becomes from the restore store. A file either side of which is not text
 /// is not shown.
+///
+/// A file whose path holds a control character, a line feed above all, is
+/// counted among the bytes not shown and never written into the text: its path
+/// stands raw in the difference's headers, where a line feed in it would begin
+/// a header of the path's choosing, another file's or one outside the folder,
+/// in what an editor shows the person before they choose Restore. The plan's
+/// entries still name it, revealed.
 fn difference(
     folder: &Path,
     store: &oath_store::restore::RestoreStore,
     written: &[&PlanEntry],
 ) -> (String, u64) {
     let mut text = String::new();
-    let mut omitted = 0u64;
+    let (mut omitted, mut unshown) = (0u64, 0u64);
     for entry in written {
         fn file(state: Option<&EntryState>) -> Option<&EntryState> {
             state.filter(|state| state.kind == EntryKind::File && state.digest.is_some())
@@ -994,13 +1001,15 @@ fn difference(
             before: before.as_deref(),
             after: after.as_deref(),
         }]);
-        if omitted == 0 && text.len() + one.len() <= MAX_PLAN_DIFF_BYTES {
+        if entry.path.chars().any(char::is_control) {
+            unshown += one.len() as u64;
+        } else if omitted == 0 && text.len() + one.len() <= MAX_PLAN_DIFF_BYTES {
             text.push_str(&one);
         } else {
             omitted += one.len() as u64;
         }
     }
-    (text, omitted)
+    (text, omitted + unshown)
 }
 
 #[cfg(test)]

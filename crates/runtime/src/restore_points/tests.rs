@@ -995,6 +995,7 @@ async fn a_restore_is_never_settled_while_a_dead_hosts_sandbox_may_write_its_fol
                             },
                             ..UndoSettings::host()
                         },
+                        &crate::policy_files::PolicyDirectories::none(),
                         &cause,
                         every_sandbox_ended,
                     )

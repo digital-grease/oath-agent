@@ -4449,7 +4449,10 @@ fn build_host(
     )
     .map_err(CliError::Runtime)?
     // A restore a dead host left is settled within the host's `[undo]`.
-    .with_undo(config.undo.clone());
+    .with_undo(config.undo.clone())
+    // And by what its policy files classify, a person's secret paths among
+    // them.
+    .with_policy_directories(config.policy_directories.clone());
     recovery
         .before_runtime(&data_dir, &artifacts)
         .map_err(CliError::Runtime)?;

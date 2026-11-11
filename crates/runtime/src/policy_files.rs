@@ -185,46 +185,7 @@ pub fn load(
     directories: &PolicyDirectories,
     extensions: Option<&crate::extensions::ExtensionHost>,
 ) -> RuntimeResult<PolicyLoadReport> {
-    let mut sources = Vec::new();
-    if let Some(dir) = &directories.system {
-        sources.push(Source {
-            dir: dir.clone(),
-            layer: PolicyLayer::System,
-            scope: PolicyScope::Global,
-            trusted: true,
-            regular_only: false,
-            project: None,
-        });
-    }
-    if let Some(dir) = &directories.user {
-        sources.push(Source {
-            dir: dir.clone(),
-            layer: PolicyLayer::User,
-            scope: PolicyScope::Global,
-            trusted: true,
-            regular_only: false,
-            project: None,
-        });
-    }
-    if directories.project
-        && let Some(host_path) = &root.host_path
-    {
-        // Path trust only: the canonical directory, which the repository cannot
-        // claim for itself.
-        let subject = WorkspaceTrustSubject::repository_path(host_path.clone())?;
-        let trusted = trust::find_in_force(&db.reader()?, &subject)?
-            .is_some_and(|record| record.is_in_force(clock.now()));
-        sources.push(Source {
-            dir: PolicyDirectories::project_dir(Path::new(host_path)),
-            layer: PolicyLayer::Workspace,
-            scope: PolicyScope::Workspace {
-                workspace_id: root.id,
-            },
-            trusted,
-            regular_only: true,
-            project: Some((PathBuf::from(host_path), PROJECT_POLICIES)),
-        });
-    }
+    let sources = sources(db, clock, root, directories)?;
 
     let mut report = PolicyLoadReport::default();
     let mut loaded = Vec::new();
@@ -311,6 +272,58 @@ pub fn load(
         tracing::warn!("{warning}");
     }
     Ok(report)
+}
+
+/// The directories `directories` names for `root`, in layer order, each with
+/// its authority: the system's, the person's, and the project's, trusted
+/// only while the person trusts the root's directory.
+fn sources(
+    db: &Database,
+    clock: &dyn Clock,
+    root: &Workspace,
+    directories: &PolicyDirectories,
+) -> RuntimeResult<Vec<Source>> {
+    let mut sources = Vec::new();
+    if let Some(dir) = &directories.system {
+        sources.push(Source {
+            dir: dir.clone(),
+            layer: PolicyLayer::System,
+            scope: PolicyScope::Global,
+            trusted: true,
+            regular_only: false,
+            project: None,
+        });
+    }
+    if let Some(dir) = &directories.user {
+        sources.push(Source {
+            dir: dir.clone(),
+            layer: PolicyLayer::User,
+            scope: PolicyScope::Global,
+            trusted: true,
+            regular_only: false,
+            project: None,
+        });
+    }
+    if directories.project
+        && let Some(host_path) = &root.host_path
+    {
+        // Path trust only: the canonical directory, which the repository cannot
+        // claim for itself.
+        let subject = WorkspaceTrustSubject::repository_path(host_path.clone())?;
+        let trusted = trust::find_in_force(&db.reader()?, &subject)?
+            .is_some_and(|record| record.is_in_force(clock.now()));
+        sources.push(Source {
+            dir: PolicyDirectories::project_dir(Path::new(host_path)),
+            layer: PolicyLayer::Workspace,
+            scope: PolicyScope::Workspace {
+                workspace_id: root.id,
+            },
+            trusted,
+            regular_only: true,
+            project: Some((PathBuf::from(host_path), PROJECT_POLICIES)),
+        });
+    }
+    Ok(sources)
 }
 
 /// Withdraw `rule`, recording why.
@@ -530,51 +543,15 @@ fn read_policy_file(
     Ok((text, provenance))
 }
 
-/// The rules in one file, and the paths it classifies as protected, added to
-/// `protected`.
-#[allow(clippy::too_many_arguments)]
-fn parse_file(
-    path: &Path,
+/// The paths one file's `table` classifies, each added to its list: those
+/// it protects, the secret paths it adds and those it exempts.
+fn classified_globs(
+    table: &toml::Table,
     source: &Source,
-    writer: &EventWriter,
-    clock: &dyn Clock,
-    integration: &dyn Fn(&str, bool) -> RuntimeResult<Option<oath_core::ids::ExtensionId>>,
-    warnings: &mut Vec<String>,
+    fail: &dyn Fn(Option<usize>, &str) -> RuntimeError,
     protected: &mut Vec<String>,
     (secret, exempt): (&mut Vec<String>, &mut Vec<String>),
-) -> RuntimeResult<Vec<PolicyRule>> {
-    let shown = shown_path(&path.display().to_string());
-    let fail = |line: Option<usize>, reason: &str| {
-        RuntimeError::Configuration(match line {
-            Some(line) => format!("policy file {shown}, line {line}: {reason}"),
-            None => format!("policy file {shown}: {reason}"),
-        })
-    };
-    let (text, provenance) = read_policy_file(path, source, &fail)?;
-    let line_of = |span: Option<std::ops::Range<usize>>| {
-        span.map(|span| text[..span.start.min(text.len())].matches('\n').count() + 1)
-    };
-    // The parser's own message, never its rendering: the rendering quotes the
-    // line, and a project's file is a repository's text.
-    let table: toml::Table =
-        toml::from_str(&text).map_err(|e| fail(line_of(e.span()), e.message()))?;
-
-    for key in table.keys() {
-        if !matches!(
-            key.as_str(),
-            "schema_version" | "rule" | "protected_paths" | "secret_paths" | "secret_paths_exempt"
-        ) {
-            warnings.push(format!(
-                "policy file {shown}: unknown key `{}` ignored",
-                self::shown(key)
-            ));
-        }
-    }
-    match table.get("schema_version") {
-        Some(toml::Value::Integer(SCHEMA_VERSION)) => {}
-        Some(_) => return Err(fail(None, "an unknown schema_version")),
-        None => return Err(fail(None, "no schema_version")),
-    }
+) -> RuntimeResult<()> {
     // The paths it classifies as protected: each a glob relative to the root,
     // as `inspect.search`'s are. A malformed one refuses the file, since one
     // dropped would leave a path writable that the file meant to protect.
@@ -640,6 +617,108 @@ fn parse_file(
             into.push(glob.to_owned());
         }
     }
+    Ok(())
+}
+
+/// What `directories`' files classify for `root`, read as [`load`] reads
+/// them and recorded nowhere: the paths they protect, and the secret paths
+/// they add and exempt, over the built-in list. For a host's recovery, which
+/// scans a restore's folder before the runtime opens any root, so a path a
+/// person's policy makes secret is never stored there. Only what classifies is
+/// read: a file whose rules [`load`] would refuse still adds its secret paths,
+/// since a secret path only restricts.
+///
+/// # Errors
+///
+/// Returns [`RuntimeError::Configuration`] for a file that cannot be read or
+/// parsed, or whose classified paths are wrong, and the store's error.
+pub(crate) fn classified_paths(
+    db: &Database,
+    clock: &dyn Clock,
+    root: &Workspace,
+    directories: &PolicyDirectories,
+) -> RuntimeResult<oath_execution::protected::ClassifiedPaths> {
+    let classified = oath_execution::protected::ClassifiedPaths::none();
+    if directories == &PolicyDirectories::none() {
+        return Ok(classified);
+    }
+    let (mut protected, mut secret, mut exempt) = (Vec::new(), Vec::new(), Vec::new());
+    for source in &sources(db, clock, root, directories)? {
+        for file in policy_files(source)? {
+            let shown = shown_path(&file.display().to_string());
+            let fail = |line: Option<usize>, reason: &str| {
+                RuntimeError::Configuration(match line {
+                    Some(line) => format!("policy file {shown}, line {line}: {reason}"),
+                    None => format!("policy file {shown}: {reason}"),
+                })
+            };
+            let (text, _) = read_policy_file(&file, source, &fail)?;
+            let table: toml::Table = toml::from_str(&text).map_err(|e| fail(None, e.message()))?;
+            match table.get("schema_version") {
+                Some(toml::Value::Integer(SCHEMA_VERSION)) => {}
+                Some(_) => return Err(fail(None, "an unknown schema_version")),
+                None => return Err(fail(None, "no schema_version")),
+            }
+            classified_globs(
+                &table,
+                source,
+                &fail,
+                &mut protected,
+                (&mut secret, &mut exempt),
+            )?;
+        }
+    }
+    classified.replace(protected);
+    classified.replace_secrets(secret, exempt);
+    Ok(classified)
+}
+
+/// The rules in one file, and the paths it classifies as protected, added to
+/// `protected`.
+#[allow(clippy::too_many_arguments)]
+fn parse_file(
+    path: &Path,
+    source: &Source,
+    writer: &EventWriter,
+    clock: &dyn Clock,
+    integration: &dyn Fn(&str, bool) -> RuntimeResult<Option<oath_core::ids::ExtensionId>>,
+    warnings: &mut Vec<String>,
+    protected: &mut Vec<String>,
+    (secret, exempt): (&mut Vec<String>, &mut Vec<String>),
+) -> RuntimeResult<Vec<PolicyRule>> {
+    let shown = shown_path(&path.display().to_string());
+    let fail = |line: Option<usize>, reason: &str| {
+        RuntimeError::Configuration(match line {
+            Some(line) => format!("policy file {shown}, line {line}: {reason}"),
+            None => format!("policy file {shown}: {reason}"),
+        })
+    };
+    let (text, provenance) = read_policy_file(path, source, &fail)?;
+    let line_of = |span: Option<std::ops::Range<usize>>| {
+        span.map(|span| text[..span.start.min(text.len())].matches('\n').count() + 1)
+    };
+    // The parser's own message, never its rendering: the rendering quotes the
+    // line, and a project's file is a repository's text.
+    let table: toml::Table =
+        toml::from_str(&text).map_err(|e| fail(line_of(e.span()), e.message()))?;
+
+    for key in table.keys() {
+        if !matches!(
+            key.as_str(),
+            "schema_version" | "rule" | "protected_paths" | "secret_paths" | "secret_paths_exempt"
+        ) {
+            warnings.push(format!(
+                "policy file {shown}: unknown key `{}` ignored",
+                self::shown(key)
+            ));
+        }
+    }
+    match table.get("schema_version") {
+        Some(toml::Value::Integer(SCHEMA_VERSION)) => {}
+        Some(_) => return Err(fail(None, "an unknown schema_version")),
+        None => return Err(fail(None, "no schema_version")),
+    }
+    classified_globs(&table, source, &fail, protected, (secret, exempt))?;
     let Some(rules) = table.get("rule") else {
         return Ok(Vec::new());
     };

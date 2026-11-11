@@ -163,9 +163,10 @@ impl InProcessSessionRuntime {
             // content its restore points needed goes, unless another
             // session's kept or open restore point needs it, and a folder
             // no other session's restore point needs keeps nothing, so a
-            // deletion's full purge leaves no copy of it.
+            // deletion's full purge leaves no copy of it. Pass after pass,
+            // since no close in the folder may follow to run the next.
             for folder in folders {
-                points.expire(folder, Some(deleted.event_id));
+                points.expire_all(folder, Some(deleted.event_id));
             }
         }
         let evaluation = finish(

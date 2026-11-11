@@ -131,6 +131,11 @@ pub struct HostRecovery {
     /// is scanned within at the end of step 4; bounds where the host gives
     /// none.
     undo: crate::restore_points::UndoSettings,
+    /// The policy directories the host reads, which a restore's folder is
+    /// scanned by at the end of step 4, so a path a person's policy makes
+    /// secret is secret there as in the host's own scans; none where the host
+    /// gives none, as a runtime's are.
+    policy: crate::policy_files::PolicyDirectories,
 }
 
 impl HostRecovery {
@@ -175,7 +180,20 @@ impl HostRecovery {
             state_dir: None,
             artifact_root: None,
             undo: crate::restore_points::UndoSettings::host(),
+            policy: crate::policy_files::PolicyDirectories::none(),
         })
+    }
+
+    /// The same recovery, reading the policy files `policy` names, the
+    /// runtime's own (`RuntimeConfig::policy_directories`), for what they
+    /// classify of a restore's folder.
+    #[must_use]
+    pub fn with_policy_directories(
+        mut self,
+        policy: crate::policy_files::PolicyDirectories,
+    ) -> Self {
+        self.policy = policy;
+        self
     }
 
     /// The same recovery, a restore's own restore point scanned within
@@ -284,6 +302,7 @@ impl HostRecovery {
             &self.clock,
             state_dir,
             &self.undo,
+            &self.policy,
             &self.cause,
             every_sandbox_ended,
         )?;

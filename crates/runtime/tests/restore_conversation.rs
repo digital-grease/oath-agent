@@ -11,6 +11,7 @@ use std::sync::Arc;
 
 use oath_core::event::{DomainEvent, NewEvent, StreamRef};
 use oath_core::ids::{RestoreId, SessionId, TurnId};
+use oath_core::memory::ProposalStatus;
 use oath_core::restore::{
     FolderOutcome, PlanNames, RestoreJournal, RestoreJournalStatus, RestorePointReason,
     RestoreTarget,
@@ -1198,4 +1199,273 @@ async fn a_restores_archive_ends_every_grant_serving_its_session() {
         );
         assert!(!grant_of(&lab, beside).is_empty(), "another session's left");
     }
+}
+
+/// `session_id`'s proposal whose words contain `content`, the latest
+/// such where it was proposed again.
+fn proposal(
+    lab: &Lab,
+    session_id: SessionId,
+    content: &str,
+) -> Vec<oath_core::memory::MemoryProposal> {
+    memory_repo::proposals_for_session(&lab.db.reader().unwrap(), session_id, None)
+        .unwrap()
+        .into_iter()
+        .filter(|p| p.proposed_content.contains(content))
+        .collect()
+}
+
+// An original an undo archived may be unarchived by its person and worked in
+// again, and what it does then is its own work. What an undo takes back is its
+// span, from its checkpoint's cut through its completion, and not everything
+// after the cut: a proposal the later turn makes is not rejected as undone, the
+// consolidation's range and its extraction's transcript reach the later turn,
+// and the undone turn stays unlearned.
+#[tokio::test]
+async fn an_unarchived_originals_later_turns_are_learned_and_its_undone_turn_never() {
+    let lab = Lab::new();
+    let host = lab.host(&[
+        text("kept"),
+        call(
+            "memory.propose",
+            json!({ "content": "the undone turn's fact", "type": "DECISION" }),
+        ),
+        create("made.txt", "made\n"),
+        text("undone"),
+        call(
+            "memory.propose",
+            json!({ "content": "the later turn's fact", "type": "DECISION" }),
+        ),
+        text("later"),
+    ]);
+    let session_id = host.create_session("learn things").await.unwrap();
+    for message in ["keep it", "undo it"] {
+        within(host.prompt(session_id, message, Cancellation::new()))
+            .await
+            .unwrap();
+    }
+    let undone = turns(&lab, session_id)[1];
+    let (made, _) = completed(&host, &lab, session_id, &undo(undone)).await;
+    let by = lab.record(session_id).principal_id;
+    host.unarchive(by, session_id).unwrap();
+    within(host.prompt(session_id, "later on", Cancellation::new()))
+        .await
+        .unwrap();
+    let memory = host.memory().unwrap();
+    memory.consolidate(session_id).unwrap();
+    assert_eq!(
+        proposal(&lab, session_id, "the undone turn's fact")[0].status,
+        ProposalStatus::Rejected,
+        "the undone turn is never learned"
+    );
+    let later = proposal(&lab, session_id, "the later turn's fact");
+    assert_eq!(later.len(), 1);
+    assert_ne!(
+        later[0].status,
+        ProposalStatus::Rejected,
+        "the later turn's proposal is curated, not rejected as undone"
+    );
+    let reader = lab.db.reader().unwrap();
+    let spans = memory_repo::undone_spans(&reader, session_id).unwrap();
+    assert_eq!(spans.len(), 1);
+    assert_eq!(spans[0].restore_id, made.restore_id);
+    let (_, last) = memory_repo::work_range(&reader, session_id)
+        .unwrap()
+        .unwrap();
+    drop(reader);
+    let last_seq = lab
+        .all_events()
+        .into_iter()
+        .find(|event| event.id == last)
+        .unwrap()
+        .global_seq;
+    assert!(
+        last_seq > spans[0].through,
+        "the range reaches past the undo's completion"
+    );
+    let events = oath_store::SqliteEventStore::from_writer(&lab.writer);
+    let said: Vec<String> =
+        oath_runtime::situation::transcript_tail_kept(&events, session_id, &spans)
+            .unwrap()
+            .into_iter()
+            .map(|entry| entry.text)
+            .collect();
+    let says = |words: &str| said.iter().any(|text| text.contains(words));
+    assert!(says("keep it") && says("kept"), "{said:?}");
+    assert!(says("later on") && says("later"), "{said:?}");
+    assert!(!says("undo it") && !says("undone"), "{said:?}");
+}
+
+// Redo: the idle consolidation an undone original owes rejects what its undone
+// turn proposed; a redo afterwards brings the turn back, and the original's
+// next curation proposes each such proposal again, as it was proposed and
+// caused by its rejection, once, so its later close consolidates it whole. The
+// rejection stays in the ledger as it was.
+#[tokio::test]
+async fn a_redo_after_idle_consolidation_proposes_the_undone_turns_proposals_again() {
+    let lab = Lab::new();
+    let host = lab.host(&[
+        call(
+            "memory.propose",
+            json!({ "content": "the redone turn's fact", "type": "DECISION" }),
+        ),
+        create("made.txt", "made\n"),
+        text("made"),
+    ]);
+    let session_id = host.create_session("learn things").await.unwrap();
+    within(host.prompt(session_id, "make it", Cancellation::new()))
+        .await
+        .unwrap();
+    let turn = turns(&lab, session_id)[0];
+    let (undone, fork) = completed(&host, &lab, session_id, &undo(turn)).await;
+    // What idle consolidation runs for the debt.
+    host.consolidate(session_id, Cancellation::new())
+        .await
+        .unwrap();
+    let first = proposal(&lab, session_id, "the redone turn's fact");
+    assert_eq!(first.len(), 1);
+    assert_eq!(first[0].status, ProposalStatus::Rejected);
+    let rejection = lab
+        .events(session_id)
+        .into_iter()
+        .find(|event| {
+            matches!(&event.payload, DomainEvent::MemoryCurated(c)
+                if c.proposal_id == first[0].id
+                    && c.action == oath_core::memory::CurationAction::Reject)
+        })
+        .expect("the rejection is recorded");
+    completed(&host, &lab, fork, &redo(undone.restore_id)).await;
+    let memory = host.memory().unwrap();
+    memory.consolidate(session_id).unwrap();
+    let again = proposal(&lab, session_id, "the redone turn's fact");
+    assert_eq!(again.len(), 2, "proposed again once: {again:?}");
+    let new = again.iter().find(|p| p.id != first[0].id).unwrap();
+    assert_ne!(new.status, ProposalStatus::Rejected);
+    assert_eq!(
+        new.source_events, first[0].source_events,
+        "as it was proposed"
+    );
+    assert_eq!(
+        proposal(&lab, session_id, "the redone turn's fact")
+            .iter()
+            .find(|p| p.id == first[0].id)
+            .unwrap()
+            .status,
+        ProposalStatus::Rejected,
+        "the rejection stands"
+    );
+    let caused = lab
+        .events(session_id)
+        .into_iter()
+        .find(|event| {
+            matches!(&event.payload, DomainEvent::MemoryProposalCreated(c)
+                if c.proposal_id == new.id)
+        })
+        .unwrap();
+    assert_eq!(caused.causation_id, Some(rejection.id));
+    // Once: a later pass proposes nothing again.
+    assert_eq!(memory.propose_redone(session_id).unwrap(), 0);
+    assert_eq!(
+        proposal(&lab, session_id, "the redone turn's fact").len(),
+        2
+    );
+}
+
+// An undone original owes its consolidation until one is done, and then no
+// more. One whose kept turns an idle consolidation had consolidated before the
+// undo is passed once, to reject what its undone turn proposed, and then leaves
+// idle consolidation; one whose own turns were all undone, the cut an
+// ancestor's, its range empty, owes nothing to pass at all. Neither is run
+// again at every look.
+#[tokio::test]
+async fn an_undone_original_with_nothing_left_to_learn_leaves_idle_consolidation() {
+    let lab = Lab::new();
+    let host = lab.host(&[
+        text("kept"),
+        call(
+            "memory.propose",
+            json!({ "content": "the undone turn's fact", "type": "DECISION" }),
+        ),
+        create("made.txt", "made\n"),
+        text("undone"),
+    ]);
+    let session_id = host.create_session("learn things").await.unwrap();
+    within(host.prompt(session_id, "keep it", Cancellation::new()))
+        .await
+        .unwrap();
+    host.consolidate(session_id, Cancellation::new())
+        .await
+        .unwrap();
+    within(host.prompt(session_id, "undo it", Cancellation::new()))
+        .await
+        .unwrap();
+    let undone = turns(&lab, session_id)[1];
+    completed(&host, &lab, session_id, &undo(undone)).await;
+    let memory = host.memory().unwrap();
+    let idle = || memory.idle_sessions(std::time::Duration::ZERO).unwrap();
+    assert!(
+        idle().contains(&session_id),
+        "owed: the undone turn's proposal is still to reject"
+    );
+    host.consolidate(session_id, Cancellation::new())
+        .await
+        .unwrap();
+    assert_eq!(
+        proposal(&lab, session_id, "the undone turn's fact")[0].status,
+        ProposalStatus::Rejected
+    );
+    assert!(
+        memory_repo::archived_owing_consolidation(&lab.db.reader().unwrap())
+            .unwrap()
+            .contains(&session_id),
+        "no consolidation of the bounded range followed the archive"
+    );
+    assert!(
+        !idle().contains(&session_id),
+        "its kept turns were consolidated before the undo: nothing left to learn"
+    );
+    drop(host);
+
+    // Every own turn undone, the cut an ancestor's.
+    let lab = Lab::new();
+    let host = lab.host(&[
+        create("inherited.txt", "made by the parent\n"),
+        text("made"),
+        create("own.txt", "the fork's own\n"),
+        text("made its own"),
+    ]);
+    let parent = host.create_session("make").await.unwrap();
+    within(host.prompt(parent, "make", Cancellation::new()))
+        .await
+        .unwrap();
+    let inherited = turns(&lab, parent)[0];
+    let person = lab.record(parent).principal_id;
+    let forked = host.fork(person, parent).unwrap().session_id;
+    host.archive(person, parent, Cancellation::new())
+        .await
+        .unwrap();
+    within(host.prompt(forked, "make your own", Cancellation::new()))
+        .await
+        .unwrap();
+    completed(&host, &lab, forked, &undo(inherited)).await;
+    assert_eq!(lab.record(forked).status, SessionStatus::Archived);
+    assert!(
+        memory_repo::archived_owing_consolidation(&lab.db.reader().unwrap())
+            .unwrap()
+            .contains(&forked)
+    );
+    assert_eq!(
+        memory_repo::work_range(&lab.db.reader().unwrap(), forked).unwrap(),
+        None,
+        "none of its own turns is kept"
+    );
+    assert!(
+        !host
+            .memory()
+            .unwrap()
+            .idle_sessions(std::time::Duration::ZERO)
+            .unwrap()
+            .contains(&forked),
+        "an empty range owes nothing to pass"
+    );
 }

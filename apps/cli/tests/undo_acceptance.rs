@@ -38,12 +38,6 @@ use oath_core::ids::{SessionId, TurnId};
 use oath_store::{Database, DatabaseConfig};
 use serde_json::{Value, json};
 
-use oath_protocol::client::Client;
-use oath_protocol::command::{
-    Request, Response, SessionRestorePointsParams, SessionUndoParams, SessionUndoResult,
-};
-use oath_protocol::dto::UndoTarget;
-
 use crate::acp::{Editor, Host, updates};
 use crate::scratch::{Scratch, Started};
 
@@ -776,27 +770,18 @@ fn notes_and_made() -> Vec<Value> {
     ]
 }
 
-/// The newest turn of `session_id`'s history, as undo lists it.
-async fn person_turn(person: &Client, session_id: SessionId) -> TurnId {
-    match person
-        .call(Request::SessionRestorePoints(SessionRestorePointsParams {
-            session_id,
-        }))
-        .await
-        .unwrap()
-    {
-        Response::SessionRestorePoints(listing) => listing.turns.first().expect("a turn").turn_id,
-        other => panic!("{other:?}"),
-    }
-}
-
 fn prompt(session: &str, words: &str) -> Value {
     json!({ "sessionId": session, "prompt": [{ "type": "text", "text": words }] })
 }
 
-// In an editor: after a turn the person edits a file it changed; `/undo` puts
-// the plan to the editor, saying that file changed since and is left; "Restore"
-// puts the rest back and leaves the person's edit as they left it.
+// In an editor: as the turn's prompt ends, the person saves a file it patched,
+// the common case of an editor saving over it; `/undo` puts the plan to the
+// editor, saying that file is left, and "Restore" puts the rest back and leaves
+// the person's edit as they left it. The save lands inside the turn's span,
+// whose closing scan runs after the prompt's answer, or, where that scan was
+// first, between spans: the plan says `NOT_THE_AGENTS` for the one and
+// `CHANGED_SINCE` for the other, and either leaves the file (which found the
+// first booked to the agent's patch).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn in_an_editor_the_plan_says_what_it_leaves_and_restore_leaves_it() {
     let mut turns = notes_and_made();
@@ -812,35 +797,8 @@ async fn in_an_editor_the_plan_says_what_it_leaves_and_restore_leaves_it() {
         .call("session/prompt", prompt(&session, "change them"), &mut seen)
         .await
         .unwrap();
-    assert!(folder.join("made.txt").exists());
-    // After the turn: once its span has closed, which a plan asked of the
-    // session is refused until it has.
-    let (person, _events) = host.person().await;
-    let session_id: oath_core::ids::SessionId = session.parse().unwrap();
-    let deadline = Instant::now() + Duration::from_secs(30);
-    loop {
-        let asked = person
-            .call(Request::SessionUndo(SessionUndoParams {
-                session_id,
-                target: UndoTarget::Turn(person_turn(&person, session_id).await),
-                overwrite: Vec::new(),
-                include: Vec::new(),
-                leave: Vec::new(),
-                diff: false,
-                plan: None,
-            }))
-            .await;
-        match asked {
-            Ok(Response::SessionUndo(SessionUndoResult::Plan(_))) => break,
-            Err(oath_protocol::client::ClientError::Server(error))
-                if error.message.contains("span is still open") && Instant::now() < deadline =>
-            {
-                tokio::time::sleep(Duration::from_millis(50)).await;
-            }
-            other => panic!("no plan: {other:?}"),
-        }
-    }
     std::fs::write(folder.join("notes.txt"), "the person's edit\n").unwrap();
+    assert!(folder.join("made.txt").exists());
 
     let asked = editor
         .ask("session/prompt", prompt(&session, "/undo"))
@@ -851,7 +809,8 @@ async fn in_an_editor_the_plan_says_what_it_leaves_and_restore_leaves_it() {
     assert_eq!(request["method"], "session/request_permission", "{request}");
     let shown = request["params"]["toolCall"]["content"].to_string();
     assert!(
-        shown.contains("CHANGED_SINCE") && shown.contains("notes.txt"),
+        (shown.contains("NOT_THE_AGENTS") || shown.contains("CHANGED_SINCE"))
+            && shown.contains("notes.txt"),
         "{shown}"
     );
     assert!(

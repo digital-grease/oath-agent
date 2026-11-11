@@ -272,46 +272,101 @@ fn absolute(cwd: &Path, path: &str) -> String {
 }
 
 /// A patch's unified diff, as the editor shows a change: one entry for
-/// each run of changed lines, its old and new text, the file's path read
-/// against `cwd`. Empty when `diff` holds no hunk this reads.
+/// each hunk, its old and new text, the file's path read against `cwd`.
+/// Empty when `diff` holds no hunk this reads.
+///
+/// Each hunk is read by the line counts its `@@ -a,b +c,d @@` header gives,
+/// so no line of a file's content is ever taken for a header, whatever it
+/// begins with: a restored line `++ x` is the added line `+++ x`, never a
+/// file named `x`. A line that does not fit what the counts leave ends its
+/// hunk. A file's path is taken only from a `---` and `+++` header outside
+/// every hunk, the `+++` side unless it is `/dev/null`, when a removal is named
+/// by its `---`; a path that is absolute, that climbs out of `cwd`, or that
+/// holds a control character is no file of the folder, and its hunks are read
+/// past and shown as none.
 pub(crate) fn diffs(diff: &str, cwd: &Path) -> Vec<ToolCallContent> {
     let mut out = Vec::new();
-    let mut path: Option<String> = None;
-    let mut hunk: Option<(Vec<&str>, Vec<&str>)> = None;
-    let mut finish = |hunk: &mut Option<(Vec<&str>, Vec<&str>)>, path: &Option<String>| {
-        if let (Some((old, new)), Some(path)) = (hunk.take(), path) {
-            out.push(ToolCallContent::Diff {
-                path: absolute(cwd, path),
-                old_text: Some(joined(&old)),
-                new_text: joined(&new),
-            });
-        }
-    };
-    for line in diff.lines() {
-        if let Some(rest) = line.strip_prefix("+++ ") {
-            finish(&mut hunk, &path);
-            path = Some(rest.strip_prefix("b/").unwrap_or(rest).to_owned());
-        } else if line.starts_with("--- ") && hunk.is_none() {
-            // The file before; the one after names where the change is.
-        } else if line.starts_with("@@") {
-            finish(&mut hunk, &path);
-            hunk = Some((Vec::new(), Vec::new()));
-        } else if let Some((old, new)) = hunk.as_mut() {
-            if let Some(kept) = line.strip_prefix(' ') {
-                old.push(kept);
-                new.push(kept);
-            } else if let Some(removed) = line.strip_prefix('-') {
-                old.push(removed);
-            } else if let Some(added) = line.strip_prefix('+') {
-                new.push(added);
-            } else if line.is_empty() {
-                old.push("");
-                new.push("");
+    let mut before: Option<&str> = None;
+    let mut path: Option<&str> = None;
+    let mut lines = diff.lines();
+    while let Some(line) = lines.next() {
+        if line.starts_with("diff ") {
+            (before, path) = (None, None);
+        } else if let Some(rest) = line.strip_prefix("--- ") {
+            (before, path) = (Some(rest), None);
+        } else if let Some(rest) = line.strip_prefix("+++ ") {
+            path = header_path(before.take(), rest);
+        } else if let Some((mut old_left, mut new_left)) = hunk_counts(line) {
+            let (mut old, mut new) = (Vec::new(), Vec::new());
+            while old_left > 0 || new_left > 0 {
+                let Some(line) = lines.next() else { break };
+                // An empty line is an empty line kept, as some writers
+                // leave a kept line's space off.
+                let sign = line.chars().next().unwrap_or(' ');
+                let rest = line.get(sign.len_utf8()..).unwrap_or_default();
+                match sign {
+                    ' ' if old_left > 0 && new_left > 0 => {
+                        old.push(rest);
+                        new.push(rest);
+                        (old_left, new_left) = (old_left - 1, new_left - 1);
+                    }
+                    '-' if old_left > 0 => {
+                        old.push(rest);
+                        old_left -= 1;
+                    }
+                    '+' if new_left > 0 => {
+                        new.push(rest);
+                        new_left -= 1;
+                    }
+                    // "\ No newline at end of file", of the line before.
+                    '\\' => {}
+                    _ => break,
+                }
+            }
+            if let Some(path) = path {
+                out.push(ToolCallContent::Diff {
+                    path: absolute(cwd, path),
+                    old_text: Some(joined(&old)),
+                    new_text: joined(&new),
+                });
             }
         }
     }
-    finish(&mut hunk, &path);
     out
+}
+
+/// The path a file's `---` and `+++` headers name, relative to the folder,
+/// or `None` for one that is no file of it.
+fn header_path<'a>(before: Option<&'a str>, after: &'a str) -> Option<&'a str> {
+    let named = if after == "/dev/null" {
+        let before = before?;
+        before.strip_prefix("a/").unwrap_or(before)
+    } else {
+        after.strip_prefix("b/").unwrap_or(after)
+    };
+    let within = !named.is_empty()
+        && !named.chars().any(char::is_control)
+        && Path::new(named)
+            .components()
+            .all(|component| matches!(component, std::path::Component::Normal(_)));
+    within.then_some(named)
+}
+
+/// The old and new line counts of a hunk's header, `@@ -a,b +c,d @@`, a
+/// count left out being one; `None` for a line that is no such header.
+fn hunk_counts(line: &str) -> Option<(usize, usize)> {
+    fn count(range: &str) -> Option<usize> {
+        match range.split_once(',') {
+            Some((start, count)) => {
+                start.parse::<usize>().ok()?;
+                count.parse().ok()
+            }
+            None => range.parse::<usize>().ok().map(|_| 1),
+        }
+    }
+    let (ranges, _) = line.strip_prefix("@@ -")?.split_once(" @@")?;
+    let (old, new) = ranges.split_once(" +")?;
+    Some((count(old)?, count(new)?))
 }
 
 fn joined(lines: &[&str]) -> String {
@@ -595,6 +650,51 @@ mod tests {
             }]
         );
         assert!(diffs("not a diff", Path::new("/p")).is_empty());
+    }
+
+    // A hunk is read by its header's counts, so a file's line that begins `++ `
+    // is an added line, never a header naming another file; a removal is named
+    // by its `---`; and a header naming a path outside the folder shows
+    // nothing, the hunk under it read past rather than taken for the next
+    // file's.
+    #[test]
+    fn a_diffs_content_never_names_a_file_and_no_path_leaves_the_folder() {
+        let diff = "diff --oath a/notes.txt b/notes.txt\n--- a/notes.txt\n+++ b/notes.txt\n\
+                    @@ -1 +1,3 @@\n-old\n+++ /home/me/.ssh/authorized_keys\n\
+                    +ssh-ed25519 AAAA attacker\n+end\n\
+                    diff --oath a/gone.txt b/gone.txt\n--- a/gone.txt\n+++ /dev/null\n\
+                    @@ -1 +0,0 @@\n-bye\n\\ No newline at end of file\n\
+                    --- /dev/null\n+++ /etc/passwd\n@@ -0,0 +2 @@\n+root\n+++ b/inside.txt\n\
+                    --- a/x\n+++ b/../out.txt\n@@ -1 +1 @@\n-x\n+y\n\
+                    --- a/tab\tname\n+++ b/tab\tname\n@@ -1 +1 @@\n-x\n+y\n";
+        assert_eq!(
+            diffs(diff, Path::new("/w")),
+            vec![
+                ToolCallContent::Diff {
+                    path: "/w/notes.txt".into(),
+                    old_text: Some("old\n".into()),
+                    new_text: "++ /home/me/.ssh/authorized_keys\nssh-ed25519 AAAA attacker\nend\n"
+                        .into(),
+                },
+                ToolCallContent::Diff {
+                    path: "/w/gone.txt".into(),
+                    old_text: Some("bye\n".into()),
+                    new_text: String::new(),
+                },
+            ]
+        );
+        // A line the counts do not leave room for ends its hunk.
+        assert_eq!(
+            diffs(
+                "--- a/a\n+++ b/a\n@@ -1 +1 @@\n-x\n-more\n+y\n",
+                Path::new("/w")
+            ),
+            vec![ToolCallContent::Diff {
+                path: "/w/a".into(),
+                old_text: Some("x\n".into()),
+                new_text: String::new(),
+            }]
+        );
     }
 
     #[test]

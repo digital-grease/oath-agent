@@ -722,3 +722,48 @@ async fn a_folder_past_its_bound_of_past_versions_expires_its_oldest_turns() {
         assert_eq!(point.status, RestorePointStatus::Expired, "{point:?}");
     }
 }
+
+// A session's deletion passes over each folder it worked in pass after pass,
+// each pass bounded, until one leaves nothing for the next, since no close in
+// the folder may follow to run it: a folder whose copy is more than one pass
+// removes keeps none once its only session is deleted. A bound of two blobs a
+// pass here stands for the host's ten thousand.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_deletion_leaves_no_copy_of_a_folder_larger_than_one_pass() {
+    let lab = Lab::new();
+    let small = UndoSettings {
+        pass_blobs: 2,
+        ..settings()
+    };
+    let host = lab.build(lab.config_with(
+        &[
+            create("one.txt", "one\n"),
+            create("two.txt", "two\n"),
+            create("three.txt", "three\n"),
+            create("four.txt", "four\n"),
+            text("made"),
+        ],
+        small,
+    ));
+    let session_id = host.create_session("make files").await.unwrap();
+    within(host.prompt(session_id, "make them", Cancellation::new()))
+        .await
+        .unwrap();
+    let folder = folder_of(&lab, session_id);
+    assert!(blob_rows(&lab) > 4, "more than two passes' worth");
+    let head = lab.all_events().last().unwrap().global_seq;
+    let by = lab.record(session_id).principal_id;
+    host.delete_session(by, session_id, true, &Cancellation::new())
+        .await
+        .unwrap();
+    keeps_no_copy(&lab, folder);
+    let passes = lab
+        .all_events()
+        .iter()
+        .filter(|event| {
+            event.global_seq > head
+                && event.event_type.as_str() == "workspace.restore_point.expired"
+        })
+        .count();
+    assert!(passes > 1, "pass after pass: {passes}");
+}

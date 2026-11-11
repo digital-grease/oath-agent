@@ -553,6 +553,68 @@ fn a_directory_a_person_chmodded_while_no_host_ran_is_foreign() {
     }
 }
 
+// Row 12: a directory the restore makes at `0700` in a group-shared folder at
+// `02775` is given the set-group-ID bit by the kernel, and is still the
+// restore's own until its mode is set. A host killed between its making and its
+// mode leaves a restore the next start completes, the directory then at the
+// plan's mode with the bit cleared; and a rollback from there removes it, never
+// leaving it in the person's folder as a path someone changed.
+#[test]
+fn a_directory_made_under_a_set_group_id_parent_is_the_restores_own() {
+    use std::os::unix::fs::DirBuilderExt as _;
+    for completes in [true, false] {
+        let lab = Lab::with_git(false, |folder| {
+            chmod(folder, "", 0o2775);
+            write(folder, "gen/out.txt", "generated\n");
+            write(folder, "a.txt", "before\n");
+        });
+        let made_at = bits(&lab.folder, "gen");
+        assert_eq!(made_at & 0o2000, 0o2000, "the kernel gives the bit");
+        let undo = undo_of(
+            &lab,
+            |folder| std::fs::remove_dir_all(folder.join("gen")).unwrap(),
+            PlanNames::default(),
+        );
+        let locks = lab.service.lock_folder(lab.root).unwrap();
+        lab.service
+            .stage_restore(&locks, undo.folder(None))
+            .unwrap();
+        let own = Spans::new(&lab)
+            .take_own(&undo.journal, &locks)
+            .unwrap()
+            .unwrap();
+        // What the restore's make leaves before its mode is set.
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(lab.folder.join("gen"))
+            .unwrap();
+        assert_eq!(bits(&lab.folder, "gen"), 0o2700);
+        if completes {
+            drop(locks);
+            assert_eq!(settle(&lab, &undo), Settled::Written);
+            assert_eq!(bits(&lab.folder, "gen"), made_at & 0o777, "the bit cleared");
+            assert_eq!(
+                std::fs::read_to_string(lab.folder.join("gen/out.txt")).unwrap(),
+                "generated\n"
+            );
+        } else {
+            lab.service
+                .begin_restore_rollback(&undo.journal, "a later path changed")
+                .unwrap();
+            let rollback = lab
+                .service
+                .roll_back_restore(&locks, undo.folder(Some(&own)))
+                .unwrap();
+            assert!(rollback.settled(), "{rollback:?}");
+            assert!(rollback.left.is_empty(), "{:?}", rollback.left);
+            assert!(
+                !lab.folder.join("gen").exists(),
+                "the directory it made removed"
+            );
+        }
+    }
+}
+
 // A plan that is not the journal's, or paths other than the journal's, write
 // nothing, and the engine refuses a path within a `.git`, at or under a staging
 // directory, or of a kind it never writes, before anything is written.

@@ -936,6 +936,87 @@ fn a_path_both_sessions_could_have_changed_is_the_sessions_only_by_its_own_mark(
     );
 }
 
+// A path the session's own patch named is the session's (`FILE_TOOL`) only
+// where the mark's `after` is the entry the span left. A person who saves a
+// file the agent patched, inside the same span, leaves content no mark of the
+// session's records: their edit is `NONE`, left and listed, or `PROCESS`, the
+// stated residual, where a writable process of the session ran.
+#[test]
+fn a_persons_edit_after_the_agents_patch_in_its_span_is_never_the_agents() {
+    let s = Scene::new();
+    let a = s.a;
+    let edited = file(2);
+
+    // The agent's patch left 1; the person's save left 2.
+    let after = s.head();
+    s.patched(&a, s.folder, vec![wrote("notes.md", 1)]);
+    assert_eq!(
+        s.writers(&a, after, &[("notes.md", Some(&edited))]),
+        [ChangeWriter::None]
+    );
+    assert_eq!(
+        s.since("notes.md", after),
+        Some(InstructionWriter::FileTool),
+        "an instruction file's writers still count the patch"
+    );
+    // The agent's own later patch over the person's edit is its own again.
+    s.patched(&a, s.folder, vec![wrote("notes.md", 2)]);
+    assert_eq!(
+        s.writers(&a, after, &[("notes.md", Some(&edited))]),
+        [ChangeWriter::FileTool]
+    );
+
+    // A removal its mark records, the person making the file again.
+    let after = s.head();
+    s.patched(
+        &a,
+        s.folder,
+        vec![DispatchedFile {
+            path: "gone.txt".into(),
+            before: Some(digest(4).to_string()),
+            after: None,
+            target: Some("gone.txt".into()),
+        }],
+    );
+    assert_eq!(
+        s.writers(&a, after, &[("gone.txt", Some(&edited))]),
+        [ChangeWriter::None]
+    );
+
+    // A mark of a file with no target whose `after` is not what was left,
+    // a mark of no files, and a patch started and never marked.
+    let after = s.head();
+    s.patched(
+        &a,
+        s.folder,
+        vec![DispatchedFile {
+            target: None,
+            ..wrote("linked.txt", 1)
+        }],
+    );
+    s.patched(&a, s.folder, Vec::new());
+    let unmarked = s.operation(&a, "patch", s.folder, true);
+    assert_eq!(
+        s.writers(
+            &a,
+            after,
+            &[("linked.txt", Some(&edited)), ("other.txt", Some(&edited))]
+        ),
+        [ChangeWriter::None, ChangeWriter::None]
+    );
+    s.complete(unmarked);
+
+    // The residual: a writable process of the session ran in the span.
+    let running = s.process(&a, s.folder, true);
+    let after = s.head();
+    s.patched(&a, s.folder, vec![wrote("notes.md", 1)]);
+    assert_eq!(
+        s.writers(&a, after, &[("notes.md", Some(&edited))]),
+        [ChangeWriter::Process]
+    );
+    s.end_process(&a, running);
+}
+
 // The session's kernel, mounted writable, is a writer only while an execution
 // of it runs in the span; `writers_since` counts it for its whole life. Another
 // session's kernel counts for its whole life.

@@ -855,3 +855,301 @@ async fn a_process_writing_a_planned_path_as_the_archive_ends_it_rolls_the_resto
     );
     host.shutdown().await;
 }
+
+/// A host over this lab for a restore's tests: undo on with no tick and no
+/// disk floor, driven by `turns`.
+fn restoring_host(lab: &Lab, turns: &[Value]) -> InProcessSessionRuntime {
+    let mut settings = oath_runtime::restore_points::UndoSettings::host();
+    settings.bounds.tick = Duration::ZERO;
+    settings.bounds.disk_floor = 0;
+    let config = RuntimeConfig::new(
+        lab.workspace(),
+        ModelSource::Scripted {
+            script: json!({ "turns": turns }).to_string(),
+        },
+    )
+    .with_disk_floor(oath_runtime::disk::DiskFloor::ample_for_tests())
+    .granting(tool_capabilities())
+    .unwrap()
+    .with_state_dir(lab.root.join("state"))
+    .with_undo(settings);
+    InProcessSessionRuntime::new(
+        Arc::clone(&lab.db),
+        Arc::clone(&lab.writer),
+        Arc::clone(&lab.artifacts),
+        lab.clock.clone(),
+        config,
+    )
+    .unwrap()
+}
+
+/// A session whose one turn changed the person's `notes.txt`, each approval
+/// it asked for given for its task, and the plan of its undo, as the person
+/// was shown it.
+async fn noted(
+    lab: &Lab,
+    host: &InProcessSessionRuntime,
+) -> (
+    SessionId,
+    oath_runtime::RestoreAsk,
+    oath_core::artifact::ContentDigest,
+) {
+    let session = host.create_session("note it").await.unwrap();
+    let mut outcome = host
+        .prompt(session, "note it", Cancellation::new())
+        .await
+        .unwrap();
+    while outcome.outcome == LoopOutcome::Waiting {
+        let pending = approval::list_pending_for_session(&lab.db.reader().unwrap(), session)
+            .unwrap()
+            .pop()
+            .expect("a question was raised");
+        ApprovalDesk::new(
+            Arc::clone(&lab.db),
+            Arc::clone(&lab.writer),
+            lab.clock.clone() as Arc<dyn Clock>,
+        )
+        .resolve(pending.id, ApprovalResolution::AllowedTask, LOCAL_USER)
+        .unwrap();
+        outcome = host.resume(session, Cancellation::new()).await.unwrap();
+    }
+    assert_eq!(outcome.outcome, LoopOutcome::TurnComplete);
+    let turn = oath_store::repository::session::list_turns(&lab.db.reader().unwrap(), session)
+        .unwrap()
+        .remove(0)
+        .id;
+    let ask = oath_runtime::RestoreAsk {
+        target: oath_core::restore::RestoreTarget::Turn { turn_id: turn },
+        names: oath_core::restore::PlanNames::default(),
+        diff: false,
+    };
+    let digest = host.plan_restore(LOCAL_USER, session, &ask).unwrap().digest;
+    (session, ask, digest)
+}
+
+/// The turn `noted` runs.
+fn noting() -> Vec<Value> {
+    vec![
+        call(
+            "patch",
+            json!({ "path": "notes.txt", "operations": [
+                { "op": "REPLACE_RANGE", "first_line": 1, "last_line": 1,
+                  "content": "the agent's notes" }] }),
+        ),
+        text("noted"),
+    ]
+}
+
+/// Give every directory at and under `root` `mode`.
+fn directories_at(root: &Path, mode: u32) {
+    use std::os::unix::fs::PermissionsExt as _;
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        for entry in std::fs::read_dir(&dir).unwrap().flatten() {
+            if entry.file_type().unwrap().is_dir() {
+                stack.push(entry.path());
+            }
+        }
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+}
+
+/// The approvals the person gave that stand for `session`'s root agent, by
+/// identity: those a restore's archive's sweep leaves, an approval for the
+/// task among them, until its completion ends them.
+fn approvals(lab: &Lab, session: SessionId) -> Vec<oath_core::ids::GrantId> {
+    let mut grants: Vec<_> = oath_store::repository::grant::list_active_for_subject(
+        &lab.db.reader().unwrap(),
+        oath_core::capability::GrantSubject::Agent(waited_agent(lab, session)),
+    )
+    .unwrap()
+    .into_iter()
+    .filter(|grant| {
+        matches!(
+            grant.issued_by,
+            oath_core::capability::GrantIssuer::Approval { .. }
+        )
+    })
+    .map(|grant| grant.id)
+    .collect();
+    grants.sort();
+    grants
+}
+
+/// A rule of the person's that a write asks them first, so the turn's
+/// patch waits on an approval.
+fn ask_before_writing(lab: &Lab) {
+    use oath_core::capability::{
+        GrantConstraints, PolicyEffect, PolicyLayer, PolicyMatcher, PolicyRule, PolicyScope,
+        ResourceMatch,
+    };
+    let rule = PolicyRule {
+        id: lab.writer.ids().next(),
+        scope: PolicyScope::Global,
+        effect: PolicyEffect::RequireApproval,
+        matcher: PolicyMatcher::Capability {
+            capability: "filesystem.write".parse().unwrap(),
+            resource: ResourceMatch::Any,
+        },
+        constraints: GrantConstraints::default(),
+        source: PolicyLayer::User,
+        priority: 0,
+        trusted: true,
+        approved_by: None,
+        provenance: None,
+        created_at: lab.clock.now(),
+        revoked_at: None,
+    };
+    lab.writer
+        .commit(
+            oath_core::event::NewEvent::builder(
+                oath_core::event::StreamRef::system(),
+                lab.clock.now(),
+                DomainEvent::PolicyRuleCreated(oath_core::event::PolicyRuleCreated::from(&rule)),
+            )
+            .build(),
+            vec![oath_store::StateMutation::InsertPolicyRule(Box::new(rule))],
+        )
+        .unwrap();
+}
+
+// A restore whose completion fails once every path is written and its own point
+// is closed, here the difference's artifact refused at `restore.forking`, is
+// never rolled back over the folder it wrote, the act's own copy of its journal
+// not knowing its own point: its folder is recorded `WRITTEN`, the journal
+// stays open and the session archived, and the session's grants stand, since
+// they end only in the completion's own commit. The next start completes it
+// with its fork, and ends them there. An approval given for the task is the
+// grant the archive's own sweep leaves.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_completion_that_fails_waits_for_a_start_and_ends_no_grant() {
+    let lab = Lab::new();
+    std::fs::write(lab.workspace().join("notes.txt"), "the person's notes\n").unwrap();
+    ask_before_writing(&lab);
+    let host = restoring_host(&lab, &noting());
+    let (session, ask, digest) = noted(&lab, &host).await;
+    let granted = approvals(&lab, session);
+    assert_eq!(granted.len(), 1, "the approval for the task");
+    let store = lab.root.join("artifacts");
+    let refused = {
+        let store = store.clone();
+        oath_core::failpoint::call_at("restore.forking", move |_| directories_at(&store, 0o500))
+    };
+    let made = host.restore(LOCAL_USER, session, &ask, &digest).await;
+    drop(refused);
+    directories_at(&store, 0o700);
+    let made = made.unwrap();
+    assert!(
+        matches!(made.end, oath_runtime::restores::RestoreEnd::Waiting { .. }),
+        "{:?}",
+        made.end
+    );
+    assert_eq!(made.status, oath_core::restore::RestoreJournalStatus::Open);
+    assert_eq!(
+        made.folder_outcome,
+        Some(oath_core::restore::FolderOutcome::Written)
+    );
+    assert_eq!(
+        std::fs::read_to_string(lab.workspace().join("notes.txt")).unwrap(),
+        "the person's notes\n",
+        "the folder it wrote stands"
+    );
+    let status = |session| {
+        oath_store::repository::session::get(&lab.db.reader().unwrap(), session)
+            .unwrap()
+            .unwrap()
+            .status
+    };
+    assert_eq!(status(session), oath_core::session::SessionStatus::Archived);
+    assert_eq!(approvals(&lab, session), granted, "no grant ended");
+    host.shutdown().await;
+
+    // The next start completes it, the fork committed and the grants ended
+    // with it.
+    let mut recovery = oath_runtime::recovery::HostRecovery::begin(
+        oath_runtime::recovery::HostKind::Daemon,
+        Arc::clone(&lab.db),
+        Arc::clone(&lab.writer),
+        Arc::clone(&lab.artifacts),
+        lab.clock.clone(),
+    )
+    .unwrap();
+    let cas = LocalCasArtifactStore::open(store, Arc::clone(&lab.db), lab.clock.clone()).unwrap();
+    recovery
+        .before_runtime(&lab.root.join("state"), &cas)
+        .unwrap();
+    let host = restoring_host(&lab, &[]);
+    recovery.finish(&host).unwrap();
+    let journal =
+        oath_store::repository::restore::journal(&lab.db.reader().unwrap(), made.restore_id)
+            .unwrap()
+            .unwrap();
+    assert_eq!(
+        journal.status,
+        oath_core::restore::RestoreJournalStatus::Completed
+    );
+    assert_eq!(
+        status(journal.fork_session_id.unwrap()),
+        oath_core::session::SessionStatus::Active
+    );
+    assert!(
+        approvals(&lab, session).is_empty(),
+        "ended at its completion"
+    );
+    host.shutdown().await;
+}
+
+// A restore whose act fails with an error once it has written, before its own
+// point is closed, here its staging directory that the folder's root, made
+// read-only as the write ends, will not let it remove, is rolled back from its
+// own restore point, which the store names though the act's own copy of its
+// journal does not: every path it wrote put back, the journal `ROLLED_BACK` and
+// the session unarchived, never `ROLLED_BACK` over a folder it left written.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restore_failing_before_its_own_points_close_puts_back_what_it_wrote() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let lab = Lab::new();
+    std::fs::write(lab.workspace().join("notes.txt"), "the person's notes\n").unwrap();
+    let host = restoring_host(&lab, &noting());
+    let (session, ask, digest) = noted(&lab, &host).await;
+    let root = lab.workspace();
+    let chmod = move |mode: u32| {
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+    let closed = {
+        let chmod = chmod.clone();
+        oath_core::failpoint::call_at("restore.file_written", move |_| chmod(0o500))
+    };
+    let opened = {
+        let chmod = chmod.clone();
+        oath_core::failpoint::call_at("restore.rolling_back", move |_| chmod(0o755))
+    };
+    let made = host.restore(LOCAL_USER, session, &ask, &digest).await;
+    drop((closed, opened));
+    chmod(0o755);
+    let made = made.unwrap();
+    match &made.end {
+        oath_runtime::restores::RestoreEnd::RolledBack { reason, .. } => {
+            assert!(reason.contains("could not be made"), "{reason}");
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(
+        made.status,
+        oath_core::restore::RestoreJournalStatus::RolledBack
+    );
+    assert_eq!(
+        std::fs::read_to_string(lab.workspace().join("notes.txt")).unwrap(),
+        "the agent's notes\n",
+        "put back from its own restore point"
+    );
+    assert_eq!(
+        oath_store::repository::session::get(&lab.db.reader().unwrap(), session)
+            .unwrap()
+            .unwrap()
+            .status,
+        oath_core::session::SessionStatus::Active,
+        "unarchived"
+    );
+    host.shutdown().await;
+}

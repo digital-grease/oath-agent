@@ -862,6 +862,15 @@ pub struct DeletedSession {
     pub restore_blobs: Vec<oath_core::artifact::ContentDigest>,
 }
 
+/// Publish committed events to the live bus, in the order given: the
+/// caller holds the writer, so no other commit's events come between them
+/// or before them.
+fn publish(bus: &broadcast::Sender<CommittedEvent>, envelopes: &[EventEnvelope]) {
+    for envelope in envelopes {
+        let _ = bus.send(Arc::new(envelope.clone()));
+    }
+}
+
 /// The single authoritative writer.
 #[derive(Debug)]
 pub struct EventWriter {
@@ -916,7 +925,8 @@ impl EventWriter {
     ///
     /// A subscriber only ever sees committed events: publication happens after
     /// the transaction commits, so a rolled-back write is invisible
-    /// (event model).
+    /// (event model). It sees them in ledger order, `global_seq` rising: each
+    /// commit publishes before it lets the writer go.
     #[must_use]
     pub fn subscribe(&self) -> broadcast::Receiver<CommittedEvent> {
         self.bus.subscribe()
@@ -1072,13 +1082,16 @@ impl EventWriter {
             }
         );
         tx.commit()?;
-        drop(connection);
 
-        // Publication is deliberately after the commit and outside the writer
-        // lock. `send` fails only when nobody is listening, which is not an error.
-        for envelope in &envelopes {
-            let _ = self.bus.send(Arc::new(envelope.clone()));
-        }
+        // Publication is deliberately after the commit, so a rolled-back write
+        // is never seen, and inside the writer lock, so events are published
+        // in the order the ledger holds them: a writer that took the lock
+        // next could otherwise publish a later event first, and a live
+        // client that has seen it passes the earlier one by as already sent.
+        // `send` never waits, and fails only when nobody is listening, which is
+        // not an error.
+        publish(&self.bus, &envelopes);
+        drop(connection);
 
         Ok(envelopes)
     }
@@ -1133,10 +1146,9 @@ impl EventWriter {
             }
         );
         tx.commit().map_err(StoreError::from)?;
+        // In ledger order, under the writer, as `commit_all`'s.
+        publish(&self.bus, &envelopes);
         drop(connection);
-        for envelope in &envelopes {
-            let _ = self.bus.send(Arc::new(envelope.clone()));
-        }
         Ok((answer, envelopes))
     }
 
@@ -1176,10 +1188,9 @@ impl EventWriter {
             );
         }
         tx.commit()?;
+        // In ledger order, under the writer, as `commit_all`'s.
+        publish(&self.bus, &envelopes);
         drop(connection);
-        for envelope in &envelopes {
-            let _ = self.bus.send(Arc::new(envelope.clone()));
-        }
         Ok((answer, envelopes))
     }
 
@@ -1237,10 +1248,9 @@ impl EventWriter {
         // holding either leaves the work queued, which finishing the deletions
         // does later, and the deletion stands.
         crate::deletion::scrub_on(&self.db, &connection);
+        // In ledger order, under the writer, as `commit_all`'s.
+        publish(&self.bus, &envelopes);
         drop(connection);
-        for envelope in &envelopes {
-            let _ = self.bus.send(Arc::new(envelope.clone()));
-        }
         Ok(outcome)
     }
 

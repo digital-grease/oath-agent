@@ -213,7 +213,9 @@ impl InProcessSessionRuntime {
     /// of its plan (a redo once its fork has started a turn among them), and a
     /// folder that changed since the plan, nothing recorded or archived; and
     /// the store's or the folder's error before the journal is opened. Once it
-    /// is, a failure rolls the restore back, and the answer says so.
+    /// is, a failure rolls the restore back, and the answer says so; one after
+    /// every path is written and its own point closed leaves its completion
+    /// waiting, its folder recorded `WRITTEN`, for a host's start.
     #[allow(clippy::too_many_lines)]
     pub async fn restore(
         &self,
@@ -365,18 +367,13 @@ impl InProcessSessionRuntime {
         };
         let end = match self.act(&act, &archives, &points).await {
             Ok(end) => end,
-            // A failure once the journal is open rolls the restore back,
-            // where it can; one it cannot is left to a host's start.
-            Err(error) => {
-                let reason = format!("the restore could not be made: {error}");
-                let mut spans =
-                    JournalSpans::new(&points, by, Some(act.started), RestorePointClosedBy::Ended);
-                let own = points.workspaces().own_state(&act.journal).ok().flatten();
-                match self.act_rolls_back(&act, &points, &mut spans, own.as_ref(), &reason, None) {
-                    Ok(end) => end,
-                    Err(_) => return Err(error),
-                }
-            }
+            // A failure once the journal is open rolls the restore back, or
+            // leaves its completion waiting, where it can; one it cannot is
+            // left to a host's start.
+            Err(error) => match self.act_failed(&act, &points, &error) {
+                Ok(end) => end,
+                Err(_) => return Err(error),
+            },
         };
         let stored = restore_rows::journal(&self.db.reader()?, restore_id)?
             .ok_or_else(|| RuntimeError::NotFound(format!("restore {restore_id}")))?;
@@ -535,6 +532,62 @@ impl InProcessSessionRuntime {
         // with no outcome, which the next start's folder half judges again.
         oath_core::failpoint!("restore.forking");
         self.ends().written(&stored, &act.plan, Some(act.started))
+    }
+
+    /// A failure of the act once its journal is open, `error`, judged from
+    /// what the store holds of the restore and never from the act's own copy
+    /// of its journal, which does not learn its own point's identity. A restore
+    /// whose own point is closed wrote every path, and only its completion
+    /// failed: its folder is recorded `WRITTEN` and it waits, the folder held
+    /// and its session archived, for a host's start to complete it
+    /// (`finish_restores`), never rolled back over a folder it wrote. Any other
+    /// is rolled back, every path it wrote put back from its own restore point
+    /// where one was taken.
+    ///
+    /// # Errors
+    ///
+    /// The store's error, its own point's state that cannot be read, and a
+    /// journal settled already, each leaving the journal as it stands for a
+    /// host's start; the caller answers with `error`.
+    fn act_failed(
+        &self,
+        act: &Act<'_>,
+        points: &crate::restore_points::RestorePoints,
+        error: &RuntimeError,
+    ) -> RuntimeResult<RestoreEnd> {
+        let reason = format!("the restore could not be made: {error}");
+        let stored = restore_rows::journal(&self.db.reader()?, act.journal.id)?
+            .ok_or_else(|| RuntimeError::NotFound(format!("restore {}", act.journal.id)))?;
+        if !stored.status.unsettled() {
+            return Err(RuntimeError::Refused(format!(
+                "restore {} is settled",
+                stored.id
+            )));
+        }
+        let own_closed = match stored.own_point_id {
+            Some(own_id) => restore_rows::point(&self.db.reader()?, own_id)?
+                .is_some_and(|point| point.status != RestorePointStatus::Open),
+            None => false,
+        };
+        if stored.folder_outcome == Some(FolderOutcome::Written)
+            || (stored.status == RestoreJournalStatus::Open && own_closed)
+        {
+            return self.ends().waits(
+                &stored,
+                &format!(
+                    "every path is written; {reason}, so a host's start completes it, and `oath \
+                     doctor` says what it waits for"
+                ),
+            );
+        }
+        let own = points.workspaces().own_state(&stored)?;
+        let mut spans = JournalSpans::new(
+            points,
+            act.by,
+            Some(act.started),
+            RestorePointClosedBy::Ended,
+        );
+        self.act_rolls_back(act, points, &mut spans, own.as_ref(), &reason, None)
     }
 
     /// A stop of the act rolled back: `ROLLING_BACK` with `reason` first, in a

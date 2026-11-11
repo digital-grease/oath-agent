@@ -161,31 +161,36 @@ pub fn sweep_session(
     Ok(swept)
 }
 
-/// End every grant still active that serves `session`, each `INVALID` with
-/// its own event caused by `caused_by`, once a restore's archive has swept
-/// the grants whose bound ended ("its grants end with the archive"): a grant
-/// bound to the session's task, an approval the person gave for it among them,
-/// outlives the session's archive under the sweep alone, and a redo that
-/// brought the session back, or a person's unarchive of it, would then act on
-/// an approval given before the undone turns. Ended, its agent asks again.
+/// The commits that end every grant still active that serves `session`,
+/// each `INVALID` with its own event caused by `caused_by`, built and not
+/// committed: what a restore's completion commits in its own commit, once its
+/// archive has swept the grants whose bound ended
+/// ("its grants end with the archive"). A grant bound to the session's task, an
+/// approval the person gave for it among them, outlives the session's archive
+/// under the sweep alone, and a redo that brought the session back, or a
+/// person's unarchive of it, would then act on an approval given before the
+/// undone turns. Ended, its agent asks again. In the completion's commit, so a
+/// completion that fails, which a rollback may follow, ends none.
+///
+/// A grant something else ends between this read and the commit refuses the
+/// commit ([`StoreError::InvalidTransition`] for `capability grant`), and
+/// the caller reads them again.
 ///
 /// # Errors
 ///
 /// Returns the store's error.
-pub fn end_session_grants(
+pub(crate) fn session_grant_ends(
     db: &Database,
-    writer: &EventWriter,
     clock: &dyn Clock,
     session: SessionId,
     caused_by: Option<oath_core::ids::EventId>,
-) -> RuntimeResult<Swept> {
-    let mut swept = Swept::default();
+) -> RuntimeResult<Vec<(NewEvent, Vec<StateMutation>)>> {
+    let mut ends = Vec::new();
     for grant in grant_repo::list_active(&db.reader()?)? {
         if session_of(db, &grant)? != Some(session) {
             continue;
         }
-        mark(
-            writer,
+        let (event, mutation) = change_of(
             clock.now(),
             &Judged {
                 grant,
@@ -193,22 +198,19 @@ pub fn end_session_grants(
             },
             caused_by,
             Some(session),
-            &mut swept,
-        )?;
+        );
+        ends.push((event, vec![mutation]));
     }
-    Ok(swept)
+    Ok(ends)
 }
 
-/// Commit one judgment's change. A grant something else ended meanwhile, a
-/// revocation racing a daemon's sweep, is left to what ended it.
-fn mark(
-    writer: &EventWriter,
+/// One judgment's event and change, uncommitted.
+fn change_of(
     now: Timestamp,
     Judged { grant, verdict }: &Judged,
     caused_by: Option<oath_core::ids::EventId>,
     session: Option<SessionId>,
-    swept: &mut Swept,
-) -> RuntimeResult<()> {
+) -> (NewEvent, StateMutation) {
     let (payload, mutation) = match verdict {
         GrantSweep::Expire => (
             DomainEvent::CapabilityGrantExpired(CapabilityGrantExpired { grant_id: grant.id }),
@@ -229,12 +231,26 @@ fn mark(
     if let Some(session) = session {
         event = event.principal(grant.principal_id).session(session);
     }
-    match writer.commit(event.build(), vec![mutation]) {
+    (event.build(), mutation)
+}
+
+/// Commit one judgment's change. A grant something else ended meanwhile, a
+/// revocation racing a daemon's sweep, is left to what ended it.
+fn mark(
+    writer: &EventWriter,
+    now: Timestamp,
+    judged: &Judged,
+    caused_by: Option<oath_core::ids::EventId>,
+    session: Option<SessionId>,
+    swept: &mut Swept,
+) -> RuntimeResult<()> {
+    let (event, mutation) = change_of(now, judged, caused_by, session);
+    match writer.commit(event, vec![mutation]) {
         Ok(_) => {}
         Err(StoreError::InvalidTransition { .. }) => return Ok(()),
         Err(error) => return Err(error.into()),
     }
-    match verdict {
+    match judged.verdict {
         GrantSweep::Expire => swept.expired += 1,
         GrantSweep::Invalidate(_) => swept.invalidated += 1,
     }

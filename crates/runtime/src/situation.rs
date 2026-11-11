@@ -94,22 +94,23 @@ pub fn transcript_tail(
     Ok(entries)
 }
 
-/// [`transcript_tail`], of what was said at or before the ledger position
-/// `until` alone, where one is given: what an undo kept, which a
-/// consolidation it owes reads, and never the turns it undid.
+/// [`transcript_tail`], of what was said outside `undone` alone: what the
+/// undos that took the session back kept, before each one's cut, and what
+/// was said after its completion, once the session's person brought it
+/// back; never the turns they undid, which a consolidation never reads.
 ///
 /// # Errors
 ///
 /// As [`transcript_tail`].
-pub fn transcript_tail_until(
+pub fn transcript_tail_kept(
     events: &dyn EventStore,
     session_id: SessionId,
-    until: Option<oath_core::event::GlobalSeq>,
+    undone: &[oath_store::repository::memory::UndoneSpan],
 ) -> StoreResult<Vec<TranscriptEntry>> {
     let mut entries = Vec::new();
     for envelope in events.read(&EventQuery::for_session(session_id))? {
-        if until.is_some_and(|until| envelope.global_seq > until) {
-            break;
+        if undone.iter().any(|span| span.covers(envelope.global_seq)) {
+            continue;
         }
         let entry = match &envelope.payload {
             DomainEvent::UserMessageReceived(message) => TranscriptEntry {

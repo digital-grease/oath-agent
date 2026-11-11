@@ -29,7 +29,9 @@ use oath_store::repository::restore::{self as restore_repo, JournalChange};
 use oath_store::repository::{memory as memory_repo, session as session_repo};
 use serde_json::json;
 
-use crate::restore_points::{Lab, call, create, settings, text, within};
+use crate::restore_points::{
+    Lab, a_secret_by_policy, call, create, project_policy, settings, text, within,
+};
 
 fn undo(turn_id: TurnId) -> RestoreAsk {
     RestoreAsk {
@@ -918,6 +920,164 @@ async fn a_start_settles_a_restore_left_open_and_completes_it_with_its_fork() {
             .any(|finding| finding.kind == oath_store::doctor::FindingKind::RestoreOpen),
         "{found:?}"
     );
+    drop(host);
+}
+
+// M21: a host's start scans a restore's folder by what the person's policy
+// files classify, as the host's own scans do. A restore left before its own
+// point, as a host killed right after its journal leaves it, is settled at the
+// next start: its own point records `vault/token`, which the person's policy
+// makes secret, as a secret, and the restore store holds nothing of its
+// content.
+#[tokio::test]
+async fn a_start_scans_a_restores_folder_by_the_persons_secret_paths() {
+    let lab = Lab::new();
+    let policies = lab.dir.path().join("policies");
+    std::fs::create_dir_all(&policies).unwrap();
+    std::fs::write(
+        policies.join("secrets.toml"),
+        "schema_version = 1\nsecret_paths = [\"vault/**\"]\n",
+    )
+    .unwrap();
+    std::fs::create_dir_all(lab.workspace().join("vault")).unwrap();
+    let token = b"the person's token\n";
+    std::fs::write(lab.workspace().join("vault/token"), token).unwrap();
+    let directories = oath_runtime::policy_files::PolicyDirectories {
+        system: None,
+        user: Some(policies),
+        project: false,
+    };
+    let config = |turns: &[serde_json::Value]| {
+        lab.config_with(turns, settings())
+            .with_policy_directories(directories.clone())
+    };
+    let host = lab.build(config(&[
+        create("made.txt", "made\n"),
+        text("made"),
+        call(
+            "patch",
+            json!({ "path": "notes.md", "operations": [
+                { "op": "REPLACE_RANGE", "first_line": 1, "last_line": 1,
+                  "content": "the agent's notes" }] }),
+        ),
+        text("noted"),
+    ]));
+    let session_id = host.create_session("change files").await.unwrap();
+    for message in ["make it", "note it"] {
+        within(host.prompt(session_id, message, Cancellation::new()))
+            .await
+            .unwrap();
+    }
+    let turns = turns(&lab, session_id);
+    let by = lab.record(session_id).principal_id;
+    let plan = host.plan_restore(by, session_id, &undo(turns[1])).unwrap();
+    let restore_id = open_journal_by_hand(&lab, &host, session_id, &plan);
+    drop(host);
+    let mut recovery = oath_runtime::recovery::HostRecovery::begin(
+        oath_runtime::recovery::HostKind::Daemon,
+        Arc::clone(&lab.db),
+        Arc::clone(&lab.writer),
+        Arc::clone(&lab.artifacts),
+        lab.clock.clone(),
+    )
+    .unwrap()
+    .with_undo(Some(settings()))
+    .with_policy_directories(directories.clone());
+    recovery.before_runtime(&lab.state(), &lab.cas).unwrap();
+    let host = lab.build(config(&[]));
+    recovery.finish(&host).unwrap();
+    let settled = journal(&lab, restore_id);
+    assert_eq!(settled.status, RestoreJournalStatus::Completed);
+    let store = oath_store::restore::RestoreStore::open_existing(
+        oath_store::paths::restore_root(&lab.state()),
+        Arc::clone(&lab.db),
+        lab.clock.clone(),
+    );
+    assert!(
+        !store
+            .contains(&oath_execution::isolation::manifest::hash_bytes(token))
+            .unwrap(),
+        "a secret's content is never stored"
+    );
+    let reader = lab.db.reader().unwrap();
+    let own = restore_repo::point(&reader, settled.own_point_id.unwrap())
+        .unwrap()
+        .unwrap();
+    let scan = restore_repo::scan(&reader, own.opened_scan_id)
+        .unwrap()
+        .unwrap();
+    let state = store.state_at(scan.workspace_id, scan.seq).unwrap();
+    assert_eq!(
+        state.state.get("vault/token").map(|entry| entry.kind),
+        Some(oath_core::restore::EntryKind::Secret),
+        "recorded as a secret"
+    );
+    drop(host);
+}
+
+// Step 6, M21: a person's plan and restore read the folder by its policy files
+// though no turn of this host has opened it. While a policy file of the folder
+// cannot be read the plan is refused, saying so, and nothing is recorded; once
+// it can, the restore's own point records the file the person's policy makes
+// secret as a secret, and its content is never stored.
+#[tokio::test]
+async fn a_restore_of_a_folder_this_host_has_not_opened_reads_its_policy_files() {
+    let lab = Lab::new();
+    let (host, session_id, turns) = two_turns(&lab).await;
+    drop(host);
+    let token = a_secret_by_policy(&lab);
+    let broken = lab.workspace().join(".oath/policies/broken.toml");
+    std::fs::write(&broken, "schema_version = 1\nsecret_paths = \"vault\"\n").unwrap();
+    // The host itself started elsewhere, so nothing opens the folder.
+    let elsewhere = lab.dir.path().join("elsewhere");
+    std::fs::create_dir_all(&elsewhere).unwrap();
+    let host = lab.start_reading(&elsewhere, &project_policy());
+    let by = lab.record(session_id).principal_id;
+    let refused = host
+        .plan_restore(by, session_id, &undo(turns[1]))
+        .unwrap_err()
+        .to_string();
+    assert!(refused.contains("policy files"), "{refused}");
+    // Every caller that must have an answer meanwhile takes the folder to
+    // classify everything.
+    let folder =
+        oath_store::repository::workspace::of_session(&lab.db.reader().unwrap(), session_id)
+            .unwrap()
+            .unwrap()
+            .id;
+    let classified = host.roots().directories().classified(folder);
+    assert!(classified.classifies("notes.md"), "every path protected");
+    assert!(
+        classified.secrets().rules().is_secret("notes.md"),
+        "every path secret"
+    );
+    assert!(
+        restore_repo::unsettled_journals(&lab.db.reader().unwrap())
+            .unwrap()
+            .is_empty()
+    );
+    std::fs::remove_file(&broken).unwrap();
+    let made = restore(&host, &lab, session_id, &undo(turns[1]))
+        .await
+        .unwrap();
+    assert_eq!(
+        made.status,
+        RestoreJournalStatus::Completed,
+        "{:?}",
+        made.end
+    );
+    let own = restore_repo::point(
+        &lab.db.reader().unwrap(),
+        journal(&lab, made.restore_id).own_point_id.unwrap(),
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(
+        lab.scanned(own.closed_scan_id.unwrap(), "vault/token")
+            .map(|entry| entry.kind),
+        Some(oath_core::restore::EntryKind::Secret)
+    );
+    assert!(!lab.stores(token), "a secret's content is never stored");
     drop(host);
 }
 

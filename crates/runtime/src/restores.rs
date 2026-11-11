@@ -300,8 +300,9 @@ impl Ends<'_> {
     /// `session.archived` naming the restore, alone, with no ending run by the
     /// restore, what a dead host's session held being ended as any stopped
     /// host's is, its processes recorded `LOST` and its grants and leases swept
-    /// at this start, and every grant still serving it ended. No second archive
-    /// where the session is archived already. Calls no model.
+    /// at this start. No second archive where the session is archived already.
+    /// Every grant still serving it ends in the completion's own commit
+    /// ([`Self::written`]), not here. Calls no model.
     ///
     /// # Errors
     ///
@@ -320,17 +321,6 @@ impl Ends<'_> {
         if session.status.may_be_archived() {
             self.archive_committed_alone(journal, &session, caused_by)?;
         }
-        // Its grants end with the archive, those its task's bound would keep
-        // among them, once the restore completes, at the act and at a host's
-        // start alike: a rollback, which unarchives the session, leaves what
-        // the sweep left.
-        crate::grant_sweep::end_session_grants(
-            self.db,
-            self.writer,
-            self.clock,
-            session_id,
-            caused_by,
-        )?;
         Ok(())
     }
 
@@ -456,10 +446,11 @@ impl Ends<'_> {
 
     /// A written restore's end: its archive committed alone first where it was
     /// not, then, in one commit, the journal `COMPLETED`, `workspace.restored`
-    /// with the difference of the text files it wrote, and, for a redo, the
-    /// original unarchived, no fork; for an undo, the fork's records
-    /// ([`Self::undo_fork`]). Where the completion cannot be committed yet, the
-    /// folder's outcome is recorded `WRITTEN` and the journal waits, unsettled.
+    /// with the difference of the text files it wrote, every grant still
+    /// serving the session it archived ended, and, for a redo, the original
+    /// unarchived, no fork; for an undo, the fork's records
+    /// ([`Self::undo_fork`]). Where the fork cannot be built yet, the folder's
+    /// outcome is recorded `WRITTEN` and the journal waits, unsettled.
     ///
     /// # Errors
     ///
@@ -540,7 +531,30 @@ impl Ends<'_> {
         if let Forking::Brought(more) = &mut fork {
             batch.append(more);
         }
-        self.writer.commit_all(batch)?;
+        // Its grants end with the archive, those its task's bound would keep
+        // among them, in the completion's own commit, at the act and at a
+        // host's start alike: a completion that fails ends none, so a rollback,
+        // which unarchives the session, leaves what the sweep left. A grant
+        // something else ended between their read and the commit refuses it;
+        // they are read again.
+        let archived = archived_session(self.db, journal)?;
+        let mut attempt = 1;
+        loop {
+            let mut all = batch.clone();
+            if let Some(session_id) = archived {
+                all.extend(crate::grant_sweep::session_grant_ends(
+                    self.db, self.clock, session_id, caused_by,
+                )?);
+            }
+            match self.writer.commit_all(all) {
+                Ok(_) => break,
+                Err(oath_store::StoreError::InvalidTransition {
+                    entity: "capability grant",
+                    ..
+                }) if attempt < GRANT_RACE_ATTEMPTS => attempt += 1,
+                Err(error) => return Err(error.into()),
+            }
+        }
         // The fork's root grants, made from this host's configuration as any
         // new session's are, once it is committed: one that cannot be made now
         // is made at its first turn, as after a host stopped between a fork and
@@ -616,7 +630,7 @@ impl Ends<'_> {
     /// A written restore whose completion waits: its folder's outcome
     /// recorded `WRITTEN` where it was not, so no start judges the folder
     /// again, and the journal unsettled.
-    fn waits(&self, journal: &RestoreJournal, why: &str) -> RuntimeResult<RestoreEnd> {
+    pub(crate) fn waits(&self, journal: &RestoreJournal, why: &str) -> RuntimeResult<RestoreEnd> {
         let stored = rows::journal(&self.db.reader()?, journal.id)?;
         if stored.is_some_and(|stored| stored.folder_outcome.is_none()) {
             rows::change_journal_alone(
@@ -631,6 +645,14 @@ impl Ends<'_> {
         })
     }
 }
+
+/// How many times a restore's completion is committed again when a grant
+/// it ends was ended by something else between its read and the commit, a
+/// person's revocation or a daemon's sweep (**Provisional**: each race needs
+/// a second grant ended in the moment between a read and a commit, so three
+/// is ample; one lost after them leaves the completion to a host's start,
+/// its folder recorded `WRITTEN`).
+const GRANT_RACE_ATTEMPTS: u32 = 3;
 
 /// How many paths the restore notice names, the rest counted
 /// (**Provisional**, 20): enough for the model to look again where it matters,
@@ -824,6 +846,12 @@ enum Forking {
 /// someone's, leaves its journal unsettled and logged, the host starting; only
 /// the store's refusal stops the start, as a publish journal's does.
 ///
+/// Each folder is scanned by what `policy`'s files classify of its root,
+/// the paths a person's policy makes secret secret here as in the host's
+/// own scans and those it exempts not; a journal whose root's files cannot
+/// be read is left unsettled and logged, never scanned by the built-in
+/// list alone.
+///
 /// # Errors
 ///
 /// The store's error, which stops the host.
@@ -835,6 +863,7 @@ pub(crate) fn settle_folders(
     clock: &Arc<dyn Clock>,
     state_dir: &Path,
     undo: &UndoSettings,
+    policy: &crate::policy_files::PolicyDirectories,
     cause: &DeferredCause,
     every_sandbox_ended: bool,
 ) -> RuntimeResult<usize> {
@@ -854,6 +883,25 @@ pub(crate) fn settle_folders(
         );
         return Ok(0);
     }
+    // What each journal's root's policy files classify, read as the host
+    // reads a root it has not opened; a root whose files cannot be read
+    // waits for a later start, never scanned by the built-in list alone.
+    let classified =
+        crate::roots::RootDirectories::reading(Arc::clone(db), Arc::clone(clock), policy.clone());
+    let waiting: Vec<RestoreJournal> = waiting
+        .into_iter()
+        .filter(
+            |journal| match classified.classified_or_why(journal.workspace_id) {
+                Ok(_) => true,
+                Err(why) => {
+                    tracing::warn!(why, restore = %journal.id,
+                        "a restore's folder is not scanned while its policy files cannot be read; \
+                         it is left for a later start and `oath doctor` names it");
+                    false
+                }
+            },
+        )
+        .collect();
     let store = Arc::new(oath_store::restore::RestoreStore::open(
         oath_store::paths::restore_root(state_dir),
         Arc::clone(db),
@@ -868,6 +916,7 @@ pub(crate) fn settle_folders(
             state_dir,
         )
         .map_err(WorkspaceError::from)?
+        .with_classifications(Arc::new(classified))
         .with_restore_store(Arc::clone(&store)),
     );
     let points = RestorePoints::new(

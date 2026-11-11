@@ -47,12 +47,86 @@ use crate::policy_files::PolicyDirectories;
 /// Where each opened root is on the host, by its identity, and what its
 /// policy files classify as protected: what a kernel, a local server or an
 /// executable skill is launched over. Shared by every launcher of one host.
+///
+/// A host's own reads a root it has not opened by its policy files too
+/// (`RootDirectories::reading`), so a scan of a folder no turn of this
+/// process has opened, a restore point a dead host left open closed at a
+/// start or a restore's plan, never reads it by the built-in list alone.
 #[derive(Debug, Clone, Default)]
 pub struct RootDirectories {
     paths: Arc<RwLock<HashMap<WorkspaceId, (PathBuf, ClassifiedPaths)>>>,
+    /// How a root not opened is read, for a host's own; none for a set of
+    /// one root, whose root is opened.
+    unopened: Option<Arc<Unopened>>,
+}
+
+/// What reads a root this host has not opened: its policy files, read and
+/// recorded nowhere (`policy_files::classified_paths`).
+struct Unopened {
+    db: Arc<Database>,
+    clock: Arc<dyn Clock>,
+    policy: PolicyDirectories,
+}
+
+impl std::fmt::Debug for Unopened {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Unopened")
+            .field("policy", &self.policy)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Unopened {
+    /// What `workspace_id`'s root's policy files classify, a view's root the
+    /// root it was made from, and that root's as `opened` holds it where
+    /// this host has opened it. None where the host reads no policy files,
+    /// as opening the root would read none.
+    fn read(
+        &self,
+        workspace_id: WorkspaceId,
+        opened: &dyn Fn(WorkspaceId) -> Option<ClassifiedPaths>,
+    ) -> Result<ClassifiedPaths, String> {
+        if self.policy == PolicyDirectories::none() {
+            return Ok(ClassifiedPaths::none());
+        }
+        let unreadable = |error: RuntimeError| {
+            tracing::warn!(%error, workspace = %workspace_id,
+                "a folder's policy files cannot be read for what they classify");
+            "a policy file of the folder cannot be read or is wrong; the host's log names it"
+                .to_owned()
+        };
+        let reader = self.db.reader().map_err(|error| unreadable(error.into()))?;
+        let mut root = oath_store::repository::workspace::get(&reader, workspace_id)
+            .map_err(|error| unreadable(error.into()))?
+            .ok_or_else(|| "the folder is not recorded".to_owned())?;
+        while let Some(parent) = root.parent_workspace_id {
+            root = oath_store::repository::workspace::get(&reader, parent)
+                .map_err(|error| unreadable(error.into()))?
+                .ok_or_else(|| "the folder's root is not recorded".to_owned())?;
+        }
+        drop(reader);
+        if let Some(classified) = opened(root.id) {
+            return Ok(classified);
+        }
+        crate::policy_files::classified_paths(&self.db, self.clock.as_ref(), &root, &self.policy)
+            .map_err(unreadable)
+    }
 }
 
 impl RootDirectories {
+    /// A host's own: each root it has not opened read by `policy`'s files,
+    /// as opening it would read them.
+    pub(crate) fn reading(
+        db: Arc<Database>,
+        clock: Arc<dyn Clock>,
+        policy: PolicyDirectories,
+    ) -> Self {
+        Self {
+            paths: Arc::default(),
+            unopened: Some(Arc::new(Unopened { db, clock, policy })),
+        }
+    }
+
     /// One root, for a host that works in one directory.
     #[must_use]
     pub fn single(workspace_id: WorkspaceId, path: PathBuf) -> Self {
@@ -78,22 +152,47 @@ impl RootDirectories {
             .map(|(path, _)| path.clone())
     }
 
-    /// What `workspace_id`'s root's policy files classify as protected:
-    /// none for a root this host has not opened.
+    /// What `workspace_id`'s root's policy files classify as protected
+    /// and secret: an opened root's as it holds them, one not opened read from
+    /// its files (`Self::reading`), and everything where they cannot be read
+    /// ([`ClassifiedPaths::everything`]), so no caller writes, reads or stores
+    /// by less than the files say.
     #[must_use]
     pub fn classified(&self, workspace_id: WorkspaceId) -> ClassifiedPaths {
-        self.paths
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(&workspace_id)
-            .map(|(_, classified)| classified.clone())
-            .unwrap_or_default()
+        self.classified_or_why(workspace_id)
+            .unwrap_or_else(|_| ClassifiedPaths::everything())
+    }
+
+    /// As [`Self::classified`], or why a root not opened cannot be read.
+    ///
+    /// # Errors
+    ///
+    /// Why the root's policy files cannot be read.
+    pub fn classified_or_why(&self, workspace_id: WorkspaceId) -> Result<ClassifiedPaths, String> {
+        let opened = |id: WorkspaceId| {
+            self.paths
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get(&id)
+                .map(|(_, classified)| classified.clone())
+        };
+        if let Some(classified) = opened(workspace_id) {
+            return Ok(classified);
+        }
+        match &self.unopened {
+            Some(unopened) => unopened.read(workspace_id, &opened),
+            None => Ok(ClassifiedPaths::none()),
+        }
     }
 }
 
 impl oath_execution::protected::Classifications for RootDirectories {
     fn classified(&self, root: WorkspaceId) -> ClassifiedPaths {
         Self::classified(self, root)
+    }
+
+    fn classified_or_why(&self, root: WorkspaceId) -> Result<ClassifiedPaths, String> {
+        Self::classified_or_why(self, root)
     }
 }
 
@@ -222,6 +321,9 @@ impl WorkspaceRoots {
         default: PathBuf,
         reserved: ReservedDirectories,
     ) -> Self {
+        // A root this host has not opened is read by the same files.
+        let directories =
+            RootDirectories::reading(Arc::clone(&db), Arc::clone(&clock), policy.clone());
         Self {
             db,
             writer,
@@ -231,7 +333,7 @@ impl WorkspaceRoots {
             reserved,
             default: std::fs::canonicalize(&default).unwrap_or(default),
             opened: Mutex::new(HashMap::new()),
-            directories: RootDirectories::default(),
+            directories,
             profile_directories: crate::profiles::ProfileDirectories::none(),
             profile_overrides: Vec::new(),
             profiles: Mutex::new(HashMap::new()),

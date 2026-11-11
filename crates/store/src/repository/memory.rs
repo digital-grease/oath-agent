@@ -1662,7 +1662,8 @@ pub fn source_events(connection: &Connection, ids: &[EventId]) -> StoreResult<Ve
 /// lengthen the range a later consolidation sees. So is its setup: its
 /// creation, and the grants the host's configuration issues and revokes for its
 /// root, uncaused and outside any turn, so a session that has done nothing yet
-/// has no work to consolidate.
+/// has no work to consolidate. And so is what an undo undid, each of its
+/// [`undone_spans`].
 ///
 /// # Errors
 ///
@@ -1671,17 +1672,29 @@ pub fn work_range(
     connection: &Connection,
     session: SessionId,
 ) -> StoreResult<Option<(EventId, EventId)>> {
-    // A session an undo took back is learned only up to the undo's cut:
-    // the undone turns never are.
-    let until = undo_bound(connection, session)?.map_or(i64::MAX, |(cut, _)| {
-        i64::try_from(cut.get()).unwrap_or(i64::MAX)
-    });
+    // A session an undo took back is never learned within what the undo
+    // undid: its undone turns never are, and what the session did before
+    // them, or after its person brought it back, is.
+    let undone = spans_json(&undone_spans(connection, session)?);
     let bound = |order: &str| -> StoreResult<Option<EventId>> {
         connection
             .query_row(
                 &format!(
                     "SELECT id FROM events
-                     WHERE session_id = ?1 AND global_seq <= ?2
+                     WHERE session_id = ?1
+                       AND NOT EXISTS (SELECT 1 FROM json_each(?2) u
+                                       WHERE (events.global_seq > json_extract(u.value, '$[0]')
+                                              AND events.global_seq <= json_extract(u.value, '$[1]'))
+                                          OR events.causation_id IN
+                                             (SELECT r.id FROM events r
+                                              WHERE r.type IN ('workspace.restore.started', 'workspace.restored')
+                                                AND json_extract(r.payload, '$.restore_id')
+                                                    = json_extract(u.value, '$[2]')
+                                              UNION
+                                              SELECT r.causation_id FROM events r
+                                              WHERE r.type = 'workspace.restored'
+                                                AND json_extract(r.payload, '$.restore_id')
+                                                    = json_extract(u.value, '$[2]')))
                        AND type NOT LIKE 'memory.%' AND type <> 'session.closed'
                        AND NOT (turn_id IS NULL AND (type LIKE 'context.%' OR type LIKE 'inference.%'))
                        AND NOT (causation_id IS NOT NULL AND causation_id IN
@@ -1690,7 +1703,7 @@ pub fn work_range(
                        AND NOT (turn_id IS NULL AND causation_id IS NULL AND type LIKE 'capability.grant.%')
                      ORDER BY global_seq {order} LIMIT 1"
                 ),
-                params![session.to_string(), until],
+                params![session.to_string(), undone],
                 |row| row.get::<_, String>(0),
             )
             .optional()?
@@ -1700,12 +1713,105 @@ pub fn work_range(
     Ok(bound("ASC")?.zip(bound("DESC")?))
 }
 
-/// Where what a session's consolidation learns ends, when an undo took
-/// its conversation back: the earliest checkpoint cut among the `COMPLETED`
-/// undos that reversed any of the session's spans and were not themselves
-/// redone, with that undo. `None` where no such undo is. A restore still
-/// unsettled sets no bound: idle consolidation passes such a session by
+/// What one undo took back of a session's history: its events after the undo's
+/// checkpoint cut, through the undo's completion, its `workspace.restored`.
+/// What the session did before the cut the undo kept, and what it did after the
+/// completion, once its person brought it back with `session.unarchive`, is its
+/// own work again; neither is undone. What the undo itself caused in the
+/// session is the undo's wherever it lies, and so is what the act that
+/// completed it caused there: a host's start that completes an undo a killed
+/// host left open sweeps the session's grants after the completion, each caused
+/// by its `recovery.started`. [`work_range`] leaves those out by their cause,
+/// and nothing else reads them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UndoneSpan {
+    /// The undo.
+    pub restore_id: oath_core::ids::RestoreId,
+    /// Its checkpoint's cut: the span begins after it.
+    pub cut: oath_core::event::GlobalSeq,
+    /// Its completion's position, the span's last; the ledger's end where
+    /// a completed undo has no `workspace.restored`, which no host
+    /// commits, so a span read so fails closed.
+    pub through: oath_core::event::GlobalSeq,
+    /// Its `workspace.restored`, which a rejection of what the span holds
+    /// is caused by, and by which a redo's revival finds that rejection.
+    pub completed: Option<EventId>,
+}
+
+impl UndoneSpan {
+    /// Whether the ledger position `seq` lies in the span.
+    #[must_use]
+    pub fn covers(&self, seq: oath_core::event::GlobalSeq) -> bool {
+        seq > self.cut && seq <= self.through
+    }
+}
+
+/// The spans of `session`'s history undone, earliest cut first: one for each
+/// `COMPLETED` undo that reversed any of the session's spans and was not itself
+/// redone. None where no such undo is. A restore still unsettled undoes nothing
+/// yet: idle consolidation passes such a session by
 /// ([`archived_owing_consolidation`]).
+///
+/// # Errors
+///
+/// As [`get`].
+pub fn undone_spans(connection: &Connection, session: SessionId) -> StoreResult<Vec<UndoneSpan>> {
+    let mut statement = connection.prepare(
+        "SELECT c.at_global_seq, j.id,
+                (SELECT w.global_seq FROM events w
+                 WHERE w.type = 'workspace.restored'
+                   AND json_extract(w.payload, '$.restore_id') = j.id),
+                (SELECT w.id FROM events w
+                 WHERE w.type = 'workspace.restored'
+                   AND json_extract(w.payload, '$.restore_id') = j.id)
+         FROM restore_journals j
+         JOIN runtime_checkpoints c ON c.id = j.checkpoint_id
+         WHERE j.status = 'COMPLETED' AND j.target <> 'RESTORE'
+           AND EXISTS (SELECT 1 FROM restore_journal_points jp
+                       JOIN restore_points p ON p.id = jp.restore_point_id
+                       WHERE jp.journal_id = j.id AND p.session_id = ?1)
+           AND NOT EXISTS (SELECT 1 FROM restore_journals r
+                           WHERE r.target_restore_id = j.id AND r.status = 'COMPLETED')
+         ORDER BY c.at_global_seq, j.id",
+    )?;
+    let mut rows = statement.query([session.to_string()])?;
+    let mut out = Vec::new();
+    while let Some(row) = rows.next()? {
+        let cut: i64 = row.get(0)?;
+        let restore: String = column(row, 1)?;
+        let through: Option<i64> = row.get(2)?;
+        let completed = opt_text(row, 3)?;
+        out.push(UndoneSpan {
+            restore_id: id_from_sql("restore_journals", "id", &restore)?,
+            cut: oath_core::event::GlobalSeq::new(u64::try_from(cut).unwrap_or(0)),
+            through: oath_core::event::GlobalSeq::new(
+                through.map_or(u64::MAX, |seq| u64::try_from(seq).unwrap_or(u64::MAX)),
+            ),
+            completed: completed
+                .map(|raw| id_from_sql("events", "id", &raw))
+                .transpose()?,
+        });
+    }
+    Ok(out)
+}
+
+/// The spans as SQL reads them: a JSON array of `[cut, through, restore]`.
+fn spans_json(spans: &[UndoneSpan]) -> String {
+    let triples: Vec<serde_json::Value> = spans
+        .iter()
+        .map(|span| {
+            serde_json::json!([
+                i64::try_from(span.cut.get()).unwrap_or(i64::MAX),
+                i64::try_from(span.through.get()).unwrap_or(i64::MAX),
+                span.restore_id.to_string(),
+            ])
+        })
+        .collect();
+    serde_json::Value::Array(triples).to_string()
+}
+
+/// The earliest cut among [`undone_spans`], with its undo: where what the
+/// session kept before any undo ends. `None` where no undo took it back.
 ///
 /// # Errors
 ///
@@ -1714,55 +1820,95 @@ pub fn undo_bound(
     connection: &Connection,
     session: SessionId,
 ) -> StoreResult<Option<(oath_core::event::GlobalSeq, oath_core::ids::RestoreId)>> {
-    let found: Option<(i64, String)> = connection
-        .query_row(
-            "SELECT c.at_global_seq, j.id FROM restore_journals j
-             JOIN runtime_checkpoints c ON c.id = j.checkpoint_id
-             WHERE j.status = 'COMPLETED' AND j.target <> 'RESTORE'
-               AND EXISTS (SELECT 1 FROM restore_journal_points jp
-                           JOIN restore_points p ON p.id = jp.restore_point_id
-                           WHERE jp.journal_id = j.id AND p.session_id = ?1)
-               AND NOT EXISTS (SELECT 1 FROM restore_journals r
-                               WHERE r.target_restore_id = j.id AND r.status = 'COMPLETED')
-             ORDER BY c.at_global_seq, j.id LIMIT 1",
-            [session.to_string()],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
-        .optional()?;
-    found
-        .map(|(cut, restore)| {
-            Ok((
-                oath_core::event::GlobalSeq::new(u64::try_from(cut).unwrap_or(0)),
-                id_from_sql("restore_journals", "id", &restore)?,
-            ))
-        })
-        .transpose()
+    Ok(undone_spans(connection, session)?
+        .first()
+        .map(|span| (span.cut, span.restore_id)))
 }
 
-/// Whether any event `proposal` cites lies after the ledger position
-/// `cut`: a proposal an undone turn's evidence made, which an undo's
-/// consolidation rejects.
+/// The first of `spans` holding an event `proposal` cites: a proposal an
+/// undone turn's evidence made, which an undo's consolidation rejects. `None`
+/// where it cites none of theirs.
 ///
 /// # Errors
 ///
 /// As [`get`].
-pub fn sourced_after(
+pub fn undone_source(
     connection: &Connection,
     proposal: MemoryProposalId,
-    cut: oath_core::event::GlobalSeq,
-) -> StoreResult<bool> {
-    Ok(connection
-        .query_row(
-            "SELECT 1 FROM memory_proposal_sources s JOIN events e ON e.id = s.event_id
-             WHERE s.proposal_id = ?1 AND e.global_seq > ?2 LIMIT 1",
-            params![
-                proposal.to_string(),
-                i64::try_from(cut.get()).unwrap_or(i64::MAX)
-            ],
-            |_| Ok(()),
-        )
-        .optional()?
-        .is_some())
+    spans: &[UndoneSpan],
+) -> StoreResult<Option<UndoneSpan>> {
+    if spans.is_empty() {
+        return Ok(None);
+    }
+    let mut statement = connection.prepare(
+        "SELECT e.global_seq FROM memory_proposal_sources s JOIN events e ON e.id = s.event_id
+         WHERE s.proposal_id = ?1 ORDER BY e.global_seq",
+    )?;
+    let seqs = statement
+        .query_map([proposal.to_string()], |row| row.get::<_, i64>(0))?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(seqs.into_iter().find_map(|seq| {
+        let seq = oath_core::event::GlobalSeq::new(u64::try_from(seq).unwrap_or(0));
+        spans.iter().find(|span| span.covers(seq)).copied()
+    }))
+}
+
+/// A session's proposals still undecided: those `PROPOSED`, then those
+/// `SHADOW`, as [`proposals_for_session`] gives each.
+///
+/// # Errors
+///
+/// As [`get`].
+pub fn undecided_proposals(
+    connection: &Connection,
+    session: SessionId,
+) -> StoreResult<Vec<MemoryProposal>> {
+    let mut all = proposals_for_session(connection, session, Some(ProposalStatus::Proposed))?;
+    all.extend(proposals_for_session(
+        connection,
+        session,
+        Some(ProposalStatus::Shadow),
+    )?);
+    Ok(all)
+}
+
+/// The rejections of `session`'s proposals an undo caused that a redo has
+/// since undone, each not yet proposed again, oldest first, with the
+/// proposal each rejected: a rejection an undo caused is the `memory.curated`
+/// rejecting caused by that undo's `workspace.restored`; one proposed again is
+/// the cause of a `memory.proposal.created`, or of a `memory.proposal.refused`.
+///
+/// # Errors
+///
+/// As [`get`].
+pub fn redone_rejections(
+    connection: &Connection,
+    session: SessionId,
+) -> StoreResult<Vec<(EventId, MemoryProposalId)>> {
+    let mut statement = connection.prepare(
+        "SELECT c.id, json_extract(c.payload, '$.proposal_id') FROM events c
+         JOIN events w ON w.id = c.causation_id AND w.type = 'workspace.restored'
+         WHERE c.session_id = ?1 AND c.type = 'memory.curated'
+           AND json_extract(c.payload, '$.action') = 'REJECT'
+           AND EXISTS (SELECT 1 FROM restore_journals r
+                       WHERE r.target_restore_id = json_extract(w.payload, '$.restore_id')
+                         AND r.status = 'COMPLETED')
+           AND NOT EXISTS (SELECT 1 FROM events p
+                           WHERE p.causation_id = c.id
+                             AND p.type IN ('memory.proposal.created', 'memory.proposal.refused'))
+         ORDER BY c.global_seq",
+    )?;
+    let mut rows = statement.query([session.to_string()])?;
+    let mut out = Vec::new();
+    while let Some(row) = rows.next()? {
+        let event: String = column(row, 0)?;
+        let proposal: String = column(row, 1)?;
+        out.push((
+            id_from_sql("events", "id", &event)?,
+            id_from_sql("memory_proposals", "id", &proposal)?,
+        ));
+    }
+    Ok(out)
 }
 
 /// The types and stream identities of the events `cause` caused.

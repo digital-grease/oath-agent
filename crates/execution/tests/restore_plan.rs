@@ -1119,6 +1119,38 @@ fn a_plans_difference_shows_text_alone_and_is_bounded() {
     assert_eq!(disposition(&plan, "a.bin"), RestoreDisposition::Restore);
 }
 
+// A file whose name holds a line feed is planned as any file is, but its text
+// is never written into the difference, where its name stands raw in the
+// headers and a line feed in it would begin a header of its choosing, another
+// file's; its bytes are counted among those not shown, and the files after it
+// are shown.
+#[test]
+fn a_path_holding_a_line_feed_is_never_written_into_the_difference() {
+    const FORGED: &str = "a\n+++ b/forged.txt\n@@ -0,0 +1 @@\n+forged";
+    let lab = Lab::new(|folder| {
+        write(folder, FORGED, "first\n");
+        write(folder, "z.txt", "z before\n");
+    });
+    let found = seen(&lab);
+    write(&lab.folder, FORGED, "second\n");
+    write(&lab.folder, "z.txt", "z after\n");
+    let left = seen(&lab);
+    let plan = plan_with(
+        &lab,
+        &[span("turn 1", &found, &left, &agent)],
+        PlanNames::default(),
+        true,
+    );
+    assert_eq!(disposition(&plan, FORGED), RestoreDisposition::Restore);
+    let diff = plan.diff.as_deref().unwrap();
+    assert!(!diff.contains("forged"), "{diff}");
+    assert!(
+        diff.contains("+++ b/z.txt") && diff.contains("+z before"),
+        "{diff}"
+    );
+    assert!(plan.diff_omitted > 0, "the unshown file's bytes counted");
+}
+
 // Step 4: a plan's walk passes by each directory it is asked to, a journal's
 // staging directory, recording nothing at or under it; and a directory the plan
 // would remove that holds one is left.

@@ -452,12 +452,12 @@ impl MemoryHost {
         {
             return Ok(0);
         }
-        // What it reads ends at an undo's cut, as its range does: the undone
-        // turns are never learned.
-        let until = memory_repo::undo_bound(&reader, session_id)?.map(|(cut, _)| cut);
+        // What it reads leaves out what an undo undid, as its range does: the
+        // undone turns are never learned.
+        let undone = memory_repo::undone_spans(&reader, session_id)?;
         drop(reader);
         let events = oath_store::SqliteEventStore::from_writer(&self.writer);
-        let tail = crate::situation::transcript_tail_until(&events, session_id, until)?;
+        let tail = crate::situation::transcript_tail_kept(&events, session_id, &undone)?;
         if tail.is_empty() {
             return Ok(0);
         }
@@ -514,35 +514,30 @@ impl MemoryHost {
     }
 
     /// Reject, by the host, every proposal of `session_id` still `PROPOSED`
-    /// or `SHADOW` whose evidence lies after the cut of an undo that took the
-    /// session's conversation back (`memory_repo::undo_bound`), its reason naming
-    /// the restore, recorded as any rejection is: so neither curation nor
-    /// consolidation ever learns an undone turn. A proposal curated or
-    /// consolidated before the undo stands, among what no undo undoes. Returns how
-    /// many it rejected; none without such an undo.
+    /// or `SHADOW` whose evidence lies in what an undo took back of the
+    /// session's history (`memory_repo::undone_spans`), its reason naming the
+    /// restore and caused by the restore's `workspace.restored`, recorded as
+    /// any rejection is: so neither curation nor consolidation ever learns an
+    /// undone turn. A proposal curated or consolidated before the undo stands,
+    /// among what no undo undoes. First, each proposal such a rejection decided
+    /// whose undo a redo has since undone is proposed again
+    /// ([`MemoryHost::propose_redone`]). Returns how many it rejected; none
+    /// without such an undo.
     ///
     /// # Errors
     ///
     /// Returns the store's error.
     pub fn reject_undone(&self, session_id: SessionId) -> RuntimeResult<usize> {
+        self.propose_redone(session_id)?;
         let reader = self.db.reader()?;
-        let Some((cut, restore)) = memory_repo::undo_bound(&reader, session_id)? else {
+        let spans = memory_repo::undone_spans(&reader, session_id)?;
+        if spans.is_empty() {
             return Ok(0);
-        };
-        let mut pending = memory_repo::proposals_for_session(
-            &reader,
-            session_id,
-            Some(ProposalStatus::Proposed),
-        )?;
-        pending.extend(memory_repo::proposals_for_session(
-            &reader,
-            session_id,
-            Some(ProposalStatus::Shadow),
-        )?);
+        }
         let mut undone = Vec::new();
-        for proposal in pending {
-            if memory_repo::sourced_after(&reader, proposal.id, cut)? {
-                undone.push(proposal);
+        for proposal in memory_repo::undecided_proposals(&reader, session_id)? {
+            if let Some(span) = memory_repo::undone_source(&reader, proposal.id, &spans)? {
+                undone.push((proposal, span));
             }
         }
         drop(reader);
@@ -550,7 +545,7 @@ impl MemoryHost {
             return Ok(0);
         }
         let origin = self.session_origin(session_id)?;
-        for proposal in &undone {
+        for (proposal, span) in &undone {
             self.apply(
                 &origin,
                 proposal,
@@ -558,17 +553,107 @@ impl MemoryHost {
                     action: CurationAction::Reject,
                     status: ProposalStatus::Rejected,
                     reason: format!(
-                        "its evidence lies in a turn restore {restore} undid, which is never \
-                         learned"
+                        "its evidence lies in a turn restore {} undid, which is never learned",
+                        span.restore_id
                     ),
                     target: None,
                     promotion: None,
                 },
                 None,
-                None,
+                span.completed,
             )?;
         }
         Ok(undone.len())
+    }
+
+    /// Propose again, as it was proposed, each proposal of `session_id`
+    /// that the host rejected for an undo a redo has since undone, the new
+    /// proposal caused by that rejection, which so is proposed again once: a
+    /// redo brings the undone turns back, and the session's later curation and
+    /// consolidation learn them whole. A rejection is final, so what the redo
+    /// brings back is a proposal of its own. One whose evidence lies in what
+    /// another undo still takes back waits for that undo's redo. Returns how
+    /// many it proposed again.
+    ///
+    /// # Errors
+    ///
+    /// Returns the store's error.
+    pub fn propose_redone(&self, session_id: SessionId) -> RuntimeResult<usize> {
+        let reader = self.db.reader()?;
+        let rejections = memory_repo::redone_rejections(&reader, session_id)?;
+        if rejections.is_empty() {
+            return Ok(0);
+        }
+        let spans = memory_repo::undone_spans(&reader, session_id)?;
+        let mut again = Vec::new();
+        for (rejection, proposal_id) in rejections {
+            let Some(proposal) = memory_repo::get_proposal(&reader, proposal_id)? else {
+                continue;
+            };
+            if proposal.forgotten_at.is_some()
+                || memory_repo::undone_source(&reader, proposal.id, &spans)?.is_some()
+            {
+                continue;
+            }
+            again.push((rejection, proposal));
+        }
+        drop(reader);
+        let session_origin = self.session_origin(session_id)?;
+        let mut proposed = 0;
+        for (rejection, proposal) in again {
+            // As the first was proposed: an extraction's for no agent.
+            let origin = if proposal.proposed_by == Proposer::Consolidation {
+                Origin {
+                    agent_id: None,
+                    ..session_origin
+                }
+            } else {
+                session_origin
+            };
+            self.propose(
+                &origin,
+                ProposalRequest {
+                    proposed_by: proposal.proposed_by,
+                    authority: proposal.authority,
+                    r#type: proposal.proposed_type,
+                    content: proposal.proposed_content,
+                    entities: proposal.proposed_entities,
+                    rationale: proposal.rationale,
+                    scope: proposal.proposed_scope,
+                    source_events: proposal.source_events,
+                    supersedes: None,
+                    caused_by: Some(rejection),
+                },
+            )?;
+            proposed += 1;
+        }
+        Ok(proposed)
+    }
+
+    /// Whether consolidating an archived session that owes it
+    /// (`memory_repo::archived_owing_consolidation`) could still do
+    /// anything: reject a proposal an undone turn's evidence made, or
+    /// consolidate a range not yet consolidated. An undo's original whose
+    /// kept turns were all consolidated before the undo, or whose own turns
+    /// it undid every one, the cut an ancestor's, has nothing left to learn
+    /// under its spans, and its debt is paid by what was done before.
+    fn owes_work(&self, session_id: SessionId) -> RuntimeResult<bool> {
+        let reader = self.db.reader()?;
+        let spans = memory_repo::undone_spans(&reader, session_id)?;
+        if !spans.is_empty() {
+            for proposal in memory_repo::undecided_proposals(&reader, session_id)? {
+                if memory_repo::undone_source(&reader, proposal.id, &spans)?.is_some() {
+                    return Ok(true);
+                }
+            }
+        }
+        let Some((first, last)) = memory_repo::work_range(&reader, session_id)? else {
+            return Ok(false);
+        };
+        Ok(
+            memory_repo::episode_for_range(&reader, session_id, first, last)?.is_none()
+                && !memory_repo::consolidated_through(&reader, session_id, last)?,
+        )
     }
 
     /// What the curator is shown about a proposal: the words of the events it
@@ -1445,8 +1530,11 @@ impl MemoryHost {
                 idle.push(session);
             }
         }
-        for owed in memory_repo::archived_owing_consolidation(&reader)? {
-            if !idle.contains(&owed) {
+        drop(reader);
+        for owed in memory_repo::archived_owing_consolidation(&self.db.reader()?)? {
+            // An undo's original with nothing left to learn under its spans
+            // is not passed again at each look.
+            if !idle.contains(&owed) && self.owes_work(owed)? {
                 idle.push(owed);
             }
         }

@@ -96,6 +96,25 @@ const PROBE_B: &str = "probe.b";
 /// to a directory a process closed.
 const OWNER: u32 = 0o700;
 
+/// The set-group-ID bit, which Linux gives a directory made in a directory
+/// that holds it (a group-shared project folder at `02775`), whatever the
+/// mode `mkdirat` is asked for and whatever the umask.
+const SET_GROUP_ID: u32 = 0o2000;
+
+/// The mode a directory the restore made stands at, read as the restore made
+/// it: `OWNER` with the set-group-ID bit the kernel gave it under such a
+/// parent read as `OWNER`, since the restore asked for `0700` and the bit is
+/// the parent's doing, cleared when the directory is given its mode. Any other
+/// mode is read as it stands, so a person's `chmod` of a directory the restore
+/// made is still foreign.
+fn as_made(mode: u32) -> u32 {
+    if mode == OWNER | SET_GROUP_ID {
+        OWNER
+    } else {
+        mode
+    }
+}
+
 /// The bits a restore gives a file or a directory it writes from a
 /// recorded entry: the permission bits without the set-user, set-group and
 /// sticky bits, which a restore never sets ("What a restore does not keep").
@@ -498,7 +517,8 @@ pub enum Interim {
     /// A directory given its owner's read, write and search, the plan's or
     /// its found one with only those bits different.
     Loosened,
-    /// A directory the restore made at `0700`.
+    /// A directory the restore made at `0700`, the set-group-ID bit a
+    /// parent holding it gives it among it.
     Made,
     /// Absent, its entry moved away to its kept `old.<n>`, not yet
     /// replaced.
@@ -813,7 +833,8 @@ fn found_as(stat: &Stat, target: Option<&[u8]>, expected: &EntryState) -> bool {
 /// read, write and search, at the plan's mode or its found one with only those
 /// bits different; one it made at `0700`; or, in a rollback whose own point
 /// found a directory there (`own`), one the rollback made at `0700` to put it
-/// back.
+/// back. A made one is read with the set-group-ID bit a parent holding it gives
+/// it ([`as_made`]).
 fn interim_directory(
     now: Option<&EntryState>,
     becomes: Option<&EntryState>,
@@ -826,7 +847,7 @@ fn interim_directory(
     {
         return Some(Interim::Loosened);
     }
-    if mode == OWNER
+    if as_made(mode) == OWNER
         && ((is_directory(becomes) && !is_directory(now))
             || (is_directory(own) && !is_directory(becomes)))
     {
@@ -1846,13 +1867,16 @@ impl<'a> Engine<'a> {
     }
 
     /// Remove the directory `path` in place, it standing as a directory at one
-    /// of `modes`: once what the plan removes under it is gone, refused where
-    /// it holds anything else.
+    /// of `modes`, `OWNER` among them read as a directory the restore made
+    /// stands ([`as_made`]): once what the plan removes under it is gone,
+    /// refused where it holds anything else.
     fn remove_in_place(&mut self, path: &str, modes: &[u32]) -> Result<(), Stop> {
         let (dir, leaf) = self.held_parent(path)?;
         match look(&dir, leaf) {
             Ok(Some((stat, _)))
-                if kind_of(&stat) == FileType::Directory && modes.contains(&mode_of(&stat)) => {}
+                if kind_of(&stat) == FileType::Directory
+                    && (modes.contains(&mode_of(&stat))
+                        || modes.contains(&OWNER) && as_made(mode_of(&stat)) == OWNER) => {}
             Ok(_) => return Err(Stop::changed(path, "changed since the plan")),
             Err(error) => return Err(Stop::failed(path, "it could not be looked at", &error)),
         }

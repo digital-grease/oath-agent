@@ -556,7 +556,9 @@ impl WorkspaceService {
 
     /// What makes a path secret in `workspace`: its root's policy files' as
     /// `classifications` holds them, a view's root the root it was made
-    /// from, or the built-in list.
+    /// from, or the built-in list where the service is given none. Refused
+    /// where the root's policy files cannot be read, so no scan, plan or
+    /// publish reads the folder by less than they say.
     fn secrets_of(
         &self,
         workspace: &Workspace,
@@ -568,7 +570,16 @@ impl WorkspaceService {
         while let Some(parent) = root.parent_workspace_id {
             root = self.get(parent)?;
         }
-        Ok(classifications.classified(root.id).secrets().rules())
+        let classified =
+            classifications
+                .classified_or_why(root.id)
+                .map_err(|why| WorkspaceError::Refused {
+                    reason: format!(
+                        "what the folder's policy files make secret cannot be read, so the \
+                         folder is not read for undo or a publish until they can: {why}"
+                    ),
+                })?;
+        Ok(classified.secrets().rules())
     }
 
     /// The paths `changeset` names that its target's root takes for secret

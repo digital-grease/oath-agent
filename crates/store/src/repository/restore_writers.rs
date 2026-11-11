@@ -12,28 +12,33 @@
 //! `OTHER_SESSION`, a person's publish `PERSON_PUBLISH`, and the session's
 //! kernel is `PROCESS` only while an execution of it ran in the span.
 //!
-//! **When both could have**: a path this session's agent and another session
-//! could both have changed in the span is the session's (`FILE_TOOL`) only
-//! where a dispatch mark of this session's, in the span, names the path as a
-//! target with an `after` digest that is the entry the span left, **and** no
-//! dispatch mark of the other session's in the span names the path at all,
-//! whatever its digest; every other case is `OTHER_SESSION`, left unless the
-//! person names it. So a long-lived process of the session never makes a path
-//! another session patched its own.
+//! **When both could have**: a path this session's agent and another session could both have changed
+//! in the span is the session's (`FILE_TOOL`) only where a dispatch mark of this session's, in the
+//! span, names the path as a target with an `after` digest that is the entry the span left, **and** no
+//! dispatch mark of the other session's in the span names the path at all, whatever its digest; every
+//! other case is `OTHER_SESSION`, left unless the person names it. So a long-lived process of the
+//! session never makes a path another session patched its own.
 //!
 //! The order of the judgment, each first match winning: a restore's own
 //! write (`RESTORE`), a person's publish (`PERSON_PUBLISH`), another
 //! session under the rule above (`OTHER_SESSION`), the quarantine's mode
 //! (`HOST`), then the session's own: its patch (`FILE_TOOL`), its publish
 //! (`CHANGE_SET`) and its processes (`PROCESS`); `NONE` when nothing of the
-//! host could have. **Judgment**, each failing toward leaving a path as it
-//! is: a person's publish in the span wins over the session's own mark,
-//! since a mark written after it would otherwise put back, unnamed, the
-//! content the person published over; a session deleted in the span names
-//! every path, since its marks went with it; and another session's kernel,
-//! and a writable process of no session, are counted for their whole
-//! lives, as `writers_since` counts them, since only the session's own
-//! kernel is narrowed.
+//! host could have.
+//!
+//! **The session's patch alone**: a path is `FILE_TOOL` only where a dispatch mark of the session's
+//! patch in the span records leaving exactly the entry the span left, the mark naming the path as its
+//! target, or naming a file with no target, one with another hard link written in place, whose other
+//! name this may be. A mark naming the path with another `after`, a mark of no files, and a patch
+//! started and never marked are not enough: the span closes by a scan after the turn's end, so a
+//! person who saves a file the agent just patched does so inside the span, and their content is not
+//! the mark's. Such a path falls through to the session's publish, its processes, or `NONE`, and is
+//! left and listed unless named. **Judgment**, each failing toward leaving a path as it is: a person's
+//! publish in the span wins over the session's own mark, since a mark written after it would otherwise
+//! put back, unnamed, the content the person published over; a session deleted in the span names every
+//! path, since its marks went with it; and another session's kernel, and a writable process of no
+//! session, are counted for their whole lives, as `writers_since` counts them, since only the
+//! session's own kernel is narrowed.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -186,30 +191,42 @@ fn judge(
         None => Some(None),
         Some(entry) => crate::restore::state::held(entry).map(|digest| Some(digest.to_string())),
     };
-    let (mut own_wrote, mut own_exact, mut other_names) = (false, false, activity.deleted);
+    // `own_exact`: a mark of the session's names the path as its target
+    // with an `after` that is the entry the span left. `own_left`: that, or
+    // a mark's file with no target, a file with another hard link written
+    // in place, whose `after` is the entry left. Neither holds for a mark
+    // whose `after` is not what the span left, a person's edit after the
+    // agent's patch inside the span among them.
+    let (mut own_left, mut own_exact, mut other_names) = (false, false, activity.deleted);
     for patch in &activity.patches {
         let here = within(&patch.folder);
-        let may = match here {
-            Some(path) => {
-                patch_may_have_written(&patch.status, patch.marked, patch.mark.as_ref(), path)
-            }
-            // A write in place to a file with another hard link, its mark
-            // naming no target, may be this file wherever its other name
-            // is (`writers_since`'s rule).
-            None => patch
-                .mark
-                .as_ref()
-                .is_some_and(|mark| mark.files.iter().any(|file| file.target.is_none())),
-        };
         if !patch.own {
-            other_names |= may;
+            other_names |= match here {
+                Some(path) => {
+                    patch_may_have_written(&patch.status, patch.marked, patch.mark.as_ref(), path)
+                }
+                // A write in place to a file with another hard link, its
+                // mark naming no target, may be this file wherever its
+                // other name is (`writers_since`'s rule).
+                None => patch
+                    .mark
+                    .as_ref()
+                    .is_some_and(|mark| mark.files.iter().any(|file| file.target.is_none())),
+            };
             continue;
         }
-        own_wrote |= may;
-        if let (Some(path), Some(mark), Some(left)) = (here, patch.mark.as_ref(), left.as_ref()) {
-            own_exact |= mark.files.iter().any(|file| {
-                file.target.is_some() && file.may_have_written(path) && file.after == *left
-            });
+        let (Some(mark), Some(left)) = (patch.mark.as_ref(), left.as_ref()) else {
+            continue;
+        };
+        for file in mark.files.iter().filter(|file| file.after == *left) {
+            match (&file.target, here) {
+                (Some(_), Some(path)) if file.may_have_written(path) => {
+                    own_exact = true;
+                    own_left = true;
+                }
+                (None, _) => own_left = true,
+                (Some(_), _) => {}
+            }
         }
     }
     let covers = |folders: &BTreeSet<String>| reach.iter().any(|(id, _)| folders.contains(id));
@@ -238,7 +255,7 @@ fn judge(
     }) {
         return ChangeWriter::Host;
     }
-    if own_wrote {
+    if own_left {
         return ChangeWriter::FileTool;
     }
     if published(Publisher::Own) {

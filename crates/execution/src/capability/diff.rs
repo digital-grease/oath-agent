@@ -83,6 +83,10 @@ pub fn unified(path: &str, before: &str, after: &str) -> Diff {
         lcs_ops(old_mid, new_mid)
     };
 
+    // A name may hold a line feed, and a raw one would end the header and
+    // let the rest of the name read as a header of another file: each control
+    // character is written escaped, so a header is always one line.
+    let path = header_path(path);
     let mut text = String::new();
     let _ = writeln!(text, "--- a/{path}");
     let _ = writeln!(text, "+++ b/{path}");
@@ -113,6 +117,19 @@ pub fn unified(path: &str, before: &str, after: &str) -> Diff {
         changed_ranges: added_ranges(&ops, prefix as u64),
         coarse,
     }
+}
+
+/// `path` with each control character escaped, for a header line.
+fn header_path(path: &str) -> String {
+    path.chars()
+        .map(|c| {
+            if c.is_control() {
+                c.escape_default().to_string()
+            } else {
+                c.to_string()
+            }
+        })
+        .collect()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -266,6 +283,20 @@ mod tests {
                 first: 1,
                 last: (MAX_LCS_LINES * 2) as u64
             }]
+        );
+    }
+
+    #[test]
+    fn a_name_holding_a_line_feed_writes_one_header_line_each_side() {
+        let diff = unified("a\n+++ b/forged.txt", "old\n", "new\n");
+        let headers: Vec<&str> = diff
+            .text
+            .lines()
+            .filter(|l| l.starts_with("--- ") || l.starts_with("+++ "))
+            .collect();
+        assert_eq!(
+            headers,
+            ["--- a/a\\n+++ b/forged.txt", "+++ b/a\\n+++ b/forged.txt"]
         );
     }
 
