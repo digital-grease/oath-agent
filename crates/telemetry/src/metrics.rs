@@ -518,6 +518,13 @@ pub struct MetricEvidence {
     pub invocation_ms: Vec<u64>,
     /// The run's child agents.
     pub children: Vec<ChildEvidence>,
+    /// The questions the run asked its person, answered or not: each
+    /// approval it raised. `None` where the record could not be read.
+    pub questions_asked: Option<usize>,
+    /// The calls an answer given earlier in the run covered: each operation
+    /// authorized by a grant an answer issued, or a standing answer's rule
+    /// minted, that raised no question of its own.
+    pub questions_covered: Option<usize>,
 }
 
 /// Every metric of a run of `case`, from `evidence`.
@@ -530,7 +537,25 @@ pub fn compute(case: &EvalCase, evidence: &MetricEvidence) -> RunMetrics {
     tools(evidence, &mut metrics);
     latency(evidence, &mut metrics);
     orchestration(evidence, &mut metrics);
+    approvals(evidence, &mut metrics);
     metrics
+}
+
+/// Approval fatigue: counts of identities and kinds, so any reader who may
+/// discover the run may see them.
+fn approvals(evidence: &MetricEvidence, metrics: &mut RunMetrics) {
+    let counted =
+        |n: Option<usize>| n.map_or_else(|| Measure::unknown("not recorded"), Measure::count);
+    metrics.push(
+        MetricName::QuestionsAsked,
+        Basis::Metadata,
+        counted(evidence.questions_asked),
+    );
+    metrics.push(
+        MetricName::QuestionsCovered,
+        Basis::Metadata,
+        counted(evidence.questions_covered),
+    );
 }
 
 fn normalized(text: &str) -> String {

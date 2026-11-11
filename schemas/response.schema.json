@@ -460,6 +460,57 @@
       ]
     },
     {
+      "description": "See [`GrantListResult`].",
+      "type": "object",
+      "properties": {
+        "method": {
+          "type": "string",
+          "const": "grant.list"
+        },
+        "result": {
+          "$ref": "#/$defs/GrantListResult"
+        }
+      },
+      "required": [
+        "method",
+        "result"
+      ]
+    },
+    {
+      "description": "See [`PolicyRulesResult`].",
+      "type": "object",
+      "properties": {
+        "method": {
+          "type": "string",
+          "const": "policy.rules"
+        },
+        "result": {
+          "$ref": "#/$defs/PolicyRulesResult"
+        }
+      },
+      "required": [
+        "method",
+        "result"
+      ]
+    },
+    {
+      "description": "See [`PolicyRuleRevokeResult`].",
+      "type": "object",
+      "properties": {
+        "method": {
+          "type": "string",
+          "const": "policy.rule.revoke"
+        },
+        "result": {
+          "$ref": "#/$defs/PolicyRuleRevokeResult"
+        }
+      },
+      "required": [
+        "method",
+        "result"
+      ]
+    },
+    {
       "description": "See [`OperationResolveResult`].",
       "type": "object",
       "properties": {
@@ -1072,6 +1123,17 @@
             "string",
             "null"
           ]
+        },
+        "held": {
+          "description": "The hold its task is under, when a daemon at its start did not continue its\ninterrupted task by itself and nothing has moved it since: why, and how long\nits host was down. The listing, the snapshot's session and `oath status`\nshow it; a person's `session.resume` continues the task. Additive, and\nabsent for every session not held.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/HeldTask"
+            },
+            {
+              "type": "null"
+            }
+          ]
         }
       },
       "required": [
@@ -1142,6 +1204,70 @@
       "type": "string",
       "format": "date-time"
     },
+    "HeldTask": {
+      "description": "A task a daemon held for its person, as a client is shown it: what\n`task.continuation.held` said, nothing of the host.",
+      "type": "object",
+      "properties": {
+        "task_id": {
+          "description": "The task that waits.",
+          "$ref": "#/$defs/TaskId"
+        },
+        "turn_id": {
+          "description": "Its turn its host's stop or death interrupted.",
+          "$ref": "#/$defs/TurnId"
+        },
+        "reason": {
+          "description": "Why it was not continued.",
+          "$ref": "#/$defs/ContinuationHeldReason"
+        },
+        "down_seconds": {
+          "description": "From the host's last sign of life to the daemon's start, in seconds;\nabsent where none was recorded.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
+        "in_a_row": {
+          "description": "How many of its latest turns were interrupted in a row.",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "task_id",
+        "turn_id",
+        "reason",
+        "in_a_row"
+      ]
+    },
+    "TaskId": {
+      "description": "Opaque durable identifier of the form `task_<uuid>`.",
+      "type": "string",
+      "pattern": "^task_[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+    },
+    "TurnId": {
+      "description": "Opaque durable identifier of the form `turn_<uuid>`.",
+      "type": "string",
+      "pattern": "^turn_[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+    },
+    "ContinuationHeldReason": {
+      "description": "Why a task was not continued by itself, as the wire describes it. A\ndeliberate copy, for the reason given on [`SessionState`].",
+      "oneOf": [
+        {
+          "description": "Its host was down for an hour or more.",
+          "type": "string",
+          "const": "DOWN_TOO_LONG"
+        },
+        {
+          "description": "Its latest turns were interrupted three times in a row.",
+          "type": "string",
+          "const": "INTERRUPTED_REPEATEDLY"
+        }
+      ]
+    },
     "TaskSummary": {
       "description": "A task as a client sees it.",
       "type": "object",
@@ -1198,11 +1324,6 @@
         "status",
         "updated_at"
       ]
-    },
-    "TaskId": {
-      "description": "Opaque durable identifier of the form `task_<uuid>`.",
-      "type": "string",
-      "pattern": "^task_[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
     },
     "TaskState": {
       "description": "A task's lifecycle, as the wire describes it.\n\nA deliberate copy, for the reason given on [`SessionState`].",
@@ -1633,11 +1754,6 @@
           "const": "LOST"
         }
       ]
-    },
-    "TurnId": {
-      "description": "Opaque durable identifier of the form `turn_<uuid>`.",
-      "type": "string",
-      "pattern": "^turn_[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
     },
     "UsageSummary": {
       "description": "Token and cost totals for a session.\n\nA figure that nobody reported is absent rather than zero, because a session\nwhose cost is unknown is not a session that cost nothing.",
@@ -5043,6 +5159,376 @@
           ]
         }
       }
+    },
+    "GrantListResult": {
+      "description": "Result of [`Method::GrantList`]: the person's live grants, oldest first.\nA grant is live while it is `ACTIVE`, unexpired, and every grant it\nderives from is too.",
+      "type": "object",
+      "properties": {
+        "grants": {
+          "description": "The grants, at most [`LISTED_AUTHORITY`].",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/GrantSummary"
+          }
+        },
+        "left_out": {
+          "description": "How many more there were, left out: the newest past the bound, and\nany this build cannot describe.",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "grants"
+      ]
+    },
+    "GrantSummary": {
+      "description": "One live grant as `grant.list` lists it.",
+      "type": "object",
+      "properties": {
+        "grant_id": {
+          "description": "The grant, which `grant.revoke` names.",
+          "$ref": "#/$defs/GrantId"
+        },
+        "capability": {
+          "description": "What it authorizes, in its textual form.",
+          "type": "string"
+        },
+        "resource": {
+          "description": "What it applies to, described.",
+          "type": "string"
+        },
+        "lasts": {
+          "description": "How long it lasts.",
+          "$ref": "#/$defs/GrantLasts"
+        },
+        "session_id": {
+          "description": "The session its holder works in, when it serves one.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SessionId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "origin": {
+          "description": "Where it came from: an answer, a file, the default set, a rule\nbuilt into the host, another of the person's acts, or a grant it was\ndelegated from.",
+          "$ref": "#/$defs/AuthorityOrigin"
+        },
+        "rule_id": {
+          "description": "The rule it was minted under, when one minted it: a file's, a\nstanding answer's or the host's own.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/PolicyRuleId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "created_at": {
+          "description": "When it was issued.",
+          "$ref": "#/$defs/Timestamp"
+        },
+        "expires_at": {
+          "description": "When it expires, for a lease.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Timestamp"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "grant_id",
+        "capability",
+        "resource",
+        "lasts",
+        "origin",
+        "created_at"
+      ]
+    },
+    "GrantLasts": {
+      "description": "How long a grant lasts, as the wire describes it: grant lifetimes, converted\nmember for member.",
+      "oneOf": [
+        {
+          "description": "One use.",
+          "type": "string",
+          "const": "ONE_USE"
+        },
+        {
+          "description": "One operation.",
+          "type": "string",
+          "const": "OPERATION"
+        },
+        {
+          "description": "One turn.",
+          "type": "string",
+          "const": "TURN"
+        },
+        {
+          "description": "Until its task ends.",
+          "type": "string",
+          "const": "TASK"
+        },
+        {
+          "description": "Until its session ends.",
+          "type": "string",
+          "const": "SESSION"
+        },
+        {
+          "description": "Until it expires.",
+          "type": "string",
+          "const": "TIME_LEASE"
+        },
+        {
+          "description": "Minted on use under a standing rule, for as long as the rule allows.",
+          "type": "string",
+          "const": "PERSISTENT_POLICY_DERIVED"
+        }
+      ]
+    },
+    "AuthorityOrigin": {
+      "description": "Where a standing rule or a grant came from, as a person is told it. A wire\nvocabulary of the protocol's own: the domain records each origin in its own\nfield (a rule's `approved_by` or `provenance`, a grant's issuer), which the\nhost reads into one of these.",
+      "oneOf": [
+        {
+          "description": "A person's answer to an approval: the approval, the session it was\nasked in and when it was answered, where the host still holds them.",
+          "type": "object",
+          "properties": {
+            "approval_id": {
+              "description": "The approval answered.",
+              "$ref": "#/$defs/ApprovalRequestId"
+            },
+            "answer": {
+              "description": "The answer given, where the host still holds it.",
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/ApprovalAnswer"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "session_id": {
+              "description": "The session it was asked in.",
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/SessionId"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "answered_at": {
+              "description": "When it was answered.",
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/Timestamp"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "kind": {
+              "type": "string",
+              "const": "ANSWER"
+            }
+          },
+          "required": [
+            "kind",
+            "approval_id"
+          ]
+        },
+        {
+          "description": "A policy file, by its path. A rule from a file is withdrawn by\nediting the file.",
+          "type": "object",
+          "properties": {
+            "path": {
+              "description": "The file the rule was read from.",
+              "type": "string"
+            },
+            "kind": {
+              "type": "string",
+              "const": "FILE"
+            }
+          },
+          "required": [
+            "kind",
+            "path"
+          ]
+        },
+        {
+          "description": "The host's configuration: `grants.default` in `config.toml`, a\ncommand's `--allow`, or the built-in tool set when neither says.",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "DEFAULT_SET"
+            }
+          },
+          "required": [
+            "kind"
+          ]
+        },
+        {
+          "description": "A rule built into the host.",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "BUILT_IN"
+            }
+          },
+          "required": [
+            "kind"
+          ]
+        },
+        {
+          "description": "Another act of the person's, an extension's enabling among them,\nundone by undoing that act.",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "HOST"
+            }
+          },
+          "required": [
+            "kind"
+          ]
+        },
+        {
+          "description": "Delegated from another grant, a parent's to its child.",
+          "type": "object",
+          "properties": {
+            "parent_grant_id": {
+              "description": "The grant it was derived from.",
+              "$ref": "#/$defs/GrantId"
+            },
+            "kind": {
+              "type": "string",
+              "const": "DELEGATED"
+            }
+          },
+          "required": [
+            "kind",
+            "parent_grant_id"
+          ]
+        }
+      ]
+    },
+    "PolicyRulesResult": {
+      "description": "Result of [`Method::PolicyRules`]: the rules that speak for the person,\noldest first. Their own standing answers, the system's and their own\npolicy files' rules, and the project files' rules of the folders their\nsessions work in; never another principal's.",
+      "type": "object",
+      "properties": {
+        "rules": {
+          "description": "The rules, at most [`LISTED_AUTHORITY`].",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/StandingRuleSummary"
+          }
+        },
+        "left_out": {
+          "description": "How many more there were, left out past the bound.",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "rules"
+      ]
+    },
+    "StandingRuleSummary": {
+      "description": "One of a person's standing rules as `policy.rules` lists it: what it speaks\nabout and applies to, what it says and with whose authority, where it came\nfrom, and whether it is withdrawn.",
+      "type": "object",
+      "properties": {
+        "rule_id": {
+          "description": "The rule, which `policy.rule.revoke` names.",
+          "$ref": "#/$defs/PolicyRuleId"
+        },
+        "subject": {
+          "description": "The capability it speaks about, in its textual form, or the policy\nsetting a setting's rule names.",
+          "type": "string"
+        },
+        "resource": {
+          "description": "What it applies to, described: `anything` for a rule over every\nresource, and for a setting's rule, which applies to none.",
+          "type": "string"
+        },
+        "effect": {
+          "description": "What it says.",
+          "$ref": "#/$defs/RuleEffect"
+        },
+        "source": {
+          "description": "Whose authority it speaks with: its layer.",
+          "$ref": "#/$defs/PolicySource"
+        },
+        "trusted": {
+          "description": "Whether its origin was trusted. An untrusted rule only denies.",
+          "type": "boolean"
+        },
+        "origin": {
+          "description": "Where it came from.",
+          "$ref": "#/$defs/AuthorityOrigin"
+        },
+        "created_at": {
+          "description": "When it was recorded.",
+          "$ref": "#/$defs/Timestamp"
+        },
+        "withdrawn_at": {
+          "description": "When it was withdrawn; absent while it is in force. A withdrawn rule\nis never evaluated, and is listed only when asked for.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Timestamp"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "rule_id",
+        "subject",
+        "resource",
+        "effect",
+        "source",
+        "trusted",
+        "origin",
+        "created_at"
+      ]
+    },
+    "PolicyRuleRevokeResult": {
+      "description": "Result of [`Method::PolicyRuleRevoke`].",
+      "type": "object",
+      "properties": {
+        "rule_id": {
+          "description": "The rule withdrawn.",
+          "$ref": "#/$defs/PolicyRuleId"
+        },
+        "withdrawn_at": {
+          "description": "When.",
+          "$ref": "#/$defs/Timestamp"
+        },
+        "grants_revoked": {
+          "description": "The grants minted under it on use, revoked with it, so no listing\nshows authority the rule no longer stands behind.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/GrantId"
+          }
+        }
+      },
+      "required": [
+        "rule_id",
+        "withdrawn_at"
+      ]
     },
     "OperationResolveResult": {
       "description": "Result of [`Method::OperationResolve`].",

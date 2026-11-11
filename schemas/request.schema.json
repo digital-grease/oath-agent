@@ -480,6 +480,57 @@
       ]
     },
     {
+      "description": "See [`GrantListParams`].",
+      "type": "object",
+      "properties": {
+        "method": {
+          "type": "string",
+          "const": "grant.list"
+        },
+        "params": {
+          "$ref": "#/$defs/GrantListParams"
+        }
+      },
+      "required": [
+        "method",
+        "params"
+      ]
+    },
+    {
+      "description": "See [`PolicyRulesParams`].",
+      "type": "object",
+      "properties": {
+        "method": {
+          "type": "string",
+          "const": "policy.rules"
+        },
+        "params": {
+          "$ref": "#/$defs/PolicyRulesParams"
+        }
+      },
+      "required": [
+        "method",
+        "params"
+      ]
+    },
+    {
+      "description": "See [`PolicyRuleRevokeParams`].",
+      "type": "object",
+      "properties": {
+        "method": {
+          "type": "string",
+          "const": "policy.rule.revoke"
+        },
+        "params": {
+          "$ref": "#/$defs/PolicyRuleRevokeParams"
+        }
+      },
+      "required": [
+        "method",
+        "params"
+      ]
+    },
+    {
       "description": "See [`OperationResolveParams`].",
       "type": "object",
       "properties": {
@@ -1791,6 +1842,58 @@
       "description": "Opaque durable identifier of the form `grant_<uuid>`.",
       "type": "string",
       "pattern": "^grant_[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+    },
+    "GrantListParams": {
+      "description": "Parameters for [`Method::GrantList`]. Whose grants is the connection's\nidentified principal, never a field.",
+      "type": "object",
+      "properties": {
+        "session_id": {
+          "description": "Only the grants serving this session. Absent: every live grant held\nwith the person's authority.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SessionId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      }
+    },
+    "PolicyRulesParams": {
+      "description": "Parameters for [`Method::PolicyRules`]. Whose rules is the connection's\nidentified principal, never a field.",
+      "type": "object",
+      "properties": {
+        "all": {
+          "description": "Withdrawn rules as well. Absent or false: only those in force.",
+          "type": "boolean"
+        }
+      }
+    },
+    "PolicyRuleRevokeParams": {
+      "description": "Parameters for [`Method::PolicyRuleRevoke`]. Who withdraws is the\nconnection's identified principal, and only a standing rule their own answer\nmade: a rule from a file is withdrawn by editing the file.",
+      "type": "object",
+      "properties": {
+        "rule_id": {
+          "description": "Which rule.",
+          "$ref": "#/$defs/PolicyRuleId"
+        },
+        "reason": {
+          "description": "Why, for the audit record. Absent: the host records that its person\nwithdrew it.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "rule_id"
+      ]
+    },
+    "PolicyRuleId": {
+      "description": "Opaque durable identifier of the form `policy_<uuid>`.",
+      "type": "string",
+      "pattern": "^policy_[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
     },
     "OperationResolveParams": {
       "description": "Parameters for [`Method::OperationResolve`].\n\nWho settles is the connection's identified principal, and only an operation\nof a session of theirs.",

@@ -4891,6 +4891,17 @@ impl Lab {
         failpoint: Option<&str>,
         extra: &[&str],
     ) -> (Daemon, PathBuf) {
+        self.daemon_with_env(turns, failpoint, extra, &[])
+    }
+
+    /// As [`Lab::daemon_with`], with `environment` set for the daemon.
+    fn daemon_with_env(
+        &self,
+        turns: &[Value],
+        failpoint: Option<&str>,
+        extra: &[&str],
+        environment: &[(&str, &str)],
+    ) -> (Daemon, PathBuf) {
         let process = self.processes.get();
         self.processes.set(process + 1);
         let script = self.script(turns);
@@ -4911,7 +4922,8 @@ impl Lab {
             .arg(self.repo())
             .arg("--model-script")
             .arg(script)
-            .args(extra);
+            .args(extra)
+            .envs(environment.iter().copied());
         if let Some(failpoint) = failpoint {
             command.env("OATH_FAILPOINT", failpoint);
         }
@@ -5121,9 +5133,411 @@ fn a_task_interrupted_three_times_in_a_row_is_not_continued_by_itself() {
             .iter()
             .all(|turn| lab.outcome(turn.id) == LoopOutcome::Interrupted)
     );
+    // And it is told why, which it was not before.
+    let holds = lab.holds();
+    assert_eq!(holds.len(), 1, "{holds:?}");
+    assert_eq!(
+        holds[0].reason,
+        oath_core::session::ContinuationHeldReason::InterruptedRepeatedly
+    );
+    assert_eq!(holds[0].in_a_row, 3);
     // A person's resume still continues it.
     let resumed = lab.resume(session, &[answer("a person asked me to go on")]);
     assert!(resumed.contains("a person asked me to go on"), "{resumed}");
+}
+
+// ── A stale task waits ─────────────────────────
+//
+// Each process of these rows keeps time by the system's clock moved by
+// `OATH_TEST_CLOCK_OFFSET` seconds (`oath_runtime::host_clock`), so a daemon
+// can start as if the host before it died half an hour or two hours ago.
+
+/// The variable that moves a host's clock in a fault-injection build.
+const CLOCK_OFFSET: &str = "OATH_TEST_CLOCK_OFFSET";
+
+impl Lab {
+    /// Run `oath` as the next process with its clock `seconds` ahead.
+    fn oath_later(&self, seconds: u64, arguments: &[&str]) -> Output {
+        let _starting = (!ALONE.get()).then(|| {
+            HOSTS_STARTING
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+        });
+        self.command(arguments, None)
+            .env(CLOCK_OFFSET, seconds.to_string())
+            .output()
+            .expect("run oath")
+    }
+
+    /// Start a daemon as the next process with its clock `seconds` ahead,
+    /// and wait until it serves.
+    fn daemon_later(&self, seconds: u64, turns: &[Value]) -> Daemon {
+        let offset = seconds.to_string();
+        self.daemon_with_env(turns, None, &[], &[(CLOCK_OFFSET, &offset)])
+            .0
+    }
+
+    /// Every `task.continuation.held` the ledger records.
+    fn holds(&self) -> Vec<oath_core::event::TaskContinuationHeld> {
+        self.events()
+            .into_iter()
+            .filter_map(|event| match event.payload {
+                DomainEvent::TaskContinuationHeld(held) => Some(held),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The last sign of life `turn`'s interruption recorded.
+    fn last_alive(&self, turn: TurnId) -> Option<oath_core::time::Timestamp> {
+        self.events().iter().find_map(|event| match &event.payload {
+            DomainEvent::TurnCompleted(done) if done.turn_id == turn => done
+                .ending
+                .as_ref()
+                .and_then(|ending| ending.host_last_alive_at),
+            _ => None,
+        })
+    }
+}
+
+/// Wait until a turn of `session` other than `interrupted` completes.
+fn continued_after(lab: &Lab, session: SessionId, interrupted: TurnId) {
+    until("the daemon continues the task", || {
+        lab.turns(session)
+            .iter()
+            .any(|turn| turn.id != interrupted && turn.status == TurnStatus::Completed)
+    });
+}
+
+// A host killed while a turn runs, and a daemon started 30 minutes later by its
+// clock, continues the task by itself: down under an hour, measured from the
+// dead host's last sign of life, which the interruption recorded; nothing is
+// held.
+#[test]
+fn a_host_killed_mid_turn_is_continued_by_a_daemon_started_half_an_hour_later() {
+    let lab = Lab::new();
+    let session = lab.session();
+    lab.prompt(
+        session,
+        &[touch_sent(), answer("done")],
+        Some("turn.operation_started"),
+    );
+    let interrupted = first_turn(&lab, session).id;
+    let _daemon = lab.daemon_later(30 * 60, &[answer("continued after the stop")]);
+    continued_after(&lab, session, interrupted);
+    assert_eq!(lab.outcome(interrupted), LoopOutcome::Interrupted);
+    assert!(lab.last_alive(interrupted).is_some(), "its time was kept");
+    assert!(lab.holds().is_empty());
+}
+
+// A host killed while a turn runs, and a daemon started two hours later by its
+// clock, holds the task `DOWN_TOO_LONG`, recorded once however many daemons
+// start; `oath status` and the session's listing say why; `oath session resume`
+// continues it.
+#[test]
+fn a_host_killed_mid_turn_is_held_by_a_daemon_started_two_hours_later_until_resumed() {
+    let lab = Lab::new();
+    let session = lab.session();
+    lab.prompt(
+        session,
+        &[touch_sent(), answer("done")],
+        Some("turn.operation_started"),
+    );
+    let interrupted = first_turn(&lab, session).id;
+    let short = oath_core::ids::short_form(&session).to_string();
+    let says_why = format!("held      {short} waits for you: the host was down 2 h");
+    {
+        let _daemon = lab.daemon_later(2 * 60 * 60, &[answer("should not be asked")]);
+        until("the daemon holds the task", || !lab.holds().is_empty());
+        // `oath daemon status` and `oath status` beside it list the task
+        // held, and why.
+        let daemon_status = lab.succeed(&["daemon", "status"]);
+        assert!(daemon_status.contains(&says_why), "{daemon_status}");
+        let status = lab.succeed(&["status"]);
+        assert!(status.contains("daemon    running"), "{status}");
+        assert!(status.contains(&says_why), "{status}");
+    }
+    let holds = lab.holds();
+    assert_eq!(holds.len(), 1, "{holds:?}");
+    assert_eq!(
+        holds[0].reason,
+        oath_core::session::ContinuationHeldReason::DownTooLong
+    );
+    assert_eq!(holds[0].turn_id, interrupted);
+    let down = holds[0].down_seconds.expect("its time down was measured");
+    assert!((7200..7500).contains(&down), "{down}");
+    assert_eq!(lab.turns(session).len(), 1, "nothing continued it");
+
+    // Held once: a later daemon, later still, records nothing more.
+    {
+        let _daemon = lab.daemon_later(3 * 60 * 60, &[answer("should not be asked")]);
+    }
+    assert_eq!(lab.holds().len(), 1);
+    assert_eq!(lab.turns(session).len(), 1);
+
+    let status = lab.succeed(&["status"]);
+    assert!(status.contains(&says_why), "{status}");
+    let listed = lab.succeed(&["session", "list", "--all"]);
+    assert!(listed.contains("[held: the host was down 2 h"), "{listed}");
+
+    let resumed = lab.resume(session, &[answer("a person asked me to go on")]);
+    assert!(resumed.contains("a person asked me to go on"), "{resumed}");
+    assert!(!lab.succeed(&["status"]).contains(&short), "held no longer");
+}
+
+// A daemon stopped by `oath daemon stop` while a turn runs records the stop's
+// time on the turn it interrupts, and a daemon started within the hour by its
+// clock continues the task.
+#[test]
+fn a_daemon_stopped_and_started_within_the_hour_continues_the_task() {
+    const MARKER: &str = "27.1828";
+    let marked = || {
+        std::fs::read_dir("/proc").unwrap().flatten().any(|entry| {
+            std::fs::read(entry.path().join("cmdline"))
+                .is_ok_and(|line| line == format!("sleep\0{MARKER}\0").into_bytes())
+        })
+    };
+    let lab = Lab::new();
+    let session = lab.session();
+    let sleep = call(
+        "exec",
+        json!({ "argv": ["sleep", MARKER], "timeout_ms": 120_000 }),
+    );
+    let mut stopped = lab.daemon(&[sleep, answer("slept")]);
+    let _prompting = Started::new(
+        lab.command(
+            &[
+                "--daemon",
+                "session",
+                "prompt",
+                &session.to_string(),
+                "go on",
+            ],
+            None,
+        )
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap(),
+    );
+    until("the turn's command runs", marked);
+    let stop = lab.oath(&["daemon", "stop"], None);
+    assert!(
+        stop.status.success(),
+        "{}",
+        String::from_utf8_lossy(&stop.stderr)
+    );
+    let _ = stopped.0.wait();
+    let interrupted = first_turn(&lab, session).id;
+    assert_eq!(lab.outcome(interrupted), LoopOutcome::Interrupted);
+    assert!(lab.last_alive(interrupted).is_some(), "the stop's own time");
+    let _next = lab.daemon_later(50 * 60, &[answer("continued after the stop")]);
+    continued_after(&lab, session, interrupted);
+    assert!(lab.holds().is_empty());
+}
+
+// 's test: a daemon killed while a turn runs; an in-process command run an hour
+// later by its clock, which takes the host lock, overwrites its record and
+// recovers the turn; and a daemon started a minute after that holds the task
+// `DOWN_TOO_LONG`, measured from the dead daemon's last sign of life, which the
+// recovery kept, and not from the in-process recovery a minute before.
+#[test]
+fn a_daemon_after_an_in_process_recovery_measures_from_the_dead_hosts_last_sign_of_life() {
+    const MARKER: &str = "26.5358";
+    let marked = || {
+        std::fs::read_dir("/proc").unwrap().flatten().any(|entry| {
+            std::fs::read(entry.path().join("cmdline"))
+                .is_ok_and(|line| line == format!("sleep\0{MARKER}\0").into_bytes())
+        })
+    };
+    let lab = Lab::new();
+    let session = lab.session();
+    let sleep = call(
+        "exec",
+        json!({ "argv": ["sleep", MARKER], "timeout_ms": 120_000 }),
+    );
+    {
+        let _killed = lab.daemon(&[sleep, answer("slept")]);
+        let _prompting = Started::new(
+            lab.command(
+                &[
+                    "--daemon",
+                    "session",
+                    "prompt",
+                    &session.to_string(),
+                    "go on",
+                ],
+                None,
+            )
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap(),
+        );
+        until("the turn's command runs", marked);
+    }
+    let dead = oath_daemon_record(&lab);
+    assert_eq!(dead["role"], "DAEMON");
+
+    let repo = lab.repo().display().to_string();
+    let output = lab.oath_later(
+        60 * 60,
+        &[
+            "session",
+            "new",
+            "--objective",
+            "another",
+            "--workspace",
+            &repo,
+        ],
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let command = oath_daemon_record(&lab);
+    assert_eq!(
+        command["role"], "COMMAND",
+        "the lock's record was overwritten"
+    );
+    let interrupted = first_turn(&lab, session).id;
+    assert_eq!(lab.outcome(interrupted), LoopOutcome::Interrupted);
+    let alive = lab.last_alive(interrupted).expect("the recovery kept it");
+    assert!(
+        alive
+            < serde_json::from_value::<oath_core::time::Timestamp>(command["started_at"].clone())
+                .unwrap(),
+        "the dead daemon's time, not the command's"
+    );
+
+    {
+        let _daemon = lab.daemon_later(61 * 60, &[answer("should not be asked")]);
+        until("the daemon holds the task", || !lab.holds().is_empty());
+    }
+    let holds = lab.holds();
+    assert_eq!(
+        holds[0].reason,
+        oath_core::session::ContinuationHeldReason::DownTooLong
+    );
+    assert!(
+        holds[0].down_seconds.is_some_and(|down| down >= 60 * 60),
+        "{holds:?}"
+    );
+    until("the dead host's command is ended", || !marked());
+}
+
+// A host killed while its root answered a child's question leaves the child
+// waiting on a turn recovery then interrupts; a daemon started two hours later
+// by its clock moves neither, holds the task `DOWN_TOO_LONG` and records it, as
+// it holds a root's own interruption.
+#[test]
+fn a_task_whose_child_waited_on_its_interrupted_root_is_held_after_two_hours() {
+    let probe = Lab::new();
+    let root = root_of(&probe, probe.session()).to_string();
+    let ask = call(
+        "agents.message",
+        json!({ "to": root, "type": "QUESTION", "body": "which file should I read?",
+                "await_answer": true }),
+    );
+    let scenario = |lab: &Lab, _: &Names| {
+        let session = lab.session();
+        lab.prompt(
+            session,
+            &[explore(), join(), ask.clone()],
+            Some("inference.calling#4"),
+        );
+    };
+    let learn = |lab: &Lab, names: &Names| {
+        let mut learned = names.clone();
+        if let Some((child, _)) = children(lab, the_session(lab)).first() {
+            learned.insert("child task", child.task_id.to_string());
+        }
+        learned
+    };
+    let (lab, names) = settle(
+        Names::from([("child task", placeholder("task", 1))]),
+        scenario,
+        learn,
+    );
+    let session = the_session(&lab);
+    let (child, _) = children(&lab, session).remove(0);
+    let before = lab.turns(session);
+    let root_turn = before
+        .iter()
+        .rfind(|turn| turn.agent_id != Some(child.id))
+        .unwrap()
+        .id;
+    {
+        let _daemon = lab.daemon_later(
+            2 * 60 * 60,
+            &[
+                complete(&names["child task"], 2, found_add()),
+                answer("found it"),
+                answer("should not be asked"),
+            ],
+        );
+        until("the daemon holds the task", || !lab.holds().is_empty());
+    }
+    let holds = lab.holds();
+    assert_eq!(holds.len(), 1, "{holds:?}");
+    assert_eq!(
+        holds[0].reason,
+        oath_core::session::ContinuationHeldReason::DownTooLong
+    );
+    assert_eq!(holds[0].turn_id, root_turn);
+    let after = lab.turns(session);
+    assert_eq!(after.len(), before.len(), "nothing moved: {after:?}");
+    assert!(
+        after
+            .iter()
+            .any(|turn| turn.agent_id == Some(child.id) && turn.status == TurnStatus::Waiting),
+        "the child still waits: {after:?}"
+    );
+}
+
+// An in-process command takes the host lock as a daemon does, reading the
+// record it holds before writing its own, and its recovery keeps that record's
+// heartbeat as the dead host's last sign of life where it is later than the
+// host's latest event.
+#[test]
+fn an_in_process_recovery_keeps_the_heartbeat_its_lock_held() {
+    let lab = Lab::new();
+    let session = lab.session();
+    lab.prompt(
+        session,
+        &[touch_sent(), answer("done")],
+        Some("turn.operation_started"),
+    );
+    let interrupted = first_turn(&lab, session).id;
+    let mut record = oath_daemon_record(&lab);
+    let beat: oath_core::time::Timestamp =
+        serde_json::from_value(record["heartbeat_at"].clone()).unwrap();
+    let later =
+        oath_core::time::Timestamp::from_unix_nanos(beat.unix_nanos() + 600_000_000_000).unwrap();
+    record["heartbeat_at"] = serde_json::to_value(later).unwrap();
+    std::fs::write(lab.data().join("host.lock"), record.to_string()).unwrap();
+    let repo = lab.repo().display().to_string();
+    lab.succeed(&[
+        "session",
+        "new",
+        "--objective",
+        "another",
+        "--workspace",
+        &repo,
+    ]);
+    assert_eq!(lab.outcome(interrupted), LoopOutcome::Interrupted);
+    assert_eq!(lab.last_alive(interrupted), Some(later));
+}
+
+/// The record `lab`'s host lock holds, as JSON.
+fn oath_daemon_record(lab: &Lab) -> Value {
+    let text = std::fs::read_to_string(lab.data().join("host.lock")).unwrap();
+    serde_json::Deserializer::from_str(&text)
+        .into_iter::<Value>()
+        .next()
+        .unwrap()
+        .unwrap()
 }
 
 // A daemon killed after its `daemon.stop` was answered, before its wind-down
@@ -7331,6 +7745,106 @@ fn a_kernel_restart_killed_between_its_interrupt_and_the_kernels_end_is_settled_
         "ran\n",
         "its effect, once"
     );
+}
+
+// A daemon killed after an idle kernel's save and before its end. The save
+// stands, the daemon's own beside the execution's; the next start records the
+// kernel lost with its host, never `IDLE`; and the session's next execution
+// restores the idle save. The daemon's minute is five seconds
+// (`OATH_TEST_KERNEL_MINUTE_MS`, a build with fault injection alone), so the
+// bound of one minute `[python]` sets is five seconds, and the default thirty
+// would outlast the row.
+#[test]
+fn a_daemon_killed_between_an_idle_kernels_save_and_its_end_leaves_the_save_to_restore() {
+    let lab = Lab::new();
+    with_python(&lab);
+    let config = lab.dir.path().join("config/oath/config.toml");
+    std::fs::create_dir_all(config.parent().unwrap()).unwrap();
+    std::fs::write(&config, "schema_version = 1\n[python]\nidle_minutes = 1\n").unwrap();
+    let session = lab.session();
+    let (mut daemon, said) = lab.daemon_with_env(
+        &[python("kept = 7"), answer("set")],
+        Some("kernel.idle_saved"),
+        &[],
+        &[(
+            oath_runtime::kernels::KERNEL_MINUTE_FOR_TESTS_VARIABLE,
+            "5000",
+        )],
+    );
+    lab.succeed(&[
+        "--daemon",
+        "session",
+        "prompt",
+        &session.to_string(),
+        "set it",
+    ]);
+    daemon.ended_at("kernel.idle_saved", &said);
+    drop(daemon);
+    let saves = |lab: &Lab| -> Vec<oath_core::ids::KernelSnapshotId> {
+        lab.events()
+            .iter()
+            .filter_map(|e| match &e.payload {
+                DomainEvent::KernelSnapshotCreated(created) => Some(created.snapshot_id),
+                _ => None,
+            })
+            .collect()
+    };
+    let ends = |lab: &Lab| -> Vec<oath_core::kernel::KernelEndReason> {
+        lab.events()
+            .iter()
+            .filter_map(|e| match &e.payload {
+                DomainEvent::KernelEnded(ended) => Some(ended.reason),
+                _ => None,
+            })
+            .collect()
+    };
+    let saved = saves(&lab);
+    assert_eq!(saved.len(), 2, "the execution's save, and the idle one");
+    assert!(ends(&lab).is_empty(), "the kernel never ended");
+    assert_eq!(
+        lab.outcome(first_turn(&lab, session).id),
+        LoopOutcome::TurnComplete
+    );
+
+    lab.start_a_host();
+    assert_eq!(
+        ends(&lab),
+        vec![oath_core::kernel::KernelEndReason::HostLost],
+        "lost with its host, never idle"
+    );
+    let output = lab.prompt(session, &[python("kept * 6"), answer("used")], None);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let restored: Vec<_> = lab
+        .events()
+        .iter()
+        .filter_map(|e| match &e.payload {
+            DomainEvent::KernelRestored(restored) => Some(restored.snapshot_id),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(restored, [saved[1]], "from the idle save");
+    let executions = lab.operations("python.execute");
+    let observed = lab
+        .events()
+        .iter()
+        .find_map(|e| match &e.payload {
+            DomainEvent::OperationCompleted(completed)
+                if completed.operation_id == executions[1].id =>
+            {
+                Some(format!("{:?}", completed.observation))
+            }
+            _ => None,
+        })
+        .unwrap();
+    assert!(
+        observed.contains("result: 42") && observed.contains("restored from the last save"),
+        "{observed}"
+    );
+    assert!(!observed.contains("minutes idle"), "{observed}");
 }
 
 // ("Clean"), ("The discard is recorded before the kernel ends"): a person's

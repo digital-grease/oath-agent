@@ -115,18 +115,20 @@
 //! and [`doctor`] reports what a start would collect.
 //!
 //! What a person does about authority is [`host_commands`]: an approval's
-//! answer, why policy decided, a workspace's trust and a grant's revocation;
-//! [`policy_files`] reads the policy files a person and a project write,
-//! a project's through the no-follow directory handles its instruction files are read with, as [`recovery`] reads a
-//! patch's files through the file tools' resolver each file's `secret_paths`, from every layer, and a system's or the
-//! person's `secret_paths_exempt`, a project's refused, which [`roots`] hands every launcher, walker and file tool
-//! over the root. A refusal of a policy file shortens a long path from its middle, its file's name whole, and reveals
-//! what no person can; an instruction file's acceptance and [`instructions::invisible_in_held`] name the characters
-//! of the set a file holds, and an extension's listing those of its file ([`extensions`]), for a person reviewing it;
-//! and a question's reason shows a path's hidden characters as their escapes. An instruction file's content is kept
-//! as an artifact whenever a read finds it changed, as read and, once accepted, as accepted; [`instructions::show`]
-//! prints what was read, its hidden characters named and its difference from the version last accepted, and
-//! [`instructions::accept`] takes one file at the digest of what was shown, refused when it changed since.
+//! answer, why policy decided, a workspace's trust and a grant's revocation,
+//! their standing rules and live grants listed with where each came from and a standing answer withdrawn, through
+//! [`standing`], the evaluation lab's scripted person answering through the same act; [`policy_files`] reads the
+//! policy files a person and a project write, a project's through the no-follow directory handles its instruction
+//! files are read with, as [`recovery`] reads a patch's files through the file tools' resolver each file's
+//! `secret_paths`, from every layer, and a system's or the person's `secret_paths_exempt`, a project's refused, which
+//! [`roots`] hands every launcher, walker and file tool over the root. A refusal of a policy file shortens a long
+//! path from its middle, its file's name whole, and reveals what no person can; an instruction file's acceptance and
+//! [`instructions::invisible_in_held`] name the characters of the set a file holds, and an extension's listing those
+//! of its file ([`extensions`]), for a person reviewing it; and a question's reason shows a path's hidden characters
+//! as their escapes. An instruction file's content is kept as an artifact whenever a read finds it changed, as read
+//! and, once accepted, as accepted; [`instructions::show`] prints what was read, its hidden characters named and its
+//! difference from the version last accepted, and [`instructions::accept`] takes one file at the digest of what was
+//! shown, refused when it changed since.
 //!
 //! A process holds grants and secret references of its own, which `exec` and `process.start` ask for it alone
 //! ([`tools`]); among them a secret path's read, which its sandbox then leaves unmasked, and `inspect.file` asks a
@@ -360,6 +362,29 @@
 //! sandbox that runs a command or a kernel, through its supervisor; the build cache is among the directories no
 //! session works in ([`roots::reserved_for`]).
 //!
+//! # Idle kernels and the bound
+//!
+//! `[python]` is read beside the daily settings, from the system's and the person's `config.toml` alone
+//! ([`settings::parse_python`], [`settings::PythonSettings`]), and a host is told it ([`kernels::KernelBounds`],
+//! [`RuntimeConfig::with_kernel_bounds`]). A kernel holds one of the host's places from before its start is recorded
+//! until after its end is; an execution that needs one and finds none free ends the least recently used kernel no
+//! execution runs in, saved, `EVICTED`, or waits for one up to its own timeout. A serving host asks
+//! [`session::SessionRuntime::end_idle_kernels`] each [`session::SessionRuntime::idle_kernel_look`], and each kernel
+//! no execution has used for the idle bound is saved and ended `IDLE`, the point `kernel.idle_saved` between the two.
+//! The next execution's result says why the kernel that saved its namespace ended.
+//!
+//! # A stale task waits
+//!
+//! A host's recovery begins after the host before it ([`recovery::HostRecovery::begin_after`]), whose `host.lock`
+//! heartbeat the host read before writing its own record; where it finds a turn that host left running, it keeps that
+//! host's last sign of life, the later of the heartbeat and the latest event, on `recovery.started` and on each turn
+//! it interrupts. A daemon continues an interrupted task by itself only below three in a row and with its host down
+//! for under [`interruption::CONTINUE_WITHIN`], measured from that time to its session runtime's building
+//! ([`interruption::Interruption::continuation`]); each task it does not continue it records once,
+//! `task.continuation.held`, which [`interruption::held_now`] reads back for the listing, the snapshot and `oath
+//! status` while nothing has moved the task. [`host_clock`] is the clock a host binary keeps time by, which only a
+//! fault-injection build moves.
+//!
 //! # Restore points
 //!
 //! Every root turn of a host built for a person takes a restore point at each span of its work in its folder
@@ -504,6 +529,7 @@ pub mod settings;
 pub mod sign_in;
 pub mod situation;
 pub mod skills;
+pub mod standing;
 pub mod taint;
 pub mod tools;
 pub mod turn;
@@ -566,11 +592,57 @@ pub const TEST_BUILD_VARIABLES: &[&str] = &[
     "OATH_FAILPOINT",
     #[cfg(feature = "fault-injection")]
     "OATH_ID_SEED",
+    #[cfg(feature = "fault-injection")]
+    kernels::KERNEL_MINUTE_FOR_TESTS_VARIABLE,
     #[cfg(feature = "test-unconfigured")]
     first_run::UNCONFIGURED_FOR_TESTS_VARIABLE,
     #[cfg(feature = "test-in-process")]
     LOG_IN_DATA_FOR_TESTS_VARIABLE,
+    #[cfg(feature = "fault-injection")]
+    CLOCK_OFFSET_FOR_TESTS_VARIABLE,
 ];
+
+/// The variable that, in a build with the `fault-injection` feature alone,
+/// moves the clock a host binary keeps time by ([`host_clock`]) by its whole
+/// number of seconds, so a row of the fault injection matrix can start a
+/// daemon as if an hour or two had passed since the host before it died
+/// ('s rows "with a fixed clock"). A build that serves a person never reads it.
+pub const CLOCK_OFFSET_FOR_TESTS_VARIABLE: &str = "OATH_TEST_CLOCK_OFFSET";
+
+/// The clock a host binary keeps time by, a daemon's and an in-process
+/// command's alike: the system's, and in a build with the
+/// `fault-injection` feature, moved by [`CLOCK_OFFSET_FOR_TESTS_VARIABLE`]
+/// where it is set.
+#[must_use]
+pub fn host_clock() -> std::sync::Arc<dyn oath_core::time::Clock> {
+    #[cfg(feature = "fault-injection")]
+    if let Some(seconds) = std::env::var(CLOCK_OFFSET_FOR_TESTS_VARIABLE)
+        .ok()
+        .and_then(|value| value.parse::<i64>().ok())
+    {
+        return std::sync::Arc::new(OffsetClock { seconds });
+    }
+    std::sync::Arc::new(oath_core::time::SystemClock)
+}
+
+/// The system's clock moved by `seconds`, for the fault injection matrix
+/// alone ([`host_clock`]).
+#[cfg(feature = "fault-injection")]
+#[derive(Debug)]
+struct OffsetClock {
+    seconds: i64,
+}
+
+#[cfg(feature = "fault-injection")]
+impl oath_core::time::Clock for OffsetClock {
+    fn now(&self) -> oath_core::time::Timestamp {
+        let now = oath_core::time::Clock::now(&oath_core::time::SystemClock);
+        oath_core::time::Timestamp::from_unix_nanos(
+            now.unix_nanos() + i128::from(self.seconds) * 1_000_000_000,
+        )
+        .unwrap_or(now)
+    }
+}
 
 /// The variable that, in a build with the `test-in-process` feature alone,
 /// puts a daemon's log under its data directory where `XDG_STATE_HOME` is

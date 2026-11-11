@@ -424,6 +424,20 @@ pub trait SessionRuntime: Send + Sync + std::fmt::Debug {
         ))
     }
 
+    /// End each kernel no execution has used for the host's idle bound,
+    /// saved first and recorded `IDLE`: a serving host's look, made every
+    /// [`Self::idle_kernel_look`]. Returns how many ended; a runtime that runs
+    /// no kernels ends none.
+    async fn end_idle_kernels(&self) -> usize {
+        0
+    }
+
+    /// How often a serving host looks for idle kernels, `None` for a
+    /// runtime that runs none.
+    fn idle_kernel_look(&self) -> Option<std::time::Duration> {
+        None
+    }
+
     /// Archive a session as `by`: refused while a turn of it runs or waits;
     /// `session.archived` names the status it was archived from, and then what
     /// it holds ends as a close ends it, its work consolidated unless it was
@@ -838,8 +852,11 @@ pub trait SessionRuntime: Send + Sync + std::fmt::Debug {
 
     /// The sessions whose task a host's death interrupted and which a daemon
     /// continues by itself when it starts: every one, whichever host's
-    /// recovery interrupted it, below three interruptions in a row.
-    /// [`SessionRuntime::resume`] continues one.
+    /// recovery interrupted it, below three interruptions in a row
+    /// and whose host was down for under an hour, measured from the
+    /// interruption's recorded last sign of life to this runtime's start. Each
+    /// task it does not continue it records as held, once
+    /// (`task.continuation.held`). [`SessionRuntime::resume`] continues one.
     ///
     /// # Errors
     ///
@@ -925,6 +942,9 @@ pub struct InProcessSessionRuntime {
     restore: Option<Arc<crate::restore_points::RestorePoints>>,
     config: RuntimeConfig,
     policy_warnings: Vec<String>,
+    /// When the runtime was built, its host's start: what a daemon measures
+    /// an interrupted task's time down.
+    started_at: oath_core::time::Timestamp,
     /// Why no session may work in the host's own folder, when none may: what a
     /// host started there says.
     default_refusal: Option<String>,
@@ -1460,6 +1480,9 @@ impl InProcessSessionRuntime {
         let Some(last) = run.last() else {
             return Ok(None);
         };
+        let DomainEvent::TurnCompleted(ended) = &last.payload else {
+            return Ok(None);
+        };
         // What the interrupted turns were answering: the person's latest
         // message, or the task's objective if none was ever sent.
         let instruction = match events.iter().rev().find_map(|event| match &event.payload {
@@ -1474,10 +1497,50 @@ impl InProcessSessionRuntime {
             }
         };
         Ok(Some(Interruption {
+            task_id,
+            turn_id: ended.turn_id,
             in_a_row: u32::try_from(run.len()).unwrap_or(u32::MAX),
             trigger: crate::interruption::trigger(&self.events, last)?,
+            ended_by: last.id,
+            host_last_alive_at: ended
+                .ending
+                .as_ref()
+                .and_then(|ending| ending.host_last_alive_at),
             instruction,
         }))
+    }
+
+    /// Record that a daemon starting holds `session_id`'s interrupted task
+    /// for its person, and why: `task.continuation.held` on the session's
+    /// stream, caused by the interruption's own `turn.completed`, once for each
+    /// interrupted turn however many daemons start while the task waits. The
+    /// host's act, so no person is its principal, as no person is recovery's.
+    fn hold(
+        &self,
+        session_id: SessionId,
+        held: oath_core::event::TaskContinuationHeld,
+        ended_by: EventId,
+    ) -> RuntimeResult<()> {
+        if crate::interruption::already_held(&self.events, session_id, held.turn_id)? {
+            return Ok(());
+        }
+        let (task_id, reason, down_seconds, in_a_row) =
+            (held.task_id, held.reason, held.down_seconds, held.in_a_row);
+        self.writer.commit(
+            NewEvent::builder(
+                StreamRef::session(session_id),
+                self.clock.now(),
+                DomainEvent::TaskContinuationHeld(held),
+            )
+            .session(session_id)
+            .task(task_id)
+            .caused_by(ended_by)
+            .build(),
+            Vec::new(),
+        )?;
+        tracing::info!(%session_id, ?reason, ?down_seconds, in_a_row,
+            "an interrupted task waits for its person");
+        Ok(())
     }
 
     /// Continue a task its host's death interrupted, in a new turn of the
@@ -3591,7 +3654,9 @@ impl InProcessSessionRuntime {
             _ => None,
         };
         let config_asks_a_person = config.asks_a_person;
+        let started_at = clock.now();
         let mut built = Self {
+            started_at,
             db,
             writer,
             events,
@@ -3795,6 +3860,7 @@ impl InProcessSessionRuntime {
                 Arc::clone(&self.supervisor),
                 self.roots.directories(),
                 Some(data_dir.clone()),
+                self.config.kernels,
             )
         })
     }
@@ -4790,6 +4856,19 @@ impl SessionRuntime for InProcessSessionRuntime {
         Self::restart_kernel(self, by, session_id, clean).await
     }
 
+    async fn end_idle_kernels(&self) -> usize {
+        match &self.python {
+            Some(python) => python.end_idle().await,
+            None => 0,
+        }
+    }
+
+    fn idle_kernel_look(&self) -> Option<std::time::Duration> {
+        self.python
+            .as_ref()
+            .map(|python| python.bounds().look_every())
+    }
+
     async fn archive(
         &self,
         by: PrincipalId,
@@ -5063,11 +5142,19 @@ impl SessionRuntime for InProcessSessionRuntime {
         sessions.dedup();
         let mut out = Vec::new();
         for session_id in sessions {
-            if self
-                .interruption(session_id)?
-                .is_some_and(|interruption| interruption.continues_by_itself())
-            {
-                out.push(session_id);
+            let Some(interruption) = self.interruption(session_id)? else {
+                continue;
+            };
+            match interruption.continuation(self.started_at) {
+                crate::interruption::Continuation::ByItself => out.push(session_id),
+                crate::interruption::Continuation::Held {
+                    reason,
+                    down_seconds,
+                } => self.hold(
+                    session_id,
+                    interruption.held(reason, down_seconds),
+                    interruption.ended_by,
+                )?,
             }
         }
         Ok(out)
@@ -5561,7 +5648,38 @@ impl InProcessSessionRuntime {
             .events
             .read(&oath_store::EventQuery::for_session(session_id))?;
         let run = crate::interruption::interrupted_run(&events, task_id);
-        Ok(!run.is_empty() && run.len() < crate::interruption::AUTOMATIC_LIMIT as usize)
+        if run.is_empty() {
+            return Ok(false);
+        }
+        // By the rule a daemon continues the root's task: a task it holds for
+        // its person is not moved here either, and is recorded held, as a
+        // root's is, so its person is told.
+        match crate::interruption::continuation_of(&run, self.started_at) {
+            crate::interruption::Continuation::ByItself => Ok(true),
+            crate::interruption::Continuation::Held {
+                reason,
+                down_seconds,
+            } => {
+                let Some(last) = run.last() else {
+                    return Ok(false);
+                };
+                let DomainEvent::TurnCompleted(ended) = &last.payload else {
+                    return Ok(false);
+                };
+                self.hold(
+                    session_id,
+                    oath_core::event::TaskContinuationHeld {
+                        task_id,
+                        turn_id: ended.turn_id,
+                        reason,
+                        down_seconds,
+                        in_a_row: u32::try_from(run.len()).unwrap_or(u32::MAX),
+                    },
+                    last.id,
+                )?;
+                Ok(false)
+            }
+        }
     }
 
     fn waiting_turn(

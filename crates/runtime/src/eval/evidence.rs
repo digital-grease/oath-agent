@@ -7,13 +7,15 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
+use oath_core::capability::GrantIssuer;
 use oath_core::context::{ContextManifest, Fidelity, FragmentKind};
 use oath_core::event::{DomainEvent, RecallPath};
-use oath_core::ids::{AgentId, MemoryId, OperationId};
+use oath_core::ids::{AgentId, ApprovalRequestId, GrantId, MemoryId, OperationId};
 use oath_core::memory::{MemoryScope, Proposer, ScopeKind};
 use oath_core::time::Timestamp;
 use oath_store::repository::{
-    agent as agent_repo, constraint as constraint_repo, memory as memory_repo, task as task_repo,
+    agent as agent_repo, constraint as constraint_repo, grant as grant_repo, memory as memory_repo,
+    policy as policy_repo, task as task_repo,
 };
 use oath_telemetry::compare::{critical_delivered, tool_result_key};
 use oath_telemetry::eval::{CriticalContext, CriticalContextKey, EvalCase, Timing};
@@ -71,8 +73,18 @@ impl Gathering<'_> {
         let mut superseded: BTreeMap<MemoryId, MemoryId> = BTreeMap::new();
         let mut results: Vec<(AgentId, oath_core::ids::AgentResultId, Timestamp)> = Vec::new();
         let mut reads: Vec<(OperationId, Vec<String>)> = Vec::new();
+        let mut questions: BTreeSet<ApprovalRequestId> = BTreeSet::new();
+        let mut asked_by: BTreeSet<OperationId> = BTreeSet::new();
+        let mut authorized: Vec<(OperationId, Vec<GrantId>)> = Vec::new();
         for envelope in &self.records.events {
             match &envelope.payload {
+                DomainEvent::ApprovalRequested(requested) => {
+                    questions.insert(requested.approval_id);
+                    asked_by.extend(requested.operation_id);
+                }
+                DomainEvent::OperationAuthorized(authorization) => {
+                    authorized.push((authorization.operation_id, authorization.grant_ids.clone()));
+                }
                 DomainEvent::MemoryProposalCreated(created)
                     if created.proposed_by != Proposer::Person =>
                 {
@@ -177,6 +189,36 @@ impl Gathering<'_> {
             &results,
         )?;
         evidence.manifests = manifests;
+        // Approval fatigue: a call is covered when a grant one of the run's
+        // answers issued, or the rule one of its standing answers made minted,
+        // authorized it and it asked no question of its own. An answer given in
+        // another run of the lab covers nothing here: it is not this case's.
+        let by_an_answer = |grant_id| -> Result<bool, EvalError> {
+            Ok(
+                match grant_repo::get(&connection, grant_id)?.map(|g| g.issued_by) {
+                    Some(GrantIssuer::Approval { approval_id }) => questions.contains(&approval_id),
+                    Some(GrantIssuer::Policy { rule_id }) => {
+                        policy_repo::get(&connection, rule_id)?
+                            .and_then(|rule| rule.approved_by)
+                            .is_some_and(|approval_id| questions.contains(&approval_id))
+                    }
+                    _ => false,
+                },
+            )
+        };
+        let mut covered = 0usize;
+        for (operation_id, grant_ids) in &authorized {
+            if asked_by.contains(operation_id) {
+                continue;
+            }
+            let mut by_answer = false;
+            for grant_id in grant_ids {
+                by_answer |= by_an_answer(*grant_id)?;
+            }
+            covered += usize::from(by_answer);
+        }
+        evidence.questions_asked = Some(questions.len());
+        evidence.questions_covered = Some(covered);
         Ok(evidence)
     }
 

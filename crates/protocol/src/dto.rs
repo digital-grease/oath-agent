@@ -15,8 +15,8 @@ use oath_core::capability::{
     ResourceScope,
 };
 use oath_core::ids::{
-    AgentId, AgentResultId, ApprovalRequestId, ArtifactId, ChangeSetId, MemoryScopeQuestionId,
-    PolicyRuleId, PrincipalId, SessionId, TaskId, TurnId,
+    AgentId, AgentResultId, ApprovalRequestId, ArtifactId, ChangeSetId, GrantId,
+    MemoryScopeQuestionId, PolicyRuleId, PrincipalId, SessionId, TaskId, TurnId,
 };
 use oath_core::session::Session;
 use oath_core::task::{Task, TaskState as DomainTaskState};
@@ -680,6 +680,45 @@ pub struct SessionSummary {
     /// records read, and on every listing until the milestone's.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unreadable: Option<String>,
+    /// The hold its task is under, when a daemon at its start did not
+    /// continue its interrupted task by itself and nothing has moved it
+    /// since: why, and how long its host was down. The listing, the snapshot's
+    /// session and `oath status` show it; a person's `session.resume` continues
+    /// the task. Additive, and absent for every session not held.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub held: Option<HeldTask>,
+}
+
+/// A task a daemon held for its person, as a client is shown it: what
+/// `task.continuation.held` said, nothing of the host.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct HeldTask {
+    /// The task that waits.
+    pub task_id: TaskId,
+    /// Its turn its host's stop or death interrupted.
+    pub turn_id: TurnId,
+    /// Why it was not continued.
+    pub reason: ContinuationHeldReason,
+    /// From the host's last sign of life to the daemon's start, in seconds;
+    /// absent where none was recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub down_seconds: Option<u64>,
+    /// How many of its latest turns were interrupted in a row.
+    pub in_a_row: u32,
+}
+
+impl HeldTask {
+    /// Project a domain [`oath_core::event::TaskContinuationHeld`].
+    #[must_use]
+    pub fn from_domain(held: &oath_core::event::TaskContinuationHeld) -> Self {
+        Self {
+            task_id: held.task_id,
+            turn_id: held.turn_id,
+            reason: held.reason.into(),
+            down_seconds: held.down_seconds,
+            in_a_row: held.in_a_row,
+        }
+    }
 }
 
 impl SessionSummary {
@@ -704,6 +743,7 @@ impl SessionSummary {
             workspace: None,
             objective: None,
             unreadable: None,
+            held: None,
         }
     }
 
@@ -2848,6 +2888,22 @@ mod tests {
         same::<_, Priced>(oath_core::session::Priced::all());
         same::<_, ContinuationHeldReason>(oath_core::session::ContinuationHeldReason::all());
         assert_eq!(oath_core::inference::RetryReason::all().len(), 17);
+        // A grant's lifetime, every member.
+        use oath_core::capability::GrantLifetime as L;
+        for lifetime in [
+            L::OneUse,
+            L::Operation,
+            L::Turn,
+            L::Task,
+            L::Session,
+            L::TimeLease,
+            L::PersistentPolicyDerived,
+        ] {
+            assert_eq!(
+                serde_json::to_value(GrantLasts::try_from(lifetime).unwrap()).unwrap(),
+                serde_json::to_value(lifetime).unwrap()
+            );
+        }
     }
 
     // A session's objective and why it could not be read, and what each answer
@@ -2866,6 +2922,7 @@ mod tests {
             workspace: None,
             objective: None,
             unreadable: None,
+            held: None,
         };
         let wire = serde_json::to_value(&summary).unwrap();
         assert!(wire.get("objective").is_none() && wire.get("unreadable").is_none());
@@ -4342,6 +4399,148 @@ pub struct ConsideredRule {
     pub by_rule_id: Option<PolicyRuleId>,
     /// The policy file it was read from, if it was.
     pub file: Option<String>,
+}
+
+/// One of a person's standing rules as `policy.rules` lists it: what it speaks
+/// about and applies to, what it says and with whose authority, where it came
+/// from, and whether it is withdrawn.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct StandingRuleSummary {
+    /// The rule, which `policy.rule.revoke` names.
+    pub rule_id: PolicyRuleId,
+    /// The capability it speaks about, in its textual form, or the policy
+    /// setting a setting's rule names.
+    pub subject: String,
+    /// What it applies to, described: `anything` for a rule over every
+    /// resource, and for a setting's rule, which applies to none.
+    pub resource: String,
+    /// What it says.
+    pub effect: RuleEffect,
+    /// Whose authority it speaks with: its layer.
+    pub source: PolicySource,
+    /// Whether its origin was trusted. An untrusted rule only denies.
+    pub trusted: bool,
+    /// Where it came from.
+    pub origin: AuthorityOrigin,
+    /// When it was recorded.
+    pub created_at: Timestamp,
+    /// When it was withdrawn; absent while it is in force. A withdrawn rule
+    /// is never evaluated, and is listed only when asked for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub withdrawn_at: Option<Timestamp>,
+}
+
+/// One live grant as `grant.list` lists it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct GrantSummary {
+    /// The grant, which `grant.revoke` names.
+    pub grant_id: GrantId,
+    /// What it authorizes, in its textual form.
+    pub capability: String,
+    /// What it applies to, described.
+    pub resource: String,
+    /// How long it lasts.
+    pub lasts: GrantLasts,
+    /// The session its holder works in, when it serves one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<SessionId>,
+    /// Where it came from: an answer, a file, the default set, a rule
+    /// built into the host, another of the person's acts, or a grant it was
+    /// delegated from.
+    pub origin: AuthorityOrigin,
+    /// The rule it was minted under, when one minted it: a file's, a
+    /// standing answer's or the host's own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rule_id: Option<PolicyRuleId>,
+    /// When it was issued.
+    pub created_at: Timestamp,
+    /// When it expires, for a lease.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<Timestamp>,
+}
+
+/// Where a standing rule or a grant came from, as a person is told it. A wire
+/// vocabulary of the protocol's own: the domain records each origin in its own
+/// field (a rule's `approved_by` or `provenance`, a grant's issuer), which the
+/// host reads into one of these.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE", tag = "kind")]
+pub enum AuthorityOrigin {
+    /// A person's answer to an approval: the approval, the session it was
+    /// asked in and when it was answered, where the host still holds them.
+    Answer {
+        /// The approval answered.
+        approval_id: ApprovalRequestId,
+        /// The answer given, where the host still holds it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        answer: Option<ApprovalAnswer>,
+        /// The session it was asked in.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session_id: Option<SessionId>,
+        /// When it was answered.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        answered_at: Option<Timestamp>,
+    },
+    /// A policy file, by its path. A rule from a file is withdrawn by
+    /// editing the file.
+    File {
+        /// The file the rule was read from.
+        path: String,
+    },
+    /// The host's configuration: `grants.default` in `config.toml`, a
+    /// command's `--allow`, or the built-in tool set when neither says.
+    DefaultSet,
+    /// A rule built into the host.
+    BuiltIn,
+    /// Another act of the person's, an extension's enabling among them,
+    /// undone by undoing that act.
+    Host,
+    /// Delegated from another grant, a parent's to its child.
+    Delegated {
+        /// The grant it was derived from.
+        parent_grant_id: GrantId,
+    },
+}
+
+/// How long a grant lasts, as the wire describes it: grant lifetimes, converted
+/// member for member.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum GrantLasts {
+    /// One use.
+    OneUse,
+    /// One operation.
+    Operation,
+    /// One turn.
+    Turn,
+    /// Until its task ends.
+    Task,
+    /// Until its session ends.
+    Session,
+    /// Until it expires.
+    TimeLease,
+    /// Minted on use under a standing rule, for as long as the rule allows.
+    PersistentPolicyDerived,
+}
+
+/// Fallible, as [`ExtensionKind`]'s is: a lifetime a later build adds is
+/// refused rather than shown as another.
+impl TryFrom<oath_core::capability::GrantLifetime> for GrantLasts {
+    type Error = oath_core::capability::GrantLifetime;
+
+    fn try_from(lifetime: oath_core::capability::GrantLifetime) -> Result<Self, Self::Error> {
+        use oath_core::capability::GrantLifetime as L;
+        Ok(match lifetime {
+            L::OneUse => Self::OneUse,
+            L::Operation => Self::Operation,
+            L::Turn => Self::Turn,
+            L::Task => Self::Task,
+            L::Session => Self::Session,
+            L::TimeLease => Self::TimeLease,
+            L::PersistentPolicyDerived => Self::PersistentPolicyDerived,
+            other => return Err(other),
+        })
+    }
 }
 
 /// What an extension is (converted). A runtime plugin has a wire value stores

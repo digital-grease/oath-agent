@@ -46,6 +46,10 @@
 //! named in this run, it says so, with the `[undo]` line that would change it.
 //! `:publish <change set>` publishes the person's change set, saying when it
 //! waited for its folder. Every path and line it prints is revealed.
+//!
+//! A task a daemon did not continue by itself after its host's stop or
+//! death is shown with the snapshot and as its hold arrives, saying why, and
+//! `:resume` continues it, as `oath session resume` does.
 
 use std::sync::Arc;
 
@@ -55,7 +59,7 @@ use oath_core::ids::{ChangeSetId, ExtensionId, SessionId};
 use oath_protocol::client::{Client, ClientError, EventStream};
 use oath_protocol::command::{
     Request, Response, SessionAttachParams, SessionDetachParams, SessionPromptParams,
-    SessionUndoParams, SessionUndoResult,
+    SessionResumeParams, SessionUndoParams, SessionUndoResult,
 };
 use oath_protocol::cursor::EventCursor;
 use oath_protocol::dto::{LeftOutDirectory, RestorePointListing, UndoTarget};
@@ -600,6 +604,16 @@ impl Shell {
                                     folder_sessions(&client, here.as_deref(), Some(session_id))
                                         .await;
                                 let _ = said.send(lines).await;
+                            });
+                            continue;
+                        }
+                        // The person's resume of a task held for them, never a
+                        // prompt.
+                        if line == ":resume" {
+                            let client = Arc::clone(&self.client);
+                            let said = said_tx.clone();
+                            tokio::spawn(async move {
+                                let _ = said.send(resume(&client, session_id).await).await;
                             });
                             continue;
                         }
@@ -1256,6 +1270,21 @@ async fn publish(client: &Client, session_id: SessionId, changeset: ChangeSetId)
         }
         Ok(_) => vec!["(the host answered something else)".to_owned()],
         Err(error) => vec![format!("(not published: {})", said_by_host(&error))],
+    }
+}
+
+/// The person's `:resume`: `session.resume`, which continues a task held
+/// for them or a turn waiting, answered once the turn it moved stops; its
+/// events say what it did, so a resume that went on says nothing more, and one
+/// refused says why.
+async fn resume(client: &Client, session_id: SessionId) -> Vec<String> {
+    match client
+        .call(Request::SessionResume(SessionResumeParams { session_id }))
+        .await
+    {
+        Ok(Response::SessionResume) => Vec::new(),
+        Ok(_) => vec!["(the host answered something else)".to_owned()],
+        Err(error) => vec![format!("(not resumed: {})", said_by_host(&error))],
     }
 }
 

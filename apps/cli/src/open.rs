@@ -268,6 +268,7 @@ mod tests {
             workspace: Some("/here".to_owned()),
             objective: None,
             unreadable: unreadable.then(|| "a damaged record".to_owned()),
+            held: None,
         }
     }
 

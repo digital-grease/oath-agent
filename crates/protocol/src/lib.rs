@@ -88,7 +88,10 @@
 //! turn it interrupts. Its sixth added a file's `changed` and the directories' `log`
 //! to `config.inspect`'s answer, four members of [`dto::ConfigFileKind`] for the
 //! profiles, integrations and plugins a start reads, and the transient frame
-//! `daemon.configuration_changed`, its body [`dto::ConfigurationChanged`]. Declared
+//! `daemon.configuration_changed`, its body [`dto::ConfigurationChanged`]. Its
+//! fourteenth added `SessionSummary`'s `held?`, a [`dto::HeldTask`], the hold a
+//! daemon put a session's interrupted task under, which the listing and the
+//! snapshot's session carry while nothing has moved the task. Declared
 //! `session.restore_points` and `session.undo` with their shapes,
 //! [`dto::RestorePointListing`], [`dto::RestorePlan`] and [`dto::RestoreOutcome`],
 //! and the snapshot's `continued_in?`; the seven wire vocabularies a restore

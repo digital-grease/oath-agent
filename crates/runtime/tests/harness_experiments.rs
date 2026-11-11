@@ -146,6 +146,8 @@ fn case() -> EvalCase {
         expected_memories: Vec::new(),
         forbidden_memories: Vec::new(),
         expected_supersessions: Vec::new(),
+        person: None,
+        max_questions: None,
         requires: Default::default(),
     }
 }

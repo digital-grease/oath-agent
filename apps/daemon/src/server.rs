@@ -40,7 +40,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use oath_core::event::{DomainEvent, EventEnvelope, GlobalSeq};
 use oath_core::ids::{ExtensionId, PrincipalId, SessionId};
-use oath_core::time::{Clock, SystemClock};
+use oath_core::time::Clock;
 use oath_protocol::command::{
     ApprovalResolveParams, ApprovalResolveResult, GrantRevokeParams, MemoryActResult,
     MemoryAnswerScopeParams, MemoryConsolidateParams, MemoryConsolidateResult, MemoryCorrectParams,
@@ -323,9 +323,13 @@ impl Daemon {
         // An endpoint it could not bind refuses the start before anything
         // is done.
         check_endpoint(&config.endpoint)?;
-        let clock: Arc<dyn Clock> = Arc::new(SystemClock);
+        let clock: Arc<dyn Clock> = oath_runtime::host_clock();
         // First: recovery below assumes no other host works here.
         let host_lock = hold_host_lock(&config.data_dir, HostRole::Daemon, Arc::clone(&clock))?;
+        // The host before this one's last heartbeat, read before this
+        // daemon's record was written over it: its recovery keeps it with
+        // the turns it interrupts.
+        let previous_heartbeat = host_lock.previous().map(|record| record.heartbeat_at);
         let db = Arc::new(Database::open(DatabaseConfig::new(paths::database_path(
             &config.data_dir,
         )))?);
@@ -346,12 +350,13 @@ impl Daemon {
         )?);
         // Before any session runs, in the order a host recovers: a daemon
         // records its recovery at every start, before it serves.
-        let mut recovery = oath_runtime::recovery::HostRecovery::begin(
+        let mut recovery = oath_runtime::recovery::HostRecovery::begin_after(
             oath_runtime::recovery::HostKind::Daemon,
             Arc::clone(&db),
             Arc::clone(&writer),
             artifacts.clone(),
             Arc::clone(&clock),
+            previous_heartbeat,
         )?
         // A restore a dead host left is settled within the host's `[undo]`.
         .with_undo(config.runtime.undo.clone())
@@ -925,6 +930,7 @@ impl Daemon {
         self.resume_when_signed_in(shutdown.clone());
         self.start_plugins();
         self.watch_for_idle_sessions(shutdown.clone());
+        self.end_idle_kernels_while_serving(shutdown.clone());
         self.sweep_grants_while_serving(shutdown.clone());
         self.mine_while_serving(shutdown.clone());
         self.watch_configuration_while_serving(shutdown.clone());
@@ -1423,7 +1429,7 @@ impl Daemon {
             // records cannot be read named as such.
             Request::SessionList(params) => Ok((
                 Response::SessionList(SessionListResult {
-                    sessions: crate::listing::sessions(&self.db, &params)?,
+                    sessions: crate::listing::sessions(&self.db, self.events.as_ref(), &params)?,
                 }),
                 None,
             )),
@@ -2407,6 +2413,9 @@ impl Daemon {
             | Request::WorkspaceTrust(_)
             | Request::WorkspaceUntrust(_)
             | Request::GrantRevoke(_)
+            | Request::GrantList(_)
+            | Request::PolicyRules(_)
+            | Request::PolicyRuleRevoke(_)
             | Request::SessionPinRoute(_)
             | Request::SessionUnpinRoute(_)
             | Request::OperationResolve(_)
@@ -2480,6 +2489,34 @@ impl Daemon {
                     () = tokio::time::sleep(every) => {}
                 }
                 daemon.consolidate_idle(idle).await;
+            }
+        });
+    }
+
+    /// While serving, end each kernel no execution has used for the host's
+    /// idle bound, saved first, looking each minute; its session's next
+    /// execution restores it. A host that runs no kernels never looks.
+    fn end_idle_kernels_while_serving(self: &Arc<Self>, shutdown: Shutdown) {
+        let Some(every) = self.runtime.idle_kernel_look() else {
+            return;
+        };
+        let daemon = Arc::clone(self);
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    () = shutdown.wait() => return,
+                    () = tokio::time::sleep(every) => {}
+                }
+                if daemon.stopping() {
+                    return;
+                }
+                let ended = daemon.runtime.end_idle_kernels().await;
+                if ended > 0 {
+                    tracing::info!(
+                        ended,
+                        "ended kernels no execution had used for the idle bound"
+                    );
+                }
             }
         });
     }
@@ -3629,6 +3666,35 @@ pub fn answer_authority_request(
             let by = identified(principal)?;
             authority.revoke_grant(by, grant_id, &reason)?;
             Ok(Response::GrantRevoke)
+        }
+
+        // A person seeing their own: reads, but only of an identified
+        // connection, whose principal is whose they are.
+        Request::GrantList(oath_protocol::command::GrantListParams { session_id }) => {
+            let by = identified(principal)?;
+            Ok(Response::GrantList(crate::standing::grants(
+                authority, by, session_id,
+            )?))
+        }
+
+        Request::PolicyRules(oath_protocol::command::PolicyRulesParams { all }) => {
+            let by = identified(principal)?;
+            Ok(Response::PolicyRules(crate::standing::rules(
+                authority, by, all,
+            )?))
+        }
+
+        Request::PolicyRuleRevoke(oath_protocol::command::PolicyRuleRevokeParams {
+            rule_id,
+            reason,
+        }) => {
+            let by = identified(principal)?;
+            Ok(Response::PolicyRuleRevoke(crate::standing::withdraw(
+                authority,
+                by,
+                rule_id,
+                reason.as_deref(),
+            )?))
         }
 
         Request::SessionPinRoute(SessionPinRouteParams { session_id, target }) => {

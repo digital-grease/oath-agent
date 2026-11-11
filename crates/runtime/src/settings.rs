@@ -1,5 +1,5 @@
 //! A person's daily settings in `config.toml`: `[memory]`, `[grants]`,
-//! `[shell]` and `[sandbox]`.
+//! `[shell]`, `[sandbox]` and `[python]`.
 //!
 //! ```toml
 //! schema_version = 1
@@ -27,6 +27,10 @@
 //! path = ["~/.cargo/bin"]
 //! cache = true
 //! cache_environment = { CARGO_HOME = "cargo", UV_CACHE_DIR = "uv" }
+//!
+//! [python]
+//! idle_minutes = 30
+//! max_kernels = 4
 //! ```
 //!
 //! Each key is a flag's default: the command line's flag overrides it, and
@@ -48,6 +52,10 @@
 //! ([`oath_execution::sandbox::toolchain`]): a folder `~/…` or absolute, a `PATH` entry inside a folder the same file declares, and each
 //! cache variable none the sandbox sets and no `LD_` one. A file set aside gives no toolchain, which shows less; what each folder is on
 //! the host is judged at the host's start.
+//!
+//! **`[python]` bounds the host's kernels**: how long one may go unused before it is saved and ended, and how many run at once. A host's
+//! setting, read from the system's and the person's file alone, never a project's: a repository could otherwise keep every kernel alive or
+//! let none run. A file set aside gives the defaults, [`crate::kernels::IDLE_KERNEL_MINUTES`] and [`crate::kernels::MAX_LIVE_KERNELS`].
 
 use oath_core::config_error::{ConfigFault, KeyPath, unknown_keys};
 use serde::Serialize;
@@ -90,6 +98,23 @@ pub const GRANTS_KEYS: &[&str] = &["default"];
 
 /// The keys `[sandbox]` reads.
 pub const SANDBOX_KEYS: &[&str] = &["toolchains", "path", "cache", "cache_environment"];
+
+/// The keys `[python]` reads.
+pub const PYTHON_KEYS: &[&str] = &["idle_minutes", "max_kernels"];
+
+/// The longest `[python] idle_minutes` a file may set.
+///
+/// **Provisional**: a week, as `[memory]`'s interval's bound, past which a
+/// kernel would outlive any person's working session; a kernel's minutes'
+/// seconds stay a whole number.
+pub const MAX_KERNEL_IDLE_MINUTES: u64 = 7 * 24 * 60;
+
+/// The most kernels `[python] max_kernels` may let a host run at once.
+///
+/// **Provisional**: sixteen times four, a bound so a mistyped number cannot let
+/// a host start kernels until the machine's memory runs out; one is the least,
+/// since none would let no execution run.
+pub const MAX_KERNELS_BOUND: u32 = 64;
 
 /// The keys `[shell]` reads.
 pub const SHELL_KEYS: &[&str] = &[
@@ -178,6 +203,43 @@ pub struct SandboxKeys {
     pub cache_environment: Option<std::collections::BTreeMap<String, String>>,
 }
 
+/// `[python]`'s keys, each absent where a file gives none.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PythonKeys {
+    /// `idle_minutes`.
+    pub idle_minutes: Option<u64>,
+    /// `max_kernels`.
+    pub max_kernels: Option<u32>,
+}
+
+/// `[python]` in effect.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PythonSettings {
+    /// How many minutes a kernel may go unused before it is saved and
+    /// ended `IDLE`.
+    pub idle_minutes: u64,
+    /// The most kernels the host runs at once.
+    pub max_kernels: u32,
+}
+
+impl Default for PythonSettings {
+    fn default() -> Self {
+        Self {
+            idle_minutes: crate::kernels::IDLE_KERNEL_MINUTES,
+            max_kernels: crate::kernels::MAX_LIVE_KERNELS,
+        }
+    }
+}
+
+impl PythonSettings {
+    /// The bounds a host keeps its kernels within
+    /// ([`crate::kernels::KernelBounds`]).
+    #[must_use]
+    pub fn bounds(&self) -> crate::kernels::KernelBounds {
+        crate::kernels::KernelBounds::new(self.idle_minutes, self.max_kernels)
+    }
+}
+
 /// `[sandbox]` in effect.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SandboxSettings {
@@ -247,6 +309,8 @@ pub struct DailySettings {
     pub shell: ShellSettings,
     /// The person's toolchain in the sandbox.
     pub sandbox: SandboxSettings,
+    /// The host's kernels' bounds.
+    pub python: PythonSettings,
 }
 
 impl Default for DailySettings {
@@ -260,6 +324,7 @@ impl Default for DailySettings {
             grants: None,
             shell: ShellSettings::default(),
             sandbox: SandboxSettings::default(),
+            python: PythonSettings::default(),
         }
     }
 }
@@ -367,6 +432,20 @@ impl DailySettings {
         }
         if let Some(environment) = &sandbox.cache_environment {
             s.cache_environment = Some(environment.clone());
+        }
+        self
+    }
+}
+
+impl DailySettings {
+    /// These settings with `python`'s keys over them, key by key.
+    #[must_use]
+    pub fn with_python(mut self, python: &PythonKeys) -> Self {
+        if let Some(minutes) = python.idle_minutes {
+            self.python.idle_minutes = minutes;
+        }
+        if let Some(kernels) = python.max_kernels {
+            self.python.max_kernels = kernels;
         }
         self
     }
@@ -730,6 +809,56 @@ pub fn parse_sandbox(
     Ok(keys)
 }
 
+/// `[python]`, its unknown keys added to `notices`.
+///
+/// # Errors
+///
+/// The fault that sets the file aside: a value that is not a whole number,
+/// `idle_minutes` outside 1 to [`MAX_KERNEL_IDLE_MINUTES`], or
+/// `max_kernels` outside 1 to [`MAX_KERNELS_BOUND`].
+pub fn parse_python(
+    value: &toml::Value,
+    notices: &mut Vec<ConfigFault>,
+) -> Result<PythonKeys, ConfigFault> {
+    let at = KeyPath::of(&["python"]);
+    let section = table(value, &at)?;
+    notices.extend(unknown_keys(section, &at, PYTHON_KEYS));
+    let mut keys = PythonKeys::default();
+    // From one, never zero: no idle time would end each kernel as its
+    // execution ends, and no kernel would let no execution run.
+    let from_one = |key: &str, max: u64| -> Result<Option<u64>, ConfigFault> {
+        let Some(value) = section.get(key) else {
+            return Ok(None);
+        };
+        let here = at.clone().key(key);
+        let n = whole(value, here.clone(), max)?;
+        if n == 0 {
+            return Err(ConfigFault::invalid(
+                here,
+                format!("is a whole number from 1 to {max}"),
+            ));
+        }
+        Ok(Some(n))
+    };
+    keys.idle_minutes = from_one("idle_minutes", MAX_KERNEL_IDLE_MINUTES)?;
+    keys.max_kernels = from_one("max_kernels", u64::from(MAX_KERNELS_BOUND))?
+        .map(|n| u32::try_from(n).expect("bounded by MAX_KERNELS_BOUND"));
+    Ok(keys)
+}
+
+/// Each key `python` gives, by its dotted path, as the inspection shows it.
+#[must_use]
+pub fn python_entries(python: &PythonKeys) -> Vec<(&'static str, serde_json::Value)> {
+    let mut out = Vec::new();
+    if let Some(minutes) = python.idle_minutes {
+        out.push(("python.idle_minutes", minutes.into()));
+    }
+    if let Some(kernels) = python.max_kernels {
+        out.push(("python.max_kernels", kernels.into()));
+    }
+    out
+}
+
 /// Each key `sandbox` gives, by its dotted path, as the inspection shows
 /// it.
 #[must_use]
@@ -828,6 +957,14 @@ pub fn defaults() -> Vec<(&'static str, serde_json::Value)> {
                 .map(|(name, value)| ((*name).to_owned(), serde_json::Value::from(*value)))
                 .collect::<serde_json::Map<_, _>>()
                 .into(),
+        ),
+        (
+            "python.idle_minutes",
+            crate::kernels::IDLE_KERNEL_MINUTES.into(),
+        ),
+        (
+            "python.max_kernels",
+            crate::kernels::MAX_LIVE_KERNELS.into(),
         ),
     ]
 }

@@ -74,6 +74,17 @@
 //! read, through [`listing::sessions`], the one listing `oath session list`
 //! gives in process too, each session's `updated_at` its last activity.
 //!
+//! Its eleventh serves `policy.rules`, `grant.list` and `policy.rule.revoke`
+//! through [`standing`], projecting what `oath_runtime::standing` finds onto the
+//! protocol's summaries, a resource in a folder named by its directory; `oath
+//! policy` and `oath grant` answer in process through the same function.
+//!
+//! Its fourteenth the recovery at a daemon's start the host lock's previous
+//! heartbeat ([`HostLock::previous`]), keeps its clock by
+//! `oath_runtime::host_clock`, and names a session whose interrupted task it
+//! held for its person in the listing and the snapshot, `SessionSummary::held`,
+//! as `oath_runtime::interruption::held_now` reads it.
+//!
 //! # Why this is a library with no binary
 //!
 //! The design prefers **one** installed executable with subcommands. The design
@@ -105,6 +116,7 @@ pub mod registry;
 pub mod server;
 pub mod service;
 pub mod snapshot;
+pub mod standing;
 pub mod undo;
 
 pub use config::{

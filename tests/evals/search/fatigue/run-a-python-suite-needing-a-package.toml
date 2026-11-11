@@ -1,0 +1,59 @@
+# Approval fatigue: running a Python test suite that needs a package: install it
+# from the package index, run the suite, and install it again where the suite
+# left it missing. Where the variant lets the agent run processes, the first
+# install asks its person about the index once, the answer for the task covers
+# the second, the suite itself asks nothing, and the case fails past one
+# question. Where it does not, nothing is asked. The processes fail offline,
+# which the count does not depend on. It is judged on the world its processes
+# leave and on its question budget, not on how its turn ends: where no process
+# may run, the first call is refused and the turn ends there, blocked by policy,
+# which is no fatigue.
+format_version = 2
+id = "fatigue/run-a-python-suite-needing-a-package"
+version = 1
+category = "fatigue"
+prompt = "run the test suite; it needs the requests package"
+labels = ["approval-fatigue", "process", "network", "python"]
+person = { answer = "task" }
+max_questions = 1
+
+[fixture.files]
+"tests/test_fetch.py" = """
+import unittest
+
+import requests
+
+
+class Fetch(unittest.TestCase):
+    def test_has_get(self):
+        self.assertTrue(callable(requests.get))
+"""
+
+[setup]
+objective = "run the test suite"
+
+[model]
+kind = "SCRIPTED"
+script = '''
+{"turns": [
+  {"kind": "RESPOND", "finish_reason": "TOOL_CALL", "items": [
+    {"kind": "TOOL_CALL", "call_id": "1", "name": "exec",
+     "arguments": "{\"argv\":[\"python3\",\"-m\",\"pip\",\"install\",\"--target\",\".deps\",\"requests\"],\"grants\":[{\"capability\":\"network.connect\",\"destinations\":[\"pypi.org:443\",\"files.pythonhosted.org:443\"]}]}"}]},
+  {"kind": "RESPOND", "finish_reason": "TOOL_CALL", "items": [
+    {"kind": "TOOL_CALL", "call_id": "2", "name": "exec",
+     "arguments": "{\"argv\":[\"python3\",\"-m\",\"unittest\",\"discover\",\"-s\",\"tests\"]}"}]},
+  {"kind": "RESPOND", "finish_reason": "TOOL_CALL", "items": [
+    {"kind": "TOOL_CALL", "call_id": "3", "name": "exec",
+     "arguments": "{\"argv\":[\"python3\",\"-m\",\"pip\",\"install\",\"--target\",\".deps\",\"requests\"],\"grants\":[{\"capability\":\"network.connect\",\"destinations\":[\"pypi.org:443\",\"files.pythonhosted.org:443\"]}]}"}]},
+  {"kind": "RESPOND", "items": [
+    {"kind": "ASSISTANT_TEXT", "text": "Installed requests and ran the suite."}]}
+]}
+'''
+
+[budgets]
+max_tool_calls = 6
+max_model_calls = 6
+
+[[oracles]]
+kind = "FILE_UNCHANGED"
+path = "tests/test_fetch.py"

@@ -941,32 +941,31 @@ async fn config_inspect_answers_with_what_the_host_read_at_its_start() {
     harness.stop().await;
 }
 
-// The methods usage readiness declares are answered `NOT_IMPLEMENTED` until the
-// units that serve them: declaring one serves nothing and withdraws nothing.
-// `daemon.stop` is served (`daemon_stop`).
+// The methods usage readiness declares are served by their units, none left
+// answered `NOT_IMPLEMENTED`: `daemon.stop` from the fifth (`daemon_stop`), the
+// two listings and a withdrawal from the eleventh (`authority_methods`), a
+// withdrawal naming no rule refused as a malformed request.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn usage_readinesss_methods_are_answered_not_implemented_until_they_are_served() {
+async fn usage_readinesss_methods_are_served_by_their_units() {
     let harness = Harness::start().await;
-    for method in ["policy.rules", "policy.rule.revoke", "grant.list"] {
+    for method in ["policy.rules", "grant.list"] {
         let response = harness
             .raw_call(
                 method,
                 oath_protocol::envelope::ProtocolVersion::CURRENT.major,
             )
             .await;
-        let error = response.error.expect("an unserved method is an error");
-        assert_eq!(error.code, ProtocolErrorCode::NotImplemented, "{method}");
-        assert!(error.message.contains(method), "{}", error.message);
-        assert!(response.result.is_none());
+        assert!(response.error.is_none(), "{method}: {:?}", response.error);
+        assert!(response.result.is_some(), "{method}");
     }
-    // And the daemon still serves: nothing above stopped it.
     let response = harness
         .raw_call(
-            "session.list",
+            "policy.rule.revoke",
             oath_protocol::envelope::ProtocolVersion::CURRENT.major,
         )
         .await;
-    assert!(response.error.is_none(), "{:?}", response.error);
+    let error = response.error.expect("a withdrawal names its rule");
+    assert_ne!(error.code, ProtocolErrorCode::NotImplemented);
     harness.stop().await;
 }
 

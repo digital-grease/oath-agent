@@ -104,6 +104,12 @@
 //! ([`mod@reference`]); and `oath session list` lists the current folder's
 //! sessions, saying so, with each objective, `--all` for every folder's.
 //!
+//! Its eleventh adds `oath policy rules [--all]`, `oath policy withdraw <rule>`
+//! and `oath grant list [--session <s>]` ([`standing`]), a person's standing
+//! rules and live grants listed with where each came from, and a standing answer
+//! withdrawn; a rule and a grant are named by their short ids, resolved against
+//! those listings.
+//!
 //! `__egress-forwarder` is the hidden subcommand an egress forwarder runs as
 //! inside a sandbox (one installed executable).
 //!
@@ -131,6 +137,7 @@ mod descriptors;
 mod doctor;
 mod dumps;
 mod eval;
+mod held;
 mod instructions;
 mod keys;
 mod mcp_accounts;
@@ -140,6 +147,7 @@ mod python_packages;
 mod reference;
 mod sandbox;
 mod setup;
+mod standing;
 mod undo;
 
 use std::path::PathBuf;
@@ -330,7 +338,8 @@ enum Command {
     #[command(subcommand)]
     Approval(ApprovalCommand),
 
-    /// Ask why policy decides as it does.
+    /// Ask why policy decides as it does, list your standing rules and
+    /// withdraw one.
     #[command(subcommand)]
     Policy(PolicyCommand),
 
@@ -343,7 +352,7 @@ enum Command {
     #[command(subcommand)]
     Instructions(InstructionsCommand),
 
-    /// Revoke a grant.
+    /// List the live grants held with your authority, and revoke one.
     #[command(subcommand)]
     Grant(GrantCommand),
 
@@ -1085,6 +1094,25 @@ enum PolicyCommand {
         /// The capability, as `namespace.action`.
         capability: String,
     },
+    /// List the rules that speak for you, each with its short id, what it
+    /// says about which capability and resource, its layer, and where it
+    /// came from: your answer `policy` to an approval (the approval, its
+    /// session and when), or a policy file.
+    Rules {
+        /// Withdrawn rules as well.
+        #[arg(long)]
+        all: bool,
+    },
+    /// Withdraw a standing answer you gave, so the next call it covered asks
+    /// again. A rule from a policy file is withdrawn by editing the file.
+    Withdraw {
+        /// The rule: its identity or six or more of its last digits, as
+        /// `oath policy rules` shows it.
+        rule: reference::Ref<oath_core::ids::PolicyRuleId>,
+        /// Why, for the audit record.
+        #[arg(long)]
+        reason: Option<String>,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -1132,10 +1160,19 @@ enum InstructionsCommand {
 
 #[derive(Debug, Subcommand)]
 enum GrantCommand {
+    /// List the live grants held with your authority, each with its short
+    /// id, what it authorizes, how long it lasts and where it came from: an
+    /// answer, a file or the default set.
+    List {
+        /// Only the grants serving this session.
+        #[arg(long)]
+        session: Option<SessionRef>,
+    },
     /// Revoke a grant held with the local user's authority.
     Revoke {
-        /// The grant.
-        grant: oath_core::ids::GrantId,
+        /// The grant: its identity or six or more of its last digits, as
+        /// `oath grant list` shows it.
+        grant: reference::Ref<oath_core::ids::GrantId>,
         /// Why, for the audit record.
         #[arg(long)]
         reason: String,
@@ -1952,8 +1989,10 @@ fn run(cli: &Cli) -> Result<(), CliError> {
             let data = paths::data_dir(cli.data_dir.clone()).ok_or(CliError::NoDataDirectory)?;
             println!("data      {}", data.display());
             // A serving daemon is asked what changed since its start, which
-            // it looks again to answer.
+            // it looks again to answer, and which sessions' tasks it held for
+            // their person.
             let mut changes = None;
+            let mut held_tasks = None;
             let daemon = default_endpoint(cli).map_or_else(
                 |error| format!("not running ({error})"),
                 |endpoint| match block_on_multi(async move {
@@ -1964,14 +2003,22 @@ fn run(cli: &Cli) -> Result<(), CliError> {
                             oath_protocol::command::ConfigInspectParams {},
                         ))
                         .await;
+                    let listed = client
+                        .call(oath_protocol::command::Request::SessionList(
+                            held::every_session(),
+                        ))
+                        .await;
                     client.close().await;
-                    Ok(inspected)
+                    Ok((inspected, listed))
                 }) {
-                    Ok(inspected) => {
+                    Ok((inspected, listed)) => {
                         if let Ok(oath_protocol::command::Response::ConfigInspect(result)) =
                             inspected
                         {
                             changes = Some(result.files);
+                        }
+                        if let Ok(oath_protocol::command::Response::SessionList(result)) = listed {
+                            held_tasks = Some(held::held(result.sessions));
                         }
                         "running".to_owned()
                     }
@@ -1982,8 +2029,21 @@ fn run(cli: &Cli) -> Result<(), CliError> {
             if let Some(log) = daemon_log::path(&data) {
                 println!("log       {}", log.display());
             }
+            // The host's live kernels.
+            for line in python_packages::live_kernel_lines(&data, 10) {
+                println!("{line}");
+            }
             if let Some(files) = changes {
                 configuration::print_changes(&files, daemon::daemon_replaced(&data));
+            }
+            // Each task a daemon held for its person, and why: the daemon's
+            // answer, or the store's without one.
+            let held_tasks = match held_tasks {
+                Some(held_tasks) => held_tasks,
+                None => held::from_store(cli)?,
+            };
+            for line in held::lines(&held_tasks) {
+                println!("{line}");
             }
             let harness =
                 oath_runtime::harness::load(&oath_runtime::harness::HarnessDirectories::host());
@@ -4313,6 +4373,7 @@ fn references_of(command: &Command) -> reference::References<'_> {
         | Command::Open(OpenArgs { session, .. })
         | Command::Extension(ExtensionCommand::Login { session, .. })
         | Command::Operation(OperationCommand::List { session, .. })
+        | Command::Grant(GrantCommand::List { session })
         | Command::Events(EventArgs { session, .. }) => session.as_ref(),
         _ => None,
     };
@@ -4324,6 +4385,8 @@ fn references_of(command: &Command) -> reference::References<'_> {
         Command::Operation(OperationCommand::Resolve { operation, .. }) => {
             found.operations.push(operation);
         }
+        Command::Grant(GrantCommand::Revoke { grant, .. }) => found.grants.push(grant),
+        Command::Policy(PolicyCommand::Withdraw { rule, .. }) => found.rules.push(rule),
         _ => {}
     }
     found
@@ -4454,6 +4517,8 @@ fn runtime_config(
     }
     // The person's toolchain in the sandbox, `[sandbox]`.
     config = config.with_toolchain(toolchain_in_effect());
+    // The host's kernels' bounds, `[python]`.
+    config = config.with_kernel_bounds(files.settings.python.bounds());
     // The accounts a plan is used through are the host's, and no session
     // works where they are kept. The egress gateway's authority is kept there
     // too, for a process holding a stand-in.
@@ -4904,18 +4969,18 @@ fn build_host(
     run: &RunArgs,
 ) -> Result<(InProcessSessionRuntime, oath_runtime::recovery::Recovered), CliError> {
     let data_dir = paths::data_dir(cli.data_dir.clone()).ok_or(CliError::NoDataDirectory)?;
+    let clock = oath_runtime::host_clock();
     if HOST_LOCK.get().is_none() {
         let lock = oath_daemon::hold_host_lock(
             &data_dir,
             oath_daemon::HostRole::Command,
-            Arc::new(SystemClock),
+            Arc::clone(&clock),
         )
         .map_err(CliError::Daemon)?;
         let _ = HOST_LOCK.set(lock);
     }
     secure_host_roots(&data_dir)?;
     let db = Arc::new(open_database(cli)?);
-    let clock = Arc::new(SystemClock);
     // 64 live-event slots. **Provisional**: and client protocol require a slow
     // subscriber to miss frames rather than block the runtime, and durable
     // replay is how it catches up. The CLI has no subscriber at all, so the
@@ -4951,12 +5016,19 @@ fn build_host(
 
     // Before any session runs, as the daemon does, in the order a host
     // recovers; a command records its recovery only when it changes something.
-    let mut recovery = oath_runtime::recovery::HostRecovery::begin(
+    // After the host before this one, whose last heartbeat the lock held when
+    // this process took it; doctor's, which writes no record, holds the dead
+    // host's too.
+    let mut recovery = oath_runtime::recovery::HostRecovery::begin_after(
         oath_runtime::recovery::HostKind::Embedded,
         Arc::clone(&db),
         Arc::clone(&writer),
         artifacts.clone(),
         clock.clone(),
+        HOST_LOCK
+            .get()
+            .and_then(oath_daemon::HostLock::previous)
+            .map(|record| record.heartbeat_at),
     )
     .map_err(CliError::Runtime)?
     // A restore a dead host left is settled within the host's `[undo]`.
@@ -5908,7 +5980,26 @@ fn authority_request(command: &Command) -> Result<(Request, Option<PathBuf>), Cl
         }
         Command::Grant(GrantCommand::Revoke { grant, reason }) => (
             Request::GrantRevoke(GrantRevokeParams {
-                grant_id: *grant,
+                grant_id: grant.id(),
+                reason: reason.clone(),
+            }),
+            None,
+        ),
+        // A person's listings and withdrawal, answered as every act about
+        // authority is.
+        Command::Grant(GrantCommand::List { session }) => (
+            Request::GrantList(oath_protocol::command::GrantListParams {
+                session_id: session.as_ref().map(reference::Ref::id),
+            }),
+            None,
+        ),
+        Command::Policy(PolicyCommand::Rules { all }) => (
+            Request::PolicyRules(oath_protocol::command::PolicyRulesParams { all: *all }),
+            None,
+        ),
+        Command::Policy(PolicyCommand::Withdraw { rule, reason }) => (
+            Request::PolicyRuleRevoke(oath_protocol::command::PolicyRuleRevokeParams {
+                rule_id: rule.id(),
                 reason: reason.clone(),
             }),
             None,
@@ -5988,6 +6079,9 @@ fn print_authority_response(response: &Response) {
             None => println!("not trusted"),
         },
         Response::GrantRevoke => println!("revoked"),
+        Response::GrantList(result) => standing::print_grants(result),
+        Response::PolicyRules(result) => standing::print_rules(result),
+        Response::PolicyRuleRevoke(result) => standing::print_withdrawn(result),
         Response::InstructionsAccept(result) => {
             if result.accepted.is_empty() {
                 println!("nothing to accept: every instruction file of the folder is followed");
@@ -7018,7 +7112,7 @@ mod tests {
     #[test]
     fn every_reference_a_command_takes_is_resolved_before_it_runs() {
         let s = "4f2a1c9b";
-        let commands: [&[&str]; 40] = [
+        let commands: [&[&str]; 45] = [
             &[s],
             &["session", "prompt", s, "hi"],
             &["session", "resume", s],
@@ -7086,6 +7180,12 @@ mod tests {
             &["approval", "resolve", s, "once"],
             &["approval", "show", s],
             &["operation", "resolve", s, "--happened"],
+            // Grants and rules by their short ids.
+            &["grant", "list", "--session", s],
+            &["grant", "revoke", s, "--reason", "x"],
+            &["policy", "withdraw", s],
+            &["policy", "rules"],
+            &["grant", "list"],
             &["--new"],
             &["last"],
             &["--from-start", s],
@@ -7097,12 +7197,14 @@ mod tests {
             let references = references_of(&cli.command);
             let named = references.sessions.len()
                 + references.approvals.len()
-                + references.operations.len();
+                + references.operations.len()
+                + references.grants.len()
+                + references.rules.len();
             let expected = usize::from(arguments.contains(&s) || arguments == ["last"]);
             assert_eq!(named, expected, "{arguments:?}");
             found += named;
         }
-        assert_eq!(found, 38);
+        assert_eq!(found, 41);
     }
 
     // `oath` with no command opens the shell, `oath

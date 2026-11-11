@@ -253,12 +253,13 @@ pub struct Loaded {
 
 /// The names `files` give: the person's list when their file gives one,
 /// else the system's, else `AGENTS.md` alone (an ordinary value the more
-/// specific layer gives); and `[undo]`, `[memory]`, `[grants]` and `[shell]`,
-/// each of their keys the person's where their file gives it, else the
-/// system's, else its default. A project's `config.toml` is never read for any
-/// of them: a repository neither names the files that instruct an agent,
-/// narrows what a person's undo keeps, nor names a source memory is sent to or
-/// the grants a session starts with. A file set aside whole gives nothing.
+/// specific layer gives); and `[undo]`, `[memory]`, `[grants]`, `[shell]`,
+/// `[sandbox]` and `[python]`, each of their keys the person's where their file
+/// gives it, else the system's, else its default. A project's `config.toml` is
+/// never read for any of them: a repository neither names the files that
+/// instruct an agent, narrows what a person's undo keeps, names a source memory
+/// is sent to or the grants a session starts with, nor bounds the host's
+/// kernels. A file set aside whole gives nothing.
 #[must_use]
 pub fn load(files: &ConfigFiles) -> Loaded {
     let mut out = Loaded::default();
@@ -274,7 +275,8 @@ pub fn load(files: &ConfigFiles) -> Loaded {
                 out.settings = out
                     .settings
                     .with(&values.memory, &values.grants, &values.shell)
-                    .with_sandbox(&values.sandbox);
+                    .with_sandbox(&values.sandbox)
+                    .with_python(&values.python);
             }
             FileState::SetAside { error, .. } => {
                 out.notices.push(error.clone());
@@ -331,6 +333,8 @@ pub struct ConfigValues {
     pub shell: crate::settings::ShellKeys,
     /// `[sandbox]`'s keys.
     pub sandbox: crate::settings::SandboxKeys,
+    /// `[python]`'s keys.
+    pub python: crate::settings::PythonKeys,
 }
 
 impl ConfigValues {
@@ -367,6 +371,7 @@ impl ConfigValues {
             &self.shell,
         ));
         out.extend(crate::settings::sandbox_entries(&self.sandbox));
+        out.extend(crate::settings::python_entries(&self.python));
         out
     }
 }
@@ -402,6 +407,7 @@ pub const CONFIG_KEYS: &[&str] = &[
     "grants",
     "shell",
     "sandbox",
+    "python",
 ];
 
 /// The keys `[undo]` reads.
@@ -486,7 +492,7 @@ pub fn parse_config(
 }
 
 /// Read a `config.toml`'s text: `[instructions]`, `[undo]`, `[memory]`,
-/// `[grants]` and `[shell]`, a notice for each key this build does not
+/// `[grants]`, `[shell]`, `[sandbox]` and `[python]`, a notice for each key this build does not
 /// read, each naming its nearest known key.
 ///
 /// # Errors
@@ -532,6 +538,9 @@ pub fn parse_config_values(text: &str) -> Result<(ConfigValues, Vec<ConfigFault>
     }
     if let Some(sandbox) = table.get("sandbox") {
         values.sandbox = crate::settings::parse_sandbox(sandbox, &mut notices)?;
+    }
+    if let Some(python) = table.get("python") {
+        values.python = crate::settings::parse_python(python, &mut notices)?;
     }
     if let Some(instructions) = table.get("instructions") {
         values.names = parse_instructions(instructions, &mut notices)?;

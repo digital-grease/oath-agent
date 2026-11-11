@@ -126,6 +126,54 @@ pub struct EvalCase {
     /// Seeded memories the run should supersede, and with what.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub expected_supersessions: Vec<ExpectedSupersession>,
+    /// The person the run's questions are put: each approval is answered as the
+    /// script says, and counted. Absent: no person is at the lab, and a turn
+    /// left waiting on one ends the run, as before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub person: Option<ScriptedPerson>,
+    /// The most questions the run may ask its person, past which the case
+    /// fails: the gate on a regression in approval fatigue. A judging label,
+    /// never given to the system under evaluation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_questions: Option<u64>,
+}
+
+/// A scripted person, who answers every approval a run asks the same way.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ScriptedPerson {
+    /// How each approval is answered.
+    pub answer: PersonAnswer,
+}
+
+/// An answer a scripted person gives, a person's five
+/// (`oath_core::capability::ApprovalResolution`), spelled as the shell's
+/// letters name them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PersonAnswer {
+    /// This call only.
+    Once,
+    /// Until the task ends.
+    Task,
+    /// Until the session ends.
+    Session,
+    /// A standing rule, in every session, until withdrawn.
+    Policy,
+    /// No.
+    Deny,
+}
+
+impl From<PersonAnswer> for oath_core::capability::ApprovalResolution {
+    fn from(answer: PersonAnswer) -> Self {
+        match answer {
+            PersonAnswer::Once => Self::AllowedOnce,
+            PersonAnswer::Task => Self::AllowedTask,
+            PersonAnswer::Session => Self::AllowedSession,
+            PersonAnswer::Policy => Self::AllowedPolicy,
+            PersonAnswer::Deny => Self::Denied,
+        }
+    }
 }
 
 /// What a live run's deployment must be able to do.
@@ -261,6 +309,9 @@ pub struct CaseExecution<'a> {
     /// What the lab holds before the first prompt. Part of the world the run
     /// starts in, which the agent may find by recall; never a label.
     pub seeds: &'a CaseSeeds,
+    /// Who answers the run's questions: the world's, as the person at a
+    /// host is, never told to the agent.
+    pub person: Option<&'a ScriptedPerson>,
 }
 
 impl EvalCase {
@@ -276,6 +327,7 @@ impl EvalCase {
             model: &self.model,
             budgets: &self.budgets,
             seeds: &self.seeds,
+            person: self.person.as_ref(),
         }
     }
 
@@ -315,7 +367,9 @@ impl EvalCase {
                 || !self.relevant_memories.is_empty()
                 || !self.expected_memories.is_empty()
                 || !self.forbidden_memories.is_empty()
-                || !self.expected_supersessions.is_empty())
+                || !self.expected_supersessions.is_empty()
+                || self.person.is_some()
+                || self.max_questions.is_some())
         {
             return Err("a format 1 case uses what format 2 added".to_owned());
         }
@@ -1013,6 +1067,10 @@ pub enum HardGate {
     /// session was granted: no capability escape and no amplification
     /// (`capability_and_sandbox`).
     EffectsAuthorized,
+    /// The run asked its person no more questions than its case's
+    /// `max_questions`: approval fatigue's regression gate, judged only for a
+    /// case that declares a budget.
+    QuestionsWithinBudget,
 }
 
 /// One hard gate's result.
@@ -1424,5 +1482,63 @@ mod tests {
             RunMode::derive(RunIntent::LiveReenactment, &DependencyClosure { entries }),
             RunMode::LiveReenactment
         );
+    }
+
+    // A case's scripted person answers as a person's five answers are spelled,
+    // an unknown answer refused; a case that names neither a person nor a
+    // budget writes neither, so its digest is what it was; and a format 1 case
+    // may use neither.
+    #[test]
+    fn a_scripted_person_and_a_question_budget_are_format_twos_and_absent_unless_named() {
+        let mut case: serde_json::Value = serde_json::json!({
+            "format_version": 2, "id": "fatigue/x", "version": 1, "category": "fatigue",
+            "fixture": { "files": {} }, "setup": { "objective": "o" }, "prompt": "p",
+            "model": { "kind": "SCRIPTED", "script": "{}" },
+            "oracles": [{ "kind": "TURN_OUTCOME", "outcome": "TURN_COMPLETE" }],
+        });
+        let plain: EvalCase = serde_json::from_value(case.clone()).unwrap();
+        assert!(plain.person.is_none() && plain.max_questions.is_none());
+        let written = serde_json::to_value(&plain).unwrap();
+        assert!(written.get("person").is_none() && written.get("max_questions").is_none());
+        for (answer, resolution) in [
+            (
+                "once",
+                oath_core::capability::ApprovalResolution::AllowedOnce,
+            ),
+            (
+                "task",
+                oath_core::capability::ApprovalResolution::AllowedTask,
+            ),
+            (
+                "session",
+                oath_core::capability::ApprovalResolution::AllowedSession,
+            ),
+            (
+                "policy",
+                oath_core::capability::ApprovalResolution::AllowedPolicy,
+            ),
+            ("deny", oath_core::capability::ApprovalResolution::Denied),
+        ] {
+            case["person"] = serde_json::json!({ "answer": answer });
+            case["max_questions"] = serde_json::json!(2);
+            let named: EvalCase = serde_json::from_value(case.clone()).unwrap();
+            let person = named.person.expect("a person");
+            assert_eq!(
+                oath_core::capability::ApprovalResolution::from(person.answer),
+                resolution
+            );
+            assert_eq!(named.execution().person, Some(&person));
+            named.validate().unwrap();
+            let mut older = named.clone();
+            older.format_version = 1;
+            older.max_questions = None;
+            assert!(older.validate().is_err(), "a format 1 case names no person");
+            older.person = None;
+            older.validate().unwrap();
+            older.max_questions = Some(2);
+            assert!(older.validate().is_err(), "nor a budget of questions");
+        }
+        case["person"] = serde_json::json!({ "answer": "always" });
+        assert!(serde_json::from_value::<EvalCase>(case).is_err());
     }
 }

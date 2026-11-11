@@ -74,6 +74,11 @@ pub trait Renderer: Send {
                 }
             }
         }
+        // A task its daemon did not continue by itself, waiting for the
+        // person, who is told why.
+        if let Some(held) = &snapshot.session.held {
+            self.line(&format!("held      {}", held_line(held)));
+        }
         if snapshot.usage.invocations > 0 {
             self.line(&format!(
                 "usage     {} in / {} out over {} invocation(s)",
@@ -509,6 +514,12 @@ pub fn describe(frame: &EventFrame) -> String {
             .get("outcome")
             .and_then(|value| value.as_str())
             .map(|outcome| format!("  turn {outcome}")),
+        // A task its daemon did not continue by itself.
+        "task.continuation.held" => {
+            serde_json::from_value::<oath_protocol::dto::HeldTask>(frame.data.clone())
+                .ok()
+                .map(|held| format!("  {}", held_line(&held)))
+        }
         _ => None,
     };
     detail.unwrap_or_else(|| format!("  {}", frame.event))
@@ -903,7 +914,7 @@ pub fn session_line(session: &oath_protocol::dto::SessionSummary) -> String {
         oath_core::ids::short_form(&session.session_id),
         session.updated_at.to_rfc3339()
     );
-    match &session.unreadable {
+    let line = match &session.unreadable {
         Some(why) => format!("{head}  unreadable: {}", reveal(&cut(why, 200))),
         None => format!(
             "{head}  {}  {}",
@@ -913,6 +924,55 @@ pub fn session_line(session: &oath_protocol::dto::SessionSummary) -> String {
                 |objective| cut(objective, LISTED_OBJECTIVE)
             ))
         ),
+    };
+    // A session whose task a daemon held for its person says so, and why.
+    match &session.held {
+        Some(held) => format!("{line}  [held: {}]", held_reason(held)),
+        None => line,
+    }
+}
+
+/// Why a daemon held an interrupted task for its person, in words: its host
+/// down an hour or more, for how long where that is known, or its turns
+/// interrupted too many times in a row.
+#[must_use]
+pub fn held_reason(held: &oath_protocol::dto::HeldTask) -> String {
+    use oath_protocol::dto::ContinuationHeldReason as Reason;
+    match (held.reason, held.down_seconds) {
+        (Reason::DownTooLong, Some(down)) => {
+            format!("the host was down {}, longer than an hour", time_down(down))
+        }
+        (Reason::DownTooLong, None) => "how long the host was down is not known".to_owned(),
+        (Reason::InterruptedRepeatedly, _) => format!(
+            "its last {} turns were each interrupted, so it is not continued by itself",
+            held.in_a_row
+        ),
+    }
+}
+
+/// The line the shell shows for a task a daemon held, in its snapshot and
+/// as the hold's frame arrives: why, and that `:resume` continues it.
+#[must_use]
+pub fn held_line(held: &oath_protocol::dto::HeldTask) -> String {
+    format!(
+        "waiting for you: {}; `:resume` continues",
+        held_reason(held)
+    )
+}
+
+/// How long a host was down, as a person reads it: seconds under a
+/// minute, minutes under an hour, then hours and minutes, then days and
+/// hours.
+#[must_use]
+pub fn time_down(seconds: u64) -> String {
+    const MINUTE: u64 = 60;
+    const HOUR: u64 = 60 * MINUTE;
+    const DAY: u64 = 24 * HOUR;
+    match seconds {
+        s if s < MINUTE => format!("{s} s"),
+        s if s < HOUR => format!("{} min", s / MINUTE),
+        s if s < DAY => format!("{} h {} min", s / HOUR, s % HOUR / MINUTE),
+        s => format!("{} d {} h", s / DAY, s % DAY / HOUR),
     }
 }
 
@@ -941,6 +1001,7 @@ mod tests {
             workspace: Some("/work/\u{202E}folder".to_owned()),
             objective: Some(format!("{}  and  more", "x".repeat(70))),
             unreadable: None,
+            held: None,
         };
         let line = session_line(&session);
         assert!(
@@ -1079,6 +1140,7 @@ mod tests {
                 workspace: None,
                 objective: None,
                 unreadable: None,
+                held: None,
             },
             root_task: None,
             active_tasks: Vec::new(),
@@ -1337,6 +1399,7 @@ mod tests {
                 workspace: None,
                 objective: None,
                 unreadable: None,
+                held: None,
             },
             root_task: Some(oath_protocol::dto::TaskSummary {
                 task_id,
@@ -1840,6 +1903,81 @@ mod tests {
         );
     }
 
+    // A task a daemon held for its person says why, in the snapshot, as its
+    // hold arrives and in a listing, and that `:resume` continues it; how long
+    // the host was down reads as a person reads it.
+    #[test]
+    fn a_held_task_says_why_it_waits_and_that_resume_continues_it() {
+        use oath_protocol::dto::{ContinuationHeldReason, HeldTask};
+        let down = HeldTask {
+            task_id: oath_core::ids::TaskId::generate(),
+            turn_id: oath_core::ids::TurnId::generate(),
+            reason: ContinuationHeldReason::DownTooLong,
+            down_seconds: Some(3 * 3600 + 12 * 60 + 9),
+            in_a_row: 1,
+        };
+        assert_eq!(
+            held_line(&down),
+            "waiting for you: the host was down 3 h 12 min, longer than an hour; `:resume` \
+             continues"
+        );
+        let repeated = HeldTask {
+            reason: ContinuationHeldReason::InterruptedRepeatedly,
+            down_seconds: Some(40),
+            in_a_row: 3,
+            ..down.clone()
+        };
+        assert_eq!(
+            held_reason(&repeated),
+            "its last 3 turns were each interrupted, so it is not continued by itself"
+        );
+        let unknown = HeldTask {
+            down_seconds: None,
+            ..down.clone()
+        };
+        assert_eq!(
+            held_reason(&unknown),
+            "how long the host was down is not known"
+        );
+        for (seconds, said) in [
+            (59, "59 s"),
+            (60, "1 min"),
+            (3599, "59 min"),
+            (3600, "1 h 0 min"),
+            (86_399, "23 h 59 min"),
+            (90_000, "1 d 1 h"),
+        ] {
+            assert_eq!(time_down(seconds), said);
+        }
+
+        let arrived = describe(&frame(
+            PublicEvent::TaskContinuationHeld,
+            serde_json::to_value(&down).unwrap(),
+        ));
+        assert_eq!(arrived, format!("  {}", held_line(&down)));
+
+        let mut snapshot = snapshot_with(Vec::new());
+        snapshot.session.held = Some(down.clone());
+        let mut lines = Lines(Vec::new());
+        lines.snapshot(&snapshot, false);
+        assert!(
+            lines.0.contains(&format!("held      {}", held_line(&down))),
+            "{:?}",
+            lines.0
+        );
+        let mut session = snapshot.session.clone();
+        assert!(
+            session_line(&session)
+                .ends_with("[held: the host was down 3 h 12 min, longer than an hour]")
+        );
+        session.held = None;
+        assert!(!session_line(&session).contains("held"));
+        snapshot.session.held = None;
+        let mut lines = Lines(Vec::new());
+        lines.snapshot(&snapshot, false);
+        assert!(!lines.0.iter().any(|line| line.starts_with("held")));
+    }
+
     fn snapshot_with(pending: Vec<oath_protocol::dto::PendingApproval>) -> SessionSnapshot {
         let now = oath_core::time::Timestamp::UNIX_EPOCH;
         SessionSnapshot {
@@ -1854,6 +1992,7 @@ mod tests {
                 workspace: None,
                 objective: None,
                 unreadable: None,
+                held: None,
             },
             root_task: None,
             active_tasks: Vec::new(),

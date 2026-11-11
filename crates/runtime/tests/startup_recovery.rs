@@ -2056,3 +2056,312 @@ fn a_hosts_start_removes_what_an_environment_made_again_set_aside() {
     }
     let _ = recovered;
 }
+
+// ── A stale task waits ──
+
+impl Lab {
+    /// Start a host as `kind` after one whose `host.lock` record last beat
+    /// at `heartbeat`, as a daemon or a command that took the lock reads it.
+    fn start_after(
+        &self,
+        kind: HostKind,
+        heartbeat: Option<Timestamp>,
+    ) -> (InProcessSessionRuntime, Recovered) {
+        let mut recovery = HostRecovery::begin_after(
+            kind,
+            Arc::clone(&self.db),
+            Arc::clone(&self.writer),
+            Arc::clone(&self.artifacts),
+            self.clock.clone(),
+            heartbeat,
+        )
+        .unwrap();
+        recovery.before_runtime(self.dir.path(), &self.cas).unwrap();
+        let runtime = self.runtime();
+        let recovered = recovery.finish(&runtime).unwrap();
+        (runtime, recovered)
+    }
+
+    /// A root turn its host was running when it died, with an exec sent,
+    /// not yet recovered.
+    fn left_running(&self, session: &Session) -> TurnId {
+        let turn = self.running_turn(session);
+        self.call(
+            session,
+            turn,
+            "exec",
+            serde_json::json!({ "program": "touch", "args": ["sent"] }),
+            RecoveryStrategy::NonIdempotentAmbiguous,
+            Reached::Dispatched(Vec::new()),
+        );
+        turn
+    }
+
+    /// When the store's latest event was committed.
+    fn latest_event_at(&self) -> Timestamp {
+        self.events(&EventQuery::default())
+            .last()
+            .unwrap()
+            .recorded_at
+    }
+
+    /// The ending `turn_id`'s `turn.completed` recorded.
+    fn ending(&self, turn_id: TurnId) -> oath_core::session::TurnEnding {
+        self.events(&EventQuery::for_stream(StreamRef::turn(turn_id)))
+            .into_iter()
+            .find_map(|e| match e.payload {
+                DomainEvent::TurnCompleted(done) => done.ending,
+                _ => None,
+            })
+            .expect("the turn ended saying why")
+    }
+
+    /// The latest `recovery.started`'s record of the host before it.
+    fn previous_host_last_alive_at(&self) -> Option<Timestamp> {
+        self.events(&EventQuery::for_stream(StreamRef::system()))
+            .into_iter()
+            .rev()
+            .find_map(|e| match e.payload {
+                DomainEvent::RecoveryStarted(started) => Some(started.previous_host_last_alive_at),
+                _ => None,
+            })
+            .expect("a recovery was recorded")
+    }
+
+    /// Every `task.continuation.held` of `session`, with its envelope.
+    fn holds(&self, session: SessionId) -> Vec<EventEnvelope> {
+        self.events(&EventQuery::for_session(session))
+            .into_iter()
+            .filter(|e| matches!(e.payload, DomainEvent::TaskContinuationHeld(_)))
+            .collect()
+    }
+
+    fn held_now(&self, session: SessionId) -> Option<oath_core::event::TaskContinuationHeld> {
+        oath_runtime::interruption::held_now(
+            &self.db,
+            &oath_store::SqliteEventStore::from_writer(&self.writer),
+            session,
+        )
+        .unwrap()
+    }
+}
+
+fn hold_of(event: &EventEnvelope) -> &oath_core::event::TaskContinuationHeld {
+    match &event.payload {
+        DomainEvent::TaskContinuationHeld(held) => held,
+        other => panic!("{other:?}"),
+    }
+}
+
+// The recovery that interrupts a dead host's turn keeps that host's last sign
+// of life, the later of the heartbeat its `host.lock` record held and the
+// latest event before the recovery, on `recovery.started` and on the turn's
+// ending; a host that left no heartbeat is judged by its latest event alone.
+#[test]
+fn a_recovery_keeps_the_dead_hosts_last_sign_of_life_the_later_of_its_heartbeat_and_latest_event() {
+    let lab = Lab::new();
+    let (_, session) = lab.talked(1, &[]);
+
+    // A heartbeat after the host's latest event: it was alive, and idle.
+    let beaten = lab.left_running(&session);
+    let heartbeat =
+        Timestamp::from_unix_nanos(lab.latest_event_at().unix_nanos() + 30_000_000_000).unwrap();
+    lab.clock.advance(std::time::Duration::from_secs(600));
+    lab.start_after(HostKind::Daemon, Some(heartbeat));
+    let ending = lab.ending(beaten);
+    assert_eq!(ending.host_last_alive_at, Some(heartbeat));
+    assert_eq!(ending.detail, oath_runtime::recovery::INTERRUPTED_DETAIL);
+    assert_eq!(lab.previous_host_last_alive_at(), Some(heartbeat));
+
+    // A heartbeat before its latest event: the event is the later sign.
+    let busy = lab.left_running(&session);
+    let latest = lab.latest_event_at();
+    let stale = Timestamp::from_unix_nanos(latest.unix_nanos() - 300_000_000_000).unwrap();
+    lab.clock.advance(std::time::Duration::from_secs(600));
+    lab.start_after(HostKind::Daemon, Some(stale));
+    assert_eq!(lab.ending(busy).host_last_alive_at, Some(latest));
+    assert_eq!(lab.previous_host_last_alive_at(), Some(latest));
+
+    // No heartbeat, a host older than the record: its latest event alone,
+    // an embedded command's recovery as a daemon's.
+    let unbeaten = lab.left_running(&session);
+    let latest = lab.latest_event_at();
+    lab.clock.advance(std::time::Duration::from_secs(600));
+    lab.start_after(HostKind::Embedded, None);
+    assert_eq!(lab.ending(unbeaten).host_last_alive_at, Some(latest));
+    assert_eq!(lab.previous_host_last_alive_at(), Some(latest));
+}
+
+// A recovery that finds no turn a dead host left running interrupts nothing,
+// and records no host's last sign of life.
+#[test]
+fn a_recovery_that_finds_nothing_running_records_no_last_sign_of_life() {
+    let lab = Lab::new();
+    let (_, _session) = lab.talked(1, &[]);
+    lab.start_after(HostKind::Daemon, Some(lab.clock.now()));
+    assert_eq!(lab.previous_host_last_alive_at(), None);
+}
+
+// 's test: a host dies; an in-process command recovers the store an hour later,
+// overwriting the lock's record; a daemon started a minute after that holds the
+// task `DOWN_TOO_LONG`, measured from the dead host's recorded last sign of
+// life and not from the in-process recovery, records the hold once however
+// often it starts, and the person's resume continues it.
+#[test]
+fn a_task_whose_host_was_down_an_hour_waits_measured_from_the_dead_hosts_last_sign_of_life() {
+    let lab = Lab::new();
+    let (_, session) = lab.talked(1, &[]);
+    let turn = lab.left_running(&session);
+    let died = lab.latest_event_at();
+
+    lab.clock.advance(std::time::Duration::from_secs(60 * 60));
+    // An in-process command continues nothing, and asks nothing of the
+    // rule.
+    lab.start_after(HostKind::Embedded, Some(died));
+    assert_eq!(lab.ending(turn).host_last_alive_at, Some(died));
+
+    lab.clock.advance(std::time::Duration::from_secs(60));
+    let daemon = lab.runtime();
+    assert!(daemon.continuable_sessions().unwrap().is_empty());
+    let holds = lab.holds(session.id);
+    assert_eq!(holds.len(), 1, "{holds:?}");
+    let held = hold_of(&holds[0]);
+    assert_eq!(
+        held.reason,
+        oath_core::session::ContinuationHeldReason::DownTooLong
+    );
+    assert_eq!(held.turn_id, turn);
+    assert_eq!(held.task_id, session.task);
+    assert_eq!(held.in_a_row, 1);
+    let down = held.down_seconds.expect("its time down was measured");
+    assert!((3660..3720).contains(&down), "{down}");
+    assert_eq!(holds[0].stream, StreamRef::session(session.id));
+    assert_eq!(holds[0].principal_id, None, "the host's act, no person's");
+    let interrupted_by = lab
+        .events(&EventQuery::for_stream(StreamRef::turn(turn)))
+        .into_iter()
+        .find(|e| matches!(e.payload, DomainEvent::TurnCompleted(_)))
+        .unwrap();
+    assert_eq!(holds[0].causation_id, Some(interrupted_by.id));
+    assert_eq!(lab.held_now(session.id).as_ref(), Some(held));
+
+    // Held once, however many daemons start while it waits.
+    lab.clock.advance(std::time::Duration::from_secs(60));
+    assert!(lab.runtime().continuable_sessions().unwrap().is_empty());
+    assert_eq!(lab.holds(session.id).len(), 1);
+
+    // The person's resume continues it, and it is held no longer.
+    let resumed = lab.scripted(&[text("continued at the person's asking")]);
+    let outcome = block_on(resumed.resume(session.id, Cancellation::new())).unwrap();
+    assert_eq!(outcome.outcome, LoopOutcome::TurnComplete);
+    assert_eq!(lab.held_now(session.id), None);
+
+    // Interrupted again and stale again, it is held again: once for each
+    // interrupted turn, not once for the task.
+    let again = lab.left_running(&session);
+    let died = lab.latest_event_at();
+    lab.clock
+        .advance(std::time::Duration::from_secs(2 * 60 * 60));
+    lab.start_after(HostKind::Embedded, Some(died));
+    assert!(lab.runtime().continuable_sessions().unwrap().is_empty());
+    let holds = lab.holds(session.id);
+    assert_eq!(holds.len(), 2, "{holds:?}");
+    assert_eq!(hold_of(&holds[1]).turn_id, again);
+    assert_eq!(
+        lab.held_now(session.id).map(|held| held.turn_id),
+        Some(again)
+    );
+}
+
+// A held task's session that its person paused is not shown held: what it waits
+// on is the person's resume of the session.
+#[test]
+fn a_held_task_of_a_paused_session_is_not_shown_held() {
+    let lab = Lab::new();
+    let (_, session) = lab.talked(1, &[]);
+    lab.left_running(&session);
+    let died = lab.latest_event_at();
+    lab.clock
+        .advance(std::time::Duration::from_secs(2 * 60 * 60));
+    let (daemon, _) = lab.start_after(HostKind::Daemon, Some(died));
+    assert!(daemon.continuable_sessions().unwrap().is_empty());
+    assert!(lab.held_now(session.id).is_some());
+    daemon.pause(session.principal, session.id).unwrap();
+    assert_eq!(lab.held_now(session.id), None);
+}
+
+// A daemon starting less than an hour after the host's last sign of life
+// continues the task by itself, and holds nothing.
+#[test]
+fn a_task_whose_host_was_down_under_an_hour_is_continued_by_itself() {
+    let lab = Lab::new();
+    let (_, session) = lab.talked(1, &[]);
+    lab.left_running(&session);
+    let died = lab.latest_event_at();
+    lab.clock.advance(std::time::Duration::from_secs(59 * 60));
+    let (daemon, _) = lab.start_after(HostKind::Daemon, Some(died));
+    assert_eq!(daemon.continuable_sessions().unwrap(), vec![session.id]);
+    assert!(lab.holds(session.id).is_empty());
+    assert_eq!(lab.held_now(session.id), None);
+}
+
+// A turn interrupted by a host older than the record, its time never kept, is
+// held as down too long with its time unknown: the reading that waits.
+#[test]
+fn a_task_whose_interruption_kept_no_time_waits_its_time_down_unknown() {
+    let lab = Lab::new();
+    let (_, session) = lab.talked(1, &[]);
+    let turn = lab.running_turn(&session);
+    lab.writer
+        .commit(
+            NewEvent::builder(
+                StreamRef::turn(turn),
+                lab.clock.now(),
+                DomainEvent::TurnCompleted(oath_core::event::TurnCompleted::plain(
+                    turn,
+                    LoopOutcome::Interrupted,
+                )),
+            )
+            .principal(session.principal)
+            .session(session.id)
+            .task(session.task)
+            .agent(session.agent)
+            .build(),
+            vec![StateMutation::CompleteTurn {
+                turn_id: turn,
+                status: TurnStatus::Failed,
+            }],
+        )
+        .unwrap();
+    assert!(lab.runtime().continuable_sessions().unwrap().is_empty());
+    let holds = lab.holds(session.id);
+    assert_eq!(holds.len(), 1);
+    assert_eq!(
+        hold_of(&holds[0]).reason,
+        oath_core::session::ContinuationHeldReason::DownTooLong
+    );
+    assert_eq!(hold_of(&holds[0]).down_seconds, None);
+}
+
+// The three-in-a-row case, which told no one before, records its hold,
+// `INTERRUPTED_REPEATEDLY`, with the count and the time down, though its host
+// was down a moment.
+#[test]
+fn a_task_interrupted_three_times_in_a_row_records_why_it_waits() {
+    let lab = Lab::new();
+    let (_, session) = lab.talked(1, &[]);
+    for _ in 0..3 {
+        lab.interrupt(&session);
+    }
+    assert!(lab.runtime().continuable_sessions().unwrap().is_empty());
+    let holds = lab.holds(session.id);
+    assert_eq!(holds.len(), 1);
+    let held = hold_of(&holds[0]);
+    assert_eq!(
+        held.reason,
+        oath_core::session::ContinuationHeldReason::InterruptedRepeatedly
+    );
+    assert_eq!(held.in_a_row, 3);
+    assert!(held.down_seconds.is_some_and(|down| down < 60), "{held:?}");
+    assert_eq!(lab.held_now(session.id).as_ref(), Some(held));
+}

@@ -301,3 +301,67 @@ fn a_clean_restart_works_on_a_command_line_host_and_a_plain_one_finds_no_kernel(
     );
     assert!(requested_ends(&events).is_empty(), "no kernel was running");
 }
+
+// `oath status` and `oath daemon status` list a serving daemon's live kernels,
+// each with its session, beside the bounds `[python]` gives; once no host runs,
+// none is live, whatever the store last recorded of a host that died.
+#[test]
+fn status_lists_a_serving_daemons_live_kernels_and_the_kernels_bounds() {
+    let lab = Lab::new();
+    std::fs::create_dir_all(lab.path("config/oath")).unwrap();
+    std::fs::write(
+        lab.path("config/oath/config.toml"),
+        "schema_version = 1\n[python]\nmax_kernels = 2\nidle_minutes = 45\n",
+    )
+    .unwrap();
+    let session = lab.session();
+    let daemon = lab.daemon(&[python("kept = 7"), answer("set")]);
+    let id = session.to_string();
+    succeed(
+        lab.oath(&["--daemon", "session", "prompt", &id, "set it"]),
+        "the prompt",
+    );
+    let kernel = lab
+        .events()
+        .into_iter()
+        .find_map(|e| match e.payload {
+            DomainEvent::KernelStarted(started) => Some(started.kernel_id),
+            _ => None,
+        })
+        .expect("a kernel started");
+    let bounds = "at most 2 at once, each ended after 45 minutes unused";
+    let status = succeed(lab.oath(&["status"]), "status");
+    assert!(
+        status.contains(&format!("kernels   1 live, {bounds}\n")),
+        "{status}"
+    );
+    assert!(
+        status.contains(&format!("          {kernel} of {session}, since ")),
+        "{status}"
+    );
+    let daemon_status = succeed(lab.oath(&["daemon", "status"]), "daemon status");
+    assert!(
+        daemon_status.contains(&format!("kernels  1 live, {bounds}\n")),
+        "{daemon_status}"
+    );
+    assert!(
+        daemon_status.contains(&format!("         {kernel} of {session}, since ")),
+        "{daemon_status}"
+    );
+    // Killed, it leaves its kernel recorded running, as a host's death
+    // does; that is no live kernel.
+    let killed = Command::new("kill")
+        .args(["-KILL", &daemon.0.id().to_string()])
+        .status()
+        .unwrap();
+    assert!(killed.success());
+    drop(daemon);
+    let status = succeed(lab.oath(&["status"]), "status");
+    assert!(
+        status.contains(&format!(
+            "kernels   none live: no host is running ({bounds})"
+        )),
+        "{status}"
+    );
+    assert!(!status.contains(&kernel.to_string()), "{status}");
+}

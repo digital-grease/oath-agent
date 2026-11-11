@@ -752,11 +752,15 @@ fn status(cli: &Cli, endpoint: &Endpoint) -> Result<(), CliError> {
                     oath_protocol::command::ConfigInspectParams {},
                 ))
                 .await;
+            // And which sessions' tasks it held for their person.
+            let listed = client
+                .call(Request::SessionList(crate::held::every_session()))
+                .await;
             client.close().await;
-            Ok((negotiated, inspected))
+            Ok((negotiated, inspected, listed))
         })
     };
-    let (negotiated, inspected) = match reached {
+    let (negotiated, inspected, listed) = match reached {
         Ok(negotiated) => negotiated,
         Err(error) => {
             // Not reachable is an answer, not a crash: asking whether a
@@ -798,6 +802,10 @@ fn status(cli: &Cli, endpoint: &Endpoint) -> Result<(), CliError> {
     if let Some(log) = crate::daemon_log::path(&data_dir) {
         println!("log      {}", log.display());
     }
+    // Its live kernels.
+    for line in crate::python_packages::live_kernel_lines(&data_dir, 9) {
+        println!("{line}");
+    }
     let replaced = daemon_replaced(&data_dir);
     match inspected {
         Ok(Response::ConfigInspect(result)) => {
@@ -812,6 +820,19 @@ fn status(cli: &Cli, endpoint: &Endpoint) -> Result<(), CliError> {
             println!("config   not asked ({error})");
             crate::configuration::print_changes(&[], replaced);
         }
+    }
+    match listed {
+        Ok(Response::SessionList(result)) => {
+            for line in crate::held::lines(&crate::held::held(result.sessions)) {
+                println!("{line}");
+            }
+        }
+        Ok(other) => {
+            return Err(CliError::UnexpectedResponse {
+                method: other.method().as_str(),
+            });
+        }
+        Err(error) => println!("held      not asked ({error})"),
     }
     for capability in &negotiated.capabilities {
         println!("offers   {capability:?}");

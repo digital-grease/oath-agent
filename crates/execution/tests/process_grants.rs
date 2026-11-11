@@ -597,6 +597,82 @@ fn a_persons_standing_answer_lets_a_rule_mint_a_processs_own_grant_and_a_deny_de
     ));
 }
 
+// An answer covers what it says and no more. A `policy` answer to one program's
+// call reaching crates.io:443 is a standing rule for that destination: a later
+// call reaching it is covered, whatever its program's arguments, which the
+// question's reach never named; the same program with other arguments and
+// another destination asks again, as does a call reaching the first destination
+// and another beside it, each question naming what it asks for; and the rule
+// answers no other capability.
+#[test]
+fn a_standing_answer_covers_its_destination_and_another_asks_again() {
+    let lab = Lab::new();
+    let process = lab.process(with_network());
+    assert!(matches!(
+        process.authorize_exec(
+            &lab.context(lab.operation("exec")),
+            &network(&["crates.io:443"])
+        ),
+        Err(CapabilityError::ApprovalRequired { .. })
+    ));
+    let ApprovalOutcome::RuleCreated { rule } = lab
+        .answer(
+            "network.connect",
+            network_scope(&["crates.io:443"]),
+            lab.operation("exec"),
+            ApprovalResolution::AllowedPolicy,
+        )
+        .unwrap()
+    else {
+        panic!("a standing answer is a rule");
+    };
+    assert_eq!(
+        rule.matcher,
+        PolicyMatcher::Capability {
+            capability: "network.connect".parse().unwrap(),
+            resource: ResourceMatch::Scope {
+                resource_scope: network_scope(&["crates.io:443"]),
+            },
+        },
+        "the rule is for the destination asked about alone"
+    );
+    process
+        .authorize_exec(
+            &lab.context(lab.operation("exec")),
+            &network(&["crates.io:443"]),
+        )
+        .expect("the same destination is covered");
+    for (asked, asked_for) in [
+        (&["pypi.org:443"][..], &["pypi.org:443"][..]),
+        (
+            &["crates.io:443", "static.crates.io:443"][..],
+            &["crates.io:443", "static.crates.io:443"][..],
+        ),
+    ] {
+        let refused = process
+            .authorize_exec(&lab.context(lab.operation("exec")), &network(asked))
+            .unwrap_err();
+        assert!(
+            matches!(&refused, CapabilityError::ApprovalRequired { capability, resource_scope, .. }
+                if capability.to_string() == "network.connect"
+                    && *resource_scope == network_scope(asked_for)),
+            "{asked:?} asks again: {refused:?}"
+        );
+    }
+    lab.binding();
+    let other = process
+        .authorize_exec(
+            &lab.context(lab.operation("exec")),
+            &reference(VARIABLE, BINDING),
+        )
+        .unwrap_err();
+    assert!(
+        matches!(&other, CapabilityError::ApprovalRequired { capability, .. }
+            if capability.to_string() != "network.connect"),
+        "{other:?}"
+    );
+}
+
 // "allow once" mints a grant held for the operation that asked, which answers
 // it and no other; the process's own grant is derived from it.
 #[test]

@@ -67,6 +67,12 @@
 //! [`shell::RECAP_LINES`]), and keeps where a later recap replays from;
 //! `:sessions` lists the folder's sessions, one line each
 //! ([`render::session_line`]).
+//!
+//! A task a daemon held for its person is shown with the snapshot, as its
+//! hold arrives and in a listing's line, saying why it waits and how long
+//! its host was down ([`render::held_line`], [`render::held_reason`],
+//! [`render::time_down`]), and `:resume` continues it, the person's
+//! `session.resume`, never a prompt.
 
 #![forbid(unsafe_code)]
 

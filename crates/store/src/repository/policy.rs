@@ -313,6 +313,26 @@ pub fn list_in_force(connection: &Connection) -> StoreResult<Vec<PolicyRule>> {
     Ok(out)
 }
 
+/// Every rule, withdrawn or not, whatever it speaks about, oldest first:
+/// what a person's listing of their standing rules reads, withdrawn ones
+/// shown when asked for. Whose each is, is the caller's to judge from its
+/// scope.
+///
+/// # Errors
+///
+/// Returns [`StoreError::CorruptRow`] if a stored value cannot be decoded.
+pub fn list_all(connection: &Connection) -> StoreResult<Vec<PolicyRule>> {
+    let mut statement = connection.prepare(&format!(
+        "SELECT {COLUMNS} FROM policy_rules ORDER BY created_at, id"
+    ))?;
+    let mut rows = statement.query([])?;
+    let mut out = Vec::new();
+    while let Some(row) = rows.next()? {
+        out.push(from_row(row)?);
+    }
+    Ok(out)
+}
+
 /// The stored `(kind, id)` pair for a scope. `GLOBAL` names no instance.
 fn scope_to_sql(scope: PolicyScope) -> StoreResult<(&'static str, Option<String>)> {
     Ok(match scope {

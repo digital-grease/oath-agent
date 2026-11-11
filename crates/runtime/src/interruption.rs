@@ -12,13 +12,23 @@
 //! the turn before it stopped with its host and what each of that turn's
 //! calls came to. Each call is also answered in the turn's history by the
 //! event that settled it, as every ended call is.
+//!
+//! A daemon continues a task by itself only when, beside the count, its host
+//! was down for under [`CONTINUE_WITHIN`]: from the last sign of life the
+//! interruption recorded (`TurnEnding.host_last_alive_at`) to the continuing
+//! daemon's start ([`Interruption::continuation`]). A task it does not continue
+//! it records once as `task.continuation.held`, which the listing, the snapshot
+//! and `oath status` read back ([`held_now`]) while nothing has moved the task
+//! since.
 
 use oath_cognition::context::FragmentSource;
 use oath_core::context::{ContextAuthority, ContextPriority, FragmentKind, SemanticRole};
+use oath_core::event::TaskContinuationHeld;
 use oath_core::event::{DomainEvent, EventEnvelope};
-use oath_core::ids::{EventId, OperationId, TaskId, TurnId};
+use oath_core::ids::{EventId, OperationId, SessionId, TaskId, TurnId};
 use oath_core::operation::OperationStatus;
-use oath_core::session::LoopOutcome;
+use oath_core::session::{ContinuationHeldReason, LoopOutcome, SessionStatus, TurnStatus};
+use oath_core::time::Timestamp;
 use oath_store::Database;
 use oath_store::artifact::ArtifactStore;
 use oath_store::repository::operation as operation_repo;
@@ -34,27 +44,198 @@ use crate::error::RuntimeResult;
 /// kills its host must not make every start kill it again.
 pub const AUTOMATIC_LIMIT: u32 = 3;
 
+/// How long a task's host may have been down for a daemon to continue the
+/// task by itself: from the last sign of life of the host that ran the
+/// interrupted turn to the continuing daemon's start. At this or longer the
+/// task waits for its person's `session resume`, who is told why.
+///
+/// **Provisional**, a number chosen for it: an hour is a restart, a reboot or a
+/// short outage, after which the person's intent is still the task's; past it
+/// they may have moved on, and decide.
+pub const CONTINUE_WITHIN: std::time::Duration = std::time::Duration::from_secs(60 * 60);
+
 /// A task waiting to be continued after its host's death interrupted its
 /// latest turn.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Interruption {
+    /// The task.
+    pub task_id: TaskId,
+    /// Its latest turn, the one interrupted last.
+    pub turn_id: TurnId,
     /// How many of its turns, latest last, were interrupted in a row.
     pub in_a_row: u32,
     /// What the continuing turn is triggered by: the recovery that
     /// interrupted the latest.
     pub trigger: EventId,
+    /// The latest interruption's own `turn.completed`, which a hold is
+    /// caused by.
+    pub ended_by: EventId,
+    /// The last sign of life of the host that ran the latest turn, as the
+    /// interruption recorded it; `None` for one recorded, or by a host that
+    /// could read none.
+    pub host_last_alive_at: Option<Timestamp>,
     /// What the interrupted turns were answering, which the continuing turn
     /// answers too.
     pub instruction: String,
 }
 
+/// Whether a daemon starting continues an interrupted task by itself, or
+/// holds it for its person, and why.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Continuation {
+    /// Continued by the daemon, in a new turn.
+    ByItself,
+    /// Left for the person's `session resume`.
+    Held {
+        /// Why.
+        reason: ContinuationHeldReason,
+        /// From the host's last sign of life to the daemon's start, where
+        /// one was recorded.
+        down_seconds: Option<u64>,
+    },
+}
+
 impl Interruption {
-    /// Whether a daemon continues it by itself, below [`AUTOMATIC_LIMIT`]
-    /// in a row; a person's `session resume` does in any case.
+    /// What a daemon starting at `started` does with it: continues it by itself
+    /// when its turns were interrupted fewer than [`AUTOMATIC_LIMIT`] times in
+    /// a row and its host was down for under [`CONTINUE_WITHIN`], measured from
+    /// the interruption's recorded time and not from the recovery's, since an
+    /// in-process command may have recovered the store long before; and holds
+    /// it otherwise. One whose time was never recorded is held as down too
+    /// long, its time unknown: the reading that waits.
     #[must_use]
-    pub const fn continues_by_itself(&self) -> bool {
-        self.in_a_row < AUTOMATIC_LIMIT
+    pub fn continuation(&self, started: Timestamp) -> Continuation {
+        rule(self.in_a_row, self.host_last_alive_at, started)
     }
+
+    /// The record of its hold, as `task.continuation.held` carries it.
+    #[must_use]
+    pub const fn held(
+        &self,
+        reason: ContinuationHeldReason,
+        down_seconds: Option<u64>,
+    ) -> TaskContinuationHeld {
+        TaskContinuationHeld {
+            task_id: self.task_id,
+            turn_id: self.turn_id,
+            reason,
+            down_seconds,
+            in_a_row: self.in_a_row,
+        }
+    }
+}
+
+/// What a daemon starting at `started` does with a task whose latest turns
+/// `run` interrupted in a row, latest last ([`interrupted_run`]): the rule
+/// of [`Interruption::continuation`], read from the run's own records, for
+/// a session whose task cannot be judged an [`Interruption`] yet, its child
+/// still waiting on the interrupted root. A run of none is held.
+#[must_use]
+pub fn continuation_of(run: &[&EventEnvelope], started: Timestamp) -> Continuation {
+    let alive = run.last().and_then(|event| match &event.payload {
+        DomainEvent::TurnCompleted(ended) => ended
+            .ending
+            .as_ref()
+            .and_then(|ending| ending.host_last_alive_at),
+        _ => None,
+    });
+    rule(
+        u32::try_from(run.len()).unwrap_or(u32::MAX).max(1),
+        alive,
+        started,
+    )
+}
+
+/// The rule itself: below [`AUTOMATIC_LIMIT`] in a row and down for under
+/// [`CONTINUE_WITHIN`], or held, and why.
+fn rule(in_a_row: u32, alive: Option<Timestamp>, started: Timestamp) -> Continuation {
+    let down = alive.map(|alive| started.saturating_duration_since(alive));
+    let down_seconds = down.map(|down| down.as_secs());
+    if in_a_row >= AUTOMATIC_LIMIT {
+        return Continuation::Held {
+            reason: ContinuationHeldReason::InterruptedRepeatedly,
+            down_seconds,
+        };
+    }
+    match down {
+        Some(down) if down < CONTINUE_WITHIN => Continuation::ByItself,
+        _ => Continuation::Held {
+            reason: ContinuationHeldReason::DownTooLong,
+            down_seconds,
+        },
+    }
+}
+
+/// The hold a session's task is under now, if a daemon held it and nothing
+/// has moved it: the latest `task.continuation.held` on the session's stream,
+/// while the session is active and its root's latest turn is still the one the
+/// hold names, ended. What the listing, the snapshot and `oath status` show; a
+/// person's `session resume`, which starts a new turn, ends it.
+///
+/// # Errors
+///
+/// Returns the store's error.
+pub fn held_now(
+    db: &Database,
+    events: &dyn oath_store::EventStore,
+    session_id: SessionId,
+) -> RuntimeResult<Option<TaskContinuationHeld>> {
+    use oath_store::repository::session as session_repo;
+    let reader = db.reader()?;
+    let Some(session) = session_repo::get(&reader, session_id)? else {
+        return Ok(None);
+    };
+    if session.status != SessionStatus::Active {
+        return Ok(None);
+    }
+    let Some(held) = latest_hold(events, session_id)? else {
+        return Ok(None);
+    };
+    let latest_root = session_repo::list_turns(&reader, session_id)?
+        .into_iter()
+        .rfind(|turn| {
+            turn.agent_id
+                .is_none_or(|agent| agent == turn.root_agent_id)
+        });
+    Ok(latest_root
+        .filter(|turn| turn.id == held.turn_id && turn.status == TurnStatus::Failed)
+        .map(|_| held))
+}
+
+/// The latest `task.continuation.held` on `session_id`'s stream.
+fn latest_hold(
+    events: &dyn oath_store::EventStore,
+    session_id: SessionId,
+) -> RuntimeResult<Option<TaskContinuationHeld>> {
+    Ok(events
+        .read(&oath_store::EventQuery {
+            session_id: Some(session_id),
+            event_type: oath_core::event::EventType::new(HELD_EVENT).ok(),
+            ..oath_store::EventQuery::default()
+        })?
+        .into_iter()
+        .rev()
+        .find_map(|event| match event.payload {
+            DomainEvent::TaskContinuationHeld(held) => Some(held),
+            _ => None,
+        }))
+}
+
+/// `task.continuation.held`'s durable identifier.
+const HELD_EVENT: &str = "task.continuation.held";
+
+/// Whether `session_id`'s stream already records a hold of `turn_id`: a
+/// task is held once, however many daemons start while it waits.
+///
+/// # Errors
+///
+/// Returns the store's error.
+pub fn already_held(
+    events: &dyn oath_store::EventStore,
+    session_id: SessionId,
+    turn_id: TurnId,
+) -> RuntimeResult<bool> {
+    Ok(latest_hold(events, session_id)?.is_some_and(|held| held.turn_id == turn_id))
 }
 
 /// The longest target named for a call, in characters.
@@ -329,5 +510,46 @@ mod tests {
         let target = target_of(&serde_json::json!({ "path": named })).unwrap();
         assert!(target.ends_with("BBB.rs"), "{target}");
         assert_eq!(described("memory.note", None), "memory.note");
+    }
+
+    // A daemon continues an interrupted task by itself only below three in a
+    // row and with its host down for under an hour, measured from the recorded
+    // last sign of life; an hour or more, or no time recorded, holds it; a
+    // clock that went back reads as no time down.
+    #[test]
+    fn a_task_is_continued_by_itself_only_within_the_hour_and_below_the_count() {
+        let at = |seconds: i64| {
+            Timestamp::from_unix_nanos(
+                1_800_000_000_000_000_000 + i128::from(seconds) * 1_000_000_000,
+            )
+            .unwrap()
+        };
+        let down = |in_a_row: u32, alive: Option<i64>, started: i64| {
+            rule(in_a_row, alive.map(at), at(started))
+        };
+        let held = |reason, down_seconds| Continuation::Held {
+            reason,
+            down_seconds,
+        };
+        let within = i64::try_from(CONTINUE_WITHIN.as_secs()).unwrap();
+        assert_eq!(down(1, Some(0), within - 1), Continuation::ByItself);
+        assert_eq!(down(2, Some(0), 0), Continuation::ByItself);
+        assert_eq!(
+            down(1, Some(0), within),
+            held(ContinuationHeldReason::DownTooLong, Some(3600))
+        );
+        assert_eq!(
+            down(1, Some(0), 3 * 3600 + 12 * 60),
+            held(ContinuationHeldReason::DownTooLong, Some(11_520))
+        );
+        assert_eq!(
+            down(1, None, 0),
+            held(ContinuationHeldReason::DownTooLong, None)
+        );
+        assert_eq!(
+            down(AUTOMATIC_LIMIT, Some(0), 5),
+            held(ContinuationHeldReason::InterruptedRepeatedly, Some(5))
+        );
+        assert_eq!(down(1, Some(30), 0), Continuation::ByItself);
     }
 }

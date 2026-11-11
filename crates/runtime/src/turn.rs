@@ -4092,8 +4092,17 @@ impl TurnRunner<'_> {
             task_id: progress.task.id,
             workspace_id: handle.workspace_id,
         };
+        // A kernel waited for, where the host's are all in use, is waited
+        // for no longer than the execution's own timeout.
         let (session, mut in_use) = match python
-            .kernel_for(owner, access, progress.last_event, operation_id)
+            .kernel_for(
+                owner,
+                access,
+                progress.last_event,
+                operation_id,
+                request.timeout(),
+                Some(self.cancellation.watch()),
+            )
             .await
         {
             Ok(given) => given,
@@ -4116,6 +4125,10 @@ impl TurnRunner<'_> {
         let mut calls = SdkCalls::new(self, handle, turn_id, progress, budget, started, None)
             .displaying(session.record.id, operation_id)
             .waiting_inside();
+        // Whether its code waits on its person, for what the host says when
+        // its kernels are all in use.
+        in_use
+            .watching_person(oath_execution::python::kernel::HostCallHandler::person_waits(&calls));
         let ran = session
             .kernel
             .execute(

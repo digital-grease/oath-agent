@@ -15,6 +15,17 @@
 //! `REQUESTED`; or, asked for a clean one, the saved namespace is set aside
 //! (`kernel.namespace.discarded`) and the next kernel restores none of it. The next
 //! kernel starts at the next execution, as a replaced kernel's does.
+//!
+//! The host bounds its kernels as a resource ([`KernelBounds`]). A kernel no
+//! execution has used for `idle_minutes` is saved and ended `IDLE`, a serving host
+//! looking each minute ([`crate::session::SessionRuntime::end_idle_kernels`]); and
+//! when an execution needs a kernel and `max_kernels` run, the least recently used
+//! one no execution is using is saved and ended `EVICTED`, or, with none, the
+//! execution waits for one up to its own timeout. Either is restored at its
+//! session's next execution, whose result says why the earlier one ended. A kernel
+//! an execution runs in, its code waiting on a person's answer among it, is never
+//! ended for either: an execution is given its kernel, and a restart takes one,
+//! under the session's slot, which the host's look and an eviction only ever try.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -37,9 +48,9 @@ use oath_core::kernel::{
 use oath_core::kernel_environment::KernelEnvironment;
 use oath_core::process::CommandLine;
 use oath_core::sensitivity::RetentionClass;
-use oath_core::time::Clock;
+use oath_core::time::{Clock, Timestamp};
 use oath_execution::python::kernel::{
-    INTERRUPT_GRACE, Kernel, KernelError, Restored, SAVE_TIMEOUT,
+    INTERRUPT_GRACE, Kernel, KernelError, PersonWaits, Restored, SAVE_TIMEOUT,
 };
 use oath_execution::python::kernel_env::{
     KernelEnvironmentDir, KernelEnvironments, OnHost, SANDBOX_KERNEL_ENVIRONMENT,
@@ -98,6 +109,143 @@ const RESTART_CALL_WAIT: Duration =
     Duration::from_millis(crate::agents::DEFAULT_CHILD_WALL_TIME_MS)
         .saturating_add(crate::session::CHILD_STOP_GRACE);
 
+/// How long a kernel may go unused before the host saves and ends it,
+/// `IDLE`, in minutes, where `[python] idle_minutes` sets none.
+///
+/// **Provisional**: a number chosen for it.
+pub const IDLE_KERNEL_MINUTES: u64 = 30;
+
+/// The most kernels a host runs at once, where `[python] max_kernels` sets
+/// none.
+///
+/// **Provisional**: a number chosen for it.
+pub const MAX_LIVE_KERNELS: u32 = 4;
+
+/// How often a serving host looks for idle kernels, at most.
+///
+/// **Provisional**: a kernel is ended within a minute of its idle bound, and a
+/// host with nothing idle does almost nothing.
+pub const IDLE_LOOK_EVERY: Duration = Duration::from_secs(60);
+
+/// The variable that, in a build with fault injection alone, makes the
+/// minute of [`KernelBounds`] this many milliseconds: how the fault
+/// matrix's daemon, which keeps the machine's time, ends an idle kernel in
+/// a test's seconds (`kernel.idle_saved` row). A build that serves a person
+/// never reads it.
+pub const KERNEL_MINUTE_FOR_TESTS_VARIABLE: &str = "OATH_TEST_KERNEL_MINUTE_MS";
+
+/// The host's two bounds on its kernels, `[python]`'s.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KernelBounds {
+    /// How many minutes a kernel may go unused, as the setting says it:
+    /// what the next result names.
+    pub idle_minutes: u64,
+    /// How long that is.
+    pub idle: Duration,
+    /// The most kernels the host runs at once.
+    pub max_live: usize,
+}
+
+impl Default for KernelBounds {
+    fn default() -> Self {
+        Self::new(IDLE_KERNEL_MINUTES, MAX_LIVE_KERNELS)
+    }
+}
+
+impl KernelBounds {
+    /// A kernel ended after `idle_minutes` unused, and at most `max_live`
+    /// running; one at the least.
+    #[must_use]
+    pub fn new(idle_minutes: u64, max_live: u32) -> Self {
+        Self {
+            idle_minutes,
+            idle: minute().saturating_mul(u32::try_from(idle_minutes).unwrap_or(u32::MAX)),
+            max_live: usize::try_from(max_live.max(1)).unwrap_or(usize::MAX),
+        }
+    }
+
+    /// How often a serving host looks for idle kernels: each minute, or
+    /// sooner where the idle bound is shorter.
+    #[must_use]
+    pub fn look_every(&self) -> Duration {
+        self.idle.min(IDLE_LOOK_EVERY)
+    }
+}
+
+/// A minute, or in a build with fault injection the milliseconds
+/// [`KERNEL_MINUTE_FOR_TESTS_VARIABLE`] names.
+fn minute() -> Duration {
+    #[cfg(feature = "fault-injection")]
+    if let Some(ms) = std::env::var(KERNEL_MINUTE_FOR_TESTS_VARIABLE)
+        .ok()
+        .and_then(|ms| ms.parse::<u64>().ok())
+        .filter(|ms| *ms > 0)
+    {
+        return Duration::from_millis(ms);
+    }
+    Duration::from_secs(60)
+}
+
+/// The host's places for live kernels: a kernel holds one from before its start
+/// is recorded until it is let go after its end is, so the ledger never shows
+/// more running than the bound.
+#[derive(Debug)]
+struct LivePlaces {
+    max: usize,
+    taken: std::sync::Mutex<usize>,
+    /// Told when a place is given back or an execution leaves its kernel,
+    /// either of which may let an execution waiting for a kernel have one.
+    changed: tokio::sync::Notify,
+}
+
+impl LivePlaces {
+    fn new(max: usize) -> Arc<Self> {
+        Arc::new(Self {
+            max,
+            taken: std::sync::Mutex::new(0),
+            changed: tokio::sync::Notify::new(),
+        })
+    }
+
+    /// A place, if one is free.
+    fn take(self: &Arc<Self>) -> Option<LivePlace> {
+        let mut taken = self
+            .taken
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if *taken >= self.max {
+            return None;
+        }
+        *taken += 1;
+        Some(LivePlace(Arc::clone(self)))
+    }
+
+    /// How many are taken.
+    fn taken(&self) -> usize {
+        *self
+            .taken
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+/// One of the host's places for a live kernel, given back when dropped.
+#[derive(Debug)]
+struct LivePlace(Arc<LivePlaces>);
+
+impl Drop for LivePlace {
+    fn drop(&mut self) {
+        let mut taken = self
+            .0
+            .taken
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *taken = taken.saturating_sub(1);
+        drop(taken);
+        self.0.changed.notify_waiters();
+    }
+}
+
 /// Whose kernel, and against what.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct KernelOwner {
@@ -141,6 +289,21 @@ pub(crate) struct SessionKernel {
     /// The execution running in it, and whether a person asked for it to be
     /// restarted: what a restart reads and waits on.
     in_use: tokio::sync::watch::Sender<KernelUse>,
+    /// Its place among the host's live kernels, given back when the kernel is
+    /// let go: every end is recorded by whoever took it from its slot before
+    /// they let it go, so a place is given back only after its kernel's end is
+    /// in the ledger.
+    _place: LivePlace,
+    /// When an execution last left it, or it started: what its idleness is
+    /// counted from, by the host's clock.
+    last_used: std::sync::Mutex<Timestamp>,
+    /// The running execution's clock of its waits for a person, while one
+    /// runs: what says a session waits on its person.
+    person: std::sync::Mutex<Option<tokio::sync::watch::Receiver<PersonWaits>>>,
+    /// The host's places, told when an execution leaves this kernel.
+    places: Arc<LivePlaces>,
+    /// The host's clock.
+    clock: Arc<dyn Clock>,
 }
 
 /// What a session's kernel is doing, as a restart sees it.
@@ -240,6 +403,34 @@ impl SessionKernel {
         self.in_use
             .send_modify(|kernel_use| kernel_use.broken = true);
     }
+
+    /// Whether it could be ended for idleness or for the host's bound: no
+    /// execution runs in it, so no host call of its code is outstanding, a call
+    /// waiting on a person's answer among them. Read under its session's slot,
+    /// which an execution is given it under and a restart holds throughout, so
+    /// neither can begin while it is ended.
+    fn could_end(&self) -> bool {
+        self.in_use.borrow().running.is_none()
+    }
+
+    /// When an execution last left it.
+    fn last_used(&self) -> Timestamp {
+        *self
+            .last_used
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Whether the execution running in it waits on its person's answer:
+    /// a wait is under way on the clock of the last execution given it,
+    /// which ends every wait it began before it leaves the kernel.
+    fn waits_on_person(&self) -> bool {
+        self.person
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .is_some_and(|waits| waits.borrow().since.is_some())
+    }
 }
 
 /// An execution running in a session's kernel, from the moment it was given
@@ -287,16 +478,35 @@ impl InUse {
     pub(crate) fn broken(&mut self) {
         self.answered = false;
     }
+
+    /// Watch `waits`, the execution's clock of its waits for a person, so
+    /// the host can say how many sessions wait on their people when its
+    /// kernels are all in use.
+    pub(crate) fn watching_person(&self, waits: Option<tokio::sync::watch::Receiver<PersonWaits>>) {
+        *self
+            .session
+            .person
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = waits;
+    }
 }
 
 impl Drop for InUse {
     fn drop(&mut self) {
         let answered = self.answered;
+        // Idle from now: set before the execution is seen to have left it.
+        *self
+            .session
+            .last_used
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = self.session.clock.now();
         self.session.in_use.send_modify(|kernel_use| {
             kernel_use.running = None;
             kernel_use.executing = false;
             kernel_use.answered = answered;
         });
+        // An execution waiting for a kernel may now end this one.
+        self.session.places.changed.notify_waiters();
     }
 }
 
@@ -374,9 +584,14 @@ pub(crate) struct PythonHost {
     roots: crate::roots::RootDirectories,
     data_dir: Option<PathBuf>,
     kernels: std::sync::Mutex<HashMap<SessionId, Slot>>,
+    /// Its bounds.
+    bounds: KernelBounds,
+    /// Its places for live kernels, `bounds.max_live` of them.
+    places: Arc<LivePlaces>,
 }
 
 impl PythonHost {
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         db: Arc<Database>,
         writer: Arc<EventWriter>,
@@ -385,6 +600,7 @@ impl PythonHost {
         supervisor: Arc<ProcessSupervisor>,
         roots: crate::roots::RootDirectories,
         data_dir: Option<PathBuf>,
+        bounds: KernelBounds,
     ) -> Self {
         Self {
             db,
@@ -395,7 +611,24 @@ impl PythonHost {
             roots,
             data_dir,
             kernels: std::sync::Mutex::new(HashMap::new()),
+            bounds,
+            places: LivePlaces::new(bounds.max_live),
         }
+    }
+
+    /// Its bounds.
+    pub(crate) const fn bounds(&self) -> KernelBounds {
+        self.bounds
+    }
+
+    /// Every session's slot, with its session, as they are now.
+    fn slots(&self) -> Vec<(SessionId, Slot)> {
+        self.kernels
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .map(|(session_id, slot)| (*session_id, Arc::clone(slot)))
+            .collect()
     }
 
     fn slot(&self, session_id: SessionId) -> Slot {
@@ -419,12 +652,21 @@ impl PythonHost {
     /// [`InUse`] is held, marked while the session's slot is locked, so a
     /// person's restart either finds the execution running and interrupts
     /// it, or ends the kernel before the execution is given one.
+    ///
+    /// A kernel that starts takes one of the host's places for live kernels: a
+    /// free one, or one the least recently used kernel no execution is using
+    /// gives up, saved and ended `EVICTED`; with none, the execution waits for
+    /// one up to `timeout`, its own, or until `cancel` is raised, and then
+    /// fails, no code having run. A kernel replaced gives its place back before
+    /// the one replacing it takes one.
     pub(crate) async fn kernel_for(
         &self,
         owner: KernelOwner,
         access: WorkspaceAccess,
         caused_by: EventId,
         execution: OperationId,
+        timeout: Duration,
+        cancel: Option<tokio::sync::watch::Receiver<bool>>,
     ) -> RuntimeResult<(Arc<SessionKernel>, InUse)> {
         let slot = self.slot(owner.session_id);
         let mut held = slot.lock().await;
@@ -473,8 +715,9 @@ impl PythonHost {
                 }
             }
         }
+        let place = self.admit(timeout, cancel).await?;
         let wanted = wanted.unwrap_or_else(|| self.wanted_environment(recorded.as_ref()));
-        let started = Arc::new(self.start(owner, access, caused_by, &wanted).await?);
+        let started = Arc::new(self.start(owner, access, caused_by, &wanted, place).await?);
         if packages_changed {
             note(
                 &started,
@@ -568,6 +811,7 @@ impl PythonHost {
         access: WorkspaceAccess,
         caused_by: EventId,
         wanted: &WantedEnvironment,
+        place: LivePlace,
     ) -> RuntimeResult<SessionKernel> {
         let runtime = self.runtime(&owner).await?;
         let own;
@@ -678,6 +922,11 @@ impl PythonHost {
             environment: wanted.digest(),
             restore_note: std::sync::Mutex::new(wanted.note.clone()),
             in_use: tokio::sync::watch::channel(KernelUse::default()).0,
+            _place: place,
+            last_used: std::sync::Mutex::new(self.clock.now()),
+            person: std::sync::Mutex::new(None),
+            places: Arc::clone(&self.places),
+            clock: Arc::clone(&self.clock),
         };
         // A kernel whose restore broke its channel is ended, and nothing runs
         // in it: started empty instead, its first save would replace the
@@ -835,10 +1084,14 @@ impl PythonHost {
                 if let Err(error) = committed {
                     tracing::warn!(%error, "could not record kernel.restored");
                 }
-                let mut said = format!(
+                // Why the kernel that saved it ended, where the host ended
+                // it for idleness or for its bound: the model is told, and
+                // offered no way to keep a kernel alive.
+                let mut said = self.why_ended(&latest).unwrap_or_default();
+                said.push_str(&format!(
                     "a new kernel started; {} variable(s) restored from the last save",
                     restored.restored.len()
-                );
+                ));
                 if !dropped.is_empty() {
                     said.push_str(&format!("; dropped: {}", listed(&dropped)));
                 }
@@ -846,6 +1099,27 @@ impl PythonHost {
             }
         }
         Ok(())
+    }
+
+    /// What the next result says first of the session's kernel that made
+    /// `latest`, when the host ended it `IDLE` or `EVICTED`, read from its
+    /// record, so a later host says it too; `None` for any other end. The
+    /// minutes and the bound named are this host's.
+    fn why_ended(&self, latest: &KernelSnapshot) -> Option<String> {
+        let reader = self.db.reader().ok()?;
+        let saved_by = kernel_repo::get(&reader, latest.kernel_id).ok()??;
+        match saved_by.end_reason? {
+            KernelEndReason::Idle => Some(format!(
+                "the kernel was ended after {} minutes idle; ",
+                self.bounds.idle_minutes
+            )),
+            KernelEndReason::Evicted => Some(format!(
+                "the kernel was ended to make room for another session's, this host running at \
+                 most {} at once; ",
+                self.bounds.max_live
+            )),
+            _ => None,
+        }
     }
 
     /// The handles a saved document names that the host validates for
@@ -1020,6 +1294,178 @@ impl PythonHost {
             unlisted,
             failure: None,
             ended: None,
+        }
+    }
+
+    /// A place for a kernel an execution starts: a free one; else one the least
+    /// recently used kernel that could be ended gives up, saved and ended
+    /// `EVICTED`; else, waiting for a place to be given back or an execution to
+    /// leave its kernel, up to `timeout` or until `cancel` is raised.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError::Refused`] when the wait ends with no place,
+    /// saying how many kernels run and how many of their sessions wait on
+    /// their people's answers.
+    async fn admit(
+        &self,
+        timeout: Duration,
+        mut cancel: Option<tokio::sync::watch::Receiver<bool>>,
+    ) -> RuntimeResult<LivePlace> {
+        let deadline = tokio::time::Instant::now()
+            .checked_add(timeout)
+            .unwrap_or_else(|| tokio::time::Instant::now() + Duration::from_secs(365 * 24 * 3600));
+        loop {
+            // Asked to be told before looking, so a change between the
+            // look and the wait is not missed.
+            let changed = self.places.changed.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            if let Some(place) = self.places.take() {
+                return Ok(place);
+            }
+            if self.evict_least_recent().await {
+                continue;
+            }
+            let cancelled = async {
+                match cancel.as_mut() {
+                    Some(cancel) => {
+                        let _ = cancel.wait_for(|raised| *raised).await;
+                    }
+                    None => std::future::pending().await,
+                }
+            };
+            tokio::select! {
+                () = &mut changed => {}
+                () = cancelled => {
+                    return Err(RuntimeError::Refused(
+                        "the turn was cancelled while its execution waited for one of the \
+                         host's kernels"
+                            .to_owned(),
+                    ));
+                }
+                () = tokio::time::sleep_until(deadline) => {
+                    return Err(RuntimeError::Refused(format!(
+                        "the host's kernels are all in use: {} run, at most {} at once, {} of \
+                         them for sessions waiting on their people's answers; this execution \
+                         waited {} s, its timeout, for one to be released",
+                        self.places.taken(),
+                        self.bounds.max_live,
+                        self.waiting_on_people(),
+                        timeout.as_secs()
+                    )));
+                }
+            }
+        }
+    }
+
+    /// How many sessions' kernels run an execution whose code waits on its
+    /// person's answer.
+    fn waiting_on_people(&self) -> usize {
+        self.slots()
+            .into_iter()
+            .filter(|(_, slot)| {
+                slot.try_lock()
+                    .is_ok_and(|held| held.as_ref().is_some_and(|k| k.waits_on_person()))
+            })
+            .count()
+    }
+
+    /// End the least recently used kernel that could be ended, saved
+    /// first, `EVICTED`; whether one was. A slot someone holds, the execution's
+    /// own that asks among them, starting, restarting or ending a kernel, is
+    /// passed over, as is a kernel an execution runs in.
+    async fn evict_least_recent(&self) -> bool {
+        let mut chosen: Option<(
+            Timestamp,
+            tokio::sync::OwnedMutexGuard<Option<Arc<SessionKernel>>>,
+        )> = None;
+        for (_, slot) in self.slots() {
+            let Ok(held) = slot.try_lock_owned() else {
+                continue;
+            };
+            let Some(kernel) = held.as_ref() else {
+                continue;
+            };
+            if !kernel.could_end() {
+                continue;
+            }
+            let used = kernel.last_used();
+            if chosen.as_ref().is_none_or(|(at, _)| used < *at) {
+                chosen = Some((used, held));
+            }
+        }
+        let Some((_, mut held)) = chosen else {
+            return false;
+        };
+        let kernel = held.take().expect("chosen for the kernel it holds");
+        if self.end_unused(&kernel, KernelEndReason::Evicted).await {
+            true
+        } else {
+            *held = Some(kernel);
+            false
+        }
+    }
+
+    /// End every kernel no execution has used for the host's idle bound,
+    /// each saved and then asked to end, `IDLE`: what a serving host does each
+    /// minute. A slot another holds is passed over until the next look. Returns
+    /// how many kernels ended.
+    pub(crate) async fn end_idle(&self) -> usize {
+        let mut ended = 0;
+        for (_, slot) in self.slots() {
+            let Ok(mut held) = slot.try_lock_owned() else {
+                continue;
+            };
+            let Some(kernel) = held.as_ref() else {
+                continue;
+            };
+            let now = self.clock.now();
+            if !kernel.could_end()
+                || now.saturating_duration_since(kernel.last_used()) < self.bounds.idle
+            {
+                continue;
+            }
+            let kernel = held.take().expect("present just above");
+            if self.end_unused(&kernel, KernelEndReason::Idle).await {
+                ended += 1;
+            } else {
+                *held = Some(kernel);
+            }
+        }
+        ended
+    }
+
+    /// Save `kernel`, which no execution uses and whose slot the caller has
+    /// taken it from, and end it for `reason`, `IDLE` or `EVICTED`; whether
+    /// it ended. One whose save failed it, its process having ended unasked
+    /// among the ways, is ended for that, `CRASHED` or `UNRESPONSIVE`, its
+    /// latest save standing. One whose save could not be recorded is not
+    /// ended: it still serves, and nothing its namespace holds is lost.
+    async fn end_unused(&self, kernel: &SessionKernel, reason: KernelEndReason) -> bool {
+        let report = self.save_held(kernel).await;
+        match report.ended {
+            Some(why) => {
+                kernel.kernel.stop().await;
+                self.record_end(kernel, why);
+                true
+            }
+            None if report.failure.is_some() => {
+                tracing::warn!(
+                    kernel = %kernel.record.id,
+                    "a kernel to be ended was not, since its save could not be recorded"
+                );
+                false
+            }
+            None => {
+                if reason == KernelEndReason::Idle {
+                    // Saved, not yet ended (row).
+                    oath_core::failpoint!("kernel.idle_saved");
+                }
+                kernel.kernel.shutdown(SHUTDOWN_GRACE).await;
+                self.record_end(kernel, reason);
+                true
+            }
         }
     }
 
@@ -1600,5 +2046,37 @@ mod tests {
             ]
         );
         assert!(handles_in("not json").is_empty());
+    }
+
+    // A host's places are its bound, never more; one given back wakes an
+    // execution waiting for one, whatever gave it back, a kernel's end or a
+    // start that failed after taking it.
+    #[tokio::test]
+    async fn a_place_given_back_is_free_again_and_wakes_who_waits() {
+        let places = LivePlaces::new(2);
+        let first = places.take().expect("one free");
+        let second = places.take().expect("two free");
+        assert!(places.take().is_none(), "never past the bound");
+        assert_eq!(places.taken(), 2);
+        let waiting = places.changed.notified();
+        tokio::pin!(waiting);
+        waiting.as_mut().enable();
+        drop(first);
+        tokio::time::timeout(Duration::from_secs(5), waiting)
+            .await
+            .expect("told a place was given back");
+        assert_eq!(places.taken(), 1);
+        let third = places.take().expect("free again");
+        drop((second, third));
+        assert_eq!(places.taken(), 0);
+    }
+
+    // A bound of no kernels would let no execution run, so a host keeps one at
+    // the least, whatever it is told.
+    #[test]
+    fn a_bound_of_no_kernels_still_lets_one_run() {
+        assert_eq!(KernelBounds::new(30, 0).max_live, 1);
+        assert_eq!(KernelBounds::new(30, 4).max_live, 4);
+        assert_eq!(KernelBounds::new(30, 4).idle, Duration::from_secs(30 * 60));
     }
 }

@@ -322,6 +322,10 @@ pub const POINTS: &[(&str, &str)] = &[
         "daemon.stop_requested",
         "a client's daemon.stop answered and written, the wind-down's first interruption not begun",
     ),
+    (
+        "kernel.idle_saved",
+        "an idle kernel's namespace saved and recorded, the kernel not yet ended",
+    ),
 ];
 
 /// Every action a point can take, lists them: the four `OATH_FAILPOINT` sets, and `call`,

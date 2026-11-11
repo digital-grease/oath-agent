@@ -377,6 +377,122 @@ async fn a_grant_is_revoked_once_and_only_by_whoever_holds_it() {
     harness.stop().await;
 }
 
+// Over the socket, a `policy` answer's rule is listed with the approval it
+// answered and its session, the session's grants with the default set as their
+// origin; withdrawn by its person, it leaves the listing, is shown withdrawn
+// when every rule is asked for, and a second withdrawal and an unknown rule are
+// refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_standing_answer_is_listed_and_withdrawn_over_the_socket() {
+    use oath_protocol::command::{GrantListParams, PolicyRuleRevokeParams, PolicyRulesParams};
+    use oath_protocol::dto::AuthorityOrigin;
+    let harness = Harness::start().await;
+    let (client, _events) = harness.client().await;
+    let session_id = session(&client).await;
+    let store = Store::open(&harness);
+    let approval_id = store.raise(session_id, LOCAL_USER);
+    let Response::ApprovalResolve(result) = client
+        .call(Request::ApprovalResolve(ApprovalResolveParams {
+            approval_id,
+            answer: ApprovalAnswer::AllowedPolicy,
+        }))
+        .await
+        .unwrap()
+    else {
+        panic!()
+    };
+    let rule_id = result.policy_rule_id.expect("a standing rule");
+    let rules = |all| {
+        let client = &client;
+        async move {
+            match client
+                .call(Request::PolicyRules(PolicyRulesParams { all }))
+                .await
+                .unwrap()
+            {
+                Response::PolicyRules(listed) => listed.rules,
+                other => panic!("{other:?}"),
+            }
+        }
+    };
+    let listed = rules(false).await;
+    let rule = listed
+        .iter()
+        .find(|r| r.rule_id == rule_id)
+        .expect("the answer's rule is listed");
+    assert_eq!(rule.subject, "network.connect");
+    assert_eq!(
+        rule.origin,
+        AuthorityOrigin::Answer {
+            approval_id,
+            answer: Some(ApprovalAnswer::AllowedPolicy),
+            session_id: Some(session_id),
+            answered_at: approval::get(&store.db.reader().unwrap(), approval_id)
+                .unwrap()
+                .unwrap()
+                .resolved_at,
+        }
+    );
+    assert!(rule.withdrawn_at.is_none());
+
+    let Response::GrantList(grants) = client
+        .call(Request::GrantList(GrantListParams {
+            session_id: Some(session_id),
+        }))
+        .await
+        .unwrap()
+    else {
+        panic!()
+    };
+    assert!(
+        !grants.grants.is_empty()
+            && grants
+                .grants
+                .iter()
+                .all(|g| g.session_id == Some(session_id)),
+        "{grants:?}"
+    );
+    assert!(
+        grants
+            .grants
+            .iter()
+            .any(|g| g.origin == AuthorityOrigin::DefaultSet && g.resource.starts_with("folder ")),
+        "the default set's grants, each over the session's folder: {grants:?}"
+    );
+
+    let withdraw = |rule_id| {
+        let client = &client;
+        async move {
+            client
+                .call(Request::PolicyRuleRevoke(PolicyRuleRevokeParams {
+                    rule_id,
+                    reason: None,
+                }))
+                .await
+        }
+    };
+    let Response::PolicyRuleRevoke(withdrawn) = withdraw(rule_id).await.unwrap() else {
+        panic!()
+    };
+    assert_eq!(withdrawn.rule_id, rule_id);
+    assert!(!rules(false).await.iter().any(|r| r.rule_id == rule_id));
+    assert!(
+        rules(true)
+            .await
+            .iter()
+            .any(|r| r.rule_id == rule_id && r.withdrawn_at == Some(withdrawn.withdrawn_at))
+    );
+    assert_eq!(
+        code(withdraw(rule_id).await.unwrap_err()),
+        ProtocolErrorCode::Conflict
+    );
+    assert_eq!(
+        code(withdraw(store.writer.ids().next()).await.unwrap_err()),
+        ProtocolErrorCode::NotFound
+    );
+    harness.stop().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_connection_with_no_peer_identity_acts_on_no_authority() {
     // A transport with no peer identity of its own identifies no principal.
@@ -512,6 +628,15 @@ async fn a_connection_with_no_peer_identity_acts_on_no_authority() {
             "unpin_route",
             "session.unpin_route",
             serde_json::json!({ "session_id": SessionId::generate() }),
+        ),
+        // A person's standing answers and live grants are theirs to see, and a
+        // withdrawal is their act.
+        ("rules", "policy.rules", serde_json::json!({})),
+        ("grants", "grant.list", serde_json::json!({})),
+        (
+            "withdraw",
+            "policy.rule.revoke",
+            serde_json::json!({ "rule_id": oath_core::ids::PolicyRuleId::generate() }),
         ),
         // Restarting a session's kernel is its person's act, recorded with who
         // asked.

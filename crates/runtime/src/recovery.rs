@@ -21,9 +21,10 @@
 //! 7. children left in flight ended lost; then each restore whose folder
 //!    half step 4 settled ended as its outcome says, its archive committed
 //!    first where it was not, calling no model;
-//! 8. every turn still `RUNNING` ended `INTERRUPTED`, then every restore
-//!    point of a turn's span a dead host left open closed by a scan of its
-//!    folder, `RECOVERY`, one whose folder cannot be reached left open;
+//! 8. every turn still `RUNNING` ended `INTERRUPTED`, its ending naming the
+//!    dead host's last sign of life, which `recovery.started` names too, then every restore
+//!    point of a turn's span a dead host left open closed by a scan of its folder,
+//!    `RECOVERY`, one whose folder cannot be reached left open;
 //! 9. every unsettled operation settled from what the earlier steps left;
 //! 10. every inference invocation still `STARTED` ended `UNKNOWN`;
 //! 11. grants swept: past their time `EXPIRED`, past their bound `INVALID`
@@ -122,6 +123,10 @@ pub struct HostRecovery {
     clock: Arc<dyn Clock>,
     cause: DeferredCause,
     counts: RecoveryCounts,
+    /// The last sign of life of the host whose death this recovery
+    /// settles, when it found a turn that host left running: what each turn
+    /// it interrupts records.
+    host_last_alive_at: Option<oath_core::time::Timestamp>,
     /// Where the host keeps its views, once step 3 has run.
     state_dir: Option<std::path::PathBuf>,
     /// The artifact store's root, once step 3 has run: where step 12's
@@ -143,6 +148,10 @@ impl HostRecovery {
     /// once its store is open and before the first step; an embedded command
     /// when it first changes something.
     ///
+    /// [`HostRecovery::begin_after`] with no heartbeat read: a host that
+    /// took no host lock, as a library's or a test's may, judges the host
+    /// before it by its latest event alone.
+    ///
     /// # Errors
     ///
     /// Returns the store's error if a daemon's `recovery.started` cannot be
@@ -154,13 +163,51 @@ impl HostRecovery {
         artifacts: Arc<dyn ArtifactStore>,
         clock: Arc<dyn Clock>,
     ) -> RuntimeResult<Self> {
+        Self::begin_after(kind, db, writer, artifacts, clock, None)
+    }
+
+    /// [`HostRecovery::begin`], after a host whose `host.lock` record said
+    /// it last beat at `heartbeat`: the record the lock held when this host
+    /// took it, read before its own was written over it, since it is gone once
+    /// overwritten.
+    ///
+    /// Where the store holds a turn still running, the host that ran it is
+    /// dead, and its last sign of life is the later of that heartbeat and
+    /// the latest event before this recovery's `recovery.started`: recorded
+    /// on `recovery.started` as `previous_host_last_alive_at` and on every
+    /// turn this recovery interrupts as its ending's `host_last_alive_at`,
+    /// which a daemon continuing the task later measures from. A host that
+    /// left no heartbeat, one from an earlier build, is judged by its latest
+    /// event alone, later than the truth by at most its idle time.
+    ///
+    /// # Errors
+    ///
+    /// Returns the store's error if the store cannot be read, or a daemon's
+    /// `recovery.started` cannot be committed.
+    pub fn begin_after(
+        kind: HostKind,
+        db: Arc<Database>,
+        writer: Arc<EventWriter>,
+        artifacts: Arc<dyn ArtifactStore>,
+        clock: Arc<dyn Clock>,
+        heartbeat: Option<oath_core::time::Timestamp>,
+    ) -> RuntimeResult<Self> {
+        let left_running =
+            !session_repo::list_turns_with_status(&db.reader()?, TurnStatus::Running)?.is_empty();
+        let host_last_alive_at = if left_running {
+            last_sign_of_life(&SqliteEventStore::from_writer(&writer), heartbeat)?
+        } else {
+            None
+        };
         let started = {
             let clock = Arc::clone(&clock);
             move || {
                 NewEvent::builder(
                     StreamRef::system(),
                     clock.now(),
-                    DomainEvent::RecoveryStarted(RecoveryStarted::default()),
+                    DomainEvent::RecoveryStarted(RecoveryStarted {
+                        previous_host_last_alive_at: host_last_alive_at,
+                    }),
                 )
                 .build()
             }
@@ -177,6 +224,7 @@ impl HostRecovery {
             clock,
             cause,
             counts: RecoveryCounts::default(),
+            host_last_alive_at,
             state_dir: None,
             artifact_root: None,
             undo: crate::restore_points::UndoSettings::host(),
@@ -460,7 +508,9 @@ impl HostRecovery {
     }
 
     /// Step 8: end every turn still `RUNNING` `INTERRUPTED`, beside `FAILED`
-    /// (item 17). Its task is not ended: it continues in a new turn.
+    /// (item 17). Its task is not ended: it continues in a new turn. Its ending
+    /// says why, and names the dead host's last sign of life, which a daemon
+    /// continuing the task measures.
     fn interrupt_turns(&self) -> RuntimeResult<()> {
         let reader = self.db.reader()?;
         let running = session_repo::list_turns_with_status(&reader, TurnStatus::Running)?;
@@ -474,7 +524,10 @@ impl HostRecovery {
                     turn_id: turn.id,
                     status: TurnStatus::Failed,
                     outcome: LoopOutcome::Interrupted,
-                    ending: None,
+                    ending: Some(oath_core::session::TurnEnding {
+                        host_last_alive_at: self.host_last_alive_at,
+                        ..oath_core::session::TurnEnding::new(INTERRUPTED_DETAIL)
+                    }),
                     usage: None,
                 }),
             )
@@ -1285,6 +1338,37 @@ fn remove_dead_hosts_sockets() {
         tracing::warn!(%failure,
             "the egress gateway sockets a dead host left could not be removed; the host starts anyway");
     }
+}
+
+/// Why a turn recovery interrupted ended, in the person's words.
+pub const INTERRUPTED_DETAIL: &str = "its host stopped while it was running";
+
+/// The last sign of life of a host the store's latest events are of: the
+/// later of `heartbeat`, its `host.lock` record's, and the latest event's
+/// commit. `None` with neither.
+fn last_sign_of_life(
+    events: &dyn oath_store::EventStore,
+    heartbeat: Option<oath_core::time::Timestamp>,
+) -> RuntimeResult<Option<oath_core::time::Timestamp>> {
+    let latest = match events.head()? {
+        Some(head) => events
+            .read(&EventQuery {
+                after_global_seq: Some(oath_core::event::GlobalSeq::new(
+                    head.get().saturating_sub(1),
+                )),
+                through_global_seq: Some(head),
+                limit: Some(1),
+                ..EventQuery::default()
+            })?
+            .into_iter()
+            .next()
+            .map(|event| event.recorded_at),
+        None => None,
+    };
+    Ok(match (heartbeat, latest) {
+        (Some(beat), Some(event)) => Some(beat.max(event)),
+        (beat, event) => beat.or(event),
+    })
 }
 
 fn count(n: usize) -> u32 {

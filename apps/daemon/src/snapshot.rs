@@ -119,12 +119,20 @@ pub fn build(
         }
     });
 
+    // The hold its task is under, when a daemon at its start did not
+    // continue its interrupted task by itself: the shell says why, and that
+    // `:resume` continues it.
+    let mut summary = SessionSummary::from_domain(&session).in_workspace(
+        oath_store::repository::workspace::of_session(&reader, session_id)?
+            .and_then(|w| w.host_path),
+    );
+    summary.held = oath_runtime::interruption::held_now(db, events, session_id)?
+        .as_ref()
+        .map(oath_protocol::dto::HeldTask::from_domain);
+
     Ok(SessionSnapshot {
         // The folder it works in, which an editor reopening it is shown.
-        session: SessionSummary::from_domain(&session).in_workspace(
-            oath_store::repository::workspace::of_session(&reader, session_id)?
-                .and_then(|w| w.host_path),
-        ),
+        session: summary,
         root_task,
         active_tasks,
         agents,

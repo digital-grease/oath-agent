@@ -420,6 +420,51 @@ impl HostAuthority {
         Ok(())
     }
 
+    /// The rules that speak for `by`, each with where it came from, oldest
+    /// first; withdrawn ones too when `all`
+    /// ([`crate::standing`]). A read: a person seeing their own.
+    ///
+    /// # Errors
+    ///
+    /// Returns the store's error when it cannot be read.
+    pub fn standing_rules(
+        &self,
+        by: PrincipalId,
+        all: bool,
+    ) -> RuntimeResult<Vec<crate::standing::StandingRule>> {
+        crate::standing::rules(&self.db, by, all)
+    }
+
+    /// The live grants held with `by`'s authority, each with where it came
+    /// from, oldest first; only `session`'s when one is named.
+    ///
+    /// # Errors
+    ///
+    /// Returns the store's error when it cannot be read.
+    pub fn live_grants(
+        &self,
+        by: PrincipalId,
+        session: Option<SessionId>,
+    ) -> RuntimeResult<Vec<crate::standing::LiveGrant>> {
+        crate::standing::grants(&self.db, by, session, self.clock.now())
+    }
+
+    /// Withdraw `rule_id`, a standing answer of `by`'s, so the next
+    /// identical call asks again: recorded by `policy.rule.revoked` naming
+    /// `by`, the grants it minted revoked with it.
+    ///
+    /// # Errors
+    ///
+    /// As [`crate::standing::withdraw`].
+    pub fn withdraw_rule(
+        &self,
+        by: PrincipalId,
+        rule_id: oath_core::ids::PolicyRuleId,
+        reason: Option<&str>,
+    ) -> RuntimeResult<crate::standing::Withdrawn> {
+        crate::standing::withdraw(&self.writer, self.clock.as_ref(), by, rule_id, reason)
+    }
+
     /// Pin `session_id`'s routing to `target`, a model by its configured
     /// name or a provider by its configuration name. A pin replaces any other;
     /// pinning to what it is already pinned to records nothing. Returns the
@@ -703,7 +748,7 @@ impl HostAuthority {
 }
 
 /// `text` cut to [`MAX_REASON_BYTES`] on a character boundary.
-fn bounded(text: &str) -> &str {
+pub(crate) fn bounded(text: &str) -> &str {
     let mut end = text.len().min(MAX_REASON_BYTES);
     while !text.is_char_boundary(end) {
         end -= 1;

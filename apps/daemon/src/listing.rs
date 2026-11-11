@@ -8,7 +8,9 @@
 //! not be read as `unreadable`, so that one damaged record hides no other;
 //! one whose identity, principal, status or times cannot be read cannot be
 //! named at all, and is left out and logged. Nothing here calls a model:
-//! a session's title is its objective.
+//! a session's title is its objective. A session whose interrupted task a
+//! daemon held for its person names the hold, why and how long its host
+//! was down.
 
 use oath_protocol::command::SessionListParams;
 use oath_protocol::dto::SessionSummary;
@@ -39,6 +41,7 @@ pub const DEFAULT_LIMIT: u32 = 50;
 /// session's record that cannot be read is never an error here.
 pub fn sessions(
     db: &oath_store::Database,
+    events: &dyn oath_store::EventStore,
     params: &SessionListParams,
 ) -> DaemonResult<Vec<SessionSummary>> {
     let reader = &db.reader()?;
@@ -103,6 +106,18 @@ pub fn sessions(
                 let mut summary = SessionSummary::from_domain(&session).in_workspace(folder);
                 summary.objective = objective;
                 summary.updated_at = listed.last_activity;
+                // The hold its task is under, if a daemon held it; one that
+                // cannot be read is logged and left out, as nothing else of a
+                // listing stops it.
+                match oath_runtime::interruption::held_now(db, events, session.id) {
+                    Ok(held) => {
+                        summary.held = held.as_ref().map(oath_protocol::dto::HeldTask::from_domain);
+                    }
+                    Err(error) => {
+                        tracing::warn!(session_id = %session.id, %error,
+                            "whether a session's task is held could not be read");
+                    }
+                }
                 summary
             }
             Err(why) => unreadable(listed, why),
@@ -125,5 +140,6 @@ fn unreadable(listed: &session_repo::ListedSession, why: String) -> SessionSumma
         workspace: None,
         objective: None,
         unreadable: Some(why),
+        held: None,
     }
 }

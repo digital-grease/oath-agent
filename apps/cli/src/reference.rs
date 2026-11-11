@@ -14,9 +14,10 @@
 //! full and answered by the host. The command line sends the full
 //! identity: the protocol is unchanged.
 //!
-//! [`Ref`] is the shared resolver: grants and rules, whose listings arrive
-//! with `grant.list` and `policy.rules`, implement [`Referable`] and give
-//! their candidates the same way.
+//! [`Ref`] is the shared resolver. A grant resolves against `grant.list`'s
+//! live grants and a rule against `policy.rules`' rules in force, each
+//! through the daemon serving or in process through the function it
+//! answers.
 
 use std::fmt;
 use std::str::FromStr;
@@ -24,9 +25,12 @@ use std::sync::OnceLock;
 
 use oath_core::Timestamp;
 use oath_core::ids::{
-    ApprovalRequestId, OperationId, SessionId, TypedId, WrittenId, short_form, unminted,
+    ApprovalRequestId, GrantId, OperationId, PolicyRuleId, SessionId, TypedId, WrittenId,
+    short_form, unminted,
 };
-use oath_protocol::command::{Request, Response, SessionListParams};
+use oath_protocol::command::{
+    GrantListParams, PolicyRulesParams, Request, Response, SessionListParams,
+};
 use oath_protocol::dto::SessionSummary;
 use oath_protocol::transport::Endpoint;
 
@@ -52,6 +56,14 @@ impl Referable for ApprovalRequestId {
 
 impl Referable for OperationId {
     const NOUN: &'static str = "operation";
+}
+
+impl Referable for GrantId {
+    const NOUN: &'static str = "grant";
+}
+
+impl Referable for PolicyRuleId {
+    const NOUN: &'static str = "rule";
 }
 
 /// How a reference was written.
@@ -248,8 +260,12 @@ pub(crate) fn list_sessions(
             }
         }
         None => {
-            let db = crate::open_database(cli)?;
-            Ok(oath_daemon::listing::sessions(&db, &params)?)
+            let db = std::sync::Arc::new(crate::open_database(cli)?);
+            let events = oath_store::SqliteEventStore::new(
+                std::sync::Arc::clone(&db),
+                std::sync::Arc::new(oath_core::event::UpcasterRegistry::builtin()),
+            );
+            Ok(oath_daemon::listing::sessions(&db, &events, &params)?)
         }
     }
 }
@@ -389,6 +405,87 @@ fn operation_candidates(cli: &Cli) -> Result<Vec<Candidate<OperationId>>, CliErr
         .collect())
 }
 
+/// Ask the host, through the daemon serving or in process as the local
+/// user, one of a person's listings about authority.
+fn authority_listing(
+    cli: &Cli,
+    remote: Option<&Endpoint>,
+    request: Request,
+) -> Result<Response, CliError> {
+    match remote {
+        Some(endpoint) => {
+            crate::block_on_client(endpoint, |client| async move { client.call(request).await })
+        }
+        None => {
+            let db = std::sync::Arc::new(crate::open_database(cli)?);
+            let clock: std::sync::Arc<dyn oath_core::time::Clock> =
+                std::sync::Arc::new(oath_core::time::SystemClock);
+            let writer = std::sync::Arc::new(oath_store::EventWriter::new(
+                std::sync::Arc::clone(&db),
+                std::sync::Arc::clone(&clock),
+                16,
+            ));
+            let authority = oath_runtime::host_commands::HostAuthority::new(db, writer, clock);
+            Ok(oath_daemon::answer_authority_request(
+                &authority,
+                Some(oath_core::principal::LOCAL_USER),
+                Some("oath".to_owned()),
+                request,
+            )?)
+        }
+    }
+}
+
+/// The live grants held with the person's authority, as `oath grant list`
+/// lists them.
+fn grant_candidates(
+    cli: &Cli,
+    remote: Option<&Endpoint>,
+) -> Result<Vec<Candidate<GrantId>>, CliError> {
+    match authority_listing(cli, remote, Request::GrantList(GrantListParams::default()))? {
+        Response::GrantList(listed) => Ok(listed
+            .grants
+            .iter()
+            .map(|grant| Candidate {
+                id: grant.grant_id,
+                about: format!("{} on {}", grant.capability, grant.resource),
+                last_activity: grant.created_at,
+                here: false,
+            })
+            .collect()),
+        other => Err(CliError::UnexpectedResponse {
+            method: other.method().as_str(),
+        }),
+    }
+}
+
+/// The rules in force that speak for the person, as `oath policy rules`
+/// lists them: a withdrawn rule is named by its whole identity.
+fn rule_candidates(
+    cli: &Cli,
+    remote: Option<&Endpoint>,
+) -> Result<Vec<Candidate<PolicyRuleId>>, CliError> {
+    match authority_listing(
+        cli,
+        remote,
+        Request::PolicyRules(PolicyRulesParams::default()),
+    )? {
+        Response::PolicyRules(listed) => Ok(listed
+            .rules
+            .iter()
+            .map(|rule| Candidate {
+                id: rule.rule_id,
+                about: format!("{} on {}", rule.subject, rule.resource),
+                last_activity: rule.created_at,
+                here: false,
+            })
+            .collect()),
+        other => Err(CliError::UnexpectedResponse {
+            method: other.method().as_str(),
+        }),
+    }
+}
+
 /// Resolve every reference `command` carries, listing only what a
 /// reference that is not whole needs (the module's documentation).
 ///
@@ -420,6 +517,18 @@ pub(crate) fn resolve_all(
             reference.resolve(&candidates)?;
         }
     }
+    if references.grants.iter().any(|r| r.unresolved()) {
+        let candidates = grant_candidates(cli, remote)?;
+        for reference in &references.grants {
+            reference.resolve(&candidates)?;
+        }
+    }
+    if references.rules.iter().any(|r| r.unresolved()) {
+        let candidates = rule_candidates(cli, remote)?;
+        for reference in &references.rules {
+            reference.resolve(&candidates)?;
+        }
+    }
     Ok(())
 }
 
@@ -429,6 +538,8 @@ pub(crate) struct References<'a> {
     pub(crate) sessions: Vec<&'a SessionRef>,
     pub(crate) approvals: Vec<&'a Ref<ApprovalRequestId>>,
     pub(crate) operations: Vec<&'a Ref<OperationId>>,
+    pub(crate) grants: Vec<&'a Ref<GrantId>>,
+    pub(crate) rules: Vec<&'a Ref<PolicyRuleId>>,
 }
 
 #[cfg(test)]

@@ -196,6 +196,10 @@ pub struct RuntimeConfig {
     /// directory. `None` for a runtime that runs no Python: a `python.execute`
     /// then fails, saying so.
     pub python_data_dir: Option<PathBuf>,
+    /// The host's bounds on its kernels, `[python]`'s: a kernel no execution
+    /// has used for its idle bound is saved and ended, and at most its bound
+    /// run at once. chosen numbers by default.
+    pub kernels: crate::kernels::KernelBounds,
     /// Where workspace views are made, the host's state directory. `None` for a
     /// runtime that makes none: an agent then cannot delegate, since a child
     /// works in a snapshot view.
@@ -353,6 +357,7 @@ impl RuntimeConfig {
             policy_directories: crate::policy_files::PolicyDirectories::none(),
             extension_directories: oath_extensions::ExtensionDirectories::none(),
             python_data_dir: None,
+            kernels: crate::kernels::KernelBounds::default(),
             state_dir: None,
             reserved_paths: Vec::new(),
             accounts: None,
@@ -642,6 +647,13 @@ impl RuntimeConfig {
     #[must_use]
     pub fn with_python(mut self, data_dir: impl Into<PathBuf>) -> Self {
         self.python_data_dir = Some(data_dir.into());
+        self
+    }
+
+    /// Keep the host's kernels within `bounds`, `[python]`'s.
+    #[must_use]
+    pub const fn with_kernel_bounds(mut self, bounds: crate::kernels::KernelBounds) -> Self {
+        self.kernels = bounds;
         self
     }
 

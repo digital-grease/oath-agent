@@ -384,7 +384,10 @@ fn task_bound(db: &Database, task: TaskId) -> RuntimeResult<GrantBound> {
 
 /// The session a session's grant serves: its holder's, or the one named by
 /// an integration's subject, or the task's an approval answered.
-fn session_of(db: &Database, grant: &CapabilityGrant) -> RuntimeResult<Option<SessionId>> {
+pub(crate) fn session_of(
+    db: &Database,
+    grant: &CapabilityGrant,
+) -> RuntimeResult<Option<SessionId>> {
     let reader = db.reader()?;
     let task_session = |task: TaskId| -> RuntimeResult<Option<SessionId>> {
         Ok(task_repo::get(&reader, task)?.map(|task| task.session_id))

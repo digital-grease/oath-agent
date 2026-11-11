@@ -239,6 +239,17 @@
             "string",
             "null"
           ]
+        },
+        "held": {
+          "description": "The hold its task is under, when a daemon at its start did not continue its\ninterrupted task by itself and nothing has moved it since: why, and how long\nits host was down. The listing, the snapshot's session and `oath status`\nshow it; a person's `session.resume` continues the task. Additive, and\nabsent for every session not held.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/HeldTask"
+            },
+            {
+              "type": "null"
+            }
+          ]
         }
       },
       "required": [
@@ -309,6 +320,70 @@
       "type": "string",
       "format": "date-time"
     },
+    "HeldTask": {
+      "description": "A task a daemon held for its person, as a client is shown it: what\n`task.continuation.held` said, nothing of the host.",
+      "type": "object",
+      "properties": {
+        "task_id": {
+          "description": "The task that waits.",
+          "$ref": "#/$defs/TaskId"
+        },
+        "turn_id": {
+          "description": "Its turn its host's stop or death interrupted.",
+          "$ref": "#/$defs/TurnId"
+        },
+        "reason": {
+          "description": "Why it was not continued.",
+          "$ref": "#/$defs/ContinuationHeldReason"
+        },
+        "down_seconds": {
+          "description": "From the host's last sign of life to the daemon's start, in seconds;\nabsent where none was recorded.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
+        "in_a_row": {
+          "description": "How many of its latest turns were interrupted in a row.",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "task_id",
+        "turn_id",
+        "reason",
+        "in_a_row"
+      ]
+    },
+    "TaskId": {
+      "description": "Opaque durable identifier of the form `task_<uuid>`.",
+      "type": "string",
+      "pattern": "^task_[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+    },
+    "TurnId": {
+      "description": "Opaque durable identifier of the form `turn_<uuid>`.",
+      "type": "string",
+      "pattern": "^turn_[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+    },
+    "ContinuationHeldReason": {
+      "description": "Why a task was not continued by itself, as the wire describes it. A\ndeliberate copy, for the reason given on [`SessionState`].",
+      "oneOf": [
+        {
+          "description": "Its host was down for an hour or more.",
+          "type": "string",
+          "const": "DOWN_TOO_LONG"
+        },
+        {
+          "description": "Its latest turns were interrupted three times in a row.",
+          "type": "string",
+          "const": "INTERRUPTED_REPEATEDLY"
+        }
+      ]
+    },
     "TaskSummary": {
       "description": "A task as a client sees it.",
       "type": "object",
@@ -365,11 +440,6 @@
         "status",
         "updated_at"
       ]
-    },
-    "TaskId": {
-      "description": "Opaque durable identifier of the form `task_<uuid>`.",
-      "type": "string",
-      "pattern": "^task_[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
     },
     "TaskState": {
       "description": "A task's lifecycle, as the wire describes it.\n\nA deliberate copy, for the reason given on [`SessionState`].",
@@ -593,11 +663,6 @@
           "const": "LOST"
         }
       ]
-    },
-    "TurnId": {
-      "description": "Opaque durable identifier of the form `turn_<uuid>`.",
-      "type": "string",
-      "pattern": "^turn_[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
     },
     "UsageSummary": {
       "description": "Token and cost totals for a session.\n\nA figure that nobody reported is absent rather than zero, because a session\nwhose cost is unknown is not a session that cost nothing.",

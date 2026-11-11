@@ -213,3 +213,42 @@ fn print_pins(lock: &str) {
         println!("locked    {line}");
     }
 }
+
+/// What `oath status` and `oath daemon status` say of the host's live
+/// kernels: each kernel the store records running, which a host's start ends
+/// `HOST_LOST` when its predecessor left one, so the rows are the running
+/// host's alone; read only while the data directory's lock names a running
+/// host, and with the bounds the person's and the system's `config.toml` give.
+/// No client protocol method lists a daemon's kernels, adds none: the store's
+/// current state is what a person is shown (**Judgment**). Each line's label is
+/// padded to `width`, as the command's other lines are.
+pub(crate) fn live_kernel_lines(data_dir: &Path, width: usize) -> Vec<String> {
+    let label = format!("{:width$}", "kernels");
+    let indent = " ".repeat(width);
+    let bounds = crate::config_in_effect().settings.python;
+    let bounds = format!(
+        "at most {} at once, each ended after {} minutes unused",
+        bounds.max_kernels, bounds.idle_minutes
+    );
+    if !oath_daemon::HostRecord::read(data_dir).is_some_and(|record| record.is_running()) {
+        return vec![format!("{label}none live: no host is running ({bounds})")];
+    }
+    let running = oath_store::Database::open_existing(oath_store::DatabaseConfig::new(
+        paths::database_path(data_dir),
+    ))
+    .and_then(|db| oath_store::repository::kernel::list_running(&db.reader()?));
+    let running = match running {
+        Ok(running) => running,
+        Err(error) => return vec![format!("{label}not read ({error})")],
+    };
+    let mut lines = vec![format!("{label}{} live, {bounds}", running.len())];
+    for kernel in running {
+        lines.push(format!(
+            "{indent}{} of {}, since {}",
+            kernel.id,
+            kernel.session_id,
+            kernel.started_at.to_rfc3339()
+        ));
+    }
+    lines
+}

@@ -34,6 +34,7 @@ use crate::dto::{
     RecallPathKind, ScopeAnswer, SessionSnapshot, SessionSummary, SpendSummary, TaskSummary,
 };
 use crate::dto::{ExtensionKind, ExtensionOrigin, ExtensionState, IntegrationLink, ToolEffect};
+use crate::dto::{GrantSummary, StandingRuleSummary};
 use crate::dto::{OperationResolution, OperationState, RoutePinSummary, RouteTarget, SessionState};
 use crate::envelope::{Hello, HelloResult};
 
@@ -215,13 +216,12 @@ pub enum Method {
     PolicyExplain,
     /// The person's standing rules, each with where it came from and
     /// whether it is withdrawn. A read, of an identified connection's, a person
-    /// seeing their own. Declared with no shape, answered `NOT_IMPLEMENTED`
-    /// until its eleventh serves it.
+    /// seeing their own. Declared, served from its eleventh.
     #[serde(rename = "policy.rules")]
     PolicyRules,
     /// Withdraw a standing rule, so the next identical call asks again: the
-    /// person's act on authority, recorded by `policy.rule.revoked`. Declared
-    /// with no shape, answered `NOT_IMPLEMENTED` until its eleventh serves it.
+    /// person's act on authority, recorded by `policy.rule.revoked`. Declared,
+    /// served from its eleventh.
     #[serde(rename = "policy.rule.revoke")]
     PolicyRuleRevoke,
 
@@ -235,8 +235,8 @@ pub enum Method {
     #[serde(rename = "grant.revoke")]
     GrantRevoke,
     /// The live grants, each with where it came from: an answer, a file or
-    /// the default set. A read, of an identified connection's. Declared with no
-    /// shape, answered `NOT_IMPLEMENTED` until its eleventh serves it.
+    /// the default set. A read, of an identified connection's. Declared, served
+    /// from its eleventh.
     #[serde(rename = "grant.list")]
     GrantList,
 
@@ -514,6 +514,9 @@ impl Method {
                 | Self::ApprovalInspect
                 | Self::IntegrationToolsAccept
                 | Self::DaemonStop
+                | Self::PolicyRules
+                | Self::PolicyRuleRevoke
+                | Self::GrantList
         )
     }
 }
@@ -1360,6 +1363,85 @@ pub struct GrantRevokeParams {
     /// Why, for the audit record.
     pub reason: String,
 }
+
+/// Parameters for [`Method::GrantList`]. Whose grants is the connection's
+/// identified principal, never a field.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct GrantListParams {
+    /// Only the grants serving this session. Absent: every live grant held
+    /// with the person's authority.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<SessionId>,
+}
+
+/// Result of [`Method::GrantList`]: the person's live grants, oldest first.
+/// A grant is live while it is `ACTIVE`, unexpired, and every grant it
+/// derives from is too.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct GrantListResult {
+    /// The grants, at most [`LISTED_AUTHORITY`].
+    pub grants: Vec<GrantSummary>,
+    /// How many more there were, left out: the newest past the bound, and
+    /// any this build cannot describe.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub left_out: u32,
+}
+
+/// Parameters for [`Method::PolicyRules`]. Whose rules is the connection's
+/// identified principal, never a field.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct PolicyRulesParams {
+    /// Withdrawn rules as well. Absent or false: only those in force.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub all: bool,
+}
+
+/// Result of [`Method::PolicyRules`]: the rules that speak for the person,
+/// oldest first. Their own standing answers, the system's and their own
+/// policy files' rules, and the project files' rules of the folders their
+/// sessions work in; never another principal's.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct PolicyRulesResult {
+    /// The rules, at most [`LISTED_AUTHORITY`].
+    pub rules: Vec<StandingRuleSummary>,
+    /// How many more there were, left out past the bound.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub left_out: u32,
+}
+
+/// Parameters for [`Method::PolicyRuleRevoke`]. Who withdraws is the
+/// connection's identified principal, and only a standing rule their own answer
+/// made: a rule from a file is withdrawn by editing the file.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct PolicyRuleRevokeParams {
+    /// Which rule.
+    pub rule_id: PolicyRuleId,
+    /// Why, for the audit record. Absent: the host records that its person
+    /// withdrew it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+/// Result of [`Method::PolicyRuleRevoke`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct PolicyRuleRevokeResult {
+    /// The rule withdrawn.
+    pub rule_id: PolicyRuleId,
+    /// When.
+    pub withdrawn_at: Timestamp,
+    /// The grants minted under it on use, revoked with it, so no listing
+    /// shows authority the rule no longer stands behind.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub grants_revoked: Vec<GrantId>,
+}
+
+/// The most rules or grants one listing holds, so an answer fits a frame
+/// (`crate::transport::MAX_FRAME_BYTES`).
+///
+/// **Provisional.** A summary is a few hundred bytes, so a thousand stays
+/// well inside a frame of a mebibyte, and a person reads no more at once;
+/// the count left out is said beside it.
+pub const LISTED_AUTHORITY: usize = 1_000;
 
 /// Parameters for [`Method::OperationResolve`].
 ///
@@ -2715,6 +2797,15 @@ pub enum Request {
     /// See [`GrantRevokeParams`].
     #[serde(rename = "grant.revoke")]
     GrantRevoke(GrantRevokeParams),
+    /// See [`GrantListParams`].
+    #[serde(rename = "grant.list")]
+    GrantList(GrantListParams),
+    /// See [`PolicyRulesParams`].
+    #[serde(rename = "policy.rules")]
+    PolicyRules(PolicyRulesParams),
+    /// See [`PolicyRuleRevokeParams`].
+    #[serde(rename = "policy.rule.revoke")]
+    PolicyRuleRevoke(PolicyRuleRevokeParams),
     /// See [`OperationResolveParams`].
     #[serde(rename = "operation.resolve")]
     OperationResolve(OperationResolveParams),
@@ -2834,6 +2925,9 @@ impl Request {
             Self::WorkspaceTrust(_) => Method::WorkspaceTrust,
             Self::WorkspaceUntrust(_) => Method::WorkspaceUntrust,
             Self::GrantRevoke(_) => Method::GrantRevoke,
+            Self::GrantList(_) => Method::GrantList,
+            Self::PolicyRules(_) => Method::PolicyRules,
+            Self::PolicyRuleRevoke(_) => Method::PolicyRuleRevoke,
             Self::OperationResolve(_) => Method::OperationResolve,
             Self::ApprovalPresent(_) => Method::ApprovalPresent,
             Self::SessionOfferServers(_) => Method::SessionOfferServers,
@@ -2882,6 +2976,9 @@ impl Request {
                 | Self::WorkspaceTrust(_)
                 | Self::WorkspaceUntrust(_)
                 | Self::GrantRevoke(_)
+                // Withdrawing a standing rule is the person's act on their
+                // own authority.
+                | Self::PolicyRuleRevoke(_)
                 | Self::OperationResolve(_)
                 // Not an act on authority, but the person's: presenting
                 // their question is their client's account of them.
@@ -3029,6 +3126,15 @@ pub enum Response {
     /// Revoking returns nothing; the record says what happened.
     #[serde(rename = "grant.revoke")]
     GrantRevoke,
+    /// See [`GrantListResult`].
+    #[serde(rename = "grant.list")]
+    GrantList(GrantListResult),
+    /// See [`PolicyRulesResult`].
+    #[serde(rename = "policy.rules")]
+    PolicyRules(PolicyRulesResult),
+    /// See [`PolicyRuleRevokeResult`].
+    #[serde(rename = "policy.rule.revoke")]
+    PolicyRuleRevoke(PolicyRuleRevokeResult),
     /// See [`OperationResolveResult`].
     #[serde(rename = "operation.resolve")]
     OperationResolve(OperationResolveResult),
@@ -3148,6 +3254,9 @@ impl Response {
             Self::WorkspaceTrust(_) => Method::WorkspaceTrust,
             Self::WorkspaceUntrust(_) => Method::WorkspaceUntrust,
             Self::GrantRevoke => Method::GrantRevoke,
+            Self::GrantList(_) => Method::GrantList,
+            Self::PolicyRules(_) => Method::PolicyRules,
+            Self::PolicyRuleRevoke(_) => Method::PolicyRuleRevoke,
             Self::SessionOfferServers(_) => Method::SessionOfferServers,
             Self::ModelList(_) => Method::ModelList,
             Self::ConfigInspect(_) => Method::ConfigInspect,
@@ -3371,32 +3480,90 @@ mod tests {
     // undo the person's act on authority; an undo names one target by one key,
     // its lists and flags absent when empty, and with no plan it is a preview;
     // its answer is a plan or a restore, each by its own key. The four methods
-    // usage readiness adds are declared under their wire names; those with no
-    // shape yet are answered `NOT_IMPLEMENTED` by a daemon until the unit that
-    // serves them, whatever they are sent. `daemon.stop` has its shape (below).
+    // usage readiness adds are declared under their wire names and shaped by
+    // the units that serve them: `daemon.stop` by the fifth (below), the three
+    // about standing answers by the eleventh. The two listings are reads naming
+    // no principal, whose rules or grants being the connection's identified
+    // principal's; a withdrawal is an act on authority, so only an identified
+    // connection sends it. Each list's count left out, a revocation's grants
+    // and its reason, and a listing's session are absent when empty.
     #[test]
     fn usage_readinesss_methods_are_declared_and_shaped_by_their_units() {
         for (method, name) in [
             (Method::PolicyRules, "policy.rules"),
             (Method::PolicyRuleRevoke, "policy.rule.revoke"),
             (Method::GrantList, "grant.list"),
+            (Method::DaemonStop, "daemon.stop"),
         ] {
             assert_eq!(method.as_str(), name);
             assert!(Method::all().contains(&method), "{name} is declared");
-            assert!(!method.has_typed_shape(), "{name} has no shape yet");
+            assert!(method.has_typed_shape(), "{name} has its shape");
             assert_eq!(
                 serde_json::to_value(method).unwrap(),
                 serde_json::json!(name)
             );
-            assert!(
-                serde_json::from_value::<Request>(serde_json::json!({
-                    "method": name,
-                    "params": {}
-                }))
-                .is_err(),
-                "{name} parses as no typed request"
-            );
         }
+        let rules: Request = serde_json::from_value(serde_json::json!({
+            "method": "policy.rules", "params": {}
+        }))
+        .unwrap();
+        assert_eq!(
+            rules,
+            Request::PolicyRules(PolicyRulesParams { all: false })
+        );
+        assert!(!rules.acts_on_authority(), "a read");
+        let grants: Request = serde_json::from_value(serde_json::json!({
+            "method": "grant.list", "params": {}
+        }))
+        .unwrap();
+        assert_eq!(
+            grants,
+            Request::GrantList(GrantListParams { session_id: None })
+        );
+        assert!(!grants.acts_on_authority(), "a read");
+        let rule_id = PolicyRuleId::generate();
+        let withdraw: Request = serde_json::from_value(serde_json::json!({
+            "method": "policy.rule.revoke", "params": { "rule_id": rule_id.to_string() }
+        }))
+        .unwrap();
+        assert_eq!(withdraw.method(), Method::PolicyRuleRevoke);
+        assert!(
+            withdraw.acts_on_authority(),
+            "only an identified connection"
+        );
+        assert!(
+            serde_json::from_value::<Request>(serde_json::json!({
+                "method": "policy.rule.revoke", "params": {}
+            }))
+            .is_err(),
+            "a withdrawal names its rule"
+        );
+        let at = Timestamp::UNIX_EPOCH;
+        assert_eq!(
+            serde_json::to_value(Response::PolicyRuleRevoke(PolicyRuleRevokeResult {
+                rule_id,
+                withdrawn_at: at,
+                grants_revoked: Vec::new(),
+            }))
+            .unwrap()["result"],
+            serde_json::json!({ "rule_id": rule_id.to_string(), "withdrawn_at": at })
+        );
+        assert_eq!(
+            serde_json::to_value(GrantListResult {
+                grants: Vec::new(),
+                left_out: 0,
+            })
+            .unwrap(),
+            serde_json::json!({ "grants": [] })
+        );
+        assert_eq!(
+            serde_json::to_value(PolicyRulesResult {
+                rules: Vec::new(),
+                left_out: 2,
+            })
+            .unwrap(),
+            serde_json::json!({ "rules": [], "left_out": 2 })
+        );
     }
 
     // `daemon.stop` takes nothing, is an act on the host that only an

@@ -55,7 +55,10 @@
 //!
 //! [`metrics::MetricName`] names `QUESTIONS_ASKED` and `QUESTIONS_COVERED`, the
 //! questions a case asked its person and the calls a standing answer given earlier
-//! in it covered, which the milestone's computes with a case's scripted person.
+//! in it covered, which the milestone's computes with a case's scripted person
+//! ([`eval::ScriptedPerson`], `person` on a case), each a count of metadata; a
+//! case's `max_questions` is judged by the hard gate
+//! [`eval::HardGate::QuestionsWithinBudget`].
 //!
 //! # The host's log
 //!

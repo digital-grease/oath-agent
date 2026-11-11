@@ -248,12 +248,12 @@
           "const": "policy.explain"
         },
         {
-          "description": "The person's standing rules, each with where it came from and whether it is\nwithdrawn. A read, of an identified connection's, a person seeing their own.\nDeclared with no shape, answered `NOT_IMPLEMENTED` until its eleventh serves\nit.",
+          "description": "The person's standing rules, each with where it came from and whether it is\nwithdrawn. A read, of an identified connection's, a person seeing their own.\nDeclared, served from its eleventh.",
           "type": "string",
           "const": "policy.rules"
         },
         {
-          "description": "Withdraw a standing rule, so the next identical call asks again: the\nperson's act on authority, recorded by `policy.rule.revoked`. Declared with\nno shape, answered `NOT_IMPLEMENTED` until its eleventh serves it.",
+          "description": "Withdraw a standing rule, so the next identical call asks again: the\nperson's act on authority, recorded by `policy.rule.revoked`. Declared,\nserved from its eleventh.",
           "type": "string",
           "const": "policy.rule.revoke"
         },
@@ -273,7 +273,7 @@
           "const": "grant.revoke"
         },
         {
-          "description": "The live grants, each with where it came from: an answer, a file or the\ndefault set. A read, of an identified connection's. Declared with no shape,\nanswered `NOT_IMPLEMENTED` until its eleventh serves it.",
+          "description": "The live grants, each with where it came from: an answer, a file or the\ndefault set. A read, of an identified connection's. Declared, served from\nits eleventh.",
           "type": "string",
           "const": "grant.list"
         },
