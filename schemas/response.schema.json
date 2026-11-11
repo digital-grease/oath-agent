@@ -2960,12 +2960,24 @@
             "$ref": "#/$defs/RestorableTurn"
           }
         },
+        "unlisted_turns": {
+          "description": "How many of the history's turns, the oldest, are past the\nlisting's bound and not listed ([`MAX_LISTING_BYTES`]).",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
         "restores": {
           "description": "Its restores, newest first.",
           "type": "array",
           "items": {
             "$ref": "#/$defs/RestoreSummary"
           }
+        },
+        "unlisted_restores": {
+          "description": "How many of its restores, the oldest, are past the listing's bound\nand not listed.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
         },
         "continued_in": {
           "description": "For a session a restore archived, the session that continues it.",
@@ -3919,6 +3931,20 @@
               "type": "null"
             }
           ]
+        },
+        "path": {
+          "description": "For a restore rolled back, the first path found changed, where one\nwas.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "reason": {
+          "description": "For a restore that did not complete, why: the host's words for its\nrollback, or what it waits for.",
+          "type": [
+            "string",
+            "null"
+          ]
         }
       },
       "required": [
@@ -4582,6 +4608,10 @@
           "items": {
             "type": "string"
           }
+        },
+        "waited": {
+          "description": "Whether it waited for its folder: a scan of a turn's span, a restore or\nanother publish held the folder's publish lock when it was asked. Additive,\nabsent when it did not.",
+          "type": "boolean"
         }
       },
       "required": [

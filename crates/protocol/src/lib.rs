@@ -76,7 +76,11 @@
 //! and the snapshot's `continued_in?`; the seven wire vocabularies a restore
 //! carries, each the domain's converted; and the five restore events a client is
 //! sent, each body naming identities and counts, with an expiry withheld. The daemon
-//! serves the methods.
+//! serves the methods, which bounded the listing to one frame
+//! ([`dto::MAX_LISTING_BYTES`], its older turns and restores counted), gave an
+//! outcome that did not complete its `path?` and `reason?`, a restore point's frame
+//! its `not_kept_by`, and `changeset.publish`'s answer `waited`, whether the publish
+//! waited behind a scan, a restore or another publish of its folder.
 
 #![forbid(unsafe_code)]
 

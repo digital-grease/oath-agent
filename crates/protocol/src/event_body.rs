@@ -498,13 +498,18 @@ pub fn body(event: &DomainEvent) -> Option<Value> {
         // A span's restore point, as it is taken: identities and counts, so
         // a client says when a turn's folder is kept in part or not at all,
         // or a large ignored directory left out, and never a path's content
-        // or digest. How each was not kept is in `session.restore_points`.
+        // or digest: how many it did not keep, and those by why, so a client
+        // says why a point is partial (the milestone's). Which directories it
+        // left out is in `session.restore_points`.
         DomainEvent::RestorePointTaken(taken) => {
             let mut body = json!({
                 "restore_point_id": taken.restore_point_id,
                 "coverage": crate::dto::RestoreCoverage::from(taken.coverage),
                 "kept": taken.kept,
                 "not_kept": taken.not_kept.values().sum::<u64>(),
+                "not_kept_by": counted(taken.not_kept.iter().map(|(why, count)| {
+                    (crate::dto::NotKeptReason::from(*why), *count)
+                })),
                 "left_out": taken.left_out,
             });
             if let Some(turn) = taken.turn_id {

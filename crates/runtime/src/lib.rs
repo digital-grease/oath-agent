@@ -348,6 +348,15 @@
 //! may take while they are reused, are checked again at its commit and stored again from their bytes. Doctor's
 //! restore findings are the store's (`oath_store::doctor::restore_store`).
 //!
+//! A session's history as undo sees it ([`InProcessSessionRuntime::restore_listing`], [`RestoreListing`]): the line's
+//! root turns, newest first, each with its position, the session holding it, the first line of the person's message,
+//! what its spans changed, how many of its operations reached beyond the folder, the undo that reversed it and
+//! whether it expired; the session's restores; where its conversation continues; what the folder's latest restore
+//! point left out; and how far back undo reaches. The listing, a plan and a restore are [`SessionRuntime`]'s too, so
+//! a daemon reaches them; a plan of an archived session a restore continued elsewhere is refused naming the session
+//! that continues it; and a person's publish says beforehand whether it would wait for its folder
+//! ([`InProcessSessionRuntime::publish_would_wait`]).
+//!
 //! # What is deliberately absent
 //!
 //! * **Orchestration past depth one.** Children run while their parent
@@ -505,8 +514,9 @@ pub use oath_execution::sandbox::landlock::{
 };
 pub use session::{
     AgentCancellation, AnsweredQuestion, Archived, ChangesetPublication, DeclinedSignIn, Deleted,
-    Forked, InProcessSessionRuntime, InitialTask, PendingSignIn, RestoreAsk, RestoreMade,
-    SessionHandle, SessionRecords, SessionRuntime, checkpoint_task_state,
+    Forked, HistoryRestore, HistoryTurn, InProcessSessionRuntime, InitialTask, PendingSignIn,
+    RestoreAsk, RestoreListing, RestoreMade, SessionHandle, SessionRecords, SessionRuntime,
+    checkpoint_task_state,
 };
 pub use tools::{ToolCatalog, ToolOutcome};
 pub use turn::{Cancellation, TurnOutcome};

@@ -2131,6 +2131,58 @@ fn publish_killed_at(lab: &Lab, names: &Names, failpoint: &str) {
     );
 }
 
+// A person's publish sent to a daemon while the folder's publish lock is held,
+// as a turn's scan, a restore or another publish holds it, is made once the
+// lock is let go, and the command says it waited. No failpoint: the change set
+// this binary's scenarios make is the fixture. (In process the host lock keeps
+// any other host from scanning the folder, and a host's start takes every
+// folder's locks for its expiry pass before a command runs, so it is a daemon's
+// publish that waits behind a scan.)
+#[test]
+fn a_persons_publish_says_it_waited_behind_its_folders_scan() {
+    let (lab, names) = a_verified_change_set();
+    let target = oath_store::repository::changeset::get(
+        &lab.db().reader().unwrap(),
+        names["changeset"].parse().unwrap(),
+    )
+    .unwrap()
+    .unwrap()
+    .target_workspace_id;
+    let _daemon = lab.daemon(&[]);
+    let lock = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(
+            lab.data()
+                .join("publish-locks")
+                .join(format!("{target}.lock")),
+        )
+        .unwrap();
+    // `flock` on Linux, the lock the host takes.
+    lock.lock().unwrap();
+    let letting_go = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_secs(3));
+        drop(lock);
+    });
+    let session = the_session(&lab).to_string();
+    let output = lab.oath(
+        &[
+            "--daemon",
+            "changeset",
+            "publish",
+            &session,
+            &names["changeset"],
+        ],
+        None,
+    );
+    letting_go.join().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let said = String::from_utf8_lossy(&output.stdout);
+    assert!(said.contains("the publish waited for the folder"), "{said}");
+    assert!(said.contains("PUBLISHED"), "{said}");
+}
+
 fn publish_operation(lab: &Lab) -> Operation {
     let id = lab
         .events()
@@ -2752,8 +2804,8 @@ fn a_fixed_turn(lab: &Lab) -> (SessionId, TurnId) {
     (session, first_turn(lab, session).id)
 }
 
-/// The undo of `turn`, planned and made at once at its plan's digest
-/// through the matrix's hidden command, with `failpoint` set, and `more`
+/// The undo of `turn`, planned and made at once at its plan's digest by
+/// the person's `oath session undo --yes`, with `failpoint` set, and `more`
 /// arguments.
 fn undo(
     lab: &Lab,
@@ -2766,10 +2818,11 @@ fn undo(
     let (session, turn) = (session.to_string(), turn.to_string());
     let mut arguments = vec![
         "session",
-        "__undo",
+        "undo",
         session.as_str(),
         "--turn",
         turn.as_str(),
+        "--yes",
         "--workspace",
         repo.as_str(),
     ];
@@ -3037,7 +3090,13 @@ fn a_full_disk_as_a_restore_opens_rolls_it_back_with_the_disks_reason() {
         &[],
         Some("restore.journal_opened=full"),
     );
-    assert!(output.status.success(), "{output:?}");
+    // A restore that did not complete fails the person's command, saying
+    // why.
+    assert!(!output.status.success(), "{output:?}");
+    assert!(
+        String::from_utf8_lossy(&output.stdout).contains("why: "),
+        "{output:?}"
+    );
     assert!(source(&lab).contains("a + b"));
     assert!(lab.repo().join("made.txt").exists());
     let rolled = rolled_back_whole(&lab, session);
@@ -3057,7 +3116,13 @@ fn an_archive_the_store_refuses_rolls_the_restore_back() {
     let lab = Lab::new();
     let (session, turn) = a_turn_of_two_changes(&lab);
     let output = undo(&lab, session, turn, &[], Some("restore.archiving=error"));
-    assert!(output.status.success(), "{output:?}");
+    // A restore that did not complete fails the person's command, saying
+    // why.
+    assert!(!output.status.success(), "{output:?}");
+    assert!(
+        String::from_utf8_lossy(&output.stdout).contains("why: "),
+        "{output:?}"
+    );
     assert!(source(&lab).contains("a + b"), "nothing was written");
     assert!(lab.repo().join("made.txt").exists());
     let rolled = rolled_back_whole(&lab, session);
@@ -3122,7 +3187,13 @@ fn a_folder_that_cannot_rename_without_replacing_is_never_restored() {
         &[],
         Some("restore.exchange_probed=error"),
     );
-    assert!(output.status.success(), "{output:?}");
+    // A restore that did not complete fails the person's command, saying
+    // why.
+    assert!(!output.status.success(), "{output:?}");
+    assert!(
+        String::from_utf8_lossy(&output.stdout).contains("why: "),
+        "{output:?}"
+    );
     assert!(source(&lab).contains("a + b"));
     let rolled = rolled_back_whole(&lab, session);
     assert!(rolled.reason.contains("refuses to rename"), "{rolled:?}");
@@ -3222,7 +3293,13 @@ fn a_full_disk_mid_way_is_rolled_back_with_the_disks_reason() {
         &[],
         Some("restore.temporary_written#2=full"),
     );
-    assert!(output.status.success(), "{output:?}");
+    // A restore that did not complete fails the person's command, saying
+    // why.
+    assert!(!output.status.success(), "{output:?}");
+    assert!(
+        String::from_utf8_lossy(&output.stdout).contains("why: "),
+        "{output:?}"
+    );
     let journal = the_journal(&lab);
     assert_eq!(
         journal.status,
@@ -3412,8 +3489,8 @@ fn a_rollback_after_the_own_points_close_is_recorded_in_the_line() {
 }
 
 /// The redo of `restore`, asked of `fork`, the session the undo continued
-/// in, planned and made at once at its plan's digest through the matrix's
-/// hidden command, with `failpoint` set.
+/// in, planned and made at once at its plan's digest by the person's `oath
+/// session redo --yes`, with `failpoint` set.
 fn redo(
     lab: &Lab,
     fork: SessionId,
@@ -3424,10 +3501,11 @@ fn redo(
     let (fork, restore) = (fork.to_string(), restore.to_string());
     let arguments = [
         "session",
-        "__undo",
+        "redo",
         fork.as_str(),
         "--restore",
         restore.as_str(),
+        "--yes",
         "--workspace",
         repo.as_str(),
     ];

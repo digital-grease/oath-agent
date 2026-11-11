@@ -1584,6 +1584,51 @@ impl Daemon {
                 ))
             }
 
+            Request::SessionRestorePoints(oath_protocol::command::SessionRestorePointsParams {
+                session_id,
+            }) => {
+                // A read of an identified connection's: a session of another
+                // principal is `NOT_FOUND`.
+                let by = identified(connection.principal)?;
+                let listing =
+                    crate::undo::answer_restore_points(Arc::clone(&self.runtime), by, session_id)
+                        .await?;
+                Ok((Response::SessionRestorePoints(Box::new(listing)), None))
+            }
+
+            Request::SessionUndo(params) => {
+                // The person's act on authority, its preview included,
+                // which reads all a restore would touch: refused a connection
+                // with no peer identity, and any principal but the session's
+                // own, `NOT_FOUND`.
+                let by = identified(connection.principal)?;
+                let session_id = params.session_id;
+                if params.plan.is_none() {
+                    let plan =
+                        crate::undo::answer_undo(Arc::clone(&self.runtime), by, params).await?;
+                    return Ok((Response::SessionUndo(plan), None));
+                }
+                // The act: refused while the session is doing anything, as
+                // a deletion is; then through its worker, so no turn of it
+                // starts while its folder is restored, and on a blocking
+                // thread there.
+                if self.registry.running(session_id).is_some() {
+                    return Err(DaemonError::Runtime(oath_runtime::RuntimeError::Refused(
+                        "the session is busy, with a turn or its memory; undo once it is idle"
+                            .to_owned(),
+                    )));
+                }
+                let worker = self.registry.worker_for(session_id);
+                let runtime = Arc::clone(&self.runtime);
+                let made = worker
+                    .run_turn(Cancellation::new(), |_| {
+                        crate::undo::answer_undo(runtime, by, params)
+                    })
+                    .await;
+                self.registry.release(session_id);
+                Ok((Response::SessionUndo(made?), None))
+            }
+
             Request::SessionDelete(oath_protocol::command::SessionDeleteParams {
                 session_id,
                 confirm,
@@ -1859,6 +1904,12 @@ impl Daemon {
                         "the session is working; publish once its turn has ended".to_owned(),
                     )));
                 }
+                // Whether a scan of a turn's span, a restore or another
+                // publish holds the folder now, so the publish waits behind
+                // it: said in the answer.
+                let waited =
+                    self.runtime
+                        .publish_would_wait(by, session_id, params.changeset_id)?;
                 let runtime = Arc::clone(&self.runtime);
                 let worker = self.registry.worker_for(session_id);
                 let published = worker
@@ -1881,6 +1932,7 @@ impl Daemon {
                     Response::ChangesetPublish(oath_protocol::command::ChangesetPublishResult {
                         status,
                         conflicts,
+                        waited,
                     }),
                     None,
                 ))
@@ -2995,6 +3047,9 @@ const fn starts_work(method: Method) -> bool {
             | Method::SessionPrompt
             | Method::SessionResume
             | Method::SessionFork
+            // A restore writes the folder, archives a session and forks it; its
+            // preview is refused with it, the method being the one judged.
+            | Method::SessionUndo
             // An answer resumes the turn that waited on it.
             | Method::QuestionAnswer
             // A sign-in runs a listener, and its end or a decline resumes

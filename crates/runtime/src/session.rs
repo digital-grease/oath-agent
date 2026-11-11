@@ -57,6 +57,7 @@ mod fork;
 mod kernel_restart;
 mod lifecycle;
 mod restore;
+mod restore_listing;
 mod restore_plan;
 mod sign_in_waits;
 mod waits;
@@ -67,6 +68,7 @@ pub(crate) use fork::ForkRecords;
 pub use fork::Forked;
 pub(crate) use fork::fork_notice;
 pub use restore::RestoreMade;
+pub use restore_listing::{FIRST_LINE_CHARS, HistoryRestore, HistoryTurn, RestoreListing};
 pub use restore_plan::RestoreAsk;
 pub(crate) use sign_in_waits::code_hold_since;
 pub(crate) use sign_in_waits::held_calls as held_sign_in_calls;
@@ -500,6 +502,85 @@ pub trait SessionRuntime: Send + Sync + std::fmt::Debug {
         Err(RuntimeError::Refused(
             "this runtime does not delete sessions".to_owned(),
         ))
+    }
+
+    /// `session_id`'s history as undo sees it, as `by` reads it: its turns, its
+    /// own and those it inherited, its restores, the session that continues it,
+    /// what its folder's restore points leave out and how far back undo
+    /// reaches. Read only.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError::SessionNotFound`] for one that is not `by`'s,
+    /// and [`RuntimeError::Refused`] for a runtime that keeps no restore
+    /// points.
+    fn restore_listing(
+        &self,
+        by: PrincipalId,
+        session_id: SessionId,
+    ) -> RuntimeResult<RestoreListing> {
+        let _ = (by, session_id);
+        Err(RuntimeError::Refused(
+            "this runtime keeps no restore points".to_owned(),
+        ))
+    }
+
+    /// The plan of the restore `ask` names, changing nothing: see
+    /// [`InProcessSessionRuntime::plan_restore`]. It walks the folder on the
+    /// calling thread.
+    ///
+    /// # Errors
+    ///
+    /// As [`InProcessSessionRuntime::plan_restore`], and
+    /// [`RuntimeError::Refused`] for a runtime that keeps no restore points.
+    fn plan_restore(
+        &self,
+        by: PrincipalId,
+        session_id: SessionId,
+        ask: &RestoreAsk,
+    ) -> RuntimeResult<oath_core::restore::RestorePlan> {
+        let _ = (by, session_id, ask);
+        Err(RuntimeError::Refused(
+            "this runtime keeps no restore points, so nothing can be undone".to_owned(),
+        ))
+    }
+
+    /// Make the restore `ask` names at `plan_digest`: see
+    /// [`InProcessSessionRuntime::restore`]. It scans, plans and writes the
+    /// folder on the calling thread, so a host that must not block calls it on
+    /// a blocking thread.
+    ///
+    /// # Errors
+    ///
+    /// As [`InProcessSessionRuntime::restore`], and
+    /// [`RuntimeError::Refused`] for a runtime that keeps no restore points.
+    async fn restore(
+        &self,
+        by: PrincipalId,
+        session_id: SessionId,
+        ask: &RestoreAsk,
+        plan_digest: &oath_core::artifact::ContentDigest,
+    ) -> RuntimeResult<RestoreMade> {
+        let _ = (by, session_id, ask, plan_digest);
+        Err(RuntimeError::Refused(
+            "this runtime keeps no restore points, so nothing can be undone".to_owned(),
+        ))
+    }
+
+    /// Whether a person's publish of `changeset_id` would wait now for its
+    /// folder: see [`InProcessSessionRuntime::publish_would_wait`].
+    ///
+    /// # Errors
+    ///
+    /// The store's error.
+    fn publish_would_wait(
+        &self,
+        by: PrincipalId,
+        session_id: SessionId,
+        changeset_id: oath_core::ids::ChangeSetId,
+    ) -> RuntimeResult<bool> {
+        let _ = (by, session_id, changeset_id);
+        Ok(false)
     }
 
     /// Record `by`'s answer to a question a session's root put to its
@@ -4084,6 +4165,40 @@ impl InProcessSessionRuntime {
         Ok(())
     }
 
+    /// Whether a person's publish of `changeset_id` would wait now for its
+    /// folder: a scan of a turn's span holds the folder's publish lock as long
+    /// as it walks, at most its bound, as a restore and another publish do, so
+    /// a client says so before the publish waits behind it. Only what a person
+    /// is told; the publish waits on the lock itself whatever this says.
+    /// `false` for a change set that is not the person's in the session, which
+    /// the publish refuses with its reason.
+    ///
+    /// # Errors
+    ///
+    /// The store's error, and the lock's file that cannot be opened.
+    pub fn publish_would_wait(
+        &self,
+        by: PrincipalId,
+        session_id: SessionId,
+        changeset_id: oath_core::ids::ChangeSetId,
+    ) -> RuntimeResult<bool> {
+        let Some(workspaces) = self.workspaces.as_ref() else {
+            return Ok(false);
+        };
+        if self
+            .persons_changeset(by, session_id, changeset_id)
+            .is_err()
+        {
+            return Ok(false);
+        }
+        let Ok(changeset) = workspaces.changeset(changeset_id) else {
+            return Ok(false);
+        };
+        workspaces
+            .target_held(changeset.target_workspace_id)
+            .map_err(|error| RuntimeError::Refused(error.to_string()))
+    }
+
     /// A person's publish.
     ///
     /// The person's act is recorded the way an approval is: a question about
@@ -4692,6 +4807,42 @@ impl SessionRuntime for InProcessSessionRuntime {
     ) -> RuntimeResult<Deleted> {
         self.delete_session(by, session_id, confirmed, &cancellation)
             .await
+    }
+
+    fn restore_listing(
+        &self,
+        by: PrincipalId,
+        session_id: SessionId,
+    ) -> RuntimeResult<RestoreListing> {
+        Self::restore_listing(self, by, session_id)
+    }
+
+    fn plan_restore(
+        &self,
+        by: PrincipalId,
+        session_id: SessionId,
+        ask: &RestoreAsk,
+    ) -> RuntimeResult<oath_core::restore::RestorePlan> {
+        Self::plan_restore(self, by, session_id, ask)
+    }
+
+    async fn restore(
+        &self,
+        by: PrincipalId,
+        session_id: SessionId,
+        ask: &RestoreAsk,
+        plan_digest: &oath_core::artifact::ContentDigest,
+    ) -> RuntimeResult<RestoreMade> {
+        Self::restore(self, by, session_id, ask, plan_digest).await
+    }
+
+    fn publish_would_wait(
+        &self,
+        by: PrincipalId,
+        session_id: SessionId,
+        changeset_id: oath_core::ids::ChangeSetId,
+    ) -> RuntimeResult<bool> {
+        Self::publish_would_wait(self, by, session_id, changeset_id)
     }
 
     fn answer_question(

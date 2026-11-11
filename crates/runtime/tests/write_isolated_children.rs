@@ -1394,6 +1394,61 @@ async fn verified_session() -> (Lab, SessionId, Named, InProcessSessionRuntime) 
     run_naming_host(|_| {}, implement_then_verify("PASS")).await
 }
 
+// While the folder's publish lock is held, by a turn's scan, a restore or
+// another publish, a person's publish is said to wait for it, and once it is
+// free it is not; asking takes nothing, and a change set not the person's is
+// never said to wait. The publish itself then waits for the lock and is made.
+#[tokio::test]
+async fn a_persons_publish_says_when_it_waits_for_its_folder() {
+    use oath_runtime::SessionRuntime as _;
+    let (lab, session_id, named, host) = verified_session().await;
+    let target = changeset(&lab, named.changeset).target_workspace_id;
+    let lock_path = lab
+        .dir
+        .path()
+        .join("state/publish-locks")
+        .join(format!("{target}.lock"));
+    assert!(
+        !host
+            .publish_would_wait(PERSON, session_id, named.changeset)
+            .unwrap(),
+        "free"
+    );
+    let lock = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&lock_path)
+        .unwrap();
+    // `flock` on Linux, the lock the host takes.
+    lock.lock().unwrap();
+    assert!(
+        host.publish_would_wait(PERSON, session_id, named.changeset)
+            .unwrap(),
+        "held"
+    );
+    assert!(
+        !host
+            .publish_would_wait(
+                oath_core::ids::PrincipalId::generate(),
+                session_id,
+                named.changeset
+            )
+            .unwrap(),
+        "never said for a change set not the person's"
+    );
+    let letting_go = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        drop(lock);
+    });
+    let published = host
+        .publish_changeset(PERSON, session_id, named.changeset)
+        .await
+        .unwrap();
+    letting_go.join().unwrap();
+    assert_eq!(published, oath_runtime::ChangesetPublication::Published);
+}
+
 // A person publishes a verified change set from a client. The act is recorded
 // as an answered question, and journaled through the broker as an operation of
 // the root's, so nothing is left to spend after.

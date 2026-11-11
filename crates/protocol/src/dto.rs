@@ -4522,8 +4522,16 @@ pub struct RestorePointListing {
     /// The session's history's turns, its own and those it inherited,
     /// newest first.
     pub turns: Vec<RestorableTurn>,
+    /// How many of the history's turns, the oldest, are past the
+    /// listing's bound and not listed ([`MAX_LISTING_BYTES`]).
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub unlisted_turns: u64,
     /// Its restores, newest first.
     pub restores: Vec<RestoreSummary>,
+    /// How many of its restores, the oldest, are past the listing's bound
+    /// and not listed.
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub unlisted_restores: u64,
     /// For a session a restore archived, the session that continues it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub continued_in: Option<SessionId>,
@@ -4722,6 +4730,17 @@ const fn is_zero_u64(value: &u64) -> bool {
 /// holds the plan's other parts; the digest covers every path, listed or not.
 pub const MAX_PLAN_ENTRY_BYTES: usize = 768 * 1024;
 
+/// The most bytes of turns and restores `session.restore_points`' answer
+/// lists, newest first, the rest counted in
+/// [`RestorePointListing::unlisted_turns`] and
+/// [`RestorePointListing::unlisted_restores`] (the milestone's).
+///
+/// **Provisional**, a plan's bound for the same reason: an answer is one
+/// frame, [`crate::transport::MAX_FRAME_BYTES`], 1 MiB, the rest of it
+/// holding the listing's other parts, and a history of thousands of turns
+/// would not fit it whole; the newest are the ones a person undoes.
+pub const MAX_LISTING_BYTES: usize = 768 * 1024;
+
 impl From<&oath_core::restore::EntryState> for RestoreEntry {
     /// What a person is shown of an entry: never a file's identity on disk,
     /// and never a secret's digest, which no entry holds.
@@ -4853,4 +4872,12 @@ pub struct RestoreOutcome {
     /// The session the conversation continues in.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub continued_in: Option<SessionId>,
+    /// For a restore rolled back, the first path found changed, where one
+    /// was.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    /// For a restore that did not complete, why: the host's words for its
+    /// rollback, or what it waits for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
 }

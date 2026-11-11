@@ -78,16 +78,16 @@ pub struct RestoreAsk {
 /// One session of a line, with the cut its descendant was forked at, past
 /// which none of its spans is the line's: `None` for the session itself.
 #[derive(Debug)]
-struct LineSession {
-    session: Session,
-    until: Option<GlobalSeq>,
+pub(super) struct LineSession {
+    pub(super) session: Session,
+    pub(super) until: Option<GlobalSeq>,
 }
 
 /// One span of a line, with the ledger position of its taking.
 #[derive(Debug, Clone)]
-struct LineSpan {
-    point: RestorePoint,
-    seq: GlobalSeq,
+pub(super) struct LineSpan {
+    pub(super) point: RestorePoint,
+    pub(super) seq: GlobalSeq,
 }
 
 /// How a plan names a span to the person.
@@ -104,7 +104,7 @@ fn label(point: &RestorePoint) -> String {
 
 /// Whether an operation reached beyond the folder, and the capability that
 /// did: one of [`OUTWARD_CAPABILITIES`], or an executable skill's call.
-fn outward(operation: &restore_rows::TurnOperation) -> Option<String> {
+pub(super) fn outward(operation: &restore_rows::TurnOperation) -> Option<String> {
     operation
         .capabilities
         .iter()
@@ -184,8 +184,17 @@ impl InProcessSessionRuntime {
             .filter(|session| session.principal_id == by)
             .ok_or(RuntimeError::SessionNotFound(session_id))?;
         if session.status == SessionStatus::Archived {
+            // One a restore continued elsewhere names the session its
+            // conversation continues in, which is the one to undo or redo.
             return Err(RuntimeError::Refused(
-                "the session is archived: unarchive it to undo its turns".to_owned(),
+                match restore_rows::continued_in(&reader, session_id)? {
+                    Some(restore_rows::Continuation::In(continues)) => format!(
+                        "the session is archived: a restore continued its conversation in \
+                         session {continues}; undo or redo from that session, or unarchive \
+                         this one"
+                    ),
+                    _ => "the session is archived: unarchive it to undo its turns".to_owned(),
+                },
             ));
         }
         let folder = workspace_repo::of_session(&reader, session_id)?.ok_or_else(|| {
@@ -616,7 +625,10 @@ struct PlanParts<'a> {
 
 /// `session`'s line: itself, then each ancestor with the cut its
 /// descendant was forked at.
-fn line_of(db: &oath_store::Database, session: &Session) -> RuntimeResult<Vec<LineSession>> {
+pub(super) fn line_of(
+    db: &oath_store::Database,
+    session: &Session,
+) -> RuntimeResult<Vec<LineSession>> {
     let reader = &db.reader()?;
     let mut line = vec![LineSession {
         session: session.clone(),
@@ -643,7 +655,7 @@ fn line_of(db: &oath_store::Database, session: &Session) -> RuntimeResult<Vec<Li
 /// Every span of `line` in the folder `folder`, in the order of their
 /// takings: each session's own, an ancestor's only up to its descendant's
 /// cut.
-fn spans_of(
+pub(super) fn spans_of(
     db: &oath_store::Database,
     line: &[LineSession],
     folder: oath_core::ids::WorkspaceId,

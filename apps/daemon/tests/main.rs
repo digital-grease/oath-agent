@@ -38,3 +38,4 @@ mod session_fork;
 mod session_lifecycle;
 mod session_lifecycle_acceptance;
 mod session_waits;
+mod undo_methods;

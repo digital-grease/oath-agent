@@ -10,6 +10,9 @@ use oath_core::text::{reveal, reveal_keeping_lines};
 use oath_protocol::dto::{ApprovalArguments, SessionSnapshot};
 use oath_protocol::envelope::EventFrame;
 
+mod undo;
+pub use undo::{listing_lines, outcome_lines, plan_lines, target_text};
+
 /// Where the shell's output goes.
 ///
 /// The seam a real interface replaces. It deliberately has no notion of a

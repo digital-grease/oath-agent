@@ -323,6 +323,39 @@ async fn a_host_that_is_winding_down_starts_no_new_work() {
     harness.stop().await;
 }
 
+// A host winding down starts no restore, which writes the folder, archives a
+// session and forks it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_host_that_is_winding_down_starts_no_restore() {
+    let harness = Harness::start().await;
+    let (client, _events) = harness.client().await;
+    let session_id = create(&client, "stop cleanly").await;
+    harness.shutdown.trigger();
+    let refused = client
+        .call(Request::SessionUndo(
+            oath_protocol::command::SessionUndoParams {
+                session_id,
+                target: oath_protocol::dto::UndoTarget::Turn(oath_core::ids::TurnId::generate()),
+                overwrite: Vec::new(),
+                include: Vec::new(),
+                leave: Vec::new(),
+                diff: false,
+                plan: Some(format!("blake3:{}", "0".repeat(64))),
+            },
+        ))
+        .await
+        .expect_err("a shutting-down host starts no restore");
+    assert!(
+        matches!(
+            refused,
+            oath_protocol::ClientError::Server(ref error)
+                if error.code == ProtocolErrorCode::SessionUnavailable
+        ),
+        "got {refused:?}"
+    );
+    harness.stop().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn creating_a_session_and_attaching_yields_a_snapshot() {
     // Attach always returns a snapshot. It is not "snapshot or replay".
@@ -860,36 +893,43 @@ async fn a_method_not_yet_served_says_when_it_arrives() {
     harness.stop().await;
 }
 
-// The two undo methods are declared with their shapes from the milestone's, and
-// a well-formed request to either is answered as a method this build does not
-// serve yet, saying so, serves them; never a pretence of a listing or a plan,
-// and nothing restored.
+// The two undo methods are served from the milestone's. A host that keeps no
+// restore points says so in its listing, `enabled` false, and refuses a preview
+// and an act `CONFLICT`, saying why: never a pretence of a plan, and nothing
+// restored. A malformed undo is refused as one.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn the_undo_methods_are_answered_not_implemented_until_they_are_served() {
+async fn a_host_that_keeps_no_restore_points_says_so_and_undoes_nothing() {
     let harness = Harness::start().await;
     let (client, _events) = harness.client().await;
-    let session_id = create(&client, "nothing to undo yet").await;
-    for request in [
-        Request::SessionRestorePoints(oath_protocol::command::SessionRestorePointsParams {
-            session_id,
-        }),
-        Request::SessionUndo(oath_protocol::command::SessionUndoParams {
-            session_id,
-            target: oath_protocol::dto::UndoTarget::Turn(oath_core::ids::TurnId::generate()),
-            overwrite: Vec::new(),
-            include: Vec::new(),
-            leave: Vec::new(),
-            diff: false,
-            plan: Some("blake3:00".into()),
-        }),
-    ] {
-        let method = request.method();
-        match client.call(request).await {
+    let session_id = create(&client, "nothing to undo").await;
+    let Response::SessionRestorePoints(listing) = client
+        .call(Request::SessionRestorePoints(
+            oath_protocol::command::SessionRestorePointsParams { session_id },
+        ))
+        .await
+        .expect("listed")
+    else {
+        panic!("not a listing")
+    };
+    assert!(!listing.enabled, "{listing:?}");
+    for plan in [None, Some(format!("blake3:{}", "0".repeat(64)))] {
+        match client
+            .call(Request::SessionUndo(oath_protocol::command::SessionUndoParams {
+                session_id,
+                target: oath_protocol::dto::UndoTarget::Turn(oath_core::ids::TurnId::generate()),
+                overwrite: Vec::new(),
+                include: Vec::new(),
+                leave: Vec::new(),
+                diff: false,
+                plan,
+            }))
+            .await
+        {
             Err(oath_protocol::client::ClientError::Server(error)) => {
-                assert_eq!(error.code, ProtocolErrorCode::NotImplemented, "{method:?}");
-                assert!(error.message.contains(method.as_str()), "{}", error.message);
+                assert_eq!(error.code, ProtocolErrorCode::Conflict, "{error:?}");
+                assert!(error.message.contains("no restore points"), "{error:?}");
             }
-            other => panic!("{method:?} was answered {other:?}"),
+            other => panic!("answered {other:?}"),
         }
     }
     // A malformed undo is refused as one, since the method has a shape.

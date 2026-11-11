@@ -1058,6 +1058,11 @@ fn a_restores_frames_name_identities_and_counts_and_never_a_digest() {
     assert_eq!(body["coverage"], "PARTIAL");
     assert_eq!(body["kept"], 809);
     assert_eq!(body["not_kept"], 3, "counted, never named");
+    assert_eq!(
+        body["not_kept_by"],
+        serde_json::json!({ "IGNORED": 2, "SECRET": 1 }),
+        "by why, in the wire's spelling"
+    );
     assert_eq!(body["left_out"], 1);
     assert_eq!(body["turn_id"], taken.turn_id.unwrap().to_string());
     assert!(body.get("restore_id").is_none() && body.get("scan_id").is_none());

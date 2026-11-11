@@ -73,6 +73,13 @@
 //! its output limit, and `oath model probe` prints the window a Chat Completions
 //! deployment serves beside the one it declares.
 //!
+//! Adds `oath session restore-points`, `undo` and `redo` ([`undo`]): a plan
+//! printed before anything is made, asked about on a terminal, the exact command
+//! that makes it printed elsewhere, `--yes`, and the session the conversation
+//! continues in printed after. The fault injection matrix's hidden `oath session
+//! __undo` is gone, its rows run on these. `oath changeset publish` through a
+//! daemon says when it waited for its folder.
+//!
 //! `__egress-forwarder` is the hidden subcommand an egress forwarder runs as
 //! inside a sandbox (one installed executable).
 //!
@@ -101,6 +108,7 @@ mod instructions;
 mod mcp_accounts;
 mod profile;
 mod python_packages;
+mod undo;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -127,6 +135,11 @@ use oath_store::{
 
 /// Exit code for a command that could not complete.
 const FAILURE: u8 = 1;
+
+/// What a person's publish says once a daemon answers that it waited for
+/// its folder.
+const PUBLISH_WAITED: &str = "the publish waited for the folder: a scan for a turn's restore \
+                              point, a restore or another publish held it";
 
 #[derive(Debug, Parser)]
 #[command(
@@ -1309,30 +1322,134 @@ enum SessionCommand {
         #[command(flatten)]
         run: RunArgs,
     },
-    /// Plan the undo of a turn, or the redo of a restore, and make it at
-    /// once, at the plan's digest: in a build for the fault injection matrix
-    /// alone, which kills a host while it restores. The person's `oath session
-    /// undo` and `redo`, which show the plan first, are the milestone's 's.
-    #[cfg(feature = "fault-injection")]
-    #[command(name = "__undo", hide = true)]
-    UndoAtOnce {
+    /// List a session's turns as undo sees them, newest first.
+    ///
+    /// Each turn with its position (`#12`), its identity, the session
+    /// holding it (the session's own, or one it inherited), when it began,
+    /// the first line of your message that started it, what it changed,
+    /// how many of its operations reached beyond the folder, and whether a
+    /// restore undid it or it expired; how far back undo reaches; the
+    /// session's restores; and each large directory its folder's restore
+    /// points leave out, with the `[undo]` line that would keep it.
+    #[command(name = "restore-points")]
+    RestorePoints {
         /// The session.
         session: SessionId,
+
+        #[command(flatten)]
+        run: RunArgs,
+    },
+    /// Undo a turn: put the folder back as it was before it, and take the
+    /// conversation back with it.
+    ///
+    /// With no target, the session's latest turn. Undoing a turn undoes
+    /// every later one too, newest first; `--before <turn>` names the turn
+    /// the folder and the conversation go back to before. The plan is
+    /// printed first: every path and what the undo does with it, what it
+    /// cannot undo, what it ends and what still runs. On a terminal it then
+    /// asks; elsewhere it prints the exact command that makes it, with
+    /// `--plan <digest>`. `--yes` makes the plan it prints. A restore is
+    /// made only at the digest of the plan shown: a folder that changed
+    /// since is restored nothing, and is to be looked at again.
+    ///
+    /// A path someone else changed since the turn, or during it, is left
+    /// as it is unless you name it: `--overwrite` for one changed since,
+    /// `--include` for one changed by someone other than the session's
+    /// agent or a protected one. `--leave` leaves a path whatever the plan
+    /// would do; a path changed while one of the session's own processes
+    /// ran with the folder writable is put back unless you leave it, since
+    /// who changed it cannot be told.
+    ///
+    /// The conversation continues in a new session, forked from the
+    /// checkpoint before the undone turn, and the session undone is
+    /// archived, its processes and kernel ended (the kernel saved first).
+    /// Your own message for each undone turn leaves the conversation with
+    /// it: type it again if you still want it. Undo erases nothing that was
+    /// said: the undone turns stay in the archived session, and are purged
+    /// only by deleting the sessions of its line, newest first. After an
+    /// undo the agent asks again for approvals you already gave, since the
+    /// new session is given its authority anew. `oath session redo` puts
+    /// the undo back while the new session has started no turn.
+    ///
+    /// It never undoes what left the host (an MCP call, a skill's call, a
+    /// remote agent's task, what a process with the network sent, such as a
+    /// push or an install), what still runs, the host's own records
+    /// (memory, approvals, messages, children and their change sets), or
+    /// what a restore point did not keep. A secret path is never put back.
+    /// A file it writes is its own file afterwards, sharing no hard link;
+    /// times, owners, extended attributes and access lists are not put
+    /// back, and set-user, set-group and sticky bits are never set. Every
+    /// folder a session works in is copied into the host's data directory,
+    /// within its bounds, so that it can be put back.
+    Undo {
+        /// The session.
+        session: SessionId,
+
         /// The turn to undo, with every later one.
-        #[arg(long, required_unless_present = "restore", conflicts_with = "restore")]
+        #[arg(long, value_name = "TURN", conflicts_with = "before")]
         turn: Option<oath_core::ids::TurnId>,
-        /// The restore to redo, asked of the session it continued in.
-        #[arg(long)]
-        restore: Option<oath_core::ids::RestoreId>,
-        /// A path to write though it changed since.
-        #[arg(long)]
+
+        /// The turn the folder and the conversation go back to before.
+        #[arg(long, value_name = "TURN")]
+        before: Option<oath_core::ids::TurnId>,
+
+        /// A path changed since the turn, to put back all the same; repeat
+        /// for each.
+        #[arg(long, value_name = "PATH")]
         overwrite: Vec<String>,
-        /// A path to write though none of the session's writers changed it.
-        #[arg(long)]
+
+        /// A path changed by someone other than the session's agent, or a
+        /// protected one, to put back all the same; repeat for each.
+        #[arg(long, value_name = "PATH")]
         include: Vec<String>,
-        /// A path to leave as it is.
-        #[arg(long)]
+
+        /// A path to leave as it is, whatever the plan would do; repeat for
+        /// each.
+        #[arg(long, value_name = "PATH")]
         leave: Vec<String>,
+
+        /// Show the difference of the text files it would write.
+        #[arg(long)]
+        diff: bool,
+
+        /// Make the plan with this digest, as the plan printed it.
+        #[arg(long, value_name = "DIGEST", conflicts_with = "yes")]
+        plan: Option<String>,
+
+        /// Yes: make the plan printed, without asking.
+        #[arg(long)]
+        yes: bool,
+
+        #[command(flatten)]
+        run: RunArgs,
+    },
+    /// Redo an undo: put the folder back as the undo found it, bring the
+    /// undone session back and archive the one the undo made.
+    ///
+    /// With no restore, the latest undo whose conversation continues in the
+    /// session, or in the session that continues it. Refused once that
+    /// session has started a turn of its own: its work then stands on the
+    /// restored folder. The plan is printed first and made as an undo's is:
+    /// asked on a terminal, the exact command printed elsewhere, `--yes` to
+    /// make it. A redo restarts nothing: the session brought back asks again
+    /// for approvals given once or for its task, its kernel starts from its
+    /// save at its next use, and its servers anew.
+    Redo {
+        /// The session the undo's conversation continues in, or the session
+        /// it undid.
+        session: SessionId,
+
+        /// The restore to redo.
+        #[arg(long, value_name = "RESTORE")]
+        restore: Option<oath_core::ids::RestoreId>,
+
+        /// Make the plan with this digest, as the plan printed it.
+        #[arg(long, value_name = "DIGEST", conflicts_with = "yes")]
+        plan: Option<String>,
+
+        /// Yes: make the plan printed, without asking.
+        #[arg(long)]
+        yes: bool,
 
         #[command(flatten)]
         run: RunArgs,
@@ -1984,56 +2101,56 @@ fn run(cli: &Cli) -> Result<(), CliError> {
             Ok(())
         }
 
-        #[cfg(feature = "fault-injection")]
-        Command::Session(SessionCommand::UndoAtOnce {
+        Command::Session(SessionCommand::RestorePoints { session, run }) => {
+            undo::restore_points(cli, remote.as_ref(), *session, run)
+        }
+
+        Command::Session(SessionCommand::Undo {
             session,
             turn,
-            restore,
+            before,
             overwrite,
             include,
             leave,
+            diff,
+            plan,
+            yes,
             run,
-        }) => {
-            refuse_if_a_daemon_is_serving(cli)?;
-            let runtime = build_runtime(cli, run)?;
-            let ask = oath_runtime::RestoreAsk {
-                target: match (turn, restore) {
-                    (_, Some(restore_id)) => oath_core::restore::RestoreTarget::Restore {
-                        restore_id: *restore_id,
-                    },
-                    (Some(turn_id), None) => {
-                        oath_core::restore::RestoreTarget::Turn { turn_id: *turn_id }
-                    }
-                    (None, None) => {
-                        return Err(CliError::Runtime(oath_runtime::RuntimeError::Refused(
-                            "name a turn to undo or a restore to redo".to_owned(),
-                        )));
-                    }
+        }) => undo::undo(
+            cli,
+            remote.as_ref(),
+            &undo::Asked {
+                session: *session,
+                target: match (turn, before) {
+                    (Some(turn), _) => Some(oath_protocol::dto::UndoTarget::Turn(*turn)),
+                    (None, Some(turn)) => Some(oath_protocol::dto::UndoTarget::Before(*turn)),
+                    (None, None) => None,
                 },
-                names: oath_core::restore::PlanNames {
-                    overwrite: overwrite.iter().cloned().collect(),
-                    include: include.iter().cloned().collect(),
-                    leave: leave.iter().cloned().collect(),
-                },
-                diff: false,
-            };
-            let plan = runtime.plan_restore(oath_core::principal::LOCAL_USER, *session, &ask)?;
-            println!("plan {}", plan.digest);
-            let made = run_then_shut_down(
-                &runtime,
-                runtime.restore(
-                    oath_core::principal::LOCAL_USER,
-                    *session,
-                    &ask,
-                    &plan.digest,
-                ),
-            )?;
-            println!(
-                "restore {} {:?} {:?}",
-                made.restore_id, made.status, made.end
-            );
-            Ok(())
-        }
+                overwrite: overwrite.clone(),
+                include: include.clone(),
+                leave: leave.clone(),
+                diff: *diff,
+                plan: plan.clone(),
+                yes: *yes,
+            },
+            run,
+        ),
+
+        Command::Session(SessionCommand::Redo {
+            session,
+            restore,
+            plan,
+            yes,
+            run,
+        }) => undo::redo(
+            cli,
+            remote.as_ref(),
+            *session,
+            *restore,
+            plan.clone(),
+            *yes,
+            run,
+        ),
 
         Command::Session(SessionCommand::Delete { session, yes, .. }) if remote.is_some() => {
             // The person's act on their own session, through the daemon that
@@ -2245,7 +2362,7 @@ fn run(cli: &Cli) -> Result<(), CliError> {
                     session.session_id,
                     erased_serialize::Word::word(&session.status),
                     session.created_at.to_rfc3339(),
-                    session.workspace.as_deref().unwrap_or("-")
+                    oath_core::text::reveal(session.workspace.as_deref().unwrap_or("-"))
                 );
             }
             Ok(())
@@ -2404,7 +2521,14 @@ fn run(cli: &Cli) -> Result<(), CliError> {
                             ))
                             .await
                     })? {
-                        Response::ChangesetPublish(result) => result.conflicts,
+                        Response::ChangesetPublish(result) => {
+                            // Said once the daemon answers, since it waited
+                            // there.
+                            if result.waited {
+                                println!("{PUBLISH_WAITED}");
+                            }
+                            result.conflicts
+                        }
                         other => {
                             return Err(CliError::UnexpectedResponse {
                                 method: other.method().as_str(),
@@ -2415,6 +2539,11 @@ fn run(cli: &Cli) -> Result<(), CliError> {
                 None => {
                     refuse_if_a_daemon_is_serving(cli)?;
                     let runtime = build_runtime(cli, run)?;
+                    // No other host scans the folder while this one holds
+                    // the host lock, and this host's start took and let go
+                    // every folder's locks before it got here, so a
+                    // publish in process never waits behind a scan: only
+                    // a daemon's says so.
                     match block_on(runtime.publish_changeset(
                         oath_core::principal::LOCAL_USER,
                         session_id,
@@ -2430,7 +2559,11 @@ fn run(cli: &Cli) -> Result<(), CliError> {
             } else {
                 println!(
                     "CONFLICTED: change set {changeset_id}; the workspace changed under it at {}",
-                    conflicts.join(", ")
+                    conflicts
+                        .iter()
+                        .map(|path| oath_core::text::reveal(path).into_owned())
+                        .collect::<Vec<_>>()
+                        .join(", ")
                 );
             }
             Ok(())

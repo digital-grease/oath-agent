@@ -1138,6 +1138,11 @@ pub struct ChangesetPublishResult {
     pub status: crate::dto::ChangesetState,
     /// The paths that conflicted, when it did.
     pub conflicts: Vec<String>,
+    /// Whether it waited for its folder: a scan of a turn's span, a
+    /// restore or another publish held the folder's publish lock when it
+    /// was asked. Additive, absent when it did not.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub waited: bool,
 }
 
 /// Parameters for [`Method::ChangesetReject`].
@@ -3333,8 +3338,11 @@ mod tests {
             status: crate::dto::RestoreState::Completed,
             counts: [(crate::dto::RestoreDisposition::Restore, 2)].into(),
             continued_in: Some(SessionId::generate()),
+            path: None,
+            reason: None,
         });
         let json = serde_json::to_value(&restored).unwrap();
+        assert!(json["restored"].get("reason").is_none(), "absent when none");
         assert_eq!(json["restored"]["status"], "COMPLETED");
         assert_eq!(json["restored"]["counts"]["RESTORE"], 2);
         assert_eq!(

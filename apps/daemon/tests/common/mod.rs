@@ -362,6 +362,60 @@ impl Harness {
         .await
     }
 
+    /// Start a daemon whose root turns take restore points, as `oath daemon
+    /// run` does with `[undo]` on, driven by `script`: bounds, but no tick of
+    /// the clock and no floor of free space, so a test's scans read what each
+    /// turn changed whatever the disk holds.
+    pub async fn start_with_undo(script: &str) -> Self {
+        let dir = tempdir().expect("temp dir");
+        let data_dir = dir.path().join("data");
+        let workspace = dir.path().join("workspace");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        std::fs::create_dir_all(&workspace).unwrap();
+        let endpoint = Endpoint::unix(dir.path().join("s"));
+        let settings = oath_runtime::restore_points::UndoSettings {
+            bounds: oath_execution::isolation::restore::ScanBounds {
+                tick: std::time::Duration::ZERO,
+                disk_floor: 0,
+                ..oath_execution::isolation::restore::ScanBounds::HOST
+            },
+            ..oath_runtime::restore_points::UndoSettings::host()
+        };
+        let runtime = RuntimeConfig::new(
+            &workspace,
+            ModelSource::Scripted {
+                script: script.to_owned(),
+            },
+        )
+        .with_disk_floor(oath_runtime::disk::DiskFloor::ample_for_tests())
+        .granting(tool_capabilities())
+        .expect("runtime config")
+        .with_state_dir(&data_dir)
+        .with_undo(settings);
+        let mut config = DaemonConfig::new(endpoint.clone(), data_dir, runtime);
+        config.mining = None;
+        let daemon = Daemon::open(&config).expect("open the daemon");
+        let shutdown = Shutdown::new();
+        let listener = oath_protocol::transport::listen(&config.endpoint).expect("bind the socket");
+        let serving = Arc::clone(&daemon);
+        let stopping = shutdown.clone();
+        let server = tokio::spawn(async move {
+            serving
+                .serve_on(listener, stopping)
+                .await
+                .expect("serve the client protocol");
+        });
+        Self {
+            dir,
+            endpoint,
+            shutdown,
+            daemon,
+            server,
+            projects: false,
+            python: false,
+        }
+    }
+
     /// Start a daemon over `dir`, whose `data` directory a test prepared,
     /// driven by `script`.
     pub async fn start_over(dir: Scratch, script: &str) -> Self {

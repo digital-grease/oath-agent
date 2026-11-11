@@ -1374,6 +1374,22 @@ async fn a_join_closes_the_parents_span_and_a_child_takes_no_point() {
             ),
         ]
     );
+    // The session's history as undo lists it holds the root's turns alone,
+    // never a child's turn of the session.
+    let all = session::list_turns(&lab.db.reader().unwrap(), session_id).unwrap();
+    assert!(
+        all.len() > root_turns.len(),
+        "a child's turn is the session's"
+    );
+    let by = lab.record(session_id).principal_id;
+    let listed: Vec<_> = host
+        .restore_listing(by, session_id)
+        .unwrap()
+        .turns
+        .iter()
+        .map(|turn| turn.turn_id)
+        .collect();
+    assert_eq!(listed, root_turns);
 }
 
 // A runtime built for an embedding, a test or a lab takes no restore point

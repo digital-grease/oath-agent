@@ -303,6 +303,29 @@ impl WorkspaceService {
         Ok(restore::lock_folders(&self.locks, &folders)?)
     }
 
+    /// Whether `target`'s publish lock is held now, so a publish into it
+    /// would wait: by a scan of a turn's span, a restore, or another
+    /// publish, each of which holds it for as long as it reads or writes the
+    /// folder, a scan at most its bound. Judged without waiting: the lock is
+    /// taken and let go at once where it is free. Only what a person is told:
+    /// the publish itself waits on the lock as before, whatever this said.
+    ///
+    /// # Errors
+    ///
+    /// Returns the I/O error opening or judging the lock's file.
+    pub fn target_held(&self, target: WorkspaceId) -> WorkspaceResult<bool> {
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(self.locks.join(format!("{target}.lock")))?;
+        match rustix::fs::flock(&file, rustix::fs::FlockOperation::NonBlockingLockExclusive) {
+            Ok(()) => Ok(false),
+            Err(rustix::io::Errno::WOULDBLOCK) => Ok(true),
+            Err(error) => Err(std::io::Error::from(error).into()),
+        }
+    }
+
     /// A restore point's scan of the folder `request` names, under the folder's
     /// locks, which the scan holds until it is dropped or released: its caller
     /// commits it first.

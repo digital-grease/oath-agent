@@ -35,7 +35,14 @@
 //! ([`snapshot::held_back_tools`]). Its ninth answers `instructions.show`, an
 //! instruction file as the host read it ([`inspect::instruction`]), and
 //! `instructions.accept` of one file at the digest shown; and names a held-back
-//! file's hidden characters from the content the host kept.
+//! file's hidden characters from the content the host kept. It serves undo
+//! ([`undo`]): `session.restore_points`, a session's history as undo sees it,
+//! and `session.undo`, a restore's plan and the restore made at its digest, each
+//! the identified person's, a plan and a restore run on a blocking thread and a
+//! restore through the session's worker; the same functions answer `oath session
+//! restore-points`, `undo` and `redo` in process. A person's publish says in its
+//! answer whether it waited behind a scan, a restore or another publish of its
+//! folder.
 //!
 //! # Why this is a library with no binary
 //!
@@ -63,6 +70,7 @@ pub mod inspect;
 pub mod registry;
 pub mod server;
 pub mod snapshot;
+pub mod undo;
 
 pub use config::{
     DEFAULT_GRANT_SWEEP, DEFAULT_IDLE_CONSOLIDATION, DEFAULT_MINING_CHECK, DaemonConfig,
