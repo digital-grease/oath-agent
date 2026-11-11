@@ -20,19 +20,19 @@ Model        = replaceable reasoning engine
 
 ## Status
 
-**Complete**, security and correctness hardening. An agent works one task in
-one workspace, end to end and durably, under capabilities and a Linux sandbox;
-a client reaches it over a socket without owning any of it; and a person
-answers its questions, trusts its workspaces and writes its policy, as the user
-the socket says they are. It keeps state in a persistent Python kernel,
-remembers what a person tells it and what it learns, within the scope each
-applies to, and works in a context compiled for each call: bounded, explained,
-and compacted as a session grows, with nothing lost that the ledger holds. It
-hands typed tasks to child agents, with less authority and a share of its
-budget, several at once: a child that writes does so in its own overlay, and
-what it changed reaches the workspace only as a change set a verifier child has
-passed and a person has approved publishing. It uses the skills and MCP servers
-a person has configured, shown a bounded catalog and selecting only what it
+**Complete**, undo of the main agent's edits. An agent works one task in one
+workspace, end to end and durably, under capabilities and a Linux sandbox; a
+client reaches it over a socket without owning any of it; and a person answers
+its questions, trusts its workspaces and writes its policy, as the user the
+socket says they are. It keeps state in a persistent Python kernel, remembers
+what a person tells it and what it learns, within the scope each applies to,
+and works in a context compiled for each call: bounded, explained, and
+compacted as a session grows, with nothing lost that the ledger holds. It hands
+typed tasks to child agents, with less authority and a share of its budget,
+several at once: a child that writes does so in its own overlay, and what it
+changed reaches the workspace only as a change set a verifier child has passed
+and a person has approved publishing. It uses the skills and MCP servers a
+person has configured, shown a bounded catalog and selecting only what it
 needs, each server and executable skill in a sandbox of its own with no more
 authority than its caller's. It routes each call among the models and
 deployments a person has configured, local or in the cloud, under policy that
@@ -532,6 +532,10 @@ $ cargo nextest run -p oath-store --features fault-injection --test artifact_dur
 
 ## Milestone records
 
+- Undo of the main agent's edits: a restore point before each turn, a turn
+  undone with its conversation and redone, what a restore leaves and cannot
+  undo shown first, a restore a killed host left settled at its next start,
+  retention, the commands, the shell and the editor, and what its sweep found.
 - Security and correctness hardening: the file tools acting on what they
   authorized, secret-looking files, sockets and editor settings, approvals that
   hide nothing, tool definitions and project programs held to what was
