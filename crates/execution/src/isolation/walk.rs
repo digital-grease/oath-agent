@@ -18,6 +18,11 @@
 //! and its caller says its result is partial, or refuses it, rather than
 //! taking it for whole.
 //!
+//! A walk fails at an entry it cannot judge or a directory it cannot open,
+//! naming it, unless its visitor says to go on past it
+//! (`Visitor::cannot_judge`): a restore point's scan records such an entry
+//! as unreadable and goes on, and every other walk fails as it always has.
+//!
 //! A search follows a link inside the folder (`follow`), as the file tools
 //! do: the link is resolved by the handle resolver (`isolation::handles`),
 //! kept only when it lands inside the folder, and a linked directory entered
@@ -31,7 +36,8 @@ use std::os::unix::ffi::OsStrExt as _;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use rustix::fs::{AtFlags, FileType, Mode};
+use rustix::fs::{AtFlags, FileType, Mode, Stat};
+use rustix::io::Errno;
 
 use super::handles::{DIRECTORY, Tree, identity};
 
@@ -160,6 +166,43 @@ impl Budget {
         true
     }
 
+    /// How many entries it has judged.
+    pub(crate) const fn judged(&self) -> u64 {
+        self.bounds.entries - self.entries
+    }
+
+    /// Count `entries` another walk judged on this one's behalf, as an
+    /// ignored directory's measure is counted toward a scan's: `false`, the
+    /// walk stopped, past the entries or the time.
+    pub(crate) fn charge(&mut self, entries: u64) -> bool {
+        if !self.in_time() {
+            return false;
+        }
+        if entries > self.entries {
+            self.entries = 0;
+            self.stopped = Some(Partial::Entries(self.bounds.entries));
+            return false;
+        }
+        self.entries -= entries;
+        true
+    }
+
+    /// A budget of its own, for a walk made inside this one: `entries` and
+    /// `bytes`, ending when this one's time does.
+    pub(crate) fn within(&self, entries: u64, bytes: u64) -> Self {
+        Self {
+            bounds: Bounds {
+                bytes,
+                entries,
+                time: self.deadline.saturating_duration_since(Instant::now()),
+            },
+            bytes,
+            entries,
+            deadline: self.deadline,
+            stopped: None,
+        }
+    }
+
     /// Take `bytes` to read: `false`, the walk stopped, past the bytes.
     pub(crate) fn bytes(&mut self, bytes: u64) -> bool {
         if self.stopped.is_some() {
@@ -215,6 +258,22 @@ pub(crate) enum Admit {
     Judge,
 }
 
+/// What a walk could not do at an entry, which it fails at unless its
+/// visitor goes on past it (`Visitor::cannot_judge`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Cannot {
+    /// Judge the entry: `fstatat` on its directory failed, as it does in a
+    /// directory its owner cannot search (`0600`).
+    Judge,
+    /// Open the directory to list it: as one its owner cannot read
+    /// (`0300`), once the visitor gave it no handle
+    /// ([`Visitor::unreadable`]).
+    Open,
+    /// List the directory once it was open: as one its owner can read and
+    /// not search (`0600`), whose listing opens it again by `.`.
+    List,
+}
+
 /// What a walk does with what it finds. Every path a visitor is given is
 /// relative to the tree's root, as the walk reached it: through a linked
 /// directory, where the walk follows one, by the link's name. A file's and
@@ -224,6 +283,38 @@ pub(crate) trait Visitor {
     /// Whether to judge the entry `name` at `shown`.
     fn admit(&mut self, _name: &OsStr, _shown: &Path) -> Admit {
         Admit::Judge
+    }
+
+    /// A directory's names, read and sorted, before any of them is judged:
+    /// for a visitor that asks something of a directory's entries together,
+    /// as a restore point's scan asks host Git what it ignores.
+    fn listed(
+        &mut self,
+        _shown: &Path,
+        _dir: &OwnedFd,
+        _names: &[OsString],
+    ) -> std::io::Result<()> {
+        Ok(())
+    }
+
+    /// An entry judged a directory, `name` in `dir`, as `stat` found it,
+    /// before it is put aside to be entered: whether the walk enters it.
+    fn directory(
+        &mut self,
+        _dir: &OwnedFd,
+        _name: &OsStr,
+        _shown: &Path,
+        _stat: &Stat,
+        _budget: &mut Budget,
+    ) -> std::io::Result<bool> {
+        Ok(true)
+    }
+
+    /// The walk could not do `cannot` at `shown`, failing with `errno`:
+    /// whether it goes on past the entry, neither judging nor entering it,
+    /// rather than fail. Every walk but a restore point's scan fails.
+    fn cannot_judge(&mut self, _shown: &Path, _cannot: Cannot, _errno: Errno) -> bool {
+        false
     }
 
     /// A directory entered, the root's `shown` empty: its handle, before its
@@ -397,13 +488,20 @@ pub(crate) fn walk(
                         }
                         // Gone since.
                         Err(rustix::io::Errno::NOENT) => None,
-                        Err(rustix::io::Errno::ACCESS) => {
-                            match visitor.unreadable(parent, &name, &shown)? {
-                                Some(dir) => Some(dir),
-                                None => {
-                                    return Err(at(&shown, rustix::io::Errno::ACCESS.into()));
-                                }
+                        Err(Errno::ACCESS) => match visitor.unreadable(parent, &name, &shown)? {
+                            Some(dir) => Some(dir),
+                            // Gone past, where the visitor says so; a failure
+                            // of the walk otherwise.
+                            None if visitor.cannot_judge(&shown, Cannot::Open, Errno::ACCESS) => {
+                                None
                             }
+                            None => return Err(at(&shown, Errno::ACCESS.into())),
+                        },
+                        Err(errno)
+                            if errno == Errno::PERM
+                                && visitor.cannot_judge(&shown, Cannot::Open, errno) =>
+                        {
+                            None
                         }
                         Err(errno) => return Err(at(&shown, errno.into())),
                     };
@@ -450,8 +548,22 @@ fn list(
     let fd = top.fd.as_ref().expect("the top directory is held");
     // A listing past the walk's bounds has stopped the walk, and nothing of
     // it is judged: each entry's first charge below says so.
-    let mut names = read_names(fd, budget).map_err(|error| at(&top.shown, error))?;
+    let mut names = match read_names(fd, budget) {
+        Ok(names) => names,
+        Err(error)
+            if Errno::from_io_error(&error).is_some_and(|errno| {
+                matches!(errno, Errno::ACCESS | Errno::PERM)
+                    && visitor.cannot_judge(&top.shown, Cannot::List, errno)
+            }) =>
+        {
+            // Gone past, where the visitor says so: none of its entries is
+            // judged.
+            Vec::new()
+        }
+        Err(error) => return Err(at(&top.shown, error)),
+    };
     names.sort();
+    visitor.listed(&top.shown, fd, &names)?;
     let mut pending = Vec::new();
     for name in names {
         let shown = top.shown.join(&name);
@@ -471,14 +583,19 @@ fn list(
         }
         let stat = match rustix::fs::statat(fd, name.as_os_str(), AtFlags::SYMLINK_NOFOLLOW) {
             Ok(stat) => stat,
-            Err(rustix::io::Errno::NOENT) => continue,
+            Err(Errno::NOENT) => continue,
+            Err(errno) if visitor.cannot_judge(&shown, Cannot::Judge, errno) => continue,
             Err(errno) => return Err(at(&shown, errno.into())),
         };
         let real = top.real.join(&name);
         // Listed and judged, and not yet opened.
         oath_core::failpoint!("isolation.listed", at = tree.subject(what, &real));
         match FileType::from_raw_mode(stat.st_mode) {
-            FileType::Directory => pending.push(Pending::Child(name)),
+            FileType::Directory => {
+                if visitor.directory(fd, &name, &shown, &stat, budget)? {
+                    pending.push(Pending::Child(name));
+                }
+            }
             FileType::RegularFile => visitor.file_at(fd, &name, &shown, &real, budget)?,
             FileType::Symlink => {
                 if let Some(real) = visitor.link(fd, &name, &shown, &real, budget)? {

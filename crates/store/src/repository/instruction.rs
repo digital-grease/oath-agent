@@ -263,6 +263,12 @@ impl Overlaps {
 /// dots, two spellings of one directory are one folder. `None` for the root
 /// itself.
 fn within(root: &std::path::Path, file: &std::path::Path) -> Option<std::path::PathBuf> {
+    led(root, file).filter(|rest| !rest.as_os_str().is_empty())
+}
+
+/// What is left of `file` after `root`'s components, if they lead it, as
+/// [`within`] compares them: empty for the root itself.
+fn led(root: &std::path::Path, file: &std::path::Path) -> Option<std::path::PathBuf> {
     use std::path::Component;
     let mut rest = file.components();
     for part in root.components() {
@@ -280,8 +286,38 @@ fn within(root: &std::path::Path, file: &std::path::Path) -> Option<std::path::P
             return None;
         }
     }
-    let rest: std::path::PathBuf = rest.collect();
-    (!rest.as_os_str().is_empty()).then_some(rest)
+    Some(rest.collect())
+}
+
+/// Every other root folder of this host that overlaps the one whose root
+/// workspace is `workspace_id`: its recorded path holding the folder's, held
+/// by it, or the folder's own under another record, compared as `within`
+/// compares them, failing toward overlapping. A scan of a folder and a
+/// restore take these folders' locks with its own, since locks are per
+/// workspace record and `/repo` and `/repo/sub` would otherwise exclude
+/// neither. None for a folder with no recorded path.
+///
+/// # Errors
+///
+/// Returns the store's error if the folders cannot be read.
+pub fn overlapping_folders(
+    connection: &Connection,
+    workspace_id: WorkspaceId,
+) -> StoreResult<Vec<WorkspaceId>> {
+    let overlaps = Overlaps::of(connection, workspace_id)?;
+    let Some(host) = &overlaps.host else {
+        return Ok(Vec::new());
+    };
+    let mut out = Vec::new();
+    for (id, root) in &overlaps.others {
+        if led(root, host).is_some() || led(host, root).is_some() {
+            out.push(
+                id.parse()
+                    .map_err(|_| StoreError::corrupt("workspaces", "id", id.clone()))?,
+            );
+        }
+    }
+    Ok(out)
 }
 
 /// What of this host could have written `path` in the folder whose root

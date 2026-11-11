@@ -1414,3 +1414,447 @@ fn a_views_change_set_is_refused_when_git_stops_answering() {
         common::git_processes_naming(lab.world.dir.path())
     );
 }
+
+// ── A restore point's scan ─────────────────────
+
+use common::restore_lab as scanning;
+
+/// Count every reach of `point` whose subject begins with `prefix`, keeping
+/// each subject.
+fn counting(
+    point: &'static str,
+    prefix: String,
+) -> (
+    oath_core::failpoint::CallGuard,
+    Arc<std::sync::Mutex<Vec<String>>>,
+) {
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let keep = Arc::clone(&seen);
+    let guard = call_at(point, move |at| {
+        if at.starts_with(&prefix) {
+            keep.lock().unwrap().push(at.to_owned());
+        }
+    });
+    (guard, seen)
+}
+
+/// Whether anything a scan of `lab` holds is the outside file's content.
+fn holds_the_outside(
+    lab: &scanning::Lab,
+    scan: &oath_execution::isolation::restore::RestoreScan,
+) -> bool {
+    let outside = manifest::hash_bytes(scanning::SECRET.as_bytes());
+    lab.store.contains(&outside).unwrap()
+        || scan
+            .state
+            .iter()
+            .any(|(_, entry)| entry.digest.as_ref() == Some(&outside))
+}
+
+// A scan meeting a FIFO, a socket, a link out of the folder or a link to
+// `/dev/zero` where it listed a regular file, swapped in after the listing or
+// after the file was judged and before it is opened, records something other
+// than a file and reads nothing; and a directory swapped for a link to a tree
+// outside the folder after the listing is never entered. Nothing outside the
+// folder is read.
+#[test]
+fn a_scan_never_reads_outside_the_folder_however_an_entry_is_swapped() {
+    for point in ["isolation.listed", "restore_point.file_read"] {
+        for planted in Planted::ALL {
+            let lab = scanning::Lab::new(|folder| {
+                scanning::write(folder, "src/lib.rs", "inside\n");
+                scanning::write(folder, "a.txt", "a\n");
+            });
+            let at = lab.folder.join("src/lib.rs");
+            let outside = lab.outside.clone();
+            let kept = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let keep = Arc::clone(&kept);
+            let (_guard, reached) = arm_once(
+                point,
+                walked("restore-scan", &lab.folder, "src/lib.rs"),
+                move || {
+                    if let Some(listener) = planted.plant(&at, &outside) {
+                        keep.lock().unwrap().push(listener);
+                    }
+                },
+            );
+            let scan = lab.scan();
+            assert_eq!(reached.load(Ordering::SeqCst), 1, "{point} {planted:?}");
+            let found = scanning::entry(&scan, "src/lib.rs");
+            assert_eq!(
+                found.kind,
+                oath_core::restore::EntryKind::Other,
+                "{point} {planted:?}"
+            );
+            assert!(!holds_the_outside(&lab, &scan), "{point} {planted:?}");
+            assert!(scanning::entry(&scan, "a.txt").digest.is_some());
+        }
+    }
+    let lab = scanning::Lab::new(|folder| scanning::write(folder, "src/lib.rs", "inside\n"));
+    let (src, tree) = (lab.folder.join("src"), lab.outside.join("tree"));
+    let (_guard, reached) = arm_once(
+        "isolation.listed",
+        walked("restore-scan", &lab.folder, "src"),
+        move || swap_for_link(&src, &tree),
+    );
+    let scan = lab.scan();
+    assert_eq!(reached.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        scanning::entry(&scan, "src").kind,
+        oath_core::restore::EntryKind::Other
+    );
+    assert!(
+        scanning::paths(&scan)
+            .iter()
+            .all(|path| !path.starts_with("src/")),
+        "{:?}",
+        scanning::paths(&scan)
+    );
+    assert!(!holds_the_outside(&lab, &scan));
+}
+
+// An ignored directory's measure is a walk of its own through handles: a
+// directory in it swapped for a link to a tree outside the folder after the
+// measure listed it is never entered or counted, and the scan records the link
+// it finds, never following it.
+#[test]
+fn a_measure_never_counts_outside_the_folder_however_an_entry_is_swapped() {
+    let lab = scanning::Lab::new(|folder| {
+        scanning::write(folder, ".gitignore", "build/\n");
+        scanning::committed(folder);
+        scanning::write(folder, "build/a.o", "a\n");
+        scanning::write(folder, "build/sub/b.o", "b\n");
+    });
+    for index in 0..30 {
+        std::fs::write(lab.outside.join(format!("tree/f{index}")), scanning::SECRET).unwrap();
+    }
+    let (sub, tree) = (lab.folder.join("build/sub"), lab.outside.join("tree"));
+    let (_guard, reached) = arm_once(
+        "isolation.listed",
+        walked("restore-measure", &lab.folder, "build/sub"),
+        move || swap_for_link(&sub, &tree),
+    );
+    let scan = lab.scan_within(
+        oath_execution::isolation::restore::ScanBounds {
+            ignored_directory_entries: 20,
+            ..scanning::bounds()
+        },
+        oath_execution::isolation::restore::UndoPaths::none(),
+    );
+    assert_eq!(reached.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        scanning::entry(&scan, "build").not_kept,
+        None,
+        "within its bound"
+    );
+    let link = scanning::entry(&scan, "build/sub");
+    assert_eq!(link.kind, oath_core::restore::EntryKind::Link);
+    assert!(
+        scanning::paths(&scan)
+            .iter()
+            .all(|path| !path.starts_with("build/sub/"))
+    );
+    assert!(!holds_the_outside(&lab, &scan));
+}
+
+// A span's scans read exactly what changed: the point `restore_point.file_read`
+// is reached once for each file a scan reads, every file the first time and
+// only the changed ones after.
+#[test]
+fn a_spans_scans_read_exactly_what_changed() {
+    let lab = scanning::Lab::new(|folder| {
+        for index in 0..40 {
+            scanning::write(
+                folder,
+                &format!("d{}/f{index}.txt", index % 4),
+                &format!("{index}\n"),
+            );
+        }
+    });
+    let prefix = format!("restore-scan {}/", lab.folder.display());
+    let (guard, read) = counting("restore_point.file_read", prefix.clone());
+    let first = lab.scan();
+    assert_eq!(read.lock().unwrap().len(), 40);
+    lab.record(first);
+    read.lock().unwrap().clear();
+    let changed = ["d3/f3.txt", "d1/f13.txt", "d3/f23.txt", "d1/f33.txt"];
+    for path in changed {
+        scanning::write(&lab.folder, path, "changed\n");
+    }
+    let second = lab.scan();
+    let mut subjects = read.lock().unwrap().clone();
+    subjects.sort();
+    let mut expected: Vec<String> = changed
+        .iter()
+        .map(|path| format!("{prefix}{path}"))
+        .collect();
+    expected.sort();
+    assert_eq!(subjects, expected);
+    assert_eq!(second.read, 4);
+    drop(guard);
+}
+
+// A large ignored directory is measured once, and not again while it stands,
+// nor for a day after its change time moved; then measured again.
+#[test]
+fn a_large_ignored_directory_is_measured_once_while_it_stands() {
+    let lab = scanning::Lab::new(|folder| {
+        scanning::write(folder, ".gitignore", "big/\n");
+        scanning::committed(folder);
+        for index in 0..30 {
+            scanning::write(folder, &format!("big/f{index}"), "b\n");
+        }
+    });
+    // Past its bound in bytes, so the measure judges entries before it
+    // stops, each reaching the point.
+    let bounds = oath_execution::isolation::restore::ScanBounds {
+        ignored_directory_bytes: 10,
+        ..scanning::bounds()
+    };
+    let none = oath_execution::isolation::restore::UndoPaths::none;
+    let (guard, measured) = counting(
+        "isolation.listed",
+        format!("restore-measure {}/big", lab.folder.display()),
+    );
+    let first = lab.scan_within(bounds, none());
+    assert!(!measured.lock().unwrap().is_empty());
+    assert_eq!(
+        scanning::entry(&first, "big").not_kept,
+        Some(oath_core::restore::NotKept::Ignored)
+    );
+    lab.record(first);
+    measured.lock().unwrap().clear();
+    let second = lab.scan_within(bounds, none());
+    assert!(measured.lock().unwrap().is_empty(), "not measured again");
+    assert!(
+        second
+            .left_out
+            .iter()
+            .any(|left| left.path == "big" && left.bytes > 10)
+    );
+    lab.record(second);
+    scanning::write(&lab.folder, "big/new", "n\n");
+    let third = lab.scan_within(bounds, none());
+    assert!(measured.lock().unwrap().is_empty(), "within the day");
+    assert_eq!(
+        scanning::entry(&third, "big").not_kept,
+        Some(oath_core::restore::NotKept::Ignored)
+    );
+    drop(third);
+    let again = oath_execution::isolation::restore::ScanBounds {
+        remeasure_after: std::time::Duration::ZERO,
+        ..bounds
+    };
+    let _fourth = lab.scan_within(again, none());
+    assert!(!measured.lock().unwrap().is_empty(), "measured again");
+    drop(guard);
+}
+
+// Git's verdicts are kept beside the identity of each ignore file it read for
+// them: a scan finding them all unchanged asks Git nothing.
+#[test]
+fn a_verdict_whose_ignore_files_stand_is_never_asked_again() {
+    let lab = scanning::Lab::new(|folder| {
+        scanning::write(folder, ".gitignore", "*.log\n");
+        scanning::write(folder, "sub/a.rs", "a\n");
+        committed_with(folder);
+    });
+    scanning::write(&lab.folder, "sub/b.log", "b\n");
+    let (guard, asked) = counting("git.ignore_asked", lab.folder.display().to_string());
+    let first = lab.scan();
+    assert!(!asked.lock().unwrap().is_empty());
+    lab.record(first);
+    asked.lock().unwrap().clear();
+    let second = lab.scan();
+    assert!(
+        asked.lock().unwrap().is_empty(),
+        "{:?}",
+        asked.lock().unwrap()
+    );
+    assert_eq!(
+        scanning::entry(&second, "sub/b.log").not_kept,
+        None,
+        "a loose ignored file, kept by its verdict"
+    );
+    drop(second);
+    // Ignore files that changed within the tick of the scan that read them
+    // are never trusted.
+    let ticking = oath_execution::isolation::restore::ScanBounds {
+        tick: std::time::Duration::from_secs(3600),
+        ..scanning::bounds()
+    };
+    let _third = lab.scan_within(
+        ticking,
+        oath_execution::isolation::restore::UndoPaths::none(),
+    );
+    assert!(!asked.lock().unwrap().is_empty(), "asked again");
+    drop(guard);
+}
+
+/// A repository at `dir`, everything in it committed.
+fn committed_with(dir: &Path) {
+    scanning::committed(dir);
+}
+
+// A scan's Git made to stall where it is asked, an ignore file swapped for a
+// FIFO between the host's judgement and Git's read, is ended at the deadline
+// with its group, no `git` left; the scan goes on with no Git judgment and
+// stores nothing it could not judge.
+#[test]
+fn a_scan_whose_git_stops_answering_goes_on_without_its_judgment() {
+    use oath_execution::isolation::git::IgnoreBounds;
+    let lab = scanning::Lab::built(
+        true,
+        |folder| {
+            scanning::write(folder, "sub/.gitignore", "*.log\n");
+            scanning::write(folder, "sub/keep.rs", "kept\n");
+            scanning::committed(folder);
+            for index in 0..30 {
+                scanning::write(folder, &format!("sub/deps/d{index}"), "dep\n");
+            }
+        },
+        |service| {
+            service.with_ignore_bounds(IgnoreBounds {
+                whole: std::time::Duration::from_secs(30),
+                answer: std::time::Duration::from_secs(2),
+            })
+        },
+    );
+    let (_guard, reached) = fifo_once_asked(&lab.folder, "sub/.gitignore", "sub/.gitignore");
+    let started = std::time::Instant::now();
+    let scan = lab.scan_within(
+        oath_execution::isolation::restore::ScanBounds {
+            ignored_directory_entries: 20,
+            ..scanning::bounds()
+        },
+        oath_execution::isolation::restore::UndoPaths::none(),
+    );
+    let took = started.elapsed();
+    assert_eq!(reached.load(Ordering::SeqCst), 1);
+    assert!(took < std::time::Duration::from_secs(10), "{took:?}");
+    assert!(
+        common::no_git_left_naming(lab.world.dir.path()),
+        "{:?}",
+        common::git_processes_naming(lab.world.dir.path())
+    );
+    assert!(
+        matches!(
+            &scan.ignore,
+            oath_execution::isolation::restore::IgnoreJudgment::Unanswered { why }
+                if why.contains("did not answer")
+        ),
+        "{:?}",
+        scan.ignore
+    );
+    assert_eq!(
+        scanning::entry(&scan, "sub/deps").not_kept,
+        Some(oath_core::restore::NotKept::IgnoreUnanswered)
+    );
+    assert!(!lab.store.contains(&manifest::hash_bytes(b"dep\n")).unwrap());
+    assert!(
+        scanning::entry(&scan, "sub/keep.rs").digest.is_some(),
+        "tracked, kept"
+    );
+}
+
+// A directory its owner can no longer search, closed by a process after the
+// walk listed it and while it judges its entries, is recorded `UNREADABLE` and
+// the scan goes on past it; a revision scan meeting the same fails, as every
+// other walk does.
+#[test]
+fn a_directory_closed_while_it_is_walked_is_unreadable_and_the_scan_goes_on() {
+    use std::os::unix::fs::PermissionsExt as _;
+    for what in ["restore-scan", "scan"] {
+        let lab = scanning::Lab::new(|folder| {
+            scanning::write(folder, "d/x1", "1\n");
+            scanning::write(folder, "d/x2", "2\n");
+            scanning::write(folder, "d/x3", "3\n");
+            scanning::write(folder, "z/after", "after\n");
+        });
+        // Closed once the walk has judged `x2`: `x1` was recorded, the
+        // scan's own look at `x2` and the walk's at `x3` are refused.
+        let dir = lab.folder.join("d");
+        let (_guard, reached) = arm_once(
+            "isolation.listed",
+            walked(what, &lab.folder, "d/x2"),
+            move || {
+                std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o600)).unwrap();
+            },
+        );
+        if what == "scan" {
+            let failed = manifest::scan(&lab.folder).map(|_| ());
+            assert_eq!(reached.load(Ordering::SeqCst), 1);
+            assert_eq!(
+                failed.map_err(|error| error.kind()),
+                Err(std::io::ErrorKind::PermissionDenied)
+            );
+        } else {
+            let scan = lab.scan();
+            assert_eq!(reached.load(Ordering::SeqCst), 1);
+            assert_eq!(
+                scanning::entry(&scan, "d").not_kept,
+                Some(oath_core::restore::NotKept::Unreadable)
+            );
+            for inside in ["d/x1", "d/x2", "d/x3"] {
+                assert!(scan.state.get(inside).is_none(), "{inside}");
+            }
+            assert!(
+                scanning::entry(&scan, "z/after").digest.is_some(),
+                "the scan went on"
+            );
+        }
+        std::fs::set_permissions(lab.folder.join("d"), std::fs::Permissions::from_mode(0o755))
+            .unwrap();
+    }
+}
+
+// A directory gone after the walk listed it and before it is entered is not
+// recorded: nothing stands there.
+#[test]
+fn a_directory_gone_after_it_was_listed_is_never_recorded() {
+    let lab = scanning::Lab::new(|folder| {
+        scanning::write(folder, "gone/inside", "x\n");
+        scanning::write(folder, "kept", "k\n");
+    });
+    let gone = lab.folder.join("gone");
+    let (_guard, reached) = arm_once(
+        "isolation.listed",
+        walked("restore-scan", &lab.folder, "gone"),
+        move || std::fs::remove_dir_all(&gone).unwrap(),
+    );
+    let scan = lab.scan();
+    assert_eq!(reached.load(Ordering::SeqCst), 1);
+    assert!(
+        scanning::paths(&scan)
+            .iter()
+            .all(|path| !path.starts_with("gone")),
+        "{:?}",
+        scanning::paths(&scan)
+    );
+    assert!(!scan.cut());
+}
+
+// A scan's content reaches `restore_point.stored` once it is renamed into the
+// restore store and its directory synced, and before its rows commit: the
+// blob's file is there and no row names it yet.
+#[test]
+fn a_scans_content_reaches_its_stored_point_before_its_rows() {
+    let lab = scanning::Lab::new(|folder| scanning::write(folder, "a.txt", "stored\n"));
+    let digest = manifest::hash_bytes(b"stored\n");
+    let blob = lab.store.blob_path(&digest);
+    let db = Arc::clone(&lab.world.db);
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let keep = Arc::clone(&seen);
+    let root = lab.store.root().display().to_string();
+    let _guard = call_at("restore_point.stored", move |at| {
+        if at == root {
+            let row = oath_store::repository::restore::blob(&db.reader().unwrap(), &digest)
+                .unwrap()
+                .is_some();
+            keep.lock().unwrap().push((blob.exists(), row));
+        }
+    });
+    let scan = lab.scan();
+    assert_eq!(*seen.lock().unwrap(), [(true, false)]);
+    assert!(scan.stored.contains(&manifest::hash_bytes(b"stored\n")));
+}

@@ -598,6 +598,7 @@ impl Git {
         Ok(CheckIgnore {
             git: self.clone(),
             top: top.to_path_buf(),
+            exclude,
             root,
             judged: HashSet::new(),
             running: None,
@@ -923,6 +924,8 @@ fn judge(opened: rustix::io::Result<OwnedFd>, label: &str) -> Result<(), Unanswe
 pub struct CheckIgnore {
     git: Git,
     top: PathBuf,
+    /// The repository's `info/exclude`, where Git said it is.
+    exclude: PathBuf,
     /// The top, opened once: every ignore file is judged through it.
     root: OwnedFd,
     /// Each directory whose `.gitignore` has been judged.
@@ -1051,6 +1054,15 @@ impl Drop for Group {
 }
 
 impl CheckIgnore {
+    /// Where the repository's `info/exclude` is, which Git reads beside
+    /// each `.gitignore`: for a scan that keeps its verdicts beside the
+    /// identity of every ignore file Git reads, and asks again when one
+    /// changes.
+    #[must_use]
+    pub fn exclude_path(&self) -> &Path {
+        &self.exclude
+    }
+
     /// Whether `path`, relative to the top, is ignored.
     ///
     /// # Errors

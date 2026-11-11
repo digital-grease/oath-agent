@@ -95,7 +95,15 @@
 //!   under the system's `timeout`, each answer awaited within the host's deadline and a Git that does not answer ended with its
 //!   group ([`isolation::git::IgnoreBounds`]), a host with no `timeout` keeping both bounds itself;
 //!   [`isolation::git::CheckIgnore`], the co-process asked path by path, which a view's change set asks every path of at once
-//!   and a restore point's scan will ask as it walks; and a change set that cannot be answered refused as a Git failure is;
+//!   and a restore point's scan asks as it walks; and a change set that cannot be answered refused as a Git failure is; and
+//!   since its fourth [`isolation::restore`], a restore point's scan of a root's folder on the same walk, writing nothing in
+//!   it: every directory, file, link and permission recorded, a file read whole or not at all and its content stored in the
+//!   restore store off its writer, an unchanged file judged by its identity and never read, what cannot be read or listed
+//!   recorded and gone past ([`isolation::walk`]'s visitors may now go past an entry they cannot judge, every other walk
+//!   failing as before), a secret's other name never stored, the host's temporary names never hiding a file, what Git ignores
+//!   kept within the set bounds by the co-process and nothing stored it could not judge, a folder in no repository kept within
+//!   its bounds, the person's `include` and `exclude`, and the folder's scan and publish locks and those of every folder
+//!   overlapping it held in one order ([`isolation::WorkspaceService::scan_folder`]);
 //! * [`package`] — an extension's package, read through the same no-follow
 //!   directory handles, so a link in it is refused rather than followed, as a project's instruction file is too;
 //! * [`credential`] — the host's credential resolver, over the Secret Service

@@ -163,6 +163,30 @@ impl Drop for Staged {
     }
 }
 
+/// Which contents the store holds, asked of one read connection
+/// ([`RestoreStore::holding`]).
+pub struct Holding {
+    connection: Connection,
+}
+
+impl std::fmt::Debug for Holding {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Holding").finish_non_exhaustive()
+    }
+}
+
+impl Holding {
+    /// Whether a row holds `digest` now, as [`RestoreStore::contains`]
+    /// says.
+    ///
+    /// # Errors
+    ///
+    /// Returns the store's error if the row cannot be read.
+    pub fn contains(&self, digest: &ContentDigest) -> StoreResult<bool> {
+        Ok(rows::blob(&self.connection, digest)?.is_some())
+    }
+}
+
 /// What [`RestoreStore::store`] did with what was staged.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Stored {
@@ -354,6 +378,19 @@ impl RestoreStore {
         Ok(rows::blob(&self.db.reader()?, digest)?.is_some())
     }
 
+    /// A reader of which contents the store holds, its connection opened
+    /// once: for a scan that asks of every file it reads, where opening a
+    /// connection for each would cost more than the reading.
+    ///
+    /// # Errors
+    ///
+    /// Returns the store's error if the connection cannot be opened.
+    pub fn holding(&self) -> StoreResult<Holding> {
+        Ok(Holding {
+            connection: self.db.reader()?,
+        })
+    }
+
     /// Place what was staged, under the store's writer, in batches of at
     /// most [`BATCH_BLOBS`]: in one `IMMEDIATE` transaction a batch renames
     /// each temporary whose digest has no row into place, syncs each shard
@@ -369,16 +406,34 @@ impl RestoreStore {
     /// store's error when a row cannot be written; the batches before it
     /// stand.
     pub fn store(&self, staged: Vec<Staged>) -> StoreResult<Stored> {
+        self.store_batches(staged, false)
+    }
+
+    /// As [`Self::store`], for a restore point's scan storing the folder's
+    /// content: each batch reaches the failpoint `restore_point.stored` once
+    /// its blobs are renamed into place and synced and before its rows
+    /// commit, where a host killed leaves blobs no row names and a full
+    /// disk refuses the batch. A scan's state and a span's change list are
+    /// stored with [`Self::store`] and [`Self::put`], which do not reach it.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::store`].
+    pub fn store_content(&self, staged: Vec<Staged>) -> StoreResult<Stored> {
+        self.store_batches(staged, true)
+    }
+
+    fn store_batches(&self, staged: Vec<Staged>, content: bool) -> StoreResult<Stored> {
         let mut out = Stored::default();
         let mut staged = staged.into_iter().peekable();
         while staged.peek().is_some() {
             let batch: Vec<Staged> = staged.by_ref().take(BATCH_BLOBS).collect();
-            self.store_batch(batch, &mut out)?;
+            self.store_batch(batch, content, &mut out)?;
         }
         Ok(out)
     }
 
-    fn store_batch(&self, batch: Vec<Staged>, out: &mut Stored) -> StoreResult<()> {
+    fn store_batch(&self, batch: Vec<Staged>, content: bool, out: &mut Stored) -> StoreResult<()> {
         let mut connection = self.db.writer();
         let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let stored_at = self.clock.now();
@@ -426,6 +481,23 @@ impl RestoreStore {
             if new_shard {
                 self.sync_directory(&self.root)?;
             }
+            #[cfg(feature = "fault-injection")]
+            if content {
+                // A scan's content renamed into place and synced, its rows
+                // not committed.
+                oath_core::failpoint!(
+                    "restore_point.stored",
+                    at = self.root.to_string_lossy(),
+                    |injected: oath_core::failpoint::Injected| {
+                        StoreError::io(
+                            self.root.display(),
+                            injected.io_error("restore_point.stored"),
+                        )
+                    }
+                );
+            }
+            #[cfg(not(feature = "fault-injection"))]
+            let _ = content;
             for (_, blob) in &placed {
                 rows::insert_blob(&tx, blob)?;
             }

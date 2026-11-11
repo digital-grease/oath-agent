@@ -81,6 +81,7 @@ pub(crate) mod handles;
 pub use handles::Bounded;
 pub mod manifest;
 pub mod program;
+pub mod restore;
 pub mod walk;
 
 use std::collections::BTreeSet;
@@ -235,6 +236,12 @@ pub struct WorkspaceService {
     /// The bounds of its walks of a folder a process can write: a copy
     /// view, a verifier's copy, a scan and a snapshot's modes.
     bounds: walk::Bounds,
+    /// The restore store a restore point's scan stores the folder's content
+    /// in, where the host keeps one.
+    restore: Option<Arc<oath_store::restore::RestoreStore>>,
+    /// Where the host keeps its cache of what each file of a folder was: never
+    /// authoritative.
+    restore_cache: PathBuf,
 }
 
 impl WorkspaceService {
@@ -265,7 +272,112 @@ impl WorkspaceService {
             git: Git::find(),
             classifications: None,
             bounds: walk::Bounds::HOST,
+            restore: None,
+            restore_cache: state_dir.join("restore-cache"),
         })
+    }
+
+    /// The same service, storing a restore point's scan of a folder in
+    /// `store`. A service with none refuses to scan.
+    #[must_use]
+    pub fn with_restore_store(mut self, store: Arc<oath_store::restore::RestoreStore>) -> Self {
+        self.restore = Some(store);
+        self
+    }
+
+    /// Take the locks a scan or a restore of the folder whose root
+    /// workspace is `workspace_id` holds: its own and those of every
+    /// recorded folder overlapping it, in their one order, waiting on each
+    /// ([`restore::FolderLocks`]).
+    ///
+    /// # Errors
+    ///
+    /// Returns the store's error reading the folders, and the I/O error
+    /// taking a lock.
+    pub fn lock_folder(&self, workspace_id: WorkspaceId) -> WorkspaceResult<restore::FolderLocks> {
+        let mut folders = oath_store::repository::instruction::overlapping_folders(
+            &self.db.reader()?,
+            workspace_id,
+        )?;
+        folders.push(workspace_id);
+        Ok(restore::lock_folders(&self.locks, &folders)?)
+    }
+
+    /// A restore point's scan of the folder `request` names, under the folder's
+    /// locks, which the scan holds until it is dropped or released: its caller
+    /// commits it first.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::scan_folder_holding`], and as [`Self::lock_folder`].
+    pub fn scan_folder(
+        &self,
+        request: &restore::ScanRequest,
+    ) -> WorkspaceResult<restore::RestoreScan> {
+        let locks = self.lock_folder(request.workspace_id)?;
+        self.scan_folder_holding(locks, request)
+    }
+
+    /// As [`Self::scan_folder`], under `locks` already held: for a restore,
+    /// which takes its own restore point holding the locks it took first.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`WorkspaceError::Refused`] for a workspace that is no
+    /// folder's root, for locks that are not the folder's, and for a
+    /// service with no restore store; the walk's I/O error that stopped it;
+    /// and the store's that refused its content.
+    pub fn scan_folder_holding(
+        &self,
+        locks: restore::FolderLocks,
+        request: &restore::ScanRequest,
+    ) -> WorkspaceResult<restore::RestoreScan> {
+        let store = self
+            .restore
+            .as_ref()
+            .ok_or_else(|| refused("this host keeps no restore store"))?;
+        if !locks.folders().contains(&request.workspace_id) {
+            return Err(refused("a scan holds its own folder's locks"));
+        }
+        let workspace = self.live(request.workspace_id)?;
+        // A restore point is taken in a root's folder alone.
+        let folder = match (&workspace.parent_workspace_id, &workspace.host_path) {
+            (None, Some(path)) => PathBuf::from(path),
+            _ => return Err(refused("a restore point is taken in a folder's root alone")),
+        };
+        let host = restore::Host {
+            db: &self.db,
+            store,
+            git: self.git.as_ref(),
+            secrets: self.secrets_of(&workspace)?,
+            cache_dir: &self.restore_cache,
+        };
+        restore::run(&host, &folder, locks, request)
+    }
+
+    /// Tell the host's cache of what each file of a folder was that `scan`
+    /// was recorded as `recorded`, once its caller has committed it: the next
+    /// scan of the folder then trusts the identities it recorded. A scan
+    /// recorded with no state sets the cache aside.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`WorkspaceError::Refused`] for a record of another folder,
+    /// and the I/O error writing the cache; the next scan then reads every
+    /// file once.
+    pub fn remember_scan(
+        &self,
+        scan: &restore::RestoreScan,
+        recorded: &oath_core::restore::WorkspaceScan,
+    ) -> WorkspaceResult<()> {
+        if recorded.workspace_id != scan.workspace_id {
+            return Err(refused("a scan is remembered for its own folder"));
+        }
+        if recorded.state_digest.is_none() {
+            restore::forget(&self.restore_cache, scan.workspace_id);
+            return Ok(());
+        }
+        Ok(restore::remember(&self.restore_cache, scan, recorded)?)
     }
 
     /// The same service, its walks bounded by `bounds` rather than
@@ -1228,13 +1340,7 @@ impl WorkspaceService {
     /// sharing its state directory, takes it; the operating system releases it with
     /// the process that held it, so a crash leaves nothing locked.
     fn lock_target(&self, target: WorkspaceId) -> WorkspaceResult<PublishLock> {
-        let file = std::fs::OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(self.locks.join(format!("{target}.lock")))?;
-        rustix::fs::flock(&file, rustix::fs::FlockOperation::LockExclusive)
-            .map_err(std::io::Error::from)?;
+        let file = lock_file(&self.locks.join(format!("{target}.lock")))?;
         Ok(PublishLock { _held: file })
     }
 
@@ -2194,6 +2300,20 @@ fn walked(error: std::io::Error, what: &str) -> WorkspaceError {
         },
         None => error.into(),
     }
+}
+
+/// An advisory lock on the file at `path`, made if absent, taken
+/// exclusively and waited on: a publish's lock on its target, and a scan's
+/// and a restore's on each folder they hold.
+pub(crate) fn lock_file(path: &Path) -> std::io::Result<std::fs::File> {
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(path)?;
+    rustix::fs::flock(&file, rustix::fs::FlockOperation::LockExclusive)
+        .map_err(std::io::Error::from)?;
+    Ok(file)
 }
 
 fn refused(reason: &str) -> WorkspaceError {

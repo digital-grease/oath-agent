@@ -247,6 +247,14 @@ pub const POINTS: &[(&str, &str)] = &[
         "a process's workspace walked again, a protected path it created found and not yet moved",
     ),
     (
+        "restore_point.file_read",
+        "a restore point's scan about to read a file, counted with the action call: no row",
+    ),
+    (
+        "restore_point.stored",
+        "a restore point's scan's content renamed into the restore store and synced, its batch's rows not committed",
+    ),
+    (
         "git.ignore_asked",
         "host Git about to be asked whether a path is ignored, every ignore file it reads for the path judged on its handle, its answer not read",
     ),

@@ -39,6 +39,8 @@ use oath_execution::{
 use oath_store::repository::grant as grant_repo;
 use oath_store::{Database, DatabaseConfig, EventWriter, StateMutation};
 
+pub mod restore_lab;
+
 // ── Fixture ────────────────────────────────────────────────────────────────
 
 /// A temporary directory removed whole when dropped, read-only trees under

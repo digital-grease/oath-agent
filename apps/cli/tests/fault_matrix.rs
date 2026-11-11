@@ -5064,6 +5064,20 @@ fn a_renewal_killed_before_it_was_written_ends_the_session_and_says_so() {
     assert_eq!(renewals, 2, "one renewal killed, one refused; no third");
 }
 
+/// The points a test arms with the action `call` alone and no row drives,
+/// each with the test that does: `restore_point.file_read`, which counts the
+/// files a restore point's scan reads ("no row"), counted by `handle_races`'s
+/// `a_spans_scans_read_exactly_what_changed`.
+const CALLED_ONLY: &[&str] = &["restore_point.file_read"];
+
+/// The points placed with the code that reaches them whose rows come with
+/// the unit that drives them through the `oath` binary, each named with
+/// that unit: `restore_point.stored`, a restore point's scan's content
+/// stored and its rows not committed, whose rows need a host that takes
+/// restore points (the milestone's). Each leaves this list when its row is
+/// written.
+const AWAITING_ROW: &[&str] = &["restore_point.stored"];
+
 // The list of points is the code's, and the matrix drives each.
 #[test]
 fn every_point_in_the_code_is_listed_and_every_listed_point_is_driven() {
@@ -5084,6 +5098,9 @@ fn every_point_in_the_code_is_listed_and_every_listed_point_is_driven() {
     assert_eq!(in_code, listed, "the code's points and the list differ");
     let rows = include_str!("fault_matrix.rs");
     for name in &listed {
+        if CALLED_ONLY.contains(&name.as_str()) || AWAITING_ROW.contains(&name.as_str()) {
+            continue;
+        }
         assert!(
             [
                 format!("\"{name}\""),
@@ -5095,6 +5112,14 @@ fn every_point_in_the_code_is_listed_and_every_listed_point_is_driven() {
             "no row drives {name}"
         );
     }
+    // Each held back is listed, and none is held back twice.
+    for name in CALLED_ONLY.iter().chain(AWAITING_ROW) {
+        assert!(listed.contains(*name), "{name} is held back and not listed");
+    }
+    assert!(
+        CALLED_ONLY.iter().all(|name| !AWAITING_ROW.contains(name)),
+        "a point is called alone or awaits its row, not both"
+    );
 }
 
 /// The project's case corpus.
