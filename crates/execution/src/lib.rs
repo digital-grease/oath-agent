@@ -89,7 +89,13 @@
 //!   the bytes digested that a launch binds over each file's place, a workspace's beneath its masks
 //!   ([`sandbox::with_extensions`]); [`isolation::make_removable`], the same walk giving every directory of a tree its owner's
 //!   bits back, which a view's removal and every test binary's fixtures run before a tree is removed, so a read-only snapshot
-//!   or a directory a process made unreadable is never left behind;
+//!   or a directory a process made unreadable is never left behind host Git cannot hold the host: every ignore file
+//!   `check-ignore` reads for a path judged on its own handle first, without following a link or blocking, and Git not asked
+//!   when one is not a regular file or is past [`isolation::git::MAX_IGNORE_FILE_BYTES`]; Git run in a process group of its own
+//!   under the system's `timeout`, each answer awaited within the host's deadline and a Git that does not answer ended with its
+//!   group ([`isolation::git::IgnoreBounds`]), a host with no `timeout` keeping both bounds itself;
+//!   [`isolation::git::CheckIgnore`], the co-process asked path by path, which a view's change set asks every path of at once
+//!   and a restore point's scan will ask as it walks; and a change set that cannot be answered refused as a Git failure is;
 //! * [`package`] — an extension's package, read through the same no-follow
 //!   directory handles, so a link in it is refused rather than followed, as a project's instruction file is too;
 //! * [`credential`] — the host's credential resolver, over the Secret Service

@@ -1669,6 +1669,173 @@ fn a_worktree_view_leaves_out_what_git_ignores_and_keeps_what_its_base_held() {
     assert!(prepared.excluded_paths.contains(&"scratch.log".to_owned()));
 }
 
+// ── Host Git that cannot hang ──────────────
+
+/// A Git root with a commit, its ignore files regular, and a worktree view
+/// of it holding two new files Git must be asked about, `generated/new.txt`
+/// and `scratch.txt`: the service, the view and the view's directory.
+fn a_view_with_new_files(lab: &Lab) -> (WorkspaceService, Workspace, PathBuf) {
+    std::fs::create_dir_all(lab.host.join("generated")).unwrap();
+    std::fs::write(lab.host.join("generated/kept.txt"), "tracked\n").unwrap();
+    std::fs::write(lab.host.join("generated/.gitignore"), "*.tmp\n").unwrap();
+    std::fs::write(lab.host.join(".gitignore"), "target/\n").unwrap();
+    git(&lab.host, &["init", "-q"]);
+    git(&lab.host, &["add", "-A"]);
+    git(&lab.host, &["commit", "-q", "-m", "base"]);
+    let service = lab.service_for(None);
+    let root = lab.root(&service);
+    let view = service
+        .create_view(root.id, WorkspaceMode::OverlayRw, None, &lab.by())
+        .unwrap();
+    assert_eq!(view.backend, WorkspaceBackendKind::GitWorktree);
+    let dir = service.directory(&view);
+    std::fs::write(dir.join("generated/new.txt"), "new\n").unwrap();
+    std::fs::write(dir.join("scratch.txt"), "new\n").unwrap();
+    (service, view, dir)
+}
+
+/// `path` replaced by a FIFO.
+fn fifo_at(path: &Path) {
+    let _ = std::fs::remove_file(path);
+    rustix::fs::mkfifoat(
+        rustix::fs::CWD,
+        path,
+        rustix::fs::Mode::from_raw_mode(0o644),
+    )
+    .unwrap();
+}
+
+/// The view's change set prepared on a thread of its own, with how long it
+/// took: one that waited on a FIFO fails the test rather than hang it.
+fn prepared_within(
+    service: WorkspaceService,
+    view: WorkspaceId,
+) -> (
+    Result<Option<oath_core::workspace::WorkspaceChangeSet>, WorkspaceError>,
+    std::time::Duration,
+) {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let start = std::time::Instant::now();
+        let prepared = service.prepare_changeset(view, Vec::new());
+        let _ = tx.send((prepared, start.elapsed()));
+    });
+    rx.recv_timeout(std::time::Duration::from_secs(30))
+        .expect("the change set was prepared, not held")
+}
+
+/// The reason a change set was refused as one that cannot be made.
+fn unpublishable(
+    prepared: Result<Option<oath_core::workspace::WorkspaceChangeSet>, WorkspaceError>,
+) -> String {
+    match prepared {
+        Err(WorkspaceError::Unpublishable { reason }) => reason,
+        other => panic!("not refused as unpublishable: {other:?}"),
+    }
+}
+
+// A view's `.gitignore`, at its top or in a directory a new file is in,
+// replaced by a FIFO, which `check-ignore` blocks opening until it is killed,
+// is judged on its own handle before Git is asked: the change set is refused at
+// once as a Git failure is, naming the ignore file, never held, and no `git` is
+// left. A regular file in its place again, the change set is made.
+#[test]
+fn a_fifo_ignore_file_never_holds_a_change_set() {
+    Git::find().expect("host Git is installed where the backend looks");
+    for place in [".gitignore", "generated/.gitignore"] {
+        let lab = Lab::new();
+        let (service, view, dir) = a_view_with_new_files(&lab);
+        fifo_at(&dir.join(place));
+        let (prepared, took) = prepared_within(service, view.id);
+        let reason = unpublishable(prepared);
+        assert!(
+            reason.contains(&format!("the ignore file {place} is not a regular file")),
+            "{place}: {reason}"
+        );
+        assert!(
+            took < std::time::Duration::from_secs(5),
+            "{place}: refused before Git was asked, not at its deadline: {took:?}"
+        );
+        assert!(
+            common::no_git_left_naming(lab.w.dir.path()),
+            "{place}: {:?}",
+            common::git_processes_naming(lab.w.dir.path())
+        );
+        std::fs::remove_file(dir.join(place)).unwrap();
+        std::fs::write(dir.join(place), "*.tmp\n").unwrap();
+        let prepared = lab
+            .service_for(None)
+            .prepare_changeset(view.id, Vec::new())
+            .unwrap();
+        assert!(prepared.is_some(), "{place}: made once it is a file again");
+    }
+}
+
+// The repository's `info/exclude`, which Git reads for every path of a view,
+// judged as a view's own ignore files are: larger than 1 MiB, or a FIFO, and
+// the change set is refused naming it, no `git` left; at exactly 1 MiB it is
+// read and the change set made.
+#[test]
+fn an_exclude_file_over_a_mebibyte_or_a_fifo_never_holds_a_change_set() {
+    use oath_execution::isolation::git::MAX_IGNORE_FILE_BYTES;
+    Git::find().expect("host Git is installed where the backend looks");
+    let line = "# a comment Git reads and keeps nothing of\n";
+    let within = usize::try_from(MAX_IGNORE_FILE_BYTES).unwrap();
+    let mut at_bound = line.repeat(within / line.len());
+    at_bound.push_str(&"#".repeat(within - at_bound.len() - 1));
+    at_bound.push('\n');
+    assert_eq!(at_bound.len(), within);
+    for (exclude, refused) in [
+        (
+            Some(format!("{at_bound}\n")),
+            Some("info/exclude holds 1048577 bytes"),
+        ),
+        (
+            None,
+            Some("the ignore file info/exclude is not a regular file"),
+        ),
+        (Some(at_bound.clone()), None),
+    ] {
+        let lab = Lab::new();
+        let (service, view, _) = a_view_with_new_files(&lab);
+        let path = lab.host.join(".git/info/exclude");
+        match &exclude {
+            Some(text) => std::fs::write(&path, text).unwrap(),
+            None => fifo_at(&path),
+        }
+        let (prepared, took) = prepared_within(service, view.id);
+        match refused {
+            Some(said) => {
+                let reason = unpublishable(prepared);
+                assert!(reason.contains(said), "{reason}");
+                assert!(took < std::time::Duration::from_secs(5), "{took:?}");
+            }
+            None => assert!(prepared.unwrap().is_some(), "1 MiB is read"),
+        }
+        assert!(common::no_git_left_naming(lab.w.dir.path()));
+    }
+}
+
+// An ignore file is opened without following a link, so one that is a link to a
+// regular file outside the folder is not a regular file to the host and refuses
+// the change set; nothing outside is read for it.
+#[test]
+fn a_linked_ignore_file_is_never_followed() {
+    Git::find().expect("host Git is installed where the backend looks");
+    let lab = Lab::new();
+    let (service, view, dir) = a_view_with_new_files(&lab);
+    let outside = lab.w.dir.path().join("outside.gitignore");
+    std::fs::write(&outside, "*.txt\n").unwrap();
+    std::fs::remove_file(dir.join("generated/.gitignore")).unwrap();
+    std::os::unix::fs::symlink(&outside, dir.join("generated/.gitignore")).unwrap();
+    let (prepared, _) = prepared_within(service, view.id);
+    let reason = unpublishable(prepared);
+    assert!(
+        reason.contains("the ignore file generated/.gitignore is not a regular file"),
+        "{reason}"
+    );
+}
+
 // ── A verifier's view ───────────────────────
 
 /// A change set made in an overlay of `root` that edits `src/lib.rs` and adds

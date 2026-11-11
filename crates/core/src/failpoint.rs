@@ -246,6 +246,10 @@ pub const POINTS: &[(&str, &str)] = &[
         "protected.quarantining",
         "a process's workspace walked again, a protected path it created found and not yet moved",
     ),
+    (
+        "git.ignore_asked",
+        "host Git about to be asked whether a path is ignored, every ignore file it reads for the path judged on its handle, its answer not read",
+    ),
 ];
 
 /// Every action a point can take, lists them: the four `OATH_FAILPOINT` sets, and `call`,

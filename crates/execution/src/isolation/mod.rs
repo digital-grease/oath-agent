@@ -358,6 +358,16 @@ impl WorkspaceService {
         self
     }
 
+    /// The same service, its host Git saying what it ignores within
+    /// `bounds` rather than [`git::IgnoreBounds::HOST`]: for a test that
+    /// shows a view's change set refused when Git stops answering, without
+    /// waiting the host's bounds out.
+    #[must_use]
+    pub fn with_ignore_bounds(mut self, bounds: git::IgnoreBounds) -> Self {
+        self.git = self.git.map(|git| git.with_ignore_bounds(bounds));
+        self
+    }
+
     /// One workspace.
     ///
     /// # Errors
@@ -991,7 +1001,10 @@ impl WorkspaceService {
 
     /// Remove from `current` the paths a Git worktree view's ignore rules
     /// ignore and its base did not hold, and return them sorted. Nothing for a
-    /// copy view, or on a host without Git.
+    /// copy view, or on a host without Git. A Git that cannot be asked or does
+    /// not answer, an ignore file that is not a regular file or is too large,
+    /// no `timeout` to bound it, or no answer within its deadline, refuses the
+    /// change set as a Git failure does, rather than holding it.
     fn leave_out_ignored(
         &self,
         view: &Workspace,

@@ -2257,6 +2257,119 @@ fn a_publish_whose_target_changed_while_stopped_is_rolled_back_and_failed() {
     assert_eq!(notes(&lab).as_deref(), Some("a person's own notes\n"));
 }
 
+/// `lab`'s project made a Git repository with a commit, so a child's view of
+/// it is a worktree whose change set asks host Git what it ignores.
+fn a_git_project(lab: &Lab) {
+    for args in [
+        &["init", "-q"][..],
+        &["add", "-A"][..],
+        &["commit", "-q", "-m", "base"][..],
+    ] {
+        let output = Command::new("git")
+            .current_dir(lab.repo())
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .args([
+                "-c",
+                "user.name=test",
+                "-c",
+                "user.email=test@example.invalid",
+                "-c",
+                "commit.gpgsign=false",
+            ])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "git {args:?}");
+    }
+}
+
+/// Whether a `git` or `timeout` naming `lab`'s directory still runs.
+fn git_running_for(lab: &Lab) -> bool {
+    let mark = lab.dir.path().display().to_string();
+    std::fs::read_dir("/proc")
+        .unwrap()
+        .flatten()
+        .filter(|entry| entry.file_name().to_string_lossy().parse::<u32>().is_ok())
+        .filter_map(|entry| std::fs::read(entry.path().join("cmdline")).ok())
+        .map(|line| String::from_utf8_lossy(&line).replace('\0', " "))
+        .any(|line| {
+            let program = line.split(' ').next().unwrap_or("").rsplit('/').next();
+            matches!(program, Some("git" | "timeout")) && line.contains(&mark)
+        })
+}
+
+// Killed where host Git is about to be asked what an implementer's worktree
+// view ignores, as its completion makes the view's change set, neither the
+// completion nor the change set was committed; the Git the dead host started
+// had its questions closed with it, so it ends at once, no `git` or `timeout`
+// left long before `timeout`'s 70 seconds; and the next start finds no change
+// set and the child lost, as any child a killed host left.
+#[test]
+fn killed_asking_git_what_a_view_ignores_leaves_no_git_and_no_change_set() {
+    let implementer = |names: &Names| {
+        let summary = json!({ "summary": "notes added", "findings": [], "unresolved": [] });
+        vec![
+            call(
+                "agents.delegate",
+                json!({ "profile": "implementer", "objective": "add a notes file",
+                        "budget": { "max_calls": 6 } }),
+            ),
+            join(),
+            call(
+                "patch",
+                json!({ "path": "notes.txt",
+                        "operations": [{ "op": "CREATE_FILE", "content": "written by the child\n" }] }),
+            ),
+            complete(&names["implementer"], 2, summary),
+            answer("done"),
+        ]
+    };
+    let scenario = |lab: &Lab, names: &Names| {
+        a_git_project(lab);
+        let session = lab.session();
+        lab.prompt(session, &implementer(names), None);
+    };
+    let learn = |lab: &Lab, names: &Names| {
+        let mut learned = names.clone();
+        if let Some((child, _)) = children(lab, the_session(lab)).first() {
+            learned.insert("implementer", child.task_id.to_string());
+        }
+        learned
+    };
+    let (made, names) = settle(
+        Names::from([("implementer", placeholder("task", 1))]),
+        scenario,
+        learn,
+    );
+    assert!(
+        made.events()
+            .iter()
+            .any(|event| matches!(event.payload, DomainEvent::ChangeSetCreated(_))),
+        "unkilled, the scenario makes its change set"
+    );
+
+    let lab = Lab::new();
+    a_git_project(&lab);
+    let session = lab.session();
+    lab.prompt(session, &implementer(&names), Some("git.ignore_asked"));
+    assert!(
+        within_twenty_seconds(|| !git_running_for(&lab)),
+        "a dead host's Git ends with it"
+    );
+    lab.start_a_host();
+    assert!(
+        !lab.events()
+            .iter()
+            .any(|event| matches!(event.payload, DomainEvent::ChangeSetCreated(_))),
+        "no change set was committed"
+    );
+    let all = children(&lab, session);
+    assert_eq!(all.len(), 1, "{all:?}");
+    assert_eq!(all[0].0.status, oath_core::agent::AgentStatus::Lost);
+    assert!(!git_running_for(&lab));
+}
+
 // Fourth criterion: a catalog row whose content was removed is reported
 // missing.
 #[test]

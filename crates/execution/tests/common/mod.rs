@@ -541,3 +541,42 @@ pub fn authorized(decision: &AuthorizationDecision) -> GrantId {
         other => panic!("expected authorization, got {other:?}"),
     }
 }
+
+// ── Host Git's processes ──
+
+/// The `git` and `timeout` processes still running whose command line names
+/// a path under `dir`: a Git the host ran for a folder there (`-C
+/// <folder>`), and the `timeout` that bounds it, each with its pid. A
+/// process that has ended and is not yet reaped has no command line, and is
+/// not running.
+pub fn git_processes_naming(dir: &std::path::Path) -> Vec<(u32, String)> {
+    let mark = dir.to_string_lossy().into_owned();
+    std::fs::read_dir("/proc")
+        .unwrap()
+        .flatten()
+        .filter_map(|entry| {
+            let pid: u32 = entry.file_name().to_string_lossy().parse().ok()?;
+            let line = std::fs::read(entry.path().join("cmdline")).ok()?;
+            let line = String::from_utf8_lossy(&line).replace('\0', " ");
+            let program = line.split(' ').next()?.rsplit('/').next()?.to_owned();
+            (matches!(program.as_str(), "git" | "timeout") && line.contains(&mark))
+                .then_some((pid, line))
+        })
+        .collect()
+}
+
+/// Whether no `git` or `timeout` naming `dir` is left, looked for again for
+/// up to two seconds: a process its group's `SIGKILL` reached ends a moment
+/// after the signal.
+pub fn no_git_left_naming(dir: &std::path::Path) -> bool {
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    loop {
+        if git_processes_naming(dir).is_empty() {
+            return true;
+        }
+        if std::time::Instant::now() > until {
+            return false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}

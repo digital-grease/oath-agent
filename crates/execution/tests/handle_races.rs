@@ -11,6 +11,10 @@
 //! cargo nextest run -p oath-execution --features fault-injection --test handle_races
 //! ```
 //!
+//! Host Git too: an ignore file swapped for a FIFO between the host's judgement of it
+//! on its handle and Git's read of it by name, at `git.ignore_asked`, which the
+//! deadline ends (item 9).
+//!
 //! An armed function runs at every reach of its point in this process, so
 //! each acts only on a subject naming its own temporary directory.
 
@@ -1191,5 +1195,222 @@ fn a_program_file_rewritten_between_two_reads_is_kept_as_its_digest_says() {
             blake3::hash(&copied).as_bytes().to_vec(),
         )
         .unwrap()
+    );
+}
+
+// ── Host Git that cannot hang ──────────────────
+
+/// Run host Git's own `git` at `dir`, as a person would, for a fixture.
+fn git_at(dir: &Path, args: &[&str]) {
+    let output = std::process::Command::new("git")
+        .current_dir(dir)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .args([
+            "-c",
+            "user.name=test",
+            "-c",
+            "user.email=test@example.invalid",
+            "-c",
+            "commit.gpgsign=false",
+        ])
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+/// `lab`'s workspace made a repository with a commit, holding `sub/` and
+/// its regular `sub/.gitignore`.
+fn a_repository(lab: &Lab) {
+    std::fs::create_dir_all(lab.workspace.join("sub")).unwrap();
+    std::fs::write(lab.workspace.join("sub/.gitignore"), "*.log\n").unwrap();
+    git_at(&lab.workspace, &["init", "-q"]);
+    git_at(&lab.workspace, &["add", "-A"]);
+    git_at(&lab.workspace, &["commit", "-q", "-m", "base"]);
+}
+
+/// Arm `git.ignore_asked` to swap `ignore`, under `top`, for a
+/// FIFO once, when Git is about to be asked about `asked`: after the host
+/// judged the file on its handle and before Git reads it by name, the
+/// residual the deadline ends.
+fn fifo_once_asked(
+    top: &Path,
+    asked: &str,
+    ignore: &str,
+) -> (oath_core::failpoint::CallGuard, Arc<AtomicUsize>) {
+    let at = top.join(ignore);
+    arm_once(
+        "git.ignore_asked",
+        top.join(asked).display().to_string(),
+        move || {
+            std::fs::remove_file(&at).unwrap();
+            rustix::fs::mknodat(
+                rustix::fs::CWD,
+                &at,
+                rustix::fs::FileType::Fifo,
+                rustix::fs::Mode::from_raw_mode(0o644),
+                0,
+            )
+            .unwrap();
+        },
+    )
+}
+
+fn host_git() -> oath_execution::isolation::git::Git {
+    oath_execution::isolation::git::Git::find()
+        .expect("host Git is installed where the backend looks")
+}
+
+// A Git made to stall where it is asked, its ignore file swapped for a FIFO
+// between the host's judgement and its own read, gives no answer within the
+// host's deadline: it is ended with its whole process group at the deadline,
+// long before `timeout`'s bound, no `git` and no `timeout` left, and the
+// co-process asks nothing more.
+#[test]
+fn a_git_that_stops_answering_is_ended_with_its_group_at_the_deadline() {
+    use oath_execution::isolation::git::{GitError, IgnoreBounds, Unanswered};
+    let lab = Lab::new();
+    a_repository(&lab);
+    // `timeout`'s bound far enough past the deadline that a Git ended at
+    // the one is never taken for one ended at the other.
+    let bounds = IgnoreBounds {
+        whole: std::time::Duration::from_secs(30),
+        answer: std::time::Duration::from_secs(2),
+    };
+    let (_guard, reached) = fifo_once_asked(&lab.workspace, "sub/x.log", "sub/.gitignore");
+    let mut asked = host_git()
+        .with_ignore_bounds(bounds)
+        .check_ignore(&lab.workspace)
+        .unwrap();
+    assert!(!asked.ask("a.c").unwrap(), "Git answers before it stalls");
+    assert!(
+        !common::git_processes_naming(lab.world.dir.path()).is_empty(),
+        "the co-process runs"
+    );
+    let start = std::time::Instant::now();
+    let stalled = asked.ask("sub/x.log");
+    let took = start.elapsed();
+    assert_eq!(reached.load(Ordering::SeqCst), 1);
+    assert!(
+        matches!(
+            stalled,
+            Err(GitError::Unanswered(Unanswered::Deadline(deadline))) if deadline == bounds.answer
+        ),
+        "{stalled:?}"
+    );
+    assert!(
+        took < std::time::Duration::from_secs(10),
+        "ended at the host's deadline, not timeout's bound: {took:?}"
+    );
+    assert!(
+        common::no_git_left_naming(lab.world.dir.path()),
+        "{:?}",
+        common::git_processes_naming(lab.world.dir.path())
+    );
+    assert!(matches!(asked.ask("b.c"), Err(GitError::Failed { .. })));
+}
+
+// The second bound, kept apart from the first: Git runs under the system's
+// `timeout` with the whole bound, so a Git stalled past it is ended by
+// `timeout` even while the host would wait longer for its answer, as it would
+// end one a killed host left, and nothing is left.
+#[test]
+fn a_git_past_its_whole_bound_is_ended_by_timeout() {
+    use oath_execution::isolation::git::{GitError, IgnoreBounds, Unanswered};
+    let lab = Lab::new();
+    a_repository(&lab);
+    let bounds = IgnoreBounds {
+        whole: std::time::Duration::from_secs(5),
+        answer: std::time::Duration::from_secs(60),
+    };
+    let (_guard, reached) = fifo_once_asked(&lab.workspace, "sub/x.log", "sub/.gitignore");
+    let start = std::time::Instant::now();
+    let mut asked = host_git()
+        .with_ignore_bounds(bounds)
+        .check_ignore(&lab.workspace)
+        .unwrap();
+    assert!(!asked.ask("a.c").unwrap(), "Git answers before it stalls");
+    let stalled = asked.ask("sub/x.log");
+    let took = start.elapsed();
+    assert_eq!(reached.load(Ordering::SeqCst), 1);
+    assert!(
+        matches!(
+            stalled,
+            Err(GitError::Unanswered(Unanswered::PastBound(whole))) if whole == bounds.whole
+        ),
+        "{stalled:?}"
+    );
+    assert!(
+        took < std::time::Duration::from_secs(30),
+        "ended at timeout's bound, not the host's deadline: {took:?}"
+    );
+    assert!(common::no_git_left_naming(lab.world.dir.path()));
+}
+
+// A view's change set asks Git through the same co-process, every path at once:
+// Git made to stall where it is asked, the change set is refused at the
+// deadline as a Git failure is, never held, and no `git` or `timeout` is left.
+#[test]
+fn a_views_change_set_is_refused_when_git_stops_answering() {
+    use oath_execution::isolation::git::IgnoreBounds;
+    let lab = Lab::new();
+    a_repository(&lab);
+    let artifacts: Arc<dyn ArtifactStore> = Arc::new(
+        LocalCasArtifactStore::open(
+            lab.world.dir.path().join("view-artifacts"),
+            Arc::clone(&lab.world.db),
+            lab.world.clock.clone(),
+        )
+        .unwrap(),
+    );
+    let service = WorkspaceService::new(
+        Arc::clone(&lab.world.db),
+        Arc::clone(&lab.world.writer),
+        artifacts,
+        lab.world.clock.clone() as Arc<dyn Clock>,
+        &lab.world.dir.path().join("state"),
+    )
+    .unwrap()
+    .with_ignore_bounds(IgnoreBounds {
+        whole: std::time::Duration::from_secs(120),
+        answer: std::time::Duration::from_secs(2),
+    });
+    let by = Attribution {
+        principal_id: lab.world.principal_id,
+        session_id: Some(lab.world.session_id),
+        task_id: Some(lab.world.task_id),
+        agent_id: Some(lab.world.agent_id),
+    };
+    let root = service.open_root(&lab.workspace, Some(&by)).unwrap();
+    let view = service
+        .create_view(root.id, WorkspaceMode::OverlayRw, None, &by)
+        .unwrap();
+    assert_eq!(
+        view.backend,
+        oath_core::workspace::WorkspaceBackendKind::GitWorktree
+    );
+    let dir = service.directory(&view);
+    std::fs::write(dir.join("sub/new.log"), "new\n").unwrap();
+    let (_guard, reached) = fifo_once_asked(&dir, "sub/new.log", "sub/.gitignore");
+    let start = std::time::Instant::now();
+    let prepared = service.prepare_changeset(view.id, Vec::new());
+    let took = start.elapsed();
+    assert_eq!(reached.load(Ordering::SeqCst), 1);
+    match prepared {
+        Err(oath_execution::isolation::WorkspaceError::Unpublishable { reason }) => {
+            assert!(reason.contains("did not answer within"), "{reason}");
+        }
+        other => panic!("not refused: {other:?}"),
+    }
+    assert!(took < std::time::Duration::from_secs(10), "{took:?}");
+    assert!(
+        common::no_git_left_naming(lab.world.dir.path()),
+        "{:?}",
+        common::git_processes_naming(lab.world.dir.path())
     );
 }

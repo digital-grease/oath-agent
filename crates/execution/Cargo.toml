@@ -92,8 +92,9 @@ path = "tests/main.rs"
 
 # The file tools and the host's walkers, a link swapped in at the exact
 # moment between a resolution or a listing and its use, by a function the
-# test arms at a failpoint: the failpoints exist only under the feature, so a
-# plain `cargo test --workspace` skips it.
+# test arms at a failpoint, and host Git's ignore file made a FIFO between the
+# host's judgement and Git's read: the failpoints exist only under the feature,
+# so a plain `cargo test --workspace` skips it.
 [[test]]
 name = "handle_races"
 path = "tests/handle_races.rs"
