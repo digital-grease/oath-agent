@@ -24,16 +24,17 @@
 //! the halves leaves the outcome recorded, which the next start's folder
 //! half passes by and its `finish` ends.
 //!
-//! # The fork, 's
+//! # The fork
 //!
 //! An undo's completion commits the fork the conversation continues in
-//! with the journal `COMPLETED` and `workspace.restored`. The fork from a named
-//! checkpoint is the milestone's 's, so the seam is built fail-closed
-//! (`Ends::undo_fork`): until it is filled, an undo's folder is put back and
-//! its outcome recorded `WRITTEN`, and its journal stays unsettled, the folder
-//! held, with no fork made and the original archived; never `COMPLETED` naming
-//! a session that does not exist. A rollback, and a redo's completion, which
-//! forks nothing, end whole.
+//! with the journal `COMPLETED` and `workspace.restored`, in one commit: built
+//! from the checkpoint the journal names, under the identity it chose at its
+//! start (`Ends::undo_fork`), at the act and in a host's `finish` alike. A fork
+//! that cannot be built, its checkpoint gone or one whose folder the restore
+//! does not put back, leaves the journal unsettled, its folder's outcome
+//! recorded `WRITTEN` and the folder held, the original archived, said: never
+//! `COMPLETED` naming a session that does not exist. A redo's completion forks
+//! nothing: it archives the fork its target made and brings the original back.
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -254,8 +255,8 @@ pub enum RestoreEnd {
         reason: String,
     },
     /// Unsettled, the folder held: its folder written and its completion
-    /// waiting (an undo's fork, until the ninth unit), or a temporary that is
-    /// someone's, or a rollback that could not finish, each said.
+    /// waiting (an undo's fork that could not be built), or a temporary that
+    /// is someone's, or a rollback that could not finish, each said.
     Waiting {
         /// What it waits for.
         why: String,
@@ -267,6 +268,8 @@ pub enum RestoreEnd {
 /// commit it, the completion, the rollback's end with the session unarchived
 /// where the restore archived it.
 pub(crate) struct Ends<'a> {
+    /// The runtime that builds an undo's fork (`fork.rs`).
+    pub(crate) runtime: &'a crate::InProcessSessionRuntime,
     pub(crate) db: &'a Database,
     pub(crate) writer: &'a EventWriter,
     pub(crate) artifacts: &'a dyn ArtifactStore,
@@ -297,8 +300,8 @@ impl Ends<'_> {
     /// `session.archived` naming the restore, alone, with no ending run by the
     /// restore, what a dead host's session held being ended as any stopped
     /// host's is, its processes recorded `LOST` and its grants and leases swept
-    /// at this start. Nothing where the session is archived already. Calls no
-    /// model.
+    /// at this start, and every grant still serving it ended. No second archive
+    /// where the session is archived already. Calls no model.
     ///
     /// # Errors
     ///
@@ -314,9 +317,32 @@ impl Ends<'_> {
         let Some(session) = session_repo::get(&self.db.reader()?, session_id)? else {
             return Ok(());
         };
-        if !session.status.may_be_archived() {
-            return Ok(());
+        if session.status.may_be_archived() {
+            self.archive_committed_alone(journal, &session, caused_by)?;
         }
+        // Its grants end with the archive, those its task's bound would keep
+        // among them, once the restore completes, at the act and at a host's
+        // start alike: a rollback, which unarchives the session, leaves what
+        // the sweep left.
+        crate::grant_sweep::end_session_grants(
+            self.db,
+            self.writer,
+            self.clock,
+            session_id,
+            caused_by,
+        )?;
+        Ok(())
+    }
+
+    /// The archive's commit alone, the status and its `session.archived`
+    /// naming the restore.
+    fn archive_committed_alone(
+        &self,
+        journal: &RestoreJournal,
+        session: &oath_core::session::Session,
+        caused_by: Option<EventId>,
+    ) -> RuntimeResult<()> {
+        let session_id = session.id;
         let archived_from = session.status;
         self.writer.commit(
             self.event(
@@ -446,7 +472,7 @@ impl Ends<'_> {
     ) -> RuntimeResult<RestoreEnd> {
         self.archive_alone(journal, caused_by)?;
         let event_id = self.writer.ids().next();
-        let (continued_in, more) = match journal.target {
+        let (continued_in, mut fork) = match journal.target {
             RestoreTarget::Restore { .. } => {
                 let Some(original) = journal.unarchive_session_id else {
                     return self.waits(journal, "a redo names no session to bring back");
@@ -455,10 +481,10 @@ impl Ends<'_> {
                     .unarchive_original(journal, original, event_id)?
                     .into_iter()
                     .collect::<Vec<_>>();
-                (original, more)
+                (original, Forking::Brought(more))
             }
             RestoreTarget::Turn { .. } | RestoreTarget::Before { .. } => {
-                match Self::undo_fork(journal) {
+                match self.undo_fork(journal, caused_by)? {
                     Ok(records) => records,
                     Err(why) => return self.waits(journal, &why),
                 }
@@ -480,7 +506,14 @@ impl Ends<'_> {
             .into_iter()
             .map(str::to_owned)
             .collect();
-        let mut batch = vec![(
+        // The fork's records first, so the session `workspace.restored`
+        // names exists in the commit that names it; for a redo, the
+        // original brought back after it.
+        let mut batch = match &mut fork {
+            Forking::Fork(records) => records.take_batch(),
+            Forking::Brought(_) => Vec::new(),
+        };
+        batch.push((
             self.event(
                 journal,
                 journal.session_id,
@@ -503,9 +536,21 @@ impl Ends<'_> {
                     ended_at: self.clock.now(),
                 },
             }],
-        )];
-        batch.extend(more);
+        ));
+        if let Forking::Brought(more) = &mut fork {
+            batch.append(more);
+        }
         self.writer.commit_all(batch)?;
+        // The fork's root grants, made from this host's configuration as any
+        // new session's are, once it is committed: one that cannot be made now
+        // is made at its first turn, as after a host stopped between a fork and
+        // its grants, and never undoes the completion.
+        if let Forking::Fork(records) = &fork
+            && let Err(error) = self.runtime.fork_grants(records)
+        {
+            tracing::warn!(%error, restore = %journal.id,
+                "an undo's fork is made; its grants are made at its first turn");
+        }
         Ok(RestoreEnd::Completed { continued_in })
     }
 
@@ -544,25 +589,28 @@ impl Ends<'_> {
     }
 
     /// The fork an undo's completion commits: the session it continues in,
-    /// under the identity its journal chose, and the fork's records, in the
-    /// completion's commit. **The seam, fail-closed**: the fork from a named
-    /// checkpoint is the milestone's 's, so until it is built no undo
-    /// completes, and this says why.
+    /// under the identity its journal chose, and the fork's records, built
+    /// from the checkpoint the journal names and committed in the
+    /// completion's commit (`InProcessSessionRuntime::fork_for_restore`). `Err`
+    /// with why where the fork cannot be built, which leaves the completion
+    /// waiting.
     ///
     /// # Errors
     ///
-    /// Why the completion waits.
-    #[allow(clippy::type_complexity)]
+    /// The store's error.
     fn undo_fork(
+        &self,
         journal: &RestoreJournal,
-    ) -> Result<(SessionId, Vec<(NewEvent, Vec<StateMutation>)>), String> {
-        Err(format!(
-            "the folder is put back; the conversation's fork from checkpoint {} is not built in \
-             this build, so the undo is not completed and its session stays archived",
-            journal
-                .checkpoint_id
-                .map_or_else(|| "(none)".to_owned(), |id| id.to_string())
-        ))
+        caused_by: Option<EventId>,
+    ) -> RuntimeResult<Result<(SessionId, Forking), String>> {
+        match self.runtime.fork_for_restore(journal, caused_by) {
+            Ok(records) => Ok(Ok((records.forked.session_id, Forking::Fork(records)))),
+            Err(RuntimeError::Store(error)) => Err(RuntimeError::Store(error)),
+            Err(error) => Ok(Err(format!(
+                "the folder is put back; the conversation's fork could not be made ({error}), \
+                 so the undo is not completed and its session stays archived"
+            ))),
+        }
     }
 
     /// A written restore whose completion waits: its folder's outcome
@@ -582,6 +630,187 @@ impl Ends<'_> {
             why: why.to_owned(),
         })
     }
+}
+
+/// How many paths the restore notice names, the rest counted
+/// (**Provisional**, 20): enough for the model to look again where it matters,
+/// bounded so a restore of a formatter's run does not fill its context.
+pub(crate) const NOTICE_PATHS_NAMED: usize = 20;
+
+/// Why a path a restore left is left, in the notice's words.
+fn left_because(entry: &oath_core::restore::PlanEntry) -> String {
+    use oath_core::restore::RestoreDisposition as D;
+    let why = match entry.disposition {
+        D::ChangedSince => "changed since the undone turns left it",
+        D::NotTheAgents => "changed by someone other than this session's agent",
+        D::Protected => "a protected path, left unless the person named it",
+        D::Repository => "within a nested repository, never written",
+        D::NotKept => "its earlier content was not kept",
+        D::NotRedoable => "its present content could not be kept, so it was left",
+        D::Left => "the person asked for it to be left",
+        D::NotEmptied => "a directory holding something the restore does not remove",
+        D::Restore | D::Already => "put back",
+    };
+    match &entry.note {
+        Some(note) => format!("{why} ({note})"),
+        None => why.to_owned(),
+    }
+}
+
+/// The words of the notice an undo's fork's first root turn begins with,
+/// beside the fork notice, with the restore it tells of: `None` for a session
+/// no completed undo forked. That the person undid what came after the cut and
+/// the folder was put back; what was left as it is and why, at most 20 paths
+/// named (`NOTICE_PATHS_NAMED`) and the rest counted; and each instruction file
+/// it put back that is held back, its content not the one last accepted, as an
+/// agent's write is. The paths left matter most: they hold changes the fork's
+/// history never mentions. Read from the ledger and the restore's stored plan,
+/// so it is the same in every compilation of the turn; a plan that cannot be
+/// read is logged and tells nothing.
+///
+/// # Errors
+///
+/// The store's error.
+pub fn fork_notice_text(
+    db: &Database,
+    artifacts: &dyn ArtifactStore,
+    session_id: SessionId,
+) -> RuntimeResult<Option<(oath_core::ids::RestoreId, String)>> {
+    let reader = db.reader()?;
+    let Some(journal) = rows::forked_by(&reader, session_id)? else {
+        return Ok(None);
+    };
+    let plan: RestorePlan = match serde_json::from_slice(&artifacts.get(journal.plan_artifact_id)?)
+    {
+        Ok(plan) => plan,
+        Err(error) => {
+            tracing::warn!(%error, restore = %journal.id,
+                "a restore's stored plan cannot be read for its fork's notice");
+            return Ok(None);
+        }
+    };
+    let mut held_back = Vec::new();
+    for entry in plan
+        .entries
+        .iter()
+        .filter(|entry| entry.instruction && entry.written())
+    {
+        // A removal puts back no content to follow or hold back.
+        let Some(becomes) = &entry.becomes else {
+            continue;
+        };
+        let restored = becomes.digest.as_ref().map(ToString::to_string);
+        let accepted = match oath_store::repository::instruction::get(
+            &reader,
+            journal.workspace_id,
+            &entry.path,
+        )?
+        .and_then(|record| record.accepted_artifact_id)
+        {
+            Some(id) => oath_store::repository::instruction::accepted_digest(&reader, id)?,
+            None => None,
+        };
+        if restored.is_none() || restored != accepted {
+            held_back.push(entry.path.clone());
+        }
+    }
+    Ok(Some((
+        journal.id,
+        notice_words(journal.id, &plan.entries, &held_back),
+    )))
+}
+
+/// The notice's words for `restore_id`, over its plan's `entries`, with the
+/// instruction files it put back that are held back.
+fn notice_words(
+    restore_id: oath_core::ids::RestoreId,
+    entries: &[oath_core::restore::PlanEntry],
+    held_back: &[String],
+) -> String {
+    use oath_core::restore::RestoreDisposition as D;
+    let put_back = entries
+        .iter()
+        .filter(|entry| matches!(entry.disposition, D::Restore | D::Already))
+        .count();
+    let left: Vec<&oath_core::restore::PlanEntry> = entries
+        .iter()
+        .filter(|entry| !matches!(entry.disposition, D::Restore | D::Already))
+        .collect();
+    let mut text = format!(
+        "The person undid everything after the point this session was forked at (restore {}): \
+         the conversation went back to before the undone turns, and the folder was put back as \
+         it was then, {put_back} path(s) restored. What the earlier history says of a file \
+         after that point no longer holds.",
+        restore_id
+    );
+    if left.is_empty() {
+        text.push_str(" Nothing it covered was left as it is.");
+    } else {
+        text.push_str(
+            " These were left as they are, holding changes this session's history never \
+             mentions, so look at them before relying on them:",
+        );
+        for entry in left.iter().take(NOTICE_PATHS_NAMED) {
+            text.push_str(&format!("\n- {}: {}", entry.path, left_because(entry)));
+        }
+        if left.len() > NOTICE_PATHS_NAMED {
+            text.push_str(&format!(
+                "\n- and {} more left as they are",
+                left.len() - NOTICE_PATHS_NAMED
+            ));
+        }
+    }
+    if !held_back.is_empty() {
+        text.push_str(&format!(
+            "\nInstruction files it put back that are not followed until the person accepts \
+             them: {}.",
+            held_back.join(", ")
+        ));
+    }
+    text
+}
+
+/// The restore notice as a fragment: kind and role `TASK_STATE`, standing
+/// `ACTIVE_TASK_STATE`, priority `ANCHORS`, as the protected-path notice is.
+pub(crate) fn restore_notice(
+    session_id: SessionId,
+    restore_id: oath_core::ids::RestoreId,
+    text: String,
+) -> oath_cognition::context::FragmentSource {
+    use oath_core::context::{ContextAuthority, ContextPriority, FragmentKind, SemanticRole};
+    oath_cognition::context::FragmentSource::full(
+        FragmentKind::TaskState,
+        SemanticRole::TaskState,
+        ContextAuthority::ActiveTaskState,
+        ContextPriority::Anchors,
+        format!("session:{session_id}/restore/{restore_id}"),
+        text,
+    )
+    .stable()
+}
+
+/// The session `session_id`'s conversation continues in, for a session a
+/// completed restore archived (`continued_in?`): followed through the line's
+/// journals, and `None` for a session continued by nothing, and past a deleted
+/// session, where it is not known.
+///
+/// # Errors
+///
+/// The store's error.
+pub fn continues_in(db: &Database, session_id: SessionId) -> RuntimeResult<Option<SessionId>> {
+    Ok(match rows::continued_in(&db.reader()?, session_id)? {
+        Some(rows::Continuation::In(continues)) => Some(continues),
+        Some(rows::Continuation::Deleted(_)) | None => None,
+    })
+}
+
+/// What a written restore's completion commits beside its own records: an
+/// undo's fork, or a redo's original brought back.
+enum Forking {
+    /// An undo's fork, its records uncommitted.
+    Fork(crate::session::ForkRecords),
+    /// A redo's original unarchived, where it was archived.
+    Brought(Vec<(NewEvent, Vec<StateMutation>)>),
 }
 
 /// Recovery's folder half of every unsettled restore journal, at the end of a
@@ -716,4 +945,48 @@ fn settle_one(
             }
         },
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use oath_core::restore::{PlanEntry, RestoreDisposition};
+
+    fn entry(path: String, disposition: RestoreDisposition) -> PlanEntry {
+        PlanEntry {
+            path,
+            disposition,
+            writer: None,
+            now: None,
+            becomes: None,
+            not_kept: None,
+            instruction: false,
+            note: None,
+        }
+    }
+
+    // The restore notice names at most twenty of the paths the restore left as
+    // they are, each with why, and counts the rest; a path put back is counted,
+    // never named as left; and each instruction file held back is named.
+    #[test]
+    fn the_restore_notice_names_what_was_left_within_its_bound() {
+        let restore_id = oath_core::testing::DeterministicWorld::new(9).next_id();
+        let mut entries: Vec<PlanEntry> = (0..25)
+            .map(|n| entry(format!("left/{n:02}.txt"), RestoreDisposition::ChangedSince))
+            .collect();
+        entries.push(entry("back.txt".to_owned(), RestoreDisposition::Restore));
+        let words = notice_words(restore_id, &entries, &["AGENTS.md".to_owned()]);
+        assert!(words.contains(&restore_id.to_string()));
+        assert!(words.contains("1 path(s) restored"), "{words}");
+        let named = words.matches("\n- left/").count();
+        assert_eq!(named, NOTICE_PATHS_NAMED, "{words}");
+        assert!(words.contains("left/19.txt: changed since"), "{words}");
+        assert!(!words.contains("left/20.txt"), "{words}");
+        assert!(words.contains("and 5 more left as they are"), "{words}");
+        assert!(!words.contains("back.txt"), "{words}");
+        assert!(words.contains("accepts them: AGENTS.md."), "{words}");
+        let none = notice_words(restore_id, &entries[25..], &[]);
+        assert!(none.contains("Nothing it covered was left"), "{none}");
+        assert!(!none.contains("accepts them"), "{none}");
+    }
 }

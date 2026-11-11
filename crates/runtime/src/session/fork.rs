@@ -143,15 +143,188 @@ impl InProcessSessionRuntime {
                     .to_owned(),
             ));
         }
-        let cut_state = super::checkpoint_task_state(self.artifacts.as_ref(), &checkpoint)
+        drop(reader);
+        let mut records = self.fork_records(by, &parent, &checkpoint, None, None)?;
+        self.writer.commit_all(records.take_batch())?;
+        // The fork is recorded; its root holds no grant yet. A host stopped
+        // here leaves a fork whose root's grants are made at its first turn,
+        // which brings them into line with configuration as every turn does.
+        oath_core::failpoint!("session.forked");
+
+        // Its root's grants, made from this host's configuration as any new
+        // session's are; nothing of the parent's grants or approvals is
+        // carried, since each names the parent's session, task or agent.
+        self.fork_grants(&records)?;
+        Ok(records.forked)
+    }
+
+    /// The fork an undo's completion commits: from the checkpoint the journal names, not the
+    /// parent's latest, under the identity the journal chose at its start, its parent the
+    /// session holding that checkpoint (the session undone, or the ancestor whose turn it
+    /// inherited), built as [`Self::fork_session`] builds one and returned uncommitted, so
+    /// the completion commits it with the journal `COMPLETED` and `workspace.restored` in
+    /// one commit. Each event is caused by `caused_by`, the restore's start at the act or
+    /// the start's `recovery.started` in a host's `finish`.
+    ///
+    /// **A restore's alone**, and refused unless the restore undoes every
+    /// span of the undone session's line after that checkpoint's cut, but
+    /// its own: a fork never starts from a point whose folder it does not
+    /// put back. Refused too for a journal that names no checkpoint or fork,
+    /// as a redo's names neither, a checkpoint that is not of the line or is
+    /// past the cut the line holds of its session, and one holding no task
+    /// state. The fork is the person's who asked: every session of a line is
+    /// one principal's, a person's fork of another's being refused.
+    ///
+    /// # Errors
+    ///
+    /// [`RuntimeError::Refused`] for each refusal above, which leaves the
+    /// completion waiting; and the store's error.
+    pub(crate) fn fork_for_restore(
+        &self,
+        journal: &oath_core::restore::RestoreJournal,
+        caused_by: Option<oath_core::ids::EventId>,
+    ) -> RuntimeResult<ForkRecords> {
+        let refused = |why: String| RuntimeError::Refused(format!("restore {}: {why}", journal.id));
+        // A redo's journal names neither (`RestoreJournal::validate`).
+        let (Some(checkpoint_id), Some(fork_id)) = (journal.checkpoint_id, journal.fork_session_id)
+        else {
+            return Err(refused(
+                "its journal names no checkpoint or no fork to make".to_owned(),
+            ));
+        };
+        let reader = self.db.reader()?;
+        let checkpoint =
+            oath_store::repository::runtime_checkpoint::get(&reader, checkpoint_id)?
+                .ok_or_else(|| refused(format!("its checkpoint {checkpoint_id} is gone")))?;
+        let parent = session_repo::get(&reader, checkpoint.session_id)?.ok_or_else(|| {
+            refused(format!(
+                "the session holding its checkpoint, {}, is gone",
+                checkpoint.session_id
+            ))
+        })?;
+        drop(reader);
+        self.undoes_the_line_after(journal, &checkpoint)
+            .map_err(refused)?;
+        self.fork_records(
+            journal.requested_by,
+            &parent,
+            &checkpoint,
+            Some(fork_id),
+            caused_by,
+        )
+    }
+
+    /// Whether `journal` undoes every span of its session's line in its
+    /// folder after `checkpoint`'s cut, its own and a rollback's spans
+    /// passed by, and whether the checkpoint is of the line at all: the one
+    /// rule a fork from a named checkpoint is held.
+    fn undoes_the_line_after(
+        &self,
+        journal: &oath_core::restore::RestoreJournal,
+        checkpoint: &oath_core::checkpoint::RuntimeCheckpoint,
+    ) -> Result<(), String> {
+        let line = self
+            .line_cuts(journal.session_id)
+            .map_err(|error| format!("its session's line cannot be read: {error}"))?;
+        // The checkpoint is of a session of the line, at or before the cut
+        // its descendant was forked at.
+        let Some((_, until)) = line
+            .iter()
+            .find(|(session, _)| *session == checkpoint.session_id)
+        else {
+            return Err(format!(
+                "its checkpoint {} is of no session of the line it undoes",
+                checkpoint.id
+            ));
+        };
+        if until.is_some_and(|until| checkpoint.at_cursor.global_seq > until) {
+            return Err(format!(
+                "its checkpoint {} is past the cut the line holds of its session",
+                checkpoint.id
+            ));
+        }
+        let cut = checkpoint.at_cursor.global_seq;
+        let reader = self.db.reader().map_err(|error| error.to_string())?;
+        let undone: std::collections::BTreeSet<_> = journal.point_ids.iter().copied().collect();
+        for (session, until) in &line {
+            let taken = oath_store::repository::restore::points_taken_in_session(&reader, *session)
+                .map_err(|error| error.to_string())?;
+            // Every span of the line counts, in whichever folder: a line's
+            // sessions work in one folder, and one elsewhere is refused
+            // rather than passed by, failing closed.
+            for (point, seq) in taken {
+                if point.restore_id == Some(journal.id) {
+                    continue;
+                }
+                let Some(seq) = seq else {
+                    return Err(format!(
+                        "restore point {}'s taking cannot be read",
+                        point.id
+                    ));
+                };
+                let in_line = until.is_none_or(|until| seq <= until);
+                if in_line && seq > cut && !undone.contains(&point.id) {
+                    return Err(format!(
+                        "it leaves restore point {} of the line after its checkpoint's cut, so \
+                         the fork would start from a point whose folder it does not put back",
+                        point.id
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// `session_id`'s line: itself, then each ancestor with the cut its
+    /// descendant was forked at, as a plan reads it.
+    fn line_cuts(
+        &self,
+        session_id: SessionId,
+    ) -> RuntimeResult<Vec<(SessionId, Option<oath_core::event::GlobalSeq>)>> {
+        let reader = self.db.reader()?;
+        let mut at = session_repo::get(&reader, session_id)?
+            .ok_or(RuntimeError::SessionNotFound(session_id))?;
+        let mut line = vec![(at.id, None)];
+        while let (Some(parent), Some(cut)) = (at.parent_session_id, at.fork_cursor) {
+            if line.iter().any(|(member, _)| *member == parent) {
+                return Err(RuntimeError::Refused(
+                    "the session's line of forks loops back on itself".to_owned(),
+                ));
+            }
+            at =
+                session_repo::get(&reader, parent)?.ok_or(RuntimeError::SessionNotFound(parent))?;
+            line.push((at.id, Some(cut.global_seq)));
+        }
+        Ok(line)
+    }
+
+    /// A fork of `parent` from `checkpoint`, as `by`, built and not
+    /// committed: the new session, its budget, root agent and task with the
+    /// checkpoint's state, the parent task's taint at the cut and the
+    /// person's pin (module documentation). `session_id` is the identity a
+    /// restore's journal chose, or `None` for a new one; each event is
+    /// caused by `caused_by`, or, for a person's fork, by the cut it
+    /// diverges.
+    #[allow(clippy::too_many_lines)]
+    fn fork_records(
+        &self,
+        by: PrincipalId,
+        parent: &Session,
+        checkpoint: &oath_core::checkpoint::RuntimeCheckpoint,
+        session_id: Option<SessionId>,
+        caused_by: Option<oath_core::ids::EventId>,
+    ) -> RuntimeResult<ForkRecords> {
+        let parent_id = parent.id;
+        let reader = self.db.reader()?;
+        let cut_state = super::checkpoint_task_state(self.artifacts.as_ref(), checkpoint)
             .map_err(|error| {
                 RuntimeError::Refused(format!(
-                    "the session's latest checkpoint cannot be forked from: {error}"
+                    "the session's checkpoint cannot be forked from: {error}"
                 ))
             })?
             .ok_or_else(|| {
                 RuntimeError::Refused(
-                    "the session's latest checkpoint holds no task state to fork from".to_owned(),
+                    "the session's checkpoint holds no task state to fork from".to_owned(),
                 )
             })?;
         let parent_task = task_repo::get(&reader, cut_state.task_id)?
@@ -199,11 +372,12 @@ impl InProcessSessionRuntime {
         )?;
 
         let ids = self.writer.ids();
-        let session_id: SessionId = ids.next();
+        let session_id: SessionId = session_id.unwrap_or_else(|| ids.next());
         let task_id: TaskId = ids.next();
         let agent_id: AgentId = ids.next();
         let principal_id = parent.principal_id;
         let fork_cursor = checkpoint.at_cursor;
+        let cause = caused_by.unwrap_or(fork_cursor.event_id);
         let session = Session {
             id: session_id,
             principal_id,
@@ -284,8 +458,9 @@ impl InProcessSessionRuntime {
                 .task(task_id)
                 .agent(agent_id)
                 .workspace(workspace_id)
-                // The fork diverges from the cut.
-                .caused_by(fork_cursor.event_id)
+                // A person's fork diverges from the cut; a restore's is caused
+                // by the restore.
+                .caused_by(cause)
                 .build()
         };
         let mut created = vec![
@@ -344,12 +519,12 @@ impl InProcessSessionRuntime {
                     .task(task_id)
                     .agent(agent_id)
                     .workspace(workspace_id)
-                    .caused_by(fork_cursor.event_id)
+                    .caused_by(cause)
             },
         ));
         // The person's pin, copied: the fork's own record of it, so its route
         // is explained by its own history as any pin is.
-        if let Some(pin) = parent.route_pin {
+        if let Some(pin) = &parent.route_pin {
             batch.push((
                 event(
                     StreamRef::session(session_id),
@@ -360,35 +535,60 @@ impl InProcessSessionRuntime {
                 ),
                 vec![StateMutation::SetSessionRoutePin {
                     session_id,
-                    pin: Some(Box::new(pin)),
+                    pin: Some(Box::new(pin.clone())),
                 }],
             ));
         }
-        self.writer.commit_all(batch)?;
-        // The fork is recorded; its root holds no grant yet. A host stopped
-        // here leaves a fork whose root's grants are made at its first turn,
-        // which brings them into line with configuration as every turn does.
-        oath_core::failpoint!("session.forked");
-
-        // Its root's grants, made from this host's configuration as any new
-        // session's are; nothing of the parent's grants or approvals is
-        // carried, since each names the parent's session, task or agent.
-        self.root_grants(&SessionIdentity {
-            session_id,
-            principal_id,
-            agent_id,
-            workspace_id,
-        })?;
-
-        Ok(Forked {
-            session_id,
-            agent_id,
-            task_id,
-            forked_from: parent_id,
-            forked_from_task_id: parent_task.id,
-            fork_cursor,
-            checkpoint_id: checkpoint.id,
+        Ok(ForkRecords {
+            forked: Forked {
+                session_id,
+                agent_id,
+                task_id,
+                forked_from: parent_id,
+                forked_from_task_id: parent_task.id,
+                fork_cursor,
+                checkpoint_id: checkpoint.id,
+            },
+            batch,
+            identity: SessionIdentity {
+                session_id,
+                principal_id,
+                agent_id,
+                workspace_id,
+            },
         })
+    }
+}
+
+/// A fork's records, built and not yet committed: what it made, the commits
+/// that make it, and its root's identity, whose grants are made once it is
+/// committed.
+pub(crate) struct ForkRecords {
+    /// What the fork makes.
+    pub(crate) forked: Forked,
+    /// Its commits, in order, until they are taken to be committed.
+    batch: Vec<(NewEvent, Vec<StateMutation>)>,
+    /// Its root, for its grants.
+    identity: SessionIdentity,
+}
+
+impl ForkRecords {
+    /// Its commits, taken to be committed, by themselves or with a
+    /// restore's completion.
+    pub(crate) fn take_batch(&mut self) -> Vec<(NewEvent, Vec<StateMutation>)> {
+        std::mem::take(&mut self.batch)
+    }
+}
+
+impl InProcessSessionRuntime {
+    /// Make a committed fork's root grants from this host's configuration,
+    /// as any new session's are: once its records are committed.
+    ///
+    /// # Errors
+    ///
+    /// The store's error, or configuration that cannot be read.
+    pub(crate) fn fork_grants(&self, records: &ForkRecords) -> RuntimeResult<()> {
+        self.root_grants(&records.identity).map(|_| ())
     }
 }
 

@@ -1309,18 +1309,21 @@ enum SessionCommand {
         #[command(flatten)]
         run: RunArgs,
     },
-    /// Plan the undo of a turn and make it at once, at the plan's digest: in
-    /// a build for the fault injection matrix alone, which kills a host
-    /// while it restores. The person's `oath session undo`, which shows the
-    /// plan first, is the milestone's 's.
+    /// Plan the undo of a turn, or the redo of a restore, and make it at
+    /// once, at the plan's digest: in a build for the fault injection matrix
+    /// alone, which kills a host while it restores. The person's `oath session
+    /// undo` and `redo`, which show the plan first, are the milestone's 's.
     #[cfg(feature = "fault-injection")]
     #[command(name = "__undo", hide = true)]
     UndoAtOnce {
         /// The session.
         session: SessionId,
         /// The turn to undo, with every later one.
+        #[arg(long, required_unless_present = "restore", conflicts_with = "restore")]
+        turn: Option<oath_core::ids::TurnId>,
+        /// The restore to redo, asked of the session it continued in.
         #[arg(long)]
-        turn: oath_core::ids::TurnId,
+        restore: Option<oath_core::ids::RestoreId>,
         /// A path to write though it changed since.
         #[arg(long)]
         overwrite: Vec<String>,
@@ -1985,6 +1988,7 @@ fn run(cli: &Cli) -> Result<(), CliError> {
         Command::Session(SessionCommand::UndoAtOnce {
             session,
             turn,
+            restore,
             overwrite,
             include,
             leave,
@@ -1993,7 +1997,19 @@ fn run(cli: &Cli) -> Result<(), CliError> {
             refuse_if_a_daemon_is_serving(cli)?;
             let runtime = build_runtime(cli, run)?;
             let ask = oath_runtime::RestoreAsk {
-                target: oath_core::restore::RestoreTarget::Turn { turn_id: *turn },
+                target: match (turn, restore) {
+                    (_, Some(restore_id)) => oath_core::restore::RestoreTarget::Restore {
+                        restore_id: *restore_id,
+                    },
+                    (Some(turn_id), None) => {
+                        oath_core::restore::RestoreTarget::Turn { turn_id: *turn_id }
+                    }
+                    (None, None) => {
+                        return Err(CliError::Runtime(oath_runtime::RuntimeError::Refused(
+                            "name a turn to undo or a restore to redo".to_owned(),
+                        )));
+                    }
+                },
                 names: oath_core::restore::PlanNames {
                     overwrite: overwrite.iter().cloned().collect(),
                     include: include.iter().cloned().collect(),

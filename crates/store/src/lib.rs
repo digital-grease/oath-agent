@@ -89,7 +89,11 @@
 //! settles ([`repository::restore::JournalChange`]), its staging and its
 //! rollback committed alone, its own point and the one around a rollback in that
 //! point's own commit, its folder's outcome once; every reader of a journal's
-//! state reading `OPEN` and `ROLLING_BACK` alike.
+//! state reading `OPEN` and `ROLLING_BACK` alike. Added where an archived
+//! session's conversation continues ([`repository::restore::continued_in`]),
+//! followed through the line's completed restores and not known past a deleted
+//! session, and the undo a fork's first turn is told of
+//! ([`repository::restore::forked_by`]).
 //!
 //! # The shape of the thing
 //!

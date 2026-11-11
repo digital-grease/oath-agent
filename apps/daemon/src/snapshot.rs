@@ -185,9 +185,10 @@ pub fn build(
         pending_sign_ins: Vec::new(),
         unaccepted_instructions: Vec::new(),
         held_back_tools: Vec::new(),
-        // No restore archives a session; its ninth reads the session that
-        // continues one from the restore journals.
-        continued_in: None,
+        // For a session a restore archived, the session that continues it,
+        // read from the restore journals through the line, absent past a
+        // deleted session.
+        continued_in: oath_runtime::restores::continues_in(db, session_id)?,
         cursor,
     })
 }

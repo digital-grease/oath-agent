@@ -310,6 +310,10 @@ pub const POINTS: &[(&str, &str)] = &[
         "restore.folder_settled",
         "recovery's folder half of a restore done and its outcome recorded on the journal, its completion or rollback not committed",
     ),
+    (
+        "restore.forking",
+        "a restore's every path written and its own restore point closed, its completion and an undo's fork not committed",
+    ),
 ];
 
 /// Every action a point can take, lists them: the four `OATH_FAILPOINT` sets, and `call`,

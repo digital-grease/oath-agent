@@ -63,6 +63,7 @@ mod waits;
 
 pub use checkpoints::checkpoint_task_state;
 pub use delete::{Deleted, finish_deletions};
+pub(crate) use fork::ForkRecords;
 pub use fork::Forked;
 pub(crate) use fork::fork_notice;
 pub use restore::RestoreMade;

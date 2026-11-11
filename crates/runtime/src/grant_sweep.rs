@@ -161,6 +161,44 @@ pub fn sweep_session(
     Ok(swept)
 }
 
+/// End every grant still active that serves `session`, each `INVALID` with
+/// its own event caused by `caused_by`, once a restore's archive has swept
+/// the grants whose bound ended ("its grants end with the archive"): a grant
+/// bound to the session's task, an approval the person gave for it among them,
+/// outlives the session's archive under the sweep alone, and a redo that
+/// brought the session back, or a person's unarchive of it, would then act on
+/// an approval given before the undone turns. Ended, its agent asks again.
+///
+/// # Errors
+///
+/// Returns the store's error.
+pub fn end_session_grants(
+    db: &Database,
+    writer: &EventWriter,
+    clock: &dyn Clock,
+    session: SessionId,
+    caused_by: Option<oath_core::ids::EventId>,
+) -> RuntimeResult<Swept> {
+    let mut swept = Swept::default();
+    for grant in grant_repo::list_active(&db.reader()?)? {
+        if session_of(db, &grant)? != Some(session) {
+            continue;
+        }
+        mark(
+            writer,
+            clock.now(),
+            &Judged {
+                grant,
+                verdict: GrantSweep::Invalidate("its session was archived by a restore"),
+            },
+            caused_by,
+            Some(session),
+            &mut swept,
+        )?;
+    }
+    Ok(swept)
+}
+
 /// Commit one judgment's change. A grant something else ended meanwhile, a
 /// revocation racing a daemon's sweep, is left to what ended it.
 fn mark(

@@ -43,9 +43,19 @@ impl InProcessSessionRuntime {
             SessionStatus::Paused => Err(RuntimeError::Refused(format!(
                 "the session is paused and {what}; resume it first"
             ))),
-            SessionStatus::Archived => Err(RuntimeError::Refused(format!(
-                "the session is archived and {what}; unarchive it first"
-            ))),
+            // An archived session a restore continued elsewhere names the
+            // session the conversation continues.
+            SessionStatus::Archived => Err(RuntimeError::Refused(
+                match oath_store::repository::restore::continued_in(&self.db.reader()?, session_id)?
+                {
+                    Some(oath_store::repository::restore::Continuation::In(continues)) => format!(
+                        "the session is archived and {what}: a restore continued its \
+                         conversation in session {continues}; prompt that session, or unarchive \
+                         this one"
+                    ),
+                    _ => format!("the session is archived and {what}; unarchive it first"),
+                },
+            )),
             _ => Ok(()),
         }
     }
@@ -228,16 +238,16 @@ impl InProcessSessionRuntime {
     }
 
     /// Archive `session` for a restore of its folder, learning nothing
-    /// (step 5): `session.archived` naming the restore, and then what the
-    /// session holds ended as an archive ends it, its remote tasks asked to
-    /// cancel, its servers, unrun children, scope questions and questions to
-    /// its person ended, its kernel saved and closed, its processes and leases
-    /// ended, and its grants swept, every change caused by the restore's
-    /// `workspace.restore.started`. No consolidation, no extraction, no
-    /// curation, and its root's working memory kept whole: an undo calls no
-    /// model and learns nothing of the turns it undoes; the consolidation the
-    /// session owes is paid later by idle consolidation, over the turns the
-    /// undo keeps. The caller checked that no turn of it runs or waits.
+    /// (step 5): `session.archived` naming the restore, and then what the session holds ended
+    /// as an archive ends it, its remote tasks asked to cancel, its servers, unrun children,
+    /// scope questions and questions to its person ended, its kernel saved and closed, its
+    /// processes and leases ended, and its grants swept, every change caused by the restore's
+    /// `workspace.restore.started`; every grant still serving it is ended with the restore's
+    /// completion (`crate::restores`). No consolidation, no extraction, no curation, and its
+    /// root's working memory kept whole: an undo calls no model and learns nothing of the
+    /// turns it undoes; the consolidation the session owes is paid later by idle
+    /// consolidation, over the turns the undo keeps. The caller checked that no turn of it
+    /// runs or waits.
     ///
     /// # Errors
     ///

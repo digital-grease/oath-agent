@@ -4,9 +4,8 @@
 //! journal, the archive that calls no model and learns nothing, the
 //! consolidation the original owes bounded to the undo's cut, a folder held
 //! while its restore is unsettled, and a host's start that settles one whose
-//! folder it can reach and passes by one it cannot. An undo's fork is the
-//! milestone's 's: until it is built, an undo's folder is put back and its
-//! journal waits, its outcome recorded `WRITTEN` (`oath_runtime::restores`).
+//! folder it can reach and passes by one it cannot. An undo completes with its
+//! fork (`restore_conversation` holds the conversation's half).
 
 use std::sync::Arc;
 
@@ -99,35 +98,11 @@ async fn two_turns(lab: &Lab) -> (InProcessSessionRuntime, SessionId, Vec<TurnId
     (host, session_id, turns)
 }
 
-/// Settle `restore_id`'s journal by hand, as the ninth unit's completion
-/// will once it commits the fork, so what a completed undo bounds can be
-/// held here: the journal `COMPLETED`, with an event of the session's.
-fn complete_by_hand(lab: &Lab, restore_id: RestoreId, session_id: SessionId) {
-    lab.writer
-        .commit(
-            NewEvent::builder(
-                StreamRef::system(),
-                lab.clock.now(),
-                DomainEvent::RecoveryStarted(oath_core::event::RecoveryStarted {}),
-            )
-            .build(),
-            vec![StateMutation::ChangeRestoreJournal {
-                restore_id,
-                change: JournalChange::Settled {
-                    status: RestoreJournalStatus::Completed,
-                    ended_at: lab.clock.now(),
-                },
-            }],
-        )
-        .unwrap();
-    assert!(lab.record(session_id).status == SessionStatus::Archived);
-}
-
 // An undo calls no model, at the act and at a host's start, with a model that
 // fails every call: its host is given a script with no turn. It records no
 // proposal, curation or consolidation, keeps the original's working memory
-// whole, archives the session naming the restore, and, the fork being 's, puts
-// the folder back and waits with its outcome recorded.
+// whole, archives the session naming the restore, puts the folder back and
+// completes with its fork.
 #[tokio::test]
 async fn an_undo_calls_no_model_and_learns_nothing() {
     let lab = Lab::new();
@@ -165,12 +140,11 @@ async fn an_undo_calls_no_model_and_learns_nothing() {
         .unwrap();
     assert!(!lab.workspace().join("made.txt").exists(), "put back");
     assert!(
-        matches!(made.end, RestoreEnd::Waiting { .. }),
-        "the fork is the ninth unit's: {:?}",
+        matches!(made.end, RestoreEnd::Completed { .. }),
+        "{:?}",
         made.end
     );
-    assert_eq!(made.status, RestoreJournalStatus::Open);
-    assert_eq!(made.folder_outcome, Some(FolderOutcome::Written));
+    assert_eq!(made.status, RestoreJournalStatus::Completed);
     let after = lab.all_events();
     for event in &after[before..] {
         let kind = event.event_type.as_str();
@@ -189,10 +163,28 @@ async fn an_undo_calls_no_model_and_learns_nothing() {
     assert_eq!(archived.restore_id, Some(made.restore_id));
     assert_eq!(lab.record(session_id).status, SessionStatus::Archived);
     assert_eq!(notes(), noted, "the original's working memory is whole");
-    // A host's start over it, its model failing too, calls none either.
+    // A host's start settling another undo a killed act left open, its
+    // model failing too, calls none either.
+    let RestoreEnd::Completed { continued_in: fork } = made.end else {
+        unreachable!()
+    };
+    let more = lab.host(&[create("again.txt", "again\n"), text("again")]);
+    within(more.prompt(fork, "make it again", Cancellation::new()))
+        .await
+        .unwrap();
+    let plan = more
+        .plan_restore(record.principal_id, fork, &undo(turns(&lab, fork)[0]))
+        .unwrap();
+    let left_open = open_journal_by_hand(&lab, &more, fork, &plan);
+    drop(more);
     let before = lab.all_events().len();
     drop(host);
     let started = lab.start(&[]);
+    assert_eq!(
+        journal(&lab, left_open).status,
+        RestoreJournalStatus::Completed,
+        "settled at the start"
+    );
     for event in &lab.all_events()[before..] {
         assert!(
             !event
@@ -205,10 +197,12 @@ async fn an_undo_calls_no_model_and_learns_nothing() {
     drop(started);
 }
 
-// Once an undo completes, the consolidation the original owes reads only what
-// the undo kept. A proposal made in an undone turn is rejected by the host
-// naming the restore, before curation or consolidation runs, and one made in a
-// kept turn is consolidated; the work range ends at the undo's cut.
+// An undo still unsettled sets no bound and owes nothing, its archive committed
+// and its completion not; once a host's start completes it, through the act's
+// own completion, the consolidation the original owes reads only what the undo
+// kept. A proposal made in an undone turn is rejected by the host naming the
+// restore, before curation or consolidation runs, and one made in a kept turn
+// is consolidated; the work range ends at the undo's cut.
 #[tokio::test]
 async fn an_undone_turns_proposal_is_rejected_and_a_kept_ones_curated() {
     let lab = Lab::new();
@@ -232,8 +226,30 @@ async fn an_undone_turns_proposal_is_rejected_and_a_kept_ones_curated() {
             .unwrap();
     }
     let turns = turns(&lab, session_id);
-    let made = restore(&host, &lab, session_id, &undo(turns[1]))
-        .await
+    let by = lab.record(session_id).principal_id;
+    let plan = host.plan_restore(by, session_id, &undo(turns[1])).unwrap();
+    // A journal open and its archive committed, as a host killed after the
+    // archive leaves them.
+    let restore_id = open_journal_by_hand(&lab, &host, session_id, &plan);
+    lab.writer
+        .commit(
+            NewEvent::builder(
+                StreamRef::session(session_id),
+                lab.clock.now(),
+                DomainEvent::SessionArchived(oath_core::event::SessionArchived {
+                    session_id,
+                    archived_from: SessionStatus::Active,
+                    archived_by: by,
+                    restore_id: Some(restore_id),
+                }),
+            )
+            .session(session_id)
+            .build(),
+            vec![StateMutation::ArchiveSession {
+                session_id,
+                archived_from: SessionStatus::Active,
+            }],
+        )
         .unwrap();
     // An undo still unsettled sets no bound, and owes nothing yet.
     let owing = || memory_repo::archived_owing_consolidation(&lab.db.reader().unwrap()).unwrap();
@@ -245,7 +261,13 @@ async fn an_undone_turns_proposal_is_rejected_and_a_kept_ones_curated() {
         memory_repo::undo_bound(&lab.db.reader().unwrap(), session_id).unwrap(),
         None
     );
-    complete_by_hand(&lab, made.restore_id, session_id);
+    drop(host);
+    let host = lab.start(&[]);
+    assert_eq!(
+        journal(&lab, restore_id).status,
+        RestoreJournalStatus::Completed,
+        "completed with its fork"
+    );
     assert!(
         owing().contains(&session_id),
         "a completed undo's original owes it"
@@ -253,7 +275,7 @@ async fn an_undone_turns_proposal_is_rejected_and_a_kept_ones_curated() {
     let (cut, restore) = memory_repo::undo_bound(&lab.db.reader().unwrap(), session_id)
         .unwrap()
         .expect("the bound is the undo's cut");
-    assert_eq!(restore, made.restore_id);
+    assert_eq!(restore, restore_id);
     let (_, last) = memory_repo::work_range(&lab.db.reader().unwrap(), session_id)
         .unwrap()
         .unwrap();
@@ -282,7 +304,7 @@ async fn an_undone_turns_proposal_is_rejected_and_a_kept_ones_curated() {
         memory_repo::curations(&lab.db.reader().unwrap(), of("the undone turn's fact").id)
             .unwrap()
             .iter()
-            .any(|curation| curation.reason.contains(&made.restore_id.to_string()));
+            .any(|curation| curation.reason.contains(&restore_id.to_string()));
     assert!(rejected, "the rejection names the restore");
 }
 
@@ -330,8 +352,7 @@ async fn a_restore_is_refused_while_its_folder_is_busy() {
     let why = refusal(within(host.restore(by, session_id, &ask, &plan.digest)).await);
     assert!(why.contains("is running in the folder"), "{why}");
     assert_eq!(lab.all_events().len(), before, "nothing recorded");
-    // Its turn ends; the restore is made and waits for its fork, and a
-    // second restore of the folder is refused while it is unsettled.
+    // Its turn ends; the restore is made and completes.
     lab.writer
         .commit(
             NewEvent::builder(
@@ -349,17 +370,18 @@ async fn a_restore_is_refused_while_its_folder_is_busy() {
     let made = within(host.restore(by, session_id, &ask, &plan.digest))
         .await
         .unwrap();
-    assert_eq!(made.status, RestoreJournalStatus::Open);
-    // Its own restore of the folder, unsettled, refuses another.
+    assert_eq!(made.status, RestoreJournalStatus::Completed);
+    // The session archived, its restore is refused again, under the locks.
     let why = refusal(within(host.restore(by, session_id, &ask, &plan.digest)).await);
-    assert!(why.contains("is not settled"), "{why}");
-    // And an archived session's plan is refused, its restore with it.
+    assert!(why.contains("archived"), "{why}");
+    // And an archived session's plan is refused.
     let why = refusal(host.plan_restore(by, session_id, &ask));
     assert!(why.contains("archived"), "{why}");
 }
 
 // At most one restore of a folder is unsettled: another session's undo in the
-// same folder is refused while the first waits, naming it.
+// same folder is refused while the first's journal waits, as a host killed
+// after opening it leaves it, naming it.
 #[tokio::test]
 async fn a_second_restore_of_a_folder_is_refused_while_the_first_is_unsettled() {
     let lab = Lab::new();
@@ -380,20 +402,20 @@ async fn a_second_restore_of_a_folder_is_refused_while_the_first_is_unsettled() 
     let by = lab.record(second).principal_id;
     let ask = undo(turns(&lab, second)[0]);
     let plan = host.plan_restore(by, second, &ask).unwrap();
-    let made = restore(&host, &lab, first, &undo(turns(&lab, first)[0]))
-        .await
+    let first_plan = host
+        .plan_restore(by, first, &undo(turns(&lab, first)[0]))
         .unwrap();
-    assert_eq!(made.status, RestoreJournalStatus::Open);
+    let waits = open_journal_by_hand(&lab, &host, first, &first_plan);
     let why = refusal(within(host.restore(by, second, &ask, &plan.digest)).await);
     assert!(why.contains("is not settled"), "{why}");
-    assert!(why.contains(&made.restore_id.to_string()), "{why}");
+    assert!(why.contains(&waits.to_string()), "{why}");
 }
 
 // A restore is refused while a turn of the session waits, here on the person's
-// answer to a read; and a redo is not made by this build, its act being the
-// milestone's 's.
+// answer to a read, and so is a redo, recording nothing; and a redo of a
+// restore there is none of is refused.
 #[tokio::test]
-async fn a_restore_is_refused_while_its_sessions_turn_waits_and_a_redo_is_not_made() {
+async fn a_restore_is_refused_while_its_sessions_turn_waits_and_a_redo_of_nothing_too() {
     let lab = Lab::new();
     let host = lab.host(&[
         create("made.txt", "made\n"),
@@ -425,7 +447,10 @@ async fn a_restore_is_refused_while_its_sessions_turn_waits_and_a_redo_is_not_ma
         diff: false,
     };
     let why = refusal(within(host.restore(by, session_id, &redo, &plan.digest)).await);
-    assert!(why.contains("redo is not made"), "{why}");
+    assert!(why.contains("running or waiting"), "{why}");
+    assert_eq!(lab.all_events().len(), before, "nothing recorded");
+    let why = refusal(host.plan_restore(by, session_id, &redo));
+    assert!(why.contains("no restore"), "{why}");
 }
 
 // A folder changed since the plan restores nothing, archives nothing and
@@ -462,10 +487,17 @@ async fn an_open_journal_holds_its_folder() {
         )
         .await
         .unwrap();
-    let made = restore(&host, &lab, session_id, &undo(turns[1]))
-        .await
-        .unwrap();
-    assert_eq!(made.status, RestoreJournalStatus::Open);
+    // `OPEN`, its folder written and its completion waiting, as a fork that
+    // could not be made leaves it.
+    let by = lab.record(session_id).principal_id;
+    let plan = host.plan_restore(by, session_id, &undo(turns[1])).unwrap();
+    let waits = open_journal_by_hand(&lab, &host, session_id, &plan);
+    restore_repo::change_journal_alone(
+        &lab.writer,
+        waits,
+        &JournalChange::FolderOutcome(FolderOutcome::Written),
+    )
+    .unwrap();
     for session in [other, within_it] {
         let why = refusal(within(host.prompt(session, "go", Cancellation::new())).await);
         assert!(why.contains("awaits settling"), "{why}");
@@ -477,7 +509,7 @@ async fn an_open_journal_holds_its_folder() {
     assert!(
         restore_repo::change_journal_alone(
             &lab.writer,
-            made.restore_id,
+            waits,
             &JournalChange::RollingBack {
                 reason: "the test's".to_owned(),
             },
@@ -517,7 +549,7 @@ async fn an_open_journal_holds_its_folder() {
 
 /// A journal opened for `plan` as the act opens one at its step 3, and
 /// nothing more: what a host killed right after it leaves.
-fn open_journal_by_hand(
+pub(crate) fn open_journal_by_hand(
     lab: &Lab,
     host: &InProcessSessionRuntime,
     session_id: SessionId,
@@ -600,8 +632,8 @@ async fn a_restore_near_the_disk_floor_is_verified_from_a_look() {
         .await
         .unwrap();
     assert_eq!(
-        made.folder_outcome,
-        Some(FolderOutcome::Written),
+        made.status,
+        RestoreJournalStatus::Completed,
         "{:?}",
         made.end
     );
@@ -774,7 +806,12 @@ async fn a_protected_path_is_never_restored_under_another_sessions_writable_proc
     let made = within(host.restore(by, session_id, &ask, &plan.digest))
         .await
         .unwrap();
-    assert!(made.folder_outcome.is_some(), "{:?}", made.end);
+    assert_eq!(
+        made.status,
+        RestoreJournalStatus::Completed,
+        "{:?}",
+        made.end
+    );
     assert!(
         lab.workspace().join(".vscode/settings.json").exists(),
         "not written"
@@ -843,10 +880,11 @@ async fn a_journal_whose_folder_is_gone_is_left_and_the_host_starts() {
 }
 
 // A host's start settles the folder half of a restore a dead host left open
-// with nothing written, archiving the session in its `finish`, and `oath
-// doctor` names a restore that waits with how many of its paths stand written.
+// with nothing written, then, in its `finish`, archives the session alone and
+// completes the restore with its fork, the conversation continuing there;
+// nothing is left for `oath doctor`.
 #[tokio::test]
-async fn a_start_settles_a_restore_left_open_and_doctor_names_one_that_waits() {
+async fn a_start_settles_a_restore_left_open_and_completes_it_with_its_fork() {
     let lab = Lab::new();
     let (host, session_id, turns) = two_turns(&lab).await;
     let by = lab.record(session_id).principal_id;
@@ -856,12 +894,11 @@ async fn a_start_settles_a_restore_left_open_and_doctor_names_one_that_waits() {
     let host = lab.start(&[]);
     let settled = self::journal(&lab, journal);
     assert_eq!(settled.folder_outcome, Some(FolderOutcome::Written));
-    assert_eq!(
-        settled.status,
-        RestoreJournalStatus::Open,
-        "waits for its fork"
-    );
+    assert_eq!(settled.status, RestoreJournalStatus::Completed);
     assert_eq!(lab.record(session_id).status, SessionStatus::Archived);
+    let fork = lab.record(settled.fork_session_id.unwrap());
+    assert_eq!(fork.status, SessionStatus::Active);
+    assert_eq!(fork.parent_session_id, Some(session_id));
     assert_eq!(
         std::fs::read_to_string(lab.workspace().join("notes.md")).unwrap(),
         "the person's notes\n"
@@ -876,19 +913,22 @@ async fn a_start_settles_a_restore_left_open_and_doctor_names_one_that_waits() {
     .unwrap();
     let found = findings.into_vec();
     assert!(
-        found.iter().any(
-            |finding| finding.kind == oath_store::doctor::FindingKind::RestoreOpen
-                && finding.detail.contains("1 of its 1 paths stand written")
-        ),
+        !found
+            .iter()
+            .any(|finding| finding.kind == oath_store::doctor::FindingKind::RestoreOpen),
         "{found:?}"
     );
     drop(host);
 }
 
-/// A redo of `undo`'s restore, its journal opened by hand as the ninth
-/// unit's act will open one: the original's, bringing it back, naming the
-/// undo it reverses and no fork of its own.
-fn a_redo_by_hand(lab: &Lab, host: &InProcessSessionRuntime, undo: &RestoreJournal) -> RestoreId {
+/// A redo of `undo`'s restore, its journal opened by hand as the act opens
+/// one and nothing more: the original's, bringing it back, naming the undo
+/// it reverses and no fork of its own.
+pub(crate) fn a_redo_by_hand(
+    lab: &Lab,
+    host: &InProcessSessionRuntime,
+    undo: &RestoreJournal,
+) -> RestoreId {
     use oath_store::artifact::PutRequest;
     let id: RestoreId = lab.writer.ids().next();
     // Its plan, the undo's turned to put the undo's own span back.
@@ -948,26 +988,19 @@ fn a_redo_by_hand(lab: &Lab, host: &InProcessSessionRuntime, undo: &RestoreJourn
     id
 }
 
-/// An undo of `session_id`'s latest turn, made, then completed by hand with
-/// its fork standing in as `fork`, a session of its own, as the ninth unit
-/// will complete one.
-async fn an_undo_completed_by_hand(
+/// An undo of `turn`, made and completed, with the fork the conversation
+/// continues in.
+async fn an_undo_completed(
     lab: &Lab,
     host: &InProcessSessionRuntime,
     session_id: SessionId,
     turn: TurnId,
-    fork: SessionId,
-) -> RestoreJournal {
+) -> (RestoreJournal, SessionId) {
     let made = restore(host, lab, session_id, &undo(turn)).await.unwrap();
-    rusqlite::Connection::open(lab.db.path())
-        .unwrap()
-        .execute(
-            "UPDATE restore_journals SET fork_session_id = ?2 WHERE id = ?1",
-            rusqlite::params![made.restore_id.to_string(), fork.to_string()],
-        )
-        .unwrap();
-    complete_by_hand(lab, made.restore_id, session_id);
-    journal(lab, made.restore_id)
+    let RestoreEnd::Completed { continued_in } = made.end else {
+        panic!("{:?}", made.end)
+    };
+    (journal(lab, made.restore_id), continued_in)
 }
 
 // "Which fork": a redo's end (`an_open_restore_and_a_redone_fork_owe_no_consolidation`'s redone half), in a host's `finish` once its folder
@@ -981,8 +1014,7 @@ async fn a_redos_end_brings_the_original_back_and_its_rollback_the_fork() {
     for (written, by_the_redo) in [(true, true), (false, true), (false, false)] {
         let lab = Lab::new();
         let (host, session_id, turns) = two_turns(&lab).await;
-        let fork = host.create_session("the fork").await.unwrap();
-        let undone = an_undo_completed_by_hand(&lab, &host, session_id, turns[1], fork).await;
+        let (undone, fork) = an_undo_completed(&lab, &host, session_id, turns[1]).await;
         assert_eq!(lab.record(session_id).status, SessionStatus::Archived);
         let redo = a_redo_by_hand(&lab, &host, &undone);
         if written {
@@ -1149,5 +1181,5 @@ async fn no_prompt_starts_while_its_sessions_restore_writes() {
         restoring.join().unwrap()
     })
     .unwrap();
-    assert_eq!(made.folder_outcome, Some(FolderOutcome::Written));
+    assert_eq!(made.status, RestoreJournalStatus::Completed);
 }

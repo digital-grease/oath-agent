@@ -30,6 +30,7 @@ mod parity;
 mod private_data_taint;
 mod project_instructions;
 mod remote_agents;
+mod restore_snapshot;
 mod route_pins;
 mod sdk_acceptance;
 mod session_delete;

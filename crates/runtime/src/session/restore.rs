@@ -29,9 +29,12 @@
 //!    completion; or, on any stop, `ROLLING_BACK` first, the rollback, and
 //!    `workspace.restore.rolled_back` with the session unarchived.
 //!
-//! An undo's completion commits its fork, the milestone's 's; the seam is
-//! fail-closed (`crate::restores`), so until then an undo's folder is put back,
-//! its outcome recorded, and its journal waits unsettled.
+//! An undo's completion commits its fork, from the checkpoint the journal
+//! names and under the identity it chose (`crate::restores`). A redo is the
+//! same act on a restore's own span, asked of the session the undo
+//! continued in: its journal is the original's, the session whose line holds
+//! the span and which its completion brings back, and the session it
+//! archives at step 6 is the fork that undo made ("Which fork").
 //!
 //! The act runs its folder's work on the calling thread: a client that
 //! must not block calls it on a blocking thread, as a plan's walk is.
@@ -59,7 +62,7 @@ use oath_store::repository::{
 
 use super::{InProcessSessionRuntime, RestoreAsk};
 use crate::error::{RuntimeError, RuntimeResult};
-use crate::restores::{Ends, JournalSpans, RestoreEnd, stored_plan};
+use crate::restores::{Ends, JournalSpans, RestoreEnd, archived_session, stored_plan};
 use crate::turn::Cancellation;
 
 /// What a person's restore came.
@@ -206,11 +209,11 @@ impl InProcessSessionRuntime {
     /// # Errors
     ///
     /// Returns [`RuntimeError::SessionNotFound`] for an unknown session or
-    /// one that is not `by`'s; [`RuntimeError::Refused`] for each refusal, a
-    /// redo (the milestone's 's), and a folder that changed since the plan,
-    /// nothing recorded or archived; and the store's or the folder's error
-    /// before the journal is opened. Once it is, a failure rolls the restore
-    /// back, and the answer says so.
+    /// one that is not `by`'s; [`RuntimeError::Refused`] for each refusal and
+    /// of its plan (a redo once its fork has started a turn among them), and a
+    /// folder that changed since the plan, nothing recorded or archived; and
+    /// the store's or the folder's error before the journal is opened. Once it
+    /// is, a failure rolls the restore back, and the answer says so.
     #[allow(clippy::too_many_lines)]
     pub async fn restore(
         &self,
@@ -224,14 +227,7 @@ impl InProcessSessionRuntime {
                 "this host keeps no restore points, so nothing can be undone".to_owned(),
             )
         })?);
-        if matches!(ask.target, RestoreTarget::Restore { .. }) {
-            return Err(RuntimeError::Refused(
-                "a redo is not made by this build: it brings back the original only once the \
-                 conversation's fork is built"
-                    .to_owned(),
-            ));
-        }
-        let session = session_repo::get(&self.db.reader()?, session_id)?
+        session_repo::get(&self.db.reader()?, session_id)?
             .filter(|session| session.principal_id == by)
             .ok_or(RuntimeError::SessionNotFound(session_id))?;
         // An archived session is refused by its plan, under the locks.
@@ -270,7 +266,22 @@ impl InProcessSessionRuntime {
         // Step 3: the journal, the plan stored whole and the paths it may
         // write, with `workspace.restore.started`.
         let restore_id: RestoreId = self.writer.ids().next();
-        let fork_session_id: SessionId = self.writer.ids().next();
+        // An undo's journal is the session's, its fork's identity chosen now;
+        // a redo's is the original's, the session whose line holds the span
+        // it reverses and which it brings back, naming no fork of its own.
+        let (of_session, fork_session_id, unarchive_session_id) = match plan.target {
+            RestoreTarget::Restore { restore_id: undone } => {
+                let original = restore_rows::journal(&self.db.reader()?, undone)?
+                    .ok_or_else(|| {
+                        RuntimeError::Refused(format!("there is no restore {undone} to redo"))
+                    })?
+                    .session_id;
+                (original, None, Some(original))
+            }
+            RestoreTarget::Turn { .. } | RestoreTarget::Before { .. } => {
+                (session_id, Some(self.writer.ids().next()), None)
+            }
+        };
         let plan_artifact_id = self
             .artifacts
             .put(
@@ -283,7 +294,7 @@ impl InProcessSessionRuntime {
         let paths = restore_paths(&plan);
         let journal = RestoreJournal {
             id: restore_id,
-            session_id,
+            session_id: of_session,
             workspace_id: folder.id,
             requested_by: by,
             target: plan.target,
@@ -296,17 +307,32 @@ impl InProcessSessionRuntime {
             rollback_reason: None,
             rollback_point_id: None,
             checkpoint_id: plan.checkpoint_id,
-            fork_session_id: Some(fork_session_id),
-            unarchive_session_id: None,
+            fork_session_id,
+            unarchive_session_id,
             status: RestoreJournalStatus::Open,
             started_at: self.clock.now(),
             ended_at: None,
         };
+        // The session the restore archives: the session undone, or for a
+        // redo the fork its target made, never the original ("the session a
+        // journal archives"), which the plan holds to be the session asked of,
+        // refusing a redo asked of any other.
+        let archives = match archived_session(&self.db, &journal)? {
+            Some(archived) => session_repo::get(&self.db.reader()?, archived)?,
+            None => None,
+        }
+        .ok_or_else(|| {
+            RuntimeError::Refused(
+                "the session this restore would archive is gone: redo from the session the \
+                 undo continued in"
+                    .to_owned(),
+            )
+        })?;
         let restores = paths.len() as u64;
         let leaves = plan.entries.len() as u64 - restores;
         let started = self.writer.commit(
             NewEvent::builder(
-                StreamRef::session(session_id),
+                StreamRef::session(of_session),
                 self.clock.now(),
                 DomainEvent::RestoreStarted(RestoreStarted::new(
                     restore_id,
@@ -315,13 +341,13 @@ impl InProcessSessionRuntime {
                     plan_artifact_id,
                     &plan.point_ids,
                     plan.checkpoint_id,
-                    Some(fork_session_id),
+                    fork_session_id,
                     (restores, leaves),
                     by,
                 )),
             )
             .principal(by)
-            .session(session_id)
+            .session(of_session)
             .workspace(folder.id)
             .build(),
             vec![StateMutation::InsertRestoreJournal {
@@ -337,7 +363,7 @@ impl InProcessSessionRuntime {
             locks: &locks,
             started: started.id,
         };
-        let end = match self.act(&act, &session, &points).await {
+        let end = match self.act(&act, &archives, &points).await {
             Ok(end) => end,
             // A failure once the journal is open rolls the restore back,
             // where it can; one it cannot is left to a host's start.
@@ -397,11 +423,12 @@ impl InProcessSessionRuntime {
         Ok(())
     }
 
-    /// Steps 4 to 12, the journal open (module documentation).
+    /// Steps 4 to 12, the journal open (module documentation), `archives`
+    /// the session the restore archives.
     async fn act(
         &self,
         act: &Act<'_>,
-        session: &oath_core::session::Session,
+        archives: &oath_core::session::Session,
         points: &crate::restore_points::RestorePoints,
     ) -> RuntimeResult<RestoreEnd> {
         let workspaces = points.workspaces();
@@ -426,11 +453,12 @@ impl InProcessSessionRuntime {
             return self.act_rolls_back(act, points, &mut spans, None, &reason, None);
         }
         // Step 5: the archive, learning nothing, so the session's processes
-        // end before the folder is read for the restore.
+        // end before the folder is read for the restore: for a redo, the
+        // fork's.
         if let Err(error) = self
             .archive_for_restore(
                 act.by,
-                session,
+                archives,
                 act.journal.id,
                 act.started,
                 &Cancellation::new(),
@@ -495,6 +523,10 @@ impl InProcessSessionRuntime {
                 act.locks,
             )?;
         }
+        // Every path written and its own point closed, the completion and
+        // the fork not committed: a host killed here leaves the journal open
+        // with no outcome, which the next start's folder half judges again.
+        oath_core::failpoint!("restore.forking");
         self.ends().written(&stored, &act.plan, Some(act.started))
     }
 
@@ -553,6 +585,7 @@ impl InProcessSessionRuntime {
     /// The commits that end a restore, over this host's store.
     fn ends(&self) -> Ends<'_> {
         Ends {
+            runtime: self,
             db: &self.db,
             writer: &self.writer,
             artifacts: self.artifacts.as_ref(),

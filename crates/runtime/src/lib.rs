@@ -328,9 +328,17 @@
 //! and the host starts. While a restore is unsettled its folder, and every recorded folder overlapping it, refuses
 //! every turn and prompt. The consolidation an undo's original owes reads only what the undo kept, its proposals from
 //! undone turns rejected naming the restore ([`memory`]), and an instruction file whose content is the one last
-//! accepted is followed whatever wrote it since ([`instructions`]). **The fork is 's**: until it is built, an undo's
-//! completion waits, fail-closed, its folder put back and its outcome recorded, its journal unsettled and its session
-//! archived; a rollback and a redo's end are whole.
+//! accepted is followed whatever wrote it since ([`instructions`]).
+//!
+//! The conversation goes back with the folder: an undo's completion commits, in one commit, the fork the conversation
+//! continues in, from the checkpoint before the earliest undone turn and under the identity its journal chose, at the
+//! act and in a host's `finish` alike, refused unless the undo puts back every span of the line after that checkpoint
+//! ([`restores`]). A redo, asked of the fork while it has started no turn, is the same act on an undo's own span: its
+//! journal the original's, the fork archived learning nothing, the original brought back with its completion. A
+//! restore's completion ends every grant still serving the session it archived. Where an archived session's
+//! conversation continues is read through the line's journals ([`restores::continues_in`]), and a prompt to it is
+//! refused naming that session; the fork's first root turn begins with a restore notice beside the fork notice
+//! ([`restores::fork_notice_text`]).
 //!
 //! # What is deliberately absent
 //!

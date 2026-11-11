@@ -1701,6 +1701,95 @@ pub fn archived_by(
         .transpose()
 }
 
+/// The undo whose fork `session_id` is, if it is one: the restore a fork's
+/// first turn is told. A fork is made only by its undo's completion, so the
+/// journal is `COMPLETED` wherever the session exists.
+///
+/// # Errors
+///
+/// As [`blob`].
+pub fn forked_by(
+    connection: &Connection,
+    session_id: SessionId,
+) -> StoreResult<Option<RestoreJournal>> {
+    let id: Option<String> = connection
+        .query_row(
+            "SELECT id FROM restore_journals WHERE fork_session_id = ?1
+             ORDER BY started_at, id LIMIT 1",
+            [session_id.to_string()],
+            |row| row.get(0),
+        )
+        .optional()?;
+    match id {
+        Some(id) => journal(connection, id_from_sql(JOURNALS, "id", &id)?),
+        None => Ok(None),
+    }
+}
+
+/// Where a session's conversation continues, once a restore archived it
+/// (`continued_in?`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Continuation {
+    /// The session that continues it.
+    In(SessionId),
+    /// A session reached on the way was deleted, so where it continues is
+    /// not known: the listing says which.
+    Deleted(SessionId),
+}
+
+/// Where `session_id`'s conversation continues, defined exactly: start at the
+/// session; while it is archived and its latest `session.archived` names a
+/// `COMPLETED` restore, step to the session that restore continued in (an
+/// undo's fork, or the original a redo brought back); stop at the first session
+/// no completed restore archived, which is the answer. `None` for a session no
+/// completed restore archived, and for one that is not there;
+/// [`Continuation::Deleted`] when a session reached on the way was deleted. A
+/// line that comes back to a session it passed, which no host's restores make,
+/// is `None`, failing closed rather than naming a session that does not
+/// continue it.
+///
+/// # Errors
+///
+/// As [`blob`].
+pub fn continued_in(
+    connection: &Connection,
+    session_id: SessionId,
+) -> StoreResult<Option<Continuation>> {
+    let mut seen = vec![session_id];
+    let mut at = session_id;
+    loop {
+        let Some(session) = super::session::get(connection, at)? else {
+            return Ok((at != session_id).then_some(Continuation::Deleted(at)));
+        };
+        if session.status != oath_core::session::SessionStatus::Archived {
+            break;
+        }
+        let Some(restore_id) = archived_by(connection, at)? else {
+            break;
+        };
+        let Some(restore) = journal(connection, restore_id)? else {
+            break;
+        };
+        if restore.status != RestoreJournalStatus::Completed {
+            break;
+        }
+        let next = if restore.is_redo() {
+            restore.unarchive_session_id
+        } else {
+            restore.fork_session_id
+        };
+        let Some(next) = next else {
+            break;
+        };
+        if seen.contains(&next) {
+            return Ok(None);
+        }
+        seen.push(next);
+        at = next;
+    }
+    Ok((at != session_id).then_some(Continuation::In(at)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

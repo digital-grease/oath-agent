@@ -6201,6 +6201,7 @@ impl TurnRunner<'_> {
             .interruption_notice(task)?
             .into_iter()
             .chain(self.fork_notice(handle, turn_id)?)
+            .chain(self.restore_notice(handle, turn_id)?)
             .chain(self.protected_notice(handle, turn_id)?)
             .collect())
     }
@@ -6323,6 +6324,36 @@ impl TurnRunner<'_> {
             parent,
             cut,
         )))
+    }
+
+    /// The notice an undo's fork's first root turn begins with, beside the
+    /// fork notice: read from the ledger and the restore's stored plan, so it
+    /// is the same in every compilation of the turn. `None` for a session no
+    /// undo forked, a child's turn, and every turn of the fork after its first.
+    fn restore_notice(
+        &self,
+        handle: &SessionHandle,
+        turn_id: TurnId,
+    ) -> RuntimeResult<Option<FragmentSource>> {
+        // A child's turn is never the session's first: its parent's root
+        // turn runs before it.
+        if oath_store::repository::session::list_turns(
+            &self.writer.database().reader()?,
+            handle.session_id,
+        )?
+        .iter()
+        .any(|turn| turn.id != turn_id)
+        {
+            return Ok(None);
+        }
+        Ok(crate::restores::fork_notice_text(
+            self.writer.database(),
+            self.artifacts.as_ref(),
+            handle.session_id,
+        )?
+        .map(|(restore_id, text)| {
+            crate::restores::restore_notice(handle.session_id, restore_id, text)
+        }))
     }
 
     fn build_situation<'s>(

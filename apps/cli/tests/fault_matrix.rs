@@ -2616,28 +2616,37 @@ fn status(lab: &Lab, session: SessionId) -> oath_core::session::SessionStatus {
 /// The lab's source as it was before the turn.
 const BEFORE: &str = "pub fn add(a: i32, b: i32) -> i32 {\n    a - b\n}\n";
 
-// An undo with no failpoint puts the folder back and, its fork being 's, waits
-// with its folder's outcome recorded; the session archived, learning nothing.
+// An undo with no failpoint puts the folder back and completes, the
+// conversation continuing in its fork, made under the identity its journal
+// chose and committed with the completion; the session archived, learning
+// nothing, and nothing left for doctor.
 #[test]
-fn an_undo_puts_the_folder_back_and_waits_for_its_fork() {
+fn an_undo_puts_the_folder_back_and_continues_in_its_fork() {
     let lab = Lab::new();
     let (session, turn) = a_fixed_turn(&lab);
     let output = undo(&lab, session, turn, &[], None);
     assert!(output.status.success(), "{output:?}");
     assert_eq!(source(&lab), BEFORE);
     assert!(staging(&lab).is_empty(), "its staging removed");
-    let journal = the_journal(&lab);
+    let fork = written_and_forked(&lab, session);
     assert_eq!(
-        journal.status,
-        oath_core::restore::RestoreJournalStatus::Open
+        the_journal(&lab).folder_outcome,
+        None,
+        "completed at the act, whose folder no start judged"
     );
-    assert_eq!(
-        journal.folder_outcome,
-        Some(oath_core::restore::FolderOutcome::Written)
-    );
-    assert_eq!(
-        status(&lab, session),
-        oath_core::session::SessionStatus::Archived
+    let restored = lab
+        .events()
+        .into_iter()
+        .find_map(|event| match event.payload {
+            DomainEvent::WorkspaceRestored(restored) => Some(restored),
+            _ => None,
+        })
+        .expect("its completion is recorded");
+    assert_eq!(restored.continued_in, fork);
+    lab.start_a_host();
+    assert!(
+        findings(&lab.doctor(), "restore_open").is_empty(),
+        "nothing waits"
     );
 }
 
@@ -2664,17 +2673,6 @@ fn a_turn_of_two_changes(lab: &Lab) -> (SessionId, TurnId) {
     assert!(source(lab).contains("a + b"), "the patch ran");
     assert!(lab.repo().join("made.txt").exists(), "the command ran");
     (session, first_turn(lab, session).id)
-}
-
-/// A host's start over the data directory, which recovers, whose doctor
-/// may find the restore that waits for its fork, the ninth unit's, a
-/// defect: `oath doctor --repair` exits 0 or 1, never 2.
-fn start_a_host_past_a_waiting_restore(lab: &Lab) {
-    let output = lab.oath(&["doctor", "--repair"], None);
-    assert!(
-        matches!(output.status.code(), Some(0 | 1)),
-        "the host started: {output:?}"
-    );
 }
 
 /// A session whose one turn wrote `notes.txt`, which stood before it, by a
@@ -2715,9 +2713,11 @@ fn staging(lab: &Lab) -> Vec<String> {
 }
 
 /// The undo's folder written whole, its staging directories gone, its
-/// outcome recorded and its journal waiting for its fork, the ninth
-/// unit's; the session archived.
-fn written_and_waiting(lab: &Lab, session: SessionId) {
+/// journal `COMPLETED` and the conversation continuing in its fork: a new
+/// `ACTIVE` session under the identity the journal chose, forked from the
+/// session at the checkpoint the journal names; the session archived.
+/// Returns the fork.
+fn written_and_forked(lab: &Lab, session: SessionId) -> SessionId {
     assert_eq!(source(lab), BEFORE, "the source is put back");
     assert!(
         !lab.repo().join("made.txt").exists(),
@@ -2727,17 +2727,38 @@ fn written_and_waiting(lab: &Lab, session: SessionId) {
     let journal = the_journal(lab);
     assert_eq!(
         journal.status,
-        oath_core::restore::RestoreJournalStatus::Open
-    );
-    assert_eq!(
-        journal.folder_outcome,
-        Some(oath_core::restore::FolderOutcome::Written)
+        oath_core::restore::RestoreJournalStatus::Completed,
+        "{journal:?}"
     );
     assert!(journal.own_point_id.is_some(), "{journal:?}");
     assert_eq!(
         status(lab, session),
         oath_core::session::SessionStatus::Archived
     );
+    a_fork_of(lab, &journal, session)
+}
+
+/// The fork `journal`'s completion made, checked: `ACTIVE`, of `parent`,
+/// cut at the checkpoint the journal names.
+fn a_fork_of(
+    lab: &Lab,
+    journal: &oath_core::restore::RestoreJournal,
+    parent: SessionId,
+) -> SessionId {
+    let fork = journal.fork_session_id.expect("an undo names its fork");
+    let record = session_repo::get(&lab.db().reader().unwrap(), fork)
+        .unwrap()
+        .expect("the fork is made");
+    assert_eq!(record.status, oath_core::session::SessionStatus::Active);
+    assert_eq!(record.parent_session_id, Some(parent));
+    let checkpoint = oath_store::repository::runtime_checkpoint::get(
+        &lab.db().reader().unwrap(),
+        journal.checkpoint_id.unwrap(),
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(record.fork_cursor, Some(checkpoint.at_cursor));
+    fork
 }
 
 /// The undo rolled back whole: the turn's changes as it left them, the
@@ -2781,8 +2802,8 @@ fn a_restore_killed_once_its_journal_opened_is_completed_at_the_next_start() {
         oath_core::session::SessionStatus::Active
     );
     assert_eq!(the_journal(&lab).own_point_id, None);
-    start_a_host_past_a_waiting_restore(&lab);
-    written_and_waiting(&lab, session);
+    lab.start_a_host();
+    written_and_forked(&lab, session);
     // Its archive, committed at the start, names the restore and is caused
     // by the start's recovery.
     let events = lab.events();
@@ -2859,8 +2880,8 @@ fn a_restore_killed_after_its_archive_is_completed_calling_no_model() {
         oath_core::session::SessionStatus::Archived
     );
     assert!(source(&lab).contains("a + b"), "nothing was written");
-    start_a_host_past_a_waiting_restore(&lab);
-    written_and_waiting(&lab, session);
+    lab.start_a_host();
+    written_and_forked(&lab, session);
     assert!(
         !lab.events().iter().any(|event| event.event_type.as_str()
             == "inference.invocation.started"
@@ -2881,8 +2902,8 @@ fn a_restore_killed_probing_its_staging_is_completed_at_the_next_start() {
     let stage = staging(&lab);
     assert_eq!(stage.len(), 1, "{stage:?}");
     assert!(lab.repo().join(&stage[0]).join("probe.a").exists());
-    start_a_host_past_a_waiting_restore(&lab);
-    written_and_waiting(&lab, session);
+    lab.start_a_host();
+    written_and_forked(&lab, session);
 }
 
 // `restore.exchange_probed` with `error`: a filesystem refusing
@@ -2930,8 +2951,8 @@ fn a_restore_killed_at_each_of_its_writes_is_completed_at_the_next_start() {
         let (session, turn) = a_turn_of_two_changes(&lab);
         undo(&lab, session, turn, &[], Some(point));
         assert_eq!(staging(&lab).len(), 1, "{point}: the staging stands");
-        start_a_host_past_a_waiting_restore(&lab);
-        written_and_waiting(&lab, session);
+        lab.start_a_host();
+        written_and_forked(&lab, session);
     }
 }
 
@@ -3059,6 +3080,304 @@ fn a_kill_between_recoverys_halves_keeps_its_outcome() {
         std::fs::read_to_string(lab.repo().join("notes.txt")).unwrap(),
         "changed again\n"
     );
+}
+
+// `restore.forking`: a host killed once every path is written and the restore's
+// own point closed, before the completion and the fork commit, leaves the
+// journal open with no outcome and no fork; the next start judges the folder
+// written, records it, and its `finish` commits the completion with the fork
+// under the identity the journal chose, calling no model.
+#[test]
+fn a_restore_killed_before_its_fork_is_completed_with_it_at_the_next_start() {
+    let lab = Lab::new();
+    let (session, turn) = a_turn_of_two_changes(&lab);
+    undo(&lab, session, turn, &[], Some("restore.forking"));
+    let journal = the_journal(&lab);
+    assert_eq!(
+        journal.status,
+        oath_core::restore::RestoreJournalStatus::Open
+    );
+    assert_eq!(journal.folder_outcome, None, "no outcome at the act");
+    let own = oath_store::repository::restore::point(
+        &lab.db().reader().unwrap(),
+        journal.own_point_id.unwrap(),
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(own.status, oath_core::restore::RestorePointStatus::Closed);
+    assert!(
+        session_repo::get(
+            &lab.db().reader().unwrap(),
+            journal.fork_session_id.unwrap()
+        )
+        .unwrap()
+        .is_none(),
+        "no fork without its completion"
+    );
+    lab.start_a_host();
+    let fork = written_and_forked(&lab, session);
+    assert_eq!(
+        Some(fork),
+        journal.fork_session_id,
+        "the journal's identity"
+    );
+    assert_eq!(
+        the_journal(&lab).folder_outcome,
+        Some(oath_core::restore::FolderOutcome::Written)
+    );
+    assert!(
+        !lab.events().iter().any(|event| event
+            .event_type
+            .as_str()
+            .starts_with("inference.invocation.")
+            && event.turn_id.is_none()),
+        "no model was called outside a turn"
+    );
+}
+
+// Rolled back: a host killed at `restore.forking`, then the person editing a
+// path the restore wrote; the next start finds it foreign and rolls back,
+// `ROLLING_BACK` first, around a second restore point of the restore that the
+// journal names, the person's edit left and the rest put back, the session
+// unarchived and no fork made. A later undo of the original reads that point in
+// its line: the path the rollback put back is undone again, and the person's
+// edit is left, changed since.
+#[test]
+fn a_rollback_after_the_own_points_close_is_recorded_in_the_line() {
+    let lab = Lab::new();
+    let (session, turn) = a_turn_of_two_edits(&lab);
+    undo(&lab, session, turn, &[], Some("restore.forking"));
+    assert_eq!(source(&lab), BEFORE, "every path written");
+    std::fs::write(lab.repo().join("src/lib.rs"), "the person's own\n").unwrap();
+    lab.start_a_host();
+    let first = the_journal(&lab);
+    assert_eq!(
+        first.status,
+        oath_core::restore::RestoreJournalStatus::RolledBack
+    );
+    let around = first
+        .rollback_point_id
+        .expect("a second restore point around the rollback");
+    let point = oath_store::repository::restore::point(&lab.db().reader().unwrap(), around)
+        .unwrap()
+        .unwrap();
+    assert_eq!(point.restore_id, Some(first.id));
+    assert_eq!(point.session_id, session, "in the original's line");
+    assert_eq!(point.status, oath_core::restore::RestorePointStatus::Closed);
+    assert_eq!(
+        std::fs::read_to_string(lab.repo().join("notes.txt")).unwrap(),
+        "second\n",
+        "put back"
+    );
+    assert_eq!(source(&lab), "the person's own\n", "the person's edit left");
+    assert_eq!(
+        status(&lab, session),
+        oath_core::session::SessionStatus::Active
+    );
+    assert!(
+        session_repo::get(&lab.db().reader().unwrap(), first.fork_session_id.unwrap())
+            .unwrap()
+            .is_none(),
+        "no fork"
+    );
+    // A later undo of the same turn reads the rollback's span.
+    let output = undo(&lab, session, turn, &[], None);
+    assert!(output.status.success(), "{output:?}");
+    let all = journals(&lab);
+    assert_eq!(all.len(), 2, "{all:?}");
+    let second = &all[1];
+    assert_eq!(
+        second.status,
+        oath_core::restore::RestoreJournalStatus::Completed
+    );
+    for point in [first.own_point_id.unwrap(), around] {
+        assert!(
+            second.point_ids.contains(&point),
+            "the line holds {point}: {second:?}"
+        );
+    }
+    assert_eq!(
+        std::fs::read_to_string(lab.repo().join("notes.txt")).unwrap(),
+        "first\n",
+        "undone again through the rollback's span"
+    );
+    assert_eq!(
+        source(&lab),
+        "the person's own\n",
+        "the person's edit, changed since, left"
+    );
+    a_fork_of(&lab, second, session);
+}
+
+/// The redo of `restore`, asked of `fork`, the session the undo continued
+/// in, planned and made at once at its plan's digest through the matrix's
+/// hidden command, with `failpoint` set.
+fn redo(
+    lab: &Lab,
+    fork: SessionId,
+    restore: oath_core::ids::RestoreId,
+    failpoint: Option<&str>,
+) -> Output {
+    let repo = lab.repo().display().to_string();
+    let (fork, restore) = (fork.to_string(), restore.to_string());
+    let arguments = [
+        "session",
+        "__undo",
+        fork.as_str(),
+        "--restore",
+        restore.as_str(),
+        "--workspace",
+        repo.as_str(),
+    ];
+    match failpoint {
+        Some(point) if !point.contains('=') => lab.crash(point, &arguments),
+        _ => lab.oath(&arguments, failpoint),
+    }
+}
+
+/// An undo of a turn of two edits, completed: the session, its undo's
+/// journal and the fork the conversation continues in.
+fn an_undone_turn_of_two_edits(
+    lab: &Lab,
+) -> (SessionId, oath_core::restore::RestoreJournal, SessionId) {
+    let (session, turn) = a_turn_of_two_edits(lab);
+    let output = undo(lab, session, turn, &[], None);
+    assert!(output.status.success(), "{output:?}");
+    let undone = the_journal(lab);
+    let fork = a_fork_of(lab, &undone, session);
+    assert_eq!(
+        std::fs::read_to_string(lab.repo().join("notes.txt")).unwrap(),
+        "first\n"
+    );
+    (session, undone, fork)
+}
+
+/// The redo's journal, the newest of the lab's.
+fn the_redo(lab: &Lab) -> oath_core::restore::RestoreJournal {
+    let mut all = journals(lab);
+    assert_eq!(all.len(), 2, "{all:?}");
+    let redo = all.remove(1);
+    assert!(redo.is_redo(), "{redo:?}");
+    redo
+}
+
+/// A redo's end, "Which fork" gives it: completed, the original brought back,
+/// the fork archived naming the redo and no fork made; rolled back, the fork as
+/// it was before the redo and the original archived. Never two sessions of the
+/// line active on the folder.
+fn a_redo_ended(lab: &Lab, original: SessionId, fork: SessionId, completed: bool) {
+    let redo = the_redo(lab);
+    // A redo's journal is the original's, and names no fork of its own.
+    assert_eq!(redo.session_id, original);
+    assert_eq!(redo.unarchive_session_id, Some(original));
+    assert_eq!(redo.fork_session_id, None);
+    let statuses = (status(lab, original), status(lab, fork));
+    use oath_core::session::SessionStatus::{Active, Archived};
+    if completed {
+        assert_eq!(
+            redo.status,
+            oath_core::restore::RestoreJournalStatus::Completed
+        );
+        assert_eq!(statuses, (Active, Archived), "the original back");
+        assert_eq!(
+            oath_store::repository::restore::archived_by(&lab.db().reader().unwrap(), fork)
+                .unwrap(),
+            Some(redo.id),
+            "the fork's archive names the redo"
+        );
+        assert_eq!(
+            std::fs::read_to_string(lab.repo().join("notes.txt")).unwrap(),
+            "second\n",
+            "the turn's work back"
+        );
+        assert!(source(lab).contains("a + b"));
+    } else {
+        assert_eq!(
+            redo.status,
+            oath_core::restore::RestoreJournalStatus::RolledBack
+        );
+        assert_eq!(statuses, (Archived, Active), "the fork as it was");
+    }
+    let sessions: i64 = lab
+        .db()
+        .reader()
+        .unwrap()
+        .query_row("SELECT COUNT(*) FROM sessions", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(sessions, 2, "a redo makes no session");
+}
+
+// Redo, a for a redo: a redo killed once its first path is written
+// (`restore.file_written#1`) is settled as a redo, by the same two halves: with
+// nothing foreign, completed, the original unarchived and no fork made; with a
+// path the person changed since, rolled back, the fork unarchived where the
+// redo archived it and the original still archived.
+#[test]
+fn a_redo_killed_mid_write_is_settled_as_a_redo() {
+    for completed in [true, false] {
+        let lab = Lab::new();
+        let (session, undone, fork) = an_undone_turn_of_two_edits(&lab);
+        redo(&lab, fork, undone.id, Some("restore.file_written#1"));
+        assert_eq!(
+            status(&lab, fork),
+            oath_core::session::SessionStatus::Archived,
+            "the redo archived the fork"
+        );
+        assert_eq!(
+            status(&lab, session),
+            oath_core::session::SessionStatus::Archived
+        );
+        if !completed {
+            std::fs::write(lab.repo().join("src/lib.rs"), "the person's own\n").unwrap();
+        }
+        lab.start_a_host();
+        a_redo_ended(&lab, session, fork, completed);
+        if !completed {
+            assert_eq!(source(&lab), "the person's own\n", "the person's edit left");
+            assert_eq!(
+                std::fs::read_to_string(lab.repo().join("notes.txt")).unwrap(),
+                "first\n",
+                "the redo's write put back"
+            );
+        }
+    }
+}
+
+// For a redo, "the session a journal archives": a redo killed once its journal
+// opened (`restore.journal_opened`), before the fork's archive; the next start
+// archives the fork, never the original, and completing unarchives the
+// original, so one session of the two is active; a path the person changed
+// meanwhile rolls it back with nothing written, the fork left active, never
+// archived, and the original archived.
+#[test]
+fn a_redo_killed_before_its_archive_archives_the_fork() {
+    for completed in [true, false] {
+        let lab = Lab::new();
+        let (session, undone, fork) = an_undone_turn_of_two_edits(&lab);
+        redo(&lab, fork, undone.id, Some("restore.journal_opened"));
+        assert_eq!(
+            status(&lab, fork),
+            oath_core::session::SessionStatus::Active,
+            "not yet archived"
+        );
+        if !completed {
+            std::fs::write(lab.repo().join("src/lib.rs"), "the person's own\n").unwrap();
+        }
+        lab.start_a_host();
+        a_redo_ended(&lab, session, fork, completed);
+        if !completed {
+            assert!(
+                !lab.events().iter().any(|event| matches!(&event.payload,
+                    DomainEvent::SessionArchived(a) if a.session_id == fork)),
+                "the fork was never archived"
+            );
+            assert_eq!(
+                std::fs::read_to_string(lab.repo().join("notes.txt")).unwrap(),
+                "first\n",
+                "nothing written"
+            );
+        }
+    }
 }
 
 // Fourth criterion: a catalog row whose content was removed is reported
