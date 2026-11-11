@@ -385,7 +385,7 @@ async fn a_concurrent_write_during_a_restore_is_never_booked_to_it() {
             NewEvent::builder(
                 StreamRef::system(),
                 clock.now(),
-                DomainEvent::RecoveryStarted(oath_core::event::RecoveryStarted {}),
+                DomainEvent::RecoveryStarted(oath_core::event::RecoveryStarted::default()),
             )
             .build()
         }
@@ -440,7 +440,7 @@ async fn a_concurrent_write_during_a_restore_is_never_booked_to_it() {
             NewEvent::builder(
                 StreamRef::system(),
                 clock.now(),
-                DomainEvent::RecoveryStarted(oath_core::event::RecoveryStarted {}),
+                DomainEvent::RecoveryStarted(oath_core::event::RecoveryStarted::default()),
             )
             .build()
         }
@@ -780,7 +780,7 @@ async fn a_restores_own_point_is_always_named_by_its_journal() {
                 NewEvent::builder(
                     StreamRef::system(),
                     lab.clock.now(),
-                    DomainEvent::RecoveryStarted(oath_core::event::RecoveryStarted {}),
+                    DomainEvent::RecoveryStarted(oath_core::event::RecoveryStarted::default()),
                 )
                 .build(),
                 vec![StateMutation::InsertRestoreJournal {
@@ -955,7 +955,7 @@ async fn a_restore_is_never_settled_while_a_dead_hosts_sandbox_may_write_its_fol
             NewEvent::builder(
                 StreamRef::system(),
                 lab.clock.now(),
-                DomainEvent::RecoveryStarted(oath_core::event::RecoveryStarted {}),
+                DomainEvent::RecoveryStarted(oath_core::event::RecoveryStarted::default()),
             )
             .build(),
             vec![StateMutation::InsertRestoreJournal {
@@ -970,7 +970,7 @@ async fn a_restore_is_never_settled_while_a_dead_hosts_sandbox_may_write_its_fol
             NewEvent::builder(
                 StreamRef::system(),
                 clock.now(),
-                DomainEvent::RecoveryStarted(oath_core::event::RecoveryStarted {}),
+                DomainEvent::RecoveryStarted(oath_core::event::RecoveryStarted::default()),
             )
             .build()
         }
@@ -1094,7 +1094,7 @@ async fn a_completion_that_waits_records_its_folder_written() {
             NewEvent::builder(
                 StreamRef::system(),
                 lab.clock.now(),
-                DomainEvent::RecoveryStarted(oath_core::event::RecoveryStarted {}),
+                DomainEvent::RecoveryStarted(oath_core::event::RecoveryStarted::default()),
             )
             .build(),
             vec![StateMutation::InsertRestoreJournal {

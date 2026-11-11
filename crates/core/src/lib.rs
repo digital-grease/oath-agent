@@ -89,7 +89,15 @@
 //! `workspace.*` events of a restore point and a restore, awaiting their emitters, and the restore a
 //! `session.archived` names. Each later unit builds what writes and reads them; the seventh gave the
 //! journal `ROLLING_BACK`, its staging directories, its rollback's reason and the restore point around a
-//! rollback, and the failpoints of the restore's engine in [`mod@failpoint`].
+//! rollback, and the failpoints of the restore's engine in [`mod@failpoint`]. Added usage readiness's
+//! records: in [`session`] a turn's [`session::TurnEnding`], its attempts and its [`session::TurnUsage`]
+//! with [`session::Priced`], carried by `turn.completed` as `ending?` and `usage?`, and
+//! [`session::ContinuationHeldReason`]; in [`event`] the task held for its person,
+//! `task.continuation.held`, awaiting its emitter, and `recovery.started`'s
+//! `previous_host_last_alive_at?`; `NOT_FOUND` among the persisted error classes and `PROTECTED_FILE`
+//! among a binding's sources in [`inference`]; `IDLE` and `EVICTED` among a kernel's end reasons in
+//! [`kernel`]; the mount sources `TOOLCHAIN` and `BUILD_CACHE` in [`sandbox`]; and three benchmarks in
+//! [`eval`]. Each later unit builds what writes and reads them; are placed by the units that reach them.
 
 #![forbid(unsafe_code)]
 

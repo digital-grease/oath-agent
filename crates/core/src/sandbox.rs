@@ -107,6 +107,17 @@ pub enum MountSource {
     /// the path inside the sandbox; no host path is recorded. Placed since the
     /// milestone's, git's own sockets inside a `.git` among them.
     ChannelMask,
+    /// A toolchain folder a person declared in their own or the system's
+    /// `config.toml`, such as `~/.rustup`, always read-only. Its target is the
+    /// declared form's place inside, `~/` mapped to the sandbox's home, so the
+    /// spec records the declared form and never the expanded host path. Placed
+    /// from the milestone's; until then a spec naming one is refused.
+    Toolchain,
+    /// The person's build cache, the one writable mount outside a workspace,
+    /// at a place under the sandbox's home and never at or under a workspace
+    /// mount. Symbolic: where the cache is on the host is not recorded. Placed
+    /// from the milestone's; until then a spec naming one is refused.
+    BuildCache,
     /// A host system path, such as `/usr`. The only source with a host path.
     HostSystem,
     /// A private, empty, writable filesystem that ends with the sandbox.
@@ -686,6 +697,35 @@ mod tests {
             assert!(text.contains(&format!(r#""source":"{spelled}""#)), "{text}");
             let read: SandboxSpec = serde_json::from_str(&text).unwrap();
             assert_eq!(read, masked);
+        }
+    }
+
+    #[test]
+    fn a_toolchain_and_the_build_cache_are_symbolic_mounts_the_digest_covers() {
+        // Each is spelled spells it, part of the confinement, and recorded by
+        // its place inside alone, never a host path.
+        let base = completed();
+        for (source, target, spelled) in [
+            (MountSource::Toolchain, "/home/agent/.rustup", "TOOLCHAIN"),
+            (
+                MountSource::BuildCache,
+                "/home/agent/.cache/oath-build",
+                "BUILD_CACHE",
+            ),
+        ] {
+            let mut mounted = completed();
+            mounted.mounts.push(SandboxMount {
+                target: target.into(),
+                source,
+                host_path: None,
+                access: MountAccess::ReadOnly,
+            });
+            assert_ne!(base.canonical_bytes(), mounted.canonical_bytes());
+            let text = String::from_utf8(mounted.canonical_bytes()).unwrap();
+            assert!(text.contains(&format!(r#""source":"{spelled}""#)), "{text}");
+            assert!(!text.contains("/home/person"), "{text}");
+            let read: SandboxSpec = serde_json::from_str(&text).unwrap();
+            assert_eq!(read, mounted);
         }
     }
 

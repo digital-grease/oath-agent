@@ -670,6 +670,16 @@ pub struct SessionSummary {
     /// The folder it works in, when the server says.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workspace: Option<String>,
+    /// What it is for, its objective, which is its title: the person's
+    /// first prompt cut to 200 characters. Additive and absent until the
+    /// milestone's fills it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub objective: Option<String>,
+    /// Why its records could not be read, for a session a listing names
+    /// without stopping the rest. Additive and absent for every session whose
+    /// records read, and on every listing until the milestone's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unreadable: Option<String>,
 }
 
 impl SessionSummary {
@@ -692,6 +702,8 @@ impl SessionSummary {
             created_at: session.created_at,
             updated_at: session.updated_at,
             workspace: None,
+            objective: None,
+            unreadable: None,
         }
     }
 
@@ -1097,6 +1109,59 @@ pub struct PendingApproval {
     /// the ledger does not hold.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub arguments: Option<ApprovalArguments>,
+    /// What each answer the host would take reaches, before it is chosen:
+    /// the grant or the standing rule it would make, read from what the
+    /// host would mint. Additive and empty, so absent, on every question until
+    /// the milestone's (10a) fills it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reach: Vec<ApprovalReach>,
+}
+
+/// What one answer to a question reaches, as a person is shown it before
+/// choosing it: the answer, how long what it makes lasts, and what it would
+/// apply to, described as the grant or the rule it makes would be. A denial
+/// makes neither, so it names no `lasts` and no `resource`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct ApprovalReach {
+    /// The answer.
+    pub answer: ApprovalAnswer,
+    /// How long what it makes lasts; absent for a denial.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lasts: Option<ReachLifetime>,
+    /// What it would apply to, described; absent for a denial.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resource: Option<String>,
+}
+
+/// How long what an answer makes lasts, as the wire describes it. A wire
+/// vocabulary of the protocol's own, a person's reading grant lifetimes for the
+/// four answers that make one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum ReachLifetime {
+    /// This call only.
+    Call,
+    /// Until the task ends.
+    Task,
+    /// Until the session ends.
+    Session,
+    /// A standing rule for the person, in every session, until withdrawn.
+    Standing,
+}
+
+impl ReachLifetime {
+    /// How long what `answer` makes lasts; `None` for a denial, which makes
+    /// nothing.
+    #[must_use]
+    pub const fn of(answer: ApprovalAnswer) -> Option<Self> {
+        match answer {
+            ApprovalAnswer::Denied => None,
+            ApprovalAnswer::AllowedOnce => Some(Self::Call),
+            ApprovalAnswer::AllowedTask => Some(Self::Task),
+            ApprovalAnswer::AllowedSession => Some(Self::Session),
+            ApprovalAnswer::AllowedPolicy => Some(Self::Standing),
+        }
+    }
 }
 
 /// A call's arguments as a question shows them: the text when the call
@@ -1215,6 +1280,7 @@ impl PendingApproval {
             extension: shown,
             taint: None,
             arguments: None,
+            reach: Vec::new(),
         }
     }
 
@@ -2767,6 +2833,84 @@ mod tests {
     // Each restore vocabulary that crosses the boundary is the domain's
     // converted member for member, spelled as the domain spells it.
     #[test]
+    fn each_usage_readiness_wire_vocabulary_converts_the_domains_member_for_member() {
+        // Each crosses as the protocol's own, spelled as the domain spells it,
+        // every member converted.
+        fn same<D: Serialize + Copy, W: Serialize + From<D>>(domain: &[D]) {
+            for member in domain {
+                assert_eq!(
+                    serde_json::to_value(W::from(*member)).unwrap(),
+                    serde_json::to_value(member).unwrap()
+                );
+            }
+        }
+        same::<_, ProviderErrorClass>(oath_core::inference::RetryReason::all());
+        same::<_, Priced>(oath_core::session::Priced::all());
+        same::<_, ContinuationHeldReason>(oath_core::session::ContinuationHeldReason::all());
+        assert_eq!(oath_core::inference::RetryReason::all().len(), 17);
+    }
+
+    // A session's objective and why it could not be read, and what each answer
+    // to a question reaches, are additive: absent where nothing fills them, so
+    // a frame of an older host reads as it did, and a denial reaches nothing.
+    #[test]
+    fn a_summarys_objective_and_a_questions_reach_are_absent_until_filled() {
+        let summary = SessionSummary {
+            session_id: SessionId::generate(),
+            principal_id: PrincipalId::generate(),
+            status: SessionState::Active,
+            forked_from: None,
+            forked_at: None,
+            created_at: Timestamp::UNIX_EPOCH,
+            updated_at: Timestamp::UNIX_EPOCH,
+            workspace: None,
+            objective: None,
+            unreadable: None,
+        };
+        let wire = serde_json::to_value(&summary).unwrap();
+        assert!(wire.get("objective").is_none() && wire.get("unreadable").is_none());
+        let named = SessionSummary {
+            objective: Some("fix the parser".into()),
+            unreadable: Some("its records do not decode".into()),
+            ..summary
+        };
+        let wire = serde_json::to_value(&named).unwrap();
+        assert_eq!(wire["objective"], "fix the parser");
+        assert_eq!(
+            serde_json::from_value::<SessionSummary>(wire).unwrap(),
+            named
+        );
+
+        assert_eq!(ReachLifetime::of(ApprovalAnswer::Denied), None);
+        for (answer, lasts, spelled) in [
+            (ApprovalAnswer::AllowedOnce, ReachLifetime::Call, "CALL"),
+            (ApprovalAnswer::AllowedTask, ReachLifetime::Task, "TASK"),
+            (
+                ApprovalAnswer::AllowedSession,
+                ReachLifetime::Session,
+                "SESSION",
+            ),
+            (
+                ApprovalAnswer::AllowedPolicy,
+                ReachLifetime::Standing,
+                "STANDING",
+            ),
+        ] {
+            assert_eq!(ReachLifetime::of(answer), Some(lasts));
+            assert_eq!(serde_json::to_value(lasts).unwrap(), spelled);
+        }
+        let reach = ApprovalReach {
+            answer: ApprovalAnswer::Denied,
+            lasts: None,
+            resource: None,
+        };
+        assert_eq!(
+            serde_json::to_value(&reach).unwrap(),
+            serde_json::json!({ "answer": "DENIED" })
+        );
+    }
+
+    #[test]
     fn each_restore_wire_vocabulary_converts_the_domains_member_for_member() {
         fn same<D: Serialize + Copy, W: Serialize + From<D>>(domain: &[D]) {
             for member in domain {
@@ -3759,6 +3903,231 @@ impl From<oath_core::session::LoopOutcome> for TurnOutcome {
             O::Failed => Self::Failed,
             O::Refused => Self::Refused,
             O::Interrupted => Self::Interrupted,
+        }
+    }
+}
+
+/// Why a turn ended, as `turn.completed`'s body carries it: the domain's
+/// [`oath_core::session::TurnEnding`], its attempts named by their deployment's
+/// configured name and never its identity.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct TurnEndingSummary {
+    /// The reason in the person's words.
+    pub detail: String,
+    /// Each attempt of a failure in the provider; absent when none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attempts: Vec<TurnAttemptSummary>,
+    /// For a turn its host's stop or death interrupted, that host's last
+    /// sign of life.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_last_alive_at: Option<Timestamp>,
+}
+
+impl From<&oath_core::session::TurnEnding> for TurnEndingSummary {
+    fn from(ending: &oath_core::session::TurnEnding) -> Self {
+        Self {
+            detail: ending.detail.clone(),
+            attempts: ending
+                .attempts
+                .iter()
+                .map(TurnAttemptSummary::from)
+                .collect(),
+            host_last_alive_at: ending.host_last_alive_at,
+        }
+    }
+}
+
+/// One attempt of a failed chain, as a client is shown it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct TurnAttemptSummary {
+    /// The deployment tried, by its configured name.
+    pub deployment: String,
+    /// Its endpoint's host.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub endpoint_host: Option<String>,
+    /// The class of its failure.
+    pub error_class: ProviderErrorClass,
+    /// The provider's or the transport's message, bounded and redacted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+}
+
+impl From<&oath_core::session::TurnAttempt> for TurnAttemptSummary {
+    fn from(attempt: &oath_core::session::TurnAttempt) -> Self {
+        Self {
+            deployment: attempt.deployment.clone(),
+            endpoint_host: attempt.endpoint_host.clone(),
+            error_class: attempt.error_class.into(),
+            message: attempt.message.clone(),
+        }
+    }
+}
+
+/// What a turn used, as `turn.completed`'s body carries it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct TurnUsageSummary {
+    /// Tokens sent.
+    pub input_tokens: u64,
+    /// Tokens generated.
+    pub output_tokens: u64,
+    /// Reasoning tokens billed apart; absent when none was reported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_tokens: Option<u64>,
+    /// Input tokens served from the provider's cache; absent when none was
+    /// reported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cached_input_tokens: Option<u64>,
+    /// Tokens written to the provider's cache; absent when none was
+    /// reported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_write_tokens: Option<u64>,
+    /// Its cost in micro-units, exactly when it is `PRICED`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost_micros: Option<u64>,
+    /// Whether it has a price.
+    pub priced: Priced,
+    /// How many model invocations it made.
+    pub invocations: u64,
+    /// The last call's input tokens against its route's window.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context: Option<ContextFillSummary>,
+}
+
+impl From<&oath_core::session::TurnUsage> for TurnUsageSummary {
+    fn from(usage: &oath_core::session::TurnUsage) -> Self {
+        Self {
+            input_tokens: usage.input_tokens,
+            output_tokens: usage.output_tokens,
+            reasoning_tokens: usage.reasoning_tokens,
+            cached_input_tokens: usage.cached_input_tokens,
+            cache_write_tokens: usage.cache_write_tokens,
+            cost_micros: usage.cost_micros,
+            priced: usage.priced.into(),
+            invocations: usage.invocations,
+            context: usage.context.map(|fill| ContextFillSummary {
+                input_tokens: fill.input_tokens,
+                context_limit: fill.context_limit,
+            }),
+        }
+    }
+}
+
+/// How full a route's window was.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct ContextFillSummary {
+    /// The last call's input tokens.
+    pub input_tokens: u64,
+    /// Its route's window.
+    pub context_limit: u64,
+}
+
+/// Whether a turn's usage has a price, as the wire describes it. A deliberate
+/// copy, for the reason given on [`SessionState`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum Priced {
+    /// Every invocation had a cost.
+    Priced,
+    /// Some deployment declared no price: "not priced", never zero.
+    Unpriced,
+    /// Covered by the plan of the account the calls were made with.
+    Plan,
+}
+
+impl From<oath_core::session::Priced> for Priced {
+    fn from(priced: oath_core::session::Priced) -> Self {
+        use oath_core::session::Priced as P;
+        match priced {
+            P::Priced => Self::Priced,
+            P::Unpriced => Self::Unpriced,
+            P::Plan => Self::Plan,
+        }
+    }
+}
+
+/// Why a provider call failed, as the wire describes it. A deliberate copy, for
+/// the reason given on [`SessionState`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum ProviderErrorClass {
+    /// The provider throttled the request.
+    RateLimit,
+    /// The account's plan reached its usage limit.
+    UsageLimit,
+    /// The provider was overloaded.
+    Overloaded,
+    /// The credential was refused.
+    Authentication,
+    /// The credential may not do this, or the account cannot pay.
+    Authorization,
+    /// The request exceeded the model's window.
+    ContextOverflow,
+    /// A parameter was not supported.
+    UnsupportedParameter,
+    /// The request was malformed.
+    InvalidRequest,
+    /// The provider does not serve the model or the endpoint.
+    NotFound,
+    /// A tool schema was rejected.
+    InvalidToolSchema,
+    /// The provider failed internally.
+    ProviderInternal,
+    /// The call did not reach the provider.
+    Network,
+    /// The call did not return in time.
+    Timeout,
+    /// The call was cancelled.
+    Cancelled,
+    /// The model declined on safety grounds.
+    SafetyRefusal,
+    /// The provider's content policy blocked the request.
+    ContentPolicy,
+    /// Unclassified.
+    Unknown,
+}
+
+impl From<oath_core::inference::RetryReason> for ProviderErrorClass {
+    fn from(class: oath_core::inference::RetryReason) -> Self {
+        use oath_core::inference::RetryReason as R;
+        match class {
+            R::RateLimit => Self::RateLimit,
+            R::UsageLimit => Self::UsageLimit,
+            R::Overloaded => Self::Overloaded,
+            R::Authentication => Self::Authentication,
+            R::Authorization => Self::Authorization,
+            R::ContextOverflow => Self::ContextOverflow,
+            R::UnsupportedParameter => Self::UnsupportedParameter,
+            R::InvalidRequest => Self::InvalidRequest,
+            R::NotFound => Self::NotFound,
+            R::InvalidToolSchema => Self::InvalidToolSchema,
+            R::ProviderInternal => Self::ProviderInternal,
+            R::Network => Self::Network,
+            R::Timeout => Self::Timeout,
+            R::Cancelled => Self::Cancelled,
+            R::SafetyRefusal => Self::SafetyRefusal,
+            R::ContentPolicy => Self::ContentPolicy,
+            R::Unknown => Self::Unknown,
+        }
+    }
+}
+
+/// Why a task was not continued by itself, as the wire describes it. A
+/// deliberate copy, for the reason given on [`SessionState`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum ContinuationHeldReason {
+    /// Its host was down for an hour or more.
+    DownTooLong,
+    /// Its latest turns were interrupted three times in a row.
+    InterruptedRepeatedly,
+}
+
+impl From<oath_core::session::ContinuationHeldReason> for ContinuationHeldReason {
+    fn from(reason: oath_core::session::ContinuationHeldReason) -> Self {
+        use oath_core::session::ContinuationHeldReason as R;
+        match reason {
+            R::DownTooLong => Self::DownTooLong,
+            R::InterruptedRepeatedly => Self::InterruptedRepeatedly,
         }
     }
 }

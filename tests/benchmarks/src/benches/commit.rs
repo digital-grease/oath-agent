@@ -41,7 +41,7 @@ pub(super) fn run(size: BenchmarkSize, dir: &Path) -> BenchResult<Measured> {
                 NewEvent::builder(
                     StreamRef::system(),
                     clock.now(),
-                    DomainEvent::RecoveryStarted(RecoveryStarted {}),
+                    DomainEvent::RecoveryStarted(RecoveryStarted::default()),
                 )
                 .build(),
                 Vec::new(),

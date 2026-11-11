@@ -71,6 +71,13 @@
 //! `digest` required, a breaking change to the host's own clients, and added
 //! `instructions.show`, a read of an instruction file as the host read it, its
 //! hidden characters named and the version last accepted beside it. Declared
+//! `daemon.stop`, `policy.rules`, `policy.rule.revoke` and `grant.list` with no
+//! shape, answered `NOT_IMPLEMENTED` until the units that serve them;
+//! `SessionSummary`'s `objective?` and `unreadable?` and `PendingApproval`'s
+//! `reach[]` ([`dto::ApprovalReach`]); `turn.completed`'s `ending` and `usage` on
+//! its body and the new `task.continuation.held`, exposed; and four wire
+//! vocabularies, [`dto::ProviderErrorClass`], [`dto::Priced`],
+//! [`dto::ContinuationHeldReason`] and [`dto::ReachLifetime`]. Declared
 //! `session.restore_points` and `session.undo` with their shapes,
 //! [`dto::RestorePointListing`], [`dto::RestorePlan`] and [`dto::RestoreOutcome`],
 //! and the snapshot's `continued_in?`; the seven wire vocabularies a restore

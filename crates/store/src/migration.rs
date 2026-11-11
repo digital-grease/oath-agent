@@ -324,6 +324,15 @@ pub const MIGRATIONS: &[Migration] = &[
         name: "restore_points",
         sql: include_str!("migrations/0044_restore_points.sql"),
         rebuilds_tables: false,
+    }, // Usage readiness's records: a kernel's two
+    // new end reasons, `NOT_FOUND` among an invocation's error classes, and
+    // the protected key file among a binding's sources, three tables
+    // rebuilt with every row kept.
+    Migration {
+        version: 45,
+        name: "usage_readiness",
+        sql: include_str!("migrations/0045_usage_readiness.sql"),
+        rebuilds_tables: true,
     },
 ];
 
@@ -398,6 +407,12 @@ pub const EVAL_MIGRATIONS: &[Migration] = &[
         version: 11,
         name: "restore_point_benchmark",
         sql: include_str!("migrations/eval/0011_restore_point_benchmark.sql"),
+        rebuilds_tables: true,
+    }, // Three benchmarks of long sessions
+    Migration {
+        version: 12,
+        name: "usage_readiness",
+        sql: include_str!("migrations/eval/0012_usage_readiness.sql"),
         rebuilds_tables: true,
     },
 ];
@@ -2653,5 +2668,498 @@ mod tests {
         assert_eq!(keyed("restore_points", "session_id", "sessions"), 1);
         assert_eq!(keyed("restore_journals", "session_id", "sessions"), 1);
         assert_eq!(keyed("restore_journals", "fork_session_id", "sessions"), 0);
+    }
+
+    /// A store at `below` minus one: every migration before `below`
+    /// applied, each rebuild with enforcement off as `apply_schema` runs it.
+    fn store_before(schema: Schema, below: i64) -> Connection {
+        let connection = connection();
+        connection
+            .execute_batch(
+                "CREATE TABLE schema_migrations (
+                     version    INTEGER PRIMARY KEY,
+                     name       TEXT    NOT NULL,
+                     checksum   TEXT    NOT NULL,
+                     applied_at TEXT    NOT NULL
+                 ) STRICT;",
+            )
+            .unwrap();
+        migrate_between(&connection, schema, 0, below);
+        connection
+    }
+
+    /// Apply `schema`'s migrations from `from` up to, not including, `below`.
+    fn migrate_between(connection: &Connection, schema: Schema, from: i64, below: i64) {
+        for migration in schema
+            .migrations()
+            .iter()
+            .filter(|m| m.version >= from && m.version < below)
+        {
+            if migration.rebuilds_tables {
+                connection
+                    .pragma_update(None, "foreign_keys", "OFF")
+                    .unwrap();
+            }
+            let applied = apply_one(connection, migration, &checksum(migration.sql));
+            if migration.rebuilds_tables {
+                connection
+                    .pragma_update(None, "foreign_keys", "ON")
+                    .unwrap();
+            }
+            applied.unwrap();
+        }
+    }
+
+    // 0045 rebuilds `python_kernels`, `inference_invocations` and
+    // `credential_bindings`, keeping every table's every column and row, a
+    // kernel of each end reason, an invocation of each error class and a
+    // binding of each kind among them; afterwards a kernel may end `IDLE` or
+    // `EVICTED`, an invocation fail `NOT_FOUND`, and an API key's binding read
+    // a keyring entry, its protected file and an environment variable, and
+    // nothing else new is admitted.
+    #[test]
+    fn migration_0045_keeps_every_row_and_admits_usage_readinesss_values() {
+        let connection = store_before(Schema::Operational, 45);
+        // What the rebuilt tables name, each reference whole, since a
+        // rebuild checks every reference before it commits. The parents'
+        // own columns are not this test's, so their checks are set aside.
+        connection
+            .pragma_update(None, "ignore_check_constraints", "ON")
+            .unwrap();
+        connection
+            .execute_batch(
+                r#"INSERT INTO principals (id, kind, display_name, tenant_scope, status, created_at)
+                   VALUES ('principal_1', 'USER', 'local', NULL, 'ACTIVE', '2026-01-01T00:00:00Z');
+                   INSERT INTO sessions (id, principal_id, status, created_at, updated_at)
+                   VALUES ('session_a', 'principal_1', 'ACTIVE', '2026-01-01T00:00:00Z',
+                           '2026-01-01T00:00:00Z'),
+                          ('session_b', 'principal_1', 'ACTIVE', '2026-01-01T00:00:00Z',
+                           '2026-01-01T00:00:00Z');
+                   INSERT INTO tasks (id, session_id, objective, created_at)
+                   VALUES ('task_1', 'session_a', 'x', '2026-01-01T00:00:00Z');
+                   INSERT INTO sandboxes (id, backend, workspace_id, task_id, spec_digest, spec,
+                                          status, created_at)
+                   VALUES ('sandbox_1', 'BUBBLEWRAP', 'workspace_1', 'task_1', 'blake3:00', '{}',
+                           'ACTIVE', '2026-01-01T00:00:00Z');
+                   INSERT INTO processes (id, owner_agent_id, task_id, workspace_id, sandbox_id,
+                                          command, lifecycle_class, status, started_at)
+                   VALUES ('process_1', 'agent_1', 'task_1', 'workspace_1', 'sandbox_1', '{}',
+                           'ATTACHED', 'RUNNING', '2026-01-01T00:00:00Z');
+                   INSERT INTO route_decisions (id, inference_intent_id, selected_model_id,
+                       selected_deployment_id, candidate_scores, exclusions, reasoning_effort,
+                       policy_version, created_at)
+                   VALUES ('route_1', 'intent_1', 'model_1', 'deployment_1', '[]', '[]', 'OFF',
+                           'v1', '2026-01-01T00:00:00Z');
+                   INSERT INTO context_demands (id, session_id, estimated_mandatory_tokens,
+                       estimated_desired_tokens, expected_output_tokens,
+                       structured_output_required, mandatory_semantic_roles,
+                       modality_requirements, tool_requirements, created_at,
+                       local_deployment_required)
+                   VALUES ('demand_1', 'session_a', 1, 1, 1, 0, '[]', '[]', '[]',
+                           '2026-01-01T00:00:00Z', 0);
+                   INSERT INTO context_manifests (id, session_id, context_demand_id,
+                       route_decision_id, model_constraints_fingerprint, context_limit,
+                       input_budget, output_reserve, selected_fragments, excluded_candidates,
+                       created_at, excluded_candidates_coverage)
+                   VALUES ('manifest_1', 'session_a', 'demand_1', 'route_1', 'f', 1000, 900, 100,
+                           '[]', '[]', '2026-01-01T00:00:00Z', 'COMPLETE');"#,
+            )
+            .unwrap();
+        connection
+            .pragma_update(None, "ignore_check_constraints", "OFF")
+            .unwrap();
+        let kernel = |id: &str, session: &str, status: &str, reason: Option<&str>| {
+            connection.execute(
+                "INSERT INTO python_kernels (id, session_id, agent_id, workspace_id, process_id,
+                     runtime_id, runtime_version, package_fingerprint, protocol_version,
+                     status, started_at, ended_at, end_reason)
+                 VALUES (?1, ?2, 'agent_1', 'workspace_1', 'process_1', 'blake3:00', '3.13.7',
+                         'blake3:11', '1.0', ?3, '2026-01-01T00:00:00Z',
+                         CASE WHEN ?4 IS NULL THEN NULL ELSE '2026-01-01T00:00:01Z' END, ?4)",
+                rusqlite::params![id, session, status, reason],
+            )
+        };
+        let invocation = |id: &str, status: &str, class: Option<&str>, retries: Option<&str>| {
+            connection.execute(
+                "INSERT INTO inference_invocations (id, route_decision_id, context_manifest_id,
+                     status, started_at, usage, attempt_index, retry_of_invocation_id,
+                     retry_reason, error_class)
+                 VALUES (?1, 'route_1', 'manifest_1', ?2, '2026-01-01T00:00:00Z', '{}', 1, ?3,
+                         ?4, ?4)",
+                rusqlite::params![id, status, retries, class],
+            )
+        };
+        let binding = |name: &str, kind: &str, target: &str, sources: &str| {
+            connection.execute(
+                "INSERT INTO credential_bindings (id, name, credential_type,
+                     provider_or_integration, principal_id, storage_ref, status)
+                 VALUES (?1, ?1, ?2, ?3, 'principal_1', ?4, 'ACTIVE')",
+                rusqlite::params![name, kind, target, sources],
+            )
+        };
+        const KEYRING: &str = r#"{"kind":"KEYRING","service":"oath","account":"anthropic"}"#;
+        const ENVIRONMENT: &str = r#"{"kind":"ENVIRONMENT","variable":"ANTHROPIC_API_KEY"}"#;
+        const FILE: &str = r#"{"kind":"PROTECTED_FILE"}"#;
+        let list = |sources: &[&str]| format!("[{}]", sources.join(","));
+
+        // A row of every kind before: each old end reason and error class,
+        // a retry naming the call it retried, and each kind of binding.
+        for (i, reason) in [
+            "SHUTDOWN",
+            "RESTARTED",
+            "UNRESPONSIVE",
+            "CRASHED",
+            "HOST_LOST",
+            "REQUESTED",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            kernel(&format!("kernel_{i}"), "session_a", "ENDED", Some(reason)).unwrap();
+        }
+        kernel("kernel_live", "session_b", "RUNNING", None).unwrap();
+        let classes = [
+            "RATE_LIMIT",
+            "USAGE_LIMIT",
+            "OVERLOADED",
+            "AUTHENTICATION",
+            "AUTHORIZATION",
+            "CONTEXT_OVERFLOW",
+            "UNSUPPORTED_PARAMETER",
+            "INVALID_REQUEST",
+            "INVALID_TOOL_SCHEMA",
+            "PROVIDER_INTERNAL",
+            "NETWORK",
+            "TIMEOUT",
+            "CANCELLED",
+            "SAFETY_REFUSAL",
+            "CONTENT_POLICY",
+            "UNKNOWN",
+        ];
+        invocation("invocation_ok", "COMPLETED", None, None).unwrap();
+        for (i, class) in classes.into_iter().enumerate() {
+            invocation(
+                &format!("invocation_{i}"),
+                "FAILED",
+                Some(class),
+                Some("invocation_ok"),
+            )
+            .unwrap();
+        }
+        binding(
+            "both",
+            "API_KEY",
+            "deployment:anthropic",
+            &list(&[KEYRING, ENVIRONMENT]),
+        )
+        .unwrap();
+        binding("keyring", "API_KEY", "deployment:a", &list(&[KEYRING])).unwrap();
+        binding("variable", "API_KEY", "github", &list(&[ENVIRONMENT])).unwrap();
+        binding(
+            "plan",
+            "SUBSCRIPTION",
+            "deployment:openai",
+            r#"[{"kind":"ACCOUNT","account":"me"}]"#,
+        )
+        .unwrap();
+        binding(
+            "signed-in",
+            "OAUTH",
+            "github",
+            r#"[{"kind":"OAUTH_SESSION","integration":"github"}]"#,
+        )
+        .unwrap();
+        connection
+            .execute(
+                r#"INSERT INTO credential_bindings (id, name, credential_type,
+                       provider_or_integration, principal_id, storage_ref, status, destinations,
+                       injection)
+                   VALUES ('stand-in', 'stand-in', 'API_KEY', 'process:stand-in', 'principal_1',
+                           '[{"kind":"ENVIRONMENT","variable":"TOKEN"}]', 'ACTIVE',
+                           '[{"kind":"HOST","host":"api.example.com","port":443}]',
+                           '{"kind":"BEARER"}')"#,
+                [],
+            )
+            .unwrap();
+        // Before 0045 none of the new values is admitted.
+        assert!(kernel("early_idle", "session_a", "ENDED", Some("IDLE")).is_err());
+        assert!(kernel("early_evicted", "session_a", "ENDED", Some("EVICTED")).is_err());
+        assert!(invocation("early_missing", "FAILED", Some("NOT_FOUND"), None).is_err());
+        assert!(
+            binding(
+                "early_file",
+                "API_KEY",
+                "deployment:b",
+                &list(&[KEYRING, FILE, ENVIRONMENT])
+            )
+            .is_err()
+        );
+        let before = every_row(&connection);
+
+        migrate_between(&connection, Schema::Operational, 45, 46);
+        assert!(
+            MIGRATIONS
+                .iter()
+                .any(|m| m.version == 45 && m.rebuilds_tables),
+            "0045 rebuilds referenced tables"
+        );
+        let after = every_row(&connection);
+        assert_eq!(
+            after.iter().map(|(t, c, _)| (t, c)).collect::<Vec<_>>(),
+            before.iter().map(|(t, c, _)| (t, c)).collect::<Vec<_>>(),
+            "no table added or dropped, and every column kept in its place"
+        );
+        for ((table, _, rows), (_, _, rows_before)) in after.iter().zip(&before) {
+            assert_eq!(rows, rows_before, "{table} kept every row");
+        }
+        let broken: i64 = connection
+            .query_row("SELECT COUNT(*) FROM pragma_foreign_key_check", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(broken, 0);
+        for index in [
+            "python_kernels_running_idx",
+            "python_kernels_session_idx",
+            "inference_invocations_route_idx",
+        ] {
+            let found: i64 = connection
+                .query_row(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = ?1",
+                    [index],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(found, 1, "{index} is made again");
+        }
+        let keyed = |table: &str, column: &str, to: &str| -> i64 {
+            connection
+                .query_row(
+                    "SELECT COUNT(*) FROM pragma_foreign_key_list(?1)
+                     WHERE \"table\" = ?2 AND \"from\" = ?3",
+                    [table, to, column],
+                    |row| row.get(0),
+                )
+                .unwrap()
+        };
+        assert_eq!(keyed("python_kernels", "session_id", "sessions"), 1);
+        assert_eq!(keyed("python_kernels", "process_id", "processes"), 1);
+        assert_eq!(
+            keyed(
+                "python_kernels",
+                "restored_from_snapshot_id",
+                "kernel_snapshots"
+            ),
+            1
+        );
+        assert_eq!(
+            keyed(
+                "inference_invocations",
+                "retry_of_invocation_id",
+                "inference_invocations"
+            ),
+            1
+        );
+        assert_eq!(
+            keyed(
+                "inference_invocations",
+                "route_decision_id",
+                "route_decisions"
+            ),
+            1
+        );
+        assert_eq!(
+            keyed("credential_bindings", "principal_id", "principals"),
+            1
+        );
+        // The tables that name the rebuilt ones still name them.
+        assert_eq!(keyed("kernel_snapshots", "kernel_id", "python_kernels"), 1);
+
+        // The new values, admitted.
+        kernel("idle", "session_a", "ENDED", Some("IDLE")).unwrap();
+        kernel("evicted", "session_a", "ENDED", Some("EVICTED")).unwrap();
+        assert!(kernel("bored", "session_a", "ENDED", Some("BORED")).is_err());
+        assert!(kernel("unended", "session_a", "RUNNING", Some("IDLE")).is_err());
+        assert!(
+            kernel("second", "session_b", "RUNNING", None).is_err(),
+            "a session still runs at most one kernel"
+        );
+        invocation("missing", "FAILED", Some("NOT_FOUND"), None).unwrap();
+        assert!(
+            invocation("missing_ok", "COMPLETED", Some("NOT_FOUND"), None).is_err(),
+            "a class is a failure's"
+        );
+        assert!(invocation("gone", "FAILED", Some("GONE"), None).is_err());
+        binding("filed", "API_KEY", "deployment:c", &list(&[KEYRING, FILE])).unwrap();
+        binding(
+            "all-three",
+            "API_KEY",
+            "deployment:d",
+            &list(&[KEYRING, FILE, ENVIRONMENT]),
+        )
+        .unwrap();
+
+        // And nothing else: a protected file only as a keyring entry's next
+        // source, before at most one variable, never a subscription's or an
+        // OAuth binding's; a third source only behind a protected file.
+        for (name, kind, target, sources) in [
+            (
+                "file-first",
+                "API_KEY",
+                "deployment:e",
+                list(&[FILE, KEYRING]),
+            ),
+            ("file-alone", "API_KEY", "deployment:e", list(&[FILE])),
+            (
+                "file-after-variable",
+                "API_KEY",
+                "deployment:e",
+                list(&[ENVIRONMENT, FILE]),
+            ),
+            (
+                "file-third",
+                "API_KEY",
+                "deployment:e",
+                list(&[KEYRING, ENVIRONMENT, FILE]),
+            ),
+            (
+                "keyring-third",
+                "API_KEY",
+                "deployment:e",
+                list(&[KEYRING, FILE, KEYRING]),
+            ),
+            (
+                "file-twice",
+                "API_KEY",
+                "deployment:e",
+                list(&[KEYRING, FILE, FILE]),
+            ),
+            (
+                "three-unfiled",
+                "API_KEY",
+                "deployment:e",
+                list(&[KEYRING, ENVIRONMENT, ENVIRONMENT]),
+            ),
+            (
+                "four",
+                "API_KEY",
+                "deployment:e",
+                list(&[KEYRING, FILE, ENVIRONMENT, ENVIRONMENT]),
+            ),
+            (
+                "plan-file",
+                "SUBSCRIPTION",
+                "deployment:openai",
+                list(&[r#"{"kind":"ACCOUNT","account":"me"}"#, FILE]),
+            ),
+            (
+                "oauth-file",
+                "OAUTH",
+                "github",
+                list(&[r#"{"kind":"OAUTH_SESSION","integration":"github"}"#, FILE]),
+            ),
+            (
+                "oauth-keyring-file",
+                "OAUTH",
+                "github",
+                list(&[KEYRING, FILE]),
+            ),
+            (
+                "account-third",
+                "API_KEY",
+                "deployment:e",
+                list(&[KEYRING, FILE, r#"{"kind":"ACCOUNT","account":"me"}"#]),
+            ),
+            (
+                "session-third",
+                "API_KEY",
+                "deployment:e",
+                list(&[
+                    KEYRING,
+                    FILE,
+                    r#"{"kind":"OAUTH_SESSION","integration":"github"}"#,
+                ]),
+            ),
+        ] {
+            assert!(
+                binding(name, kind, target, &sources).is_err(),
+                "{name}: {sources} is refused"
+            );
+        }
+    }
+
+    // Eval 0012 rebuilds `benchmark_results` to admit the three benchmarks of
+    // long sessions, keeping every result and its dimensions, its index and its
+    // immutability.
+    #[test]
+    fn eval_0012_keeps_every_result_and_admits_the_long_session_benchmarks() {
+        let connection = store_before(Schema::Evaluation, 12);
+        let result = |id: &str, benchmark: &str| {
+            connection.execute(
+                "INSERT INTO benchmark_results (result_id, benchmark, size, commit_id,
+                     build_profile, durability, fixture_version, environment_digest,
+                     recorded_at)
+                 VALUES (?1, ?2, 'SMOKE', 'abc', 'DEBUG', 'FULL', 1, 'blake3:00',
+                         '2026-01-01T00:00:00Z')",
+                rusqlite::params![id, benchmark],
+            )
+        };
+        let old = [
+            "EVENT_COMMIT",
+            "EVENT_FANOUT",
+            "CONTEXT_COMPILATION",
+            "RETRIEVAL",
+            "ARTIFACT_PUT_READ",
+            "DAEMON_COLD_START",
+            "SESSION_ATTACH",
+            "PYTHON_HOST_CALL",
+            "SANDBOX_EXEC",
+            "RESTORE_POINT",
+        ];
+        for (i, benchmark) in old.into_iter().enumerate() {
+            result(&format!("benchmark-result_{i}"), benchmark).unwrap();
+            connection
+                .execute(
+                    "INSERT INTO benchmark_dimensions (result_id, dimension, unit, samples,
+                         p50, p95, p99)
+                     VALUES (?1, 'latency', 'NANOSECONDS', 3, 1, 2, 3)",
+                    [format!("benchmark-result_{i}")],
+                )
+                .unwrap();
+        }
+        let new = ["LOOP_ITERATION", "WRITER_HOLD", "PROMPT_CACHE"];
+        for benchmark in new {
+            assert!(result("benchmark-result_early", benchmark).is_err());
+        }
+        let before = every_row(&connection);
+        migrate_between(&connection, Schema::Evaluation, 12, 13);
+        assert_eq!(
+            every_row(&connection),
+            before,
+            "every result and dimension kept"
+        );
+        for (i, benchmark) in new.into_iter().enumerate() {
+            result(&format!("benchmark-result_new_{i}"), benchmark).unwrap();
+        }
+        assert!(result("benchmark-result_unknown", "COFFEE").is_err());
+        assert!(
+            connection
+                .execute(
+                    "UPDATE benchmark_results SET size = 'FULL'
+                     WHERE result_id = 'benchmark-result_0'",
+                    [],
+                )
+                .is_err(),
+            "a result stays immutable"
+        );
+        let index: i64 = connection
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master
+                 WHERE type = 'index' AND name = 'benchmark_results_lookup_idx'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(index, 1);
     }
 }

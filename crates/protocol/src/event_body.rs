@@ -273,14 +273,26 @@ pub fn body(event: &DomainEvent) -> Option<Value> {
             }
             Some(body)
         }
-        DomainEvent::TurnCompleted(completed) => Some(json!({
-            "turn_id": completed.turn_id,
-            // Both axes, because them as two: the lifecycle state the turn
-            // reached, and why it stopped. Sending one would collapse the
-            // distinction the decision exists to keep.
-            "status": crate::dto::TurnState::from(completed.status),
-            "outcome": crate::dto::TurnOutcome::from(completed.outcome),
-        })),
+        DomainEvent::TurnCompleted(completed) => {
+            let mut body = json!({
+                "turn_id": completed.turn_id,
+                // Both axes, because them as two: the lifecycle state the turn
+                // reached, and why it stopped. Sending one would collapse the
+                // distinction the decision exists to keep.
+                "status": crate::dto::TurnState::from(completed.status),
+                "outcome": crate::dto::TurnOutcome::from(completed.outcome),
+            });
+            // Why it ended and what it used, each absent when the turn has
+            // none: its attempts named by their deployment's configured name
+            // and never its identity, every vocabulary converted.
+            if let Some(ending) = &completed.ending {
+                body["ending"] = json!(crate::dto::TurnEndingSummary::from(ending));
+            }
+            if let Some(usage) = &completed.usage {
+                body["usage"] = json!(crate::dto::TurnUsageSummary::from(usage));
+            }
+            Some(body)
+        }
         DomainEvent::TurnWaiting(waiting) => Some(json!({
             "turn_id": waiting.turn_id,
             "approval_ids": waiting.approval_ids,
@@ -367,6 +379,22 @@ pub fn body(event: &DomainEvent) -> Option<Value> {
             }
             if let Some(from) = tainted.from_task_id {
                 body["from_task_id"] = json!(from);
+            }
+            Some(body)
+        }
+        // A task its daemon did not continue by itself: the task, the
+        // interrupted turn, the reason, converted, how long its host was down
+        // where that was measured, and how many turns in a row. Nothing of the
+        // host.
+        DomainEvent::TaskContinuationHeld(held) => {
+            let mut body = json!({
+                "task_id": held.task_id,
+                "turn_id": held.turn_id,
+                "reason": crate::dto::ContinuationHeldReason::from(held.reason),
+                "in_a_row": held.in_a_row,
+            });
+            if let Some(down) = held.down_seconds {
+                body["down_seconds"] = json!(down);
             }
             Some(body)
         }
@@ -706,6 +734,8 @@ mod tests {
             turn_id: TurnId::generate(),
             status: TurnStatus::Failed,
             outcome: LoopOutcome::BudgetExhausted,
+            ending: None,
+            usage: None,
         });
         let body = body(&event).expect("an exposed event has a body");
         assert_eq!(body["status"], "FAILED");

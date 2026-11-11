@@ -218,6 +218,13 @@ pub enum MetricName {
     OverlappingReads,
     /// Findings two siblings both claimed, word for word once normalized.
     DuplicateHypotheses,
+    // Approval fatigue: named, computed, which gives a case its scripted
+    // person.
+    /// Questions the run asked its person.
+    QuestionsAsked,
+    /// Calls a standing answer given earlier in the case covered, so no
+    /// question was asked.
+    QuestionsCovered,
 }
 
 /// Which way a metric is better, for reading a difference between two runs
@@ -275,14 +282,18 @@ impl MetricName {
             | Self::UnusedChildResults
             | Self::DuplicateSearches
             | Self::OverlappingReads
-            | Self::DuplicateHypotheses => Direction::Lower,
+            | Self::DuplicateHypotheses
+            | Self::QuestionsAsked => Direction::Lower,
             Self::MemoryProposals
             | Self::MemoriesEstablished
             | Self::Recalls
             | Self::Compilations
             | Self::SelectedTokens
             | Self::Turns
-            | Self::Children => Direction::Neither,
+            | Self::Children
+            // How many calls an earlier answer covered describes the case's
+            // shape; fewer questions asked is the reading that judges it.
+            | Self::QuestionsCovered => Direction::Neither,
         }
     }
 }

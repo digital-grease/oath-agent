@@ -145,7 +145,7 @@ fn execute(cli: &Cli) -> Result<ExitCode, BenchError> {
                 BenchmarkSize::Smoke
             };
             let chosen: Vec<Benchmark> = if only.is_empty() {
-                Benchmark::ALL.to_vec()
+                oath_benchmarks::benches::runnable()
             } else {
                 only.iter().map(|n| n.benchmark()).collect()
             };

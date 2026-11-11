@@ -149,7 +149,8 @@
 //! read. A local MCP server's or an executable skill's runner's launch holds what its declaration was granted the same way
 //! ([`capability::process::authorize_launch`], [`ProcessSupervisor::start_extension`]). Nothing is stubbed permissively: warns
 //! against "an unsandboxed shortcut", and a host that cannot build a sandbox, or the gateway or the authority a process needs,
-//! runs no process at all.
+//! runs no process at all. So the backend refuses a spec naming a person's toolchain or build cache, `RESTRICTION_UNAVAILABLE`,
+//! places both, and the host's resolver refuses a binding's protected key file until its fourth reads one.
 
 #![forbid(unsafe_code)]
 

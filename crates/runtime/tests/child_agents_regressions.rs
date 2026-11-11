@@ -698,6 +698,8 @@ async fn a_child_whose_turn_ended_before_its_host_stopped_is_not_lost() {
                     turn_id,
                     status: TurnStatus::Completed,
                     outcome: LoopOutcome::TurnComplete,
+                    ending: None,
+                    usage: None,
                 }),
             )
             .session(session_id)

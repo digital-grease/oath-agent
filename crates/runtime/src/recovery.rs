@@ -160,7 +160,7 @@ impl HostRecovery {
                 NewEvent::builder(
                     StreamRef::system(),
                     clock.now(),
-                    DomainEvent::RecoveryStarted(RecoveryStarted {}),
+                    DomainEvent::RecoveryStarted(RecoveryStarted::default()),
                 )
                 .build()
             }
@@ -474,6 +474,8 @@ impl HostRecovery {
                     turn_id: turn.id,
                     status: TurnStatus::Failed,
                     outcome: LoopOutcome::Interrupted,
+                    ending: None,
+                    usage: None,
                 }),
             )
             .principal(session.principal_id)

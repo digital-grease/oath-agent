@@ -225,6 +225,20 @@
             "string",
             "null"
           ]
+        },
+        "objective": {
+          "description": "What it is for, its objective, which is its title: the person's first prompt\ncut to 200 characters. Additive and absent until the milestone's fills it.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "unreadable": {
+          "description": "Why its records could not be read, for a session a listing names without\nstopping the rest. Additive and absent for every session whose records read,\nand on every listing until the milestone's.",
+          "type": [
+            "string",
+            "null"
+          ]
         }
       },
       "required": [
@@ -721,6 +735,13 @@
               "type": "null"
             }
           ]
+        },
+        "reach": {
+          "description": "What each answer the host would take reaches, before it is chosen: the grant\nor the standing rule it would make, read from what the host would mint.\nAdditive and empty, so absent, on every question until the milestone's (10a)\nfills it.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ApprovalReach"
+          }
         }
       },
       "required": [
@@ -871,6 +892,92 @@
       "description": "Opaque durable identifier of the form `artifact_<uuid>`.",
       "type": "string",
       "pattern": "^artifact_[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+    },
+    "ApprovalReach": {
+      "description": "What one answer to a question reaches, as a person is shown it before\nchoosing it: the answer, how long what it makes lasts, and what it would\napply to, described as the grant or the rule it makes would be. A denial\nmakes neither, so it names no `lasts` and no `resource`.",
+      "type": "object",
+      "properties": {
+        "answer": {
+          "description": "The answer.",
+          "$ref": "#/$defs/ApprovalAnswer"
+        },
+        "lasts": {
+          "description": "How long what it makes lasts; absent for a denial.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ReachLifetime"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "resource": {
+          "description": "What it would apply to, described; absent for a denial.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "answer"
+      ]
+    },
+    "ApprovalAnswer": {
+      "description": "An answer to an approval request, as a client gives it (resolution, in the\nprotocol's own spelling).",
+      "oneOf": [
+        {
+          "description": "No.",
+          "type": "string",
+          "const": "DENIED"
+        },
+        {
+          "description": "Yes, for this one use.",
+          "type": "string",
+          "const": "ALLOWED_ONCE"
+        },
+        {
+          "description": "Yes, for the rest of the task.",
+          "type": "string",
+          "const": "ALLOWED_TASK"
+        },
+        {
+          "description": "Yes, for the rest of the session.",
+          "type": "string",
+          "const": "ALLOWED_SESSION"
+        },
+        {
+          "description": "Yes, from now on: a standing policy rule.",
+          "type": "string",
+          "const": "ALLOWED_POLICY"
+        }
+      ]
+    },
+    "ReachLifetime": {
+      "description": "How long what an answer makes lasts, as the wire describes it. A wire\nvocabulary of the protocol's own, a person's reading grant lifetimes for the\nfour answers that make one.",
+      "oneOf": [
+        {
+          "description": "This call only.",
+          "type": "string",
+          "const": "CALL"
+        },
+        {
+          "description": "Until the task ends.",
+          "type": "string",
+          "const": "TASK"
+        },
+        {
+          "description": "Until the session ends.",
+          "type": "string",
+          "const": "SESSION"
+        },
+        {
+          "description": "A standing rule for the person, in every session, until withdrawn.",
+          "type": "string",
+          "const": "STANDING"
+        }
+      ]
     },
     "PendingMemoryQuestion": {
       "description": "A scope question waiting for the person: what they asked to be remembered,\nand whether it is for this project or everywhere.",

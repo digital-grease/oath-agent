@@ -737,6 +737,7 @@ impl CredentialBinding {
     /// Returns [`crate::error::DomainError::Malformed`] naming the rule.
     pub fn validate(&self) -> Result<(), crate::error::DomainError> {
         self.validate_oauth()?;
+        self.validate_protected_file()?;
         let malformed = |reason| {
             Err(crate::error::DomainError::Malformed {
                 field: "credential_binding.process",
@@ -820,6 +821,49 @@ impl CredentialBinding {
     }
 }
 
+impl CredentialBinding {
+    /// Refuse a protected file anywhere but as a keyring's next source: a
+    /// binding naming one reads the keyring entry, then the file, then at most
+    /// one environment variable, in that order, and is no subscription and no
+    /// OAuth binding, whose one source is their own.
+    ///
+    /// **Judgment**: the order is the resolver's, held by the record as well as
+    /// by the store's check, so a binding's sources say the order its material
+    /// is read in; and the third source a binding may now hold is the file's
+    /// alone, so a binding without one keeps bound of two.
+    fn validate_protected_file(&self) -> Result<(), crate::error::DomainError> {
+        if !self
+            .storage_ref
+            .iter()
+            .any(|source| matches!(source, CredentialSource::ProtectedFile))
+        {
+            return Ok(());
+        }
+        let in_place = matches!(
+            self.credential_type,
+            CredentialType::ApiKey | CredentialType::CloudIdentity | CredentialType::None
+        ) && matches!(
+            self.storage_ref.as_slice(),
+            [
+                CredentialSource::Keyring { .. },
+                CredentialSource::ProtectedFile
+            ] | [
+                CredentialSource::Keyring { .. },
+                CredentialSource::ProtectedFile,
+                CredentialSource::Environment { .. },
+            ]
+        );
+        if in_place {
+            return Ok(());
+        }
+        Err(crate::error::DomainError::Malformed {
+            field: "credential_binding.storage_ref",
+            reason: "a protected file is a keyring entry's next source, before at most one \
+                     environment variable, and never a subscription's or an OAuth binding's",
+        })
+    }
+}
+
 /// What a deployment's binding records as its `provider_or_integration`:
 /// `deployment:<name>`, a form no integration's name can take, so that an
 /// integration naming a provider's binding is refused rather than handed the
@@ -880,6 +924,15 @@ pub enum CredentialSource {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         scopes: Vec<String>,
     },
+    /// The protected file the host keeps a key in where no keyring can be
+    /// reached, `keys/<binding>.key` under the host's state directory, `0600`
+    /// in a directory `0700`. Named by the binding, so it carries no path and
+    /// never the material: a binding that names a keyring entry has it as its
+    /// next source, read before its environment variable. A keyring's next
+    /// source alone, never a subscription's or an OAuth binding's
+    /// ([`CredentialBinding::validate`]). Read from the milestone's; until then
+    /// the host's resolver refuses it.
+    ProtectedFile,
 }
 
 /// The most scopes an [`CredentialSource::OAuthSession`] names.
@@ -1433,6 +1486,11 @@ pub enum RetryReason {
     UnsupportedParameter,
     /// The request was malformed.
     InvalidRequest,
+    /// The provider said the model or the endpoint does not exist: the
+    /// deployment's fault, often passing, so the chain falls back and the
+    /// deployment is held out for a while. Recorded from the milestone's, which
+    /// classes a `404` so.
+    NotFound,
     /// A tool schema was rejected.
     InvalidToolSchema,
     /// The provider failed internally.
@@ -1449,6 +1507,32 @@ pub enum RetryReason {
     ContentPolicy,
     /// Unclassified.
     Unknown,
+}
+
+impl RetryReason {
+    /// Every class, order, for exhaustive vocabulary checks.
+    #[must_use]
+    pub const fn all() -> &'static [Self] {
+        &[
+            Self::RateLimit,
+            Self::UsageLimit,
+            Self::Overloaded,
+            Self::Authentication,
+            Self::Authorization,
+            Self::ContextOverflow,
+            Self::UnsupportedParameter,
+            Self::InvalidRequest,
+            Self::NotFound,
+            Self::InvalidToolSchema,
+            Self::ProviderInternal,
+            Self::Network,
+            Self::Timeout,
+            Self::Cancelled,
+            Self::SafetyRefusal,
+            Self::ContentPolicy,
+            Self::Unknown,
+        ]
+    }
 }
 
 #[cfg(test)]
@@ -1862,5 +1946,112 @@ mod tests {
         }
         assert_eq!(header("X-Api-Key").header(), "x-api-key");
         assert_eq!(CredentialInjection::Bearer.header(), "authorization");
+    }
+
+    // A protected file is a keyring entry's next source, before at most one
+    // environment variable, and never a subscription's or an OAuth binding's;
+    // it names no path and no material.
+    #[test]
+    fn a_protected_file_is_a_keyring_entrys_next_source_alone() {
+        let keyring = || CredentialSource::Keyring {
+            service: "oath".into(),
+            account: "anthropic".into(),
+        };
+        let variable = || CredentialSource::Environment {
+            variable: "ANTHROPIC_API_KEY".into(),
+        };
+        let binding = |kind, sources: Vec<CredentialSource>| CredentialBinding {
+            id: CredentialBindingId::generate(),
+            name: "anthropic".into(),
+            credential_type: kind,
+            provider_or_integration: deployment_binding_target("anthropic"),
+            principal_id: crate::principal::LOCAL_USER,
+            storage_ref: sources,
+            policy_tags: Vec::new(),
+            status: CredentialStatus::Active,
+            destinations: Vec::new(),
+            reveal: false,
+            injection: None,
+        };
+        let file = CredentialSource::ProtectedFile;
+        assert_eq!(
+            serde_json::to_value(&file).unwrap(),
+            serde_json::json!({"kind": "PROTECTED_FILE"}),
+            "named by the binding, so it carries nothing"
+        );
+        let back: CredentialSource =
+            serde_json::from_value(serde_json::json!({"kind": "PROTECTED_FILE"})).unwrap();
+        assert_eq!(back, file);
+        for kind in [
+            CredentialType::ApiKey,
+            CredentialType::CloudIdentity,
+            CredentialType::None,
+        ] {
+            assert!(
+                binding(kind, vec![keyring(), file.clone()])
+                    .validate()
+                    .is_ok()
+            );
+            assert!(
+                binding(kind, vec![keyring(), file.clone(), variable()])
+                    .validate()
+                    .is_ok()
+            );
+        }
+        for sources in [
+            vec![file.clone()],
+            vec![file.clone(), keyring()],
+            vec![variable(), file.clone()],
+            vec![keyring(), variable(), file.clone()],
+            vec![keyring(), file.clone(), file.clone()],
+            vec![keyring(), file.clone(), keyring()],
+            vec![keyring(), file.clone(), variable(), variable()],
+        ] {
+            assert!(
+                binding(CredentialType::ApiKey, sources.clone())
+                    .validate()
+                    .is_err(),
+                "{sources:?}"
+            );
+        }
+        assert!(
+            binding(
+                CredentialType::Subscription,
+                vec![
+                    CredentialSource::Account {
+                        account: "me".into()
+                    },
+                    file.clone()
+                ]
+            )
+            .validate()
+            .is_err()
+        );
+        assert!(
+            binding(CredentialType::Subscription, vec![keyring(), file.clone()])
+                .validate()
+                .is_err()
+        );
+        let mut oauth = binding(CredentialType::OAuth, vec![keyring(), file]);
+        oauth.provider_or_integration = "github".into();
+        assert!(oauth.validate().is_err());
+        // A binding naming no protected file is judged as before.
+        assert!(
+            binding(CredentialType::ApiKey, vec![keyring(), variable()])
+                .validate()
+                .is_ok()
+        );
+    }
+
+    // A model or an endpoint that does not exist is a class of its own, spelled
+    // spell it.
+    #[test]
+    fn a_missing_model_is_a_class_of_its_own() {
+        assert_eq!(
+            serde_json::to_value(RetryReason::NotFound).unwrap(),
+            "NOT_FOUND"
+        );
+        assert_ne!(RetryReason::NotFound, RetryReason::InvalidRequest);
+        assert_ne!(RetryReason::NotFound, RetryReason::Authorization);
     }
 }

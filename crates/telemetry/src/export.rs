@@ -774,6 +774,8 @@ mod tests {
                 turn_id: turn,
                 status: TurnStatus::Completed,
                 outcome: LoopOutcome::TurnComplete,
+                ending: None,
+                usage: None,
             }),
             Sensitivity::Normal,
         );

@@ -2522,6 +2522,8 @@ impl InProcessSessionRuntime {
                     turn_id: turn.id,
                     status,
                     outcome,
+                    ending: None,
+                    usage: None,
                 }),
             )
             .principal(identity.principal_id)
@@ -5450,6 +5452,8 @@ impl InProcessSessionRuntime {
                 turn_id: turn.id,
                 status: TurnStatus::Cancelled,
                 outcome: LoopOutcome::Cancelled,
+                ending: None,
+                usage: None,
             }),
         )
         .principal(identity.principal_id)

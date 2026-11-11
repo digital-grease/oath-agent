@@ -25,7 +25,7 @@ fn every_benchmark_runs_at_its_smoke_size_and_its_result_is_kept() {
         python_data: PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("oath-python"),
     };
     let store = ResultStore::open(&dir.path().join("results")).unwrap();
-    for benchmark in Benchmark::ALL {
+    for benchmark in oath_benchmarks::benches::runnable() {
         let result = measure(benchmark, BenchmarkSize::Smoke, &context)
             .unwrap_or_else(|e| panic!("{benchmark:?} did not run: {e}"));
         assert!(!result.dimensions.is_empty(), "{benchmark:?}");
@@ -57,7 +57,35 @@ fn every_benchmark_runs_at_its_smoke_size_and_its_result_is_kept() {
         assert!(same.dimensions.iter().all(|d| d.change == Change::Same));
     }
     let listed = store.index().benchmarks(None, None, None, None).unwrap();
-    assert_eq!(listed.len(), Benchmark::ALL.len());
+    assert_eq!(
+        listed.len(),
+        Benchmark::ALL.len() - oath_benchmarks::benches::AWAITING_RUNNER.len()
+    );
+}
+
+// A benchmark named before its runner is refused, never measured as nothing,
+// and is the only kind left out of a run of every benchmark.
+#[test]
+fn a_benchmark_awaiting_its_runner_is_refused_and_only_it_is_left_out() {
+    let dir = tempfile::tempdir().unwrap();
+    let context = Context {
+        scratch: dir.path().to_path_buf(),
+        python_data: PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("oath-python"),
+    };
+    for benchmark in oath_benchmarks::benches::AWAITING_RUNNER {
+        let refused = measure(*benchmark, BenchmarkSize::Smoke, &context).unwrap_err();
+        assert!(refused.to_string().contains("no runner"), "{refused}");
+    }
+    let runnable = oath_benchmarks::benches::runnable();
+    assert_eq!(
+        runnable.len() + oath_benchmarks::benches::AWAITING_RUNNER.len(),
+        Benchmark::ALL.len()
+    );
+    assert!(
+        runnable
+            .iter()
+            .all(|b| !oath_benchmarks::benches::AWAITING_RUNNER.contains(b))
+    );
 }
 
 // A result is compared only with one from its environment, and a file that does

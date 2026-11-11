@@ -50,6 +50,12 @@
 //! A run's record names, beside a `FAILED` outcome, whether its model's answers
 //! were cut off or empty, [`eval::EvalRunRecord::answer_failure`], each a failure
 //! of its own and never a completed turn.
+//!
+//! # Approval fatigue
+//!
+//! [`metrics::MetricName`] names `QUESTIONS_ASKED` and `QUESTIONS_COVERED`, the
+//! questions a case asked its person and the calls a standing answer given earlier
+//! in it covered, which the milestone's computes with a case's scripted person.
 
 #![forbid(unsafe_code)]
 

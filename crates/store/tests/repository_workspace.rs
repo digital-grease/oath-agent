@@ -709,6 +709,8 @@ fn only_a_waiting_turn_resumes() {
                 turn_id: turn.id,
                 status: outcome.turn_status(),
                 outcome,
+                ending: None,
+                usage: None,
             }),
             vec![StateMutation::CompleteTurn {
                 turn_id: turn.id,

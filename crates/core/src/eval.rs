@@ -532,8 +532,10 @@ pub struct RoutingRegretRunEntry {
     pub run_id: String,
 }
 
-/// A runtime benchmark (initial nine, and the tenth). Closed: a benchmark joins
-/// this list with the code that runs it.
+/// A runtime benchmark (initial nine, the tenth, and three of long sessions).
+/// Closed: a benchmark joins this list with the code that runs it, but three,
+/// which joined and run; until then `oath-bench` holds them in its
+/// `AWAITING_RUNNER`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum Benchmark {
@@ -557,11 +559,20 @@ pub enum Benchmark {
     SandboxExec,
     /// A restore point's scans of a folder, each with its record.
     RestorePoint,
+    /// One loop iteration's host overhead with the scripted model, at
+    /// 1,000, 10,000 and 100,000 session events.
+    LoopIteration,
+    /// The store's writer's longest hold, and a concurrent session's commit
+    /// latency meanwhile.
+    WriterHold,
+    /// The share of each call's rendered bytes shared with the call before,
+    /// over a scripted long session.
+    PromptCache,
 }
 
 impl Benchmark {
     /// Every benchmark, order.
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 13] = [
         Self::EventCommit,
         Self::EventFanout,
         Self::ContextCompilation,
@@ -572,6 +583,9 @@ impl Benchmark {
         Self::PythonHostCall,
         Self::SandboxExec,
         Self::RestorePoint,
+        Self::LoopIteration,
+        Self::WriterHold,
+        Self::PromptCache,
     ];
 }
 

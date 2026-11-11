@@ -59,13 +59,19 @@
 //! launch refused for a change names the file; and
 //! [`repository::policy::list_in_force`], every rule not withdrawn, from which a
 //! sign-in as another account to a remote MCP server judges the standing answers
-//! given for it. Added migration 0044, undo's eight tables, and their bare
-//! repositories in [`repository::restore`]: a folder's scans, its restore
-//! points, the restore store's blobs and what holds them, and a person's restore
-//! with the restore points it undoes and the paths it may write, each record
-//! validated as it is written and nothing writing them yet; a restore's plan,
-//! which the one reference walk reads; and a session's deletion that would leave
-//! a restore point or a journal naming it failing at its commit. Added the
+//! given for it. Added operational migration 0045, `usage_readiness`, rebuilding
+//! `python_kernels`, `inference_invocations` and `credential_bindings` to admit
+//! a kernel ended `IDLE` or `EVICTED`, an invocation failed `NOT_FOUND` and a
+//! binding's protected key file, every row kept, and evaluation migration 0012,
+//! rebuilding `benchmark_results` for the three benchmarks of long sessions.
+//! Doctor's eleven new findings are written down and reported from the units
+//! that build what they read. Added migration 0044, undo's eight tables, and
+//! their bare repositories in [`repository::restore`]: a folder's scans, its
+//! restore points, the restore store's blobs and what holds them, and a person's
+//! restore with the restore points it undoes and the paths it may write, each
+//! record validated as it is written and nothing writing them yet; a restore's
+//! plan, which the one reference walk reads; and a session's deletion that would
+//! leave a restore point or a journal naming it failing at its commit. Added the
 //! restore store ([`restore`]), undo's copy of each folder's content under the
 //! data directory's `restore/`, outside the artifact record model: a blob
 //! written and synced to a temporary before the writer is taken, then renamed

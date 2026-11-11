@@ -541,6 +541,11 @@ impl BubblewrapBackend {
                     };
                     push(&["--ro-bind".as_ref(), host.as_os_str(), target]);
                 }
+                // Refused rather than launched without what the spec asks
+                // for, until the unit that places them.
+                MountSource::Toolchain | MountSource::BuildCache => {
+                    return Err(unplaced_refusal(mount));
+                }
                 MountSource::PrivateTmpfs => push(&["--tmpfs".as_ref(), target]),
                 MountSource::Proc => push(&["--proc".as_ref(), target]),
                 MountSource::Dev => push(&["--dev".as_ref(), target]),
@@ -741,6 +746,20 @@ fn refuse_unenforced(spec: &SandboxSpec) -> Result<(), SandboxRefusal> {
         ));
     }
     Ok(())
+}
+
+/// The refusal of a mount this backend does not place yet: a person's
+/// toolchain or their build cache, placed, which judges each folder, maps it
+/// under the sandbox's home and walks it for secrets.
+fn unplaced_refusal(mount: &oath_core::sandbox::SandboxMount) -> SandboxRefusal {
+    SandboxRefusal::new(
+        SandboxDenialReason::RestrictionUnavailable,
+        format!(
+            "the spec mounts a person's toolchain or build cache at {}, which this build does \
+             not place yet",
+            mount.target
+        ),
+    )
 }
 
 /// A spec's network is enforced as it says, or refused.
@@ -1846,6 +1865,41 @@ mod tests {
             egress: None,
             masks: None,
             landlock: None,
+        }
+    }
+
+    // A person's toolchain and build cache are placed from the milestone's;
+    // until then a spec naming either, read-only or writable, at any place, is
+    // refused rather than launched without it.
+    #[test]
+    fn a_toolchain_or_build_cache_mount_is_refused_until_it_is_placed() {
+        for (source, target, access) in [
+            (
+                MountSource::Toolchain,
+                "/home/agent/.rustup",
+                MountAccess::ReadOnly,
+            ),
+            (
+                MountSource::BuildCache,
+                "/home/agent/.cache/oath-build",
+                MountAccess::ReadWrite,
+            ),
+        ] {
+            let mut spec = derive_spec(WorkspaceAccess::ReadWrite, false, &bindings().layout);
+            BubblewrapBackend::options(&spec, &bindings()).unwrap();
+            spec.mounts.push(oath_core::sandbox::SandboxMount {
+                target: target.into(),
+                source,
+                host_path: None,
+                access,
+            });
+            let refused = BubblewrapBackend::options(&spec, &bindings()).unwrap_err();
+            assert_eq!(
+                refused.reason,
+                SandboxDenialReason::RestrictionUnavailable,
+                "{source:?}"
+            );
+            assert!(refused.detail.contains(target), "{}", refused.detail);
         }
     }
 

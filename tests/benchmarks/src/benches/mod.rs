@@ -27,6 +27,25 @@ mod retrieval;
 mod sandbox;
 mod world;
 
+/// The benchmarks named before the code that runs them: three of long sessions,
+/// which joined `Benchmark` and run. Each leaves this list with its runner;
+/// [`run`] refuses each until then, and a run of every benchmark runs the rest.
+pub const AWAITING_RUNNER: &[Benchmark] = &[
+    Benchmark::LoopIteration,
+    Benchmark::WriterHold,
+    Benchmark::PromptCache,
+];
+
+/// Every benchmark this build runs: `Benchmark::ALL` but
+/// [`AWAITING_RUNNER`].
+#[must_use]
+pub fn runnable() -> Vec<Benchmark> {
+    Benchmark::ALL
+        .into_iter()
+        .filter(|b| !AWAITING_RUNNER.contains(b))
+        .collect()
+}
+
 /// What a benchmark is run with.
 #[derive(Debug, Clone)]
 pub struct Context {
@@ -81,6 +100,12 @@ pub fn run(benchmark: Benchmark, size: BenchmarkSize, context: &Context) -> Benc
         Benchmark::PythonHostCall => python::run(size, dir, &context.python_data),
         Benchmark::SandboxExec => sandbox::run(size, dir),
         Benchmark::RestorePoint => restore::run(size, dir),
+        Benchmark::LoopIteration | Benchmark::WriterHold | Benchmark::PromptCache => {
+            Err(crate::BenchError::from_cause(
+                &format!("{benchmark:?}"),
+                "it has no runner until a later version",
+            ))
+        }
     }
 }
 

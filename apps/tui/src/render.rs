@@ -950,6 +950,8 @@ mod tests {
                 created_at: now,
                 updated_at: now,
                 workspace: None,
+                objective: None,
+                unreadable: None,
             },
             root_task: None,
             active_tasks: Vec::new(),
@@ -1206,6 +1208,8 @@ mod tests {
                 created_at: now,
                 updated_at: now,
                 workspace: None,
+                objective: None,
+                unreadable: None,
             },
             root_task: Some(oath_protocol::dto::TaskSummary {
                 task_id,
@@ -1233,6 +1237,7 @@ mod tests {
                 extension: None,
                 taint: Some(taint),
                 arguments: None,
+                reach: Vec::new(),
             }],
             pending_memory_questions: Vec::new(),
             unread_results: Vec::new(),
@@ -1631,6 +1636,7 @@ mod tests {
             arguments: Some(ApprovalArguments::Inline {
                 text: "{\"argv\":[\"ls\"]}".to_owned(),
             }),
+            reach: Vec::new(),
         };
         let mut lines = Lines(Vec::new());
         lines.snapshot(&snapshot_with(vec![pending]), false);
@@ -1719,6 +1725,8 @@ mod tests {
                 created_at: now,
                 updated_at: now,
                 workspace: None,
+                objective: None,
+                unreadable: None,
             },
             root_task: None,
             active_tasks: Vec::new(),

@@ -1527,6 +1527,81 @@ pub struct TurnCompleted {
     pub status: TurnStatus,
     /// Why the loop stopped.
     pub outcome: LoopOutcome,
+    /// Why it ended, in the person's words, the attempts a failure in the
+    /// provider made, and for a turn its host's stop or death interrupted
+    /// that host's last sign of life. Additive and absent for a turn that
+    /// completed, as on every turn written and on every turn until the
+    /// milestone's writes it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ending: Option<crate::session::TurnEnding>,
+    /// What it used, summed over its invocations. Additive and absent on every
+    /// turn until the milestone's (10b) computes it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<crate::session::TurnUsage>,
+}
+
+impl TurnCompleted {
+    /// A turn's end with neither an ending nor a usage, as every turn written.
+    #[must_use]
+    pub const fn plain(turn_id: TurnId, outcome: LoopOutcome) -> Self {
+        Self {
+            turn_id,
+            status: outcome.turn_status(),
+            outcome,
+            ending: None,
+            usage: None,
+        }
+    }
+
+    /// Refuse a turn's end whose parts disagree: a status other than its
+    /// outcome's, an ending for a turn that completed its work, attempts for an
+    /// outcome other than `FAILED`, a host's last sign of life for one not
+    /// `INTERRUPTED`, or an ending or a usage that does not hold.
+    ///
+    /// **Judgment**: a refusal and every stopped outcome may say why in words;
+    /// only a turn that completed or completed its task has nothing to explain,
+    /// "absent for a turn that completed" says.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::error::DomainError`] naming the rule.
+    pub fn validate(&self) -> Result<(), crate::error::DomainError> {
+        let malformed = |field, reason| Err(crate::error::DomainError::Malformed { field, reason });
+        if self.status != self.outcome.turn_status() {
+            return malformed(
+                "TurnCompleted.status",
+                "a turn's status is its outcome's",
+            );
+        }
+        if let Some(ending) = &self.ending {
+            if matches!(
+                self.outcome,
+                LoopOutcome::TurnComplete | LoopOutcome::TaskComplete
+            ) {
+                return malformed(
+                    "TurnCompleted.ending",
+                    "a turn that completed has no ending to explain",
+                );
+            }
+            if !ending.attempts.is_empty() && self.outcome != LoopOutcome::Failed {
+                return malformed(
+                    "TurnCompleted.ending.attempts",
+                    "attempts are named for a turn that failed in the provider",
+                );
+            }
+            if ending.host_last_alive_at.is_some() && self.outcome != LoopOutcome::Interrupted {
+                return malformed(
+                    "TurnCompleted.ending.host_last_alive_at",
+                    "a host's last sign of life is named for a turn it interrupted",
+                );
+            }
+            ending.validate()?;
+        }
+        if let Some(usage) = &self.usage {
+            usage.validate()?;
+        }
+        Ok(())
+    }
 }
 
 // ── Authority ─────────────────────────────────────────────────
@@ -1688,9 +1763,17 @@ pub struct CapabilityGrantReleased {
 /// A daemon writes it at every start, once its store is open; an embedded
 /// command only when its recovery finds something to change. Every change
 /// recovery makes is caused by it.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
-pub struct RecoveryStarted {}
+pub struct RecoveryStarted {
+    /// The last sign of life of the host whose death this recovery settles:
+    /// the later of the heartbeat its `host.lock` record held and the latest
+    /// event before this one. Additive and absent on every recovery written,
+    /// and on every one until the milestone's, so a recovery written before
+    /// reads back with its own bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_host_last_alive_at: Option<Timestamp>,
+}
 
 /// A host's recovery at start finished, before the host accepted work.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -3102,6 +3185,33 @@ pub struct TaskTainted {
     pub from_task_id: Option<crate::ids::TaskId>,
 }
 
+/// A daemon at its start did not continue an interrupted task by itself,
+/// and the task waits for its person's `oath session resume`. Display form
+/// `TaskContinuationHeld`.
+///
+/// On the session's stream, the daemon as principal, recorded once per
+/// task held. Names the task, the interrupted turn, why it was held, how
+/// long its host was down where that was measured, and how many of its
+/// latest turns were interrupted in a row. Exposed to clients, a person's to
+/// see on their session. Payload only until the milestone's.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct TaskContinuationHeld {
+    /// The task that waits.
+    pub task_id: crate::ids::TaskId,
+    /// The turn its host's stop or death interrupted.
+    pub turn_id: TurnId,
+    /// Why it was not continued.
+    pub reason: crate::session::ContinuationHeldReason,
+    /// From the interrupted host's last sign of life to this daemon's start,
+    /// in seconds; absent where no sign of life was recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub down_seconds: Option<u64>,
+    /// How many of its latest turns were interrupted in a row, this one
+    /// among them.
+    pub in_a_row: u32,
+}
+
 impl From<&crate::task::TaskTaint> for TaskTainted {
     fn from(taint: &crate::task::TaskTaint) -> Self {
         Self {
@@ -3828,6 +3938,9 @@ pub enum DomainEvent {
     /// See [`TaskTainted`].
     #[serde(rename = "task.tainted")]
     TaskTainted(TaskTainted),
+    /// See [`TaskContinuationHeld`].
+    #[serde(rename = "task.continuation.held")]
+    TaskContinuationHeld(TaskContinuationHeld),
     /// See [`WorkspaceInstructionAccepted`].
     #[serde(rename = "workspace.instruction.accepted")]
     WorkspaceInstructionAccepted(WorkspaceInstructionAccepted),
@@ -4193,6 +4306,7 @@ impl DomainEvent {
             Self::IntegrationSignedIn(_) => "integration.signed_in",
             Self::IntegrationSignedOut(_) => "integration.signed_out",
             Self::TaskTainted(_) => "task.tainted",
+            Self::TaskContinuationHeld(_) => "task.continuation.held",
             Self::WorkspaceInstructionAccepted(_) => "workspace.instruction.accepted",
             Self::WorkspaceInstructionChanged(_) => "workspace.instruction.changed",
             Self::IntegrationSignInRequested(_) => "integration.sign_in.requested",
@@ -4484,8 +4598,33 @@ mod tests {
             }),
             DomainEvent::TurnCompleted(TurnCompleted {
                 turn_id: TurnId::generate(),
-                status: TurnStatus::Completed,
-                outcome: LoopOutcome::TurnComplete,
+                status: TurnStatus::Failed,
+                outcome: LoopOutcome::Failed,
+                ending: Some(crate::session::TurnEnding {
+                    detail: "the provider failed on box (127.0.0.1): connection refused".into(),
+                    attempts: vec![crate::session::TurnAttempt::new(
+                        crate::ids::DeploymentId::generate(),
+                        "box",
+                        Some("127.0.0.1"),
+                        crate::inference::RetryReason::Network,
+                        Some("connection refused"),
+                    )],
+                    host_last_alive_at: None,
+                }),
+                usage: Some(crate::session::TurnUsage {
+                    input_tokens: 12_300,
+                    output_tokens: 1_100,
+                    reasoning_tokens: None,
+                    cached_input_tokens: Some(8_000),
+                    cache_write_tokens: None,
+                    cost_micros: None,
+                    priced: crate::session::Priced::Unpriced,
+                    invocations: 2,
+                    context: Some(crate::session::ContextFill {
+                        input_tokens: 68_000,
+                        context_limit: 200_000,
+                    }),
+                }),
             }),
             DomainEvent::CapabilityGrantIssued(CapabilityGrantIssued {
                 grant_id: GrantId::generate(),
@@ -5154,7 +5293,9 @@ mod tests {
                 grant_id: GrantId::generate(),
                 operation_id: OperationId::generate(),
             }),
-            DomainEvent::RecoveryStarted(RecoveryStarted {}),
+            DomainEvent::RecoveryStarted(RecoveryStarted {
+                previous_host_last_alive_at: Some(Timestamp::UNIX_EPOCH),
+            }),
             DomainEvent::RecoveryCompleted(RecoveryCompleted {
                 counts: RecoveryCounts {
                     turns_interrupted: 1,
@@ -5292,6 +5433,13 @@ mod tests {
                 integration_id: crate::ids::ExtensionId::generate(),
                 operation_id: Some(OperationId::generate()),
                 from_task_id: Some(crate::ids::TaskId::generate()),
+            }),
+            DomainEvent::TaskContinuationHeld(TaskContinuationHeld {
+                task_id: crate::ids::TaskId::generate(),
+                turn_id: TurnId::generate(),
+                reason: crate::session::ContinuationHeldReason::DownTooLong,
+                down_seconds: Some(11_520),
+                in_a_row: 1,
             }),
             DomainEvent::WorkspaceInstructionAccepted(WorkspaceInstructionAccepted {
                 workspace_id: WorkspaceId::generate(),
@@ -5838,11 +5986,12 @@ mod tests {
                 DomainEvent::WorkspaceRestored(_) => 150,
                 DomainEvent::RestoreRolledBack(_) => 151,
                 DomainEvent::RestorePointsExpired(_) => 152,
+                DomainEvent::TaskContinuationHeld(_) => 153,
             }
         }
         let listed: std::collections::BTreeSet<usize> =
             all_variants().iter().map(ordinal).collect();
-        assert_eq!(listed.len(), 153);
+        assert_eq!(listed.len(), 154);
     }
 
     // A message that was not cut off and a listing that changed no definition,
@@ -6084,8 +6233,9 @@ mod tests {
         // taint and an instruction file's acceptance, 's instruction file read
         // changed; held sign-in, its decline and the collection; tools accepted
         // and an account changed; restore point taken, closed and expired, and
-        // a restore started, completed and rolled back.
-        assert_eq!(all_variants().len(), 153);
+        // a restore started, completed and rolled back; task held for its
+        // person.
+        assert_eq!(all_variants().len(), 154);
     }
 
     #[test]
@@ -6303,6 +6453,7 @@ mod tests {
                 "session.user_message.received",
                 "skill.activated",
                 "skill.reference.loaded",
+                "task.continuation.held",
                 "task.created",
                 "task.deliverable.produced",
                 "task.state.updated",
@@ -6829,5 +6980,174 @@ mod tests {
             serde_json::from_value::<TaskTainted>(wire).unwrap(),
             prompted
         );
+    }
+
+    // A turn's end written, with neither an ending nor a usage, and a
+    // recovery's start with no previous host's last sign of life, read back
+    // with their own bytes; the new fields are additive, and no schema version
+    // moves.
+    #[test]
+    fn a_turns_end_and_a_recoverys_start_written_before_keep_their_bytes() {
+        let turn = TurnId::generate();
+        let older = format!(r#"{{"turn_id":"{turn}","status":"FAILED","outcome":"INTERRUPTED"}}"#);
+        let read: TurnCompleted = serde_json::from_str(&older).unwrap();
+        assert_eq!(read.ending, None);
+        assert_eq!(read.usage, None);
+        assert_eq!(serde_json::to_string(&read).unwrap(), older);
+        assert_eq!(read, TurnCompleted::plain(turn, LoopOutcome::Interrupted));
+        let older = "{}";
+        let read: RecoveryStarted = serde_json::from_str(older).unwrap();
+        assert_eq!(read, RecoveryStarted::default());
+        assert_eq!(serde_json::to_string(&read).unwrap(), older);
+        let named = RecoveryStarted {
+            previous_host_last_alive_at: Some(Timestamp::UNIX_EPOCH),
+        };
+        let text = serde_json::to_string(&named).unwrap();
+        assert!(text.contains("previous_host_last_alive_at"), "{text}");
+        assert_eq!(
+            serde_json::from_str::<RecoveryStarted>(&text).unwrap(),
+            named
+        );
+        assert_eq!(
+            DomainEvent::RecoveryStarted(named).schema_version(),
+            SchemaVersion::V1
+        );
+        let ended = TurnCompleted {
+            ending: Some(crate::session::TurnEnding::new("the host stopped")),
+            ..TurnCompleted::plain(TurnId::generate(), LoopOutcome::Interrupted)
+        };
+        let text = serde_json::to_string(&ended).unwrap();
+        assert!(
+            text.contains(r#""ending":{"detail":"the host stopped"}"#),
+            "{text}"
+        );
+        assert!(!text.contains("usage"), "{text}");
+        assert_eq!(serde_json::from_str::<TurnCompleted>(&text).unwrap(), ended);
+        assert_eq!(
+            DomainEvent::TurnCompleted(ended).schema_version(),
+            SchemaVersion::V1
+        );
+    }
+
+    // A turn's end holds together: its status is its outcome's, a turn that
+    // completed explains nothing, attempts are a failure's, a host's last sign
+    // of life an interruption's, and what it carries holds within its bounds.
+    #[test]
+    fn a_turns_end_says_why_only_where_it_has_something_to_explain() {
+        let turn = TurnId::generate();
+        let with = |outcome: LoopOutcome, ending: crate::session::TurnEnding| TurnCompleted {
+            ending: Some(ending),
+            ..TurnCompleted::plain(turn, outcome)
+        };
+        let attempt = crate::session::TurnAttempt::new(
+            crate::ids::DeploymentId::generate(),
+            "box",
+            Some("127.0.0.1"),
+            crate::inference::RetryReason::NotFound,
+            Some("model not found"),
+        );
+        for outcome in LoopOutcome::all()
+            .iter()
+            .copied()
+            .filter(|o| o.is_terminal())
+        {
+            assert!(
+                TurnCompleted::plain(turn, outcome).validate().is_ok(),
+                "{outcome:?}"
+            );
+        }
+        let mut wrong = TurnCompleted::plain(turn, LoopOutcome::Failed);
+        wrong.status = TurnStatus::Completed;
+        assert!(wrong.validate().is_err(), "a status is its outcome's");
+        for outcome in [LoopOutcome::TurnComplete, LoopOutcome::TaskComplete] {
+            assert!(
+                with(outcome, crate::session::TurnEnding::new("done"))
+                    .validate()
+                    .is_err(),
+                "{outcome:?} has nothing to explain"
+            );
+        }
+        for outcome in [
+            LoopOutcome::Failed,
+            LoopOutcome::Cancelled,
+            LoopOutcome::Refused,
+            LoopOutcome::BudgetExhausted,
+            LoopOutcome::PolicyBlocked,
+            LoopOutcome::Interrupted,
+        ] {
+            assert!(
+                with(outcome, crate::session::TurnEnding::new("why"))
+                    .validate()
+                    .is_ok(),
+                "{outcome:?}"
+            );
+        }
+        let mut failed = crate::session::TurnEnding::new("every deployment failed");
+        failed.attempts = vec![attempt];
+        assert!(with(LoopOutcome::Failed, failed.clone()).validate().is_ok());
+        assert!(
+            with(LoopOutcome::Cancelled, failed.clone())
+                .validate()
+                .is_err(),
+            "attempts are a failure's"
+        );
+        failed.attempts[0].endpoint_host = Some("box/v1?key=1".into());
+        assert!(
+            with(LoopOutcome::Failed, failed).validate().is_err(),
+            "the ending's own rules hold"
+        );
+        let mut stopped = crate::session::TurnEnding::new("the daemon stopped");
+        stopped.host_last_alive_at = Some(Timestamp::UNIX_EPOCH);
+        assert!(
+            with(LoopOutcome::Interrupted, stopped.clone())
+                .validate()
+                .is_ok()
+        );
+        assert!(
+            with(LoopOutcome::Failed, stopped).validate().is_err(),
+            "a host's last sign of life is an interruption's"
+        );
+        let unpriced_cost = TurnCompleted {
+            usage: Some(crate::session::TurnUsage {
+                input_tokens: 1,
+                output_tokens: 1,
+                reasoning_tokens: None,
+                cached_input_tokens: None,
+                cache_write_tokens: None,
+                cost_micros: Some(0),
+                priced: crate::session::Priced::Unpriced,
+                invocations: 1,
+                context: None,
+            }),
+            ..TurnCompleted::plain(turn, LoopOutcome::TurnComplete)
+        };
+        assert!(
+            unpriced_cost.validate().is_err(),
+            "the usage's own rules hold"
+        );
+    }
+
+    // A task held for its person names the task, the interrupted turn, why, how
+    // long its host was down where measured, and how many in a row; its durable
+    // identifier is.
+    #[test]
+    fn a_held_task_names_why_and_how_long_its_host_was_down() {
+        let held = TaskContinuationHeld {
+            task_id: crate::ids::TaskId::generate(),
+            turn_id: TurnId::generate(),
+            reason: crate::session::ContinuationHeldReason::InterruptedRepeatedly,
+            down_seconds: None,
+            in_a_row: 3,
+        };
+        let wire = serde_json::to_value(&held).unwrap();
+        assert_eq!(wire["reason"], "INTERRUPTED_REPEATEDLY");
+        assert!(wire.get("down_seconds").is_none(), "{wire}");
+        assert_eq!(
+            serde_json::from_value::<TaskContinuationHeld>(wire).unwrap(),
+            held
+        );
+        let event = DomainEvent::TaskContinuationHeld(held);
+        assert_eq!(event.type_name(), "task.continuation.held");
+        assert!(event.referenced_artifacts().is_empty());
     }
 }

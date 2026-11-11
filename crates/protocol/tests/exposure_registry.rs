@@ -85,6 +85,8 @@ fn samples() -> Vec<DomainEvent> {
             turn_id: TurnId::generate(),
             status: TurnStatus::Completed,
             outcome: LoopOutcome::TurnComplete,
+            ending: None,
+            usage: None,
         }),
         DomainEvent::TurnWaiting(TurnWaiting {
             integration_id: None,
@@ -322,7 +324,19 @@ fn samples() -> Vec<DomainEvent> {
             "src/lib.rs changed since the plan; look again",
             PrincipalId::generate(),
         )),
+        DomainEvent::TaskContinuationHeld(held()),
     ]
+}
+
+/// A task its daemon held, its host down three hours.
+fn held() -> oath_core::event::TaskContinuationHeld {
+    oath_core::event::TaskContinuationHeld {
+        task_id: TaskId::generate(),
+        turn_id: TurnId::generate(),
+        reason: oath_core::session::ContinuationHeldReason::DownTooLong,
+        down_seconds: Some(11_520),
+        in_a_row: 1,
+    }
 }
 
 /// A turn's first span's restore point, partial, a large ignored
@@ -1113,4 +1127,99 @@ fn a_restores_frames_name_identities_and_counts_and_never_a_digest() {
     assert_eq!(public_name(&expired), None);
     assert!(WITHHELD.contains(&"workspace.restore_point.expired"));
     assert!(oath_protocol::event_body(&expired).is_none());
+}
+
+// A turn's ending and usage cross on `turn.completed`, already exposed, each
+// absent when the turn has none, its attempts naming a deployment by its
+// configured name and never its identity, every vocabulary the wire's own; and
+// a task held for its person is exposed, naming why and how long, and nothing
+// of the host.
+#[test]
+fn a_turns_ending_and_usage_and_a_held_task_cross_naming_no_deployment_identity() {
+    let deployment = oath_core::ids::DeploymentId::generate();
+    let mut ending = oath_core::session::TurnEnding::new(
+        "the provider failed on box (127.0.0.1): connection refused",
+    );
+    ending.attempts = vec![oath_core::session::TurnAttempt::new(
+        deployment,
+        "box",
+        Some("127.0.0.1"),
+        oath_core::inference::RetryReason::NotFound,
+        Some("model not found"),
+    )];
+    let completed = TurnCompleted {
+        ending: Some(ending),
+        usage: Some(oath_core::session::TurnUsage {
+            input_tokens: 12_300,
+            output_tokens: 1_100,
+            reasoning_tokens: None,
+            cached_input_tokens: Some(8_000),
+            cache_write_tokens: None,
+            cost_micros: None,
+            priced: oath_core::session::Priced::Unpriced,
+            invocations: 2,
+            context: Some(oath_core::session::ContextFill {
+                input_tokens: 68_000,
+                context_limit: 200_000,
+            }),
+        }),
+        ..TurnCompleted::plain(TurnId::generate(), LoopOutcome::Failed)
+    };
+    let body = oath_protocol::event_body(&DomainEvent::TurnCompleted(completed)).expect("exposed");
+    let text = body.to_string();
+    assert!(
+        !text.contains(&deployment.to_string()),
+        "no deployment identity: {text}"
+    );
+    assert!(!text.contains("deployment_id"), "{text}");
+    let attempt = &body["ending"]["attempts"][0];
+    assert_eq!(attempt["deployment"], "box");
+    assert_eq!(attempt["endpoint_host"], "127.0.0.1");
+    assert_eq!(attempt["error_class"], "NOT_FOUND");
+    assert_eq!(attempt["message"], "model not found");
+    assert!(body["ending"].get("host_last_alive_at").is_none(), "{text}");
+    assert_eq!(body["usage"]["priced"], "UNPRICED");
+    assert!(
+        body["usage"].get("cost_micros").is_none(),
+        "not priced is no cost: {text}"
+    );
+    assert_eq!(body["usage"]["context"]["context_limit"], 200_000);
+    assert!(body["usage"].get("reasoning_tokens").is_none(), "{text}");
+
+    let plain = TurnCompleted::plain(TurnId::generate(), LoopOutcome::TurnComplete);
+    let body = oath_protocol::event_body(&DomainEvent::TurnCompleted(plain)).expect("exposed");
+    assert!(
+        body.get("ending").is_none() && body.get("usage").is_none(),
+        "{body}"
+    );
+
+    let held = held();
+    let event = DomainEvent::TaskContinuationHeld(held.clone());
+    assert_eq!(public_name(&event), Some(PublicEvent::TaskContinuationHeld));
+    assert_eq!(
+        PublicEvent::TaskContinuationHeld.as_str(),
+        "task.continuation.held"
+    );
+    assert!(!WITHHELD.contains(&"task.continuation.held"));
+    let body = oath_protocol::event_body(&event).expect("exposed");
+    assert_eq!(
+        body,
+        serde_json::json!({
+            "task_id": held.task_id,
+            "turn_id": held.turn_id,
+            "reason": "DOWN_TOO_LONG",
+            "down_seconds": 11_520,
+            "in_a_row": 1,
+        })
+    );
+    let repeated = oath_core::event::TaskContinuationHeld {
+        reason: oath_core::session::ContinuationHeldReason::InterruptedRepeatedly,
+        down_seconds: None,
+        in_a_row: 3,
+        ..held
+    };
+    let body =
+        oath_protocol::event_body(&DomainEvent::TaskContinuationHeld(repeated)).expect("exposed");
+    assert_eq!(body["reason"], "INTERRUPTED_REPEATEDLY");
+    assert!(body.get("down_seconds").is_none(), "{body}");
 }

@@ -475,7 +475,7 @@ fn an_unreferenced_artifact_past_the_grace_is_removed_record_and_blob_and_record
             NewEvent::builder(
                 StreamRef::system(),
                 clock.now(),
-                DomainEvent::RecoveryStarted(oath_core::event::RecoveryStarted {}),
+                DomainEvent::RecoveryStarted(oath_core::event::RecoveryStarted::default()),
             )
             .build()
         }

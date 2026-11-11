@@ -213,6 +213,17 @@ pub enum Method {
     /// Explain why a policy decision came out the way it did.
     #[serde(rename = "policy.explain")]
     PolicyExplain,
+    /// The person's standing rules, each with where it came from and
+    /// whether it is withdrawn. A read, of an identified connection's, a person
+    /// seeing their own. Declared with no shape, answered `NOT_IMPLEMENTED`
+    /// until its eleventh serves it.
+    #[serde(rename = "policy.rules")]
+    PolicyRules,
+    /// Withdraw a standing rule, so the next identical call asks again: the
+    /// person's act on authority, recorded by `policy.rule.revoked`. Declared
+    /// with no shape, answered `NOT_IMPLEMENTED` until its eleventh serves it.
+    #[serde(rename = "policy.rule.revoke")]
+    PolicyRuleRevoke,
 
     /// Trust a workspace's directory..
     #[serde(rename = "workspace.trust")]
@@ -223,6 +234,11 @@ pub enum Method {
     /// Revoke a grant.
     #[serde(rename = "grant.revoke")]
     GrantRevoke,
+    /// The live grants, each with where it came from: an answer, a file or
+    /// the default set. A read, of an identified connection's. Declared with no
+    /// shape, answered `NOT_IMPLEMENTED` until its eleventh serves it.
+    #[serde(rename = "grant.list")]
+    GrantList,
 
     /// Settle an operation whose outcome is `UNKNOWN` as having happened or
     /// not: the person's act.
@@ -286,6 +302,15 @@ pub enum Method {
     /// what was shown changed since. The person's act on authority.
     #[serde(rename = "integration.tools.accept")]
     IntegrationToolsAccept,
+
+    /// Stop the daemon: its running root turns interrupted at their next
+    /// safe boundary, never cancelled, its kernels saved, no sandbox left;
+    /// answered once the wind-down has begun. An act on the host by the local
+    /// user, sent only by an identified connection whose peer is the daemon's
+    /// own user. Declared with no shape, answered `NOT_IMPLEMENTED` until its
+    /// fifth serves it.
+    #[serde(rename = "daemon.stop")]
+    DaemonStop,
 }
 
 impl Method {
@@ -336,9 +361,12 @@ impl Method {
             Self::TraceInspect => "trace.inspect",
             Self::ConfigInspect => "config.inspect",
             Self::PolicyExplain => "policy.explain",
+            Self::PolicyRules => "policy.rules",
+            Self::PolicyRuleRevoke => "policy.rule.revoke",
             Self::WorkspaceTrust => "workspace.trust",
             Self::WorkspaceUntrust => "workspace.untrust",
             Self::GrantRevoke => "grant.revoke",
+            Self::GrantList => "grant.list",
             Self::OperationResolve => "operation.resolve",
             Self::ApprovalPresent => "approval.present",
             Self::SessionOfferServers => "session.offer_servers",
@@ -350,6 +378,7 @@ impl Method {
             Self::InstructionsShow => "instructions.show",
             Self::ApprovalInspect => "approval.inspect",
             Self::IntegrationToolsAccept => "integration.tools.accept",
+            Self::DaemonStop => "daemon.stop",
         }
     }
 
@@ -400,9 +429,12 @@ impl Method {
             Self::TraceInspect,
             Self::ConfigInspect,
             Self::PolicyExplain,
+            Self::PolicyRules,
+            Self::PolicyRuleRevoke,
             Self::WorkspaceTrust,
             Self::WorkspaceUntrust,
             Self::GrantRevoke,
+            Self::GrantList,
             Self::OperationResolve,
             Self::ApprovalPresent,
             Self::SessionOfferServers,
@@ -414,6 +446,7 @@ impl Method {
             Self::InstructionsShow,
             Self::ApprovalInspect,
             Self::IntegrationToolsAccept,
+            Self::DaemonStop,
         ]
     }
 
@@ -3280,7 +3313,36 @@ mod tests {
     // The two undo methods under their wire names, the listing a read and the
     // undo the person's act on authority; an undo names one target by one key,
     // its lists and flags absent when empty, and with no plan it is a preview;
-    // its answer is a plan or a restore, each by its own key.
+    // its answer is a plan or a restore, each by its own key. The four methods
+    // usage readiness adds are declared under their wire names and have no
+    // shape yet, so a daemon answers each `NOT_IMPLEMENTED` until the unit that
+    // serves it, whatever it is sent.
+    #[test]
+    fn usage_readinesss_methods_are_declared_and_shaped_by_their_units() {
+        for (method, name) in [
+            (Method::DaemonStop, "daemon.stop"),
+            (Method::PolicyRules, "policy.rules"),
+            (Method::PolicyRuleRevoke, "policy.rule.revoke"),
+            (Method::GrantList, "grant.list"),
+        ] {
+            assert_eq!(method.as_str(), name);
+            assert!(Method::all().contains(&method), "{name} is declared");
+            assert!(!method.has_typed_shape(), "{name} has no shape yet");
+            assert_eq!(
+                serde_json::to_value(method).unwrap(),
+                serde_json::json!(name)
+            );
+            assert!(
+                serde_json::from_value::<Request>(serde_json::json!({
+                    "method": name,
+                    "params": {}
+                }))
+                .is_err(),
+                "{name} parses as no typed request"
+            );
+        }
+    }
+
     #[test]
     fn undo_and_its_listing_are_declared_under_their_wire_names() {
         let session_id = SessionId::generate();

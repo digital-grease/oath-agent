@@ -360,7 +360,7 @@ async fn a_restore_is_refused_while_its_folder_is_busy() {
             NewEvent::builder(
                 StreamRef::session(other),
                 lab.clock.now(),
-                DomainEvent::RecoveryStarted(oath_core::event::RecoveryStarted {}),
+                DomainEvent::RecoveryStarted(oath_core::event::RecoveryStarted::default()),
             )
             .build(),
             vec![StateMutation::CompleteTurn {
@@ -1136,7 +1136,7 @@ pub(crate) fn a_redo_by_hand(
             NewEvent::builder(
                 StreamRef::system(),
                 lab.clock.now(),
-                DomainEvent::RecoveryStarted(oath_core::event::RecoveryStarted {}),
+                DomainEvent::RecoveryStarted(oath_core::event::RecoveryStarted::default()),
             )
             .build(),
             vec![StateMutation::InsertRestoreJournal {

@@ -876,6 +876,40 @@ async fn cancelling_a_session_is_answered_whether_or_not_it_was_working() {
     harness.stop().await;
 }
 
+// The four methods usage readiness declares are answered `NOT_IMPLEMENTED`
+// until the units that serve them, a daemon's stop among them: declaring one
+// serves nothing, stops nothing and withdraws nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn usage_readinesss_methods_are_answered_not_implemented_until_they_are_served() {
+    let harness = Harness::start().await;
+    for method in [
+        "daemon.stop",
+        "policy.rules",
+        "policy.rule.revoke",
+        "grant.list",
+    ] {
+        let response = harness
+            .raw_call(
+                method,
+                oath_protocol::envelope::ProtocolVersion::CURRENT.major,
+            )
+            .await;
+        let error = response.error.expect("an unserved method is an error");
+        assert_eq!(error.code, ProtocolErrorCode::NotImplemented, "{method}");
+        assert!(error.message.contains(method), "{}", error.message);
+        assert!(response.result.is_none());
+    }
+    // And the daemon still serves: nothing above stopped it.
+    let response = harness
+        .raw_call(
+            "session.list",
+            oath_protocol::envelope::ProtocolVersion::CURRENT.major,
+        )
+        .await;
+    assert!(response.error.is_none(), "{:?}", response.error);
+    harness.stop().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_method_not_yet_served_says_when_it_arrives() {
     // A method the protocol declares and this build does not serve is answered

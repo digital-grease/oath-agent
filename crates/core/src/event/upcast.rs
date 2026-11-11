@@ -394,6 +394,8 @@ mod tests {
             turn_id: TurnId::generate(),
             status: TurnStatus::Completed,
             outcome: LoopOutcome::TurnComplete,
+            ending: None,
+            usage: None,
         });
         let err = registry
             .decode(

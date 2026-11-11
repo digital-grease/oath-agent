@@ -174,6 +174,15 @@ impl CredentialResolver for HostCredentialResolver {
                             .to_owned(),
                     });
                 }
+                // A protected key file is read, which writes and judges it;
+                // until then it is refused rather than read by a guess at its
+                // place.
+                CredentialSource::ProtectedFile => {
+                    return Err(CredentialError::Invalid {
+                        binding: name.to_owned(),
+                        detail: "a protected key file is not read by this build".to_owned(),
+                    });
+                }
                 // An MCP server's OAuth session is renewed as it is used, by
                 // the token source the runtime gives the gateway, never read
                 // here as if it were a key.
@@ -375,6 +384,29 @@ mod tests {
             error,
             CredentialError::NotFound { sources: 1, .. }
         ));
+    }
+
+    // The protected key file is read from the milestone's; until then a binding
+    // that reaches it is refused, never passed over to the variable behind it,
+    // and a keyring entry before it still wins.
+    #[test]
+    fn a_protected_key_file_is_refused_until_it_is_read() {
+        let mut sources = sources(true);
+        sources.insert(1, CredentialSource::ProtectedFile);
+        let error = resolver(FakeKeyring::default(), &[("ANTHROPIC_API_KEY", "from-env")])
+            .resolve("anthropic", &sources)
+            .unwrap_err();
+        assert!(
+            matches!(error, CredentialError::Invalid { .. }),
+            "{error:?}"
+        );
+        let secret = resolver(
+            keyring_with("from-keyring"),
+            &[("ANTHROPIC_API_KEY", "from-env")],
+        )
+        .resolve("anthropic", &sources)
+        .unwrap();
+        assert_eq!(secret.expose_to_send(), "from-keyring");
     }
 
     #[test]

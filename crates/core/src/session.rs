@@ -8,7 +8,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::checkpoint::{GlobalSeqRange, LedgerCursor};
 use crate::ids::{
-    AgentId, EventId, PersonQuestionId, PrincipalId, SessionId, TaskId, TurnId, WorkerId,
+    AgentId, DeploymentId, EventId, PersonQuestionId, PrincipalId, SessionId, TaskId, TurnId,
+    WorkerId,
 };
 use crate::time::Timestamp;
 
@@ -540,6 +541,315 @@ pub struct Turn {
     pub trigger_event_id: EventId,
 }
 
+/// Why a turn ended, in the person's words, carried by `turn.completed` as
+/// `ending?`.
+///
+/// Beside the outcome, never in its place: [`LoopOutcome`] says why the loop
+/// stopped as a closed value, and this says it in words, which attempts a
+/// failure in the provider made, and, for a turn its host's stop or death
+/// interrupted, when that host last showed it was alive. Absent for a turn
+/// that completed. Explanatory, never authorizing.
+///
+/// As built, the record alone: the runtime writes its detail and attempts from
+/// the milestone's, and its `host_last_alive_at?` from its fourteenth.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct TurnEnding {
+    /// The reason in the person's words, the text an in-process command
+    /// prints, passed through [`crate::secret::redact`] and kept to
+    /// [`TurnEnding::DETAIL_CHARS`].
+    pub detail: String,
+    /// For a failure in the provider, each attempt the chain made, in order,
+    /// at most [`TurnEnding::ATTEMPTS`]; empty otherwise and left out of the
+    /// serialization.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attempts: Vec<TurnAttempt>,
+    /// For a turn recovery or a daemon's stop ended
+    /// [`LoopOutcome::Interrupted`], the last sign of life of the host that
+    /// ran it: the later of its heartbeat and its latest event. Absent
+    /// otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_last_alive_at: Option<Timestamp>,
+}
+
+/// One attempt of a failed chain, as a turn's ending names it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct TurnAttempt {
+    /// The deployment tried.
+    pub deployment_id: DeploymentId,
+    /// Its configured name, as `models.toml` gives it, which the person's
+    /// words name. **Judgment**: recorded beside the identity, since a client is
+    /// shown the name and never a deployment's identity.
+    pub deployment: String,
+    /// The endpoint's host, never its path, query or credential; absent for
+    /// a deployment with no endpoint of its own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub endpoint_host: Option<String>,
+    /// The class of its failure.
+    pub error_class: crate::inference::RetryReason,
+    /// The provider's or the transport's message, redacted and kept to
+    /// [`TurnAttempt::MESSAGE_CHARS`]; absent when there was none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+}
+
+/// What a turn used, summed over its invocations, carried by
+/// `turn.completed` as `usage?`.
+///
+/// As built, the record alone: the runtime computes it from the milestone's
+/// (10b).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct TurnUsage {
+    /// Tokens sent.
+    pub input_tokens: u64,
+    /// Tokens generated.
+    pub output_tokens: u64,
+    /// Reasoning tokens billed apart, summed over the invocations that
+    /// reported them; absent when none did, which is not zero.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_tokens: Option<u64>,
+    /// Input tokens served from the provider's cache, as `reasoning_tokens`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cached_input_tokens: Option<u64>,
+    /// Tokens written to the provider's cache, as `reasoning_tokens`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_write_tokens: Option<u64>,
+    /// The turn's cost in micro-units, present exactly when `priced` is
+    /// [`Priced::Priced`]: an unpriced turn has no cost, never a cost of
+    /// zero, and a plan's is told as the plan.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost_micros: Option<u64>,
+    /// Whether it has a price.
+    pub priced: Priced,
+    /// How many model invocations it made.
+    pub invocations: u64,
+    /// The last call's input against its route's window, when the turn made
+    /// a call whose manifest named one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context: Option<ContextFill>,
+}
+
+/// How full a route's window was: the last call's input tokens against the
+/// window its manifest named (`context_limit`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct ContextFill {
+    /// The last call's input tokens.
+    pub input_tokens: u64,
+    /// Its route's window, more than zero.
+    pub context_limit: u64,
+}
+
+/// Whether a turn's usage has a price. Closed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum Priced {
+    /// Every invocation had a cost, and the turn's is their sum.
+    Priced,
+    /// Some invocation's deployment declared no price, so the turn has none:
+    /// shown as "not priced", never as zero.
+    Unpriced,
+    /// Its calls were covered by the plan of the account they were made
+    /// with (`PLAN`).
+    Plan,
+}
+
+impl Priced {
+    /// Every member, for exhaustive vocabulary checks.
+    #[must_use]
+    pub const fn all() -> &'static [Self] {
+        &[Self::Priced, Self::Unpriced, Self::Plan]
+    }
+}
+
+/// Why a daemon did not continue an interrupted task by itself, as
+/// `task.continuation.held` records it. Closed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum ContinuationHeldReason {
+    /// Its host was down for an hour or more, so the intent is stale and the
+    /// person decides.
+    DownTooLong,
+    /// Its latest turns were interrupted three times in a row (rule).
+    InterruptedRepeatedly,
+}
+
+impl ContinuationHeldReason {
+    /// Every member, for exhaustive vocabulary checks.
+    #[must_use]
+    pub const fn all() -> &'static [Self] {
+        &[Self::DownTooLong, Self::InterruptedRepeatedly]
+    }
+}
+
+/// Redact `text` and keep it to `chars` characters, the last of them `…`
+/// when it was cut.
+fn bounded_words(text: &str, chars: usize) -> String {
+    let redacted = crate::secret::redact(text);
+    match redacted.char_indices().nth(chars.saturating_sub(1)) {
+        Some((at, _)) if redacted[at..].chars().nth(1).is_some() => {
+            format!("{}…", &redacted[..at])
+        }
+        _ => redacted.into_owned(),
+    }
+}
+
+impl TurnEnding {
+    /// The most characters a turn's `detail` records.
+    ///
+    /// **Provisional**: a reason in words is a sentence or two; the provider's
+    /// own message rides on each attempt, kept to its own bound, so the record
+    /// is never refused for its size.
+    pub const DETAIL_CHARS: usize = 1_000;
+
+    /// The most attempts an ending names: the chain's own bound of six.
+    pub const ATTEMPTS: usize = 6;
+
+    /// An ending saying `detail`, redacted and kept to
+    /// [`Self::DETAIL_CHARS`], with no attempts and no host's last sign of
+    /// life.
+    #[must_use]
+    pub fn new(detail: &str) -> Self {
+        Self {
+            detail: bounded_words(detail, Self::DETAIL_CHARS),
+            attempts: Vec::new(),
+            host_last_alive_at: None,
+        }
+    }
+
+    /// Refuse an ending that does not say why within its bounds: an empty
+    /// or overlong detail, more than [`Self::ATTEMPTS`] attempts, or an
+    /// attempt of its own that does not hold.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::error::DomainError`] naming the rule.
+    pub fn validate(&self) -> Result<(), crate::error::DomainError> {
+        if self.detail.trim().is_empty() {
+            return Err(crate::error::DomainError::Empty {
+                field: "TurnEnding.detail",
+            });
+        }
+        let chars = self.detail.chars().count();
+        if chars > Self::DETAIL_CHARS {
+            return Err(crate::error::DomainError::TooLarge {
+                field: "TurnEnding.detail",
+                limit: Self::DETAIL_CHARS as u64,
+                actual: chars as u64,
+            });
+        }
+        if self.attempts.len() > Self::ATTEMPTS {
+            return Err(crate::error::DomainError::TooLarge {
+                field: "TurnEnding.attempts",
+                limit: Self::ATTEMPTS as u64,
+                actual: self.attempts.len() as u64,
+            });
+        }
+        self.attempts.iter().try_for_each(TurnAttempt::validate)
+    }
+}
+
+impl TurnAttempt {
+    /// The most characters an attempt's `message` records.
+    ///
+    /// **Provisional**: enough for a provider's error line, and six of them
+    /// stay well within an event's bound.
+    pub const MESSAGE_CHARS: usize = 300;
+
+    /// The longest host an attempt names, DNS's own bound.
+    pub const HOST_BYTES: usize = 253;
+
+    /// An attempt of `deployment`, its `message` redacted and kept to
+    /// [`Self::MESSAGE_CHARS`].
+    #[must_use]
+    pub fn new(
+        deployment_id: DeploymentId,
+        deployment: &str,
+        endpoint_host: Option<&str>,
+        error_class: crate::inference::RetryReason,
+        message: Option<&str>,
+    ) -> Self {
+        Self {
+            deployment_id,
+            deployment: deployment.to_owned(),
+            endpoint_host: endpoint_host.map(str::to_owned),
+            error_class,
+            message: message
+                .filter(|m| !m.trim().is_empty())
+                .map(|m| bounded_words(m, Self::MESSAGE_CHARS)),
+        }
+    }
+
+    /// Refuse an attempt that names no deployment, whose host is more than a
+    /// host (anything but a name's letters, digits, hyphens, dots and
+    /// underscores, or an address's colons and brackets, so never a path, a
+    /// query or a user part), or whose message passes its bound.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::error::DomainError`] naming the rule.
+    pub fn validate(&self) -> Result<(), crate::error::DomainError> {
+        if self.deployment.trim().is_empty() {
+            return Err(crate::error::DomainError::Empty {
+                field: "TurnAttempt.deployment",
+            });
+        }
+        if let Some(host) = &self.endpoint_host
+            && (host.is_empty()
+                || host.len() > Self::HOST_BYTES + 2
+                || !host
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"-.:[]_".contains(&b)))
+        {
+            return Err(crate::error::DomainError::Malformed {
+                field: "TurnAttempt.endpoint_host",
+                reason: "an attempt names its endpoint's host alone, never a path, a query or a \
+                         credential",
+            });
+        }
+        if let Some(message) = &self.message {
+            let chars = message.chars().count();
+            if chars > Self::MESSAGE_CHARS {
+                return Err(crate::error::DomainError::TooLarge {
+                    field: "TurnAttempt.message",
+                    limit: Self::MESSAGE_CHARS as u64,
+                    actual: chars as u64,
+                });
+            }
+        }
+        Ok(())
+    }
+}
+
+impl TurnUsage {
+    /// Refuse a usage whose cost and price disagree, or whose window is
+    /// empty: a cost exactly when it is [`Priced::Priced`], and a context's
+    /// limit more than zero.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::error::DomainError::Malformed`] naming the rule.
+    pub fn validate(&self) -> Result<(), crate::error::DomainError> {
+        if self.cost_micros.is_some() != (self.priced == Priced::Priced) {
+            return Err(crate::error::DomainError::Malformed {
+                field: "TurnUsage.cost_micros",
+                reason: "a turn has a cost exactly when it is priced",
+            });
+        }
+        if self.context.is_some_and(|fill| fill.context_limit == 0) {
+            return Err(crate::error::DomainError::Malformed {
+                field: "TurnUsage.context",
+                reason: "a route's window is more than zero tokens",
+            });
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -705,5 +1015,177 @@ mod tests {
             3,
             "this list is closed"
         );
+    }
+
+    fn attempt() -> TurnAttempt {
+        TurnAttempt::new(
+            DeploymentId::generate(),
+            "box",
+            Some("127.0.0.1"),
+            crate::inference::RetryReason::Network,
+            Some("connection refused"),
+        )
+    }
+
+    fn usage(priced: Priced, cost: Option<u64>) -> TurnUsage {
+        TurnUsage {
+            input_tokens: 12_300,
+            output_tokens: 1_100,
+            reasoning_tokens: None,
+            cached_input_tokens: Some(8_000),
+            cache_write_tokens: None,
+            cost_micros: cost,
+            priced,
+            invocations: 2,
+            context: Some(ContextFill {
+                input_tokens: 68_000,
+                context_limit: 200_000,
+            }),
+        }
+    }
+
+    // A turn's ending says why in words within its bound, names at most the
+    // chain's six attempts, each message within its own, and passes everything
+    // it records through `redact`.
+    #[test]
+    fn a_turn_ending_says_why_within_its_bounds_and_never_a_secret() {
+        let ending = TurnEnding::new("the provider failed on box (127.0.0.1): connection refused");
+        assert!(ending.validate().is_ok());
+        let long = TurnEnding::new(&"x".repeat(TurnEnding::DETAIL_CHARS + 50));
+        assert_eq!(long.detail.chars().count(), TurnEnding::DETAIL_CHARS);
+        assert!(long.detail.ends_with('…'));
+        assert!(long.validate().is_ok());
+        let exact = TurnEnding::new(&"y".repeat(TurnEnding::DETAIL_CHARS));
+        assert!(
+            !exact.detail.ends_with('…'),
+            "a detail within its bound is whole"
+        );
+        let mut over = TurnEnding::new("why");
+        over.detail = "z".repeat(TurnEnding::DETAIL_CHARS + 1);
+        assert!(over.validate().is_err());
+        assert!(
+            TurnEnding::new("  ").validate().is_err(),
+            "an ending says why"
+        );
+
+        let key = "sk-ant-api03-abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGH";
+        let told = TurnEnding::new(&format!("refused with {key}"));
+        assert!(!told.detail.contains(key), "{}", told.detail);
+        let attempt = TurnAttempt::new(
+            DeploymentId::generate(),
+            "anthropic",
+            Some("api.anthropic.com"),
+            crate::inference::RetryReason::Authentication,
+            Some(&format!("{key} {}", "m".repeat(400))),
+        );
+        let message = attempt.message.as_deref().unwrap();
+        assert!(!message.contains(key), "{message}");
+        assert_eq!(message.chars().count(), TurnAttempt::MESSAGE_CHARS);
+        assert!(attempt.validate().is_ok());
+        assert_eq!(
+            TurnAttempt::new(
+                DeploymentId::generate(),
+                "box",
+                None,
+                crate::inference::RetryReason::Unknown,
+                Some("   ")
+            )
+            .message,
+            None,
+            "no message where there was none"
+        );
+
+        let mut six = TurnEnding::new("every deployment failed");
+        six.attempts = vec![attempt.clone(); TurnEnding::ATTEMPTS];
+        assert!(six.validate().is_ok());
+        six.attempts.push(attempt);
+        assert!(six.validate().is_err(), "at most the chain's six");
+    }
+
+    // An attempt names its deployment and its endpoint's host alone, never a
+    // path, a query or a credential, and its message within its bound.
+    #[test]
+    fn an_attempt_names_its_endpoints_host_and_never_a_path_or_a_credential() {
+        let named = |host: &str| {
+            let mut a = attempt();
+            a.endpoint_host = Some(host.into());
+            a.validate()
+        };
+        for host in [
+            "127.0.0.1",
+            "api.openai.com",
+            "[::1]",
+            "local_box",
+            "llama-cpp.lan",
+        ] {
+            assert!(named(host).is_ok(), "{host}");
+        }
+        for host in [
+            "",
+            "api.openai.com/v1/chat",
+            "host?key=1",
+            "user:pass@host",
+            "host#frag",
+            "two words",
+            "line\nbreak",
+            &"h".repeat(TurnAttempt::HOST_BYTES + 3),
+        ] {
+            assert!(named(host).is_err(), "{host:?}");
+        }
+        let mut nameless = attempt();
+        nameless.deployment = " ".into();
+        assert!(nameless.validate().is_err());
+        let mut long = attempt();
+        long.message = Some("q".repeat(TurnAttempt::MESSAGE_CHARS + 1));
+        assert!(long.validate().is_err());
+    }
+
+    // A turn has a cost exactly when it is priced, never a cost of zero for one
+    // that is not, and a route's window is more than nothing; the three
+    // spellings of `priced` and the two reasons a task is held are.
+    #[test]
+    fn a_turns_usage_has_a_cost_exactly_when_it_is_priced() {
+        assert!(usage(Priced::Priced, Some(42)).validate().is_ok());
+        assert!(usage(Priced::Unpriced, None).validate().is_ok());
+        assert!(usage(Priced::Plan, None).validate().is_ok());
+        assert!(usage(Priced::Priced, None).validate().is_err());
+        assert!(usage(Priced::Unpriced, Some(0)).validate().is_err());
+        assert!(usage(Priced::Plan, Some(0)).validate().is_err());
+        let mut empty = usage(Priced::Unpriced, None);
+        empty.context = Some(ContextFill {
+            input_tokens: 1,
+            context_limit: 0,
+        });
+        assert!(empty.validate().is_err());
+        for (priced, spelled) in [
+            (Priced::Priced, "PRICED"),
+            (Priced::Unpriced, "UNPRICED"),
+            (Priced::Plan, "PLAN"),
+        ] {
+            assert_eq!(serde_json::to_value(priced).unwrap(), spelled);
+        }
+        for (reason, spelled) in [
+            (ContinuationHeldReason::DownTooLong, "DOWN_TOO_LONG"),
+            (
+                ContinuationHeldReason::InterruptedRepeatedly,
+                "INTERRUPTED_REPEATEDLY",
+            ),
+        ] {
+            assert_eq!(serde_json::to_value(reason).unwrap(), spelled);
+            assert_eq!(
+                serde_json::from_value::<ContinuationHeldReason>(serde_json::json!(spelled))
+                    .unwrap(),
+                reason
+            );
+        }
+        assert!(serde_json::from_value::<Priced>(serde_json::json!("FREE")).is_err());
+        // Absent counts are left out, so they read back as not reported.
+        let text = serde_json::to_string(&usage(Priced::Unpriced, None)).unwrap();
+        assert!(
+            !text.contains("reasoning_tokens") && !text.contains("cost_micros"),
+            "{text}"
+        );
+        let back: TurnUsage = serde_json::from_str(&text).unwrap();
+        assert_eq!(back, usage(Priced::Unpriced, None));
     }
 }

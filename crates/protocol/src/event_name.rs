@@ -164,6 +164,9 @@ pub enum PublicEvent {
     /// A task read from a source its person marked private, so every
     /// open-world write of it asks them.
     TaskTainted,
+    /// A daemon did not continue an interrupted task by itself, and it
+    /// waits for its person, who is told why.
+    TaskContinuationHeld,
     /// A call to a remote MCP server was held unsent until its person signs
     /// in, the model's or one from an execution's code.
     IntegrationSignInRequested,
@@ -270,6 +273,7 @@ impl PublicEvent {
             Self::PersonQuestionWithdrawn => "session.question.withdrawn",
             Self::KernelDisplayProduced => "kernel.display.produced",
             Self::TaskTainted => "task.tainted",
+            Self::TaskContinuationHeld => "task.continuation.held",
             Self::IntegrationSignInRequested => "integration.sign_in.requested",
             Self::IntegrationSignInDeclined => "integration.sign_in.declined",
             Self::RestorePointTaken => "workspace.restore_point.taken",
@@ -342,6 +346,7 @@ impl PublicEvent {
         Self::PersonQuestionWithdrawn,
         Self::KernelDisplayProduced,
         Self::TaskTainted,
+        Self::TaskContinuationHeld,
         Self::IntegrationSignInRequested,
         Self::IntegrationSignInDeclined,
         Self::RestorePointTaken,
@@ -774,6 +779,12 @@ pub const fn public_name(event: &DomainEvent) -> Option<PublicEvent> {
         // task, the kind, the private integration and the read it descends
         // from, and the task it passed from; never what was read.
         DomainEvent::TaskTainted(_) => Some(PublicEvent::TaskTainted),
+        // ── A task held for its person ──────────────────────────────────────
+        // Exposed, on the session's stream: a person sees on their session that
+        // a task waits for them and why. The body names the task, the
+        // interrupted turn, the reason, how long its host was down and how many
+        // turns in a row; nothing of the host.
+        DomainEvent::TaskContinuationHeld(_) => Some(PublicEvent::TaskContinuationHeld),
         // ── A call held for a sign-in ───────────────────────────────────────
         // Exposed, on the session's stream: a client presents a held call as it
         // is held, the model's or one from code, and takes it down however it

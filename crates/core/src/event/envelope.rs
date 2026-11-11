@@ -496,6 +496,8 @@ mod tests {
                 turn_id: crate::ids::TurnId::generate(),
                 status: crate::session::TurnStatus::Completed,
                 outcome: crate::session::LoopOutcome::TurnComplete,
+                ending: None,
+                usage: None,
             }),
         )
         .caused_by(cause)

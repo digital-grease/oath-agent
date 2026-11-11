@@ -53,6 +53,13 @@ pub enum KernelEndReason {
     HostLost,
     /// A person asked for it to be restarted. `kernel.ended` names who asked.
     Requested,
+    /// It was idle for the host's idle bound, saved and ended; its session's
+    /// next execution restores it. Written from the milestone's.
+    Idle,
+    /// The host's bound on live kernels was reached, and it was the least
+    /// recently used one that could be ended, saved and ended for another
+    /// session's execution. Written from the milestone's.
+    Evicted,
 }
 
 /// One run of a session's persistent Python environment.
@@ -539,5 +546,27 @@ mod tests {
         snapshot.skipped[0].reason = SkipReason::TooLarge;
         snapshot.skipped[0].name = "x".into();
         assert!(snapshot.validate().is_err());
+    }
+
+    // A kernel ended for idleness and one ended for the host's bound are two
+    // reasons of their own, spelled spells them, and either ends a kernel as
+    // every reason does.
+    #[test]
+    fn idleness_and_the_hosts_bound_are_end_reasons_of_their_own() {
+        for (reason, spelled) in [
+            (KernelEndReason::Idle, "IDLE"),
+            (KernelEndReason::Evicted, "EVICTED"),
+        ] {
+            assert_eq!(serde_json::to_value(reason).unwrap(), spelled);
+            assert_ne!(reason, KernelEndReason::Shutdown);
+            assert_ne!(reason, KernelEndReason::HostLost);
+            let mut ended = kernel();
+            ended.status = KernelStatus::Ended;
+            ended.ended_at = Some(Timestamp::UNIX_EPOCH);
+            ended.end_reason = Some(reason);
+            assert!(ended.validate().is_ok());
+            ended.ended_at = None;
+            assert!(ended.validate().is_err(), "an end and its reason together");
+        }
     }
 }

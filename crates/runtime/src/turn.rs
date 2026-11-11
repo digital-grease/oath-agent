@@ -841,6 +841,8 @@ impl TurnRunner<'_> {
                         turn_id,
                         status,
                         outcome,
+                        ending: None,
+                        usage: None,
                     }),
                 )
                 .principal(handle.principal_id)
