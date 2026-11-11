@@ -51,8 +51,20 @@ pub(crate) struct Host<'a> {
     pub(crate) cache_dir: &'a Path,
 }
 
+/// What a walk of the folder does with what it reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Walking {
+    /// A restore point's scan: new content staged and stored.
+    Store,
+    /// A plan's walk of the folder now (step 2): every entry recorded as a scan
+    /// records it, each file's digest taken, and nothing staged, stored or
+    /// remembered.
+    Look,
+}
+
 /// Scan the folder at `folder` for `request`, holding `locks`
-/// (module documentation).
+/// (module documentation), storing what it reads or, as a plan's walk,
+/// nothing (`walking`), and passing by the directories `pass_by` names.
 ///
 /// # Errors
 ///
@@ -62,8 +74,10 @@ pub(crate) struct Host<'a> {
 pub(crate) fn run(
     host: &Host<'_>,
     folder: &Path,
-    locks: FolderLocks,
+    locks: Option<FolderLocks>,
     request: &ScanRequest,
+    walking: Walking,
+    pass_by: &BTreeSet<String>,
 ) -> WorkspaceResult<RestoreScan> {
     let workspace_id = request.workspace_id;
     let latest = host.store.latest_state(workspace_id)?;
@@ -125,6 +139,11 @@ pub(crate) fn run(
         read: 0,
         disk_low: false,
         failed: None,
+        look: walking == Walking::Look,
+        pass_by,
+        skipped: BTreeSet::new(),
+        passed: BTreeSet::new(),
+        linked: BTreeSet::new(),
     };
     let root_valid = scanning.begin(judge::region_of_folder(host.git, folder));
     scanning.contexts.insert(
@@ -169,6 +188,9 @@ pub(crate) fn run(
         left,
         unrecorded,
         regions,
+        skipped,
+        passed,
+        linked,
         ..
     } = scanning;
     let state = ScanState::from_entries(
@@ -231,7 +253,10 @@ pub(crate) fn run(
         memory,
         folder: folder.to_path_buf(),
         store: Arc::clone(host.store),
-        locks: Some(locks),
+        locks,
+        skipped,
+        passed,
+        linked,
     })
 }
 
@@ -416,6 +441,18 @@ struct Scanning<'a> {
     read: u64,
     disk_low: bool,
     failed: Option<StoreError>,
+    /// A plan's walk: nothing staged or stored.
+    look: bool,
+    /// The directories to pass by, by their paths in the folder: a
+    /// journal's staging directories, which the milestone's, and nothing until
+    /// it does.
+    pass_by: &'a BTreeSet<String>,
+    /// Each `.git` and `.oath` the walk passed by, by its path.
+    skipped: BTreeSet<String>,
+    /// Each directory of `pass_by` the walk met and passed by.
+    passed: BTreeSet<String>,
+    /// Each regular file with more than one name, by its path.
+    linked: BTreeSet<String>,
 }
 
 impl std::fmt::Debug for Scanning<'_> {
@@ -792,6 +829,12 @@ impl Scanning<'_> {
                 );
                 return Ok(());
             }
+            if self.look {
+                // A plan's walk stores nothing: the digest is what it needs.
+                self.hold(digest.clone(), size);
+                self.put(path, file_entry(mode, identity, Some(digest), None));
+                return Ok(());
+            }
             let free = oath_store::paths::free_bytes(self.store.root()).unwrap_or(0);
             if self.disk_low || free < self.bounds.disk_floor.saturating_add(size) {
                 self.disk_low = true;
@@ -1028,7 +1071,15 @@ impl Scanning<'_> {
 impl Visitor for Scanning<'_> {
     fn admit(&mut self, name: &OsStr, shown: &Path) -> Admit {
         if manifest::skipped(name) {
+            self.skipped.insert(written(shown));
             return Admit::Skip;
+        }
+        if !self.pass_by.is_empty() {
+            let path = written(shown);
+            if self.pass_by.contains(&path) {
+                self.passed.insert(path);
+                return Admit::Skip;
+            }
         }
         if name.to_str().is_none() || check_workspace_path(&written(shown)).is_err() {
             Admit::Other
@@ -1046,11 +1097,14 @@ impl Visitor for Scanning<'_> {
                 .any(|name| name.as_bytes() == wanted.as_bytes())
         };
         // A repository nested in a folder in none, judged by its own rules
-        // from its own top (**[Q3]**).
+        // from its own top (**[Q3]**): where its `.git` makes it one as Git
+        // decides, never an empty one a sandbox left as a mount point
+        // (`judge::holds_git`).
         if !directory.is_empty()
             && !context.secret
             && matches!(self.regions[context.region].kind, Kind::NoRepository)
             && named(".git")
+            && judge::holds_git(dir)
         {
             let region = judge::region_of_nested(self.git, self.folder, directory.clone(), dir);
             let mut valid = false;
@@ -1285,6 +1339,9 @@ impl Visitor for Scanning<'_> {
         }
         #[allow(clippy::useless_conversion)]
         let links = u64::from(stat.st_nlink);
+        if links > 1 {
+            self.linked.insert(path.clone());
+        }
         self.content(dir, name, path, mode, identity, links, budget)
     }
 

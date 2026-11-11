@@ -55,7 +55,7 @@ use oath_core::ids::{
     TurnId, WorkspaceId, WorkspaceScanId,
 };
 use oath_core::restore::{
-    ChangeCounts, ChangeListEntry, EntryKind, EntryState, NotKept, RestoreCoverage, RestorePoint,
+    ChangeCounts, ChangeListEntry, EntryState, NotKept, RestoreCoverage, RestorePoint,
     RestorePointClosedBy, RestorePointReason, RestorePointStatus, WorkspaceScan,
     WorkspaceScanStatus,
 };
@@ -483,6 +483,11 @@ impl RestorePoints {
         &self.store
     }
 
+    /// The folders' service its scans walk, a plan's walk among them.
+    pub(crate) fn workspaces(&self) -> &Arc<WorkspaceService> {
+        &self.workspaces
+    }
+
     /// The identities and time of a taking, chosen now.
     pub(crate) fn taking(
         &self,
@@ -562,8 +567,9 @@ impl RestorePoints {
         }
     }
 
-    /// The scan a span's restore point is taken or closed by.
-    fn request(&self, workspace_id: WorkspaceId, resumed: bool) -> ScanRequest {
+    /// The scan a span's restore point is taken or closed by, and a plan's
+    /// walk of the folder walks as.
+    pub(crate) fn request(&self, workspace_id: WorkspaceId, resumed: bool) -> ScanRequest {
         ScanRequest {
             workspace_id,
             bounds: self.settings.scan_bounds(),
@@ -1277,18 +1283,7 @@ impl Span {
 /// one is seen and said though never restored. A file rewritten with the same
 /// content and bits is no change.
 fn changed(found: &EntryState, left: &EntryState) -> bool {
-    if found.kind != left.kind
-        || found.mode != left.mode
-        || found.size != left.size
-        || found.digest != left.digest
-        || found.link_target != left.link_target
-        || found.not_kept != left.not_kept
-    {
-        return true;
-    }
-    found.digest.is_none()
-        && matches!(found.kind, EntryKind::File | EntryKind::Secret)
-        && found.identity != left.identity
+    !found.same_as(left)
 }
 
 /// A span's changes, in path order: each path the scan that took its

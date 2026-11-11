@@ -138,17 +138,96 @@ impl Region {
     }
 }
 
-/// The repository the folder at `folder` is judged: found by looking, by name,
-/// for a `.git` in the folder itself and then in each directory above it, never
-/// below, as far as the filesystem's root. Those directories are the person's,
-/// mounted writable by no sandbox, so a name is safe there. Its top, and the
-/// folder's path under it, `/`-separated; `None` for a folder in no repository.
-/// A folder under a top whose path is no workspace path cannot be asked about
-/// and is returned with no prefix it could use: `Some((top, None))`.
+/// The most of a `.git` file read to judge it a pointer to a repository's
+/// directory: one line, `gitdir: ` and a path.
+///
+/// **Provisional**: `PATH_MAX`, 4,096 bytes, beyond which no system call
+/// takes the path it names, and the prefix and a line's end; a larger one
+/// names no directory Git could open, and is no repository.
+pub(super) const MAX_GITFILE_BYTES: u64 = 4096 + 16;
+
+/// Whether the `.git` in the directory `dir` makes it a repository, as
+/// Git's own discovery decides one (the milestone's, from a defect its fifth
+/// found): a `.git` directory only when it is a valid repository's directory, a
+/// `HEAD` in it with `objects` and `refs`, or with a `commondir` (the names the
+/// file tools judge a repository by,
+/// `super::super::handles::holds_repository`); a `.git` file only when it names
+/// a repository's directory, `gitdir: ` and a path. Read through the handle
+/// `dir`, the `.git` opened without following a link or blocking.
+///
+/// An empty `.git` is no repository: a sandbox's launch in a folder with
+/// none leaves one there as a mount point (`crate::sandbox::bubblewrap`,
+/// the `.git` arm), and Git ignores it when it looks for a repository.
+/// Nor is a link, a `.git` file that names nothing, or anything else: Git
+/// refuses an invalid `.git` file outright, where this judgment goes on as
+/// though none stood there, the folder then judged by what lies above it or
+/// as in no repository **[Q3]**.
+pub(super) fn holds_git(dir: &OwnedFd) -> bool {
+    match rustix::fs::openat(dir, c".git", DIRECTORY, Mode::empty()) {
+        Ok(git) => {
+            super::super::handles::holds_repository(super::super::handles::repository_names(&git))
+        }
+        // A file, or a link, which `O_NOFOLLOW` with `O_DIRECTORY` refuses
+        // as no directory before it refuses it as a link.
+        Err(Errno::NOTDIR) => names_a_gitdir(dir),
+        Err(_) => false,
+    }
+}
+
+/// Whether the `.git` in `dir` names a repository's directory: `gitdir: `
+/// and a path, on one line with no NUL, within [`MAX_GITFILE_BYTES`],
+/// opened without following a link and without blocking.
+fn names_a_gitdir(dir: &OwnedFd) -> bool {
+    let Ok(file) = rustix::fs::openat(dir, c".git", super::super::handles::READ, Mode::empty())
+    else {
+        return false;
+    };
+    // A FIFO opened without blocking reads nothing, or fails once its
+    // writer has nothing more, and a device is read within the bound: none
+    // reads as a pointer, so what it is need not be judged first.
+    let mut bytes = Vec::new();
+    let read = std::io::Read::read_to_end(
+        &mut std::io::Read::take(std::fs::File::from(file), MAX_GITFILE_BYTES + 1),
+        &mut bytes,
+    );
+    if read.is_err() || bytes.len() as u64 > MAX_GITFILE_BYTES {
+        return false;
+    }
+    let Some(rest) = bytes.strip_prefix(b"gitdir: ") else {
+        return false;
+    };
+    let line = rest.strip_suffix(b"\n").unwrap_or(rest);
+    let line = line.strip_suffix(b"\r").unwrap_or(line);
+    !line.is_empty() && !line.contains(&b'\n') && !line.contains(&0)
+}
+
+/// Whether the directory at `dir`, on the host, holds a `.git` that makes
+/// it a repository ([`holds_git`]): opened by its name, as the directories
+/// above a folder are the person's, and the `.git` in it judged through that
+/// handle.
+fn holds_git_at(dir: &Path) -> bool {
+    rustix::fs::open(
+        dir,
+        rustix::fs::OFlags::RDONLY | rustix::fs::OFlags::DIRECTORY | rustix::fs::OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .is_ok_and(|handle| holds_git(&handle))
+}
+
+/// The repository the folder at `folder` is judged: found by looking for a
+/// `.git` that makes a repository ([`holds_git`]) in the folder itself and then
+/// in each directory above it, never below, as far as the filesystem's root.
+/// Each directory is opened by its name, those above the folder being the
+/// person's, mounted writable by no sandbox, so a name is safe there; the
+/// `.git` in it is judged through that handle. An empty or invalid `.git` is
+/// passed by, as Git passes an empty one by. Its top, and the folder's path
+/// under it, `/`-separated; `None` for a folder in no repository. A folder
+/// under a top whose path is no workspace path cannot be asked about and is
+/// returned with no prefix it could use: `Some((top, None))`.
 pub(super) fn enclosing(folder: &Path) -> Option<(PathBuf, Option<String>)> {
     let mut at = Some(folder);
     while let Some(dir) = at {
-        if std::fs::symlink_metadata(dir.join(".git")).is_ok() {
+        if holds_git_at(dir) {
             let under = folder.strip_prefix(dir).ok()?;
             let prefix = manifest::written(under);
             let usable = under.to_str().is_some()
@@ -370,6 +449,124 @@ mod tests {
                 .unwrap();
             assert!(ran.status.success());
         }
+    }
+
+    fn held(dir: &Path) -> OwnedFd {
+        rustix::fs::open(
+            dir,
+            rustix::fs::OFlags::RDONLY | rustix::fs::OFlags::DIRECTORY,
+            Mode::empty(),
+        )
+        .unwrap()
+    }
+
+    // **[Q3]**, and the defect the milestone's found: a `.git` makes a
+    // directory a repository only as Git's own discovery takes one. An empty
+    // `.git`, which a sandbox's launch leaves as its mount point, is none; nor
+    // is an invalid `.git` directory, a `.git` file that names no directory, a
+    // link or a FIFO. A valid directory, a linked worktree's `commondir` form
+    // among them, and a `.git` file naming one, are.
+    #[test]
+    fn a_git_makes_a_repository_only_as_git_takes_one() {
+        let at = tempfile::tempdir().unwrap();
+        let case = |name: &str, make: &dyn Fn(&Path)| {
+            let dir = at.path().join(name);
+            std::fs::create_dir(&dir).unwrap();
+            make(&dir.join(".git"));
+            holds_git(&held(&dir))
+        };
+        let dir = |names: &'static [&'static str]| {
+            move |git: &Path| {
+                std::fs::create_dir(git).unwrap();
+                for name in names {
+                    if *name == "HEAD" || *name == "commondir" {
+                        std::fs::write(git.join(name), "ref: refs/heads/main\n").unwrap();
+                    } else {
+                        std::fs::create_dir(git.join(name)).unwrap();
+                    }
+                }
+            }
+        };
+        assert!(!case("empty", &dir(&[])), "an empty .git is no repository");
+        assert!(!case("headless", &dir(&["objects", "refs"])));
+        assert!(!case("no-refs", &dir(&["HEAD", "objects"])));
+        assert!(case("valid", &dir(&["HEAD", "objects", "refs"])));
+        assert!(case("worktree", &dir(&["HEAD", "commondir"])));
+        let file = |content: &'static [u8]| move |git: &Path| std::fs::write(git, content).unwrap();
+        assert!(case(
+            "gitfile",
+            &file(b"gitdir: /elsewhere/.git/worktrees/x\n")
+        ));
+        assert!(case("gitfile-crlf", &file(b"gitdir: ../repo.git\r\n")));
+        assert!(!case("empty-file", &file(b"")));
+        assert!(!case("junk", &file(b"not a pointer\n")));
+        assert!(!case("no-path", &file(b"gitdir: \n")));
+        assert!(!case("two-lines", &file(b"gitdir: a\nb\n")));
+        let long = vec![b'a'; usize::try_from(MAX_GITFILE_BYTES).unwrap()];
+        assert!(!case("too-long", &move |git: &Path| {
+            let mut bytes = b"gitdir: ".to_vec();
+            bytes.extend_from_slice(&long);
+            std::fs::write(git, bytes).unwrap();
+        }));
+        assert!(!case("nul", &file(b"gitdir: a\0b\n")));
+        // A FIFO holding a pointer's bytes, written by a process holding it
+        // open: never read as one.
+        let held_open = std::cell::RefCell::new(None);
+        assert!(!case("fifo-with-bytes", &|git: &Path| {
+            rustix::fs::mknodat(
+                rustix::fs::CWD,
+                git,
+                rustix::fs::FileType::Fifo,
+                Mode::from_raw_mode(0o644),
+                0,
+            )
+            .unwrap();
+            let writer = rustix::fs::open(git, rustix::fs::OFlags::RDWR, Mode::empty()).unwrap();
+            rustix::io::write(&writer, b"gitdir: elsewhere\n").unwrap();
+            *held_open.borrow_mut() = Some(writer);
+        }));
+        drop(held_open);
+        let pointer = at.path().join("gitfile/.git");
+        assert!(
+            !case("link-to-gitfile", &move |git: &Path| {
+                std::os::unix::fs::symlink(&pointer, git).unwrap();
+            }),
+            "a link to a valid .git file is never followed"
+        );
+        let valid = at.path().join("valid/.git");
+        assert!(!case("link", &move |git: &Path| {
+            std::os::unix::fs::symlink(&valid, git).unwrap();
+        }));
+        assert!(!case("fifo", &|git: &Path| {
+            rustix::fs::mknodat(
+                rustix::fs::CWD,
+                git,
+                rustix::fs::FileType::Fifo,
+                Mode::from_raw_mode(0o644),
+                0,
+            )
+            .unwrap();
+        }));
+    }
+
+    // The look for the repository a folder lies in passes an empty `.git` by,
+    // as Git does: a folder holding one, inside a repository, is judged by that
+    // repository, and one in none is in none.
+    #[test]
+    fn an_empty_git_is_passed_by_when_the_enclosing_repository_is_found() {
+        let at = tempfile::tempdir().unwrap();
+        let top = at.path().join("top");
+        std::fs::create_dir_all(top.join("sub/.git")).unwrap();
+        let lone = at.path().join("lone");
+        std::fs::create_dir_all(lone.join(".git")).unwrap();
+        assert_eq!(enclosing(&lone), None, "an empty .git is no repository");
+        assert_eq!(enclosing(&top.join("sub")), None);
+        repository(&top);
+        assert_eq!(
+            enclosing(&top.join("sub")),
+            Some((top.clone(), Some("sub".to_owned()))),
+            "judged by the repository above"
+        );
     }
 
     // **[Q3]**: a repository nested in a folder in none is judged by Git from

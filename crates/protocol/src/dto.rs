@@ -2707,6 +2707,128 @@ mod tests {
         }
     }
 
+    // `session.undo`'s preview lists a plan's entries until they reach 768 KiB
+    // of the answer and counts the rest, each disposition counted over every
+    // path, listed or not; the digest names them all; what a person is shown of
+    // an entry is never a file's identity on disk; and the answer, listed to
+    // its bound, fits one frame.
+    #[test]
+    fn a_plan_past_its_listing_bound_lists_to_the_bound_and_counts_all() {
+        use oath_core::restore as r;
+        let entry = |at: usize| r::PlanEntry {
+            // Of two sizes, so a short entry past the bound would fit
+            // where a long one did not.
+            path: format!(
+                "dir/{at:06}-{}",
+                "x".repeat(if at.is_multiple_of(3) { 400 } else { 10 })
+            ),
+            disposition: if at.is_multiple_of(2) {
+                r::RestoreDisposition::Restore
+            } else {
+                r::RestoreDisposition::ChangedSince
+            },
+            writer: None,
+            now: Some(r::EntryState {
+                kind: r::EntryKind::File,
+                mode: Some(0o644),
+                size: Some(1),
+                digest: Some(
+                    oath_core::artifact::ContentDigest::new(
+                        oath_core::artifact::DigestAlgorithm::Blake3,
+                        vec![7; 32],
+                    )
+                    .unwrap(),
+                ),
+                link_target: None,
+                identity: Some(r::FileIdentity {
+                    device: 1,
+                    inode: 2,
+                    size: 1,
+                    modified_nanos: 3,
+                    changed_nanos: 4,
+                }),
+                not_kept: None,
+            }),
+            becomes: None,
+            not_kept: None,
+            instruction: false,
+            note: None,
+        };
+        let total = 6_000;
+        let plan = r::RestorePlan {
+            session_id: SessionId::generate(),
+            workspace_id: oath_core::ids::WorkspaceId::generate(),
+            target: r::RestoreTarget::Turn {
+                turn_id: TurnId::generate(),
+            },
+            point_ids: Vec::new(),
+            checkpoint_id: None,
+            forks_from: None,
+            returns_before: None,
+            names: r::PlanNames::default(),
+            entries: (0..total).map(entry).collect(),
+            cannot_undo: Vec::new(),
+            cannot_undo_unnamed: 0,
+            ending: Vec::new(),
+            processes: Vec::new(),
+            overlapped: Vec::new(),
+            filesystem: None,
+            may_be_refused: false,
+            notes: Vec::new(),
+            diff: None,
+            diff_omitted: 0,
+            digest: oath_core::artifact::ContentDigest::new(
+                oath_core::artifact::DigestAlgorithm::Blake3,
+                vec![9; 32],
+            )
+            .unwrap(),
+        };
+        let shown = RestorePlan::from(&plan);
+        let listed = shown.entries.len();
+        assert!(listed > 0 && listed < total, "{listed}");
+        assert!(
+            shown
+                .entries
+                .iter()
+                .zip(&plan.entries)
+                .all(|(shown, entry)| shown.path == entry.path),
+            "listed in order, a prefix: none past the bound listed"
+        );
+        assert_eq!(listed as u64 + shown.unlisted, total as u64);
+        let bytes: usize = shown
+            .entries
+            .iter()
+            .map(|e| serde_json::to_vec(e).unwrap().len() + 1)
+            .sum();
+        assert!(bytes <= MAX_PLAN_ENTRY_BYTES, "{bytes}");
+        let next = serde_json::to_vec(&RestorePlanEntry::from(&plan.entries[listed]))
+            .unwrap()
+            .len();
+        assert!(
+            bytes + next + 1 > MAX_PLAN_ENTRY_BYTES,
+            "listed to the bound"
+        );
+        assert_eq!(
+            shown.counts,
+            std::collections::BTreeMap::from([
+                (RestoreDisposition::Restore, 3_000),
+                (RestoreDisposition::ChangedSince, 3_000)
+            ])
+        );
+        assert_eq!(shown.digest, plan.digest.to_string());
+        let answer = serde_json::to_vec(&shown).unwrap();
+        assert!(
+            answer.len() < crate::transport::MAX_FRAME_BYTES,
+            "{}",
+            answer.len()
+        );
+        let text = String::from_utf8(answer).unwrap();
+        assert!(
+            !text.contains("inode") && !text.contains("identity"),
+            "never an identity"
+        );
+    }
+
     #[test]
     fn a_snapshot_written_before_processes_and_questions_still_reads() {
         // The two lists are additive, absent from what an older host sends.
@@ -4150,6 +4272,9 @@ pub enum RestoreDisposition {
     NotRedoable,
     /// The person named it to be left; never written.
     Left,
+    /// A directory the restore would remove or change, holding something
+    /// it does not remove: left, with everything under it.
+    NotEmptied,
 }
 
 impl From<oath_core::restore::RestoreDisposition> for RestoreDisposition {
@@ -4165,6 +4290,7 @@ impl From<oath_core::restore::RestoreDisposition> for RestoreDisposition {
             D::NotKept => Self::NotKept,
             D::NotRedoable => Self::NotRedoable,
             D::Left => Self::Left,
+            D::NotEmptied => Self::NotEmptied,
         }
     }
 }
@@ -4581,6 +4707,133 @@ pub struct RestorePlan {
 
 const fn is_zero_u64(value: &u64) -> bool {
     *value == 0
+}
+
+/// The most bytes of a plan's entries `session.undo`'s answer lists, the
+/// rest counted in [`RestorePlan::unlisted`].
+///
+/// **Provisional**, number: an answer is one frame,
+/// [`crate::transport::MAX_FRAME_BYTES`], 1 MiB, and the rest of the frame
+/// holds the plan's other parts; the digest covers every path, listed or not.
+pub const MAX_PLAN_ENTRY_BYTES: usize = 768 * 1024;
+
+impl From<&oath_core::restore::EntryState> for RestoreEntry {
+    /// What a person is shown of an entry: never a file's identity on disk,
+    /// and never a secret's digest, which no entry holds.
+    fn from(entry: &oath_core::restore::EntryState) -> Self {
+        Self {
+            kind: entry.kind.into(),
+            mode: entry.mode,
+            size: entry.size,
+            digest: entry.digest.as_ref().map(ToString::to_string),
+            link_target: entry.link_target.clone(),
+        }
+    }
+}
+
+impl From<&oath_core::restore::PlanEntry> for RestorePlanEntry {
+    fn from(entry: &oath_core::restore::PlanEntry) -> Self {
+        Self {
+            path: entry.path.clone(),
+            disposition: entry.disposition.into(),
+            writer: entry.writer.map(Into::into),
+            now: entry.now.as_ref().map(Into::into),
+            becomes: entry.becomes.as_ref().map(Into::into),
+            not_kept: entry.not_kept.map(Into::into),
+            instruction: entry.instruction,
+            note: entry.note.clone(),
+        }
+    }
+}
+
+impl From<&oath_core::restore::ArchiveEnding> for ArchiveEnding {
+    fn from(ending: &oath_core::restore::ArchiveEnding) -> Self {
+        use oath_core::restore::ArchiveEnding as E;
+        match *ending {
+            E::Process {
+                process_id,
+                operation_id,
+            } => Self::Process {
+                process_id,
+                operation_id,
+            },
+            E::Kernel { kernel_id } => Self::Kernel { kernel_id },
+            E::Server { integration_id } => Self::Server { integration_id },
+            E::RemoteTask {
+                remote_task_id,
+                operation_id,
+            } => Self::RemoteTask {
+                remote_task_id,
+                operation_id,
+            },
+        }
+    }
+}
+
+impl From<&oath_core::restore::RestorePlan> for RestorePlan {
+    /// The plan as `session.undo`'s preview answers with it: its entries listed
+    /// until they reach [`MAX_PLAN_ENTRY_BYTES`] and the rest counted, each
+    /// disposition counted over every path.
+    fn from(plan: &oath_core::restore::RestorePlan) -> Self {
+        let mut entries = Vec::new();
+        let mut spent = 0usize;
+        let mut unlisted = 0u64;
+        for entry in &plan.entries {
+            let shown = RestorePlanEntry::from(entry);
+            // Each entry's bytes as the answer carries it, and its comma.
+            let bytes = serde_json::to_vec(&shown).map_or(usize::MAX, |bytes| bytes.len() + 1);
+            if unlisted == 0 && spent.saturating_add(bytes) <= MAX_PLAN_ENTRY_BYTES {
+                spent += bytes;
+                entries.push(shown);
+            } else {
+                unlisted += 1;
+            }
+        }
+        Self {
+            digest: plan.digest.to_string(),
+            target: plan.target.into(),
+            checkpoint_id: plan.checkpoint_id,
+            forks_from: plan.forks_from,
+            returns_before: plan.returns_before,
+            entries,
+            unlisted,
+            counts: plan
+                .counts()
+                .into_iter()
+                .map(|(disposition, count)| (disposition.into(), count))
+                .collect(),
+            instruction_files: plan
+                .instruction_files()
+                .into_iter()
+                .map(str::to_owned)
+                .collect(),
+            cannot_undo: plan
+                .cannot_undo
+                .iter()
+                .map(|operation| UndoneOperation {
+                    operation_id: operation.operation_id,
+                    tool: operation.tool.clone(),
+                    capability: operation.capability.clone(),
+                })
+                .collect(),
+            cannot_undo_unnamed: plan.cannot_undo_unnamed,
+            ending: plan.ending.iter().map(Into::into).collect(),
+            processes: plan
+                .processes
+                .iter()
+                .map(|process| WritableProcess {
+                    process_id: process.process_id,
+                    session_id: process.session_id,
+                })
+                .collect(),
+            overlapped: plan.overlapped.clone(),
+            filesystem: plan.filesystem.clone(),
+            may_be_refused: plan.may_be_refused,
+            diff: plan.diff.clone(),
+            diff_omitted: plan.diff_omitted,
+            notes: plan.notes.clone(),
+        }
+    }
 }
 
 /// What `session.undo` answers a restore made at a plan's digest with.

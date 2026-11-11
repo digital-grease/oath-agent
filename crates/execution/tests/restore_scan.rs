@@ -1118,3 +1118,164 @@ fn the_aggregate_bound_holds_its_bytes_and_leaves_every_one_after() {
     assert_eq!(not_kept(&scan, "a_big.o"), Some(NotKept::TooLarge));
     assert!(kept(&scan, "b.o") && kept(&scan, "c.o"));
 }
+
+/// Run `/bin/sh -c script` in a real bubblewrap sandbox over the lab's
+/// folder, mounted writable, as an agent's `exec` runs: what leaves the
+/// sandbox's mount points behind in a folder with no repository.
+fn launch_in(lab: &Lab, script: &str) {
+    use std::sync::Arc;
+
+    use oath_execution::capability::process::{ExecRequest, LocalProcess, ProcessCapability as _};
+    use oath_execution::{BubblewrapBackend, CapabilityContext, ProcessSupervisor, WorkspaceRoot};
+    use oath_store::artifact::{ArtifactStore, LocalCasArtifactStore};
+
+    let world = &lab.world;
+    let artifacts: Arc<dyn ArtifactStore> = Arc::new(
+        LocalCasArtifactStore::open(
+            world.dir.path().join("launch-artifacts"),
+            Arc::clone(&world.db),
+            world.clock.clone(),
+        )
+        .unwrap(),
+    );
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let backend = BubblewrapBackend::locate();
+    if let Err(refusal) = runtime.block_on(oath_execution::sandbox::SandboxBackend::probe(&backend))
+    {
+        panic!(
+            "this host cannot build the sandbox this test needs ({:?}: {}). \
+             Install bubblewrap; the test fails rather than skips.",
+            refusal.reason, refusal.detail
+        );
+    }
+    let supervisor = Arc::new(ProcessSupervisor::new(
+        Arc::new(backend),
+        Arc::clone(&world.writer),
+        world.clock.clone(),
+        artifacts,
+    ));
+    let grants = [
+        "process.exec",
+        "filesystem.read",
+        "filesystem.write",
+        "filesystem.create",
+        "filesystem.delete",
+        "filesystem.rename",
+    ];
+    let process = LocalProcess::new(
+        WorkspaceRoot::open(&lab.folder).unwrap(),
+        Arc::new(world.broker(grants.iter().map(|g| world.host_grant(g)).collect())),
+        supervisor,
+    );
+    let context = CapabilityContext {
+        principal_id: world.principal_id,
+        agent_id: world.agent_id,
+        task_id: world.task_id,
+        session_id: world.session_id,
+        workspace_id: world.workspace_id,
+        operation: None,
+    };
+    let outcome = runtime
+        .block_on(process.exec(
+            &context,
+            &ExecRequest {
+                elevation: Default::default(),
+                argv: vec!["/bin/sh".into(), "-c".into(), script.into()],
+                cwd: None,
+                timeout_ms: Some(30_000),
+            },
+        ))
+        .unwrap();
+    assert_eq!(outcome.exit_code, Some(0), "{outcome:?}");
+}
+
+// **[Q3]**, and the defect the milestone's found: a sandbox launched in a
+// folder with no repository leaves an empty `.git` (and `.oath`) there as its
+// mount point, which Git ignores when it looks for a repository. The scan's
+// look agrees: the folder is still in no repository, scanned whole, every
+// untracked path kept, nothing `IGNORE_UNANSWERED`.
+#[test]
+fn a_folder_a_sandbox_ran_in_is_still_in_no_repository() {
+    let lab = Lab::new(|folder| {
+        write(folder, "src/lib.rs", "lib\n");
+        write(folder, "node_modules/x/index.js", "x\n");
+    });
+    launch_in(&lab, "echo made > /workspace/made.txt");
+    let git = lab.folder.join(".git");
+    assert!(git.is_dir(), "the launch left its mount point");
+    assert_eq!(std::fs::read_dir(&git).unwrap().count(), 0, "an empty one");
+    let scan = lab.scan();
+    assert_eq!(scan.ignore, IgnoreJudgment::NoRepository);
+    assert_eq!(scan.coverage, RestoreCoverage::Whole);
+    for path in ["src/lib.rs", "node_modules/x/index.js", "made.txt"] {
+        assert!(kept(&scan, path), "{path}");
+    }
+    assert!(!scan.not_kept.contains_key(&NotKept::IgnoreUnanswered));
+    drop(scan);
+    // A second launch and a later scan the same: the point is not partial
+    // at every span after the first command.
+    launch_in(&lab, "true");
+    let scan = lab.scan();
+    assert_eq!(scan.coverage, RestoreCoverage::Whole);
+    assert_eq!(scan.ignore, IgnoreJudgment::NoRepository);
+}
+
+// **[Q3]**: an empty `.git` and an invalid one (a `.git` file naming nothing, a
+// `.git` directory missing what makes one) each leave the folder in no
+// repository, kept whole, and a repository nested in a folder in none is judged
+// by its own rules only where its `.git` makes it one; a valid `.git` makes the
+// folder a repository Git judges, its large ignored output left.
+#[test]
+fn only_a_valid_git_makes_a_folder_a_repository() {
+    let small = ScanBounds {
+        ignored_directory_entries: 2,
+        ..bounds()
+    };
+    let three = |folder: &Path, dir: &str| {
+        for index in 0..3 {
+            write(folder, &format!("{dir}/o{index}"), "o\n");
+        }
+    };
+    type Make<'a> = &'a dyn Fn(&Path);
+    let cases: [(&str, Make<'_>); 3] = [
+        ("empty", &|git: &Path| std::fs::create_dir(git).unwrap()),
+        ("a file naming nothing", &|git: &Path| {
+            std::fs::write(git, "not a pointer\n").unwrap();
+        }),
+        ("a directory missing objects", &|git: &Path| {
+            std::fs::create_dir_all(git.join("refs")).unwrap();
+            std::fs::write(git.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        }),
+    ];
+    for (what, make) in cases {
+        let lab = Lab::new(|folder| {
+            write(folder, ".gitignore", "out/\n");
+            three(folder, "out");
+            write(folder, "src/lib.rs", "lib\n");
+            make(&folder.join(".git"));
+            write(folder, "vendor/.gitignore", "gen/\n");
+            three(folder, "vendor/gen");
+            make(&folder.join("vendor/.git"));
+        });
+        let scan = lab.scan_within(small, UndoPaths::none());
+        assert_eq!(scan.ignore, IgnoreJudgment::NoRepository, "{what}");
+        assert_eq!(scan.coverage, RestoreCoverage::Whole, "{what}");
+        for path in ["out/o0", "out/o2", "src/lib.rs", "vendor/gen/o1"] {
+            assert!(kept(&scan, path), "{what}: {path}");
+        }
+    }
+    let lab = Lab::new(|folder| {
+        write(folder, ".gitignore", "out/\n");
+        write(folder, "src/lib.rs", "lib\n");
+        committed(folder);
+        three(folder, "out");
+    });
+    let scan = lab.scan_within(small, UndoPaths::none());
+    assert_eq!(scan.ignore, IgnoreJudgment::Judged);
+    assert!(kept(&scan, "src/lib.rs"));
+    assert_eq!(not_kept(&scan, "out"), Some(NotKept::Ignored));
+}

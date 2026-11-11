@@ -114,6 +114,40 @@ fn a_span_changes_only_what_both_its_scans_reached() {
     );
 }
 
+// 's amendment of `reached`: a directory a span made, or removed, is a change
+// with everything it holds, however deep, and a file the span turned into a
+// directory a change with what that directory holds, so an undo removes or
+// makes again each of them and never a directory alone.
+#[test]
+fn a_directory_a_span_made_or_removed_is_listed_with_what_it_holds() {
+    let found = state(&[
+        ("gone", directory(None)),
+        ("gone/sub", directory(None)),
+        ("gone/sub/a.txt", file(Some(1), 10)),
+        ("was_file", file(Some(2), 10)),
+    ]);
+    let left = state(&[
+        ("made", directory(None)),
+        ("made/deep", directory(None)),
+        ("made/deep/b.txt", file(Some(3), 10)),
+        ("was_file", directory(None)),
+        ("was_file/c.txt", file(Some(4), 10)),
+    ]);
+    assert_eq!(
+        paths(&span_changes(&found, false, &left, false)),
+        vec![
+            "gone",
+            "gone/sub",
+            "gone/sub/a.txt",
+            "made",
+            "made/deep",
+            "made/deep/b.txt",
+            "was_file",
+            "was_file/c.txt"
+        ]
+    );
+}
+
 // `keep_bytes` and `keep_present_bytes` are a count of bytes or whole binary
 // units, never zero.
 #[test]
@@ -496,4 +530,189 @@ async fn a_concurrent_write_during_a_restore_is_never_booked_to_it() {
     );
     assert_eq!(writer("other.md"), Some(ChangeWriter::OtherSession));
     assert_eq!(point.overlapped_session_ids, vec![other]);
+}
+
+fn make(path: &str) -> serde_json::Value {
+    serde_json::json!({
+        "kind": "RESPOND", "finish_reason": "TOOL_CALL",
+        "items": [{ "kind": "TOOL_CALL", "call_id": "1", "name": "patch",
+                    "arguments": serde_json::json!({ "path": path, "operations": [
+                        { "op": "CREATE_FILE", "content": "made\n" }] })
+                    .to_string() }]
+    })
+}
+
+// "Redo": a redo reverses a restore's own span, in the original's line, while
+// the fork the restore made has started no turn: planned from the fork, putting
+// back what the undo removed, with no checkpoint and no fork, the fork's line
+// not holding the original's span and the original's archive allowing it.
+// Refused for a restore that has not completed or recorded no span of its own,
+// from a session the restore does not continue in, from an archived one, and
+// once the fork has started a turn of its own.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_redo_plans_the_restores_own_span_back_while_its_fork_is_untouched() {
+    let lab = Lab::new(&[make("made.txt"), text("made"), text("the fork's own")]);
+    let rt = &lab.runtime;
+    let ancestor = rt.create_session("make").await.unwrap();
+    rt.prompt(ancestor, "make", crate::Cancellation::new())
+        .await
+        .unwrap();
+    let person = oath_store::repository::session::get(&lab.db.reader().unwrap(), ancestor)
+        .unwrap()
+        .unwrap()
+        .principal_id;
+    let turned = rows::points_for_session(&lab.db.reader().unwrap(), ancestor)
+        .unwrap()
+        .remove(0);
+    // The original undone inherited the turn; the undo's fork, like it, is
+    // the ancestor's, so the original is in no line of the fork's.
+    let original = rt.fork(person, ancestor).unwrap().session_id;
+    let fork = rt.fork(person, ancestor).unwrap().session_id;
+    rt.archive(person, ancestor, crate::Cancellation::new())
+        .await
+        .unwrap();
+    rt.archive(person, original, crate::Cancellation::new())
+        .await
+        .unwrap();
+    let plan_artifact = lab
+        .artifacts
+        .put(
+            b"{}",
+            PutRequest::new(ArtifactKind::Blob, "application/json"),
+        )
+        .unwrap();
+    let ids = DeterministicWorld::new(26);
+    let journal = RestoreJournal {
+        id: ids.next_id(),
+        session_id: original,
+        workspace_id: turned.workspace_id,
+        requested_by: person,
+        target: RestoreTarget::Turn {
+            turn_id: turned.turn_id.unwrap(),
+        },
+        plan_digest: oath_store::artifact::content_digest(b"{}"),
+        plan_artifact_id: plan_artifact.id,
+        point_ids: vec![turned.id],
+        own_point_id: None,
+        folder_outcome: None,
+        checkpoint_id: turned.checkpoint_id,
+        fork_session_id: Some(fork),
+        unarchive_session_id: None,
+        status: RestoreJournalStatus::Open,
+        started_at: lab.clock.now(),
+        ended_at: None,
+    };
+    lab.writer
+        .commit(
+            NewEvent::builder(
+                StreamRef::session(original),
+                lab.clock.now(),
+                DomainEvent::UserMessageReceived(oath_core::event::UserMessageReceived {
+                    integration_prompt: None,
+                    integration_prompt_answer: None,
+                    content: oath_core::event::ContentRef::inline("a restore's journal").unwrap(),
+                    attachments: Vec::new(),
+                }),
+            )
+            .session(original)
+            .build(),
+            vec![StateMutation::InsertRestoreJournal {
+                journal: Box::new(journal.clone()),
+                paths: vec!["made.txt".to_owned()],
+            }],
+        )
+        .unwrap();
+    // The undo's own span: it removes what the turn made.
+    let points = Arc::clone(lab.points());
+    let taking = points.taking(
+        original,
+        person,
+        turned.workspace_id,
+        SpanOf::Restore {
+            restore_id: journal.id,
+        },
+        lab.writer.ids().next(),
+        false,
+    );
+    let opened = {
+        let points = Arc::clone(&points);
+        tokio::task::spawn_blocking(move || points.take(&taking, None).0)
+            .await
+            .unwrap()
+            .expect("the restore's own point")
+    };
+    std::fs::remove_file(lab.dir.path().join("workspace/made.txt")).unwrap();
+    let closing = points.closing(RestorePointClosedBy::Ended, None);
+    {
+        let points = Arc::clone(&points);
+        let restored = BTreeMap::from([("made.txt".to_owned(), None)]);
+        tokio::task::spawn_blocking(move || {
+            points.close_point(
+                &opened,
+                &closing,
+                &restored,
+                None,
+                WhenUnscanned::CloseWithNothing,
+            )
+        })
+        .await
+        .unwrap();
+    }
+    let redo = crate::RestoreAsk {
+        target: RestoreTarget::Restore {
+            restore_id: journal.id,
+        },
+        names: oath_core::restore::PlanNames::default(),
+        diff: false,
+    };
+    let refused = |session: SessionId| match rt.plan_restore(person, session, &redo) {
+        Err(RuntimeError::Refused(why)) => why,
+        other => panic!("expected a refusal, got {other:?}"),
+    };
+    assert!(refused(fork).contains("did not complete"));
+    let sql = rusqlite::Connection::open(lab.dir.path().join("state.db")).unwrap();
+    sql.execute(
+        "UPDATE restore_journals SET status = 'COMPLETED', ended_at = ?2 WHERE id = ?1",
+        rusqlite::params![journal.id.to_string(), lab.clock.now().to_rfc3339()],
+    )
+    .unwrap();
+    assert!(refused(fork).contains("no span of its own"));
+    sql.execute(
+        "UPDATE restore_journals SET own_point_id = ?2 WHERE id = ?1",
+        rusqlite::params![journal.id.to_string(), taking.point_id.to_string()],
+    )
+    .unwrap();
+    drop(sql);
+    let plan = rt.plan_restore(person, fork, &redo).unwrap();
+    assert_eq!(plan.point_ids, vec![taking.point_id]);
+    assert_eq!(plan.checkpoint_id, None, "a redo forks nothing");
+    assert_eq!(plan.returns_before, None);
+    assert_eq!(
+        plan.session_id, fork,
+        "the fork is the session a redo archives"
+    );
+    let made = plan
+        .entries
+        .iter()
+        .find(|entry| entry.path == "made.txt")
+        .expect("the undo's write");
+    assert_eq!(
+        made.disposition,
+        oath_core::restore::RestoreDisposition::Restore
+    );
+    assert_eq!(made.becomes.as_ref().map(|b| b.kind), Some(EntryKind::File));
+    assert!(
+        plan.notes
+            .iter()
+            .any(|note| note.contains("restarts nothing"))
+    );
+    // Asked of a session the restore does not continue in.
+    let elsewhere = rt.create_session("elsewhere").await.unwrap();
+    assert!(refused(elsewhere).contains("does not continue in this session"));
+    assert!(refused(original).contains("archived"));
+    // Once the fork starts a turn of its own, its work stands.
+    rt.prompt(fork, "carry on", crate::Cancellation::new())
+        .await
+        .unwrap();
+    assert!(refused(fork).contains("started a turn of its own"));
 }

@@ -2080,6 +2080,11 @@
           "description": "The person named it to be left; never written.",
           "type": "string",
           "const": "LEFT"
+        },
+        {
+          "description": "A directory the restore would remove or change, holding something\nit does not remove: left, with everything under it.",
+          "type": "string",
+          "const": "NOT_EMPTIED"
         }
       ]
     },

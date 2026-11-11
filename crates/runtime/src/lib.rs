@@ -308,6 +308,13 @@
 //! `[undo]` is read beside `[instructions]` ([`instructions`]); a runtime built by [`RuntimeConfig::new`], for an
 //! embedding, a test or a lab, takes none unless asked.
 //!
+//! A restore's plan ([`InProcessSessionRuntime::plan_restore`], [`RestoreAsk`]): undoing a turn, restoring to before
+//! one, or a redo, read from the restore points of the session's line, its own spans and each ancestor's up to its
+//! cut, and from the folder now, changing nothing; the target widened where a turn's checkpoint could not be written,
+//! and refused while a session whose span it would reverse is not archived; the checkpoint and the session the
+//! conversation forks from; what cannot be undone, what the archive ends and who else works in the folder; and the
+//! digest a restore of it is made at, which makes.
+//!
 //! # What is deliberately absent
 //!
 //! * **Orchestration past depth one.** Children run while their parent
@@ -464,8 +471,8 @@ pub use oath_execution::sandbox::landlock::{
 };
 pub use session::{
     AgentCancellation, AnsweredQuestion, Archived, ChangesetPublication, DeclinedSignIn, Deleted,
-    Forked, InProcessSessionRuntime, InitialTask, PendingSignIn, SessionHandle, SessionRecords,
-    SessionRuntime, checkpoint_task_state,
+    Forked, InProcessSessionRuntime, InitialTask, PendingSignIn, RestoreAsk, SessionHandle,
+    SessionRecords, SessionRuntime, checkpoint_task_state,
 };
 pub use tools::{ToolCatalog, ToolOutcome};
 pub use turn::{Cancellation, TurnOutcome};

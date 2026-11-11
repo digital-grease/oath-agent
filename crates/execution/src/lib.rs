@@ -103,7 +103,12 @@
 //!   failing as before), a secret's other name never stored, the host's temporary names never hiding a file, what Git ignores
 //!   kept within the set bounds by the co-process and nothing stored it could not judge, a folder in no repository kept within
 //!   its bounds, the person's `include` and `exclude`, and the folder's scan and publish locks and those of every folder
-//!   overlapping it held in one order ([`isolation::WorkspaceService::scan_folder`]);
+//!   overlapping it held in one order ([`isolation::WorkspaceService::scan_folder`]); and since its sixth
+//!   [`isolation::restore::plan`], a restore's plan: what it would do with each path the spans' change lists name and why, from
+//!   a walk of the folder now on the scan's own machinery that stores and records nothing
+//!   ([`isolation::WorkspaceService::look_folder`]), each rule across spans and every disposition, the folder's filesystems,
+//!   the bounded difference and the plan's digest ([`isolation::WorkspaceService::plan_folder`]); with it, a `.git` making a
+//!   folder a repository only as Git's own discovery takes one, an empty one a sandbox leaves none;
 //! * [`package`] — an extension's package, read through the same no-follow
 //!   directory handles, so a link in it is refused rather than followed, as a project's instruction file is too;
 //! * [`credential`] — the host's credential resolver, over the Secret Service

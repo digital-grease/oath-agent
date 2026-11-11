@@ -636,6 +636,19 @@ impl ExtensionHost {
             .unwrap_or_default()
     }
 
+    /// As [`Self::local_servers`], each with the integration it serves:
+    /// what a restore's plan names its archive ending.
+    #[must_use]
+    pub fn local_server_integrations(
+        &self,
+        session: oath_core::ids::SessionId,
+    ) -> Vec<(oath_core::ids::ExtensionId, oath_core::ids::ProcessId)> {
+        self.gateway
+            .as_ref()
+            .map(|gateway| gateway.local_server_integrations(session))
+            .unwrap_or_default()
+    }
+
     /// End `session`'s connections to its servers, and forget what its
     /// editor offered.
     pub async fn close_session(&self, session: oath_core::ids::SessionId) {

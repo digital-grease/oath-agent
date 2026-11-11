@@ -228,6 +228,10 @@ pub enum RestoreDisposition {
     NotRedoable,
     /// The person named it to be left; never written.
     Left,
+    /// A directory the restore would remove, or change into a file or a
+    /// link, while the folder holds something under it the restore does not
+    /// remove: left, with everything under it; never written.
+    NotEmptied,
 }
 
 /// What a restore undoes, and what it names. Targets, a closed list.
@@ -304,7 +308,7 @@ every!(NotKept => TooLarge, Secret, Ignored, Excluded, OtherKind, Unreadable, Ch
 every!(ChangeWriter => FileTool, ChangeSet, Process, Restore, PersonPublish, OtherSession,
     Host, None);
 every!(RestoreDisposition => Restore, Already, ChangedSince, NotTheAgents, Protected,
-    Repository, NotKept, NotRedoable, Left);
+    Repository, NotKept, NotRedoable, Left, NotEmptied);
 every!(RestoreJournalStatus => Open, Completed, RolledBack);
 every!(FolderOutcome => Written, PutBack);
 
@@ -363,6 +367,52 @@ pub struct EntryState {
 }
 
 impl EntryState {
+    /// Whether `other` is this entry unchanged, as a span's scans judge a
+    /// change: the same kind, mode, size, content, link target and reason it
+    /// was not kept; and, for a file or a secret whose content was not kept,
+    /// the same identity, so a change to one is seen though it is never
+    /// restored. A file rewritten with the same content and bits is unchanged.
+    #[must_use]
+    pub fn same_as(&self, other: &Self) -> bool {
+        if self.kind != other.kind
+            || self.mode != other.mode
+            || self.size != other.size
+            || self.digest != other.digest
+            || self.link_target != other.link_target
+            || self.not_kept != other.not_kept
+        {
+            return false;
+        }
+        self.digest.is_some()
+            || !matches!(self.kind, EntryKind::File | EntryKind::Secret)
+            || self.identity == other.identity
+    }
+
+    /// Whether `other` stands where this entry stood, as a plan compares
+    /// what a span found, what it left and what the folder holds now: the same
+    /// kind, mode, size and link target; the same content where both were kept;
+    /// and where either was not, for a file or a secret, the same identity.
+    /// Unlike [`Self::same_as`], why a content was not kept is no difference,
+    /// since a walk that stores nothing and a scan that met a bound record the
+    /// one file alike by its identity.
+    #[must_use]
+    pub fn stands_as(&self, other: &Self) -> bool {
+        if self.kind != other.kind
+            || self.mode != other.mode
+            || self.size != other.size
+            || self.link_target != other.link_target
+        {
+            return false;
+        }
+        match (&self.digest, &other.digest) {
+            (Some(a), Some(b)) => a == b,
+            _ => {
+                !matches!(self.kind, EntryKind::File | EntryKind::Secret)
+                    || (self.identity.is_some() && self.identity == other.identity)
+            }
+        }
+    }
+
     /// Refuse an entry that carries what its kind cannot: a secret's digest,
     /// a link's mode, a file whose kept content has no digest, a target too
     /// long for any system call, bits beyond the permission bits.
@@ -829,6 +879,303 @@ impl RestoreJournal {
     }
 }
 
+/// The most operations a plan names of what cannot be undone, the rest
+/// counted.
+///
+/// **Provisional**, number: a turn's outward calls are far fewer, and a long
+/// list hides the first.
+pub const MAX_CANNOT_UNDO_NAMED: usize = 50;
+
+/// The paths a person named for a restore: to overwrite where they changed
+/// since or cannot be redone, to include where the session's agent did not
+/// change them or they are protected, and to leave whatever they would
+/// otherwise be.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct PlanNames {
+    /// `--overwrite`: a `CHANGED_SINCE` or `NOT_REDOABLE` path written.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub overwrite: BTreeSet<String>,
+    /// `--include`: a `NOT_THE_AGENTS` or `PROTECTED` path written.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub include: BTreeSet<String>,
+    /// `--leave`: a path never written, whatever it would be.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub leave: BTreeSet<String>,
+}
+
+impl PlanNames {
+    /// Refuse a name no path can be: each must be a workspace path.
+    ///
+    /// # Errors
+    ///
+    /// As [`check_workspace_path`].
+    pub fn validate(&self) -> Result<(), DomainError> {
+        for path in self
+            .overwrite
+            .iter()
+            .chain(&self.include)
+            .chain(&self.leave)
+        {
+            check_workspace_path(path)?;
+        }
+        Ok(())
+    }
+}
+
+/// One path of a plan: what a restore would do with it and why.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct PlanEntry {
+    /// The path, relative to the folder.
+    pub path: String,
+    /// What the restore does with it.
+    pub disposition: RestoreDisposition,
+    /// Who could have made the change that leaves it, for `NOT_THE_AGENTS`;
+    /// or `PROCESS`, for a path a process of the session ran writable over,
+    /// the residual the plan names.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub writer: Option<ChangeWriter>,
+    /// What the folder holds there now; absent when nothing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub now: Option<EntryState>,
+    /// What it would be given: the entry the oldest undone span found,
+    /// absent where the restore removes it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub becomes: Option<EntryState>,
+    /// Why a content was not kept, for `NOT_KEPT` and `NOT_REDOABLE`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub not_kept: Option<NotKept>,
+    /// Whether it is a project instruction file.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub instruction: bool,
+    /// What the person is told of it besides.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
+impl PlanEntry {
+    /// Whether the restore writes it: put back, as its disposition says or
+    /// as the person named it.
+    #[must_use]
+    pub fn written(&self) -> bool {
+        self.disposition == RestoreDisposition::Restore
+    }
+}
+
+/// An operation of the undone spans whose effect reached beyond the folder,
+/// which no restore undoes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct UndoneOperation {
+    /// The operation.
+    pub operation_id: crate::ids::OperationId,
+    /// Its tool.
+    pub tool: String,
+    /// The capability it ran under that reached beyond the folder.
+    pub capability: String,
+}
+
+/// What the archive of the session a restore archives ends, each by its
+/// identity and the tool call that started it, never its command line.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE", tag = "kind")]
+pub enum ArchiveEnding {
+    /// A background process.
+    Process {
+        /// The process.
+        process_id: crate::ids::ProcessId,
+        /// The tool call that started it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        operation_id: Option<crate::ids::OperationId>,
+    },
+    /// The session's Python kernel, saved first.
+    Kernel {
+        /// The kernel.
+        kernel_id: crate::ids::KernelId,
+    },
+    /// A local server.
+    Server {
+        /// The server, by its integration.
+        integration_id: crate::ids::ExtensionId,
+    },
+    /// A remote task, asked to cancel.
+    RemoteTask {
+        /// The remote task.
+        remote_task_id: crate::ids::RemoteTaskId,
+        /// The tool call that delegated it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        operation_id: Option<crate::ids::OperationId>,
+    },
+}
+
+/// Another process still running with the folder writable, which the
+/// archive does not end.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct WritableProcess {
+    /// The process.
+    pub process_id: crate::ids::ProcessId,
+    /// The session it is of.
+    pub session_id: SessionId,
+}
+
+/// What a restore would do, leave and ask, read from the restore points and
+/// from the folder now, changing nothing: shown before a restore is made, which
+/// is made only at its [`Self::digest`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct RestorePlan {
+    /// The session a restore of it archives: the session undone, or for a
+    /// redo the fork.
+    pub session_id: SessionId,
+    /// The folder, by its root workspace.
+    pub workspace_id: WorkspaceId,
+    /// What it undoes.
+    pub target: RestoreTarget,
+    /// The restore points it undoes, newest first.
+    pub point_ids: Vec<RestorePointId>,
+    /// The checkpoint the conversation forks from; absent for a redo.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checkpoint_id: Option<CheckpointId>,
+    /// The session holding that checkpoint: the session itself, or the
+    /// ancestor whose turn it inherited.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forks_from: Option<SessionId>,
+    /// The turn the conversation and the folder go back to before: the
+    /// target's, or an earlier one where its checkpoint was not written.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub returns_before: Option<TurnId>,
+    /// The names the person gave.
+    #[serde(default)]
+    pub names: PlanNames,
+    /// Every path, in path order.
+    pub entries: Vec<PlanEntry>,
+    /// What it cannot undo: the undone spans' operations that reached
+    /// beyond the folder, at most [`MAX_CANNOT_UNDO_NAMED`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cannot_undo: Vec<UndoneOperation>,
+    /// How many more there were than are named.
+    #[serde(default)]
+    pub cannot_undo_unnamed: u64,
+    /// What the archive ends.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ending: Vec<ArchiveEnding>,
+    /// Every other process still running with the folder writable.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub processes: Vec<WritableProcess>,
+    /// Every other session whose turn ran in the folder during an undone
+    /// span.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub overlapped: Vec<SessionId>,
+    /// The folder's filesystem, by the type the kernel's mount table names.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filesystem: Option<String>,
+    /// Whether a filesystem it writes on may refuse a restore.
+    #[serde(default)]
+    pub may_be_refused: bool,
+    /// What the person is told plainly before they choose.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<String>,
+    /// The unified difference of the text files it would write, when asked,
+    /// to its bound; never part of the digest.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diff: Option<String>,
+    /// How many bytes of the difference are past its bound.
+    #[serde(default)]
+    pub diff_omitted: u64,
+    /// BLAKE3 over [`Self::digest_input`]: what a restore of it is made
+    /// at.
+    pub digest: ContentDigest,
+}
+
+/// One path as a plan's digest covers it.
+#[derive(Serialize)]
+struct DigestEntry<'a> {
+    path: &'a str,
+    disposition: RestoreDisposition,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    now: Option<&'a EntryState>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    becomes: Option<&'a EntryState>,
+}
+
+/// What a plan's digest covers.
+#[derive(Serialize)]
+struct DigestInput<'a> {
+    form: u32,
+    target: &'a RestoreTarget,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    checkpoint_id: Option<CheckpointId>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    forks_from: Option<SessionId>,
+    overwrite: &'a BTreeSet<String>,
+    include: &'a BTreeSet<String>,
+    leave: &'a BTreeSet<String>,
+    entries: Vec<DigestEntry<'a>>,
+}
+
+impl RestorePlan {
+    /// The bytes its digest is taken over, canonical JSON: its target, the
+    /// checkpoint and the session the conversation forks from, the names the
+    /// person gave to overwrite, include and leave, and each path's
+    /// disposition, its entry now and the entry it would be given, in path
+    /// order whatever order the entries are held in. Nothing else: not how the
+    /// plan is listed, nor its notes, its difference or what it says cannot be
+    /// undone, which describe it and decide nothing it writes.
+    ///
+    /// **Judgment**: an entry is digested whole, its identity among it, so
+    /// a file replaced since with the same content and bits is a folder
+    /// changed since the plan, and the restore is refused rather than made
+    /// over it; failing closed.
+    #[must_use]
+    pub fn digest_input(&self) -> Vec<u8> {
+        let mut entries: Vec<DigestEntry<'_>> = self
+            .entries
+            .iter()
+            .map(|entry| DigestEntry {
+                path: &entry.path,
+                disposition: entry.disposition,
+                now: entry.now.as_ref(),
+                becomes: entry.becomes.as_ref(),
+            })
+            .collect();
+        entries.sort_by(|a, b| a.path.cmp(b.path));
+        serde_json::to_vec(&DigestInput {
+            form: 1,
+            target: &self.target,
+            checkpoint_id: self.checkpoint_id,
+            forks_from: self.forks_from,
+            overwrite: &self.names.overwrite,
+            include: &self.names.include,
+            leave: &self.names.leave,
+            entries,
+        })
+        .expect("a plan's digest input serializes")
+    }
+
+    /// How many paths each disposition takes, over every path.
+    #[must_use]
+    pub fn counts(&self) -> BTreeMap<RestoreDisposition, u64> {
+        let mut out = BTreeMap::new();
+        for entry in &self.entries {
+            *out.entry(entry.disposition).or_default() += 1;
+        }
+        out
+    }
+
+    /// The project instruction files it writes.
+    #[must_use]
+    pub fn instruction_files(&self) -> Vec<&str> {
+        self.entries
+            .iter()
+            .filter(|entry| entry.instruction && entry.written())
+            .map(|entry| entry.path.as_str())
+            .collect()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -929,6 +1276,7 @@ mod tests {
                 "NOT_KEPT",
                 "NOT_REDOABLE",
                 "LEFT",
+                "NOT_EMPTIED",
             ],
         );
         check(
@@ -1628,5 +1976,206 @@ mod tests {
         let back: RestoreJournal =
             serde_json::from_value(serde_json::to_value(&journal).unwrap()).unwrap();
         assert_eq!(back, journal);
+    }
+
+    // A span's change is what its scans judge one: kind, mode, size, content,
+    // target and why a content was not kept, and a not-kept file's identity; a
+    // plan compares what stands where by the same, but where a content was kept
+    // on one side and not the other it compares the file's identity, and why it
+    // was not kept is no difference.
+    #[test]
+    fn an_entry_is_unchanged_and_stands_as_another_by_what_a_scan_records() {
+        let kept = file();
+        let mut rewritten = file();
+        rewritten.identity = Some(FileIdentity {
+            changed_nanos: 99,
+            ..kept.identity.unwrap()
+        });
+        assert!(kept.same_as(&rewritten), "the same content and bits");
+        assert!(kept.stands_as(&rewritten));
+        for changed in [
+            EntryState {
+                mode: Some(0o755),
+                ..file()
+            },
+            EntryState {
+                size: Some(4),
+                ..file()
+            },
+            EntryState {
+                digest: Some(digest(2)),
+                ..file()
+            },
+        ] {
+            assert!(
+                !kept.same_as(&changed) && !kept.stands_as(&changed),
+                "{changed:?}"
+            );
+        }
+        let unkept = EntryState {
+            digest: None,
+            not_kept: Some(NotKept::TooLarge),
+            ..file()
+        };
+        assert!(
+            !kept.same_as(&unkept),
+            "why a content was not kept is a change"
+        );
+        assert!(kept.stands_as(&unkept), "the same file, by its identity");
+        let moved = EntryState {
+            identity: rewritten.identity,
+            ..unkept.clone()
+        };
+        assert!(!unkept.same_as(&moved) && !unkept.stands_as(&moved));
+        let link = |target: &str| EntryState {
+            link_target: Some(target.to_owned()),
+            ..state(EntryKind::Link)
+        };
+        assert!(link("a").same_as(&link("a")) && link("a").stands_as(&link("a")));
+        assert!(!link("a").stands_as(&link("b")));
+        let directory = |mode| EntryState {
+            mode: Some(mode),
+            ..state(EntryKind::Directory)
+        };
+        assert!(directory(0o755).stands_as(&directory(0o755)));
+        assert!(!directory(0o755).stands_as(&directory(0o555)));
+        assert!(!directory(0o755).stands_as(&kept));
+    }
+
+    fn plan_of(entries: Vec<PlanEntry>) -> RestorePlan {
+        RestorePlan {
+            session_id: SessionId::from_uuid(uuid::Uuid::from_u128(1)),
+            workspace_id: WorkspaceId::from_uuid(uuid::Uuid::from_u128(2)),
+            target: RestoreTarget::Turn {
+                turn_id: TurnId::from_uuid(uuid::Uuid::from_u128(3)),
+            },
+            point_ids: Vec::new(),
+            checkpoint_id: Some(CheckpointId::from_uuid(uuid::Uuid::from_u128(4))),
+            forks_from: Some(SessionId::from_uuid(uuid::Uuid::from_u128(1))),
+            returns_before: None,
+            names: PlanNames::default(),
+            entries,
+            cannot_undo: Vec::new(),
+            cannot_undo_unnamed: 0,
+            ending: Vec::new(),
+            processes: Vec::new(),
+            overlapped: Vec::new(),
+            filesystem: None,
+            may_be_refused: false,
+            notes: Vec::new(),
+            diff: None,
+            diff_omitted: 0,
+            digest: digest(0),
+        }
+    }
+
+    fn planned(path: &str, disposition: RestoreDisposition) -> PlanEntry {
+        PlanEntry {
+            path: path.to_owned(),
+            disposition,
+            writer: None,
+            now: Some(file()),
+            becomes: None,
+            not_kept: None,
+            instruction: false,
+            note: None,
+        }
+    }
+
+    // A plan's digest covers its target, the checkpoint and the session the
+    // conversation forks from, the names the person gave, and each path's
+    // disposition, its entry now and the entry it would be given: a change to
+    // any of them moves it; the order the entries are held in, their notes and
+    // what the plan says besides do not.
+    #[test]
+    fn a_plans_digest_covers_what_it_writes_and_not_how_it_is_listed() {
+        let entries = vec![
+            planned("a.txt", RestoreDisposition::Restore),
+            planned("b.txt", RestoreDisposition::ChangedSince),
+        ];
+        let base = plan_of(entries.clone());
+        let input = base.digest_input();
+        let mut reversed = plan_of(entries.iter().rev().cloned().collect());
+        reversed.notes.push("said besides".into());
+        reversed.entries[0].note = Some("a note".into());
+        reversed.cannot_undo_unnamed = 7;
+        reversed.diff = Some("a difference".into());
+        assert_eq!(
+            reversed.digest_input(),
+            input,
+            "not with the listing's order"
+        );
+        let mut changes: Vec<RestorePlan> = Vec::new();
+        let mut other = base.clone();
+        other.entries[0].disposition = RestoreDisposition::Left;
+        changes.push(other);
+        let mut other = base.clone();
+        other.entries[1].now = None;
+        changes.push(other);
+        let mut other = base.clone();
+        other.entries[0].becomes = Some(file());
+        changes.push(other);
+        let mut other = base.clone();
+        other.entries[0].now = Some(EntryState {
+            identity: Some(FileIdentity {
+                inode: 9,
+                ..file().identity.unwrap()
+            }),
+            ..file()
+        });
+        changes.push(other);
+        let mut other = base.clone();
+        other.checkpoint_id = Some(CheckpointId::from_uuid(uuid::Uuid::from_u128(5)));
+        changes.push(other);
+        let mut other = base.clone();
+        other.forks_from = None;
+        changes.push(other);
+        let mut other = base.clone();
+        other.target = RestoreTarget::Before {
+            turn_id: TurnId::from_uuid(uuid::Uuid::from_u128(3)),
+        };
+        changes.push(other);
+        for (field, name) in [
+            ("overwrite", "a.txt"),
+            ("include", "a.txt"),
+            ("leave", "a.txt"),
+        ] {
+            let mut other = base.clone();
+            match field {
+                "overwrite" => other.names.overwrite.insert(name.into()),
+                "include" => other.names.include.insert(name.into()),
+                _ => other.names.leave.insert(name.into()),
+            };
+            changes.push(other);
+        }
+        for (at, changed) in changes.iter().enumerate() {
+            assert_ne!(changed.digest_input(), input, "change {at}");
+        }
+        assert_eq!(
+            base.counts(),
+            BTreeMap::from([
+                (RestoreDisposition::Restore, 1),
+                (RestoreDisposition::ChangedSince, 1)
+            ])
+        );
+        // The instruction files it writes, and none it leaves.
+        let mut instructed = base.clone();
+        for entry in &mut instructed.entries {
+            entry.instruction = true;
+        }
+        assert_eq!(instructed.instruction_files(), vec!["a.txt"]);
+    }
+
+    // The paths a person names are paths of the folder.
+    #[test]
+    fn a_name_given_for_a_restore_is_a_path_of_the_folder() {
+        assert!(PlanNames::default().validate().is_ok());
+        for bad in ["../outside", "/abs", "a/../b", ""] {
+            let names = PlanNames {
+                leave: BTreeSet::from([bad.to_owned()]),
+                ..PlanNames::default()
+            };
+            assert!(names.validate().is_err(), "{bad}");
+        }
     }
 }

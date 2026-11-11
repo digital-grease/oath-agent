@@ -65,6 +65,7 @@
 
 mod cache;
 mod judge;
+pub mod plan;
 mod scan;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -80,7 +81,7 @@ use oath_store::restore::{FolderState, RestoreStore, ScanState, Staged};
 
 use super::walk::{self, Partial};
 
-pub(crate) use scan::{Host, run};
+pub(crate) use scan::{Host, Walking, run};
 
 /// The prefix of a restore's own temporaries
 /// (`.oath-restore.<journal>.<n>`), which a scan records as `OTHER_KIND`, as it
@@ -408,6 +409,9 @@ pub struct RestoreScan {
     pub(crate) folder: PathBuf,
     pub(crate) store: Arc<RestoreStore>,
     pub(crate) locks: Option<FolderLocks>,
+    pub(crate) skipped: BTreeSet<String>,
+    pub(crate) passed: BTreeSet<String>,
+    pub(crate) linked: BTreeSet<String>,
 }
 
 impl RestoreScan {
@@ -449,25 +453,40 @@ impl RestoreScan {
     }
 }
 
-/// Whether a scan reached `path`: recorded it, or reached its directory
-/// whole and found it absent ("Neither scan, no change"). A path absent from
-/// `state` is reached only where its parent is recorded as a directory whose
-/// entries were all judged, with no reason it was not kept; and, where the scan
-/// was `cut` short at a bound, never at the folder's root, whose listing it may
-/// not have finished. A path one scan of a span did not reach is never taken
-/// for one the span added or deleted.
+/// Whether a scan reached `path`: recorded it, or found it absent where it
+/// could look ("Neither scan, no change"). A path absent from `state` is judged
+/// by its nearest recorded ancestor: reached where that is a directory whose
+/// entries were all judged, with no reason it was not kept, every directory
+/// between it and the path absent from its listing; reached where it is no
+/// directory at all, a file, a link or anything else, under which nothing can
+/// stand; and never where it is a directory the scan did not enter or finish.
+/// With no recorded ancestor, the path's first directory lies at the folder's
+/// root, reached unless the scan was `cut` short at a bound, since its root's
+/// listing may not have finished. A path one scan of a span did not reach is
+/// never taken for one the span added or deleted.
+///
+/// **Amended by the milestone's **, from a defect the plan's tests found: the
+/// first build judged an absent path by its parent alone, so a directory a span
+/// made, or removed, with anything in it was a change of the directory and of
+/// nothing under it, its contents in no change list, and a file turned into a
+/// directory listed nothing within it; an undo would have made the directory
+/// again empty, or left it as holding what no change list names.
 #[must_use]
 pub fn reached(state: &ScanState, cut: bool, path: &str) -> bool {
     if state.get(path).is_some() {
         return true;
     }
-    match path.rsplit_once('/') {
-        None => !cut,
-        Some((parent, _)) => state.get(parent).is_some_and(|entry| {
-            matches!(entry.kind, EntryKind::Directory | EntryKind::Secret)
-                && entry.not_kept.is_none()
-        }),
+    let mut at = path;
+    while let Some((parent, _)) = at.rsplit_once('/') {
+        if let Some(entry) = state.get(parent) {
+            return match entry.kind {
+                EntryKind::Directory | EntryKind::Secret => entry.not_kept.is_none(),
+                EntryKind::File | EntryKind::Link | EntryKind::Other => true,
+            };
+        }
+        at = parent;
     }
+    !cut
 }
 
 /// A file's identity as `stat` gives it.
@@ -549,7 +568,7 @@ mod tests {
         run(
             &host,
             folder,
-            locks,
+            Some(locks),
             &ScanRequest {
                 bounds: ScanBounds {
                     disk_floor: 0,
@@ -557,6 +576,8 @@ mod tests {
                 },
                 ..ScanRequest::new(workspace_id)
             },
+            Walking::Store,
+            &BTreeSet::new(),
         )
         .unwrap()
     }
@@ -665,6 +686,73 @@ mod tests {
         drop(held);
         rx.recv_timeout(Duration::from_secs(10)).unwrap();
         taker.join().unwrap();
+    }
+
+    // "Neither scan, no change", as the milestone's amended it: a path absent
+    // from a scan's state is reached where its nearest recorded ancestor is a
+    // directory listed whole, however deep below it, or anything that is no
+    // directory; never under a directory the scan did not enter; and at the
+    // folder's root only where the walk was not cut short. So a directory a
+    // span made or removed lists what it holds, and a file turned into a
+    // directory what it now holds.
+    #[test]
+    fn a_path_below_what_a_scan_listed_whole_is_reached_however_deep() {
+        use oath_core::restore::{EntryState, ScanEntry};
+        let directory = |not_kept| EntryState {
+            kind: EntryKind::Directory,
+            mode: Some(0o755),
+            size: None,
+            digest: None,
+            link_target: None,
+            identity: None,
+            not_kept,
+        };
+        let file = EntryState {
+            kind: EntryKind::File,
+            mode: Some(0o644),
+            size: Some(1),
+            digest: Some(super::super::manifest::hash_bytes(b"x")),
+            link_target: None,
+            identity: None,
+            not_kept: None,
+        };
+        let link = EntryState {
+            kind: EntryKind::Link,
+            mode: None,
+            size: None,
+            digest: None,
+            link_target: Some("dir".into()),
+            identity: None,
+            not_kept: None,
+        };
+        let state = ScanState::from_entries(
+            [
+                ("dir", directory(None)),
+                ("big", directory(Some(NotKept::Ignored))),
+                ("file", file),
+                ("link", link),
+            ]
+            .into_iter()
+            .map(|(path, state)| ScanEntry {
+                path: path.into(),
+                state,
+            }),
+        )
+        .unwrap();
+        for cut in [false, true] {
+            assert!(reached(&state, cut, "dir"));
+            assert!(reached(&state, cut, "dir/x"));
+            assert!(reached(&state, cut, "dir/a/b/c"), "however deep");
+            assert!(
+                reached(&state, cut, "file/x"),
+                "nothing stands under a file"
+            );
+            assert!(reached(&state, cut, "link/x"), "nor under a link");
+            assert!(!reached(&state, cut, "big/x"), "a directory not entered");
+            assert!(!reached(&state, cut, "big/a/b"));
+            assert_eq!(reached(&state, cut, "top"), !cut, "the root's listing");
+            assert_eq!(reached(&state, cut, "absent/a/b"), !cut);
+        }
     }
 
     // `include` and `exclude` are written and matched as a policy file's

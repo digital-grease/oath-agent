@@ -1078,7 +1078,7 @@ impl Resolved<'_> {
 /// Whether a directory in which `found` of git's repository names stand,
 /// a bit each in [`REPOSITORY_NAMES`]' order, is one git takes as a
 /// repository: a `HEAD`, with `objects` and `refs`, or with a `commondir`.
-const fn holds_repository(found: u8) -> bool {
+pub(crate) const fn holds_repository(found: u8) -> bool {
     found & 1 != 0 && ((found & 0b10 != 0 && found & 0b100 != 0) || found & 0b1000 != 0)
 }
 
@@ -1102,7 +1102,7 @@ pub(crate) fn repository_configuration(
 
 /// Which of git's repository names stand in `dir`, a bit each in
 /// [`REPOSITORY_NAMES`]' order, each judged without following it.
-fn repository_names(dir: &OwnedFd) -> u8 {
+pub(crate) fn repository_names(dir: &OwnedFd) -> u8 {
     let mut found = 0;
     for (index, name) in REPOSITORY_NAMES.iter().enumerate() {
         if rustix::fs::statat(dir, *name, AtFlags::SYMLINK_NOFOLLOW).is_ok() {

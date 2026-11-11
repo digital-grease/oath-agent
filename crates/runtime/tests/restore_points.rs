@@ -58,15 +58,15 @@ const SEED: u64 = 0x22_05;
 /// refuses it, so no process of it is ever recorded: a command in flight,
 /// its span open, for exactly as long as the test acts.
 #[derive(Debug)]
-struct Hand {
-    inner: BubblewrapBackend,
-    pass: AtomicUsize,
-    entered: tokio::sync::Notify,
-    released: tokio::sync::Notify,
+pub(crate) struct Hand {
+    pub(crate) inner: BubblewrapBackend,
+    pub(crate) pass: AtomicUsize,
+    pub(crate) entered: tokio::sync::Notify,
+    pub(crate) released: tokio::sync::Notify,
 }
 
 impl Hand {
-    fn passing(pass: usize) -> Arc<Self> {
+    pub(crate) fn passing(pass: usize) -> Arc<Self> {
         Arc::new(Self {
             inner: BubblewrapBackend::locate(),
             pass: AtomicUsize::new(pass),
@@ -76,7 +76,7 @@ impl Hand {
     }
 
     /// Wait for a held command, `act`, and let it go.
-    async fn act(&self, act: impl FnOnce()) {
+    pub(crate) async fn act(&self, act: impl FnOnce()) {
         self.entered.notified().await;
         act();
         self.released.notify_one();
@@ -130,7 +130,7 @@ impl SandboxBackend for Hand {
 }
 
 /// Run host Git's own `git` at `dir`, as a person would, for a fixture.
-fn git_at(dir: &Path, args: &[&str]) {
+pub(crate) fn git_at(dir: &Path, args: &[&str]) {
     let output = std::process::Command::new("git")
         .current_dir(dir)
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
@@ -153,19 +153,19 @@ fn git_at(dir: &Path, args: &[&str]) {
     );
 }
 
-struct Lab {
-    dir: crate::scratch::Scratch,
-    db: Arc<Database>,
-    writer: Arc<EventWriter>,
-    cas: Arc<LocalCasArtifactStore>,
-    artifacts: Arc<dyn ArtifactStore>,
-    clock: Arc<FixedClock>,
+pub(crate) struct Lab {
+    pub(crate) dir: crate::scratch::Scratch,
+    pub(crate) db: Arc<Database>,
+    pub(crate) writer: Arc<EventWriter>,
+    pub(crate) cas: Arc<LocalCasArtifactStore>,
+    pub(crate) artifacts: Arc<dyn ArtifactStore>,
+    pub(crate) clock: Arc<FixedClock>,
 }
 
 impl Lab {
     /// A store, and a folder that is a repository with everything in it
     /// committed: `src/lib.rs`, `notes.md`, and `build/` that Git ignores.
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         let dir = crate::scratch::tempdir().unwrap();
         let workspace = dir.path().join("workspace");
         for (path, content) in [
@@ -208,17 +208,17 @@ impl Lab {
         }
     }
 
-    fn workspace(&self) -> PathBuf {
+    pub(crate) fn workspace(&self) -> PathBuf {
         self.dir.path().join("workspace")
     }
 
-    fn state(&self) -> PathBuf {
+    pub(crate) fn state(&self) -> PathBuf {
         self.dir.path().join("state")
     }
 
     /// The configuration of a host serving a person, undo on with
     /// `settings`.
-    fn config_with(&self, turns: &[Value], settings: UndoSettings) -> RuntimeConfig {
+    pub(crate) fn config_with(&self, turns: &[Value], settings: UndoSettings) -> RuntimeConfig {
         RuntimeConfig::new(
             self.workspace(),
             ModelSource::Scripted {
@@ -232,7 +232,7 @@ impl Lab {
         .with_undo(settings)
     }
 
-    fn build(&self, config: RuntimeConfig) -> InProcessSessionRuntime {
+    pub(crate) fn build(&self, config: RuntimeConfig) -> InProcessSessionRuntime {
         InProcessSessionRuntime::new(
             Arc::clone(&self.db),
             Arc::clone(&self.writer),
@@ -243,33 +243,33 @@ impl Lab {
         .unwrap()
     }
 
-    fn host(&self, turns: &[Value]) -> InProcessSessionRuntime {
+    pub(crate) fn host(&self, turns: &[Value]) -> InProcessSessionRuntime {
         self.build(self.config_with(turns, settings()))
     }
 
-    fn held_host(&self, turns: &[Value], hand: &Arc<Hand>) -> InProcessSessionRuntime {
+    pub(crate) fn held_host(&self, turns: &[Value], hand: &Arc<Hand>) -> InProcessSessionRuntime {
         self.host(turns)
             .with_sandbox_backend(Arc::clone(hand) as Arc<dyn SandboxBackend>)
     }
 
-    fn events(&self, session_id: SessionId) -> Vec<EventEnvelope> {
+    pub(crate) fn events(&self, session_id: SessionId) -> Vec<EventEnvelope> {
         oath_store::SqliteEventStore::from_writer(&self.writer)
             .read(&EventQuery::for_session(session_id))
             .unwrap()
     }
 
-    fn all_events(&self) -> Vec<EventEnvelope> {
+    pub(crate) fn all_events(&self) -> Vec<EventEnvelope> {
         oath_store::SqliteEventStore::from_writer(&self.writer)
             .read(&EventQuery::default())
             .unwrap()
     }
 
-    fn points(&self, session_id: SessionId) -> Vec<RestorePoint> {
+    pub(crate) fn points(&self, session_id: SessionId) -> Vec<RestorePoint> {
         restore_repo::points_for_session(&self.db.reader().unwrap(), session_id).unwrap()
     }
 
     /// `point`'s change list, as the restore store keeps it.
-    fn changes(&self, point: &RestorePoint) -> Vec<ChangeListEntry> {
+    pub(crate) fn changes(&self, point: &RestorePoint) -> Vec<ChangeListEntry> {
         let Some(digest) = &point.changes_digest else {
             return Vec::new();
         };
@@ -283,31 +283,31 @@ impl Lab {
     }
 
     /// Who `point`'s span says could have changed `path`.
-    fn writer_of(&self, point: &RestorePoint, path: &str) -> Option<ChangeWriter> {
+    pub(crate) fn writer_of(&self, point: &RestorePoint, path: &str) -> Option<ChangeWriter> {
         self.changes(point)
             .into_iter()
             .find(|change| change.path == path)
             .map(|change| change.writer)
     }
 
-    fn record(&self, session_id: SessionId) -> oath_core::session::Session {
+    pub(crate) fn record(&self, session_id: SessionId) -> oath_core::session::Session {
         session::get(&self.db.reader().unwrap(), session_id)
             .unwrap()
             .unwrap()
     }
 
-    fn root(&self, session_id: SessionId) -> AgentId {
+    pub(crate) fn root(&self, session_id: SessionId) -> AgentId {
         self.record(session_id).root_agent_id.unwrap()
     }
 
-    fn write(&self, path: &str, content: &str) {
+    pub(crate) fn write(&self, path: &str, content: &str) {
         let at = self.workspace().join(path);
         std::fs::create_dir_all(at.parent().unwrap()).unwrap();
         std::fs::write(at, content).unwrap();
     }
 
     /// A built-in rule asking the person before every read.
-    fn require_approval_to_read(&self) {
+    pub(crate) fn require_approval_to_read(&self) {
         let rule = PolicyRule {
             id: self.writer.ids().next(),
             scope: PolicyScope::Global,
@@ -339,7 +339,7 @@ impl Lab {
     }
 
     /// Answer the session's pending approval, allowing it once.
-    fn allow(&self, session_id: SessionId) {
+    pub(crate) fn allow(&self, session_id: SessionId) {
         let question = approval::list_pending_for_session(&self.db.reader().unwrap(), session_id)
             .unwrap()
             .into_iter()
@@ -362,7 +362,7 @@ impl Lab {
     /// folder with `access`, recorded as a supervisor registers one and with
     /// nothing behind it, running until [`Lab::end`] ends it: a background
     /// process, or a local server, alive across the spans it lives through.
-    fn left_running(&self, session_id: SessionId, access: MountAccess) -> ProcessId {
+    pub(crate) fn left_running(&self, session_id: SessionId, access: MountAccess) -> ProcessId {
         let agent = self.root(session_id);
         let task_id = oath_store::repository::agent::get_agent(&self.db.reader().unwrap(), agent)
             .unwrap()
@@ -462,7 +462,7 @@ impl Lab {
     }
 
     /// End a process [`Lab::left_running`] recorded.
-    fn end(&self, session_id: SessionId, process_id: ProcessId) {
+    pub(crate) fn end(&self, session_id: SessionId, process_id: ProcessId) {
         let process = oath_store::repository::process::get(&self.db.reader().unwrap(), process_id)
             .unwrap()
             .unwrap();
@@ -498,12 +498,12 @@ impl Lab {
 
     /// Start a host over this lab's store, as a daemon starts: recovery,
     /// then the runtime it serves with.
-    fn start(&self, turns: &[Value]) -> InProcessSessionRuntime {
+    pub(crate) fn start(&self, turns: &[Value]) -> InProcessSessionRuntime {
         self.start_in(&self.workspace(), turns)
     }
 
     /// [`Self::start`], the host's own folder `root`.
-    fn start_in(&self, root: &Path, turns: &[Value]) -> InProcessSessionRuntime {
+    pub(crate) fn start_in(&self, root: &Path, turns: &[Value]) -> InProcessSessionRuntime {
         let mut recovery = HostRecovery::begin(
             HostKind::Daemon,
             Arc::clone(&self.db),
@@ -524,7 +524,7 @@ impl Lab {
 /// A host's settings for a test: the host's own bounds with no tick and no
 /// disk floor, so a file made a moment before is trusted by the next scan
 /// and a small test disk stores what it is given.
-fn settings() -> UndoSettings {
+pub(crate) fn settings() -> UndoSettings {
     UndoSettings {
         bounds: ScanBounds {
             tick: Duration::ZERO,
@@ -535,14 +535,14 @@ fn settings() -> UndoSettings {
     }
 }
 
-fn text(message: &str) -> Value {
+pub(crate) fn text(message: &str) -> Value {
     json!({
         "kind": "RESPOND", "finish_reason": "STOP",
         "items": [{ "kind": "ASSISTANT_TEXT", "text": message }]
     })
 }
 
-fn call(name: &str, arguments: Value) -> Value {
+pub(crate) fn call(name: &str, arguments: Value) -> Value {
     json!({
         "kind": "RESPOND", "finish_reason": "TOOL_CALL",
         "items": [{ "kind": "TOOL_CALL", "call_id": "1", "name": name,
@@ -550,18 +550,18 @@ fn call(name: &str, arguments: Value) -> Value {
     })
 }
 
-fn read() -> Value {
+pub(crate) fn read() -> Value {
     call("inspect.file", json!({ "path": "src/lib.rs" }))
 }
 
-fn create(path: &str, content: &str) -> Value {
+pub(crate) fn create(path: &str, content: &str) -> Value {
     call(
         "patch",
         json!({ "path": path, "operations": [{ "op": "CREATE_FILE", "content": content }] }),
     )
 }
 
-fn replace_notes(content: &str) -> Value {
+pub(crate) fn replace_notes(content: &str) -> Value {
     call(
         "patch",
         json!({ "path": "notes.md", "operations": [
@@ -569,7 +569,7 @@ fn replace_notes(content: &str) -> Value {
     )
 }
 
-fn exec(script: &str) -> Value {
+pub(crate) fn exec(script: &str) -> Value {
     call(
         "exec",
         json!({ "argv": ["/bin/sh", "-c", script], "timeout_ms": 10_000 }),
@@ -577,7 +577,7 @@ fn exec(script: &str) -> Value {
 }
 
 /// A command a [`Hand`] holds: its span stays open while the test acts.
-fn held() -> Value {
+pub(crate) fn held() -> Value {
     exec("true")
 }
 
@@ -585,7 +585,7 @@ fn held() -> Value {
 /// would hang the test, and fails it instead.
 const AT_MOST: Duration = Duration::from_secs(120);
 
-async fn within<F: std::future::Future>(future: F) -> F::Output {
+pub(crate) async fn within<F: std::future::Future>(future: F) -> F::Output {
     tokio::time::timeout(AT_MOST, future)
         .await
         .expect("no scan of a folder waits for ever on its own locks")
@@ -594,7 +594,7 @@ async fn within<F: std::future::Future>(future: F) -> F::Output {
 /// Every operation of `session`'s root turns started only once its span's
 /// restore point was taken, and every point closed only after its span's
 /// end (gate).
-fn assert_the_gate_held(lab: &Lab, session_id: SessionId) {
+pub(crate) fn assert_the_gate_held(lab: &Lab, session_id: SessionId) {
     let root = lab.root(session_id);
     let mut taken = false;
     let mut ended = false;
@@ -707,9 +707,9 @@ async fn a_spans_point_is_taken_before_its_first_operation_and_closed_after_its_
 /// An artifact store that refuses a checkpoint's task state, as a full
 /// disk would, after it has kept `allowed` of them.
 #[derive(Debug)]
-struct RefusesCheckpointsAfter {
-    inner: Arc<dyn ArtifactStore>,
-    allowed: AtomicUsize,
+pub(crate) struct RefusesCheckpointsAfter {
+    pub(crate) inner: Arc<dyn ArtifactStore>,
+    pub(crate) allowed: AtomicUsize,
 }
 
 impl ArtifactStore for RefusesCheckpointsAfter {

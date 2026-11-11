@@ -2242,6 +2242,34 @@ impl McpGateway {
             .collect()
     }
 
+    /// As [`Self::local_servers`], each with the integration it serves:
+    /// what a restore's plan names its archive ending.
+    pub fn local_server_integrations(
+        &self,
+        session_id: SessionId,
+    ) -> Vec<(ExtensionId, oath_core::ids::ProcessId)> {
+        let slots: Vec<(ExtensionId, Slot)> = self
+            .slots
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .filter(|((session, _), _)| *session == session_id)
+            .map(|((_, integration), slot)| (*integration, Arc::clone(slot)))
+            .collect();
+        slots
+            .iter()
+            .filter_map(|(integration, slot)| {
+                let entry = slot.try_lock().ok()?;
+                let local = entry.as_ref()?.local.as_ref()?;
+                local
+                    .control
+                    .ending()
+                    .is_none()
+                    .then_some((*integration, local.process_id))
+            })
+            .collect()
+    }
+
     /// End the session's connections and stop its local servers, as the
     /// session closes. Returns once each server's end is recorded.
     pub async fn close_session(&self, session_id: SessionId) {

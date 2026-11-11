@@ -352,7 +352,14 @@ impl WorkspaceService {
             secrets: self.secrets_of(&workspace)?,
             cache_dir: &self.restore_cache,
         };
-        restore::run(&host, &folder, locks, request)
+        restore::run(
+            &host,
+            &folder,
+            Some(locks),
+            request,
+            restore::Walking::Store,
+            &std::collections::BTreeSet::new(),
+        )
     }
 
     /// Tell the host's cache of what each file of a folder was that `scan`

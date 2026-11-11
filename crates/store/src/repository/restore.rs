@@ -1162,6 +1162,159 @@ pub fn opened_after(
         .map(oath_core::event::GlobalSeq::new))
 }
 
+/// A session's restore points, each with the ledger position of its
+/// `workspace.restore_point.taken`, in that order: the spans of the
+/// session's line, as a plan reads them against a fork's cut and a
+/// checkpoint's. A point whose taking cannot be read has no position, and the
+/// caller refuses to plan through it.
+///
+/// # Errors
+///
+/// As [`blob`].
+pub fn points_taken_in_session(
+    connection: &Connection,
+    session_id: SessionId,
+) -> StoreResult<Vec<(RestorePoint, Option<oath_core::event::GlobalSeq>)>> {
+    let mut statement = connection.prepare(&format!(
+        "SELECT {POINT_COLUMNS},
+                (SELECT e.global_seq FROM events e
+                 WHERE e.type = 'workspace.restore_point.taken'
+                   AND json_extract(e.payload, '$.restore_point_id') = restore_points.id
+                 LIMIT 1)
+         FROM restore_points WHERE session_id = ?1"
+    ))?;
+    let mut rows = statement.query([session_id.to_string()])?;
+    let mut out = Vec::new();
+    while let Some(row) = rows.next()? {
+        let seq: Option<i64> = row.get(18)?;
+        out.push((
+            point_from_row(row)?,
+            seq.and_then(|seq| u64::try_from(seq).ok())
+                .map(oath_core::event::GlobalSeq::new),
+        ));
+    }
+    out.sort_by_key(|(point, seq)| (seq.is_none(), *seq, point.taken_at, point.id));
+    Ok(out)
+}
+
+/// One operation of a turn, as a plan reads what cannot be undone: its tool,
+/// the capabilities it was authorized for, and whether it started, so had an
+/// effect at all.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TurnOperation {
+    /// The operation.
+    pub operation_id: oath_core::ids::OperationId,
+    /// Its tool, as the model or the code asked for it; its kind where no
+    /// call names it.
+    pub tool: String,
+    /// The capabilities its `operation.authorized` names.
+    pub capabilities: Vec<String>,
+    /// Whether it started.
+    pub started: bool,
+}
+
+/// Every operation authorized in `turn_id`, in the order of its
+/// authorization (`operation.authorized`, which names its turn).
+///
+/// # Errors
+///
+/// As [`blob`], and [`StoreError::CorruptRow`] for a payload that cannot be
+/// decoded.
+pub fn turn_operations(
+    connection: &Connection,
+    turn_id: TurnId,
+) -> StoreResult<Vec<TurnOperation>> {
+    let mut statement = connection.prepare(
+        "SELECT a.payload,
+                (SELECT json_extract(c.payload, '$.tool_name') FROM events c
+                 WHERE c.type = 'tool.call.requested'
+                   AND json_extract(c.payload, '$.operation_id')
+                       = json_extract(a.payload, '$.operation_id')
+                 LIMIT 1),
+                (SELECT o.kind FROM operations o
+                 WHERE o.id = json_extract(a.payload, '$.operation_id')),
+                EXISTS (SELECT 1 FROM events s
+                        WHERE s.type = 'operation.started'
+                          AND json_extract(s.payload, '$.operation_id')
+                              = json_extract(a.payload, '$.operation_id'))
+         FROM events a
+         WHERE a.type = 'operation.authorized' AND a.turn_id = ?1
+         ORDER BY a.global_seq",
+    )?;
+    let mut rows = statement.query([turn_id.to_string()])?;
+    let mut out = Vec::new();
+    while let Some(row) = rows.next()? {
+        let payload: String = row.get(0)?;
+        let authorized: oath_core::event::OperationAuthorized = serde_json::from_str(&payload)
+            .map_err(|e| StoreError::corrupt("events", "payload", e))?;
+        let tool: Option<String> = row.get(1)?;
+        let kind: Option<String> = row.get(2)?;
+        out.push(TurnOperation {
+            operation_id: authorized.operation_id,
+            tool: tool.or(kind).unwrap_or_default(),
+            capabilities: authorized
+                .capabilities
+                .iter()
+                .map(ToString::to_string)
+                .collect(),
+            started: row.get(3)?,
+        });
+    }
+    Ok(out)
+}
+
+/// Every process still running whose sandbox mounts a folder writable, in
+/// the folder whose root workspace is `workspace_id` or in a recorded
+/// folder that holds it or that it holds, with the session it is of, by
+/// its task or its agent: what a plan names as still running with the
+/// folder writable. A process of no session, a plugin's, mounts no workspace
+/// and is never among them.
+///
+/// # Errors
+///
+/// As [`blob`], and [`StoreError::CorruptRow`] for a sandbox's spec that
+/// cannot be decoded.
+pub fn writable_processes(
+    connection: &Connection,
+    workspace_id: WorkspaceId,
+) -> StoreResult<Vec<(oath_core::ids::ProcessId, Option<SessionId>)>> {
+    let mut folders = super::instruction::overlapping_folders(connection, workspace_id)?;
+    folders.push(workspace_id);
+    let among = folders
+        .iter()
+        .map(|folder| format!("'{folder}'"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let mut statement = connection.prepare(&format!(
+        "SELECT p.id, s.spec,
+                COALESCE((SELECT t.session_id FROM tasks t WHERE t.id = p.task_id),
+                         (SELECT a.session_id FROM agents a WHERE a.id = p.owner_agent_id))
+         FROM processes p JOIN sandboxes s ON s.id = p.sandbox_id
+         WHERE p.ended_at IS NULL AND s.workspace_id IN ({among})
+         ORDER BY p.started_at, p.id"
+    ))?;
+    let mut rows = statement.query([])?;
+    let mut out = Vec::new();
+    while let Some(row) = rows.next()? {
+        let spec: oath_core::sandbox::SandboxSpec = serde_json::from_str(&row.get::<_, String>(1)?)
+            .map_err(|e| StoreError::corrupt("sandboxes", "spec", e))?;
+        let writable = spec.mounts.iter().any(|mount| {
+            mount.source == oath_core::sandbox::MountSource::Workspace
+                && mount.access == oath_core::sandbox::MountAccess::ReadWrite
+        });
+        if !writable {
+            continue;
+        }
+        let id: String = row.get(0)?;
+        let session: Option<String> = row.get(2)?;
+        out.push((
+            id_from_sql(POINTS, "process", &id)?,
+            opt_id_from_sql::<SessionId>(POINTS, "session", session)?,
+        ));
+    }
+    Ok(out)
+}
+
 fn ordinal_to_sql(ordinal: usize) -> StoreResult<i64> {
     i64::try_from(ordinal)
         .map_err(|_| StoreError::corrupt(JOURNALS, "ordinal", format!("{ordinal} is too large")))

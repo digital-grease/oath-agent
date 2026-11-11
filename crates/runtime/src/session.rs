@@ -56,6 +56,7 @@ mod delete;
 mod fork;
 mod kernel_restart;
 mod lifecycle;
+mod restore_plan;
 mod sign_in_waits;
 mod waits;
 
@@ -63,6 +64,7 @@ pub use checkpoints::checkpoint_task_state;
 pub use delete::{Deleted, finish_deletions};
 pub use fork::Forked;
 pub(crate) use fork::fork_notice;
+pub use restore_plan::RestoreAsk;
 pub(crate) use sign_in_waits::code_hold_since;
 pub(crate) use sign_in_waits::held_calls as held_sign_in_calls;
 pub use sign_in_waits::{DeclinedSignIn, PendingSignIn, decline_in, signed_in_sessions_in};
