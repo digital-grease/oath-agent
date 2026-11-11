@@ -20,44 +20,45 @@ Model        = replaceable reasoning engine
 
 ## Status
 
-**Complete**, undo of the main agent's edits. An agent works one task in one
-workspace, end to end and durably, under capabilities and a Linux sandbox; a
-client reaches it over a socket without owning any of it; and a person answers
-its questions, trusts its workspaces and writes its policy, as the user the
-socket says they are. It keeps state in a persistent Python kernel, remembers
-what a person tells it and what it learns, within the scope each applies to,
-and works in a context compiled for each call: bounded, explained, and
-compacted as a session grows, with nothing lost that the ledger holds. It hands
-typed tasks to child agents, with less authority and a share of its budget,
-several at once: a child that writes does so in its own overlay, and what it
-changed reaches the workspace only as a change set a verifier child has passed
-and a person has approved publishing. It uses the skills and MCP servers a
-person has configured, shown a bounded catalog and selecting only what it
-needs, each server and executable skill in a sandbox of its own with no more
-authority than its caller's. It routes each call among the models and
-deployments a person has configured, local or in the cloud, under policy that
-can keep it on this host's network, and falls back when a route fails without
-losing the session. A host killed at any point starts again from what it
-recorded: it settles everything its predecessor left by what the store, the
-files and the journals show, never sending an effect twice, says plainly when
-an outcome cannot be known, and continues the interrupted task without asking a
-person again what they had already answered. A person runs plugins that export
-its trace without being able to stop or reach past the host, works with it from
-an editor that speaks ACP, and lets it hand a task to a remote agent over A2A,
-whose answer it keeps as that agent's claim and never as fact. Its harness is
-measured as well as built: a corpus of cases runs sealed or live in balanced
-pairs, each metric from what was recorded or said to be unknown; experiments
-switch a subsystem off or try one bounded change and are gated before a person
-promotes anything; an eval agent drafts cases from the failures that recur in a
-person's own sessions, reading only their metadata; and nothing it learns
-changes how it runs until that person adopts it. And a person who pays for
-ChatGPT signs in with that account and serves OpenAI deployments on their plan
-rather than per token, its tokens kept where only they can read them, and a
-plan's limit never quietly moving the work to a model billed per token. A
-person pauses a session, which stops its spending and nothing else, archives
-it, forks it from its latest checkpoint into a session of its own with fresh
-authority, or deletes it and everything it held; and a turn waits, across a
-restart, on a background process or on the person's answer to its question.
+**Complete**, usage readiness. An agent works one task in one workspace, end to
+end and durably, under capabilities and a Linux sandbox; a client reaches it
+over a socket without owning any of it; and a person answers its questions,
+trusts its workspaces and writes its policy, as the user the socket says they
+are. It keeps state in a persistent Python kernel, remembers what a person
+tells it and what it learns, within the scope each applies to, and works in a
+context compiled for each call: bounded, explained, and compacted as a session
+grows, with nothing lost that the ledger holds. It hands typed tasks to child
+agents, with less authority and a share of its budget, several at once: a child
+that writes does so in its own overlay, and what it changed reaches the
+workspace only as a change set a verifier child has passed and a person has
+approved publishing. It uses the skills and MCP servers a person has
+configured, shown a bounded catalog and selecting only what it needs, each
+server and executable skill in a sandbox of its own with no more authority than
+its caller's. It routes each call among the models and deployments a person has
+configured, local or in the cloud, under policy that can keep it on this host's
+network, and falls back when a route fails without losing the session. A host
+killed at any point starts again from what it recorded: it settles everything
+its predecessor left by what the store, the files and the journals show, never
+sending an effect twice, says plainly when an outcome cannot be known, and
+continues the interrupted task, when its host was down for under an hour,
+without asking a person again what they had already answered; after a longer
+outage the task waits for its person, told why. A person runs plugins that
+export its trace without being able to stop or reach past the host, works with
+it from an editor that speaks ACP, and lets it hand a task to a remote agent
+over A2A, whose answer it keeps as that agent's claim and never as fact. Its
+harness is measured as well as built: a corpus of cases runs sealed or live in
+balanced pairs, each metric from what was recorded or said to be unknown;
+experiments switch a subsystem off or try one bounded change and are gated
+before a person promotes anything; an eval agent drafts cases from the failures
+that recur in a person's own sessions, reading only their metadata; and nothing
+it learns changes how it runs until that person adopts it. And a person who
+pays for ChatGPT signs in with that account and serves OpenAI deployments on
+their plan rather than per token, its tokens kept where only they can read
+them, and a plan's limit never quietly moving the work to a model billed per
+token. A person pauses a session, which stops its spending and nothing else,
+archives it, forks it from its latest checkpoint into a session of its own with
+fresh authority, or deletes it and everything it held; and a turn waits, across
+a restart, on a background process or on the person's answer to its question.
 Every process it runs, a command, a kernel, a skill, an MCP server or a plugin,
 runs under a syscall filter in a cgroup of its own with memory, task and CPU
 bounds, and a host's death leaves none running; a process cannot change a
@@ -293,34 +294,35 @@ What works today:
   copies a message, an input box that edits several lines, takes a paste whole
   and keeps its history, `$VISUAL` for a long prompt, a changed file opened at
   its line, a panel where each approval is answered with its reach stated
-  first, and a status bar with the turn's state, its deployment, the session's
-  usage and cost and the context's fill; F1 lists every key and command from
-  one table; it gives the terminal back however it leaves, its transcript in
-  the scrollback; and input that is not a terminal gets the line shell. Every
-  client says why a turn ended and what it used, and a notifier the person
-  names fires once per question and per turn's end. Configuration errors name
-  the file, line, column and key, never a value; `oath config show`, `paths`
-  and `validate` give every file looked for, every value with the layer that
-  set it and every directory; daily settings, the embedding source, the
-  curator, the default grants, the toolchain, the kernels' bounds, the notifier
-  and the client's own, live in `config.toml` and never a project's. `oath
-  policy rules`, `oath policy withdraw` and `oath grant list` show and withdraw
-  standing answers, and evaluation cases count the questions a daily task asks.
-  Folders a person lists are bound read-only into each sandbox with one
-  writable build cache, a secret inside them masked; an idle kernel is saved
-  and ended after 30 minutes and restored at its next use, at most four live; a
-  task whose host was down for an hour or more waits for its person, told why.
-  The store is copied before each migration; `oath backup` and `oath restore`
-  take and put back the data directory, credentials only when asked. `just
-  install` installs `oath`; `oath uninstall --dry-run` lists exactly what `oath
-  uninstall` removes; a tag builds a release binary with its checksum; `guide/`
-  and `examples/` ship, every example read by the host's own reader; each kind
-  of ending has its exit code, `--json` ends in a result with its usage, and
-  `--no-wait` ends a command whose turn waits on a person. In an editor, Neovim
-  launches `oath acp` as its ACP plugins do, a failed turn's reason and a
-  cancel's outcome reach it, and a session whose folder is gone loads read
-  only; Fresh's orchestrator runs the full-screen client as its agent and
-  resumes the folder's session;
+  first, and a status bar with the turn's state, the model it runs on, the
+  session's usage and cost and the context's fill; F1 lists every key and
+  command from one table; it gives the terminal back however it leaves, its
+  transcript in the scrollback; and input that is not a terminal gets the line
+  shell. Every client says why a turn ended and what it used, and a notifier
+  the person names fires once per question and per end of a turn of the
+  session's main agent. Configuration errors name the file, line, column and
+  key, never a value; `oath config show`, `paths` and `validate` give every
+  file looked for, every value with the layer that set it and every directory;
+  daily settings, the embedding source, the curator, the default grants, the
+  toolchain, the kernels' bounds, the notifier and the client's own, live in
+  `config.toml` and never a project's. `oath policy rules`, `oath policy
+  withdraw` and `oath grant list` show and withdraw standing answers, and
+  evaluation cases count the questions a daily task asks. Folders a person
+  lists are bound read-only into each sandbox with one writable build cache, a
+  secret inside them masked; an idle kernel is saved and ended after 30 minutes
+  and restored at its next use, at most four live; a task whose host was down
+  for an hour or more waits for its person, told why. The store is copied
+  before each migration; `oath backup` and `oath restore` take and put back the
+  data directory, credentials only when asked. `just install` installs `oath`;
+  `oath uninstall --dry-run` lists exactly what `oath uninstall` removes; a tag
+  builds a release binary with its checksum; `guide/` and `examples/` ship,
+  every example read by the host's own reader; each kind of ending has its exit
+  code, `--json` ends in a result with its usage, and `--no-wait` ends a
+  command whose turn waits on a person. In an editor, Neovim launches `oath
+  acp` as its ACP plugins do, a failed turn's reason and a cancel's outcome
+  reach it, and a session whose folder is gone loads read only; Fresh's
+  orchestrator runs the full-screen client as its agent and resumes the
+  folder's session;
 - undo of the main agent's edits: a restore point for each span of a root
   turn's work in its folder, taken through the folder's handles before the
   span's first operation and closed when the turn waits or ends, storing only
@@ -410,17 +412,18 @@ What works today:
   otherwise `UNKNOWN`, never retried. A person sees each `UNKNOWN` named by
   its tool and target and alone settles it, with `oath operation list` and
   `resolve`. The interrupted task continues in a new turn, by a daemon on its
-  own below three interruptions in a row or at a person's `session resume`,
-  its model told what stopped and what each call came to. Stored grants are
-  swept at start and while a daemon serves, a clean ending ends its own, and
-  an answer given once is held for its call, spent when that call is sent and
-  kept for the continuing turn when a host's death stopped the call first. A
-  parent restarts a lost child with `agents.restart`, as a new task that
-  continues the lost one. `oath doctor` looks at a store as its last host left
-  it, without recovering or migrating, reports each defect and what recovery
-  would do, and with `--repair` runs that recovery and rebuilds memory's
-  index. The fault injection matrix kills the real binary at named points,
-  compiled in only for tests, and checks every row's declared outcome;
+  own below three interruptions in a row and within an hour of its host's
+  last sign of life, or at a person's `session resume`, its model told what
+  stopped and what each call came to. Stored grants are swept at start and
+  while a daemon serves, a clean ending ends its own, and an answer given once
+  is held for its call, spent when that call is sent and kept for the
+  continuing turn when a host's death stopped the call first. A parent restarts
+  a lost child with `agents.restart`, as a new task that continues the lost
+  one. `oath doctor` looks at a store as its last host left it, without
+  recovering or migrating, reports each defect and what recovery would do, and
+  with `--repair` runs that recovery and rebuilds memory's index. The fault
+  injection matrix kills the real binary at named points, compiled in only for
+  tests, and checks every row's declared outcome;
 - runtime plugins and interop: a person installs a telemetry exporter and
   enables it at its digest and at `METADATA` or `SAFE` visibility, and the
   daemon runs it in a sandboxed process of its own, with no network and no
@@ -643,6 +646,12 @@ $ cargo nextest run -p oath-store --features fault-injection --test artifact_dur
 
 ## Milestone records
 
+- Usage readiness: `oath setup` and a first turn per provider, `oath config
+  show` and `oath doctor`, the full-screen client and its keys, a daemon
+  started on demand and stopped by `oath daemon stop`, `oath backup` and
+  `restore`, `just install` and `oath uninstall`, `oath acp` in Neovim and
+  `oath` inside Fresh, `--json`, `--no-wait` and the exit codes, long sessions
+  benchmarked, and what its sweep found.
 - Undo of the main agent's edits: a restore point before each turn, a turn
   undone with its conversation and redone, what a restore leaves and cannot
   undo shown first, a restore a killed host left settled at its next start,
