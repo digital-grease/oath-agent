@@ -9,11 +9,16 @@
 //! `restore_journal_points` and `restore_journal_paths`, a person's restore.
 //!
 //! As built in the milestone's, the bare repositories: each table's rows
-//! written and read whole, each record validated as it is written, and nothing
-//! writing them yet. The restore store's blobs and their batches under the
-//! writer, a scan's state read from the sequence, `holders`, expiry and a
-//! session's deletion of its restore records are 's; taking and closing restore
-//! points the fifth's; a restore the eighth's.
+//! written and read whole, each record validated as it is written. Added what
+//! the restore store ([`crate::restore`]) writes and judges by: a blob's row,
+//! written under the writer in a batch's transaction, and removed only when no
+//! row names its digest ([`names_blob`]); what a folder's latest state holds of
+//! each content, `holders` and `released_seq?`, moved by each scan's difference
+//! (`hold`); a restore point's close with its counts, its change list and the
+//! contents that list needs ([`RestorePointClose`]); a folder's sequence of
+//! scans read in order; and which contents a folder may let go
+//! ([`removable_contents`]), the rule expiry, the milestone's, applies. Taking
+//! and closing restore points at a turn's spans is 's; a restore the eighth's.
 
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 
@@ -24,9 +29,9 @@ use oath_core::ids::{
     WorkspaceId, WorkspaceScanId,
 };
 use oath_core::restore::{
-    FolderOutcome, RestoreCoverage, RestoreJournal, RestoreJournalStatus, RestorePoint,
-    RestorePointClosedBy, RestorePointReason, RestorePointStatus, RestoreTarget, WorkspaceScan,
-    WorkspaceScanStatus,
+    ChangeCounts, FolderOutcome, RestoreCoverage, RestoreJournal, RestoreJournalStatus,
+    RestorePoint, RestorePointClosedBy, RestorePointReason, RestorePointStatus, RestoreTarget,
+    WorkspaceScan, WorkspaceScanStatus,
 };
 
 use super::{
@@ -90,13 +95,6 @@ const JOURNAL_COLUMNS: &str = "id, session_id, workspace_id, requested_by, targe
 /// # Errors
 ///
 /// Returns [`StoreError::AlreadyExists`] for a digest stored already.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the restore store writes it from a later version"
-    )
-)]
 pub(crate) fn insert_blob(tx: &Transaction<'_>, blob: &RestoreBlob) -> StoreResult<()> {
     tx.execute(
         "INSERT INTO restore_blobs (digest, size, stored_size, compression, stored_at)
@@ -155,13 +153,6 @@ pub fn blob(connection: &Connection, digest: &ContentDigest) -> StoreResult<Opti
 /// Returns [`StoreError::AlreadyExists`] for a folder and digest recorded
 /// already, and [`StoreError::MissingReference`] for a blob or a folder not
 /// stored.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the restore store writes it from a later version"
-    )
-)]
 pub(crate) fn insert_content(tx: &Transaction<'_>, content: &RestoreContent) -> StoreResult<()> {
     tx.execute(
         "INSERT INTO restore_contents (workspace_id, digest, holders, released_seq)
@@ -422,13 +413,6 @@ fn point_from_row(row: &rusqlite::Row<'_>) -> StoreResult<RestorePoint> {
 ///
 /// Returns [`StoreError::MissingReference`] for a restore point or a blob
 /// not stored.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the restore store writes it from a later version"
-    )
-)]
 pub(crate) fn insert_point_contents(
     tx: &Transaction<'_>,
     point_id: RestorePointId,
@@ -654,6 +638,446 @@ fn journal_from_row(row: &rusqlite::Row<'_>) -> StoreResult<RestoreJournal> {
         started_at: timestamp_from_sql(JOURNALS, "started_at", &column::<String>(row, 15)?)?,
         ended_at: opt_timestamp_from_sql(JOURNALS, "ended_at", opt_text(row, 16)?)?,
     })
+}
+
+/// Move what a folder's latest state holds of each content by a scan's
+/// difference: each `(digest, delta)` the number of paths that came to hold it,
+/// or let it go, at the scan `seq`. A content whose holders fall to none is
+/// released at `seq`, and one held again is no longer released, so
+/// `released_seq?` is present exactly when no path holds it, as the table's
+/// check keeps it. Commits with the scan.
+///
+/// # Errors
+///
+/// Returns [`StoreError::InvalidTransition`] for a content let go by more
+/// paths than held it, or let go by a folder that never held it, and
+/// [`StoreError::MissingReference`] for a content first held whose blob is
+/// not stored.
+pub(crate) fn hold(
+    tx: &Transaction<'_>,
+    workspace_id: WorkspaceId,
+    seq: u64,
+    changes: &[(ContentDigest, i64)],
+) -> StoreResult<()> {
+    if seq == 0 {
+        return Err(StoreError::Domain(
+            oath_core::error::DomainError::Malformed {
+                field: "restore_contents.released_seq",
+                reason: "a folder's scans are numbered from 1",
+            },
+        ));
+    }
+    for (digest, delta) in changes {
+        if *delta == 0 {
+            continue;
+        }
+        let held = content(tx, workspace_id, digest)?;
+        let now = i128::from(held.as_ref().map_or(0, |c| c.holders)) + i128::from(*delta);
+        let holders = u64::try_from(now).map_err(|_| StoreError::InvalidTransition {
+            entity: "restore content",
+            id: format!("{workspace_id} {digest}"),
+            actual: format!("held by {} paths", held.as_ref().map_or(0, |c| c.holders)),
+            target: "let go by more paths than held it",
+        })?;
+        let released_seq = (holders == 0).then_some(seq);
+        match held {
+            None => insert_content(
+                tx,
+                &RestoreContent {
+                    workspace_id,
+                    digest: digest.clone(),
+                    holders,
+                    released_seq,
+                },
+            )?,
+            Some(_) => {
+                tx.execute(
+                    "UPDATE restore_contents SET holders = ?3, released_seq = ?4
+                     WHERE workspace_id = ?1 AND digest = ?2",
+                    params![
+                        workspace_id.to_string(),
+                        digest.to_string(),
+                        u64_to_sql(CONTENTS, "holders", holders)?,
+                        released_seq
+                            .map(|seq| u64_to_sql(CONTENTS, "released_seq", seq))
+                            .transpose()?,
+                    ],
+                )?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Every content a folder's latest state holds or held, by digest.
+///
+/// # Errors
+///
+/// As [`blob`].
+pub fn contents_for_folder(
+    connection: &Connection,
+    workspace_id: WorkspaceId,
+) -> StoreResult<Vec<RestoreContent>> {
+    let mut statement = connection
+        .prepare("SELECT digest FROM restore_contents WHERE workspace_id = ?1 ORDER BY digest")?;
+    let digests: Vec<String> = statement
+        .query_map([workspace_id.to_string()], |row| row.get(0))?
+        .collect::<Result<_, _>>()?;
+    let mut out = Vec::with_capacity(digests.len());
+    for raw in digests {
+        let digest = digest_from_sql(CONTENTS, "digest", &raw)?;
+        if let Some(found) = content(connection, workspace_id, &digest)? {
+            out.push(found);
+        }
+    }
+    Ok(out)
+}
+
+/// Whether any row of the restore store names `digest`: what a folder's
+/// latest state holds, what a closed restore point needs, a scan's state
+/// or a restore point's change list. A blob's row and its file go only once
+/// none does.
+///
+/// # Errors
+///
+/// Returns the store's error if the rows cannot be read.
+pub fn names_blob(connection: &Connection, digest: &ContentDigest) -> StoreResult<bool> {
+    Ok(connection.query_row(
+        "SELECT EXISTS (SELECT 1 FROM restore_contents WHERE digest = ?1)
+             OR EXISTS (SELECT 1 FROM restore_point_contents WHERE digest = ?1)
+             OR EXISTS (SELECT 1 FROM workspace_scans WHERE state_digest = ?1)
+             OR EXISTS (SELECT 1 FROM restore_points WHERE changes_digest = ?1)",
+        [digest.to_string()],
+        |row| row.get(0),
+    )?)
+}
+
+/// Remove `digest`'s blob row when no row names it, inside the writer's
+/// transaction; whether it was removed. Its file is the caller's to unlink
+/// once this commits, under the writer still.
+///
+/// # Errors
+///
+/// Returns the store's error if the rows cannot be read or written.
+pub(crate) fn remove_blob_row(tx: &Transaction<'_>, digest: &ContentDigest) -> StoreResult<bool> {
+    if names_blob(tx, digest)? {
+        return Ok(false);
+    }
+    Ok(tx.execute(
+        "DELETE FROM restore_blobs WHERE digest = ?1",
+        [digest.to_string()],
+    )? > 0)
+}
+
+/// Of `digests`, those with no blob row, in the order given: what a scan's
+/// last commit finds gone of the contents it reused.
+///
+/// # Errors
+///
+/// Returns the store's error if the rows cannot be read.
+pub fn missing_blobs<'a>(
+    connection: &Connection,
+    digests: impl IntoIterator<Item = &'a ContentDigest>,
+) -> StoreResult<Vec<ContentDigest>> {
+    let mut statement = connection.prepare("SELECT 1 FROM restore_blobs WHERE digest = ?1")?;
+    let mut gone = Vec::new();
+    for digest in digests {
+        if !statement.exists([digest.to_string()])? {
+            gone.push(digest.clone());
+        }
+    }
+    Ok(gone)
+}
+
+/// The contents a folder may let go now, at most `limit`, by digest: no path of
+/// its latest state holds it, no kept restore point of the folder needs it, and
+/// it was released before the oldest restore point still open on the folder was
+/// taken, so a content an open restore point found, and another session's close
+/// let go of, is never removed under it. Expiry, the milestone's, applies it;
+/// the restore store re-judges each under the writer before it removes one
+/// ([`crate::restore::RestoreStore::remove_contents`]).
+///
+/// # Errors
+///
+/// Returns the store's error if the rows cannot be read.
+pub fn removable_contents(
+    connection: &Connection,
+    workspace_id: WorkspaceId,
+    limit: usize,
+) -> StoreResult<Vec<ContentDigest>> {
+    let mut statement =
+        connection.prepare(&format!("{REMOVABLE_ALL} ORDER BY c.digest LIMIT ?2"))?;
+    let found: Vec<String> = statement
+        .query_map(
+            params![
+                workspace_id.to_string(),
+                i64::try_from(limit).unwrap_or(i64::MAX)
+            ],
+            |row| row.get(0),
+        )?
+        .collect::<Result<_, _>>()?;
+    found
+        .iter()
+        .map(|raw| digest_from_sql(CONTENTS, "digest", raw))
+        .collect()
+}
+
+/// Whether `digest` is still one the folder may let go, judged inside the
+/// writer's transaction as [`removable_contents`] judges it.
+pub(crate) fn content_removable(
+    tx: &Transaction<'_>,
+    workspace_id: WorkspaceId,
+    digest: &ContentDigest,
+) -> StoreResult<bool> {
+    Ok(tx
+        .query_row(
+            &format!("{REMOVABLE_ALL} AND c.digest = ?2"),
+            params![workspace_id.to_string(), digest.to_string()],
+            |_| Ok(()),
+        )
+        .optional()?
+        .is_some())
+}
+
+/// The rule of [`removable_contents`]: held by no path, needed by no kept
+/// restore point of the folder, released before the oldest open one was
+/// taken (its opening scan's place in the sequence), or at any time when
+/// none is open. Held by no path is `released_seq` present, which the
+/// table holds exactly when `holders` is 0: a held content's is `NULL`,
+/// which no comparison passes, so the release's own comparison below is
+/// the rule's first half.
+const REMOVABLE_ALL: &str = "SELECT c.digest FROM restore_contents c
+     WHERE c.workspace_id = ?1
+       AND NOT EXISTS (
+           SELECT 1 FROM restore_point_contents pc
+           JOIN restore_points p ON p.id = pc.restore_point_id
+           WHERE pc.digest = c.digest AND p.workspace_id = c.workspace_id
+             AND p.status <> 'EXPIRED')
+       AND c.released_seq < COALESCE(
+           (SELECT MIN(s.seq) FROM restore_points p
+            JOIN workspace_scans s ON s.id = p.opened_scan_id
+            WHERE p.workspace_id = c.workspace_id AND p.status = 'OPEN'),
+           9223372036854775807)";
+
+/// Remove what a folder holds of `digest`, its `restore_contents` row,
+/// inside the writer's transaction.
+pub(crate) fn remove_content_row(
+    tx: &Transaction<'_>,
+    workspace_id: WorkspaceId,
+    digest: &ContentDigest,
+) -> StoreResult<bool> {
+    Ok(tx.execute(
+        "DELETE FROM restore_contents WHERE workspace_id = ?1 AND digest = ?2",
+        params![workspace_id.to_string(), digest.to_string()],
+    )? > 0)
+}
+
+/// A folder's scans in their sequence, from `from` on.
+///
+/// # Errors
+///
+/// As [`blob`].
+pub fn scans_for_folder(
+    connection: &Connection,
+    workspace_id: WorkspaceId,
+    from: u64,
+) -> StoreResult<Vec<WorkspaceScan>> {
+    let mut statement = connection.prepare(&format!(
+        "SELECT {SCAN_COLUMNS} FROM workspace_scans
+         WHERE workspace_id = ?1 AND seq >= ?2 ORDER BY seq"
+    ))?;
+    let mut rows = statement.query(params![
+        workspace_id.to_string(),
+        u64_to_sql(SCANS, "seq", from)?
+    ])?;
+    let mut out = Vec::new();
+    while let Some(row) = rows.next()? {
+        out.push(scan_from_row(row)?);
+    }
+    Ok(out)
+}
+
+/// A folder's scan at its place `seq` in the sequence.
+///
+/// # Errors
+///
+/// As [`blob`].
+pub fn scan_at(
+    connection: &Connection,
+    workspace_id: WorkspaceId,
+    seq: u64,
+) -> StoreResult<Option<WorkspaceScan>> {
+    connection
+        .query_row(
+            &format!(
+                "SELECT {SCAN_COLUMNS} FROM workspace_scans WHERE workspace_id = ?1 AND seq = ?2"
+            ),
+            params![workspace_id.to_string(), u64_to_sql(SCANS, "seq", seq)?],
+            |row| Ok(scan_from_row(row)),
+        )
+        .optional()?
+        .transpose()
+}
+
+/// A folder's latest scan, the last of its sequence.
+///
+/// # Errors
+///
+/// As [`blob`].
+pub fn latest_scan(
+    connection: &Connection,
+    workspace_id: WorkspaceId,
+) -> StoreResult<Option<WorkspaceScan>> {
+    connection
+        .query_row(
+            &format!(
+                "SELECT {SCAN_COLUMNS} FROM workspace_scans WHERE workspace_id = ?1
+                 ORDER BY seq DESC LIMIT 1"
+            ),
+            [workspace_id.to_string()],
+            |row| Ok(scan_from_row(row)),
+        )
+        .optional()?
+        .transpose()
+}
+
+/// The latest scan of a folder at or before `seq` whose state is whole and
+/// kept: where reading the state at `seq` starts.
+///
+/// # Errors
+///
+/// As [`blob`].
+pub fn whole_at_or_before(
+    connection: &Connection,
+    workspace_id: WorkspaceId,
+    seq: u64,
+) -> StoreResult<Option<WorkspaceScan>> {
+    connection
+        .query_row(
+            &format!(
+                "SELECT {SCAN_COLUMNS} FROM workspace_scans
+                 WHERE workspace_id = ?1 AND seq <= ?2 AND whole = 1
+                   AND status = 'KEPT' AND state_digest IS NOT NULL
+                 ORDER BY seq DESC LIMIT 1"
+            ),
+            params![workspace_id.to_string(), u64_to_sql(SCANS, "seq", seq)?],
+            |row| Ok(scan_from_row(row)),
+        )
+        .optional()?
+        .transpose()
+}
+
+/// A restore point's close, set once from `OPEN`: the scan that closed it and
+/// how, its changes counted by kind and by writer, its change list in the
+/// restore store, the contents that list needs, which `restore_point_contents`
+/// names, and the sessions whose turns overlapped its span. Commits with
+/// `workspace.restore_point.closed`, from the milestone's.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RestorePointClose {
+    /// The restore point.
+    pub point_id: RestorePointId,
+    /// The scan that closed it.
+    pub closed_scan_id: WorkspaceScanId,
+    /// How it closed.
+    pub closed_by: RestorePointClosedBy,
+    /// When.
+    pub closed_at: Timestamp,
+    /// How much of the folder its closing scan held; never more than its
+    /// opening scan's, since a change neither reached is not one.
+    pub coverage: RestoreCoverage,
+    /// Its changes counted.
+    pub changes: ChangeCounts,
+    /// Its change list, absent when it changed nothing.
+    pub changes_digest: Option<ContentDigest>,
+    /// Each content the change list's found entries hold, which undoing it
+    /// needs.
+    pub needs: Vec<ContentDigest>,
+    /// The other sessions whose turns ran in the folder during the span.
+    pub overlapped_session_ids: Vec<SessionId>,
+}
+
+/// Close an open restore point, validated whole first, and record what its
+/// change list needs.
+///
+/// # Errors
+///
+/// Returns [`StoreError::NotFound`] for a restore point not stored,
+/// [`StoreError::InvalidTransition`] for one not open, and
+/// [`StoreError::Domain`] for a close that does not hold together.
+pub(crate) fn close_point(tx: &Transaction<'_>, close: &RestorePointClose) -> StoreResult<()> {
+    let Some(mut closed) = point(tx, close.point_id)? else {
+        return Err(StoreError::NotFound {
+            entity: "restore point",
+            id: close.point_id.to_string(),
+        });
+    };
+    if closed.status != RestorePointStatus::Open {
+        return Err(StoreError::InvalidTransition {
+            entity: "restore point",
+            id: close.point_id.to_string(),
+            actual: format!("{:?}", closed.status),
+            target: "closed",
+        });
+    }
+    if close.changes_digest.is_none() && !close.needs.is_empty() {
+        return Err(StoreError::Domain(
+            oath_core::error::DomainError::Malformed {
+                field: "restore_point.changes_digest",
+                reason: "a span whose change list needs content keeps its change list",
+            },
+        ));
+    }
+    closed.status = RestorePointStatus::Closed;
+    closed.closed_scan_id = Some(close.closed_scan_id);
+    closed.closed_by = Some(close.closed_by);
+    closed.closed_at = Some(close.closed_at);
+    closed.coverage = closed.coverage.max(close.coverage);
+    closed.changes = Some(close.changes.clone());
+    closed.changes_digest = close.changes_digest.clone();
+    closed.overlapped_session_ids = close.overlapped_session_ids.clone();
+    closed.validate()?;
+    tx.execute(
+        "UPDATE restore_points SET status = 'CLOSED', closed_scan_id = ?2, closed_by = ?3,
+             closed_at = ?4, coverage = ?5, changes = ?6, changes_digest = ?7,
+             overlapped_session_ids = ?8
+         WHERE id = ?1 AND status = 'OPEN'",
+        params![
+            close.point_id.to_string(),
+            close.closed_scan_id.to_string(),
+            enum_to_sql(&close.closed_by)?,
+            close.closed_at.to_rfc3339(),
+            enum_to_sql(&closed.coverage)?,
+            json_to_sql(POINTS, "changes", &close.changes)?,
+            close.changes_digest.as_ref().map(ToString::to_string),
+            json_to_sql(
+                POINTS,
+                "overlapped_session_ids",
+                &close.overlapped_session_ids
+            )?,
+        ],
+    )?;
+    insert_point_contents(tx, close.point_id, &close.needs)
+}
+
+/// The open restore points of a folder, oldest first.
+///
+/// # Errors
+///
+/// As [`blob`].
+pub fn open_points(
+    connection: &Connection,
+    workspace_id: WorkspaceId,
+) -> StoreResult<Vec<RestorePoint>> {
+    let mut statement = connection.prepare(&format!(
+        "SELECT {POINT_COLUMNS} FROM restore_points
+         WHERE workspace_id = ?1 AND status = 'OPEN' ORDER BY taken_at, id"
+    ))?;
+    let mut rows = statement.query([workspace_id.to_string()])?;
+    let mut out = Vec::new();
+    while let Some(row) = rows.next()? {
+        out.push(point_from_row(row)?);
+    }
+    Ok(out)
 }
 
 fn ordinal_to_sql(ordinal: usize) -> StoreResult<i64> {

@@ -41,6 +41,7 @@ pub mod process;
 pub mod projection;
 pub mod remote_task;
 pub mod restore;
+pub mod restore_writers;
 pub mod runtime_checkpoint;
 pub mod sandbox;
 pub mod session;

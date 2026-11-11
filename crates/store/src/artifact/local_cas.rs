@@ -564,7 +564,7 @@ pub(crate) fn temporaries_dir(root: &Path) -> PathBuf {
 /// speed/ratio balance; artifacts here are written once and read rarely, so a
 /// higher level would trade write latency on the hot path for space that is not
 /// yet scarce. Revisit when artifact volume is measurable.
-const ZSTD_LEVEL: i32 = 3;
+pub(crate) const ZSTD_LEVEL: i32 = 3;
 
 /// Whether compressing this media type is worth the CPU.
 ///

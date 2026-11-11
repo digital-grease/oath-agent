@@ -182,6 +182,22 @@ pub enum StoreError {
         filesystem: String,
     },
 
+    /// Content the restore store was asked for, or that a commit names, is
+    /// not there: no row holds it, or its row's file is gone. A scan whose last
+    /// commit meets this stores each again and commits once more.
+    #[error("the restore store holds no content {}", digests.iter().map(ToString::to_string).collect::<Vec<_>>().join(", "))]
+    RestoreContentGone {
+        /// The contents not there.
+        digests: Vec<oath_core::artifact::ContentDigest>,
+    },
+
+    /// Content the restore store read back does not match its digest.
+    #[error("restore content {digest} failed digest verification")]
+    RestoreContentCorrupt {
+        /// The content.
+        digest: oath_core::artifact::ContentDigest,
+    },
+
     /// An event's payload exceeded the ledger's inline bound.
     #[error(
         "event {event_type} payload is {actual} bytes, over the {limit} byte inline bound; store it as an artifact"

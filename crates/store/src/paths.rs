@@ -35,6 +35,10 @@ pub const DATABASE_FILE: &str = "state.db";
 /// The artifact store directory name.
 pub const ARTIFACT_DIR: &str = "artifacts";
 
+/// The restore store's directory name: undo's copy of each folder's
+/// content, outside the artifact record model.
+pub const RESTORE_DIR: &str = "restore";
+
 /// The client socket file name.
 pub const SOCKET_FILE: &str = "oath.sock";
 
@@ -100,6 +104,13 @@ pub fn database_path(data_dir: &Path) -> PathBuf {
 #[must_use]
 pub fn artifact_root(data_dir: &Path) -> PathBuf {
     data_dir.join(ARTIFACT_DIR)
+}
+
+/// The restore store's root within a data directory, beside the artifact
+/// store's: moved, and backed up, with the database.
+#[must_use]
+pub fn restore_root(data_dir: &Path) -> PathBuf {
+    data_dir.join(RESTORE_DIR)
 }
 
 /// The mode a root of the host's own directories has: its user's alone.
@@ -421,5 +432,6 @@ mod tests {
         let dir = PathBuf::from("/data/oath");
         assert_eq!(database_path(&dir), PathBuf::from("/data/oath/state.db"));
         assert_eq!(artifact_root(&dir), PathBuf::from("/data/oath/artifacts"));
+        assert_eq!(restore_root(&dir), PathBuf::from("/data/oath/restore"));
     }
 }

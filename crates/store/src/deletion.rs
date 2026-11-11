@@ -21,7 +21,16 @@
 //!   memory loses the evidence the session gave it, its confidence computed
 //!   again from what remains;
 //! - each artifact the removed records referenced and nothing surviving
-//!   references, its record now and its content once the commit is made.
+//!   references, its record now and its content once the commit is made;
+//! - its restore points, with the restore points that are its restores' own
+//!   spans, its restores' journals with the restore points they undo and the
+//!   paths they may write, and what each closed restore point's change list
+//!   needs (`restore_point_contents`); each change list's blob, and each
+//!   content no remaining row of the restore store names, its row now and
+//!   its file once the commit is made, under the writer
+//!   ([`crate::restore::RestoreStore::unlink_unnamed`]); the content a
+//!   folder's latest state still holds or another restore point still
+//!   needs is the folder's, and expiry takes it when nothing does.
 //!
 //! What is kept is said: an artifact surviving history references, a memory
 //! other evidence keeps, a standing rule the person made by answering one of
@@ -69,8 +78,13 @@ pub enum DeletionRefusal {
     /// saves: delete them first.
     Forked(Vec<SessionId>),
     /// An effect of it is in flight, holding what its host holds for it, a
-    /// publish's lock on its target among them: let it finish.
+    /// publish's lock on its target among them, or a restore of it open:
+    /// let it finish.
     InFlight(Vec<String>),
+    /// Another session's restore names what deleting it would remove: a
+    /// restore point of its, a restore of its, a turn or a checkpoint of its,
+    /// or the session itself to bring back: delete that session first.
+    Restored(Vec<SessionId>),
 }
 
 impl DeletionRefusal {
@@ -99,6 +113,14 @@ impl DeletionRefusal {
             Self::InFlight(ids) => format!(
                 "the session's operation {} is in flight; let it finish first",
                 ids.join(", ")
+            ),
+            Self::Restored(sessions) => format!(
+                "the restores of {} name the session's undo history; delete them first",
+                sessions
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", ")
             ),
         }
     }
@@ -220,13 +242,71 @@ fn refusal_counting(
                SELECT id FROM operations
                WHERE task_id IN (SELECT id FROM tasks WHERE session_id = ?1)
                   OR agent_id IN (SELECT id FROM agents WHERE session_id = ?1))
+         UNION
+         SELECT r.id FROM restore_journals r
+         WHERE r.status = 'OPEN'
+           AND (r.session_id = ?1 OR r.unarchive_session_id = ?1
+                OR r.own_point_id IN (SELECT id FROM restore_points WHERE session_id = ?1)
+                OR r.id IN (SELECT rp.journal_id FROM restore_journal_points rp
+                            JOIN restore_points p ON p.id = rp.restore_point_id
+                            WHERE p.session_id = ?1))
          ORDER BY 1",
         &session,
     )?;
     if !in_flight.is_empty() {
         return Ok(Some(DeletionRefusal::InFlight(in_flight)));
     }
+    let restored = restored_by_others(connection, &session)?;
+    if !restored.is_empty() {
+        return Ok(Some(DeletionRefusal::Restored(
+            restored
+                .iter()
+                .map(|raw| id_from_sql("restore_journals", "session_id", raw))
+                .collect::<StoreResult<_>>()?,
+        )));
+    }
     Ok(None)
+}
+
+/// The restores a deletion of `session` would remove: its own.
+const RESTORES_REMOVED: &str = "SELECT id FROM restore_journals WHERE session_id = ?1";
+
+/// The restore points a deletion of `session` would remove: its own, any
+/// of its turns', and those that are its restores' own spans, which name
+/// its journals and go with them (a restore's own span is in the original's
+/// line, while a redo's journal is the fork's).
+const POINTS_REMOVED: &str = "SELECT id FROM restore_points
+     WHERE session_id = ?1
+        OR turn_id IN (SELECT id FROM turns WHERE session_id = ?1)
+        OR restore_id IN (SELECT id FROM restore_journals WHERE session_id = ?1)";
+
+/// The other sessions whose restores name what a deletion of `session`
+/// would remove, each once: a restore point it removes, among those the
+/// restore undoes or as its own span; a restore it removes, as the one a
+/// redo reverses; a turn or a checkpoint of it, as an undo of an inherited
+/// turn names its ancestor's; or the session itself, to bring back.
+///
+/// **Judgment**, failing closed: refused rather than removing another session's
+/// record of what it undid, so a session's undo history is never cut by
+/// another's deletion.
+fn restored_by_others(connection: &Connection, session: &str) -> StoreResult<Vec<String>> {
+    strings(
+        connection,
+        &format!(
+            "SELECT DISTINCT r.session_id FROM restore_journals r
+             WHERE r.session_id <> ?1
+               AND (r.unarchive_session_id = ?1
+                    OR r.target_restore_id IN ({RESTORES_REMOVED})
+                    OR r.target_turn_id IN (SELECT id FROM turns WHERE session_id = ?1)
+                    OR r.checkpoint_id IN (
+                        SELECT id FROM runtime_checkpoints WHERE session_id = ?1)
+                    OR r.own_point_id IN ({POINTS_REMOVED})
+                    OR r.id IN (SELECT rp.journal_id FROM restore_journal_points rp
+                                WHERE rp.restore_point_id IN ({POINTS_REMOVED})))
+             ORDER BY r.session_id"
+        ),
+        session,
+    )
 }
 
 /// What a deletion did, beside its report: what the writer records after
@@ -244,6 +324,9 @@ pub(crate) struct Removal {
     /// The storage keys of the blobs of the artifacts removed, to unlink
     /// once no available artifact shares them.
     pub(crate) blobs: BTreeSet<String>,
+    /// The restore store's blobs whose rows the deletion removed, no row
+    /// naming them any more: their files to unlink once it commits.
+    pub(crate) restore_blobs: Vec<oath_core::artifact::ContentDigest>,
 }
 
 /// The records of the session, by kind, as identities in their stored text.
@@ -273,6 +356,8 @@ struct Plan {
     manifests: Vec<String>,
     invocations: Vec<String>,
     proposals: Vec<String>,
+    restores: Vec<String>,
+    restore_points: Vec<String>,
     events: Vec<i64>,
     event_ids: Vec<String>,
 }
@@ -342,6 +427,7 @@ pub(crate) fn remove(
     )?);
 
     remove_records(tx, &plan, &mut removal.report.removed)?;
+    removal.restore_blobs = remove_restores(tx, &plan)?;
     unlink_rules(tx, &plan, &mut removal.report)?;
 
     // The history's references to artifacts go first, so what judges an
@@ -554,6 +640,8 @@ fn plan(tx: &Connection, session_id: SessionId) -> StoreResult<Plan> {
         &[&t, &a],
     )?;
     let o = json(&plan.operations);
+    plan.restores = strings(tx, RESTORES_REMOVED, &plan.session)?;
+    plan.restore_points = strings(tx, POINTS_REMOVED, &plan.session)?;
     plan.extensions = strings(
         tx,
         "SELECT id FROM extensions WHERE session_id = ?1",
@@ -812,8 +900,13 @@ fn artifact_candidates(tx: &Connection, plan: &Plan) -> StoreResult<BTreeSet<Str
         "SELECT id FROM artifacts WHERE created_by_event_id IN (SELECT value FROM json_each(?1))",
         &[&ids],
     )?);
-    let by_column: [(&str, &str, &[String]); 18] = [
+    let by_column: [(&str, &str, &[String]); 19] = [
         ("SELECT artifact_id FROM agent_results", "id", &plan.results),
+        (
+            "SELECT plan_artifact_id FROM restore_journals",
+            "id",
+            &plan.restores,
+        ),
         (
             "SELECT artifact_id FROM kernel_snapshots",
             "id",
@@ -933,6 +1026,62 @@ fn artifact_candidates(tx: &Connection, plan: &Plan) -> StoreResult<BTreeSet<Str
         }
     }
     Ok(stored)
+}
+
+/// Remove the session's restore records: its restores' journals with the
+/// restore points they undo and the paths they may write, its restore points
+/// and those that are its restores' own spans, and what each needs; then each
+/// blob of the restore store those rows named and no remaining row does, its
+/// row now. Returns those blobs, whose files are unlinked once the deletion
+/// commits.
+fn remove_restores(
+    tx: &Connection,
+    plan: &Plan,
+) -> StoreResult<Vec<oath_core::artifact::ContentDigest>> {
+    let (journals, points) = (json(&plan.restores), json(&plan.restore_points));
+    // What the removed rows alone name in the restore store, read before
+    // they go: their change lists. A content a removed restore point needs
+    // is still the folder's, which keeps its row until expiry lets it go, and
+    // no restore point needs one the folder let go.
+    let named: BTreeSet<String> = rows(
+        tx,
+        "SELECT changes_digest FROM restore_points
+         WHERE id IN (SELECT value FROM json_each(?1)) AND changes_digest IS NOT NULL",
+        &[&points],
+    )?
+    .into_iter()
+    .collect();
+    for sql in [
+        "DELETE FROM restore_journal_paths WHERE journal_id IN (SELECT value FROM json_each(?1))",
+        "DELETE FROM restore_journal_points WHERE journal_id IN (SELECT value FROM json_each(?1))",
+        "DELETE FROM restore_journals WHERE id IN (SELECT value FROM json_each(?1))",
+    ] {
+        tx.execute(sql, [&journals])?;
+    }
+    for sql in [
+        "DELETE FROM restore_point_contents
+         WHERE restore_point_id IN (SELECT value FROM json_each(?1))",
+        "DELETE FROM restore_points WHERE id IN (SELECT value FROM json_each(?1))",
+    ] {
+        tx.execute(sql, [&points])?;
+    }
+    let mut gone = Vec::new();
+    for raw in named {
+        let digest: oath_core::artifact::ContentDigest = raw
+            .parse()
+            .map_err(|e| StoreError::corrupt("restore_blobs", "digest", e))?;
+        if crate::repository::restore::names_blob(tx, &digest)? {
+            continue;
+        }
+        if tx.execute(
+            "DELETE FROM restore_blobs WHERE digest = ?1",
+            [digest.to_string()],
+        )? > 0
+        {
+            gone.push(digest);
+        }
+    }
+    Ok(gone)
 }
 
 /// Remove every record of the plan but its memories, artifacts and events,

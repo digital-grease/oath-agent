@@ -45,8 +45,9 @@ path = "tests/main.rs"
 
 # An artifact's blob renamed, its directory and a new shard's parent
 # synced, in that order and before its record, seen by functions the test
-# arms at the store's failpoints: the failpoints exist only under the feature,
-# so a plain `cargo test --workspace` skips it.
+# arms at the store's failpoints, and a restore blob's the same, seen by the
+# restore store's observer: both exist only under the feature, so a plain `cargo
+# test --workspace` skips it.
 [[test]]
 name = "artifact_durability"
 path = "tests/artifact_durability.rs"

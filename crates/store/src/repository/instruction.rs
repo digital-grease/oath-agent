@@ -192,33 +192,68 @@ fn reaching(
     workspace_id: WorkspaceId,
     path: &str,
 ) -> StoreResult<Vec<(String, String)>> {
-    let folder = workspace_id.to_string();
-    let mut out = vec![(folder.clone(), path.to_owned())];
-    let host: Option<String> = connection
-        .query_row(
-            "SELECT host_path FROM workspaces WHERE id = ?1 AND parent_workspace_id IS NULL",
-            [&folder],
-            |row| row.get(0),
-        )
-        .optional()?
-        .flatten();
-    let Some(host) = host else {
-        return Ok(out);
-    };
-    let file = std::path::Path::new(&host).join(path);
-    let mut statement = connection.prepare(
-        "SELECT id, host_path FROM workspaces
-         WHERE parent_workspace_id IS NULL AND host_path IS NOT NULL AND id != ?1",
-    )?;
-    let mut rows = statement.query([&folder])?;
-    while let Some(row) = rows.next()? {
-        let id: String = row.get(0)?;
-        let root: String = row.get(1)?;
-        if let Some(within) = within(std::path::Path::new(&root), &file) {
-            out.push((id, within.to_string_lossy().into_owned()));
+    Ok(Overlaps::of(connection, workspace_id)?.reaching(path))
+}
+
+/// The root folders of this host, as their roots were recorded, from
+/// which [`Overlaps::reaching`] finds each folder a path of one folder is
+/// in: read once, for a judgment of many paths, as undo's is
+/// ([`super::restore_writers`]).
+#[derive(Debug, Clone)]
+pub(crate) struct Overlaps {
+    folder: String,
+    host: Option<std::path::PathBuf>,
+    others: Vec<(String, std::path::PathBuf)>,
+}
+
+impl Overlaps {
+    /// The folder whose root workspace is `workspace_id`, and every other
+    /// root folder of the host with a recorded path.
+    pub(crate) fn of(connection: &Connection, workspace_id: WorkspaceId) -> StoreResult<Self> {
+        let folder = workspace_id.to_string();
+        let host: Option<String> = connection
+            .query_row(
+                "SELECT host_path FROM workspaces WHERE id = ?1 AND parent_workspace_id IS NULL",
+                [&folder],
+                |row| row.get(0),
+            )
+            .optional()?
+            .flatten();
+        let mut others = Vec::new();
+        if host.is_some() {
+            let mut statement = connection.prepare(
+                "SELECT id, host_path FROM workspaces
+                 WHERE parent_workspace_id IS NULL AND host_path IS NOT NULL AND id != ?1",
+            )?;
+            let mut rows = statement.query([&folder])?;
+            while let Some(row) = rows.next()? {
+                let id: String = row.get(0)?;
+                let root: String = row.get(1)?;
+                others.push((id, std::path::PathBuf::from(root)));
+            }
         }
+        Ok(Self {
+            folder,
+            host: host.map(std::path::PathBuf::from),
+            others,
+        })
     }
-    Ok(out)
+
+    /// Each folder whose agents could reach the file at `path` of this
+    /// one, by the path, with the file's path in it: this folder first.
+    pub(crate) fn reaching(&self, path: &str) -> Vec<(String, String)> {
+        let mut out = vec![(self.folder.clone(), path.to_owned())];
+        let Some(host) = &self.host else {
+            return out;
+        };
+        let file = host.join(path);
+        for (id, root) in &self.others {
+            if let Some(within) = within(root, &file) {
+                out.push((id.clone(), within.to_string_lossy().into_owned()));
+            }
+        }
+        out
+    }
 }
 
 /// `file`'s path inside `root`, if `root`'s components lead it, each
@@ -256,20 +291,20 @@ fn within(root: &std::path::Path, file: &std::path::Path) -> Option<std::path::P
 /// "Could have written" is judged in the folder and in every folder that
 /// overlaps it and holds the file (`reaching`), each with the file's
 /// path in it, and is anything that was writing at `after` or began
-/// after it: a change set holding the path whose publish into a folder
-/// began after it, or is publishing still; a process of a folder,
-/// mounting it writable, not ended by then; a session of this host
-/// deleted after it, whose records are gone with it; or a root agent's
-/// `patch` in a folder that started and had not ended by then and wrote
-/// the file, or, in any folder, wrote in place to a file with another
-/// hard link. A patch reaches the file it names through any link in its
-/// folder, and the link may be gone or moved by the time the file is read,
-/// so what a patch names never says what it wrote; its dispatch mark
-/// records the file each write reaches, resolved before it wrote, and a
-/// patch counts when a target is the file's path in its folder, when its
-/// mark, written, names none, and while it is started and not yet marked
-/// (`patch_may_have_written`). A child's own writes are to its view, and reach
-/// the folder only in a published change set.
+/// after it: a person's restore whose journal names the path, open or
+/// started after it (`RESTORE`); a change set holding the path whose publish
+/// into a folder began after it, or is publishing still; a process of a folder,
+/// mounting it writable, not ended by then; a session of this host deleted
+/// after it, whose records are gone with it; or a root agent's `patch` in a
+/// folder that started and had not ended by then and wrote the file, or, in any
+/// folder, wrote in place to a file with another hard link. A patch reaches the
+/// file it names through any link in its folder, and the link may be gone or
+/// moved by the time the file is read, so what a patch names never says what it
+/// wrote; its dispatch mark records the file each write reaches, resolved
+/// before it wrote, and a patch counts when a target is the file's path in its
+/// folder, when its mark, written, names none, and while it is started and not
+/// yet marked (`patch_may_have_written`). A child's own writes are to its view,
+/// and reach the folder only in a published change set.
 ///
 /// # Errors
 ///
@@ -289,6 +324,24 @@ pub fn writers_since(
             .is_some())
     };
     let folders = reaching(connection, workspace_id, path)?;
+    // A person's restore that may write the path, in a folder: open, or
+    // started after `after`. A restore writes only the paths its journal names,
+    // through the folder's handles and following no link, so the path it names
+    // is the file it writes.
+    for (folder, path) in &folders {
+        if any(
+            "SELECT 1 FROM restore_journals j
+             JOIN restore_journal_paths p ON p.journal_id = j.id
+             WHERE j.workspace_id = ?1 AND p.path = ?2
+               AND (j.status = 'OPEN' OR j.id IN (
+                   SELECT json_extract(e.payload, '$.restore_id') FROM events e
+                   WHERE e.type = 'workspace.restore.started' AND e.global_seq > ?3))
+             LIMIT 1",
+            &[folder, path, &after],
+        )? {
+            return Ok(Some(InstructionWriter::Restore));
+        }
+    }
     // A change set holding the path, published into a folder: its
     // publish's start is enough, a publish interrupted after writing some
     // files being recovered, not undone; one publishing still was writing
@@ -437,7 +490,7 @@ pub fn writers_since(
 ///   `FAILED` or `CANCELLED` unmarked wrote nothing and does not count.
 ///   **Judgment**: one that ended any other way unmarked counts: a patch has
 ///   completed unmarked only wrote marks, and what it wrote is not known.
-fn patch_may_have_written(
+pub(crate) fn patch_may_have_written(
     status: &str,
     marked: bool,
     mark: Option<&oath_core::event::OperationDispatched>,

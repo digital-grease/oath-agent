@@ -74,8 +74,14 @@ CREATE TABLE restore_contents (
     digest        TEXT NOT NULL REFERENCES restore_blobs(digest),
     holders       INTEGER NOT NULL CHECK (holders >= 0),
     released_seq  INTEGER CHECK (released_seq IS NULL OR released_seq >= 1),
+    -- Released exactly when no path holds it (the milestone's).
+    CHECK ((holders = 0) = (released_seq IS NOT NULL)),
     PRIMARY KEY (workspace_id, digest)
 ) STRICT, WITHOUT ROWID;
+
+-- Whether any row still names a blob, asked before its row and its file go
+-- (the milestone's).
+CREATE INDEX restore_contents_digest_idx ON restore_contents(digest);
 
 CREATE TRIGGER restore_contents_are_a_folders
 BEFORE INSERT ON restore_contents
@@ -151,6 +157,13 @@ CREATE TABLE restore_point_contents (
     digest            TEXT NOT NULL REFERENCES restore_blobs(digest),
     PRIMARY KEY (restore_point_id, digest)
 ) STRICT, WITHOUT ROWID;
+
+-- Whether any row still names a blob (the milestone's).
+CREATE INDEX restore_point_contents_digest_idx ON restore_point_contents(digest);
+CREATE INDEX restore_points_changes_idx ON restore_points(changes_digest)
+    WHERE changes_digest IS NOT NULL;
+CREATE INDEX workspace_scans_state_idx ON workspace_scans(state_digest)
+    WHERE state_digest IS NOT NULL;
 
 -- ------------------------------------------------------------------------------
 -- A person's restore

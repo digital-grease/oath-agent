@@ -699,6 +699,22 @@ pub enum StateMutation {
         /// The paths it may write, in the order its temporaries count them.
         paths: Vec<String>,
     },
+    /// Move what a folder's latest state holds of each content by a scan's
+    /// difference, each digest by how many paths came to hold it or let it
+    /// go, released at the scan `seq` once none does. Commits with the scan,
+    /// from the milestone's.
+    HoldRestoreContents {
+        /// The folder, by its root workspace.
+        workspace_id: WorkspaceId,
+        /// The scan's place in the folder's sequence.
+        seq: u64,
+        /// Each content and how many more paths hold it, or fewer.
+        changes: Vec<(oath_core::artifact::ContentDigest, i64)>,
+    },
+    /// Close an open restore point with its counts, its change list and
+    /// the contents that list needs. Commits with
+    /// `workspace.restore_point.closed`, from the milestone's.
+    CloseRestorePoint(Box<crate::repository::restore::RestorePointClose>),
     /// Record a deleted session's tombstone. Commits with `session.deleted`,
     /// after the deletion's own mutations have removed the session's row;
     /// refused while the row is stored.
@@ -825,6 +841,13 @@ pub struct DeletedSession {
     /// evidence of, made in other sessions: their bodies' content is purged
     /// once the commit is made, as a forget's is.
     pub forgotten_proposals: Vec<oath_core::ids::MemoryProposalId>,
+    /// The restore store's blobs whose rows the deletion removed, its
+    /// restore points' change lists and the contents no remaining row
+    /// names: their files are unlinked once it commits, under the writer
+    /// ([`crate::restore::RestoreStore::unlink_unnamed`]), and a host that
+    /// stops first leaves files no row names, which the restore store's
+    /// orphans' removal takes.
+    pub restore_blobs: Vec<oath_core::artifact::ContentDigest>,
 }
 
 /// The single authoritative writer.
@@ -1293,6 +1316,7 @@ impl EventWriter {
                 .into_iter()
                 .flat_map(|(_, proposals)| proposals)
                 .collect(),
+            restore_blobs: removal.restore_blobs,
         };
         Ok((envelopes, outcome))
     }
@@ -1761,6 +1785,12 @@ fn apply_mutation(
         StateMutation::InsertRestoreJournal { journal, paths } => {
             restore::insert_journal(tx, journal, paths)?
         }
+        StateMutation::HoldRestoreContents {
+            workspace_id,
+            seq,
+            changes,
+        } => restore::hold(tx, *workspace_id, *seq, changes)?,
+        StateMutation::CloseRestorePoint(close) => restore::close_point(tx, close)?,
         StateMutation::RecordSessionDeletion(d) => session_deletion::insert(tx, d)?,
         StateMutation::InsertMemoryProposal(p) => memory::insert_proposal(tx, p)?,
         StateMutation::CurateMemoryProposal { curation, status } => {

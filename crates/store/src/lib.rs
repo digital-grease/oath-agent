@@ -65,8 +65,24 @@
 //! with the restore points it undoes and the paths it may write, each record
 //! validated as it is written and nothing writing them yet; a restore's plan,
 //! which the one reference walk reads; and a session's deletion that would leave
-//! a restore point or a journal naming it failing at its commit. The restore
-//! store's blobs and their writing are 's.
+//! a restore point or a journal naming it failing at its commit. Added the
+//! restore store ([`restore`]), undo's copy of each folder's content under the
+//! data directory's `restore/`, outside the artifact record model: a blob
+//! written and synced to a temporary before the writer is taken, then renamed
+//! into place, its shard and a new shard's parent synced and its row recorded
+//! under the writer in batches of at most 2,000; a caller's last commit
+//! re-checking every digest it reused, and a blob's row and then its file
+//! removed only when no row names it; a scan's state, whole or a difference,
+//! read back from the folder's sequence; `holders` and `released_seq?`, moved
+//! with each scan's commit, and the rule for what a folder may let go; a restore
+//! point's close with its counts, its change list and what that list needs; and
+//! a backup that takes the restore store with the store or leaves both out
+//! together. Beside `writers_since`, which now finds a restore as a writer of an
+//! instruction file, undo's form of the writer judgment
+//! ([`repository::restore_writers`]): many paths of one span at once, scoped to
+//! the restore point's session. And a session's deletion removes its restore
+//! records and the restore store's rows only they named, refused while a restore
+//! of it is open or another session's restore names its undo history.
 //!
 //! # The shape of the thing
 //!
@@ -116,6 +132,7 @@ pub mod lineage;
 pub mod migration;
 pub mod paths;
 pub mod repository;
+pub mod restore;
 
 pub use db::{Database, DatabaseConfig, SynchronousMode};
 pub use error::{StoreError, StoreResult};

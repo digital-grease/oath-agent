@@ -5,8 +5,9 @@
 //! event and read back whole; each record's rules hold in the repository
 //! and in the table, a vocabulary's value outside its closed list never
 //! stored; a restore's plan is kept by the one reference walk; and a
-//! session's deletion that would leave a restore point or a journal naming
-//! it fails at its commit, removing nothing.
+//! session's deletion removes its restore records and what of the restore
+//! store only they named, refused while a restore of it is open or another
+//! session's restore names its undo history.
 
 use crate::common;
 
@@ -304,6 +305,16 @@ fn raw(h: &Harness) -> Connection {
     c.busy_timeout(std::time::Duration::from_secs(5)).unwrap();
     c.pragma_update(None, "foreign_keys", "OFF").unwrap();
     c
+}
+
+/// End every turn of the store, as a deletion requires.
+fn end_turns(h: &Harness) {
+    raw(h)
+        .execute(
+            "UPDATE turns SET status = 'COMPLETED', completed_at = started_at",
+            [],
+        )
+        .unwrap();
 }
 
 // A scan, a restore point and a journal, its points in their order and its
@@ -767,55 +778,439 @@ fn a_restores_plan_is_kept_by_the_one_reference_walk() {
     assert!(!found.contains(&unnamed));
 }
 
-// A restore point's and a journal's sessions are declared references to
-// `sessions`, so a session's deletion that leaves one naming it fails at its
-// commit and removes nothing; the milestone's makes deletion remove them.
+// A session's deletion removes its restore points, its restores' journals with
+// the restore points they undo and the paths they may write, what its closed
+// restore points' change lists need, and each blob of the restore store those
+// rows named and no remaining row does, its row in the commit and its file once
+// it is unlinked under the writer; the folder's scans, the content the folder's
+// latest state still holds, and another session's restore points stay.
 #[test]
-fn a_deletion_leaving_a_restore_point_or_a_journal_fails_at_its_commit() {
+fn a_sessions_deletion_removes_its_restore_records_and_the_content_no_row_names() {
     let h = Harness::new();
     let a = h.bootstrap();
     let b = another(&h, &a);
     let folder = folder(&h);
-    // Each record's every other reference is to the other session, so the
-    // only one a deletion of `a` breaks is the session it names.
-    let b_turn = turn(&h, &b);
-    let b_checkpoint = checkpoint(&h, &b);
-    let scan = a_scan(&h, &folder, 1);
-    record_scan(&h, &b, &scan).unwrap();
-    let point = a_point(&h, a.session_id, &folder, b_turn, &scan);
+    let store = oath_store::restore::RestoreStore::open(
+        h.dir.path().join("restore"),
+        std::sync::Arc::clone(&h.db),
+        h.clock.clone(),
+    )
+    .unwrap();
+    // A content the folder holds, which its scans' states name.
+    let (held, _) = store.put(b"a file the folder still holds").unwrap();
+    let (state, _) = store.put(b"{\"a state\":1}").unwrap();
+    let opened = WorkspaceScan {
+        state_digest: Some(state.clone()),
+        coverage: RestoreCoverage::Whole,
+        ..a_scan(&h, &folder, 1)
+    };
+    h.writer
+        .commit(
+            h.user_message(b.session_id, "a scan"),
+            vec![
+                StateMutation::InsertWorkspaceScan(Box::new(opened.clone())),
+                StateMutation::HoldRestoreContents {
+                    workspace_id: folder.id,
+                    seq: 1,
+                    changes: vec![(held.clone(), 1)],
+                },
+            ],
+        )
+        .unwrap();
+    let closing = a_scan(&h, &folder, 2);
+    record_scan(&h, &b, &closing).unwrap();
+
+    let a_turn = turn(&h, &a);
+    let a_checkpoint = checkpoint(&h, &a);
+    let point = a_point(&h, a.session_id, &folder, a_turn, &opened);
     take(&h, &point).unwrap();
-    let held = h.writer.delete_session(a.session_id, a.principal_id, &unit);
-    assert!(held.is_err(), "a restore point naming the session");
+    // Its change list, named by its row alone, and what it needs.
+    let (changes, _) = store.put(b"{\"a change list\":1}").unwrap();
+    h.writer
+        .commit(
+            h.user_message(a.session_id, "closed"),
+            vec![StateMutation::CloseRestorePoint(Box::new(
+                oath_store::repository::restore::RestorePointClose {
+                    point_id: point.id,
+                    closed_scan_id: closing.id,
+                    closed_by: RestorePointClosedBy::Ended,
+                    closed_at: h.now(),
+                    coverage: RestoreCoverage::Whole,
+                    changes: ChangeCounts::default(),
+                    changes_digest: Some(changes.clone()),
+                    needs: vec![held.clone()],
+                    overlapped_session_ids: Vec::new(),
+                },
+            ))],
+        )
+        .unwrap();
+    let journal = RestoreJournal {
+        status: RestoreJournalStatus::Completed,
+        ended_at: Some(h.now()),
+        ..a_journal(
+            &h,
+            (a.session_id, a.principal_id),
+            &folder,
+            a_turn,
+            a_checkpoint,
+            vec![point.id],
+        )
+    };
+    open(&h, &journal, &["src/lib.rs"]).unwrap();
+    // The other session's restore point, which stays.
+    let b_turn = turn(&h, &b);
+    let kept = a_point(&h, b.session_id, &folder, b_turn, &closing);
+    take(&h, &kept).unwrap();
+    // A change list the same bytes as another session's, one blob for both:
+    // it stays for the other.
+    let (shared, _) = store.put(b"{\"the same change list\":1}").unwrap();
+    let close_with = |point: &RestorePoint, digest: &ContentDigest| {
+        h.writer
+            .commit(
+                h.user_message(point.session_id, "closed"),
+                vec![StateMutation::CloseRestorePoint(Box::new(
+                    oath_store::repository::restore::RestorePointClose {
+                        point_id: point.id,
+                        closed_scan_id: closing.id,
+                        closed_by: RestorePointClosedBy::Ended,
+                        closed_at: h.now(),
+                        coverage: RestoreCoverage::Whole,
+                        changes: ChangeCounts::default(),
+                        changes_digest: Some(digest.clone()),
+                        needs: Vec::new(),
+                        overlapped_session_ids: Vec::new(),
+                    },
+                ))],
+            )
+            .unwrap();
+    };
+    let a_shared = a_point(&h, a.session_id, &folder, a_turn, &opened);
+    take(&h, &a_shared).unwrap();
+    close_with(&a_shared, &shared);
+    let b_shared = a_point(&h, b.session_id, &folder, b_turn, &opened);
+    take(&h, &b_shared).unwrap();
+    close_with(&b_shared, &shared);
+    // A restore point naming the session's turn goes with the turn.
+    let crossed = a_point(&h, b.session_id, &folder, a_turn, &closing);
+    take(&h, &crossed).unwrap();
+    end_turns(&h);
+
+    let deleted = h
+        .writer
+        .delete_session(a.session_id, a.principal_id, &unit)
+        .unwrap();
     let c = h.db.reader().unwrap();
+    assert_eq!(restore::point(&c, point.id).unwrap(), None);
     assert!(
-        oath_store::repository::session::get(&c, a.session_id)
+        restore::points_for_session(&c, a.session_id)
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(restore::journal(&c, journal.id).unwrap(), None);
+    assert!(restore::journal_paths(&c, journal.id).unwrap().is_empty());
+    assert!(restore::point_contents(&c, point.id).unwrap().is_empty());
+    for table in [
+        "restore_journal_points",
+        "restore_journal_paths",
+        "restore_point_contents",
+    ] {
+        let left: i64 = c
+            .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(left, 0, "{table}");
+    }
+    assert_eq!(restore::point(&c, kept.id).unwrap(), Some(kept));
+    assert_eq!(restore::point(&c, crossed.id).unwrap(), None);
+    assert_eq!(restore::scan(&c, opened.id).unwrap(), Some(opened));
+    // The change list's row went in the commit; its file waits for the
+    // unlink, which takes only what no row names.
+    assert_eq!(deleted.restore_blobs, vec![changes.clone()]);
+    assert!(
+        restore::blob(&c, &shared).unwrap().is_some(),
+        "still the other's"
+    );
+    assert!(store.read(&shared).is_ok(), "and its file there");
+    assert!(restore::blob(&c, &changes).unwrap().is_none());
+    assert!(store.blob_path(&changes).exists());
+    assert_eq!(
+        store
+            .unlink_unnamed(&[changes.clone(), held.clone(), state.clone()])
+            .unwrap(),
+        1
+    );
+    assert!(!store.blob_path(&changes).exists());
+    // What the folder still holds, and its state, stay.
+    assert_eq!(store.read(&held).unwrap(), b"a file the folder still holds");
+    assert!(store.read(&state).is_ok());
+    // The restore's plan, named by nothing surviving, went with it.
+    assert!(!h.artifacts.exists(journal.plan_artifact_id).unwrap());
+}
+
+// A session's deletion is refused while a restore of it is open, as while any
+// effect of it is in flight, and while another session's restore names its undo
+// history (a restore point of its among those undone, a restore of its redone,
+// the session itself to bring back), naming that session; the restore points
+// that are a deleted session's restores' own spans go with them, and nothing
+// else of another session's.
+#[test]
+fn a_deletion_is_refused_while_a_restore_of_it_is_open_or_another_restore_names_it() {
+    let h = Harness::new();
+    let a = h.bootstrap();
+    let c = another(&h, &a);
+    let folder = folder(&h);
+    let scan = a_scan(&h, &folder, 1);
+    record_scan(&h, &a, &scan).unwrap();
+    let a_turn = turn(&h, &a);
+    let a_checkpoint = checkpoint(&h, &a);
+    let point = a_point(&h, a.session_id, &folder, a_turn, &scan);
+    take(&h, &point).unwrap();
+    let journal = a_journal(
+        &h,
+        (a.session_id, a.principal_id),
+        &folder,
+        a_turn,
+        a_checkpoint,
+        vec![point.id],
+    );
+    open(&h, &journal, &["a"]).unwrap();
+    end_turns(&h);
+    let refused = h.writer.delete_session(a.session_id, a.principal_id, &unit);
+    assert!(
+        matches!(&refused, Err(StoreError::InvalidTransition { actual, .. })
+            if actual.contains(&journal.id.to_string())),
+        "{refused:?}"
+    );
+    assert_eq!(
+        oath_store::deletion::refusal(&h.db.reader().unwrap(), a.session_id, &[]).unwrap(),
+        Some(oath_store::deletion::DeletionRefusal::InFlight(vec![
+            journal.id.to_string()
+        ]))
+    );
+    assert!(
+        oath_store::repository::session::get(&h.db.reader().unwrap(), a.session_id)
             .unwrap()
             .is_some(),
         "nothing removed"
     );
-    assert_eq!(restore::point(&c, point.id).unwrap(), Some(point.clone()));
+    let raw = raw(&h);
+    raw.execute(
+        "UPDATE restore_journals SET status = 'COMPLETED', ended_at = started_at WHERE id = ?1",
+        [journal.id.to_string()],
+    )
+    .unwrap();
 
-    let c2 = another(&h, &a);
-    let b_point = a_point(&h, b.session_id, &folder, b_turn, &scan);
-    take(&h, &b_point).unwrap();
-    let journal = a_journal(
-        &h,
-        (c2.session_id, c2.principal_id),
-        &folder,
-        b_turn,
-        b_checkpoint,
-        vec![b_point.id],
+    // Another session's restore undoing a restore point of `a`'s.
+    let c_turn = turn(&h, &c);
+    let c_checkpoint = checkpoint(&h, &c);
+    end_turns(&h);
+    let undoing = RestoreJournal {
+        status: RestoreJournalStatus::Completed,
+        ended_at: Some(h.now()),
+        ..a_journal(
+            &h,
+            (c.session_id, c.principal_id),
+            &folder,
+            c_turn,
+            c_checkpoint,
+            vec![point.id],
+        )
+    };
+    open(&h, &undoing, &["b"]).unwrap();
+    let names = |h: &Harness| {
+        oath_store::deletion::refusal(&h.db.reader().unwrap(), a.session_id, &[]).unwrap()
+    };
+    assert_eq!(
+        names(&h),
+        Some(oath_store::deletion::DeletionRefusal::Restored(vec![
+            c.session_id
+        ]))
     );
-    open(&h, &journal, &["a"]).unwrap();
     assert!(
         h.writer
-            .delete_session(c2.session_id, c2.principal_id, &unit)
-            .is_err(),
-        "a journal naming the session"
+            .delete_session(a.session_id, a.principal_id, &unit)
+            .is_err()
     );
-    assert!(
-        oath_store::repository::session::get(&h.db.reader().unwrap(), c2.session_id)
-            .unwrap()
-            .is_some()
+    raw.execute(
+        "DELETE FROM restore_journal_points WHERE journal_id = ?1",
+        [undoing.id.to_string()],
+    )
+    .unwrap();
+    raw.execute(
+        "DELETE FROM restore_journal_paths WHERE journal_id = ?1",
+        [undoing.id.to_string()],
+    )
+    .unwrap();
+    raw.execute(
+        "DELETE FROM restore_journals WHERE id = ?1",
+        [undoing.id.to_string()],
+    )
+    .unwrap();
+    assert_eq!(names(&h), None);
+
+    // Each other way a restore of `c`'s names what deleting `a` removes,
+    // one at a time: the session to bring back, a restore of `a`'s to
+    // redo, a turn or a checkpoint of `a`'s, a restore point of `a`'s as
+    // its own span. Written with the table's references unchecked, so each
+    // names that alone.
+    let point_id = point.id.to_string();
+    let a_journal_id = journal.id.to_string();
+    let (a_session, turn_id, checkpoint_id) = (
+        a.session_id.to_string(),
+        a_turn.to_string(),
+        a_checkpoint.to_string(),
     );
+    for (why, target, turn, restore_id, checkpoint, fork, unarchive, own) in [
+        (
+            "bringing it back",
+            "RESTORE",
+            None,
+            Some("restore_x"),
+            None,
+            None,
+            Some(a_session.as_str()),
+            None,
+        ),
+        (
+            "redoing its restore",
+            "RESTORE",
+            None,
+            Some(&*a_journal_id),
+            None,
+            None,
+            Some("session_x"),
+            None,
+        ),
+        (
+            "undoing its turn",
+            "TURN",
+            Some(&*turn_id),
+            None,
+            Some("checkpoint_x"),
+            Some("f"),
+            None,
+            None,
+        ),
+        (
+            "forking from its checkpoint",
+            "TURN",
+            Some("turn_x"),
+            None,
+            Some(&*checkpoint_id),
+            Some("f"),
+            None,
+            None,
+        ),
+        (
+            "its restore point as its own span",
+            "TURN",
+            Some("turn_x"),
+            None,
+            Some("checkpoint_x"),
+            Some("f"),
+            None,
+            Some(&*point_id),
+        ),
+    ] {
+        raw.execute(
+            "INSERT INTO restore_journals (id, session_id, workspace_id, requested_by, target,
+                 target_turn_id, target_restore_id, plan_digest, plan_artifact_id,
+                 own_point_id, checkpoint_id, fork_session_id, unarchive_session_id, status,
+                 started_at, ended_at)
+             VALUES ('restore_dependent', ?1, ?2, 'p', ?3, ?4, ?5, 'blake3:07', 'a', ?6, ?7,
+                     ?8, ?9, 'COMPLETED', 'now', 'now')",
+            rusqlite::params![
+                c.session_id.to_string(),
+                folder.id.to_string(),
+                target,
+                turn,
+                restore_id,
+                own,
+                checkpoint,
+                fork,
+                unarchive
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            names(&h),
+            Some(oath_store::deletion::DeletionRefusal::Restored(vec![
+                c.session_id
+            ])),
+            "{why}"
+        );
+        raw.execute(
+            "DELETE FROM restore_journals WHERE id = 'restore_dependent'",
+            [],
+        )
+        .unwrap();
+    }
+    assert_eq!(names(&h), None);
+
+    // A redo of `c`'s, bringing `a` back and reversing `a`'s restore.
+    let own = RestorePoint {
+        turn_id: None,
+        restore_id: Some(journal.id),
+        reason: RestorePointReason::Restore,
+        ..a_point(&h, a.session_id, &folder, a_turn, &scan)
+    };
+    take(&h, &own).unwrap();
+    let redo = RestoreJournal {
+        id: h.world.next_id(),
+        session_id: c.session_id,
+        workspace_id: folder.id,
+        requested_by: c.principal_id,
+        target: RestoreTarget::Restore {
+            restore_id: journal.id,
+        },
+        plan_digest: ContentDigest::new(DigestAlgorithm::Blake3, vec![6; 32]).unwrap(),
+        plan_artifact_id: plan(&h),
+        point_ids: vec![own.id],
+        own_point_id: None,
+        folder_outcome: None,
+        checkpoint_id: None,
+        fork_session_id: None,
+        unarchive_session_id: Some(a.session_id),
+        status: RestoreJournalStatus::Completed,
+        started_at: h.now(),
+        ended_at: Some(h.now()),
+    };
+    open(&h, &redo, &["a"]).unwrap();
+    assert_eq!(
+        names(&h),
+        Some(oath_store::deletion::DeletionRefusal::Restored(vec![
+            c.session_id
+        ]))
+    );
+    // The redo's own span is in `a`'s line, and names the redo: deleting
+    // `c` takes it with the redo, and nothing else of `a`'s.
+    let redo_span = RestorePoint {
+        turn_id: None,
+        restore_id: Some(redo.id),
+        reason: RestorePointReason::Restore,
+        ..a_point(&h, a.session_id, &folder, a_turn, &scan)
+    };
+    take(&h, &redo_span).unwrap();
+    h.writer
+        .delete_session(c.session_id, c.principal_id, &unit)
+        .unwrap();
+    let r = h.db.reader().unwrap();
+    assert_eq!(restore::journal(&r, redo.id).unwrap(), None);
+    assert_eq!(restore::point(&r, redo_span.id).unwrap(), None);
+    assert_eq!(restore::point(&r, own.id).unwrap(), Some(own));
+    assert_eq!(restore::point(&r, point.id).unwrap(), Some(point));
+    assert!(restore::journal(&r, journal.id).unwrap().is_some());
+    assert_eq!(names(&h), None);
+    h.writer
+        .delete_session(a.session_id, a.principal_id, &unit)
+        .unwrap();
+    let r = h.db.reader().unwrap();
+    for table in oath_store::restore::RESTORE_TABLES {
+        let rows: i64 = r
+            .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        let expected = i64::from(*table == "workspace_scans");
+        assert_eq!(rows, expected, "{table}");
+    }
 }

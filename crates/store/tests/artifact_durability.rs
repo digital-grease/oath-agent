@@ -6,8 +6,12 @@
 //! failpoints, by the action `call`, records the step it marks and whether
 //! the artifact's record is committed yet, so the order of the write's
 //! steps is read from the write itself.
+//!
+//! The restore store's blobs are held to the same order here too
+//! ([`restore_durability`]), so the one binary the gate runs covers both.
 
 mod common;
+mod restore_durability;
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
