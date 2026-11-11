@@ -1795,6 +1795,17 @@
           "type": "integer",
           "format": "uint64",
           "minimum": 0
+        },
+        "priced": {
+          "description": "Whether the total has a price, as a turn's does: `UNPRICED` when a\ncontributing invocation had no cost, so `cost_micros` is not the\nwhole, `PLAN` when every one was covered by its account's plan.\nAbsent when nothing contributed; additive.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Priced"
+            },
+            {
+              "type": "null"
+            }
+          ]
         }
       },
       "required": [
@@ -1803,6 +1814,26 @@
         "reasoning_tokens",
         "provider_reported",
         "invocations"
+      ]
+    },
+    "Priced": {
+      "description": "Whether a turn's usage has a price, as the wire describes it. A deliberate\ncopy, for the reason given on [`SessionState`].",
+      "oneOf": [
+        {
+          "description": "Every invocation had a cost.",
+          "type": "string",
+          "const": "PRICED"
+        },
+        {
+          "description": "Some deployment declared no price: \"not priced\", never zero.",
+          "type": "string",
+          "const": "UNPRICED"
+        },
+        {
+          "description": "Covered by the plan of the account the calls were made with.",
+          "type": "string",
+          "const": "PLAN"
+        }
       ]
     },
     "PendingApproval": {

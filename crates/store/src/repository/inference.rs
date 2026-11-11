@@ -682,6 +682,37 @@ pub fn list_started_invocations(connection: &Connection) -> StoreResult<Vec<Infe
     Ok(out)
 }
 
+/// Every invocation made during one turn, oldest first, each with the
+/// window its context manifest named: what a turn's usage is summed. An
+/// invocation is reached from its turn only through its manifest.
+///
+/// # Errors
+///
+/// Returns [`crate::StoreError::CorruptRow`] if a stored value cannot be decoded.
+pub fn list_invocations_for_turn(
+    connection: &Connection,
+    turn_id: TurnId,
+) -> StoreResult<Vec<(InferenceInvocation, u64)>> {
+    let columns = INVOCATION_COLUMNS
+        .split(", ")
+        .map(|column| format!("i.{}", column.trim()))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let mut statement = connection.prepare(&format!(
+        "SELECT {columns}, m.context_limit FROM inference_invocations i
+         JOIN context_manifests m ON m.id = i.context_manifest_id
+         WHERE m.turn_id = ?1
+         ORDER BY i.started_at, i.rowid"
+    ))?;
+    let mut rows = statement.query([turn_id.to_string()])?;
+    let mut out = Vec::new();
+    while let Some(row) = rows.next()? {
+        let limit = u64_from_sql(MANIFEST_TABLE, "context_limit", column::<i64>(row, 18)?)?;
+        out.push((invocation_from_row(row)?, limit));
+    }
+    Ok(out)
+}
+
 fn invocation_from_row(row: &rusqlite::Row<'_>) -> StoreResult<InferenceInvocation> {
     let finish_reason = opt_text(row, 7)?
         .map(|raw| enum_from_sql(INVOCATION_TABLE, "finish_reason", &raw))

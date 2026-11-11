@@ -528,7 +528,9 @@ impl HostRecovery {
                         host_last_alive_at: self.host_last_alive_at,
                         ..oath_core::session::TurnEnding::new(INTERRUPTED_DETAIL)
                     }),
-                    usage: None,
+                    // What it used before its host stopped.
+                    usage: crate::usage::of_turn_in(&self.db, turn.id)
+                        .filter(|usage| usage.validate().is_ok()),
                 }),
             )
             .principal(session.principal_id)
@@ -776,6 +778,7 @@ impl HostRecovery {
                     finish_reason: oath_core::inference::FinishReason::Unknown,
                     usage,
                     structured_output_mechanism: None,
+                    error_class: None,
                 }),
             );
             if let Some(started) = &started {

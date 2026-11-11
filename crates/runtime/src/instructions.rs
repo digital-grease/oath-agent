@@ -276,7 +276,8 @@ pub fn load(files: &ConfigFiles) -> Loaded {
                     .settings
                     .with(&values.memory, &values.grants, &values.shell)
                     .with_sandbox(&values.sandbox)
-                    .with_python(&values.python);
+                    .with_python(&values.python)
+                    .with_notify(&values.notify);
             }
             FileState::SetAside { error, .. } => {
                 out.notices.push(error.clone());
@@ -335,6 +336,8 @@ pub struct ConfigValues {
     pub sandbox: crate::settings::SandboxKeys,
     /// `[python]`'s keys.
     pub python: crate::settings::PythonKeys,
+    /// `[notify]`'s keys.
+    pub notify: crate::settings::NotifyKeys,
 }
 
 impl ConfigValues {
@@ -372,6 +375,7 @@ impl ConfigValues {
         ));
         out.extend(crate::settings::sandbox_entries(&self.sandbox));
         out.extend(crate::settings::python_entries(&self.python));
+        out.extend(crate::settings::notify_entries(&self.notify));
         out
     }
 }
@@ -408,6 +412,7 @@ pub const CONFIG_KEYS: &[&str] = &[
     "shell",
     "sandbox",
     "python",
+    "notify",
 ];
 
 /// The keys `[undo]` reads.
@@ -541,6 +546,9 @@ pub fn parse_config_values(text: &str) -> Result<(ConfigValues, Vec<ConfigFault>
     }
     if let Some(python) = table.get("python") {
         values.python = crate::settings::parse_python(python, &mut notices)?;
+    }
+    if let Some(notify) = table.get("notify") {
+        values.notify = crate::settings::parse_notify(notify, &mut notices)?;
     }
     if let Some(instructions) = table.get("instructions") {
         values.names = parse_instructions(instructions, &mut notices)?;

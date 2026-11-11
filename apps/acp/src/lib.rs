@@ -54,6 +54,16 @@
 //!   never an archived original, followed again on every reconnect and `session/load`; a
 //!   continuation that was deleted refuses every request, naming it.
 //!
+//! - A prompt whose turn failed, or that its host's stop interrupted, is
+//!   answered with an error whose message is the turn's own reason, its
+//!   ending's detail, and whose data holds the outcome and every attempt
+//!   its chain made; a cancel is answered with what the turn came to,
+//!   `cancelled` when it ended cancelled and its real outcome when it ended
+//!   first.
+//! - A session whose folder no longer exists loads read only: its history
+//!   shown, every prompt refused naming the folder, and the editor's list,
+//!   which titles each session with its objective, marking it.
+//!
 //! It never calls the editor's file or terminal methods: the agent keeps its own tools,
 //! under the host's one privilege system, and it has no more reach into the host than the
 //! shell has.

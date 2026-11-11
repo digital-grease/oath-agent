@@ -237,6 +237,7 @@ fn samples() -> Vec<DomainEvent> {
                 cost_source: None,
             },
             structured_output_mechanism: None,
+            error_class: None,
         }),
         // The design approvals.
         DomainEvent::ApprovalRequested(oath_core::event::ApprovalRequested {

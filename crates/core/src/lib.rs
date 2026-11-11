@@ -97,8 +97,10 @@
 //! `previous_host_last_alive_at?`; `NOT_FOUND` among the persisted error classes and `PROTECTED_FILE`
 //! among a binding's sources in [`inference`]; `IDLE` and `EVICTED` among a kernel's end reasons in
 //! [`kernel`]; the mount sources `TOOLCHAIN` and `BUILD_CACHE` in [`sandbox`]; and three benchmarks in
-//! [`eval`]. Each later unit builds what writes and reads them; are placed by the units that reach them.
-//! Added [`config_error`]: one shape for every configuration file's refusal,
+//! [`eval`]. ('s second half, 10b, gave [`session::Priced`] how one call and calls together are priced,
+//! `Priced::of` and `Priced::and`, `Usage::contributed`, and `inference.invocation.completed` its
+//! `error_class?`.) Each later unit builds what writes and reads them; are placed by the units that
+//! reach them. Added [`config_error`]: one shape for every configuration file's refusal,
 //! [`config_error::ConfigError`], its path, layer, line and column, key, kind and nearest known key,
 //! which quotes no value; and [`config_error::ConfigFault`], what a reader finds before its caller says
 //! which file, placed by the TOML parser's spans. Added an identifier's short form, [`ids::short_form`],

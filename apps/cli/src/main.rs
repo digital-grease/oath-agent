@@ -3973,7 +3973,10 @@ fn run(cli: &Cli) -> Result<(), CliError> {
                 )
                 .await?;
                 let shell = oath_tui::Shell::new(Arc::new(client), session.id());
-                let mut renderer = oath_tui::LineRenderer::new(std::io::stdout());
+                let mut renderer = oath_tui::LineRenderer::new(std::io::stdout()).with_bell(
+                    config_in_effect().settings.notify.bell
+                        && std::io::IsTerminal::is_terminal(&std::io::stdout()),
+                );
                 shell
                     .run(events, tokio::io::stdin(), &mut renderer, resume)
                     .await
@@ -4373,7 +4376,15 @@ fn print_snapshot(snapshot: &oath_protocol::dto::SessionSnapshot) {
         Some(task) => {
             println!("task      {}", task.task_id);
             println!("objective {}", task.objective);
-            println!("progress  {:?}", task.status);
+            // The task's execution state, not a turn's: a task left open
+            // after its turn ended, failed or not, says no turn runs, so
+            // "Running" is never read as a turn still running.
+            match (task.status, snapshot.current_turn_id) {
+                (oath_protocol::dto::TaskState::Running, None) => {
+                    println!("progress  Running: the task is open, and no turn runs now");
+                }
+                (status, _) => println!("progress  {status:?}"),
+            }
         }
         None => println!("task      none"),
     }
@@ -4386,8 +4397,9 @@ fn print_snapshot(snapshot: &oath_protocol::dto::SessionSnapshot) {
             println!("active    {} {:?}", task.task_id, task.status);
         }
     }
-    if let Some(turn) = snapshot.current_turn_id {
-        println!("turn      {turn}");
+    match snapshot.current_turn_id {
+        Some(turn) => println!("turn      {turn} running"),
+        None => println!("turn      none running"),
     }
     print_route(snapshot.route.as_ref());
     if let Some(pin) = &snapshot.route_pin {
@@ -4687,6 +4699,8 @@ fn runtime_config(
     config = config.with_toolchain(toolchain_in_effect());
     // The host's kernels' bounds, `[python]`.
     config = config.with_kernel_bounds(files.settings.python.bounds());
+    // The person's notifier, `[notify]`, which a daemon runs.
+    config = config.with_notify(files.settings.notify.clone());
     // The accounts a plan is used through are the host's, and no session
     // works where they are kept. The egress gateway's authority is kept there
     // too, for a process holding a stand-in.
@@ -6045,10 +6059,26 @@ fn report_turn(
         }
         return ends(code);
     }
-    println!(
-        "turn {} {:?} ({} model call(s), {} tool call(s))",
-        outcome.turn_id, outcome.outcome, outcome.model_calls, outcome.tool_calls
-    );
+    // The turn's end in the two lines every client shows, in place of its
+    // counts: the outcome and why, then what it used. A turn that waits has not
+    // ended: it is named, and what it waits for follows.
+    let lines = if waits {
+        vec![format!("turn {} Waiting", outcome.turn_id)]
+    } else {
+        ended.lines()
+    };
+    for line in &lines {
+        println!("{line}");
+    }
+    if lines.is_empty() {
+        println!(
+            "  {}",
+            oath_tui::render::outcome_line(
+                oath_protocol::dto::TurnOutcome::from(outcome.outcome),
+                outcome.failure.as_deref()
+            )
+        );
+    }
     if let Some(message) = &outcome.assistant_message {
         println!();
         println!("{message}");

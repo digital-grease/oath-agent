@@ -115,7 +115,8 @@ fn a_turn_is_cancelled_from_the_client() {
     let _daemon = lab.daemon();
     let mut terminal = waiting(&lab, 80, 24);
     terminal.type_in(b":cancel\r");
-    terminal.wait_for(b"CANCELLED", 1);
+    // The turn's end in words.
+    terminal.wait_for(b"turn cancelled", 1);
     terminal.type_in(b":quit\r");
     let (status, _) = terminal.wait();
     assert!(status.success(), "{}", terminal.text());

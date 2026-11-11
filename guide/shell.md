@@ -20,8 +20,17 @@ From the top:
   at least 120 columns wide; narrower, a box over the transcript's foot
   while a question waits (see Questions and answers below).
 - **The input box**, where you type a prompt or a `:` command.
-- **The status bar**: the session's short id and its folder, and what the
-  client has to tell you, a search's count or a copy.
+- **The status bar**: the session's short id and its folder; the turn's
+  state, one of idle, running (for how long, and on what model), retrying
+  (with why and the attempt), waiting on you (with how many questions),
+  paused, cancelling, or held (and why); the session's tokens so far and
+  its cost, `not priced` for a model whose prices you did not declare
+  (never a cost of zero) or `plan` for a ChatGPT plan; and the context's
+  fill, `ctx 34% ███░░░░░`, drawn as a warning from 80% and an alarm from
+  95%. At its right, what the client has to tell you: a search's count, a
+  copy, `restart to apply` once the daemon's configuration or executable
+  changed, or the keys of the pane you are in. Short of room it leaves out
+  the cost, then the folder.
 
 From 60 columns by 16 rows the screen is as above. Below that the input box
 is one line and the status bar shows the short id alone; below 40 by 10 the
@@ -259,6 +268,19 @@ them.
 New output follows the end of the transcript only while you are at the end;
 otherwise a marker counts what arrived below, and End takes you to it.
 
+Each turn ends with two lines, why it ended and what it used:
+
+```text
+  turn failed: the provider failed on box (127.0.0.1): connection refused; is the server running? oath model probe box
+  12.3k in, 1.1k out, not priced, context 34% of 200k
+```
+
+A turn that failed, was blocked, ran out of budget or was interrupted is
+drawn as an error. A model call that failed says so, with why (`a model
+call failed: rate limit`), so a retry is never mistaken for an answer. The
+transcript shows only what it can say in words; `:verbose` shows every
+event raw as well. The line shell prints the same lines.
+
 A search ignores case unless it holds a capital. Its matches are
 highlighted, and the status bar counts them.
 
@@ -299,7 +321,25 @@ color = true          # false draws no colour; so does NO_COLOR
 print_on_exit = true  # false prints only the closing line when the client leaves
 open = ["nvim", "+{line}", "{path}"]  # absent: $VISUAL or $EDITOR with +{line} {path}
 open_wait = true      # false starts a graphical editor and does not wait for it
+title = true          # false leaves the terminal's title alone
+
+[notify]
+bell = true           # ring the terminal's bell when a question arrives and when a turn ends
+command = ["notify-send", "--app-name=oath"]  # run by the daemon for each
 ```
+
+The client sets the terminal's title to the session's short id and its
+state: `waiting` while a question waits, `finished` after a turn ends until
+your next key, so a tab or a `tmux` window says which session wants you.
+Your terminal's own title comes back when the client leaves.
+
+`[notify] command` is a program of yours the daemon runs, without a shell,
+once for each question and once for each turn's end, given three more
+arguments: `waiting` or `finished`, the session's short id, and one line
+such as `asks to allow process.exec` or `turn completed`, never what you or
+the agent wrote. It runs outside the sandbox with the daemon's environment
+and no credential, and is ended after 10 seconds. It never answers anything:
+a question waits for you however long it waits.
 
 The client uses the sixteen colours every terminal has, and no colour at all
 with `color = false` or the `NO_COLOR` variable set.

@@ -663,6 +663,36 @@ impl Priced {
     pub const fn all() -> &'static [Self] {
         &[Self::Priced, Self::Unpriced, Self::Plan]
     }
+
+    /// Whether one invocation's `usage` has a price: [`Self::Plan`] for a
+    /// call its account's plan covered, [`Self::Priced`] for one with a
+    /// cost, the provider's or the host's from the deployment's prices, and
+    /// [`Self::Unpriced`] for one with none, whatever its tokens.
+    #[must_use]
+    pub fn of(usage: &crate::inference::Usage) -> Self {
+        match (usage.cost_source, usage.cost_micros) {
+            (Some(crate::inference::CostSource::Plan), _) => Self::Plan,
+            (_, Some(_)) => Self::Priced,
+            (_, None) => Self::Unpriced,
+        }
+    }
+
+    /// Whether calls of `self` and of `other`, together, have a price.
+    ///
+    /// **Judgment** (10b), deciding how a turn mixing a plan, priced and
+    /// unpriced calls is classed, left it: one call with no price leaves the
+    /// whole with none, so a sum missing a part is never shown as the cost;
+    /// calls on a plan and calls with a cost together have one, the plan's
+    /// share being zero, which is what it cost; only calls all on a plan are
+    /// the plan's.
+    #[must_use]
+    pub const fn and(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Unpriced, _) | (_, Self::Unpriced) => Self::Unpriced,
+            (Self::Priced, _) | (_, Self::Priced) => Self::Priced,
+            (Self::Plan, Self::Plan) => Self::Plan,
+        }
+    }
 }
 
 /// Why a daemon did not continue an interrupted task by itself, as

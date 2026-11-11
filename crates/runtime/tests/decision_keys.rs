@@ -21,7 +21,9 @@ use oath_runtime::instructions::{CONFIG_KEYS, UNDO_KEYS, parse_config_values};
 use oath_runtime::policy_files::{
     CONSTRAINT_KEYS, FILE_KEYS, PolicyDirectories, PolicyLoadReport, RULE_KEYS, load,
 };
-use oath_runtime::settings::{GRANTS_KEYS, MEMORY_KEYS, PYTHON_KEYS, SANDBOX_KEYS, SHELL_KEYS};
+use oath_runtime::settings::{
+    GRANTS_KEYS, MEMORY_KEYS, NOTIFY_KEYS, PYTHON_KEYS, SANDBOX_KEYS, SHELL_KEYS,
+};
 use oath_store::repository::policy;
 use oath_store::{Database, DatabaseConfig, EventWriter};
 
@@ -40,6 +42,8 @@ const CLASSIFIED: &[(&str, &[(&str, bool)])] = &[
             ("shell", false),
             ("sandbox", true),
             ("python", false),
+            // A program the daemon runs outside every sandbox.
+            ("notify", true),
         ],
     ),
     (
@@ -75,6 +79,10 @@ const CLASSIFIED: &[(&str, &[(&str, bool)])] = &[
     (
         "config.toml [python]",
         &[("idle_minutes", false), ("max_kernels", false)],
+    ),
+    (
+        "config.toml [notify]",
+        &[("bell", false), ("command", true)],
     ),
     (
         "config.toml [shell]",
@@ -156,6 +164,7 @@ fn read_keys() -> Vec<(&'static str, &'static [&'static str])> {
         ("config.toml [sandbox]", SANDBOX_KEYS),
         ("config.toml [python]", PYTHON_KEYS),
         ("config.toml [shell]", SHELL_KEYS),
+        ("config.toml [notify]", NOTIFY_KEYS),
         ("a policy file", FILE_KEYS),
         ("a policy file's [[rule]]", RULE_KEYS),
         ("a rule's constraints", CONSTRAINT_KEYS),
@@ -227,6 +236,16 @@ fn no_configuration_key_allows_more_empty_or_absent_than_today() {
         assert!(keys.path.as_ref().is_none_or(Vec::is_empty), "{text:?}");
         assert_ne!(keys.cache, Some(true), "{text:?}: no cache unless asked");
     }
+
+    // No program runs where none is named; an empty list names none, and is
+    // refused rather than read as one.
+    for text in ["", "[notify]\n", "[notify]\nbell = true\n"] {
+        assert!(config(text).notify.command.is_none(), "{text:?}");
+    }
+    assert!(
+        parse_config_values("schema_version = 1\n[notify]\ncommand = []\n").is_err(),
+        "an empty command is refused"
+    );
 
     for text in ["", "[memory]\n"] {
         let memory = config(text).memory;

@@ -56,6 +56,10 @@ impl Renderer for ClientRenderer {
         let _ = self.shown.send(Shown::Frame(Box::new(frame.clone())));
     }
 
+    fn wants_person(&mut self, why: crate::render::Wanted) {
+        let _ = self.shown.send(Shown::Wanted(why));
+    }
+
     fn overlay(&mut self, title: &str, lines: &[String]) {
         let _ = self.shown.send(Shown::Overlay {
             title: title.to_owned(),

@@ -328,6 +328,7 @@ fn commit_completion(
                 finish_reason,
                 usage: Usage::default(),
                 structured_output_mechanism: None,
+                error_class: None,
             }),
         )
         .id(h.world.next_id())
@@ -884,6 +885,7 @@ fn completing_an_invocation_records_its_status_usage_and_finish_reason() {
                     finish_reason: FinishReason::ToolCall,
                     usage,
                     structured_output_mechanism: None,
+                    error_class: None,
                 }),
             )
             .id(h.world.next_id())
@@ -1260,6 +1262,7 @@ fn completing_an_invocation_that_was_never_started_is_not_found() {
                     finish_reason: FinishReason::Stop,
                     usage: Usage::default(),
                     structured_output_mechanism: None,
+                    error_class: None,
                 }),
             )
             .id(h.world.next_id())
@@ -1689,6 +1692,7 @@ fn commit_closing(
                 finish_reason: FinishReason::Error,
                 usage,
                 structured_output_mechanism: None,
+                error_class: None,
             }),
         )
         .id(h.world.next_id())

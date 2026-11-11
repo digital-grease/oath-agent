@@ -237,7 +237,7 @@ impl Terminal {
         rustix::process::kill_process(pid, signal).unwrap();
     }
 
-    fn resize(&mut self, columns: u16, rows: u16) {
+    pub(crate) fn resize(&mut self, columns: u16, rows: u16) {
         size(self.slave.as_ref().unwrap(), columns, rows);
         // What the terminal tells its foreground process when it resizes.
         self.signal(rustix::process::Signal::WINCH);

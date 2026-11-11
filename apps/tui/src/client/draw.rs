@@ -60,6 +60,7 @@ fn kind_style(state: &ClientState, kind: Kind) -> Style {
         Kind::Streaming => Style::new().add_modifier(Modifier::ITALIC),
         Kind::Tool => colour(Style::new(), Color::Blue),
         Kind::Turn => colour(Style::new(), Color::Green),
+        Kind::Failure => colour(Style::new().add_modifier(Modifier::BOLD), Color::Red),
         Kind::Event => colour(Style::new(), Color::Magenta),
         Kind::Note | Kind::Snapshot => Style::new().add_modifier(Modifier::DIM),
     }
@@ -363,37 +364,128 @@ fn help(frame: &mut Frame<'_>, state: &ClientState, area: Rect) {
     frame.render_widget(Paragraph::new(lines).block(block), area);
 }
 
-/// The status bar's frame: the session's short id and its folder at its
-/// left, the search or a notice at its right. Unit 10b fills in the turn's
-/// state, its deployment, usage, cost and the context's fill, and a
-/// change's "restart to apply".
+/// The status bar: the session's short id and folder, the turn's state, the
+/// session's usage and cost and the context's fill at its left, the fill drawn
+/// as a warning from 80% and an alarm from 95%; the search, a notice, a
+/// change's "restart to apply" or the focus's keys at its right. Short of room,
+/// the cost goes first, then the folder.
 fn status(frame: &mut Frame<'_>, state: &ClientState, area: Rect, full: bool) {
-    let (left, right) = status_text(state, full);
     let width = usize::from(area.width);
+    let (left, fill, right) = status_parts(state, full, width);
     let right_width = right.chars().count().min(width);
     let left_room = width.saturating_sub(right_width + usize::from(right_width > 0));
     let left: String = left.chars().take(left_room).collect();
-    let gap = width.saturating_sub(left.chars().count() + right_width);
+    let fill_room = left_room.saturating_sub(left.chars().count());
+    let fill = fill
+        .map(|(text, level)| {
+            (
+                format!("  {text}")
+                    .chars()
+                    .take(fill_room)
+                    .collect::<String>(),
+                level,
+            )
+        })
+        .filter(|(text, _)| !text.is_empty());
+    let used = left.chars().count() + fill.as_ref().map_or(0, |(text, _)| text.chars().count());
+    let gap = width.saturating_sub(used + right_width);
     let right: String = right.chars().take(right_width).collect();
-    let line = format!("{left}{}{right}", " ".repeat(gap));
-    frame.render_widget(
-        Paragraph::new(line).style(Style::new().add_modifier(Modifier::REVERSED)),
-        area,
-    );
+    let base = Style::new().add_modifier(Modifier::REVERSED);
+    let mut spans = vec![Span::styled(left, base)];
+    if let Some((text, level)) = fill {
+        spans.push(Span::styled(text, fill_style(state, level, base)));
+    }
+    spans.push(Span::styled(format!("{}{right}", " ".repeat(gap)), base));
+    frame.render_widget(Paragraph::new(Line::from(spans)).style(base), area);
 }
 
-/// The status bar's words, left and right.
+/// How the fill is drawn at `level`: in yellow from a warning and red from
+/// an alarm, or with no colour bold and then bold and underlined.
+fn fill_style(state: &ClientState, level: super::status::FillLevel, base: Style) -> Style {
+    use super::status::FillLevel;
+    match (level, state.look.color) {
+        (FillLevel::Ordinary, _) => base,
+        (FillLevel::Warn, true) => base.fg(Color::Yellow),
+        (FillLevel::Alarm, true) => base.fg(Color::Red).add_modifier(Modifier::BOLD),
+        (FillLevel::Warn, false) => base.add_modifier(Modifier::BOLD),
+        (FillLevel::Alarm, false) => base.add_modifier(Modifier::BOLD | Modifier::UNDERLINED),
+    }
+}
+
+/// The status bar's words, left and right, the fill among the left's.
 #[must_use]
 pub fn status_text(state: &ClientState, full: bool) -> (String, String) {
-    let mut left = state
+    let (mut left, fill, right) = status_parts(state, full, usize::MAX);
+    if let Some((fill, _)) = fill {
+        left.push_str("  ");
+        left.push_str(&fill);
+    }
+    (left, right)
+}
+
+/// The status bar's left words, its fill and its level, and its right
+/// words, within `width` columns: the cost left out first where they do
+/// not fit, then the folder; below the full layout both are.
+#[must_use]
+pub fn status_parts(
+    state: &ClientState,
+    full: bool,
+    width: usize,
+) -> (String, Option<(String, super::status::FillLevel)>, String) {
+    let right = status_right(state);
+    let label = state
         .session_label()
         .unwrap_or_else(|| "no session yet".to_owned());
-    // Below the full layout the folder is dropped first.
-    if full && let Some(folder) = &state.folder {
-        left.push_str("  ");
-        left.push_str(&oath_core::text::reveal(folder));
+    let folder = state
+        .folder
+        .as_ref()
+        .filter(|_| full)
+        .map(|folder| oath_core::text::reveal(folder).into_owned());
+    let turn = state.session.map(|_| {
+        state.status.state_words(
+            state.questions.items.len(),
+            state.turn_running,
+            // A cancel asked during this turn, not one before it.
+            state
+                .cancelled_at
+                .is_some_and(|at| state.status.started_at.is_none_or(|started| at >= started)),
+            state.ticks,
+        )
+    });
+    let fill = state.status.fill_words();
+    let room = width.saturating_sub(right.chars().count() + 1);
+    let compose = |folder: Option<&str>, cost: bool| {
+        let mut left = label.clone();
+        for part in [
+            folder.map(str::to_owned),
+            turn.clone(),
+            state.status.usage_words(cost),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            left.push_str("  ");
+            left.push_str(&part);
+        }
+        left
+    };
+    let fill_width = fill
+        .as_ref()
+        .map_or(0, |(text, _)| text.chars().count() + 2);
+    let fits = |left: &String| left.chars().count() + fill_width <= room;
+    let mut left = compose(folder.as_deref(), full);
+    if !fits(&left) {
+        left = compose(folder.as_deref(), false);
     }
-    let right = if let Some(search) = &state.search {
+    if !fits(&left) {
+        left = compose(None, false);
+    }
+    (left, fill, right)
+}
+
+/// The status bar's right words.
+fn status_right(state: &ClientState) -> String {
+    if let Some(search) = &state.search {
         let count = match (search.current, search.matches.len()) {
             (_, 0) if search.query.is_empty() => String::new(),
             (_, 0) => "no match".to_owned(),
@@ -409,6 +501,9 @@ pub fn status_text(state: &ClientState, full: bool) -> (String, String) {
         notice.clone()
     } else if state.pending.is_some() {
         "Ctrl-X: Ctrl-E composes the prompt in your editor".to_owned()
+    } else if let Some(restart) = state.status.restart_words() {
+        // A change the daemon reports, until the client is restarted.
+        restart.to_owned()
     } else if state.focus == Focus::Transcript {
         "Up, Down select; / search; y copy; Esc".to_owned()
     } else if state.focus == Focus::Panel {
@@ -419,6 +514,5 @@ pub fn status_text(state: &ClientState, full: bool) -> (String, String) {
         format!("{} waiting: Ctrl-Q", state.questions.items.len())
     } else {
         String::new()
-    };
-    (left, right)
+    }
 }

@@ -55,13 +55,15 @@ Yours and the system's, never a project's. Every key is optional.
 | `[sandbox] cache_environment` | six build tools' variables when `cache = true` | variables set to directories inside the cache |
 | `[python] idle_minutes` | `30` | a kernel unused this long is saved and ended, then restored at its next use, 1 to 10,080 |
 | `[python] max_kernels` | `4` | the most kernels a host runs at once, 1 to 64 |
+| `[notify] bell` | `false` | ring the terminal's bell when a question arrives and when a turn ends ([The shell](shell.md)) |
+| `[notify] command` | none | a program the daemon runs for each question and each turn's end, given `waiting` or `finished`, the session's short id and one line |
 | `[undo] enabled` | `true` | a restore point before each turn's work |
 | `[undo] keep_turns`, `keep_days` | `50`, `30` | how many turns, and how many days, of restore points each session keeps |
 | `[undo] keep_bytes`, `keep_present_bytes` | `"2GiB"`, `"4GiB"` | how much of a folder's past versions, and of its present content, restore points keep |
 | `[undo] include`, `exclude` | none | globs of what Git ignores to keep anyway, and of what to leave out |
 
-A daemon applies a change to `[sandbox]`, `[python]` and `[memory]` at
-`oath daemon restart`.
+A daemon applies a change to `[sandbox]`, `[python]`, `[memory]` and
+`[notify]` at `oath daemon restart`.
 
 ## `models.toml`
 

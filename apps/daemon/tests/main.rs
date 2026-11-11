@@ -26,6 +26,7 @@ mod mcp_sign_in_waits;
 mod memory_methods;
 mod extensions_acceptance;
 mod mining;
+mod notifier;
 mod operation_resolve;
 mod parity;
 mod private_data_taint;

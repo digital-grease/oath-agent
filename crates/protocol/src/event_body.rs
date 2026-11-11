@@ -196,7 +196,15 @@ pub fn body(event: &DomainEvent) -> Option<Value> {
                 "reasoning_tokens": completed.usage.reasoning_tokens,
                 "cost_micros": completed.usage.cost_micros,
                 "provider_reported": completed.usage.provider_reported,
+                // Whether the call has a price: a client sums a session's
+                // cost as the turn's is summed, "not priced" and "plan"
+                // told apart from a cost.
+                "priced": crate::dto::Priced::from(oath_core::session::Priced::of(&completed.usage)),
             },
+            // The class a failed call ended with, absent for one that did
+            // not fail: a retry is told by its class, never as several
+            // completions.
+            "error_class": completed.error_class.map(crate::dto::ProviderErrorClass::from),
             // Absent from the frame when absent from the event: a client that
             // sees no mechanism is being told no structured value was produced,
             // which is different from being told one was produced some default
@@ -767,6 +775,55 @@ mod tests {
         assert_eq!(body["outcome"], "BUDGET_EXHAUSTED");
     }
 
+    // A failed call's frame names its class, so a retry is told by it, and each
+    // call's usage says whether it has a price, a plan's told from a cost and a
+    // cost from none.
+    #[test]
+    fn a_calls_frame_names_its_failures_class_and_whether_it_has_a_price() {
+        let completed = |finish, cost, source, class| {
+            DomainEvent::InferenceInvocationCompleted(
+                oath_core::event::InferenceInvocationCompleted {
+                    invocation_id: oath_core::ids::InvocationId::generate(),
+                    finish_reason: finish,
+                    usage: oath_core::inference::Usage {
+                        cost_micros: cost,
+                        cost_source: source,
+                        ..oath_core::inference::Usage::default()
+                    },
+                    structured_output_mechanism: None,
+                    error_class: class,
+                },
+            )
+        };
+        use oath_core::inference::{CostSource, FinishReason, RetryReason};
+        let failed = body(&completed(
+            FinishReason::Error,
+            None,
+            None,
+            Some(RetryReason::RateLimit),
+        ))
+        .unwrap();
+        assert_eq!(failed["error_class"], "RATE_LIMIT");
+        assert_eq!(failed["usage"]["priced"], "UNPRICED");
+        let answered = body(&completed(
+            FinishReason::Stop,
+            Some(7),
+            Some(CostSource::Price),
+            None,
+        ))
+        .unwrap();
+        assert!(answered["error_class"].is_null(), "{answered}");
+        assert_eq!(answered["usage"]["priced"], "PRICED");
+        let plan = body(&completed(
+            FinishReason::Stop,
+            Some(0),
+            Some(CostSource::Plan),
+            None,
+        ))
+        .unwrap();
+        assert_eq!(plan["usage"]["priced"], "PLAN");
+    }
+
     #[test]
     fn the_structured_output_mechanism_crosses_as_a_wire_vocabulary() {
         // The design exposes provenance so a consumer can tell how a value was
@@ -780,6 +837,7 @@ mod tests {
                     finish_reason: oath_core::inference::FinishReason::Stop,
                     usage: oath_core::inference::Usage::default(),
                     structured_output_mechanism: mechanism,
+                    error_class: None,
                 },
             )
         };

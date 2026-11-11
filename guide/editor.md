@@ -1,0 +1,202 @@
+# Your editor
+
+oath reaches an editor two ways:
+
+- **Neovim, through ACP.** `oath acp` speaks the Agent Client Protocol on
+  its standard input and output, so an ACP plugin in Neovim runs sessions
+  through it: prompts, answers as they stream, tool calls, questions to
+  answer, and changes shown as diffs.
+- **Fresh's orchestrator.** Fresh runs a terminal coding agent of your
+  choice in a workspace, and the agent is the full-screen client, `oath`
+  itself, in Fresh's terminal.
+
+Either way the work is the daemon's. Closing the editor, or ending the
+client, ends no session and cancels no turn: open the session again, here
+or in the shell, and it is where it was.
+
+## Neovim
+
+Neovim reaches an ACP agent through a plugin. Two are given here, each read
+from its own documentation; both launch the same command line, `oath acp`,
+with nothing in its environment of its own.
+
+The `env` is empty on purpose. The daemon `oath acp` starts, or finds
+serving, keeps a fixed environment of its own, whatever started it, so a
+key exported in the shell you started Neovim from is not one the daemon
+reads. Store a key where the daemon looks instead, with
+`oath model key set <deployment>` (see [First run](first-run.md)).
+
+### agentic.nvim
+
+Read from agentic.nvim's README and `:h agentic` at commit `4750d6c` of
+2026-11-08 (the plugin publishes no releases). Its `acp_providers` entry
+names a command on your `PATH` or an absolute path, its arguments and its
+environment; `provider` picks it.
+
+```lua
+{
+  "carlos-algms/agentic.nvim",
+  opts = {
+    provider = "oath",
+    acp_providers = {
+      ["oath"] = {
+        name = "Oath",
+        command = "oath",
+        args = { "acp" },
+        env = {},
+      },
+    },
+  },
+}
+```
+
+A session opens in Neovim's current folder, or where agentic.nvim's
+`session_cwd` says. Its restore lists the folder's sessions and loads the
+one you pick, its history shown.
+
+### avante.nvim
+
+Read from avante.nvim's README and `:h avante-acp` for v0.5.0. Its
+`acp_providers` takes the same three fields:
+
+```lua
+vim.g.avante = {
+  acp_providers = {
+    ["oath"] = {
+      command = "oath",
+      args = { "acp" },
+      env = {},
+    },
+  },
+}
+```
+
+Choose it with `:AvanteSwitchProvider`. avante.nvim waits two seconds for a
+cancel to be answered before it ends the connection; oath answers a cancel
+as soon as the turn has ended, a running command ended with it.
+
+### Other plugins
+
+CodeCompanion.nvim, and any other ACP client, can run the same command,
+`oath acp`, with the same empty environment. Only the two above are tested.
+
+### In the editor
+
+- **Sessions.** A session the editor opens works in the folder it names.
+  The list shows each session's objective as its title. Loading one shows
+  its history; a session can only be loaded in the folder it works in.
+- **A folder that is gone.** A session whose folder was moved or deleted
+  still loads at its old path, read only: its history is shown, the list
+  marks it "its folder no longer exists", and a prompt is refused saying
+  so. Put the folder back to go on, or start a new session where you are.
+- **Answering.** A question the agent's work asks is put to you in the
+  editor, with "once", "for the task" or "no". A standing answer is given
+  in the shell or with `oath approval resolve`.
+- **Cancelling.** The editor's cancel ends the turn at once, a command it
+  was running included, and the prompt ends "cancelled". A turn that had
+  already ended says how it ended instead.
+- **Why a turn failed.** A failed turn's error says why, in the same words
+  the shell prints, and its data holds each deployment the turn tried.
+- **Commands.** `/undo`, `/undo <turn>`, `/undo before <turn>` and `/redo`,
+  and each MCP prompt as `/mcp.<integration>.<prompt>`, are offered as the
+  editor's commands.
+- **Usage.** ACP has no place for a turn's tokens and cost, so the editor
+  does not show them: `oath session show <session>` and the shell's status
+  bar do.
+
+## Fresh
+
+Read from Fresh's own documentation for v0.5.4: `fresh --help`,
+`fresh --skill`, `fresh --cmd config show`, and the pages of
+<https://getfresh.dev/docs> as v0.5.4 ships them (the integrated terminal,
+daemon mode, the orchestrator, the keybinding editor and its keymap). What
+those do not say is listed at the end, and nothing here fills it in.
+
+### Running oath as Fresh's agent
+
+Fresh's orchestrator runs an agent from the command palette (`Ctrl+P`):
+**Run Agent…** launches one of the agents it knows, or "any command you
+like", in the current workspace or a new one. The command for oath is:
+
+```text
+oath
+```
+
+`oath` in a folder opens the folder's latest active session, its last
+exchange shown first, or starts one at your first prompt, so the workspace
+you run it in is the session's folder.
+
+### When Fresh restarts
+
+Fresh keeps a workspace's terminals across a restart, and brings back one
+that was running by its agent's own resume command where the agent has one,
+else by running the command it was started with again. oath has no resume
+command of Fresh's, so `oath` runs again in the same folder and opens the
+same session, its recap first. A turn that was running when Fresh ended the
+client goes on in the daemon, and the client shows it as it arrives.
+
+To keep a workspace on one session whatever else starts there, run
+`oath <short id>` as the command instead, or `oath last` for the folder's
+newest. A terminal whose program had already ended when Fresh quit comes
+back ended, with Fresh's "Restart" in its status bar.
+
+### The screen and the mouse
+
+The client draws at the size of Fresh's pane and again whenever the pane
+changes. Fresh passes the mouse to a program that asks for it, which the
+client does (`terminal.mouse_forwarding`, `"requested"` by default), so the
+wheel scrolls the transcript and a click chooses; Shift and drag selects
+text in Fresh itself. With `[shell] mouse = false` the client asks for no
+mouse, and every action has a key.
+
+### Keys Fresh keeps
+
+With Fresh's terminal focused these keys are Fresh's, not the client's
+(Fresh's default keymap):
+
+| Keys | What Fresh does |
+|---|---|
+| `Ctrl+P`, `Ctrl+'`, `Ctrl+;` | the command palette and its file and buffer finders |
+| `F10`, `Alt+F`, `Alt+E`, `Alt+V`, `Alt+S`, `Alt+G`, `Alt+H`, `Alt+X` | the menus |
+| `F6` | the remote indicator's menu |
+| `Ctrl+Space`, `Ctrl+]` | leave terminal mode for the terminal's scrollback |
+| `F9` | keyboard capture: every key but `F9` goes to the client |
+| `Ctrl+V` | paste the clipboard's text into the client |
+| `Alt+O`, `Alt+Shift+N`, `Alt+Shift+P` | the dock and the sidebar |
+| `Ctrl+Shift+D` | detach, in Fresh's daemon mode |
+
+One of the client's keys is among them: **Alt-F**, a word forward in the
+input box, opens Fresh's File menu instead. Ctrl-Right does the same in the
+client, or turn on keyboard capture with `F9`. Every other key the client
+binds reaches it.
+
+### Opening a changed file in Fresh
+
+`o` on a changed file, `:open` and `:changes` open the file at its line in
+the command `[shell] open` names. Typed in one of Fresh's own terminals,
+`fresh FILE` opens the file in that editor rather than starting another,
+and Fresh takes `file:line`. So, in `config.toml`:
+
+```toml
+[shell]
+open = ["fresh", "{path}:{line}"]
+```
+
+Run from a terminal outside Fresh the same command opens Fresh in that
+terminal, as any terminal editor opens, and the client takes the screen
+back when you quit it.
+
+### What Fresh's documentation does not say
+
+These are not documented for v0.5.4, so the guide does not set them:
+
+- where a command you give **Run Agent…** is kept, and whether it can be
+  set ahead in a file, or given a resume command of its own;
+- the environment the agent starts with beyond `FRESH_SESSION`, `TERM`'s
+  value among it, and its working directory, which this guide takes to be
+  the workspace's folder;
+- how Fresh ends an agent when it quits or restarts: its terminal page says
+  only that running processes are terminated;
+- whether Fresh shows a title the agent sets for its terminal;
+- what Run Agent's initial prompt and "teach" options pass to a command of
+  your own.

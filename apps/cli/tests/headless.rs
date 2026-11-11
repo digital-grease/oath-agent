@@ -232,6 +232,14 @@ fn a_prompt_through_a_daemon_waits_for_its_end_and_exits_by_the_table() {
         result.get("ending").is_some() && result.get("usage").is_some(),
         "{result}"
     );
+    // The turn's usage, computed, its price said (the scripted deployment
+    // declares none).
+    assert!(
+        result["usage"]["invocations"].as_u64() >= Some(1),
+        "{result}"
+    );
+    assert_eq!(result["usage"]["priced"], "UNPRICED", "{result}");
+    assert!(result["usage"].get("cost_micros").is_none(), "{result}");
     assert!(result["turn"].is_string(), "{result}");
     assert!(
         records.iter().any(|r| r["type"] == "event"
@@ -256,7 +264,7 @@ fn a_prompt_through_a_daemon_waits_for_its_end_and_exits_by_the_table() {
     let stderr = String::from_utf8_lossy(&failed.stderr);
     assert!(stderr.contains("the key was refused here"), "{stderr}");
     assert!(
-        String::from_utf8_lossy(&failed.stdout).contains(" FAILED"),
+        String::from_utf8_lossy(&failed.stdout).contains("  turn failed: "),
         "{}",
         said(&failed)
     );
@@ -367,7 +375,7 @@ fn no_wait_ends_promptly_with_six_and_the_turn_goes_on_once_answered() {
         "{stdout}"
     );
     assert!(stdout.contains("< ran it again"), "{stdout}");
-    assert!(stdout.contains(" TURN_COMPLETE"), "{stdout}");
+    assert!(stdout.contains("  turn completed"), "{stdout}");
 
     // `--detach`: back once the prompt is recorded, the turn the daemon's.
     let detached = lab.oath(

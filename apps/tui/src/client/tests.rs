@@ -169,7 +169,7 @@ fn the_screen_at_eighty_by_twenty_four_is_the_transcript_the_input_and_the_statu
     expected.push(format!("┌ prompt {}┐", "─".repeat(70)));
     expected.push(format!("│{}│", " ".repeat(78)));
     expected.push(format!("└{}┘", "─".repeat(78)));
-    expected.push("…4f2a1c9b  /home/pat/project".to_owned());
+    expected.push("…4f2a1c9b  /home/pat/project  idle".to_owned());
     assert_eq!(screen(&state), expected);
 }
 
@@ -197,7 +197,7 @@ fn the_screen_at_one_hundred_and_twenty_by_forty_holds_the_panel_beside_the_tran
     );
     assert_eq!(lines[35], format!("{:<80}│", ""));
     assert_eq!(lines[36], format!("┌ prompt {}┐", "─".repeat(110)));
-    assert_eq!(lines[39], "…4f2a1c9b  /home/pat/project");
+    assert_eq!(lines[39], "…4f2a1c9b  /home/pat/project  idle");
 }
 
 // At the least full size, 60 by 16, the full layout; one column or row less
@@ -208,7 +208,7 @@ fn the_layout_folds_below_its_least_full_size() {
     exchange(&mut state);
     let lines = screen(&state);
     assert_eq!(lines[12], format!("┌ prompt {}┐", "─".repeat(50)));
-    assert_eq!(lines[15], "…4f2a1c9b  /home/pat/project");
+    assert_eq!(lines[15], "…4f2a1c9b  /home/pat/project  idle");
 
     let mut folded = attached((FULL_LAYOUT.0 - 1, FULL_LAYOUT.1 - 1));
     exchange(&mut folded);
@@ -216,7 +216,7 @@ fn the_layout_folds_below_its_least_full_size() {
     assert_eq!(lines.len(), 15);
     assert_eq!(lines[3], "> fix the build");
     assert_eq!(lines[13], ">");
-    assert_eq!(lines[14], "…4f2a1c9b");
+    assert_eq!(lines[14], "…4f2a1c9b  idle");
     // Either side short of the full layout folds it.
     for size in [(FULL_LAYOUT.0 - 1, 24), (80, FULL_LAYOUT.1 - 1)] {
         let areas = super::layout::areas(size);

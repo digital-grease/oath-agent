@@ -18,7 +18,6 @@ use std::sync::Arc;
 
 use oath_core::event::{DomainEvent, GlobalSeq};
 use oath_core::ids::{SessionId, TaskId};
-use oath_core::inference::FinishReason;
 use oath_core::session::TurnStatus;
 use oath_core::task::TaskStatus;
 use oath_protocol::cursor::EventCursor;
@@ -469,9 +468,19 @@ fn usage_for(events: &dyn EventStore, session_id: SessionId) -> DaemonResult<Usa
                 // not final, and counting it would also drag `provider_reported`
                 // false for the whole session, because a completion nobody made
                 // cannot have been reported.
-                if !contributed(completed) {
+                if !completed.usage.contributed(Some(completed.finish_reason)) {
                     continue;
                 }
+                // Whether the total has a price, as a turn's is decided.
+                let this = oath_core::session::Priced::of(&completed.usage);
+                usage.priced = Some(
+                    usage
+                        .priced
+                        .map_or(this, |so_far| {
+                            oath_core::session::Priced::from(so_far).and(this)
+                        })
+                        .into(),
+                );
                 usage.input_tokens += completed.usage.input_tokens;
                 usage.output_tokens += completed.usage.output_tokens;
                 usage.reasoning_tokens += completed.usage.reasoning_tokens.unwrap_or(0);
@@ -495,20 +504,6 @@ fn usage_for(events: &dyn EventStore, session_id: SessionId) -> DaemonResult<Usa
         }
     }
     Ok(usage)
-}
-
-/// Whether an invocation contributed anything to a session's totals.
-///
-/// Zero tokens *and* an ending that says the provider never answered. A model
-/// that legitimately produced nothing still stopped for its own reason, so the
-/// ending is what distinguishes the two.
-fn contributed(completed: &oath_core::event::InferenceInvocationCompleted) -> bool {
-    let empty = completed.usage.input_tokens == 0 && completed.usage.output_tokens == 0;
-    let unanswered = matches!(
-        completed.finish_reason,
-        FinishReason::Cancelled | FinishReason::Error
-    );
-    !(empty && unanswered)
 }
 
 /// A task and its execution state, projected together.

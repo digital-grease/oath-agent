@@ -6,6 +6,12 @@
 //! sees a question and answers it as the person, sees a patch as a diff, and
 //! closing it leaves the session running. The last test runs the installed
 //! binary as an editor launches it, with no daemon serving.
+//!
+//! A failed turn's error names its reason, a cancel during a running tool call
+//! is answered within an editor's wait, and a session whose folder is gone
+//! loads read only; and the Neovim smoke test launches the installed binary
+//! exactly as `guide/editor.md`'s two plugin blocks say, with no Neovim, a test
+//! holding the guide to its command line.
 
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
@@ -1096,12 +1102,13 @@ async fn an_editor_loads_a_fork_with_its_parents_conversation_to_the_cut() {
     host.stop().await;
 }
 
-/// The data directory's daemon, found by its command line, stopped when the
-/// test ends however it ends.
-struct Started(PathBuf);
+/// The daemon a test's command started, found by its command line holding
+/// the data directory or the folder it works in, stopped when the test
+/// ends however it ends.
+pub(crate) struct Started(pub(crate) PathBuf);
 
 impl Started {
-    fn pids(&self) -> Vec<u32> {
+    pub(crate) fn pids(&self) -> Vec<u32> {
         let mut found = Vec::new();
         let marker = self.0.to_str().unwrap().to_owned();
         for entry in std::fs::read_dir("/proc").unwrap().flatten() {
@@ -1832,4 +1839,680 @@ async fn an_editor_asked_to_sign_in_for_a_call_from_python_sees_it_withdrawn_onc
     assert_eq!(calls(), held_at + 1, "the held call sent once");
     editor.close().await;
     host.stop().await;
+}
+
+/// A turn that runs `argv`, then the answers `then`, one a turn.
+pub(crate) fn runs(argv: &[&str], then: &[&str]) -> String {
+    let mut turns = vec![json!({
+        "kind": "RESPOND", "finish_reason": "TOOL_CALL",
+        "items": [{ "kind": "TOOL_CALL", "call_id": "1", "name": "exec",
+                    "arguments": json!({ "argv": argv }).to_string() }]
+    })];
+    turns.extend(then.iter().map(|text| {
+        json!({ "kind": "RESPOND", "finish_reason": "STOP",
+                "items": [{ "kind": "ASSISTANT_TEXT", "text": text }] })
+    }));
+    json!({ "turns": turns }).to_string()
+}
+
+/// How long avante.nvim's documentation says it waits, during a prompt, for
+/// a cancel to be answered before it ends the agent's connection (its
+/// README and `:h avante-acp`, v0.5.0): a cancel answered later is a
+/// connection lost.
+pub(crate) const EDITORS_CANCEL_WAIT: Duration = Duration::from_secs(2);
+
+// The editor is told why a failed turn failed, the turn's own reason as the
+// error's message and never a pointer to the history, its outcome and attempts
+// as the error's data.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_failed_turns_error_names_its_reason() {
+    let script = json!({ "turns": [
+        { "kind": "FAIL", "class": "AUTHENTICATION", "message": "the key was refused" }
+    ]})
+    .to_string();
+    let host = Host::start(&script).await;
+    let folder = host.folder("failing", false).await;
+    let mut editor = Editor::start(&host.endpoint);
+    editor.initialize().await;
+    let session = editor.open(&folder).await;
+    let refused = editor
+        .call(
+            "session/prompt",
+            json!({ "sessionId": session, "prompt": [{ "type": "text", "text": "hi" }] }),
+            &mut Vec::new(),
+        )
+        .await
+        .expect_err("a failed turn is an error");
+    let message = refused["message"].as_str().unwrap();
+    assert!(message.contains("the key was refused"), "{refused}");
+    assert!(!message.contains("history"), "{refused}");
+    assert_eq!(refused["data"]["outcome"], "FAILED", "{refused}");
+    assert_eq!(
+        refused["data"]["attempts"][0]["error_class"], "AUTHENTICATION",
+        "{refused}"
+    );
+    editor.close().await;
+    host.stop().await;
+}
+
+// A cancel during a running tool call is sent at once, and the prompt is
+// answered within the wait an editor gives it, with what the turn came to,
+// `cancelled`; the program is ended with it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_cancel_during_a_running_tool_call_is_answered_promptly_with_its_outcome() {
+    let host = Host::start(&runs(&["sleep", "30"], &["never said"])).await;
+    let folder = host.folder("cancelling", false).await;
+    let mut editor = Editor::start(&host.endpoint);
+    editor.initialize().await;
+    let session = editor.open(&folder).await;
+    let prompt = editor
+        .ask(
+            "session/prompt",
+            json!({ "sessionId": session, "prompt": [{ "type": "text", "text": "wait" }] }),
+        )
+        .await;
+    editor
+        .until(|m| m["params"]["update"]["status"] == "in_progress")
+        .await;
+    let cancelled = std::time::Instant::now();
+    editor
+        .send(json!({ "jsonrpc": "2.0", "method": "session/cancel",
+                      "params": { "sessionId": session } }))
+        .await;
+    let mut seen = Vec::new();
+    let ended = editor
+        .answer(prompt, &mut seen)
+        .await
+        .expect("the prompt ends");
+    let took = cancelled.elapsed();
+    assert_eq!(ended["stopReason"], "cancelled", "{ended}");
+    assert!(
+        took < EDITORS_CANCEL_WAIT,
+        "answered {took:?} after the cancel"
+    );
+    assert!(
+        said(&seen, "agent_message_chunk").is_empty(),
+        "the turn said nothing after its call: {seen:?}"
+    );
+    editor.close().await;
+    host.stop().await;
+}
+
+// A session whose folder is gone loads read only, its history shown, a prompt
+// refused naming the folder, and the editor's list marking it; the folder's new
+// place is not the session's, and is refused as before.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_session_whose_folder_is_gone_loads_read_only() {
+    let host = Host::start(&answers(&["before it moved", "not sent"])).await;
+    let folder = host.folder("moving", false).await;
+    let stays = host.folder("stays", false).await;
+    let mut first = Editor::start(&host.endpoint);
+    first.initialize().await;
+    // A session elsewhere, which no listing of the gone folder names.
+    first.open(&stays).await;
+    let session = first.open(&folder).await;
+    first
+        .call(
+            "session/prompt",
+            json!({ "sessionId": session, "prompt": [{ "type": "text", "text": "hello" }] }),
+            &mut Vec::new(),
+        )
+        .await
+        .unwrap();
+    first.close().await;
+    let moved = host.dir.path().join("moved");
+    std::fs::rename(&folder, &moved).unwrap();
+
+    let mut second = Editor::start(&host.endpoint);
+    second
+        .call(
+            "initialize",
+            json!({ "protocolVersion": 1, "clientCapabilities": { "session": { "notices": {} } } }),
+            &mut Vec::new(),
+        )
+        .await
+        .expect("initialized");
+    let listed = second
+        .call("session/list", json!({ "cwd": folder }), &mut Vec::new())
+        .await
+        .unwrap();
+    assert_eq!(
+        listed["sessions"].as_array().map(Vec::len),
+        Some(1),
+        "{listed}"
+    );
+    let entry = &listed["sessions"][0];
+    assert_eq!(entry["sessionId"], session.as_str(), "{listed}");
+    assert!(
+        entry["title"]
+            .as_str()
+            .is_some_and(|title| title.ends_with("(its folder no longer exists)")),
+        "{listed}"
+    );
+    let mut replayed = Vec::new();
+    second
+        .call(
+            "session/load",
+            json!({ "sessionId": session, "cwd": folder, "mcpServers": [] }),
+            &mut replayed,
+        )
+        .await
+        .expect("loaded read only");
+    assert_eq!(said(&replayed, "user_message_chunk"), "hello");
+    assert_eq!(said(&replayed, "agent_message_chunk"), "before it moved");
+    let told = second
+        .until(|m| m["params"]["update"]["sessionUpdate"] == "notice")
+        .await;
+    assert_eq!(
+        told["params"]["update"]["title"],
+        format!("The folder {} no longer exists", folder.display()),
+        "{told}"
+    );
+    let refused = second
+        .call(
+            "session/prompt",
+            json!({ "sessionId": session, "prompt": [{ "type": "text", "text": "again" }] }),
+            &mut Vec::new(),
+        )
+        .await
+        .expect_err("a prompt is refused");
+    let message = refused["message"].as_str().unwrap();
+    assert!(
+        message.starts_with(&format!("the folder {} no longer exists", folder.display())),
+        "{refused}"
+    );
+    let elsewhere = second
+        .call(
+            "session/load",
+            json!({ "sessionId": session, "cwd": moved, "mcpServers": [] }),
+            &mut Vec::new(),
+        )
+        .await
+        .expect_err("the folder's new place is not the session's");
+    assert!(
+        elsewhere["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("does not work in")),
+        "{elsewhere}"
+    );
+    second.close().await;
+    host.stop().await;
+}
+
+/// The command `guide/editor.md` has each Neovim plugin launch, the
+/// smoke test below launching it so: agentic.nvim's entry and avante.nvim's
+/// block alike. A test and the conformance script hold the guide's two blocks
+/// to these.
+pub(crate) const NEOVIM_COMMAND: &str = "oath";
+/// Its arguments.
+pub(crate) const NEOVIM_ARGS: &[&str] = &["acp"];
+/// Its environment, merged over Neovim's own: none, the daemon keeping a
+/// fixed environment of its own.
+pub(crate) const NEOVIM_ENV: &[(&str, &str)] = &[];
+
+/// One plugin's launch, as a block of `guide/editor.md` gives it.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct PluginLaunch {
+    pub(crate) command: String,
+    pub(crate) args: Vec<String>,
+    pub(crate) env: Vec<(String, String)>,
+}
+
+/// The Lua blocks of `guide/editor.md`'s Neovim section, each read for its
+/// `command`, `args` and `env`.
+pub(crate) fn neovim_blocks(guide: &str) -> Vec<PluginLaunch> {
+    let start = guide
+        .find("\n## Neovim")
+        .expect("the guide's Neovim section");
+    let section = &guide[start..];
+    let section = &section[..section.find("\n## Fresh").unwrap_or(section.len())];
+    let quoted = |text: &str| -> Vec<String> {
+        text.split('"')
+            .skip(1)
+            .step_by(2)
+            .map(str::to_owned)
+            .collect()
+    };
+    section
+        .split("```lua")
+        .skip(1)
+        .map(|block| {
+            let block = &block[..block.find("```").expect("a closed block")];
+            let field = |name: &str| -> &str {
+                let at = block
+                    .find(&format!("{name} = "))
+                    .unwrap_or_else(|| panic!("no `{name}` in the block:\n{block}"));
+                let value = &block[at + name.len() + 3..];
+                if value.starts_with('{') {
+                    &value[..=value.find('}').expect("a closed table")]
+                } else {
+                    &value[..value.find(',').expect("a field's end")]
+                }
+            };
+            let env = field("env");
+            let env = env
+                .trim_matches(|c| c == '{' || c == '}')
+                .split(',')
+                .filter_map(|pair| {
+                    let (key, value) = pair.split_once('=')?;
+                    Some((key.trim().to_owned(), quoted(value).concat()))
+                })
+                .collect();
+            PluginLaunch {
+                command: quoted(field("command")).concat(),
+                args: quoted(field("args")),
+                env,
+            }
+        })
+        .collect()
+}
+
+// The guide's two Neovim blocks, agentic.nvim's and avante.nvim's, launch
+// exactly what the smoke test launches.
+#[test]
+fn the_guides_neovim_blocks_are_the_launch_the_smoke_test_runs() {
+    let guide = std::fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../guide/editor.md"),
+    )
+    .unwrap();
+    let blocks = neovim_blocks(&guide);
+    let expected = PluginLaunch {
+        command: NEOVIM_COMMAND.to_owned(),
+        args: NEOVIM_ARGS.iter().map(|arg| (*arg).to_owned()).collect(),
+        env: NEOVIM_ENV
+            .iter()
+            .map(|(key, value)| ((*key).to_owned(), (*value).to_owned()))
+            .collect(),
+    };
+    assert_eq!(
+        blocks.len(),
+        2,
+        "agentic.nvim's and avante.nvim's: {blocks:?}"
+    );
+    for block in blocks {
+        assert_eq!(block, expected);
+    }
+}
+
+/// `oath acp` launched as a Neovim plugin launches it, its standard input
+/// and output the protocol's pipes and its standard error kept apart, as
+/// a plugin keeps it for its log.
+struct Launched {
+    child: crate::scratch::Started,
+    input: Option<std::process::ChildStdin>,
+    output: std::sync::mpsc::Receiver<Value>,
+    held: VecDeque<Value>,
+    next_id: i64,
+}
+
+impl Launched {
+    /// The guide's command, found on `PATH`, with the guide's arguments, in
+    /// `folder`, its environment `environment` and the guide's merged over
+    /// it.
+    fn start(folder: &Path, environment: &[(String, String)], log: &Path) -> Self {
+        use std::io::BufRead as _;
+        let mut command = std::process::Command::new(NEOVIM_COMMAND);
+        command
+            .args(NEOVIM_ARGS)
+            .current_dir(folder)
+            .env_clear()
+            .envs(environment.iter().map(|(key, value)| (key, value)))
+            .envs(NEOVIM_ENV.iter().copied())
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::fs::File::create(log).unwrap());
+        let mut child = crate::scratch::Started::new(command.spawn().expect("oath on PATH"));
+        let input = child.child().stdin.take();
+        let stdout = child.child().stdout.take().unwrap();
+        let (tx, output) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for line in std::io::BufReader::new(stdout).lines() {
+                let Ok(line) = line else { break };
+                let value: Value = serde_json::from_str(&line)
+                    .unwrap_or_else(|_| panic!("only ACP on standard output: {line}"));
+                if tx.send(value).is_err() {
+                    break;
+                }
+            }
+        });
+        Self {
+            child,
+            input,
+            output,
+            held: VecDeque::new(),
+            next_id: 0,
+        }
+    }
+
+    fn send(&mut self, message: &Value) {
+        use std::io::Write as _;
+        let input = self.input.as_mut().expect("the input is open");
+        writeln!(input, "{message}").unwrap();
+        input.flush().unwrap();
+    }
+
+    fn ask(&mut self, method: &str, params: Value) -> i64 {
+        self.next_id += 1;
+        let id = self.next_id;
+        self.send(&json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params }));
+        id
+    }
+
+    fn next(&mut self) -> Value {
+        if let Some(held) = self.held.pop_front() {
+            return held;
+        }
+        self.output
+            .recv_timeout(WAIT)
+            .expect("the adapter wrote within the deadline")
+    }
+
+    /// The next message `wanted` takes, the others kept for later.
+    fn until(&mut self, wanted: impl Fn(&Value) -> bool) -> Value {
+        let mut skipped = Vec::new();
+        let found = loop {
+            let message = self.next();
+            if wanted(&message) {
+                break message;
+            }
+            skipped.push(message);
+        };
+        for message in skipped.into_iter().rev() {
+            self.held.push_front(message);
+        }
+        found
+    }
+
+    /// The answer to request `id`, what came before it kept in `seen`.
+    fn answer(&mut self, id: i64, seen: &mut Vec<Value>) -> Result<Value, Value> {
+        loop {
+            let message = self.next();
+            if message["id"] == json!(id) && message.get("method").is_none() {
+                return match message.get("error") {
+                    Some(error) => Err(error.clone()),
+                    None => Ok(message["result"].clone()),
+                };
+            }
+            seen.push(message);
+        }
+    }
+
+    fn call(&mut self, method: &str, params: Value, seen: &mut Vec<Value>) -> Result<Value, Value> {
+        let id = self.ask(method, params);
+        self.answer(id, seen)
+    }
+
+    /// Answer the next permission request with its option of `kind`.
+    fn permit(&mut self, kind: &str) -> Value {
+        let asked = self.until(|m| m["method"] == "session/request_permission");
+        let option = asked["params"]["options"]
+            .as_array()
+            .and_then(|options| options.iter().find(|option| option["kind"] == kind))
+            .unwrap_or_else(|| panic!("no {kind} offered: {asked}"))["optionId"]
+            .clone();
+        self.send(&json!({ "jsonrpc": "2.0", "id": asked["id"],
+                           "result": { "outcome": { "outcome": "selected", "optionId": option } } }));
+        asked
+    }
+
+    /// The editor closes: the adapter's input ends, and it ends with it.
+    fn close(mut self) {
+        drop(self.input.take());
+        let deadline = std::time::Instant::now() + WAIT;
+        loop {
+            if let Some(status) = self.child.child().try_wait().unwrap() {
+                assert!(
+                    status.success(),
+                    "the adapter ends with its input: {status}"
+                );
+                return;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the adapter did not end with its input"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+}
+
+// Neovim's plugin launches `oath acp` as the guide says, with no Neovim: the
+// command on `PATH`, its arguments, the folder the project's, and Neovim's
+// environment with the guide's merged over it. Through the daemon it starts,
+// the editor opens a session, prompts, answers the permission request a command
+// asks, cancels during a running command and is answered within the wait
+// avante.nvim gives, and after the folder is moved, and then deleted, loads the
+// session read only. Neither plugin's documentation says which client
+// capabilities it declares, so the first launch declares the file system's and
+// the last none.
+#[test]
+fn neovim_launches_oath_acp_as_its_plugins_do() {
+    let dir = crate::scratch::tempdir().unwrap();
+    let root = std::fs::canonicalize(dir.path()).unwrap();
+    for sub in [
+        "home",
+        "config/oath/policies",
+        "data",
+        "state",
+        "run",
+        "project",
+    ] {
+        std::fs::create_dir_all(root.join(sub)).unwrap();
+    }
+    let script = root.join("turns.json");
+    // Two turns that each run a program, the second one that does not end
+    // by itself.
+    let mut turns: Value = serde_json::from_str(&runs(&["true"], &["it is built"])).unwrap();
+    let waits: Value = serde_json::from_str(&runs(&["sleep", "30"], &["never said"])).unwrap();
+    turns["turns"]
+        .as_array_mut()
+        .unwrap()
+        .extend(waits["turns"].as_array().unwrap().iter().cloned());
+    std::fs::write(&script, turns.to_string()).unwrap();
+    std::fs::write(
+        root.join("config/oath/models.toml"),
+        format!(
+            "schema_version = 1\n[models.fake]\nfamily = \"scripted\"\nversion = \"1\"\n\
+             context_limit = 200000\noutput_limit = 8192\ntools = true\n\
+             reasoning = [\"OFF\"]\n[deployments.fake]\nmodel = \"fake\"\n\
+             provider = \"scripted\"\nscript = \"{}\"\n",
+            script.display()
+        ),
+    )
+    .unwrap();
+    // The person's policy asks before a program runs.
+    std::fs::write(
+        root.join("config/oath/policies/ask.toml"),
+        "schema_version = 1\n[[rule]]\neffect = \"require_approval\"\n\
+         capability = \"process.exec\"\n",
+    )
+    .unwrap();
+    let project = root.join("project");
+    // The daemon the adapter starts, found by its data directory.
+    let _daemon = Started(root.join("data/oath"));
+
+    // A child of Neovim's: the person's environment, this test's own with
+    // its directories the test's, `oath` on its `PATH`, and what Neovim
+    // sets for what it starts.
+    let binary = Path::new(env!("CARGO_BIN_EXE_oath")).parent().unwrap();
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let mut environment: Vec<(String, String)> = std::env::vars()
+        .filter(|(key, _)| !key.starts_with("XDG_") && key != "PATH" && key != "HOME")
+        .collect();
+    for (key, value) in crate::scratch::oath_command().get_envs() {
+        if let Some(value) = value {
+            environment.push((
+                key.to_string_lossy().into_owned(),
+                value.to_string_lossy().into_owned(),
+            ));
+        }
+    }
+    for (key, value) in [
+        ("HOME", root.join("home")),
+        ("XDG_CONFIG_HOME", root.join("config")),
+        ("XDG_DATA_HOME", root.join("data")),
+        ("XDG_STATE_HOME", root.join("state")),
+        ("XDG_RUNTIME_DIR", root.join("run")),
+        ("NVIM", root.join("run/nvim.12345.0")),
+        ("VIMRUNTIME", PathBuf::from("/usr/share/nvim/runtime")),
+        ("MYVIMRC", root.join("config/nvim/init.lua")),
+    ] {
+        environment.push((key.to_owned(), value.display().to_string()));
+    }
+    let mut searched = std::ffi::OsString::from(binary);
+    searched.push(":");
+    searched.push(&path);
+    environment.push(("PATH".to_owned(), searched.to_string_lossy().into_owned()));
+    let log = root.join("plugin.log");
+
+    // The first launch: the file system's capabilities declared.
+    let mut editor = Launched::start(&project, &environment, &log);
+    let initialized = editor
+        .call(
+            "initialize",
+            json!({
+                "protocolVersion": 1,
+                "clientCapabilities": { "fs": { "readTextFile": true, "writeTextFile": true } },
+                "clientInfo": { "name": "neovim", "version": "0.11" },
+            }),
+            &mut Vec::new(),
+        )
+        .expect("initialized");
+    assert_eq!(initialized["protocolVersion"], 1);
+    let created = editor
+        .call(
+            "session/new",
+            json!({ "cwd": project, "mcpServers": [] }),
+            &mut Vec::new(),
+        )
+        .expect("a session");
+    let session = created["sessionId"].as_str().unwrap().to_owned();
+
+    // A prompt whose command asks first, answered once.
+    let prompt = editor.ask(
+        "session/prompt",
+        json!({ "sessionId": session, "prompt": [{ "type": "text", "text": "build it" }] }),
+    );
+    editor.permit("allow_once");
+    let mut seen = Vec::new();
+    let ended = editor.answer(prompt, &mut seen).expect("the prompt ends");
+    assert_eq!(ended["stopReason"], "end_turn", "{ended}");
+    assert_eq!(said(&seen, "agent_message_chunk"), "it is built");
+
+    // A cancel during a running command, answered within the editor's wait.
+    let prompt = editor.ask(
+        "session/prompt",
+        json!({ "sessionId": session, "prompt": [{ "type": "text", "text": "wait" }] }),
+    );
+    editor.permit("allow_once");
+    editor.until(|m| m["params"]["update"]["status"] == "in_progress");
+    let cancelled = std::time::Instant::now();
+    editor.send(&json!({ "jsonrpc": "2.0", "method": "session/cancel",
+                         "params": { "sessionId": session } }));
+    let ended = editor
+        .answer(prompt, &mut Vec::new())
+        .expect("the prompt ends");
+    let took = cancelled.elapsed();
+    assert_eq!(ended["stopReason"], "cancelled", "{ended}");
+    assert!(
+        took < EDITORS_CANCEL_WAIT,
+        "answered {took:?} after the cancel"
+    );
+    editor.close();
+
+    // The folder moved: the session loads at its old path, read only. The
+    // daemon stopped first, so the editor's first request, the listing of
+    // a folder that is gone, starts one, in the adapter's own folder.
+    let moved = root.join("moved");
+    std::fs::rename(&project, &moved).unwrap();
+    stop_daemon(&root, &environment);
+    let mut editor = Launched::start(&moved, &environment, &log);
+    editor
+        .call(
+            "initialize",
+            json!({ "protocolVersion": 1,
+                    "clientCapabilities": { "fs": { "readTextFile": true, "writeTextFile": true } } }),
+            &mut Vec::new(),
+        )
+        .expect("initialized");
+    read_only(&mut editor, &session, &project, false);
+    editor.close();
+
+    // The folder deleted: the same, declaring no capabilities; the daemon
+    // stopped again, and started by the load, the editor's first request.
+    std::fs::remove_dir_all(&moved).unwrap();
+    stop_daemon(&root, &environment);
+    let mut editor = Launched::start(&root, &environment, &log);
+    editor
+        .call(
+            "initialize",
+            json!({ "protocolVersion": 1 }),
+            &mut Vec::new(),
+        )
+        .expect("initialized");
+    read_only(&mut editor, &session, &project, true);
+    editor.close();
+    let logged = std::fs::read_to_string(&log).unwrap();
+    assert!(!logged.contains("panicked"), "{logged}");
+}
+
+/// `oath daemon stop`, as the person runs it, waiting for the daemon to end.
+fn stop_daemon(root: &Path, environment: &[(String, String)]) {
+    let stopped = crate::scratch::oath_routed()
+        .args(["daemon", "stop"])
+        .current_dir(root)
+        .env_clear()
+        .envs(environment.iter().map(|(key, value)| (key, value)))
+        .output()
+        .unwrap();
+    assert!(stopped.status.success(), "{stopped:?}");
+}
+
+/// The editor finds `session` listed in `folder`, which is gone, marked,
+/// loads it with its history, and has its prompt refused, naming the
+/// folder; the load first when `load_first`.
+fn read_only(editor: &mut Launched, session: &str, folder: &Path, load_first: bool) {
+    let load = |editor: &mut Launched| {
+        let mut replayed = Vec::new();
+        editor
+            .call(
+                "session/load",
+                json!({ "sessionId": session, "cwd": folder, "mcpServers": [] }),
+                &mut replayed,
+            )
+            .expect("loaded read only");
+        assert_eq!(said(&replayed, "user_message_chunk"), "build itwait");
+    };
+    if load_first {
+        load(editor);
+    }
+    let listed = editor
+        .call("session/list", json!({ "cwd": folder }), &mut Vec::new())
+        .expect("listed");
+    let entry = listed["sessions"]
+        .as_array()
+        .and_then(|sessions| sessions.iter().find(|s| s["sessionId"] == session))
+        .unwrap_or_else(|| panic!("listed: {listed}"));
+    assert!(
+        entry["title"]
+            .as_str()
+            .is_some_and(|title| title.ends_with("(its folder no longer exists)")),
+        "{listed}"
+    );
+    if !load_first {
+        load(editor);
+    }
+    let refused = editor
+        .call(
+            "session/prompt",
+            json!({ "sessionId": session, "prompt": [{ "type": "text", "text": "again" }] }),
+            &mut Vec::new(),
+        )
+        .expect_err("a prompt is refused");
+    assert!(
+        refused["message"].as_str().is_some_and(
+            |m| m.starts_with(&format!("the folder {} no longer exists", folder.display()))
+        ),
+        "{refused}"
+    );
 }

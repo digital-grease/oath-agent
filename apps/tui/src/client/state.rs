@@ -52,6 +52,9 @@ pub enum Shown {
         /// The lines.
         lines: Vec<String>,
     },
+    /// The session wants its person, live: a question arrived, or a turn
+    /// of its root agent ended.
+    Wanted(crate::render::Wanted),
 }
 
 /// What one transcript message is, which decides how it is drawn.
@@ -67,6 +70,9 @@ pub enum Kind {
     Tool,
     /// A turn's end, or its waiting.
     Turn,
+    /// A turn's end that did not complete its work: failed, blocked, out
+    /// of budget or interrupted, drawn as an error.
+    Failure,
     /// Any other frame the session showed.
     Event,
     /// The shell's own words.
@@ -257,6 +263,8 @@ pub enum Effect {
     },
     /// Leave the screen and suspend (Ctrl-Z).
     Suspend,
+    /// Ring the terminal's bell.
+    Bell,
 }
 
 /// A file a tool call changed: its path in the session's folder and its
@@ -377,6 +385,8 @@ pub struct ClientState {
     pub turn_ended_since_held: bool,
     /// An overlay a command opened.
     pub overlay: Option<super::panel::Overlay>,
+    /// What the status bar and the title say beyond the rest.
+    pub status: super::status::Status,
 }
 
 impl ClientState {
@@ -418,7 +428,16 @@ impl ClientState {
             held: None,
             turn_ended_since_held: false,
             overlay: None,
+            status: super::status::Status::new(),
         }
+    }
+
+    /// The client ringing the terminal's bell when the session wants its
+    /// person, as `[notify] bell` says.
+    #[must_use]
+    pub const fn with_bell(mut self, bell: bool) -> Self {
+        self.status.bell = bell;
+        self
     }
 
     /// The client given the history the file held, and how many prompts
@@ -504,6 +523,17 @@ impl ClientState {
     /// One input: what it changes, and what the loop must do.
     pub fn update(&mut self, input: Input) -> Vec<Effect> {
         match input {
+            // Marked until the next key, and rung where the person asked.
+            Input::Shown(Shown::Wanted(why)) => {
+                if why == crate::render::Wanted::TurnEnded {
+                    self.status.finished = true;
+                }
+                if self.status.bell {
+                    vec![Effect::Bell]
+                } else {
+                    Vec::new()
+                }
+            }
             Input::Shown(shown) => {
                 self.show(shown);
                 self.release_held()
@@ -579,6 +609,7 @@ impl ClientState {
         match shown {
             Shown::Line(text) => self.push(Message::new(Kind::Note, &text)),
             Shown::Snapshot { lines, snapshot } => {
+                self.status.snapshot(&snapshot);
                 self.session = Some(snapshot.session.session_id);
                 self.turn_running = snapshot.current_turn_id.is_some();
                 self.folder.clone_from(&snapshot.session.workspace);
@@ -602,6 +633,7 @@ impl ClientState {
                 {
                     self.turn_ended_since_held = true;
                 }
+                self.status.frame(&frame, self.ticks);
                 self.frame(&frame);
             }
             Shown::Overlay { title, lines } => {
@@ -612,6 +644,7 @@ impl ClientState {
                     search: None,
                 });
             }
+            Shown::Wanted(_) => {}
         }
     }
 
@@ -709,7 +742,26 @@ impl ClientState {
             name if name.starts_with("turn.") => Kind::Turn,
             _ => Kind::Event,
         };
-        let mut message = Message::new(kind, &crate::render::describe(frame));
+        // A frame no words describe is not shown: no raw dotted name
+        // reaches the transcript but by `:verbose`.
+        let Some(text) = crate::render::words(frame) else {
+            return;
+        };
+        // A turn that did not complete its work ends as an error block; a
+        // refusal is no error.
+        let kind = if frame.event == PublicEvent::TurnCompleted
+            && matches!(
+                frame
+                    .data
+                    .get("outcome")
+                    .and_then(serde_json::Value::as_str),
+                Some("FAILED" | "POLICY_BLOCKED" | "BUDGET_EXHAUSTED" | "INTERRUPTED")
+            ) {
+            Kind::Failure
+        } else {
+            kind
+        };
+        let mut message = Message::new(kind, &text);
         message.change = change;
         self.push(message);
     }
@@ -776,7 +828,11 @@ impl ClientState {
 
     fn terminal(&mut self, event: Event) -> Vec<Effect> {
         match event {
-            Event::Key(key) if key.kind != KeyEventKind::Release => self.key(key),
+            Event::Key(key) if key.kind != KeyEventKind::Release => {
+                // The title's "finished" lasts until the next key.
+                self.status.finished = false;
+                self.key(key)
+            }
             Event::Mouse(mouse) => self.mouse(mouse),
             Event::Paste(text) => {
                 match (&mut self.search, self.focus) {

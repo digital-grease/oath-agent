@@ -775,6 +775,7 @@ impl ModelCurator {
                     finish_reason,
                     usage,
                     structured_output_mechanism: None,
+                    error_class,
                 },
             ),
             caused_by,

@@ -11,10 +11,15 @@ use oath_protocol::dto::{ApprovalArguments, SessionSnapshot};
 use oath_protocol::envelope::EventFrame;
 
 mod answers;
+mod ending;
 mod undo;
 pub use answers::{
     answer_letter, answer_named, answer_word, answerable, approval_whole_lines, budget_lines,
     reach_lines, reach_words, status_lines, usage_lines,
+};
+pub use ending::{
+    class_words, cost, outcome_line, percent, price_words, tokens, turn_end_frame_lines,
+    turn_end_lines, usage_line,
 };
 pub use undo::{
     PUBLISH_WAITED, left_out_line, listing_lines, outcome_lines, plan_lines, published_lines,
@@ -226,7 +231,8 @@ pub trait Renderer: Send {
         ));
     }
 
-    /// Show one event frame.
+    /// Show one event frame: in words, or not at all, a frame no words
+    /// describe shown only behind `:verbose`, raw.
     fn event(&mut self, frame: &EventFrame) {
         // A line-based shell shows an answer whole, when its message
         // completes; each part streamed as it arrived would be a line of its
@@ -234,7 +240,44 @@ pub trait Renderer: Send {
         if frame.event == oath_protocol::event_name::PublicEvent::AgentOutputDelta {
             return;
         }
-        self.line(&describe(frame));
+        if let Some(text) = words(frame) {
+            self.line(&text);
+        }
+    }
+
+    /// Say that the session wants its person: a question arrived, or a turn of
+    /// the root agent's ended, live. The line shell rings the terminal's bell
+    /// where `[notify] bell` asks it to; the full-screen client rings it and
+    /// marks its title. Nothing by default.
+    fn wants_person(&mut self, why: Wanted) {
+        let _ = why;
+    }
+}
+
+/// Why a session wants its person, which the bell and the title tell.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Wanted {
+    /// A question arrived: an approval, the agent's question or a sign-in.
+    Question,
+    /// A turn of the session's root agent ended.
+    TurnEnded,
+}
+
+/// Why `frame` wants its person, live, `root` the session's root agent:
+/// a question raised, or the root's turn ended; `None` for any other
+/// frame, a child's turn's end among them.
+#[must_use]
+pub fn wanted(frame: &EventFrame, root: Option<oath_core::ids::AgentId>) -> Option<Wanted> {
+    match frame.event.as_str() {
+        "approval.requested" | "session.question.asked" | "integration.sign_in.requested" => {
+            Some(Wanted::Question)
+        }
+        "turn.completed"
+            if root.is_none_or(|root| frame.agent_id.is_none_or(|agent| agent == root)) =>
+        {
+            Some(Wanted::TurnEnded)
+        }
+        _ => None,
     }
 }
 
@@ -292,7 +335,17 @@ pub fn changed_file(frame: &EventFrame) -> Option<(String, u32)> {
 /// hide exactly the events a new milestone adds.
 #[must_use]
 pub fn describe(frame: &EventFrame) -> String {
-    let detail = match frame.event.as_str() {
+    words(frame).unwrap_or_else(|| format!("  {}", frame.event))
+}
+
+/// How one frame reads in words, or `None` for one no words describe: a
+/// person's transcript shows no raw dotted event name, which `:verbose`
+/// shows. A call that failed is said as failed, with its class, so a retried
+/// call reads as a failure and the call after it, never as several completions;
+/// a call that answered is said by its answer.
+#[must_use]
+pub fn words(frame: &EventFrame) -> Option<String> {
+    match frame.event.as_str() {
         "session.user_message.received" => {
             let said = text_of(frame, "content").map(|text| format!("> {text}"));
             // The MCP prompt the person invoked with it: its name and where its
@@ -594,11 +647,9 @@ pub fn describe(frame: &EventFrame) -> String {
                 )
             })
         }
-        "turn.completed" => frame
-            .data
-            .get("outcome")
-            .and_then(|value| value.as_str())
-            .map(|outcome| format!("  turn {outcome}")),
+        // Why it ended and what it used, two lines.
+        "turn.completed" => turn_end_frame_lines(frame).map(|lines| lines.join("\n")),
+        "inference.invocation.completed" => invocation_words(frame),
         // A task its daemon did not continue by itself.
         "task.continuation.held" => {
             serde_json::from_value::<oath_protocol::dto::HeldTask>(frame.data.clone())
@@ -606,8 +657,26 @@ pub fn describe(frame: &EventFrame) -> String {
                 .map(|held| format!("  {}", held_line(&held)))
         }
         _ => None,
-    };
-    detail.unwrap_or_else(|| format!("  {}", frame.event))
+    }
+}
+
+/// A model call's end in words: one that failed, with its class; one
+/// cancelled; nothing for one that answered, whose answer says it.
+fn invocation_words(frame: &EventFrame) -> Option<String> {
+    match frame.data.get("finish_reason").and_then(|v| v.as_str())? {
+        "ERROR" => Some(
+            match frame
+                .data
+                .get("error_class")
+                .and_then(|class| serde_json::from_value(class.clone()).ok())
+            {
+                Some(class) => format!("  a model call failed: {}", class_words(class)),
+                None => "  a model call failed".to_owned(),
+            },
+        ),
+        "CANCELLED" => Some("  a model call was cancelled".to_owned()),
+        _ => None,
+    }
 }
 
 /// How a display reads: its index, each representation's media type, size
@@ -932,12 +1001,22 @@ fn text_of(frame: &EventFrame, field: &str) -> Option<String> {
 #[derive(Debug)]
 pub struct LineRenderer<W> {
     out: W,
+    bell: bool,
 }
 
 impl<W: std::io::Write + Send> LineRenderer<W> {
     /// Write to `out`.
     pub const fn new(out: W) -> Self {
-        Self { out }
+        Self { out, bell: false }
+    }
+
+    /// Ring the terminal's bell when the session wants its person:
+    /// `[notify] bell`, which the command line gives only where the output
+    /// is a terminal.
+    #[must_use]
+    pub const fn with_bell(mut self, bell: bool) -> Self {
+        self.bell = bell;
+        self
     }
 }
 
@@ -947,6 +1026,14 @@ impl<W: std::io::Write + Send> Renderer for LineRenderer<W> {
         // do about it, and must not take the session down over it.
         let _ = writeln!(self.out, "{text}");
         let _ = self.out.flush();
+    }
+
+    fn wants_person(&mut self, why: Wanted) {
+        let _ = why;
+        if self.bell {
+            let _ = self.out.write_all(b"\x07");
+            let _ = self.out.flush();
+        }
     }
 }
 
@@ -1733,7 +1820,7 @@ mod tests {
             ));
         }
         let written = String::from_utf8(buffer).unwrap();
-        assert_eq!(written, "hello\n  turn TURN_COMPLETE\n");
+        assert_eq!(written, "hello\n  turn completed\n");
     }
 
     // What a call sends is printed beneath its question, pretty-printed JSON

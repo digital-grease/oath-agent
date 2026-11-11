@@ -243,7 +243,7 @@ fn with_a_daemon_serving_a_session_command_runs_through_it_without_a_flag() {
     // It waits for the turn's end and prints it.
     let prompted = String::from_utf8_lossy(&output.stdout);
     assert!(prompted.contains("< from the daemon"), "{prompted}");
-    assert!(prompted.contains(" TURN_COMPLETE"), "{prompted}");
+    assert!(prompted.contains("  turn completed"), "{prompted}");
     assert!(
         !String::from_utf8_lossy(&output.stderr).contains("started a daemon"),
         "the serving one, starting none"

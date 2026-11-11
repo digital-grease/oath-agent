@@ -318,6 +318,10 @@ impl Shell {
         let mut questions = crate::questions::Questions::default();
         let mut verbose = false;
         let mut quiet_caught_up = 0u32;
+        // Whether the replay of this run's attach is over, so a frame is
+        // live: only a live question or turn's end rings the bell and marks
+        // the title, never one replayed.
+        let mut live = false;
         if let Response::SessionAttach(result) = attached {
             questions.from_snapshot(&result.snapshot);
             folder.clone_from(&result.snapshot.session.workspace);
@@ -462,6 +466,17 @@ impl Shell {
                         // for it, revealed.
                         if mine && verbose {
                             renderer.line(&raw_line(&frame));
+                        }
+                        // A live question, or the root's turn ended: the
+                        // session wants its person.
+                        if mine
+                            && live
+                            && let Some(why) = crate::render::wanted(&frame, root_agent)
+                        {
+                            renderer.wants_person(why);
+                        }
+                        if mine && frame.event.as_str() == "session.caught_up" {
+                            live = true;
                         }
                         // A span's restore point, shown as the shell says it
                         // rather than as its line.

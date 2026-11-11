@@ -2577,17 +2577,30 @@ impl InProcessSessionRuntime {
                 .collect();
         drop(reader);
         let mut last = None;
+        // Why, in the person's words, and what each used.
+        let detail = match outcome {
+            LoopOutcome::Failed => Some("the host running it failed"),
+            LoopOutcome::Interrupted => Some("its host stopped running it"),
+            LoopOutcome::Cancelled => Some(crate::turn::CANCELLED_DETAIL),
+            _ => None,
+        };
         for turn in running {
+            let mut completed = oath_core::event::TurnCompleted {
+                turn_id: turn.id,
+                status,
+                outcome,
+                ending: detail.map(oath_core::session::TurnEnding::new),
+                usage: crate::usage::of_turn_in(&self.db, turn.id),
+            };
+            if completed.validate().is_err() {
+                tracing::warn!(turn = %turn.id, "a turn's ending or usage broke its rules and is left out");
+                completed.ending = None;
+                completed.usage = None;
+            }
             let mut event = NewEvent::builder(
                 StreamRef::turn(turn.id),
                 self.clock.now(),
-                DomainEvent::TurnCompleted(oath_core::event::TurnCompleted {
-                    turn_id: turn.id,
-                    status,
-                    outcome,
-                    ending: None,
-                    usage: None,
-                }),
+                DomainEvent::TurnCompleted(completed),
             )
             .principal(identity.principal_id)
             .session(identity.session_id)
@@ -5545,8 +5558,12 @@ impl InProcessSessionRuntime {
                 turn_id: turn.id,
                 status: TurnStatus::Cancelled,
                 outcome: LoopOutcome::Cancelled,
-                ending: None,
-                usage: None,
+                // Why, in the person's words, and what it used before.
+                ending: Some(oath_core::session::TurnEnding::new(
+                    crate::turn::CANCELLED_DETAIL,
+                )),
+                usage: crate::usage::of_turn_in(&self.db, turn.id)
+                    .filter(|usage| usage.validate().is_ok()),
             }),
         )
         .principal(identity.principal_id)

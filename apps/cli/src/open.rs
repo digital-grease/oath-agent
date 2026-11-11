@@ -185,7 +185,12 @@ pub(crate) fn run(cli: &Cli, remote: Option<&Endpoint>, open: &OpenArgs) -> Resu
         };
         match settings {
             None => {
-                let mut renderer = oath_tui::LineRenderer::new(std::io::stdout());
+                // The bell rung only where the output is a terminal: a byte no
+                // person hears is noise in a file.
+                let mut renderer = oath_tui::LineRenderer::new(std::io::stdout()).with_bell(
+                    crate::config_in_effect().settings.notify.bell
+                        && std::io::stdout().is_terminal(),
+                );
                 let mut input = tokio::io::AsyncBufReadExt::lines(tokio::io::BufReader::new(
                     tokio::io::stdin(),
                 ));
@@ -244,6 +249,9 @@ fn client_settings(data_dir: &Path) -> oath_tui::client::ClientSettings {
         open_wait: shell.open_wait,
         visual: std::env::var_os("VISUAL"),
         editor: std::env::var_os("EDITOR"),
+        // The bell and the title.
+        bell: crate::config_in_effect().settings.notify.bell,
+        title: shell.title,
     }
 }
 

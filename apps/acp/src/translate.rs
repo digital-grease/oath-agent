@@ -6,7 +6,7 @@
 
 use std::path::Path;
 
-use oath_protocol::dto::{ApprovalAnswer, TurnOutcome};
+use oath_protocol::dto::{ApprovalAnswer, TurnEndingSummary, TurnOutcome};
 use serde_json::Value;
 
 use crate::rpc::RpcError;
@@ -383,8 +383,14 @@ fn joined(lines: &[&str]) -> String {
 /// # Errors
 ///
 /// A turn that failed, or that its host's stop interrupted, is an error:
-/// ACP's first version has no stop reason for either.
-pub(crate) fn stop_reason(outcome: TurnOutcome) -> Result<Option<StopReason>, RpcError> {
+/// ACP's first version has no stop reason for either. Its message is the
+/// turn's own reason, the ending's `detail` in the person's words, and its
+/// `data` the outcome and each attempt its chain made
+/// ([`turn_error`]).
+pub(crate) fn stop_reason(
+    outcome: TurnOutcome,
+    ending: Option<&TurnEndingSummary>,
+) -> Result<Option<StopReason>, RpcError> {
     Ok(Some(match outcome {
         TurnOutcome::TaskComplete | TurnOutcome::TurnComplete => StopReason::EndTurn,
         TurnOutcome::BudgetExhausted => StopReason::MaxTurnRequests,
@@ -392,16 +398,40 @@ pub(crate) fn stop_reason(outcome: TurnOutcome) -> Result<Option<StopReason>, Rp
         TurnOutcome::Cancelled => StopReason::Cancelled,
         TurnOutcome::Waiting => return Ok(None),
         TurnOutcome::Failed => {
-            return Err(RpcError::internal(
-                "the turn failed; the session's history says why",
-            ));
+            return Err(turn_error(outcome, ending, "the turn failed"));
         }
         TurnOutcome::Interrupted => {
-            return Err(RpcError::internal(
+            return Err(turn_error(
+                outcome,
+                ending,
                 "the host stopped while the turn ran; its task continues in a new turn",
             ));
         }
     }))
+}
+
+/// The error a turn that ended `outcome` is answered with: its ending's
+/// detail as the message, or `otherwise` for a turn the host recorded no
+/// reason for, and as its data the outcome, the attempts and, for a turn
+/// its host's stop or death interrupted, that host's last sign of life. The
+/// detail is the host's, already bounded and redacted where the turn ended.
+fn turn_error(
+    outcome: TurnOutcome,
+    ending: Option<&TurnEndingSummary>,
+    otherwise: &str,
+) -> RpcError {
+    let message = ending
+        .map(|ending| ending.detail.trim())
+        .filter(|detail| !detail.is_empty())
+        .unwrap_or(otherwise);
+    let mut data = serde_json::json!({
+        "outcome": outcome,
+        "attempts": ending.map(|ending| ending.attempts.as_slice()).unwrap_or_default(),
+    });
+    if let Some(alive) = ending.and_then(|ending| ending.host_last_alive_at) {
+        data["hostLastAliveAt"] = serde_json::json!(alive);
+    }
+    RpcError::internal(message).with_data(data)
 }
 
 /// Every answer an editor may offer its person: once, for the task, or no. A
@@ -861,15 +891,70 @@ mod tests {
 
     #[test]
     fn a_turn_that_waits_has_not_stopped_and_one_that_failed_is_an_error() {
-        assert_eq!(stop_reason(TurnOutcome::Waiting), Ok(None));
+        assert_eq!(stop_reason(TurnOutcome::Waiting, None), Ok(None));
         assert_eq!(
-            stop_reason(TurnOutcome::TurnComplete),
+            stop_reason(TurnOutcome::TurnComplete, None),
             Ok(Some(StopReason::EndTurn))
         );
         assert_eq!(
-            stop_reason(TurnOutcome::PolicyBlocked),
+            stop_reason(TurnOutcome::PolicyBlocked, None),
             Ok(Some(StopReason::Refusal))
         );
-        assert!(stop_reason(TurnOutcome::Failed).is_err());
+        assert!(stop_reason(TurnOutcome::Failed, None).is_err());
+    }
+
+    // A failed turn is answered with its own reason, the ending's detail, never
+    // a pointer to the history; its data the outcome and every attempt, and a
+    // turn its host's stop interrupted names that host's last sign of life.
+    #[test]
+    fn a_failed_turn_is_answered_with_its_reason_and_its_attempts() {
+        let ending = TurnEndingSummary {
+            detail: "the provider failed on box (127.0.0.1): connection refused".to_owned(),
+            attempts: vec![oath_protocol::dto::TurnAttemptSummary {
+                deployment: "box".to_owned(),
+                endpoint_host: Some("127.0.0.1".to_owned()),
+                error_class: oath_protocol::dto::ProviderErrorClass::Network,
+                message: Some("connection refused".to_owned()),
+            }],
+            host_last_alive_at: None,
+        };
+        let error = stop_reason(TurnOutcome::Failed, Some(&ending)).unwrap_err();
+        assert_eq!(error.message, ending.detail);
+        assert!(!error.message.contains("history"), "{}", error.message);
+        let data = error.data.expect("the error carries the ending");
+        assert_eq!(data["outcome"], "FAILED");
+        assert_eq!(data["attempts"][0]["deployment"], "box");
+        assert_eq!(data["attempts"][0]["endpoint_host"], "127.0.0.1");
+        assert_eq!(data["attempts"][0]["error_class"], "NETWORK");
+        assert!(data.get("hostLastAliveAt").is_none());
+
+        // A failure the host recorded no reason for still says it failed,
+        // and points nowhere else.
+        let bare = stop_reason(TurnOutcome::Failed, None).unwrap_err();
+        assert_eq!(bare.message, "the turn failed");
+        assert_eq!(bare.data.unwrap()["attempts"], serde_json::json!([]));
+        let blank = TurnEndingSummary {
+            detail: "  ".to_owned(),
+            attempts: Vec::new(),
+            host_last_alive_at: None,
+        };
+        assert_eq!(
+            stop_reason(TurnOutcome::Failed, Some(&blank))
+                .unwrap_err()
+                .message,
+            "the turn failed"
+        );
+
+        let alive = oath_core::time::Timestamp::from_unix_nanos(1_700_000_000_000_000_000).unwrap();
+        let stopped = TurnEndingSummary {
+            detail: "the daemon was stopped while the turn ran".to_owned(),
+            attempts: Vec::new(),
+            host_last_alive_at: Some(alive),
+        };
+        let error = stop_reason(TurnOutcome::Interrupted, Some(&stopped)).unwrap_err();
+        assert_eq!(error.message, stopped.detail);
+        let data = error.data.unwrap();
+        assert_eq!(data["outcome"], "INTERRUPTED");
+        assert_eq!(data["hostLastAliveAt"], serde_json::json!(alive));
     }
 }

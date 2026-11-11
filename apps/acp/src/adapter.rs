@@ -348,21 +348,27 @@ impl Adapter {
         let session_id = session_id(&request.session_id)?;
         let cwd = folder(&request.cwd)?;
         let servers = request.mcp_servers.as_deref().map(servers).transpose()?;
-        let client = self.host(Some(&cwd)).await?;
+        // A folder that is gone is no folder for a daemon to start in.
+        let client = self
+            .host(Some(cwd.as_path()).filter(|cwd| cwd.is_dir()))
+            .await?;
         // The folder is checked before anything of the session is shown:
-        // ACP reopens a session in the folder it was opened in.
+        // ACP reopens a session in the folder it was opened in. One that no
+        // longer exists is loaded read only, its history shown and a prompt
+        // refused saying why.
         let first = self
             .attach(&client, session_id, cwd.clone(), None, false)
             .await?;
         let works_in = first.session.workspace.as_deref().map(Path::new);
-        let named = std::fs::canonicalize(&cwd).ok();
-        if works_in.is_none() || works_in != named.as_deref() {
+        let named = named_folder(&cwd);
+        if works_in.is_none() || works_in != named.as_ref().map(|(path, _)| path.as_path()) {
             self.forget(&client, session_id).await;
             return Err(RpcError::invalid_params(format!(
                 "session {session_id} does not work in {}",
                 cwd.display()
             )));
         }
+        let gone = named.is_some_and(|(_, exists)| !exists);
         // The session it works in, as the host says it now: a load shows that
         // session's history, the turns an undo took back gone from it.
         let followed = self.continuation(&client, session_id).await?;
@@ -376,6 +382,21 @@ impl Adapter {
             title: deleted.message,
             description: None,
         }));
+        if gone {
+            notices.push(Notice {
+                severity: "warning",
+                title: format!(
+                    "The folder {} no longer exists",
+                    oath_core::text::reveal(&cwd.display().to_string())
+                ),
+                description: Some(
+                    "This session is read only here: its history is shown, and a prompt \
+                     is refused. Restore the folder to go on, or start a new session in \
+                     a folder that exists."
+                        .to_owned(),
+                ),
+            });
+        }
         let snapshot = if load {
             self.attach(&client, session_id, cwd, Some(EventCursor::BEGINNING), true)
                 .await?
@@ -530,12 +551,19 @@ impl Adapter {
             ));
         }
         let cwd = request.cwd.as_deref().map(folder).transpose()?;
-        let client = self.host(cwd.as_deref()).await?;
+        // A folder that is gone is no folder for a daemon to start in, and
+        // the host lists by a folder that exists; its sessions are found
+        // among every open one by the folder each recorded.
+        let gone = cwd
+            .as_deref()
+            .and_then(named_folder)
+            .and_then(|(path, exists)| (!exists).then_some(path));
+        let client = self.host(cwd.as_deref().filter(|cwd| cwd.is_dir())).await?;
         let Response::SessionList(listed) = client
             .call(Request::SessionList(SessionListParams {
                 principal_id: None,
                 limit: Some(LIST_LIMIT),
-                workspace: request.cwd,
+                workspace: if gone.is_some() { None } else { request.cwd },
                 // A session that has ended is history, read with `oath`; one
                 // an editor opens is one that can still take a turn, and the
                 // host chooses those before the limit applies.
@@ -550,10 +578,16 @@ impl Adapter {
         let sessions = listed
             .sessions
             .into_iter()
+            .filter(|summary| {
+                gone.as_deref()
+                    .is_none_or(|gone| summary.workspace.as_deref().map(Path::new) == Some(gone))
+            })
             .filter_map(|summary| {
+                let title = listed_title(&summary);
                 Some(SessionInfo {
                     session_id: summary.session_id.to_string(),
                     cwd: summary.workspace?,
+                    title,
                     updated_at: summary.updated_at.to_rfc3339(),
                 })
             })
@@ -757,6 +791,9 @@ impl Adapter {
         if text.trim().is_empty() && attachments.is_empty() {
             return Err(RpcError::invalid_params("a prompt says something"));
         }
+        // A session whose folder is gone is read only: no prompt, and no
+        // undo or redo, which would write into it.
+        self.writable(session_id)?;
         // Undo and redo, the person's, never sent as their words.
         if let Some(command) = crate::undo::command(&text) {
             return self.undo(session_id, command?).await;
@@ -1945,6 +1982,21 @@ impl Adapter {
         Ok(made)
     }
 
+    /// The refusal of a prompt to the editor's `session_id` when the folder
+    /// it was opened in no longer exists, checked as each prompt is sent,
+    /// so a folder restored is worked in again.
+    fn writable(&self, session_id: SessionId) -> Result<(), RpcError> {
+        let cwd = self
+            .state()
+            .sessions
+            .get(&session_id)
+            .map(|session| session.cwd.clone());
+        match cwd {
+            Some(cwd) if !cwd.is_dir() => Err(folder_gone(&cwd)),
+            _ => Ok(()),
+        }
+    }
+
     fn held(&self, session_id: SessionId) -> Result<(), RpcError> {
         if self.state().sessions.contains_key(&session_id) {
             Ok(())
@@ -2308,6 +2360,81 @@ fn continued(continues: SessionId) -> Notice {
     }
 }
 
+/// The folder an editor named, as a session's recorded folder is judged:
+/// canonical where it exists, and `true` beside it; where it does not, its
+/// nearest ancestor that exists made canonical with the rest joined to it
+/// as named, and `false`. `None` where it cannot be read, or where the part
+/// that does not exist names a `..`, since which folder that is cannot be
+/// known; a `..` in the part that exists is resolved with it.
+fn named_folder(cwd: &Path) -> Option<(PathBuf, bool)> {
+    match std::fs::canonicalize(cwd) {
+        Ok(path) => return Some((path, true)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => return None,
+    }
+    let mut missing = Vec::new();
+    let mut ancestor = cwd;
+    let found = loop {
+        // A `..` has no name: which folder it is cannot be known.
+        missing.push(ancestor.file_name()?.to_owned());
+        ancestor = ancestor.parent()?;
+        match std::fs::canonicalize(ancestor) {
+            Ok(found) => break found,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return None,
+        }
+    };
+    Some((
+        missing
+            .iter()
+            .rev()
+            .fold(found, |path, name| path.join(name)),
+        false,
+    ))
+}
+
+/// The refusal of a prompt in a session whose folder `cwd` is gone. The design
+/// words send the person to fork the session into a folder that exists; a fork
+/// keeps its parent's folder (`session.fork` takes none), so they say what can
+/// be done instead.
+fn folder_gone(cwd: &Path) -> RpcError {
+    RpcError::invalid_params(format!(
+        "the folder {} no longer exists, so this session is read only here: restore the \
+         folder to go on, or start a new session in a folder that exists",
+        oath_core::text::reveal(&cwd.display().to_string())
+    ))
+}
+
+/// A session's title in the editor's list: its objective, which is its
+/// title, marked when its folder no longer exists or its records cannot be
+/// read.
+fn listed_title(summary: &oath_protocol::dto::SessionSummary) -> Option<String> {
+    let mut title = summary
+        .objective
+        .as_deref()
+        .map(|objective| oath_core::text::reveal(objective).into_owned());
+    let mut mark = |words: String| {
+        title = Some(match title.take() {
+            Some(title) => format!("{title} ({words})"),
+            None => format!("({words})"),
+        });
+    };
+    if let Some(why) = &summary.unreadable {
+        mark(format!(
+            "its records cannot be read: {}",
+            oath_core::text::reveal(why)
+        ));
+    }
+    if summary
+        .workspace
+        .as_deref()
+        .is_some_and(|folder| !Path::new(folder).is_dir())
+    {
+        mark("its folder no longer exists".to_owned());
+    }
+    title
+}
+
 fn folder(cwd: &str) -> Result<PathBuf, RpcError> {
     let path = PathBuf::from(cwd);
     if path.is_absolute() {
@@ -2478,5 +2605,90 @@ mod tests {
         let refused =
             servers(&[json!({ "type": "sse", "name": "e", "url": "https://x", "headers": [] })]);
         assert_eq!(refused.unwrap_err().code, code::INVALID_PARAMS);
+    }
+
+    // A folder an editor names is judged as the session's recorded folder is,
+    // canonical; one that no longer exists by its nearest ancestor that does,
+    // and never through a `..` in the part that is gone.
+    #[test]
+    fn a_named_folder_that_is_gone_is_judged_by_its_nearest_ancestor() {
+        assert_eq!(
+            named_folder(Path::new("/usr/../usr")),
+            Some((PathBuf::from("/usr"), true))
+        );
+        let gone = Path::new("/oath-acp-no-such-folder/a/b");
+        assert_eq!(named_folder(gone), Some((gone.to_path_buf(), false)));
+        assert_eq!(
+            named_folder(Path::new("/oath-acp-no-such-folder/../etc")),
+            None
+        );
+        assert_eq!(
+            named_folder(Path::new("/usr/../oath-acp-no-such-folder")),
+            Some((PathBuf::from("/oath-acp-no-such-folder"), false))
+        );
+    }
+
+    // A listed session's title is its objective, marked when its folder no
+    // longer exists or its records cannot be read; one with neither has none.
+    #[test]
+    fn a_listed_sessions_title_is_its_objective_marked_when_its_folder_is_gone() {
+        use oath_core::ids::PrincipalId;
+        use oath_core::time::Timestamp;
+        let summary = oath_protocol::dto::SessionSummary {
+            session_id: SessionId::generate(),
+            principal_id: PrincipalId::generate(),
+            status: oath_protocol::dto::SessionState::Active,
+            forked_from: None,
+            forked_at: None,
+            created_at: Timestamp::UNIX_EPOCH,
+            updated_at: Timestamp::UNIX_EPOCH,
+            workspace: Some("/".to_owned()),
+            objective: Some("fix the \u{202E}parser".to_owned()),
+            unreadable: None,
+            held: None,
+        };
+        assert_eq!(
+            listed_title(&summary).as_deref(),
+            Some("fix the \\u{202E}parser")
+        );
+        let gone = oath_protocol::dto::SessionSummary {
+            workspace: Some("/oath-acp-no-such-folder".to_owned()),
+            objective: Some("fix the parser".to_owned()),
+            ..summary.clone()
+        };
+        assert_eq!(
+            listed_title(&gone).as_deref(),
+            Some("fix the parser (its folder no longer exists)")
+        );
+        let unread = oath_protocol::dto::SessionSummary {
+            objective: None,
+            unreadable: Some("its records do not decode".to_owned()),
+            ..summary.clone()
+        };
+        assert_eq!(
+            listed_title(&unread).as_deref(),
+            Some("(its records cannot be read: its records do not decode)")
+        );
+        let bare = oath_protocol::dto::SessionSummary {
+            objective: None,
+            ..summary
+        };
+        assert_eq!(listed_title(&bare), None);
+    }
+
+    // The refusal of a prompt where the folder is gone names the folder and
+    // says what to do, revealing what no person can see in its name.
+    #[test]
+    fn a_prompt_where_the_folder_is_gone_is_refused_naming_it() {
+        let refused = folder_gone(Path::new("/home/p/gone\u{202E}"));
+        assert_eq!(refused.code, code::INVALID_PARAMS);
+        assert!(
+            refused
+                .message
+                .starts_with("the folder /home/p/gone\\u{202E} no longer exists"),
+            "{}",
+            refused.message
+        );
+        assert!(refused.message.contains("read only"), "{}", refused.message);
     }
 }

@@ -51,6 +51,9 @@ pub(crate) struct RpcError {
     pub(crate) code: i64,
     /// A short sentence saying what went wrong.
     pub(crate) message: String,
+    /// What the error carries besides, JSON-RPC's `data`: for a failed
+    /// turn, its outcome and the attempts its chain made.
+    pub(crate) data: Option<Value>,
 }
 
 impl RpcError {
@@ -58,7 +61,15 @@ impl RpcError {
         Self {
             code,
             message: message.into(),
+            data: None,
         }
+    }
+
+    /// The same error, carrying `data`.
+    #[must_use]
+    pub(crate) fn with_data(mut self, data: Value) -> Self {
+        self.data = Some(data);
+        self
     }
 
     pub(crate) fn invalid_params(message: impl Into<String>) -> Self {
@@ -74,7 +85,11 @@ impl RpcError {
     }
 
     fn to_value(&self) -> Value {
-        json!({ "code": self.code, "message": self.message })
+        let mut value = json!({ "code": self.code, "message": self.message });
+        if let Some(data) = &self.data {
+            value["data"] = data.clone();
+        }
+        value
     }
 }
 
@@ -140,6 +155,7 @@ pub(crate) fn parse(line: &[u8]) -> Message {
                         .and_then(Value::as_str)
                         .unwrap_or_default()
                         .to_owned(),
+                    data: error.get("data").cloned(),
                 }),
                 _ => Ok(object.remove("result").unwrap_or(Value::Null)),
             };

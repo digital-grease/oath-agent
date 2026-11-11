@@ -237,6 +237,8 @@ pub struct Daemon {
     /// interval and whenever a client asks, and the changes its clients were
     /// told of. `None` for a daemon given no files.
     watch: std::sync::Mutex<Option<ConfigWatch>>,
+    /// The person's notifier, `[notify] command`, run while serving.
+    notifier: std::sync::Mutex<Option<oath_runtime::notify::Notifier>>,
     server_name: String,
     connections: AtomicU64,
     live: std::sync::Mutex<Vec<Arc<Connection>>>,
@@ -429,7 +431,55 @@ impl Daemon {
         if let Some(plugins) = plugins {
             daemon.run_plugins_with(plugins);
         }
+        // The person's notifier, with the daemon's fixed environment and
+        // none of the variables it keeps for credential bindings.
+        if let Some(notifier) = oath_runtime::notify::Notifier::new(
+            &config.runtime.notify,
+            crate::environment::fixed(std::env::vars_os(), &std::collections::BTreeSet::new()),
+            Arc::clone(&daemon.db),
+        ) {
+            daemon.notify_with(notifier);
+        }
         Ok(daemon)
+    }
+
+    /// Run `notifier` for each question raised and each root turn's end
+    /// while serving. Takes effect when serving begins.
+    pub fn notify_with(&self, notifier: oath_runtime::notify::Notifier) {
+        *self
+            .notifier
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(notifier);
+    }
+
+    /// While serving, hand each committed event to the person's notifier,
+    /// which runs for a question raised and a root turn's end. A listener that
+    /// fell behind runs for none of what it missed: a notice is a courtesy, and
+    /// a burst of late ones would say nothing true of now.
+    fn notify_while_serving(self: &Arc<Self>, shutdown: Shutdown) {
+        let Some(notifier) = self
+            .notifier
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+        else {
+            return;
+        };
+        let mut bus = self.writer.subscribe();
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    () = shutdown.wait() => break,
+                    heard = bus.recv() => match heard {
+                        Ok(event) => notifier.heard(&event),
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(missed)) => {
+                            tracing::warn!(missed, "the notifier fell behind; what it missed is not notified");
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                    },
+                }
+            }
+        });
     }
 
     /// Run runtime plugins through `plugins`. Takes effect when serving
@@ -786,6 +836,7 @@ impl Daemon {
             plugins: std::sync::Mutex::new(None),
             configuration: std::sync::Mutex::new(Arc::default()),
             watch: std::sync::Mutex::new(None),
+            notifier: std::sync::Mutex::new(None),
             clock,
             server_name,
             connections: AtomicU64::new(0),
@@ -934,6 +985,7 @@ impl Daemon {
         self.sweep_grants_while_serving(shutdown.clone());
         self.mine_while_serving(shutdown.clone());
         self.watch_configuration_while_serving(shutdown.clone());
+        self.notify_while_serving(shutdown.clone());
         loop {
             tokio::select! {
                 () = shutdown.wait() => break,

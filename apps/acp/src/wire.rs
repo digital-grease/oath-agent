@@ -286,6 +286,9 @@ pub(crate) struct SessionInfo {
     pub(crate) session_id: String,
     /// The folder it works in.
     pub(crate) cwd: String,
+    /// Its title: its objective, marked when its folder no longer exists.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) title: Option<String>,
     /// When it last changed.
     pub(crate) updated_at: String,
 }

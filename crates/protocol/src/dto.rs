@@ -893,6 +893,12 @@ pub struct UsageSummary {
     pub provider_reported: bool,
     /// How many model invocations contributed.
     pub invocations: u64,
+    /// Whether the total has a price, as a turn's does: `UNPRICED` when a
+    /// contributing invocation had no cost, so `cost_micros` is not the
+    /// whole, `PLAN` when every one was covered by its account's plan.
+    /// Absent when nothing contributed; additive.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub priced: Option<Priced>,
 }
 
 /// What a client receives when it attaches.
@@ -4262,6 +4268,16 @@ pub enum Priced {
     Unpriced,
     /// Covered by the plan of the account the calls were made with.
     Plan,
+}
+
+impl From<Priced> for oath_core::session::Priced {
+    fn from(priced: Priced) -> Self {
+        match priced {
+            Priced::Priced => Self::Priced,
+            Priced::Unpriced => Self::Unpriced,
+            Priced::Plan => Self::Plan,
+        }
+    }
 }
 
 impl From<oath_core::session::Priced> for Priced {

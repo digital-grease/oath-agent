@@ -1288,6 +1288,24 @@ pub struct Usage {
     pub provider_reported: bool,
 }
 
+impl Usage {
+    /// Whether an invocation that used `self` and stopped for `finish`
+    /// contributed anything to a turn's or a session's totals: anything but
+    /// zero tokens with an ending that says no answer came, a cancel, a
+    /// provider's failure or no reason received (partial output is not final).
+    /// A model that legitimately produced nothing still stopped for its own
+    /// reason, so the ending is what tells the two apart.
+    #[must_use]
+    pub fn contributed(&self, finish: Option<FinishReason>) -> bool {
+        let empty = self.input_tokens == 0 && self.output_tokens == 0;
+        let unanswered = matches!(
+            finish,
+            None | Some(FinishReason::Cancelled | FinishReason::Error | FinishReason::Unknown)
+        );
+        !(empty && unanswered)
+    }
+}
+
 /// How a structured value was produced.
 ///
 /// Two facts about production, not two levels of trust. The design puts both

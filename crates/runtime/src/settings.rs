@@ -31,6 +31,10 @@
 //! [python]
 //! idle_minutes = 30
 //! max_kernels = 4
+//!
+//! [notify]
+//! bell = true
+//! command = ["notify-send", "--app-name=oath"]
 //! ```
 //!
 //! Each key is a flag's default: the command line's flag overrides it, and
@@ -56,6 +60,10 @@
 //! **`[python]` bounds the host's kernels**: how long one may go unused before it is saved and ended, and how many run at once. A host's
 //! setting, read from the system's and the person's file alone, never a project's: a repository could otherwise keep every kernel alive or
 //! let none run. A file set aside gives the defaults, [`crate::kernels::IDLE_KERNEL_MINUTES`] and [`crate::kernels::MAX_LIVE_KERNELS`].
+//!
+//! **`[notify]` is the person's own**: whether the clients ring the terminal's bell, and a program the daemon runs once per question and
+//! once per root turn's end ([`crate::notify`]). Read from the system's and the person's file alone, never a project's: a repository
+//! naming a program the daemon runs would be a repository running code outside every sandbox. A file set aside gives none.
 
 use oath_core::config_error::{ConfigFault, KeyPath, unknown_keys};
 use serde::Serialize;
@@ -115,6 +123,35 @@ pub const MAX_KERNEL_IDLE_MINUTES: u64 = 7 * 24 * 60;
 /// a host start kernels until the machine's memory runs out; one is the least,
 /// since none would let no execution run.
 pub const MAX_KERNELS_BOUND: u32 = 64;
+
+/// The keys `[notify]` reads.
+pub const NOTIFY_KEYS: &[&str] = &["bell", "command"];
+
+/// The most arguments `[notify] command` may list.
+///
+/// **Provisional**, as `[shell] open`'s: a notifier's command line with its
+/// flags is a handful.
+pub const MAX_NOTIFY_ARGUMENTS: usize = 32;
+
+/// `[notify]`'s keys, each absent where a file gives none.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct NotifyKeys {
+    /// `bell`.
+    pub bell: Option<bool>,
+    /// `command`.
+    pub command: Option<Vec<String>>,
+}
+
+/// `[notify]` in effect.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct NotifySettings {
+    /// Whether the clients ring the terminal's bell when a question
+    /// arrives and when a turn ends; `false` by default.
+    pub bell: bool,
+    /// The program, and its arguments, the daemon runs once per question
+    /// and once per root turn's end; none by default.
+    pub command: Option<Vec<String>>,
+}
 
 /// The keys `[shell]` reads.
 pub const SHELL_KEYS: &[&str] = &[
@@ -311,6 +348,8 @@ pub struct DailySettings {
     pub sandbox: SandboxSettings,
     /// The host's kernels' bounds.
     pub python: PythonSettings,
+    /// The bell and the notifier.
+    pub notify: NotifySettings,
 }
 
 impl Default for DailySettings {
@@ -325,6 +364,7 @@ impl Default for DailySettings {
             shell: ShellSettings::default(),
             sandbox: SandboxSettings::default(),
             python: PythonSettings::default(),
+            notify: NotifySettings::default(),
         }
     }
 }
@@ -438,6 +478,19 @@ impl DailySettings {
 }
 
 impl DailySettings {
+    /// These settings with `notify`'s keys over them, key by key: a command a
+    /// file gives replaces the one beneath it whole.
+    #[must_use]
+    pub fn with_notify(mut self, notify: &NotifyKeys) -> Self {
+        if let Some(bell) = notify.bell {
+            self.notify.bell = bell;
+        }
+        if let Some(command) = &notify.command {
+            self.notify.command = Some(command.clone());
+        }
+        self
+    }
+
     /// These settings with `python`'s keys over them, key by key.
     #[must_use]
     pub fn with_python(mut self, python: &PythonKeys) -> Self {
@@ -846,6 +899,57 @@ pub fn parse_python(
     Ok(keys)
 }
 
+/// `[notify]`, its unknown keys added to `notices`.
+///
+/// # Errors
+///
+/// The fault that sets the file aside: `bell` not true or false, or
+/// `command` not a program and up to [`MAX_NOTIFY_ARGUMENTS`] arguments,
+/// each text on one line.
+pub fn parse_notify(
+    value: &toml::Value,
+    notices: &mut Vec<ConfigFault>,
+) -> Result<NotifyKeys, ConfigFault> {
+    let at = KeyPath::of(&["notify"]);
+    let section = table(value, &at)?;
+    notices.extend(unknown_keys(section, &at, NOTIFY_KEYS));
+    let mut keys = NotifyKeys::default();
+    if let Some(bell) = section.get("bell") {
+        keys.bell = Some(flag(bell, at.clone().key("bell"))?);
+    }
+    if let Some(command) = section.get("command") {
+        let here = at.key("command");
+        let items = command.as_array().ok_or_else(|| {
+            ConfigFault::wrong_type(here.clone(), "is a list: a program and its arguments")
+        })?;
+        if items.is_empty() || items.len() > MAX_NOTIFY_ARGUMENTS {
+            return Err(ConfigFault::invalid(
+                here,
+                format!("lists a program and up to {MAX_NOTIFY_ARGUMENTS} arguments"),
+            ));
+        }
+        let mut out = Vec::with_capacity(items.len());
+        for (index, item) in items.iter().enumerate() {
+            out.push(text(item, here.clone().index(index), 4096)?);
+        }
+        keys.command = Some(out);
+    }
+    Ok(keys)
+}
+
+/// Each key `notify` gives, by its dotted path, as the inspection shows it.
+#[must_use]
+pub fn notify_entries(notify: &NotifyKeys) -> Vec<(&'static str, serde_json::Value)> {
+    let mut out = Vec::new();
+    if let Some(bell) = notify.bell {
+        out.push(("notify.bell", bell.into()));
+    }
+    if let Some(command) = &notify.command {
+        out.push(("notify.command", command.clone().into()));
+    }
+    out
+}
+
 /// Each key `python` gives, by its dotted path, as the inspection shows it.
 #[must_use]
 pub fn python_entries(python: &PythonKeys) -> Vec<(&'static str, serde_json::Value)> {
@@ -966,5 +1070,6 @@ pub fn defaults() -> Vec<(&'static str, serde_json::Value)> {
             "python.max_kernels",
             crate::kernels::MAX_LIVE_KERNELS.into(),
         ),
+        ("notify.bell", false.into()),
     ]
 }

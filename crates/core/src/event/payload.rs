@@ -1237,6 +1237,12 @@ pub struct InferenceInvocationCompleted {
     /// and this says what happened.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub structured_output_mechanism: Option<StructuredOutputMechanism>,
+    /// The class a `FAILED` invocation ended with, as its record's
+    /// `error_class` holds it, so a client can tell a retried call by its class
+    /// rather than see several completions. Additive, and absent for an
+    /// invocation that did not fail and on every one written (10b).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_class: Option<crate::inference::RetryReason>,
 }
 
 /// The model asked for a tool.
@@ -4564,6 +4570,7 @@ mod tests {
                 finish_reason: FinishReason::Stop,
                 usage: Usage::default(),
                 structured_output_mechanism: None,
+                error_class: None,
             }),
             DomainEvent::ToolCallRequested(ToolCallRequested {
                 operation_id: OperationId::generate(),

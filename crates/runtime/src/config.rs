@@ -200,6 +200,9 @@ pub struct RuntimeConfig {
     /// has used for its idle bound is saved and ended, and at most its bound
     /// run at once. chosen numbers by default.
     pub kernels: crate::kernels::KernelBounds,
+    /// The person's bell and notifier, `[notify]`'s: a daemon runs the notifier
+    /// ([`crate::notify`]). None by default.
+    pub notify: crate::settings::NotifySettings,
     /// Where workspace views are made, the host's state directory. `None` for a
     /// runtime that makes none: an agent then cannot delegate, since a child
     /// works in a snapshot view.
@@ -358,6 +361,7 @@ impl RuntimeConfig {
             extension_directories: oath_extensions::ExtensionDirectories::none(),
             python_data_dir: None,
             kernels: crate::kernels::KernelBounds::default(),
+            notify: crate::settings::NotifySettings::default(),
             state_dir: None,
             reserved_paths: Vec::new(),
             accounts: None,
@@ -654,6 +658,13 @@ impl RuntimeConfig {
     #[must_use]
     pub const fn with_kernel_bounds(mut self, bounds: crate::kernels::KernelBounds) -> Self {
         self.kernels = bounds;
+        self
+    }
+
+    /// Notify the person as `notify`, `[notify]`'s, says.
+    #[must_use]
+    pub fn with_notify(mut self, notify: crate::settings::NotifySettings) -> Self {
+        self.notify = notify;
         self
     }
 

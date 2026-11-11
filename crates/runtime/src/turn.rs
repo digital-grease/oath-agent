@@ -822,6 +822,10 @@ impl TurnRunner<'_> {
         } else {
             (failure, None)
         };
+        // The ending's words: the loop's, or for a cancel and a refusal,
+        // which gave none, their own. The outcome's `failure` is not given
+        // them: a refusal is no failure.
+        let ending_words = failure.clone().or_else(|| unexplained(outcome));
         let status = outcome.turn_status();
         let mut progress = progress;
         let waiting_on: Vec<_> = progress
@@ -892,9 +896,12 @@ impl TurnRunner<'_> {
                     DomainEvent::TurnCompleted(turn_completed(
                         turn_id,
                         outcome,
-                        failure.as_deref(),
+                        ending_words.as_deref(),
                         provider_attempts,
                         stopped_at,
+                        // What it used, summed over every invocation of
+                        // every run of its loop.
+                        crate::usage::of_turn_in(self.writer.database(), turn_id),
                     )),
                 )
                 .principal(handle.principal_id)
@@ -5637,6 +5644,7 @@ impl TurnRunner<'_> {
                                 .unwrap_or_else(|| InvocationCompletion::reason_for(status)),
                             usage,
                             structured_output_mechanism,
+                            error_class,
                         },
                     ),
                 )
@@ -8635,8 +8643,18 @@ fn turn_completed(
     failure: Option<&str>,
     attempts: Vec<oath_core::session::TurnAttempt>,
     host_last_alive_at: Option<oath_core::time::Timestamp>,
+    usage: Option<oath_core::session::TurnUsage>,
 ) -> oath_core::event::TurnCompleted {
     let mut completed = oath_core::event::TurnCompleted::plain(turn_id, outcome);
+    // A usage that broke its rules is left out on its own, logged, the
+    // ending kept.
+    completed.usage = usage.filter(|usage| {
+        let holds = usage.validate().is_ok();
+        if !holds {
+            tracing::warn!(%turn_id, "a turn's usage broke its rules and is left out");
+        }
+        holds
+    });
     // A turn its host's stop interrupted names the stop's own time as its
     // host's last sign of life.
     completed.ending = failure.map(|detail| oath_core::session::TurnEnding {
@@ -8650,6 +8668,27 @@ fn turn_completed(
     }
     completed
 }
+
+/// Why a turn ended `outcome`, in the person's words, where the loop gave
+/// no words of its own: a cancel and a model's refusal, which every client
+/// says in the same words. **Judgment** (10b): a cancel's words name no one,
+/// since a person, a parent agent and a host's wind-down all cancel; a
+/// refusal's quote nothing of the model's, which the transcript shows. `None`
+/// for an outcome with nothing to explain or whose words the loop gives.
+fn unexplained(outcome: LoopOutcome) -> Option<String> {
+    match outcome {
+        LoopOutcome::Cancelled => Some(CANCELLED_DETAIL.to_owned()),
+        LoopOutcome::Refused => Some(REFUSED_DETAIL.to_owned()),
+        _ => None,
+    }
+}
+
+/// A cancelled turn's ending.
+pub const CANCELLED_DETAIL: &str = "it was cancelled before it finished";
+
+/// A refused turn's ending (not a failure).
+pub const REFUSED_DETAIL: &str =
+    "the model declined to answer, and no other model is asked instead";
 
 /// A refusal the provider returned as an error, as the answer it is: a
 /// refusal item, finishing as a refusal or a content filter.
@@ -8973,6 +9012,7 @@ mod tests {
             Some(&detail),
             attempts,
             None,
+            None,
         );
         assert!(completed.validate().is_ok());
         assert_eq!(completed.ending.map(|e| e.attempts.len()), Some(6));
@@ -8999,6 +9039,7 @@ mod tests {
             Some("why"),
             vec![attempt("127.0.0.1")],
             None,
+            None,
         );
         assert_eq!(held.ending.map(|e| e.detail), Some("why".to_owned()));
         let broken = turn_completed(
@@ -9006,6 +9047,7 @@ mod tests {
             LoopOutcome::Failed,
             Some("why"),
             vec![attempt("h/ost")],
+            None,
             None,
         );
         assert_eq!(broken.ending, None);
@@ -9016,13 +9058,67 @@ mod tests {
             Some("why"),
             Vec::new(),
             None,
+            None,
         );
         assert_eq!(
             completed.ending, None,
             "a turn that completed has nothing to explain"
         );
-        let quiet = turn_completed(turn, LoopOutcome::Cancelled, None, Vec::new(), None);
+        let quiet = turn_completed(turn, LoopOutcome::Cancelled, None, Vec::new(), None, None);
         assert_eq!(quiet.ending, None);
+        // A usage that breaks its rules is left out on its own, the ending
+        // kept.
+        let mut costed = crate::usage::summed([]);
+        costed.cost_micros = Some(0);
+        let unpriced_with_a_cost = turn_completed(
+            turn,
+            LoopOutcome::Failed,
+            Some("why"),
+            Vec::new(),
+            None,
+            Some(costed),
+        );
+        assert_eq!(unpriced_with_a_cost.usage, None);
+        assert_eq!(
+            unpriced_with_a_cost.ending.map(|e| e.detail),
+            Some("why".to_owned())
+        );
+        let used = turn_completed(
+            turn,
+            LoopOutcome::TurnComplete,
+            None,
+            Vec::new(),
+            None,
+            Some(crate::usage::summed([])),
+        );
+        assert_eq!(used.usage.map(|u| u.invocations), Some(0));
+    }
+
+    // Every outcome says why in words; a cancel and a refusal, which the loop
+    // gives none, are given theirs.
+    #[test]
+    fn a_cancel_and_a_refusal_are_given_words_and_a_completed_turn_none() {
+        assert_eq!(
+            unexplained(LoopOutcome::Cancelled).as_deref(),
+            Some(CANCELLED_DETAIL)
+        );
+        assert_eq!(
+            unexplained(LoopOutcome::Refused).as_deref(),
+            Some(REFUSED_DETAIL)
+        );
+        for outcome in [LoopOutcome::TurnComplete, LoopOutcome::TaskComplete] {
+            assert_eq!(unexplained(outcome), None);
+        }
+        let refused = turn_completed(
+            TurnId::generate(),
+            LoopOutcome::Refused,
+            unexplained(LoopOutcome::Refused).as_deref(),
+            Vec::new(),
+            None,
+            None,
+        );
+        assert!(refused.validate().is_ok());
+        assert!(refused.ending.is_some());
     }
 
     // A turn its host's stop interrupted says so, and names the stop's own time
@@ -9036,6 +9132,7 @@ mod tests {
             Some("its host was stopped while it ran"),
             Vec::new(),
             Some(at),
+            None,
         );
         assert!(interrupted.validate().is_ok());
         assert_eq!(

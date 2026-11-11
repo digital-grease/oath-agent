@@ -148,10 +148,16 @@ fn the_vertical_slice_runs_end_to_end_through_the_binary() {
         ),
         "session prompt",
     );
-    assert!(ran.contains("TurnComplete"), "the turn completed: {ran}");
+    // The turn's end in the two lines every client shows, its outcome and what
+    // it used.
     assert!(
-        ran.contains("3 tool call(s)"),
-        "it inspected, edited, and checked: {ran}"
+        ran.contains("  turn completed"),
+        "the turn completed: {ran}"
+    );
+    assert!(
+        ran.lines()
+            .any(|line| line.starts_with("  ") && line.contains(" in, ")),
+        "and what it used: {ran}"
     );
     assert!(
         ran.contains("add was subtracting"),
@@ -286,7 +292,7 @@ fn a_session_granted_nothing_cannot_touch_the_workspace() {
         !output.status.success(),
         "a turn that produced no result is not a successful command"
     );
-    assert!(ran.contains("PolicyBlocked"), "{ran}");
+    assert!(ran.contains("  turn blocked: "), "{ran}");
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.contains("refused by authority"), "{stderr}");
 }

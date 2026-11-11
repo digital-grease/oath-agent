@@ -306,6 +306,16 @@
 //! failure of the host's, carries its detail alone. [`TurnOutcome::failure`] is the same detail, so the in-process
 //! command prints what every client is sent.
 //!
+//! # What a turn used, and the person told
+//!
+//! 's second half, 10b. Every `turn.completed` the runtime writes carries `usage`, [`usage::of_turn`] summing the
+//! turn's invocations as the store holds them, its price decided by `Priced::and` (a call with no price leaves the
+//! turn with none, never a partial sum as its cost); a cancel and a refusal carry their words too
+//! ([`turn::CANCELLED_DETAIL`], [`turn::REFUSED_DETAIL`]). `[notify]` is read with the other daily settings
+//! ([`settings::NotifySettings`]), and [`notify::Notifier`] is the person's program a serving daemon runs once per
+//! question and once per root turn's end, outside every sandbox, with the daemon's fixed environment and no
+//! credential, ended past [`notify::NOTIFY_WAIT`], never retried and answering nothing.
+//!
 //! # Configuration's errors, inspection and daily settings
 //!
 //! Every reader of a configuration file here refuses in one shape, `oath_core::config_error::ConfigError`, placed in
@@ -506,6 +516,7 @@ pub mod memory;
 pub mod memory_tools;
 pub mod messages;
 pub mod models;
+pub mod notify;
 pub mod observation;
 mod pause;
 pub mod plugin_delivery;
@@ -533,6 +544,7 @@ pub mod standing;
 pub mod taint;
 pub mod tools;
 pub mod turn;
+pub mod usage;
 pub mod waits;
 pub mod working_memory;
 pub mod workspaces;

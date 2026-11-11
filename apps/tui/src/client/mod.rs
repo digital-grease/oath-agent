@@ -36,7 +36,12 @@
 //! questions panel, every approval, question and sign-in answered in place, a policy
 //! answer asked once more, a prompt typed while one waits held, the overlays a
 //! command opens, and the commands beside the keys in the help ([`panel`]). The
-//! design fills the status bar's content, the bell and the title.
+//! status bar's content ([`status`]), the turn's state, the session's usage and
+//! cost, "not priced" and "plan" never a cost of zero, the context's fill and its
+//! warning and alarm, and a change's "restart to apply"; a failed turn's end drawn
+//! as an error; the bell, `[notify] bell`, rung for a live question and a root
+//! turn's end; and the terminal's title, `[shell] title`, "waiting" and "finished",
+//! the terminal's own given back on leaving.
 
 pub mod draw;
 pub mod editor;
@@ -48,12 +53,15 @@ mod output;
 pub mod panel;
 pub mod screen;
 pub mod state;
+pub mod status;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
 mod tests_input;
 #[cfg(test)]
 mod tests_panel;
+#[cfg(test)]
+mod tests_status;
 
 use std::collections::VecDeque;
 use std::ffi::{OsStr, OsString};
@@ -77,8 +85,12 @@ pub use state::{ClientState, Effect, Input, Look, Shown};
 /// call, which `oath session show` prints.
 pub const EXIT_LINES: usize = 2_000;
 
-/// The loop's tick: a notice's age, running time.
-const TICK: Duration = Duration::from_millis(250);
+/// The loop's tick, in milliseconds: a notice's age, and a running
+/// turn's time in the status bar.
+pub const TICK_MILLIS: u64 = 250;
+
+/// The loop's tick.
+const TICK: Duration = Duration::from_millis(TICK_MILLIS);
 
 /// How long the client waits, after a signal, for the session loop to
 /// detach before it leaves anyway.
@@ -119,6 +131,12 @@ pub struct ClientSettings {
     pub visual: Option<OsString>,
     /// `$EDITOR`, as the command line read it.
     pub editor: Option<OsString>,
+    /// `[notify] bell`: whether the client rings the terminal's bell when
+    /// a question arrives and when a turn ends.
+    pub bell: bool,
+    /// `[shell] title`: whether the client sets the terminal's title to
+    /// the session's short id and its state.
+    pub title: bool,
 }
 
 /// Whether `oath` opens the full-screen client rather than the line
@@ -245,7 +263,8 @@ pub fn start(settings: ClientSettings) -> std::io::Result<(Running, ClientRender
             mouse: settings.mouse,
         },
     )
-    .with_history(kept.unwrap_or_default(), limit);
+    .with_history(kept.unwrap_or_default(), limit)
+    .with_bell(settings.bell);
     if let Some(refused) = refused {
         state.update(Input::Said(refused));
     }
@@ -387,6 +406,15 @@ async fn screen_loop(
     };
     let mut leaving: Option<tokio::time::Instant> = None;
     let mut drawing = true;
+    // The title the terminal was given last, and the one it had, kept by
+    // the terminal's own stack (XTWINOPS 22 and 23, which a terminal that
+    // keeps none ignores) to be given back on leaving.
+    let mut titled: Option<String> = None;
+    if settings.title {
+        let mut out = std::io::stdout();
+        let _ = out.write_all(b"\x1b[22;2t");
+        let _ = out.flush();
+    }
     let leave = |leaving: &mut Option<tokio::time::Instant>| {
         if leaving.is_none() {
             let _ = sent.send(":quit".to_owned());
@@ -403,6 +431,20 @@ async fn screen_loop(
                 .is_err()
         {
             drawing = false;
+        }
+        if settings.title && drawing {
+            let title = status::title(
+                state.session_label().as_deref(),
+                state.questions.waiting(),
+                state.status.finished,
+                state.turn_running,
+            );
+            if titled.as_ref() != Some(&title) {
+                let mut out = std::io::stdout();
+                let _ = out.write_all(status::title_escape(&title).as_bytes());
+                let _ = out.flush();
+                titled = Some(title);
+            }
         }
         tokio::select! {
             biased;
@@ -457,6 +499,10 @@ async fn screen_loop(
     drop(screen);
     let width = crossterm::terminal::size().map_or(80, |(columns, _)| usize::from(columns));
     let mut out = std::io::stdout().lock();
+    // The title it had, given back.
+    if settings.title {
+        let _ = out.write_all(b"\x1b[23;2t");
+    }
     for line in exit_lines(&state, width, settings.print_on_exit) {
         // A terminal that has gone takes nothing; nothing is lost.
         if writeln!(out, "{line}").is_err() {
@@ -541,6 +587,12 @@ async fn carry(
     match effect {
         Effect::Send(line) => {
             let _ = sent.send(line);
+        }
+        // A terminal that has gone takes nothing; nothing is lost.
+        Effect::Bell => {
+            let mut out = std::io::stdout();
+            let _ = out.write_all(b"\x07");
+            let _ = out.flush();
         }
         Effect::Copy(text) => {
             let mut out = std::io::stdout();

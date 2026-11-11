@@ -307,8 +307,7 @@ pub(crate) fn result_record(session: SessionId, ended: &Ended, exit_code: u8) ->
 /// a person's text shows of a turn through a daemon, the rest behind
 /// `--json`.
 fn shown(frame: &EventFrame) -> Option<String> {
-    let line = oath_tui::render::describe(frame);
-    (line != format!("  {}", frame.event.as_str())).then_some(line)
+    oath_tui::render::words(frame)
 }
 
 /// How a turn ended, as its `turn.completed` says.
@@ -358,6 +357,19 @@ impl Ended {
     #[must_use]
     pub(crate) fn detail(&self) -> Option<String> {
         self.ending().map(|ending| ending.detail)
+    }
+
+    /// Its end in the two lines every client shows: the outcome and why, then
+    /// what it used; nothing where no turn ran.
+    #[must_use]
+    pub(crate) fn lines(&self) -> Vec<String> {
+        let usage: Option<oath_protocol::dto::TurnUsageSummary> = self
+            .usage
+            .as_ref()
+            .and_then(|usage| serde_json::from_value(usage.clone()).ok());
+        self.outcome.map_or_else(Vec::new, |outcome| {
+            oath_tui::render::turn_end_lines(outcome, self.ending().as_ref(), usage.as_ref())
+        })
     }
 }
 
@@ -603,16 +615,14 @@ pub(crate) async fn watch(watch: Watch) -> Result<(), CliError> {
 /// The command's end: the result record or the person's lines, and the
 /// table's code for anything but a completed turn.
 fn end(session: SessionId, ended: &Ended, json: bool, code: u8) -> Result<(), CliError> {
+    // The turn's end was shown as its frame was, in the two lines every
+    // client shows; a wait the command ends on is told here.
     if json {
         record(&result_record(session, ended, code));
-    } else if let (Some(turn), Some(outcome)) = (ended.turn, ended.outcome) {
-        println!(
-            "turn {turn} {}",
-            serde_json::to_value(outcome)
-                .ok()
-                .and_then(|v| v.as_str().map(str::to_owned))
-                .unwrap_or_default()
-        );
+    } else if code == WAITING {
+        for line in ended.lines() {
+            println!("{line}");
+        }
     }
     if let Some(detail) = ended.detail() {
         eprintln!();

@@ -33,6 +33,13 @@
 //! configuration file: the command line hands it `[shell]`, and the only files
 //! it reads are its history and the ones `:edit` makes.
 //!
+//! **Words, never raw names**: a frame is shown by [`render::words`], or not at
+//! all, `:verbose` showing every frame raw; a turn's end is two lines, why it
+//! ended and what it used ([`render::turn_end_lines`]), the same in the line
+//! shell, the client and the command line; a failed model call is said failed
+//! with its class. [`Renderer::wants_person`] rings the bell, `[notify] bell`,
+//! for a live question and a root turn's end.
+//!
 //! # What it demonstrates
 //!
 //! Criterion, which is a statement about the *host* rather than about the

@@ -21,7 +21,7 @@ use oath_core::ids::{
 use oath_protocol::cursor::EventCursor;
 use oath_protocol::dto::{
     ApprovalRiskLevel, OperationResolution, OperationState, PendingApproval, PendingSignIn,
-    TurnOutcome, UnacceptedInstruction,
+    TurnEndingSummary, TurnOutcome, UnacceptedInstruction,
 };
 use oath_protocol::envelope::EventFrame;
 use oath_protocol::event_name::PublicEvent;
@@ -108,8 +108,9 @@ pub(crate) struct Session {
     message_turns: VecDeque<(EventCursor, Option<TurnId>)>,
     /// The message whose turn has not started yet.
     awaiting_turn: Option<EventCursor>,
-    /// The root's recent turns' endings, newest last.
-    endings: VecDeque<(TurnId, TurnOutcome)>,
+    /// The root's recent turns' endings, newest last, each with why it
+    /// ended where the host said.
+    endings: VecDeque<(TurnId, TurnOutcome, Option<TurnEndingSummary>)>,
     /// Questions that ended, so a snapshot read before the ending does not
     /// bring one back.
     ended: VecDeque<ApprovalRequestId>,
@@ -810,17 +811,27 @@ impl Session {
         self.settle_prompt();
     }
 
-    /// End the prompt in flight with `ending`, or as cancelled if the
-    /// editor cancelled it.
+    /// End the prompt in flight with `ending`, something other than its
+    /// turn's end (the connection lost, the session closed, the host's
+    /// refusal), or as cancelled if the editor cancelled it: ACP answers a
+    /// cancelled prompt `cancelled`.
     pub(crate) fn finish_prompt(&mut self, ending: Ending) {
+        let cancelled = self.prompt.as_ref().is_some_and(|prompt| prompt.cancelled);
+        self.end_prompt(if cancelled {
+            Ok(StopReason::Cancelled)
+        } else {
+            ending
+        });
+    }
+
+    /// End the prompt in flight with what its turn came to, `ending`,
+    /// whether or not the editor cancelled it: a cancel answers `cancelled`
+    /// when the turn ended cancelled, and the turn's real outcome when it
+    /// ended first.
+    fn end_prompt(&mut self, ending: Ending) {
         if let Some(mut prompt) = self.prompt.take()
             && let Some(done) = prompt.done.take()
         {
-            let ending = if prompt.cancelled {
-                Ok(StopReason::Cancelled)
-            } else {
-                ending
-            };
             let _ = done.send(ending);
         }
     }
@@ -843,19 +854,19 @@ impl Session {
             return;
         };
         // The latest: a turn that waited and then ended has two.
-        let Some(outcome) = self
+        let Some(stopped) = self
             .endings
             .iter()
             .rev()
-            .find(|(ended, _)| *ended == turn)
-            .map(|(_, outcome)| *outcome)
+            .find(|(ended, _, _)| *ended == turn)
+            .map(|(_, outcome, ending)| translate::stop_reason(*outcome, ending.as_ref()))
         else {
             return;
         };
-        match translate::stop_reason(outcome) {
+        match stopped {
             Ok(None) => {}
-            Ok(Some(reason)) => self.finish_prompt(Ok(reason)),
-            Err(error) => self.finish_prompt(Err(error)),
+            Ok(Some(reason)) => self.end_prompt(Ok(reason)),
+            Err(error) => self.end_prompt(Err(error)),
         }
     }
 
@@ -980,7 +991,10 @@ impl Session {
                     if live {
                         self.turn_ended = Some(std::time::Instant::now());
                     }
-                    remember(&mut self.endings, (body.turn_id, body.outcome));
+                    remember(
+                        &mut self.endings,
+                        (body.turn_id, body.outcome, body.ending()),
+                    );
                     self.settle_prompt();
                 }
             }
@@ -1528,6 +1542,20 @@ mod bodies {
     pub(super) struct TurnEnded {
         pub(super) turn_id: TurnId,
         pub(super) outcome: TurnOutcome,
+        /// Why it ended, read apart ([`TurnEnded::ending`]), so an ending
+        /// this adapter cannot read never keeps the turn from ending here.
+        #[serde(default)]
+        pub(super) ending: Option<serde_json::Value>,
+    }
+
+    impl TurnEnded {
+        /// Why it ended, as the host said it, when it said it in a shape
+        /// read here.
+        pub(super) fn ending(&self) -> Option<oath_protocol::dto::TurnEndingSummary> {
+            self.ending
+                .clone()
+                .and_then(|ending| serde_json::from_value(ending).ok())
+        }
     }
 
     #[derive(Debug, Deserialize)]
@@ -1858,15 +1886,101 @@ mod tests {
         assert_eq!(rx.try_recv().unwrap(), Ok(StopReason::EndTurn));
     }
 
+    // ACP's `session/cancel`: a cancelled prompt that ends for another
+    // reason than its turn's end, the connection lost or the host's
+    // refusal, answers `cancelled`.
     #[test]
-    fn a_cancelled_prompt_ends_cancelled_however_its_turn_ended() {
+    fn a_cancelled_prompt_whose_turn_did_not_end_it_ends_cancelled() {
         let (mut session, _) = session();
         let (tx, mut rx) = oneshot::channel();
         let mut prompt = Prompt::new("x".into(), tx);
         prompt.cancelled = true;
         session.prompt = Some(prompt);
-        session.finish_prompt(Err(RpcError::internal("the turn failed")));
+        session.finish_prompt(Err(RpcError::internal("the connection was lost")));
         assert_eq!(rx.try_recv().unwrap(), Ok(StopReason::Cancelled));
+    }
+
+    // A cancelled prompt answers with what its turn came to: `cancelled` when
+    // the turn ended cancelled, and its real outcome when it ended first, a
+    // completed turn's `end_turn` and a failed one's reason.
+    #[test]
+    fn a_cancelled_prompt_answers_with_what_its_turn_came_to() {
+        for (outcome, ending, expected) in [
+            ("CANCELLED", None, Ok(StopReason::Cancelled)),
+            ("TURN_COMPLETE", None, Ok(StopReason::EndTurn)),
+            (
+                "FAILED",
+                Some(json!({ "detail": "the provider failed on box: connection refused" })),
+                Err("the provider failed on box: connection refused"),
+            ),
+        ] {
+            let (mut session, root) = session();
+            let (tx, mut rx) = oneshot::channel();
+            let mut prompt = Prompt::new("cancel me".into(), tx);
+            prompt.cancelled = true;
+            session.prompt = Some(prompt);
+            let turn = TurnId::generate();
+            session.observe(&frame(
+                PublicEvent::UserMessageReceived,
+                Some(1),
+                Some(root),
+                json!({ "content": { "text": "cancel me" } }),
+            ));
+            session.observe(&frame(
+                PublicEvent::TurnStarted,
+                Some(2),
+                Some(root),
+                json!({ "turn_id": turn }),
+            ));
+            let mut body = json!({ "turn_id": turn, "status": "COMPLETED", "outcome": outcome });
+            if let Some(ending) = ending {
+                body["ending"] = ending;
+            }
+            session.observe(&frame(
+                PublicEvent::TurnCompleted,
+                Some(3),
+                Some(root),
+                body,
+            ));
+            let answered = rx.try_recv().expect("the prompt ends with its turn");
+            match expected {
+                Ok(reason) => assert_eq!(answered, Ok(reason), "{outcome}"),
+                Err(detail) => assert_eq!(answered.unwrap_err().message, detail, "{outcome}"),
+            }
+        }
+    }
+
+    // An ending this adapter cannot read keeps no turn from ending here; the
+    // prompt is answered with the outcome's own words.
+    #[test]
+    fn an_ending_not_read_here_still_ends_the_prompt() {
+        let (mut session, root) = session();
+        let (tx, mut rx) = oneshot::channel();
+        session.prompt = Some(Prompt::new("go".into(), tx));
+        let turn = TurnId::generate();
+        session.observe(&frame(
+            PublicEvent::UserMessageReceived,
+            Some(1),
+            Some(root),
+            json!({ "content": { "text": "go" } }),
+        ));
+        session.observe(&frame(
+            PublicEvent::TurnStarted,
+            Some(2),
+            Some(root),
+            json!({ "turn_id": turn }),
+        ));
+        session.observe(&frame(
+            PublicEvent::TurnCompleted,
+            Some(3),
+            Some(root),
+            json!({ "turn_id": turn, "status": "COMPLETED", "outcome": "FAILED",
+                    "ending": { "detail": 7 } }),
+        ));
+        assert_eq!(
+            rx.try_recv().expect("ended").unwrap_err().message,
+            "the turn failed"
+        );
     }
 
     // Text streams as it arrives, and the completed message sends only what the

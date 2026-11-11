@@ -54,6 +54,14 @@ idle_minutes = 30
 # The most kernels a host runs at once.
 max_kernels = 4
 
+[notify]
+# Ring the terminal's bell when a question arrives and when a turn ends.
+bell = false
+# A program of yours the daemon runs, without a shell, for each question and
+# each turn's end, given `waiting` or `finished`, the session's short id and
+# one line. Without it, nothing runs.
+# command = ["notify-send", "--app-name=oath"]
+
 [undo]
 # A restore point before each turn's work, so `oath session undo` can put a
 # folder back.
