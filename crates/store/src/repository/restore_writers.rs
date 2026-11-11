@@ -521,6 +521,56 @@ fn activity(connection: &Connection, span: &Span) -> StoreResult<Activity> {
     Ok(out)
 }
 
+/// The other sessions whose root turns ran in the folder, or in a recorded
+/// folder that holds it or that it holds, at any time in `span`
+/// (`RestorePoint.overlapped_session_ids[]`), in identity order: a turn that
+/// was running when the span began, its last start or resumption at or before
+/// `after` ending neither waiting nor completed by then, or one that started or
+/// resumed within the span. A turn is a root turn here by the folder its events
+/// name, a root folder's, since a child's turn works in a view of its own.
+///
+/// # Errors
+///
+/// Returns the store's error if the records cannot be read.
+pub fn overlapped_sessions(connection: &Connection, span: &Span) -> StoreResult<Vec<SessionId>> {
+    let mut folders = super::instruction::overlapping_folders(connection, span.workspace_id)?;
+    folders.push(span.workspace_id);
+    let among = folders
+        .iter()
+        .map(|folder| format!("'{folder}'"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let after = seq(span.after);
+    let until = span.until.map_or(i64::MAX, seq);
+    let mut statement = connection.prepare(&format!(
+        "SELECT DISTINCT e.session_id FROM events e
+         WHERE e.type IN ('turn.started', 'turn.resumed')
+           AND e.workspace_id IN ({among}) AND e.session_id IS NOT NULL AND e.session_id != ?1
+           AND (
+               (e.global_seq > ?2 AND e.global_seq <= ?3)
+               OR (e.global_seq <= ?2 AND NOT EXISTS (
+                   SELECT 1 FROM events f
+                   WHERE f.stream_kind = e.stream_kind AND f.stream_id = e.stream_id
+                     AND f.type IN ('turn.waiting', 'turn.completed')
+                     AND f.global_seq > e.global_seq AND f.global_seq <= ?2))
+           )
+         ORDER BY e.session_id"
+    ))?;
+    let found = statement.query_map(params![span.session_id.to_string(), after, until], |row| {
+        row.get::<_, String>(0)
+    })?;
+    let mut out = Vec::new();
+    for session in found {
+        let session = session?;
+        out.push(
+            session
+                .parse()
+                .map_err(|_| StoreError::corrupt("events", "session_id", session.clone()))?,
+        );
+    }
+    Ok(out)
+}
+
 /// The identities one query of the ledger names, each once.
 fn ids(connection: &Connection, sql: &str, at: i64) -> StoreResult<BTreeSet<String>> {
     let mut statement = connection.prepare(sql)?;

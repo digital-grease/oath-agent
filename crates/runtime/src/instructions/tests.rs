@@ -93,3 +93,85 @@ fn the_persons_list_is_over_the_systems_and_a_file_set_aside_is_reported() {
         InstructionNames::agents_only()
     );
 }
+
+// `[undo]` is read beside `[instructions]`, its seven keys each given or not; a
+// key this build does not read is set aside with a notice; a value of the wrong
+// type, a count below 1, a size that is not one or a glob that is not one sets
+// the file aside whole.
+#[test]
+fn undo_is_read_beside_instructions_and_a_wrong_value_sets_the_file_aside() {
+    let (values, notices) = parse_config_values(
+        "schema_version = 1\n[undo]\nenabled = false\nkeep_turns = 20\nkeep_days = 7\n\
+         keep_bytes = \"1GiB\"\nkeep_present_bytes = 1048576\ninclude = [\".toolstate/\"]\n\
+         exclude = [\"data/raw/\"]\nfuture = 1\n",
+    )
+    .unwrap();
+    assert_eq!(
+        values.undo,
+        crate::restore_points::UndoKeys {
+            enabled: Some(false),
+            keep_turns: Some(20),
+            keep_days: Some(7),
+            keep_bytes: Some(1 << 30),
+            keep_present_bytes: Some(1 << 20),
+            include: Some(vec![".toolstate/".to_owned()]),
+            exclude: Some(vec!["data/raw/".to_owned()]),
+        }
+    );
+    assert_eq!(notices, vec!["`undo.future` is not read by this build"]);
+    let (values, notices) = parse_config_values("schema_version = 1\n").unwrap();
+    assert_eq!(values.undo, crate::restore_points::UndoKeys::default());
+    assert!(notices.is_empty());
+    for refused in [
+        "schema_version = 1\nundo = true\n",
+        "schema_version = 1\n[undo]\nenabled = \"yes\"\n",
+        "schema_version = 1\n[undo]\nkeep_turns = 0\n",
+        "schema_version = 1\n[undo]\nkeep_days = -3\n",
+        "schema_version = 1\n[undo]\nkeep_bytes = \"2GB\"\n",
+        "schema_version = 1\n[undo]\nkeep_present_bytes = 0\n",
+        "schema_version = 1\n[undo]\ninclude = \".toolstate/\"\n",
+        "schema_version = 1\n[undo]\nexclude = [7]\n",
+        "schema_version = 1\n[undo]\ninclude = [\"../outside\"]\n",
+    ] {
+        assert!(parse_config_values(refused).is_err(), "{refused:?}");
+        assert!(
+            parse_config(refused).is_err(),
+            "set aside whole: {refused:?}"
+        );
+    }
+}
+
+// Each `[undo]` key is the person's where their file gives it, else the
+// system's, else its default; `enabled` is on by default; a file set aside
+// gives nothing.
+#[test]
+fn each_undo_key_is_the_persons_over_the_systems() {
+    let dir = tempfile::tempdir().unwrap();
+    let system = dir.path().join("system.toml");
+    let user = dir.path().join("user.toml");
+    let files = ConfigFiles {
+        system: Some(system.clone()),
+        user: Some(user.clone()),
+    };
+    assert_eq!(
+        load(&files).undo,
+        crate::restore_points::UndoSettings::host()
+    );
+    assert!(load(&files).undo.enabled, "on by default");
+    std::fs::write(
+        &system,
+        "schema_version = 1\n[undo]\nenabled = false\nkeep_turns = 9\n",
+    )
+    .unwrap();
+    std::fs::write(&user, "schema_version = 1\n[undo]\nenabled = true\n").unwrap();
+    let loaded = load(&files);
+    assert!(loaded.undo.enabled, "the person's");
+    assert_eq!(
+        loaded.undo.keep_turns, 9,
+        "the system's where the person gives none"
+    );
+    std::fs::write(&user, "schema_version = 1\n[undo]\nenabled = 3\n").unwrap();
+    let loaded = load(&files);
+    assert!(!loaded.undo.enabled, "a file set aside gives nothing");
+    assert_eq!(loaded.notices.len(), 1, "{:?}", loaded.notices);
+}

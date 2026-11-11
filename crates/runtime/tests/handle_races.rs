@@ -589,3 +589,180 @@ async fn a_script_named_through_the_workspace_swapped_after_the_check_never_runs
     );
     assert!(!said.contains("swapped world"), "{said}");
 }
+
+// No operation of a span starts, a read's included, before its restore point is
+// taken, however slow its scan. Each file the scan reads is held a quarter of a
+// second at `restore_point.file_read`: a turn's first span's scan runs beside
+// its model call, and its read waits for it; a resumed span's scan, every file
+// changed while the turn waited, is bounded at the resumed span's time (here
+// one second, the host's fifteen being), stops there `PAST_BOUND`, and only
+// then does the held read run.
+#[tokio::test(flavor = "multi_thread")]
+async fn no_operation_of_a_span_starts_before_its_restore_point() {
+    let lab = Lab::new();
+    for n in 0..8 {
+        std::fs::write(lab.workspace().join(format!("file{n}.txt")), "first\n").unwrap();
+    }
+    let workspace = lab.workspace().display().to_string();
+    let reads = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&reads);
+    let _slow = oath_core::failpoint::call_at("restore_point.file_read", move |at| {
+        if at.contains(&workspace) {
+            counted.fetch_add(1, Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(250));
+        }
+    });
+    // Every read asks the person, so the turn waits and resumes.
+    let rule = oath_core::capability::PolicyRule {
+        id: lab.writer.ids().next(),
+        scope: oath_core::capability::PolicyScope::Global,
+        effect: oath_core::capability::PolicyEffect::RequireApproval,
+        matcher: oath_core::capability::PolicyMatcher::Capability {
+            capability: "filesystem.read".parse().unwrap(),
+            resource: oath_core::capability::ResourceMatch::Any,
+        },
+        constraints: oath_core::capability::GrantConstraints::default(),
+        source: oath_core::capability::PolicyLayer::User,
+        priority: 0,
+        trusted: true,
+        approved_by: None,
+        provenance: None,
+        created_at: lab.clock.now(),
+        revoked_at: None,
+    };
+    lab.writer
+        .commit(
+            oath_core::event::NewEvent::builder(
+                oath_core::event::StreamRef::system(),
+                lab.clock.now(),
+                DomainEvent::PolicyRuleCreated(oath_core::event::PolicyRuleCreated::from(&rule)),
+            )
+            .build(),
+            vec![oath_store::StateMutation::InsertPolicyRule(Box::new(rule))],
+        )
+        .unwrap();
+    let mut settings = oath_runtime::restore_points::UndoSettings::host();
+    settings.bounds.tick = Duration::ZERO;
+    settings.bounds.disk_floor = 0;
+    settings.bounds.resumed_time = Duration::from_secs(1);
+    let config = RuntimeConfig::new(
+        lab.workspace(),
+        ModelSource::Scripted {
+            script: json!({ "turns": [
+                call("patch", json!({ "path": "made.txt", "operations": [
+                    { "op": "CREATE_FILE", "content": "made\n" }] })),
+                call("inspect.file", json!({ "path": "src/lib.rs" })),
+                text("read"),
+            ] })
+            .to_string(),
+        },
+    )
+    .with_disk_floor(oath_runtime::disk::DiskFloor::ample_for_tests())
+    .granting(tool_capabilities())
+    .unwrap()
+    .with_state_dir(lab.root.join("state"))
+    .with_undo(settings);
+    let host = InProcessSessionRuntime::new(
+        Arc::clone(&lab.db),
+        Arc::clone(&lab.writer),
+        Arc::clone(&lab.artifacts),
+        lab.clock.clone(),
+        config,
+    )
+    .unwrap();
+    let session = host.create_session("make and read").await.unwrap();
+    let waited = host
+        .prompt(session, "make a file, then read", Cancellation::new())
+        .await
+        .unwrap();
+    assert_eq!(waited.outcome, LoopOutcome::Waiting);
+    assert!(
+        reads.load(Ordering::SeqCst) >= 9,
+        "the first scan read every file"
+    );
+    for n in 0..8 {
+        std::fs::write(lab.workspace().join(format!("file{n}.txt")), "changed\n").unwrap();
+    }
+    let question = approval::list_pending_for_session(&lab.db.reader().unwrap(), session)
+        .unwrap()
+        .remove(0);
+    ApprovalDesk::new(
+        Arc::clone(&lab.db),
+        Arc::clone(&lab.writer),
+        lab.clock.clone() as Arc<dyn Clock>,
+    )
+    .resolve(question.id, ApprovalResolution::AllowedOnce, LOCAL_USER)
+    .unwrap();
+    let started = Instant::now();
+    let resumed = host.resume(session, Cancellation::new()).await.unwrap();
+    assert_eq!(resumed.outcome, LoopOutcome::TurnComplete);
+    assert!(
+        started.elapsed() < Duration::from_secs(10),
+        "the resumed scan stopped at its bound"
+    );
+
+    let mut taken = false;
+    let mut points = Vec::new();
+    for event in lab.events(session) {
+        match &event.payload {
+            DomainEvent::TurnStarted(_) | DomainEvent::TurnResumed(_) => taken = false,
+            DomainEvent::RestorePointTaken(point) => {
+                taken = true;
+                points.push(point.clone());
+            }
+            DomainEvent::OperationStarted(started) => assert!(
+                taken,
+                "operation {} started before its span's restore point",
+                started.operation_id
+            ),
+            _ => {}
+        }
+    }
+    assert_eq!(points.len(), 2, "{points:?}");
+    // A resumed span with held calls waits for its point before anything
+    // more of the turn is recorded: its taking is the root's next event.
+    let root_events: Vec<_> = lab
+        .events(session)
+        .into_iter()
+        .filter(|e| e.agent_id == Some(waited_agent(&lab, session)))
+        .collect();
+    let resumed_at = root_events
+        .iter()
+        .position(|e| matches!(e.payload, DomainEvent::TurnResumed(_)))
+        .unwrap();
+    assert!(
+        matches!(
+            root_events[resumed_at + 1].payload,
+            DomainEvent::RestorePointTaken(_)
+        ),
+        "{:?}",
+        root_events[resumed_at + 1].event_type
+    );
+    assert_eq!(
+        points[0].coverage,
+        oath_core::restore::RestoreCoverage::Whole,
+        "the first span's scan ran within the walk's time"
+    );
+    assert_eq!(
+        points[1].coverage,
+        oath_core::restore::RestoreCoverage::Partial,
+        "the resumed span's stopped at its own"
+    );
+    assert!(
+        points[1]
+            .not_kept
+            .contains_key(&oath_core::restore::NotKept::PastBound),
+        "{:?}",
+        points[1]
+    );
+    host.shutdown().await;
+}
+
+/// The root agent of `session`.
+fn waited_agent(lab: &Lab, session: SessionId) -> oath_core::ids::AgentId {
+    oath_store::repository::session::get(&lab.db.reader().unwrap(), session)
+        .unwrap()
+        .unwrap()
+        .root_agent_id
+        .unwrap()
+}

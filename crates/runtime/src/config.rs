@@ -242,6 +242,14 @@ pub struct RuntimeConfig {
     /// lists, never a project's. `AGENTS.md` alone by default; a host serving a
     /// person sets what its files give ([`crate::instructions::load`]).
     pub instruction_names: crate::instructions::InstructionNames,
+    /// Undo of the main agent's edits: whether, and within what, a root
+    /// turn's spans take restore points. `None` by default, so a runtime built
+    /// for an embedding, a test or an evaluation lab takes none unless asked;
+    /// every host `oath` builds for a person sets what its `config.toml` files
+    /// give, `[undo] enabled` on by default ([`crate::instructions::load`]). A
+    /// runtime with no state directory takes none either, having no restore
+    /// store.
+    pub undo: Option<crate::restore_points::UndoSettings>,
     /// The profile a session's root is made from: the person's `root`, or
     /// the host's eval agent's in its mining lab.
     pub(crate) root_profile: String,
@@ -322,6 +330,7 @@ impl RuntimeConfig {
             profile_overrides: Vec::new(),
             harness: oath_core::harness::HarnessPolicy::BUILTIN,
             instruction_names: crate::instructions::InstructionNames::agents_only(),
+            undo: None,
             root_profile: crate::profiles::ROOT.to_owned(),
             model_curator: true,
             asks_a_person: true,
@@ -401,6 +410,14 @@ impl RuntimeConfig {
     #[must_use]
     pub fn with_instruction_names(mut self, names: crate::instructions::InstructionNames) -> Self {
         self.instruction_names = names;
+        self
+    }
+
+    /// Take restore points as `settings` say: what a host serving a person
+    /// asks, from `[undo]`; a test asks with smaller bounds.
+    #[must_use]
+    pub fn with_undo(mut self, settings: crate::restore_points::UndoSettings) -> Self {
+        self.undo = Some(settings);
         self
     }
 

@@ -639,3 +639,42 @@ fn labs_sharing_an_evaluation_store_are_searched_and_compared_together() {
         Err(EvalError::Case(_))
     ));
 }
+
+// An evaluation lab gives every run a fresh workspace of its own and takes no
+// restore point, its traces and corpus as they are: no point is recorded and no
+// restore store made anywhere under the lab.
+#[test]
+fn a_labs_runs_take_no_restore_point() {
+    let dir = crate::scratch::tempdir().unwrap();
+    let lab = open_lab(dir.path());
+    let r = run(
+        &lab,
+        &case(
+            "no-undo",
+            &["it defines one in src/lib.rs"],
+            vec![Oracle::ReferenceEvidence {
+                cite: vec!["SRC/LIB.RS".into()],
+            }],
+        ),
+        "plain",
+    );
+    assert_eq!(r.turn_outcome, Some(LoopOutcome::TurnComplete));
+    let db =
+        oath_store::Database::open(oath_store::DatabaseConfig::new(dir.path().join("state.db")))
+            .unwrap();
+    let points: i64 = rusqlite::Connection::open(db.path())
+        .unwrap()
+        .query_row("SELECT COUNT(*) FROM restore_points", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(points, 0);
+    let mut stack = vec![dir.path().to_path_buf()];
+    while let Some(at) = stack.pop() {
+        for entry in std::fs::read_dir(&at).unwrap().flatten() {
+            let path = entry.path();
+            if entry.file_type().unwrap().is_dir() {
+                assert_ne!(entry.file_name(), "restore", "{}", path.display());
+                stack.push(path);
+            }
+        }
+    }
+}

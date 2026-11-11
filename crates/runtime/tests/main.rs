@@ -75,6 +75,7 @@ mod public_suffixes;
 mod python_execution;
 mod question_arguments;
 mod remote_delegation;
+mod restore_points;
 mod root_grants;
 mod sandbox_completion_acceptance;
 mod sandbox_reach;

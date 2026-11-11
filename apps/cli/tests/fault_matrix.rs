@@ -122,6 +122,18 @@ impl Lab {
         self.dir.path().join("data")
     }
 
+    /// The person's `config.toml` turning undo off, for a row whose point a
+    /// restore point's own scan or commit would reach first: every walk reaches
+    /// `isolation.listed`, and every ledger commit `store.commit`, and a span's
+    /// scan runs beside its turn.
+    fn without_undo(&self) {
+        std::fs::write(
+            self.dir.path().join("config/oath/config.toml"),
+            "schema_version = 1\n\n[undo]\nenabled = false\n",
+        )
+        .unwrap();
+    }
+
     fn repo(&self) -> PathBuf {
         self.dir.path().join("repo")
     }
@@ -888,6 +900,8 @@ fn a_patch_killed_between_its_resolution_and_its_use_wrote_nothing_and_is_cancel
 #[test]
 fn a_patch_killed_while_its_revision_is_scanned_is_completed_at_the_next_start() {
     let lab = Lab::new();
+    // The revision's scan is the walk this row kills, not a span's.
+    lab.without_undo();
     let session = lab.session();
     lab.prompt(
         session,
@@ -2325,7 +2339,11 @@ fn killed_asking_git_what_a_view_ignores_leaves_no_git_and_no_change_set() {
             answer("done"),
         ]
     };
+    // A view's change set is what asks Git here, not a span's scan, which
+    // would reach the point first (the scan's own row is
+    // `restore_point.stored`'s and the milestone's last unit's).
     let scenario = |lab: &Lab, names: &Names| {
+        lab.without_undo();
         a_git_project(lab);
         let session = lab.session();
         lab.prompt(session, &implementer(names), None);
@@ -2350,6 +2368,7 @@ fn killed_asking_git_what_a_view_ignores_leaves_no_git_and_no_change_set() {
     );
 
     let lab = Lab::new();
+    lab.without_undo();
     a_git_project(&lab);
     let session = lab.session();
     lab.prompt(session, &implementer(&names), Some("git.ignore_asked"));
@@ -2368,6 +2387,155 @@ fn killed_asking_git_what_a_view_ignores_leaves_no_git_and_no_change_set() {
     assert_eq!(all.len(), 1, "{all:?}");
     assert_eq!(all[0].0.status, oath_core::agent::AgentStatus::Lost);
     assert!(!git_running_for(&lab));
+}
+
+// ── Restore points ─────────────────────────────────────────
+
+/// The restore points of `session`'s turns, oldest first.
+fn restore_points(lab: &Lab, session: SessionId) -> Vec<oath_core::restore::RestorePoint> {
+    oath_store::repository::restore::points_for_session(&lab.db().reader().unwrap(), session)
+        .unwrap()
+}
+
+/// The `workspace.restore_point.taken` of `point`.
+fn taken(lab: &Lab, point: oath_core::ids::RestorePointId) -> oath_core::event::RestorePointTaken {
+    lab.events()
+        .into_iter()
+        .find_map(|event| match event.payload {
+            DomainEvent::RestorePointTaken(taken) if taken.restore_point_id == point => Some(taken),
+            _ => None,
+        })
+        .expect("the point was taken")
+}
+
+// `restore_point.stored` with `abort`: a host killed after a span's scan wrote
+// its content to the restore store and before its rows committed leaves the
+// span with no restore point, and so, by the gate, no operation of it started:
+// the patch never ran. The next start interrupts the turn, which continues in a
+// new one. (The temporaries and the blobs no row names it leaves are removed at
+// a later start past the grace, the milestone's 's.)
+#[test]
+fn a_host_killed_storing_a_spans_content_leaves_no_point_and_no_operation_started() {
+    let lab = Lab::new();
+    let session = lab.session();
+    let before = source(&lab);
+    lab.prompt(
+        session,
+        &[fix_line_two(), answer("fixed")],
+        Some("restore_point.stored"),
+    );
+    let turn = first_turn(&lab, session);
+    assert_eq!(turn.status, TurnStatus::Running);
+    assert!(
+        restore_points(&lab, session).is_empty(),
+        "no point was recorded"
+    );
+    assert!(
+        !lab.events().iter().any(|event| matches!(&event.payload,
+            DomainEvent::OperationStarted(_) if event.turn_id == Some(turn.id))),
+        "no operation of the span started"
+    );
+    assert_eq!(source(&lab), before, "the patch never ran");
+    lab.start_a_host();
+    assert_eq!(lab.outcome(turn.id), LoopOutcome::Interrupted);
+    continues(&lab, session, turn.id);
+    // The continuation, a root turn, has a checkpoint before it, which its
+    // first span names.
+    let points = restore_points(&lab, session);
+    assert_eq!(points.len(), 1, "{points:?}");
+    assert!(points[0].checkpoint_id.is_some(), "{points:?}");
+}
+
+// `restore_point.stored` with `full`: a full disk as a span's content is stored
+// records the restore point with coverage `NONE` and the disk's reason, and the
+// turn runs: undo's failure never stops the work.
+#[test]
+fn a_full_disk_storing_a_spans_content_records_its_point_with_nothing_and_the_turn_runs() {
+    let lab = Lab::new();
+    let session = lab.session();
+    let arguments = lab.turn_arguments("prompt", session, &[fix_line_two(), answer("fixed")]);
+    let arguments: Vec<&str> = arguments.iter().map(String::as_str).collect();
+    let output = lab.oath(&arguments, Some("restore_point.stored=full"));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    assert!(
+        stderr.contains("failpoint restore_point.stored reached"),
+        "{stderr}"
+    );
+    assert!(source(&lab).contains("a + b"), "the turn ran");
+    let turn = first_turn(&lab, session);
+    assert_eq!(turn.status, TurnStatus::Completed);
+    let points = restore_points(&lab, session);
+    assert_eq!(points.len(), 1, "{points:?}");
+    assert_eq!(
+        points[0].coverage,
+        oath_core::restore::RestoreCoverage::None
+    );
+    let taken = taken(&lab, points[0].id);
+    assert_eq!(taken.coverage, oath_core::restore::RestoreCoverage::None);
+    assert_eq!(
+        taken.not_kept.get(&oath_core::restore::NotKept::DiskFloor),
+        Some(&1),
+        "the disk's reason: {taken:?}"
+    );
+    assert_eq!(
+        points[0].status,
+        oath_core::restore::RestorePointStatus::Closed,
+        "closed at the turn's end"
+    );
+}
+
+// `restore_point.closing`: a host killed after a span's `turn.completed` and
+// before its closing scan was recorded leaves the restore point open; the next
+// start closes it by a scan, `RECOVERY`, caused by its `recovery.started`, the
+// span's change judged as the session's own patch.
+#[test]
+fn a_host_killed_before_a_spans_close_leaves_its_point_for_the_next_start_to_close() {
+    let lab = Lab::new();
+    let session = lab.session();
+    lab.prompt(
+        session,
+        &[fix_line_two(), answer("fixed")],
+        Some("restore_point.closing"),
+    );
+    assert_eq!(first_turn(&lab, session).status, TurnStatus::Completed);
+    let open = restore_points(&lab, session);
+    assert_eq!(open.len(), 1);
+    assert_eq!(open[0].status, oath_core::restore::RestorePointStatus::Open);
+    lab.start_a_host();
+    let closed = restore_points(&lab, session);
+    assert_eq!(
+        closed[0].status,
+        oath_core::restore::RestorePointStatus::Closed
+    );
+    assert_eq!(
+        closed[0].closed_by,
+        Some(oath_core::restore::RestorePointClosedBy::Recovery)
+    );
+    let events = lab.events();
+    let close = events
+        .iter()
+        .find(|event| {
+            matches!(&event.payload, DomainEvent::RestorePointClosed(c)
+            if c.restore_point_id == closed[0].id)
+        })
+        .expect("its close is recorded");
+    let cause = events
+        .iter()
+        .find(|event| Some(event.id) == close.causation_id)
+        .expect("caused by an event");
+    assert_eq!(cause.event_type.as_str(), "recovery.started");
+    assert_eq!(
+        closed[0]
+            .changes
+            .as_ref()
+            .unwrap()
+            .by_writer
+            .get(&oath_core::restore::ChangeWriter::FileTool),
+        Some(&1),
+        "{:?}",
+        closed[0].changes
+    );
 }
 
 // Fourth criterion: a catalog row whose content was removed is reported
@@ -4804,6 +4972,9 @@ fn a_collection_killed_after_its_commit_leaves_blobs_a_later_start_removes() {
 /// fails, saying why, with nothing half-written, and the next host recovers.
 fn a_store_error_stops_the_host_honestly(action: &str, says: &str) {
     let lab = Lab::new();
+    // Counted from the turn's own commits: a span's, beside it, would land
+    // among them in no fixed place.
+    lab.without_undo();
     let session = lab.session();
     let arguments = lab.turn_arguments("prompt", session, &[touch_sent(), answer("done")]);
     let arguments: Vec<&str> = arguments.iter().map(String::as_str).collect();
@@ -5072,11 +5243,10 @@ const CALLED_ONLY: &[&str] = &["restore_point.file_read"];
 
 /// The points placed with the code that reaches them whose rows come with
 /// the unit that drives them through the `oath` binary, each named with
-/// that unit: `restore_point.stored`, a restore point's scan's content
-/// stored and its rows not committed, whose rows need a host that takes
-/// restore points (the milestone's). Each leaves this list when its row is
-/// written.
-const AWAITING_ROW: &[&str] = &["restore_point.stored"];
+/// that unit. None now: `restore_point.stored`, whose rows needed a host
+/// that takes restore points, left it with the milestone's. Each leaves this
+/// list when its row is written.
+const AWAITING_ROW: &[&str] = &[];
 
 // The list of points is the code's, and the matrix drives each.
 #[test]

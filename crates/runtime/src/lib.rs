@@ -294,6 +294,20 @@
 //! was, its answer never acted on and the window it served routed and compiled for; a stalled stream is retried on
 //! its route once; and [`probe`] runs the window probe for a Chat Completions deployment.
 //!
+//! # Restore points
+//!
+//! Every root turn of a host built for a person takes a restore point at each span of its work in its folder
+//! ([`restore_points`]): at its `turn.started` and each `turn.resumed`, the folder scanned on a thread of its own
+//! beside the turn's first compilation and model call, and closed by a scan after its `turn.waiting` or
+//! `turn.completed`, its changes kept with who could have made each. The gate: no operation of a span starts before
+//! its point is taken, a read's included ([`turn`]). A checkpoint is written before the message that triggers each
+//! root turn, and before an interrupted task's continuation, and named by the turn's first point; one that cannot be
+//! written is logged and the point names the latest earlier one ([`session`]). A scan that cannot be stored or
+//! recorded records its point with coverage `NONE` and the span runs. A host's start closes each point of a turn's
+//! span a dead host left open, `RECOVERY`, and leaves open one whose folder it cannot reach ([`recovery`]'s step 8).
+//! `[undo]` is read beside `[instructions]` ([`instructions`]); a runtime built by [`RuntimeConfig::new`], for an
+//! embedding, a test or a lab, takes none unless asked.
+//!
 //! # What is deliberately absent
 //!
 //! * **Orchestration past depth one.** Children run while their parent
@@ -360,6 +374,7 @@ pub mod recovery;
 pub mod remote_agents;
 pub mod remote_tasks;
 pub mod resources;
+pub mod restore_points;
 pub mod roots;
 pub mod sdk;
 pub mod session;

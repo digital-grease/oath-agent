@@ -3868,13 +3868,17 @@ fn runtime_config(
     };
     // A host that serves a person reads the policy files a person or an
     // administrator wrote, the skills and integrations they installed, the
-    // profiles they adopted, and the harness policy they promoted.
+    // profiles they adopted, and the harness policy they promoted. And the
+    // instruction files and undo its `config.toml` files give: every root turn
+    // takes restore points unless `[undo] enabled = false`.
+    let files = config_in_effect();
     let mut config = RuntimeConfig::new(workspace, model)
         .with_policy_directories(oath_runtime::policy_files::PolicyDirectories::host())
         .with_extension_directories(oath_runtime::extensions::ExtensionDirectories::host())
         .with_profile_directories(oath_runtime::profiles::ProfileDirectories::host())
         .with_harness(harness_in_effect())
-        .with_instruction_names(instruction_names_in_effect())
+        .with_instruction_names(files.names)
+        .with_undo(files.undo)
         .with_plan_issuer(accounts::plan_issuer());
     // The accounts a plan is used through are the host's, and no session
     // works where they are kept. The egress gateway's authority is kept there
@@ -3907,15 +3911,15 @@ fn harness_in_effect() -> oath_core::harness::HarnessPolicy {
     in_effect.policy
 }
 
-/// The project instruction files the person's and the system's
-/// `config.toml` name beside `AGENTS.md`, each file or key set aside
-/// reported.
-fn instruction_names_in_effect() -> oath_runtime::instructions::InstructionNames {
+/// What the person's and the system's `config.toml` give: the project
+/// instruction files they name beside `AGENTS.md`
+/// and `[undo]`, each file or key set aside reported.
+fn config_in_effect() -> oath_runtime::instructions::Loaded {
     let loaded = oath_runtime::instructions::load(&oath_runtime::instructions::ConfigFiles::host());
     for notice in &loaded.notices {
         tracing::warn!(%notice, "a configuration file was set aside or partly read");
     }
-    loaded.names
+    loaded
 }
 
 /// The curator model `run` names, if any.

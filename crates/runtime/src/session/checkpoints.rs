@@ -72,6 +72,35 @@ impl InProcessSessionRuntime {
         }
     }
 
+    /// The checkpoint a root turn about to be triggered goes back to before
+    /// its message: one written at the session's present unless its latest is
+    /// already there (`take`'s own rule, one per point), written only where the
+    /// host takes restore points, since undo is what needs it. One that cannot
+    /// be written is logged and the turn runs, as at every quiescent point, and
+    /// the latest earlier one is named: undoing the turn then goes back to that
+    /// point. `None` for a host taking no restore points, and for a session no
+    /// checkpoint was ever written for.
+    pub(super) fn checkpoint_before_turn(&self, session_id: SessionId) -> Option<CheckpointId> {
+        self.turn_points(None)?;
+        match self.write_checkpoint(session_id) {
+            Ok(Some(written)) => return Some(written.id),
+            Ok(None) => {}
+            Err(error) => tracing::warn!(
+                %error,
+                %session_id,
+                "the checkpoint before a turn could not be written; its restore point names the \
+                 latest earlier one"
+            ),
+        }
+        match self.latest_checkpoint(session_id) {
+            Ok(latest) => latest.map(|checkpoint| checkpoint.id),
+            Err(error) => {
+                tracing::warn!(%error, %session_id, "the session's latest checkpoint could not be read");
+                None
+            }
+        }
+    }
+
     /// Write a checkpoint of `session_id` now, as [`Self::checkpoint_quiescent`]
     /// does, saying why one could not be written: what a fork, which must
     /// start from its parent's present, needs. `None` when no checkpoint is due:

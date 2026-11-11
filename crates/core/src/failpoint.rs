@@ -255,6 +255,10 @@ pub const POINTS: &[(&str, &str)] = &[
         "a restore point's scan's content renamed into the restore store and synced, its batch's rows not committed",
     ),
     (
+        "restore_point.closing",
+        "a span's turn.waiting or turn.completed committed, its restore point's closing scan not recorded",
+    ),
+    (
         "git.ignore_asked",
         "host Git about to be asked whether a path is ignored, every ignore file it reads for the path judged on its handle, its answer not read",
     ),

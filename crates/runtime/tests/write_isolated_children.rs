@@ -30,6 +30,9 @@ struct Lab {
     writer: Arc<EventWriter>,
     artifacts: Arc<dyn ArtifactStore>,
     clock: Arc<oath_core::time::FixedClock>,
+    /// Whether its hosts take restore points, as a host serving a person
+    /// does.
+    undo: std::cell::Cell<bool>,
 }
 
 impl Lab {
@@ -61,6 +64,7 @@ impl Lab {
             writer,
             artifacts,
             clock,
+            undo: std::cell::Cell::new(false),
         }
     }
 
@@ -90,6 +94,18 @@ impl Lab {
         .unwrap()
         .with_state_dir(self.dir.path().join("state"))
         .with_policy_directories(directories);
+        let config = if self.undo.get() {
+            config.with_undo(oath_runtime::restore_points::UndoSettings {
+                bounds: oath_execution::isolation::restore::ScanBounds {
+                    tick: std::time::Duration::ZERO,
+                    disk_floor: 0,
+                    ..oath_execution::isolation::restore::ScanBounds::HOST
+                },
+                ..oath_runtime::restore_points::UndoSettings::host()
+            })
+        } else {
+            config
+        };
         InProcessSessionRuntime::new(
             Arc::clone(&self.db),
             Arc::clone(&self.writer),
@@ -2656,5 +2672,122 @@ async fn a_childs_patch_of_its_view_holds_back_no_edit_of_the_persons_folder() {
         oath_core::context::Freshness::SourceHash {
             hash: oath_store::artifact::content_digest(b"The person's newer rules.\n").to_string()
         }
+    );
+}
+
+// ── Publishes within a span ──────────────────────────
+
+/// Who the latest span of `session_id`'s that changed `path` says changed it.
+fn span_writer(
+    lab: &Lab,
+    session_id: SessionId,
+    path: &str,
+) -> Option<oath_core::restore::ChangeWriter> {
+    let store = oath_store::restore::RestoreStore::open_existing(
+        oath_store::paths::restore_root(&lab.dir.path().join("state")),
+        Arc::clone(&lab.db),
+        lab.clock.clone(),
+    );
+    oath_store::repository::restore::points_for_session(&lab.db.reader().unwrap(), session_id)
+        .unwrap()
+        .iter()
+        .rev()
+        .filter_map(|point| point.changes_digest.as_ref())
+        .find_map(|digest| {
+            store
+                .change_list(digest)
+                .unwrap()
+                .into_iter()
+                .find(|change| change.path == path)
+                .map(|change| change.writer)
+        })
+}
+
+// The agent's own publish, its `changeset.publish` during a span, is the span's
+// change, `CHANGE_SET`: undoing the turn puts back the files it wrote.
+#[tokio::test]
+async fn an_agents_publish_is_its_spans_change() {
+    let (lab, session_id, _, host) = run_naming_host(
+        |lab| lab.undo.set(true),
+        |named| {
+            let mut turns = implement_then_verify("PASS")(named);
+            turns.pop();
+            turns.push(publish(named.changeset));
+            turns.push(answer("published"));
+            turns
+        },
+    )
+    .await;
+    let asked = oath_store::repository::approval::list_pending_for_session(
+        &lab.db.reader().unwrap(),
+        session_id,
+    )
+    .unwrap();
+    desk(&lab)
+        .resolve(
+            asked[0].id,
+            oath_core::capability::ApprovalResolution::AllowedOnce,
+            oath_core::principal::LOCAL_USER,
+        )
+        .unwrap();
+    let resumed = host.resume(session_id, Cancellation::new()).await.unwrap();
+    assert_eq!(resumed.assistant_message.as_deref(), Some("published"));
+    assert!(lab.workspace_path("notes.txt").exists());
+    assert_eq!(
+        span_writer(&lab, session_id, "notes.txt"),
+        Some(oath_core::restore::ChangeWriter::ChangeSet)
+    );
+}
+
+// A person's publish during a span is never the agent's, `PERSON_PUBLISH`, left
+// unless the person names it, though one of the session's own commands runs
+// with the folder writable beside it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_persons_publish_during_a_span_is_never_the_agents() {
+    let (lab, session_id, named, host) = run_naming_host(
+        |lab| lab.undo.set(true),
+        |named| {
+            let mut turns = implement_then_verify("PASS")(named);
+            turns.push(shell("sleep 3"));
+            turns.push(answer("slept"));
+            turns
+        },
+    )
+    .await;
+    assert!(!lab.workspace_path("notes.txt").exists());
+    let person = async {
+        // Once the turn's command runs, its span open.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        loop {
+            let running = !oath_store::repository::process::list_unended_for_session(
+                &lab.db.reader().unwrap(),
+                session_id,
+            )
+            .unwrap()
+            .is_empty();
+            if running {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the command never ran"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        let published = host
+            .publish_changeset(PERSON, session_id, named.changeset)
+            .await
+            .unwrap();
+        assert_eq!(published, oath_runtime::ChangesetPublication::Published);
+    };
+    let (slept, ()) = tokio::join!(
+        host.prompt(session_id, "wait a moment", Cancellation::new()),
+        person
+    );
+    assert_eq!(slept.unwrap().assistant_message.as_deref(), Some("slept"));
+    assert!(lab.workspace_path("notes.txt").exists());
+    assert_eq!(
+        span_writer(&lab, session_id, "notes.txt"),
+        Some(oath_core::restore::ChangeWriter::PersonPublish)
     );
 }

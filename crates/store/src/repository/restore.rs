@@ -1080,6 +1080,88 @@ pub fn open_points(
     Ok(out)
 }
 
+/// Every restore point still open, in any folder, oldest first: what a
+/// host's start reads at its step 8, closing a turn's span's and passing by a
+/// restore's own, which only the settling of its restore's journal closes (the
+/// milestone's 's).
+///
+/// # Errors
+///
+/// As [`blob`].
+pub fn all_open_points(connection: &Connection) -> StoreResult<Vec<RestorePoint>> {
+    let mut statement = connection.prepare(&format!(
+        "SELECT {POINT_COLUMNS} FROM restore_points WHERE status = 'OPEN' ORDER BY taken_at, id"
+    ))?;
+    let mut rows = statement.query([])?;
+    let mut out = Vec::new();
+    while let Some(row) = rows.next()? {
+        out.push(point_from_row(row)?);
+    }
+    Ok(out)
+}
+
+/// Whether a restore journal of the folder whose root workspace is
+/// `workspace_id`, or of a recorded folder that holds it or that it holds,
+/// is still unsettled, neither `COMPLETED` nor `ROLLED_BACK`: its folder
+/// may be half written, and a host's start closes no restore point there
+/// until the journal is settled.
+///
+/// # Errors
+///
+/// As [`blob`].
+pub fn unsettled_journal_in(
+    connection: &Connection,
+    workspace_id: WorkspaceId,
+) -> StoreResult<bool> {
+    let mut folders = super::instruction::overlapping_folders(connection, workspace_id)?;
+    folders.push(workspace_id);
+    let among = folders
+        .iter()
+        .map(|folder| format!("'{folder}'"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    Ok(connection
+        .query_row(
+            &format!(
+                "SELECT 1 FROM restore_journals WHERE workspace_id IN ({among})
+                   AND status NOT IN ('COMPLETED', 'ROLLED_BACK') LIMIT 1"
+            ),
+            [],
+            |_| Ok(()),
+        )
+        .optional()?
+        .is_some())
+}
+
+/// The ledger position of what caused `point_id`'s
+/// `workspace.restore_point.taken`, its span's `turn.started` or
+/// `turn.resumed`: committed before the scan that took the point began, so
+/// a span judged from it holds everything the scan's own start would, and
+/// more (the bound a host's start judges a point it closes by). `None` where
+/// neither event can be read.
+///
+/// # Errors
+///
+/// As [`blob`].
+pub fn opened_after(
+    connection: &Connection,
+    point_id: RestorePointId,
+) -> StoreResult<Option<oath_core::event::GlobalSeq>> {
+    let seq: Option<i64> = connection
+        .query_row(
+            "SELECT c.global_seq FROM events t JOIN events c ON c.id = t.causation_id
+             WHERE t.type = 'workspace.restore_point.taken'
+               AND json_extract(t.payload, '$.restore_point_id') = ?1
+             LIMIT 1",
+            [point_id.to_string()],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(seq
+        .and_then(|seq| u64::try_from(seq).ok())
+        .map(oath_core::event::GlobalSeq::new))
+}
+
 fn ordinal_to_sql(ordinal: usize) -> StoreResult<i64> {
     i64::try_from(ordinal)
         .map_err(|_| StoreError::corrupt(JOURNALS, "ordinal", format!("{ordinal} is too large")))

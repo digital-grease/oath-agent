@@ -831,6 +831,11 @@ pub struct InProcessSessionRuntime {
     memory: crate::memory::MemoryHost,
     /// Where a child's snapshot view is made, when the host makes views.
     workspaces: Option<Arc<oath_execution::isolation::WorkspaceService>>,
+    /// The host's restore points, where it keeps undo: a configuration
+    /// that asks for it (`RuntimeConfig::undo`) and a state directory to
+    /// keep the restore store. Held even with `[undo] enabled = false`, so a
+    /// host's start still closes the points an earlier host left open.
+    restore: Option<Arc<crate::restore_points::RestorePoints>>,
     config: RuntimeConfig,
     policy_warnings: Vec<String>,
     /// Why no session may work in the host's own folder, when none may: what a
@@ -1034,6 +1039,10 @@ impl InProcessSessionRuntime {
             None => None,
         };
 
+        // A checkpoint at the session's present, immediately before the
+        // message that triggers the root turn, so undoing the turn has its
+        // conversation's point to go back.
+        let checkpoint = self.checkpoint_before_turn(session_id);
         // A continuation is triggered by a durable event. The user's message is
         // committed before the turn starts, so a crash between the two leaves a
         // session with an unanswered message rather than a turn with no cause.
@@ -1125,6 +1134,7 @@ impl InProcessSessionRuntime {
             state,
             &instruction,
             trigger.id,
+            checkpoint,
             cancellation,
         )
         .await
@@ -1133,7 +1143,9 @@ impl InProcessSessionRuntime {
     /// Run the root's turn of `identity`'s session over `task`, triggered by
     /// `trigger`: a person's message, or the recovery that interrupted the
     /// task's last turn. Then its children, if it stopped to join them, and the
-    /// curation after it.
+    /// curation after it. `checkpoint` is the runtime checkpoint before the
+    /// turn, which its first restore point names.
+    #[allow(clippy::too_many_arguments)]
     async fn run_root_turn(
         &self,
         identity: &SessionIdentity,
@@ -1141,6 +1153,7 @@ impl InProcessSessionRuntime {
         state: TaskState,
         instruction: &str,
         trigger: oath_core::ids::EventId,
+        checkpoint: Option<oath_core::ids::CheckpointId>,
         cancellation: Cancellation,
     ) -> RuntimeResult<TurnOutcome> {
         let session_id = identity.session_id;
@@ -1188,6 +1201,7 @@ impl InProcessSessionRuntime {
             children: Some(&children),
             instruction_names: &self.config.instruction_names,
             disk_floor: &self.config.disk_floor,
+            restore: self.turn_points(checkpoint),
         };
         let outcome = runner
             .run(&handle, task, state, instruction, trigger)
@@ -1225,6 +1239,28 @@ impl InProcessSessionRuntime {
         // nothing of the session runs.
         self.checkpoint_quiescent(session_id);
         Ok(outcome)
+    }
+
+    /// What a root turn's runner takes its restore points with, where this
+    /// host takes them: `[undo] enabled`. `checkpoint` is the checkpoint before
+    /// the turn, which its first span names.
+    fn turn_points(
+        &self,
+        checkpoint: Option<oath_core::ids::CheckpointId>,
+    ) -> Option<crate::restore_points::TurnPoints<'_>> {
+        self.restore
+            .as_ref()
+            .filter(|points| points.enabled())
+            .map(|points| crate::restore_points::TurnPoints {
+                points,
+                checkpoint_id: checkpoint,
+            })
+    }
+
+    /// The host's restore points, where it keeps undo: what its start's
+    /// step 8 closes.
+    pub(crate) fn restore_points(&self) -> Option<&Arc<crate::restore_points::RestorePoints>> {
+        self.restore.as_ref()
     }
 
     /// Whether `outcome` waits on processes alone, and one of them has
@@ -1370,12 +1406,15 @@ impl InProcessSessionRuntime {
         let state =
             task_repo::get_state(&reader, task_id)?.ok_or(RuntimeError::TaskNotFound(task_id))?;
         drop(reader);
+        // Before the continuation, as before a person's message.
+        let checkpoint = self.checkpoint_before_turn(session_id);
         self.run_root_turn(
             &identity,
             task,
             state,
             &interruption.instruction,
             interruption.trigger,
+            checkpoint,
             cancellation,
         )
         .await
@@ -2236,6 +2275,9 @@ impl InProcessSessionRuntime {
             children: None,
             instruction_names: &self.config.instruction_names,
             disk_floor: &self.config.disk_floor,
+            // A child works in its view and takes no restore point: its
+            // runner's spans pass it by (`TurnRunner::open_span`).
+            restore: self.turn_points(None),
         };
         let outcome = within_grace(
             runner.run(
@@ -2622,6 +2664,7 @@ impl InProcessSessionRuntime {
                 children: Some(&children),
                 instruction_names: &self.config.instruction_names,
                 disk_floor: &self.config.disk_floor,
+                restore: self.turn_points(None),
             };
             return runner.resume(&handle, resumption).await;
         }
@@ -2670,6 +2713,9 @@ impl InProcessSessionRuntime {
             children: None,
             instruction_names: &self.config.instruction_names,
             disk_floor: &self.config.disk_floor,
+            // A child works in its view and takes no restore point: its
+            // runner's spans pass it by (`TurnRunner::open_span`).
+            restore: self.turn_points(None),
         };
         let outcome = within_grace(
             runner.resume(&scope.handle, resumption),
@@ -3395,6 +3441,16 @@ impl InProcessSessionRuntime {
         if let Some(curator) = curator {
             memory = memory.with_curator(curator);
         }
+        // The restore store, in the data directory a host gives as its
+        // state directory, where it keeps undo.
+        let restore_store = match (&config.undo, &config.state_dir) {
+            (Some(_), Some(dir)) => Some(Arc::new(oath_store::restore::RestoreStore::open(
+                oath_store::paths::restore_root(dir),
+                Arc::clone(&db),
+                Arc::clone(&clock),
+            )?)),
+            _ => None,
+        };
         let workspaces = config
             .state_dir
             .as_ref()
@@ -3409,10 +3465,27 @@ impl InProcessSessionRuntime {
                 // No change set publishes a path its root classifies as
                 // protected.
                 .map(|service| service.with_classifications(Arc::new(roots.directories())))
+                .map(|service| match &restore_store {
+                    Some(store) => service.with_restore_store(Arc::clone(store)),
+                    None => service,
+                })
                 .map(Arc::new)
                 .map_err(oath_execution::isolation::WorkspaceError::from)
             })
             .transpose()?;
+        let restore = match (&config.undo, &workspaces, restore_store) {
+            (Some(settings), Some(workspaces), Some(store)) => {
+                Some(Arc::new(crate::restore_points::RestorePoints::new(
+                    Arc::clone(&db),
+                    Arc::clone(&writer),
+                    Arc::clone(workspaces),
+                    store,
+                    Arc::clone(&clock),
+                    settings.clone(),
+                )?))
+            }
+            _ => None,
+        };
         let config_asks_a_person = config.asks_a_person;
         let mut built = Self {
             db,
@@ -3426,6 +3499,7 @@ impl InProcessSessionRuntime {
             python: None,
             memory,
             workspaces,
+            restore,
             config,
             policy_warnings,
             default_refusal,

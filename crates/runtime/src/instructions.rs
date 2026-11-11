@@ -180,11 +180,15 @@ impl ConfigFiles {
     }
 }
 
-/// The names in effect, and what was set aside on the way.
+/// The names in effect, `[undo]` as the files give it, and what was set
+/// aside on the way.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Loaded {
     /// The names.
     pub names: InstructionNames,
+    /// Undo's settings: the defaults, the system's keys over them and the
+    /// person's over those, each key on its own.
+    pub undo: crate::restore_points::UndoSettings,
     /// Each file set aside or key not read, and why, for the caller to
     /// report (unknown keys warn).
     pub notices: Vec<String>,
@@ -192,7 +196,11 @@ pub struct Loaded {
 
 /// The names `files` give: the person's list when their file gives one,
 /// else the system's, else `AGENTS.md` alone (an ordinary value the more
-/// specific layer gives). A project's `config.toml` is never read for them.
+/// specific layer gives); and `[undo]`, each of its keys the person's where
+/// their file gives it, else the system's, else its default. A project's
+/// `config.toml` is never read for either: a repository neither names the files
+/// that instruct an agent nor narrows what a person's undo keeps. A file set
+/// aside whole gives nothing.
 #[must_use]
 pub fn load(files: &ConfigFiles) -> Loaded {
     let mut out = Loaded::default();
@@ -200,24 +208,32 @@ pub fn load(files: &ConfigFiles) -> Loaded {
         if !path.exists() {
             continue;
         }
-        match read_config(path) {
-            Ok((Some(names), notices)) => {
-                out.names = names;
+        match read_config_values(path) {
+            Ok((values, notices)) => {
+                if let Some(names) = values.names {
+                    out.names = names;
+                }
+                out.undo = out.undo.with(&values.undo);
                 out.notices.extend(
                     notices
                         .into_iter()
                         .map(|n| format!("{}: {n}", path.display())),
                 );
             }
-            Ok((None, notices)) => out.notices.extend(
-                notices
-                    .into_iter()
-                    .map(|n| format!("{}: {n}", path.display())),
-            ),
             Err(why) => out.notices.push(format!("{}: {why}", path.display())),
         }
     }
     out
+}
+
+/// What one `config.toml` gives: its `[instructions] compatible`, and its
+/// `[undo]` keys, each absent where it gives none.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ConfigValues {
+    /// `[instructions] compatible`, with `AGENTS.md`.
+    pub names: Option<InstructionNames>,
+    /// `[undo]`'s keys.
+    pub undo: crate::restore_points::UndoKeys,
 }
 
 /// Read one `config.toml`: its `[instructions] compatible`, if it gives
@@ -226,9 +242,19 @@ pub fn load(files: &ConfigFiles) -> Loaded {
 /// # Errors
 ///
 /// Says why the file is set aside whole: unreadable, too large, not UTF-8
-/// or TOML, a `schema_version` that is not [`CONFIG_FILE_VERSION`], or a
-/// compatible name that is not a plain file name.
+/// or TOML, a `schema_version` that is not [`CONFIG_FILE_VERSION`], a
+/// compatible name that is not a plain file name, or an `[undo]` value
+/// that is not one ([`parse_config_values`]).
 pub fn read_config(path: &Path) -> Result<(Option<InstructionNames>, Vec<String>), String> {
+    read_config_values(path).map(|(values, notices)| (values.names, notices))
+}
+
+/// Read one `config.toml`, as [`read_config`] does, with its `[undo]`.
+///
+/// # Errors
+///
+/// As [`read_config`].
+pub fn read_config_values(path: &Path) -> Result<(ConfigValues, Vec<String>), String> {
     use std::io::Read as _;
     let mut bytes = Vec::new();
     std::fs::File::open(path)
@@ -238,7 +264,7 @@ pub fn read_config(path: &Path) -> Result<(Option<InstructionNames>, Vec<String>
         return Err(format!("larger than {MAX_CONFIG_FILE_BYTES} bytes"));
     }
     let text = String::from_utf8(bytes).map_err(|_| "not UTF-8".to_owned())?;
-    parse_config(&text)
+    parse_config_values(&text)
 }
 
 /// Read a `config.toml`'s text, as [`read_config`] does.
@@ -247,6 +273,20 @@ pub fn read_config(path: &Path) -> Result<(Option<InstructionNames>, Vec<String>
 ///
 /// As [`read_config`].
 pub fn parse_config(text: &str) -> Result<(Option<InstructionNames>, Vec<String>), String> {
+    parse_config_values(text).map(|(values, notices)| (values.names, notices))
+}
+
+/// Read a `config.toml`'s text: `[instructions]` and `[undo]`, a notice for
+/// each key this build does not read.
+///
+/// # Errors
+///
+/// Says why the file is set aside whole, as [`read_config`]; and for an
+/// `[undo]` value of the wrong type, a count that is not a whole number
+/// from 1, a size that is not one ([`crate::restore_points::parse_size`]),
+/// or a glob that is not one (a value of the wrong type sets the file aside
+/// whole, as `[instructions]` is).
+pub fn parse_config_values(text: &str) -> Result<(ConfigValues, Vec<String>), String> {
     let table: toml::Table =
         toml::from_str(text).map_err(|e| format!("not a configuration file: {}", e.message()))?;
     match table
@@ -259,12 +299,16 @@ pub fn parse_config(text: &str) -> Result<(Option<InstructionNames>, Vec<String>
     }
     let mut notices = Vec::new();
     for key in table.keys() {
-        if key != "schema_version" && key != "instructions" {
+        if key != "schema_version" && key != "instructions" && key != "undo" {
             notices.push(format!("`{key}` is not read by this build"));
         }
     }
+    let undo = match table.get("undo") {
+        Some(undo) => parse_undo(undo, &mut notices)?,
+        None => crate::restore_points::UndoKeys::default(),
+    };
     let Some(instructions) = table.get("instructions") else {
-        return Ok((None, notices));
+        return Ok((ConfigValues { names: None, undo }, notices));
     };
     let instructions = instructions
         .as_table()
@@ -275,7 +319,7 @@ pub fn parse_config(text: &str) -> Result<(Option<InstructionNames>, Vec<String>
         }
     }
     let Some(compatible) = instructions.get("compatible") else {
-        return Ok((None, notices));
+        return Ok((ConfigValues { names: None, undo }, notices));
     };
     let names = compatible
         .as_array()
@@ -287,7 +331,83 @@ pub fn parse_config(text: &str) -> Result<(Option<InstructionNames>, Vec<String>
                 .ok_or_else(|| "`instructions.compatible` lists something not a name".to_owned())
         })
         .collect::<Result<Vec<_>, _>>()?;
-    Ok((Some(InstructionNames::with_compatible(names)?), notices))
+    Ok((
+        ConfigValues {
+            names: Some(InstructionNames::with_compatible(names)?),
+            undo,
+        },
+        notices,
+    ))
+}
+
+/// `[undo]`'s keys: `enabled`, `keep_turns`, `keep_days`, `keep_bytes`,
+/// `keep_present_bytes`, `include` and `exclude`, any other set aside with a
+/// notice.
+fn parse_undo(
+    undo: &toml::Value,
+    notices: &mut Vec<String>,
+) -> Result<crate::restore_points::UndoKeys, String> {
+    let undo = undo
+        .as_table()
+        .ok_or_else(|| "`undo` is not a table".to_owned())?;
+    let mut keys = crate::restore_points::UndoKeys::default();
+    for (key, value) in undo {
+        let wrong = |what: &str| format!("`undo.{key}` {what}");
+        match key.as_str() {
+            "enabled" => {
+                keys.enabled = Some(
+                    value
+                        .as_bool()
+                        .ok_or_else(|| wrong("is not true or false"))?,
+                );
+            }
+            "keep_turns" | "keep_days" => {
+                let count = value
+                    .as_integer()
+                    .and_then(|n| u32::try_from(n).ok())
+                    .filter(|n| *n > 0)
+                    .ok_or_else(|| wrong("is not a whole number from 1"))?;
+                if key == "keep_turns" {
+                    keys.keep_turns = Some(count);
+                } else {
+                    keys.keep_days = Some(count);
+                }
+            }
+            "keep_bytes" | "keep_present_bytes" => {
+                let bytes = crate::restore_points::parse_size(value).map_err(|why| wrong(&why))?;
+                if key == "keep_bytes" {
+                    keys.keep_bytes = Some(bytes);
+                } else {
+                    keys.keep_present_bytes = Some(bytes);
+                }
+            }
+            "include" | "exclude" => {
+                let globs = value
+                    .as_array()
+                    .ok_or_else(|| wrong("is not a list"))?
+                    .iter()
+                    .map(|v| {
+                        v.as_str()
+                            .map(str::to_owned)
+                            .ok_or_else(|| wrong("lists something not a glob"))
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
+                if key == "include" {
+                    keys.include = Some(globs);
+                } else {
+                    keys.exclude = Some(globs);
+                }
+            }
+            _ => notices.push(format!("`undo.{key}` is not read by this build")),
+        }
+    }
+    // Each glob checked as a scan will match it, so a file whose globs are
+    // not globs is set aside whole rather than read in part.
+    oath_execution::isolation::restore::UndoPaths::new(
+        keys.include.as_deref().unwrap_or_default(),
+        keys.exclude.as_deref().unwrap_or_default(),
+    )?;
+    Ok(keys)
 }
 
 /// What the host reads instruction files and records their standing with.

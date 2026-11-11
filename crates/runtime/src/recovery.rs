@@ -17,7 +17,9 @@
 //!    session's deletion finished: its artifacts' content and its
 //!    evaluation copies;
 //! 7. children left in flight ended lost;
-//! 8. every turn still `RUNNING` ended `INTERRUPTED`;
+//! 8. every turn still `RUNNING` ended `INTERRUPTED`, then every restore
+//!    point of a turn's span a dead host left open closed by a scan of its
+//!    folder, `RECOVERY`, one whose folder cannot be reached left open;
 //! 9. every unsettled operation settled from what the earlier steps left;
 //! 10. every inference invocation still `STARTED` ended `UNKNOWN`;
 //! 11. grants swept: past their time `EXPIRED`, past their bound `INVALID`
@@ -292,8 +294,14 @@ impl HostRecovery {
         self.counts.turns_interrupted = count(running.len());
         // 7. Children.
         self.counts.children_lost = count(runtime.recover_children(&self.cause)?.len());
-        // 8. Turns.
+        // 8. Turns, then the restore points of their spans a dead host left
+        //    open, each closed by a scan of its folder, `RECOVERY`: never
+        //    stopping the start, a folder it cannot reach left open for the
+        //    next and for `oath doctor`.
         self.interrupt_turns()?;
+        if let Some(points) = runtime.restore_points() {
+            points.close_left_open(&self.cause);
+        }
         // 9. Operations, and then the remote tasks whose sends they were,
         //    when no remote agent ever named them.
         self.settle_operations(runtime)?;

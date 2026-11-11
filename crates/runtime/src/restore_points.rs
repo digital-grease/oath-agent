@@ -1,0 +1,1332 @@
+//! Taking and closing restore points at a root turn's spans.
+//!
+//! A **restore point** records one span of a root agent's work in its
+//! folder. A span begins at a root turn's `turn.started` and at each
+//! `turn.resumed`, and ends at its `turn.waiting` or `turn.completed`; what
+//! changed between the scan that took the point and the scan that closed
+//! it is the span's, each change kept with who could have made it
+//! (`oath_store::repository::restore_writers`).
+//!
+//! # The gate
+//!
+//! No operation of a span starts until its restore point is taken
+//! (`crate::turn`, `begin_operation`): a read waits too, so one rule holds
+//! without a list of which tools write. The opening scan runs on a thread
+//! of its own, beside the turn's first context compilation and model call,
+//! which write nothing, so in steady state it delays nothing; a resumed
+//! span's held calls run before any model call, so there it is waited for
+//! at once, its walk bounded at the resumed span's 15 seconds.
+//!
+//! # One sequence per folder, and no scan waiting on itself
+//!
+//! Each scan takes the folder's locks (`FolderLocks`: its scan lock and
+//! its publish lock, and every overlapping folder's, in one order),
+//! commits its row, its state and its restore point, tells the host's
+//! cache, and lets the locks go, all on the one thread that scanned. No
+//! thread ever holds a folder's locks while it asks for them again, which
+//! is the one way a `flock` held by an open file waits for ever in its own
+//! process: a span's close and the next span's opening, and two sessions'
+//! scans of one folder in one host, each take the locks on a thread of
+//! their own, the second waiting for the first to commit and let go.
+//!
+//! # When one cannot be taken
+//!
+//! A scan that cannot be stored or recorded records the restore point with
+//! coverage `NONE`, a full disk counted `DISK_FLOOR`, and the span runs. A
+//! store failing that far fails the turn's own commits soon after; a turn
+//! refused because its safety net failed would make undo's failure stop all
+//! work.
+//!
+//! # Who takes them
+//!
+//! A runtime built for a person's host, the command line's, the daemon's
+//! and the editor adapter's, sets [`UndoSettings`] from `[undo]` in the
+//! system's or the person's `config.toml`, on by default; one built by
+//! [`crate::RuntimeConfig::new`], for an embedding, a test or an evaluation
+//! lab, takes none unless asked. A child's turn, and a turn whose workspace is
+//! not its session's root, takes none.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+
+use oath_core::event::{DomainEvent, GlobalSeq, NewEvent, StreamRef};
+use oath_core::ids::{
+    AgentId, CheckpointId, EventId, PrincipalId, RestoreId, RestorePointId, SessionId, TaskId,
+    TurnId, WorkspaceId, WorkspaceScanId,
+};
+use oath_core::restore::{
+    ChangeCounts, ChangeListEntry, EntryKind, EntryState, NotKept, RestoreCoverage, RestorePoint,
+    RestorePointClosedBy, RestorePointReason, RestorePointStatus, WorkspaceScan,
+    WorkspaceScanStatus,
+};
+use oath_core::time::{Clock, Timestamp};
+use oath_execution::isolation::restore::{
+    FolderLocks, RestoreScan, ScanBounds, ScanRequest, UndoPaths, reached,
+};
+use oath_execution::isolation::{WorkspaceError, WorkspaceService};
+use oath_store::repository::restore as rows;
+use oath_store::repository::restore_writers::{self, SpanChange};
+use oath_store::restore::{RestoreStore, ScanState, state};
+use oath_store::{Database, DeferredCause, EventStore as _, EventWriter, StateMutation};
+
+use crate::error::{RuntimeError, RuntimeResult};
+
+/// How many turns and restores of a session undo keeps by default
+/// (`[undo] keep_turns`). **Provisional**: undo that reaches back days of work,
+/// and a bound a long session does not outgrow. Read here; applied by expiry,
+/// the milestone's.
+pub const KEEP_TURNS: u32 = 50;
+
+/// How many days undo keeps by default (`[undo] keep_days`). **Provisional**: a
+/// month, past which a person reaches for their repository's history rather
+/// than an agent's undo.
+pub const KEEP_DAYS: u32 = 30;
+
+/// How many bytes of a folder's past versions undo keeps by default
+/// (`[undo] keep_bytes`). **Provisional**, 2 GiB.
+pub const KEEP_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+
+/// What undo keeps, and whether it takes restore points at all: `[undo]`
+/// as the system's and the person's `config.toml` give it, the person's
+/// over the system's for each key.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UndoSettings {
+    /// Whether a restore point is taken before each span of a root turn's
+    /// work. `true` by default.
+    pub enabled: bool,
+    /// A session's latest turns and restores kept ([`KEEP_TURNS`]).
+    pub keep_turns: u32,
+    /// The days kept ([`KEEP_DAYS`]).
+    pub keep_days: u32,
+    /// A folder's past versions kept, in bytes ([`KEEP_BYTES`]).
+    pub keep_bytes: u64,
+    /// A folder's present content kept, in bytes: the scan's
+    /// `FOLDER_BOUND` (`oath_execution::isolation::restore::FOLDER_BOUND`),
+    /// past which it stores no new content for the folder.
+    pub keep_present_bytes: u64,
+    /// Globs a scan keeps whatever Git says.
+    pub include: Vec<String>,
+    /// Globs a scan leaves, `exclude` winning.
+    pub exclude: Vec<String>,
+    /// The scan's other bounds: the host's ([`ScanBounds::HOST`]); a test
+    /// gives smaller ones, so a rule is shown at a small bound.
+    pub bounds: ScanBounds,
+}
+
+impl UndoSettings {
+    /// The settings `[undo]` has with nothing given: on, bounds.
+    #[must_use]
+    pub fn host() -> Self {
+        Self {
+            enabled: true,
+            keep_turns: KEEP_TURNS,
+            keep_days: KEEP_DAYS,
+            keep_bytes: KEEP_BYTES,
+            keep_present_bytes: ScanBounds::HOST.folder_bytes,
+            include: Vec::new(),
+            exclude: Vec::new(),
+            bounds: ScanBounds::HOST,
+        }
+    }
+
+    /// The same settings, with `[undo]`'s keys that `keys` gives over them.
+    #[must_use]
+    pub fn with(mut self, keys: &UndoKeys) -> Self {
+        if let Some(enabled) = keys.enabled {
+            self.enabled = enabled;
+        }
+        if let Some(turns) = keys.keep_turns {
+            self.keep_turns = turns;
+        }
+        if let Some(days) = keys.keep_days {
+            self.keep_days = days;
+        }
+        if let Some(bytes) = keys.keep_bytes {
+            self.keep_bytes = bytes;
+        }
+        if let Some(bytes) = keys.keep_present_bytes {
+            self.keep_present_bytes = bytes;
+        }
+        if let Some(include) = &keys.include {
+            self.include.clone_from(include);
+        }
+        if let Some(exclude) = &keys.exclude {
+            self.exclude.clone_from(exclude);
+        }
+        self
+    }
+
+    /// The bounds a scan of a folder runs under: [`Self::bounds`], its
+    /// folder's present content [`Self::keep_present_bytes`].
+    #[must_use]
+    pub const fn scan_bounds(&self) -> ScanBounds {
+        ScanBounds {
+            folder_bytes: self.keep_present_bytes,
+            ..self.bounds
+        }
+    }
+
+    /// The person's `include` and `exclude`, as a scan matches them.
+    ///
+    /// # Errors
+    ///
+    /// Says which glob is not one, never quoting it.
+    pub fn paths(&self) -> Result<UndoPaths, String> {
+        UndoPaths::new(&self.include, &self.exclude)
+    }
+}
+
+impl Default for UndoSettings {
+    fn default() -> Self {
+        Self::host()
+    }
+}
+
+/// `[undo]`'s keys as one `config.toml` gives them, each absent where it
+/// gives none: read by `crate::instructions::parse_config_values` beside
+/// `[instructions]`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct UndoKeys {
+    /// `enabled`.
+    pub enabled: Option<bool>,
+    /// `keep_turns`.
+    pub keep_turns: Option<u32>,
+    /// `keep_days`.
+    pub keep_days: Option<u32>,
+    /// `keep_bytes`.
+    pub keep_bytes: Option<u64>,
+    /// `keep_present_bytes`.
+    pub keep_present_bytes: Option<u64>,
+    /// `include`.
+    pub include: Option<Vec<String>>,
+    /// `exclude`.
+    pub exclude: Option<Vec<String>>,
+}
+
+/// Read a size `[undo]` gives: a count of bytes, or a string of whole
+/// binary units, `"2GiB"`, `"512 MiB"`, `"64KiB"`, `"1TiB"` or `"10B"`.
+/// **Provisional**: writes `"2GiB"` and `"4GiB"`; binary units alone, so no
+/// size is read two ways. Never zero.
+///
+/// # Errors
+///
+/// Says why the value is not a size.
+pub fn parse_size(value: &toml::Value) -> Result<u64, String> {
+    let bytes = match value {
+        toml::Value::Integer(n) => u64::try_from(*n).map_err(|_| "is negative".to_owned())?,
+        toml::Value::String(text) => {
+            let text = text.trim();
+            let digits = text.chars().take_while(char::is_ascii_digit).count();
+            let (number, unit) = text.split_at(digits);
+            let number: u64 = number
+                .parse()
+                .map_err(|_| "names no whole number of bytes".to_owned())?;
+            let scale: u64 = match unit.trim() {
+                "" | "B" => 1,
+                "KiB" => 1 << 10,
+                "MiB" => 1 << 20,
+                "GiB" => 1 << 30,
+                "TiB" => 1 << 40,
+                _ => return Err("names a unit other than B, KiB, MiB, GiB or TiB".to_owned()),
+            };
+            number
+                .checked_mul(scale)
+                .ok_or_else(|| "is too large".to_owned())?
+        }
+        _ => return Err("is not a size".to_owned()),
+    };
+    if bytes == 0 {
+        return Err("is zero".to_owned());
+    }
+    Ok(bytes)
+}
+
+/// Whose span a restore point records.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SpanOf {
+    /// A root turn's span, begun at its start or at a resumption.
+    Turn {
+        /// The turn.
+        turn_id: TurnId,
+        /// `TURN_STARTED` or `TURN_RESUMED`.
+        reason: RestorePointReason,
+        /// A turn's first span: the checkpoint before its message.
+        checkpoint_id: Option<CheckpointId>,
+        /// The turn's task.
+        task_id: Option<TaskId>,
+        /// The root agent.
+        agent_id: AgentId,
+    },
+    /// A restore's own span, taken by the milestone's: the seam is built here,
+    /// and nothing takes one yet.
+    #[allow(dead_code)]
+    Restore {
+        /// The restore.
+        restore_id: RestoreId,
+    },
+}
+
+impl SpanOf {
+    const fn reason(&self) -> RestorePointReason {
+        match self {
+            Self::Turn { reason, .. } => *reason,
+            Self::Restore { .. } => RestorePointReason::Restore,
+        }
+    }
+
+    const fn turn_id(&self) -> Option<TurnId> {
+        match self {
+            Self::Turn { turn_id, .. } => Some(*turn_id),
+            Self::Restore { .. } => None,
+        }
+    }
+
+    const fn restore_id(&self) -> Option<RestoreId> {
+        match self {
+            Self::Turn { .. } => None,
+            Self::Restore { restore_id } => Some(*restore_id),
+        }
+    }
+
+    /// An event of the span, attributed as its turn's are.
+    fn event(
+        &self,
+        session_id: SessionId,
+        principal_id: PrincipalId,
+        workspace_id: WorkspaceId,
+        at: Timestamp,
+        payload: DomainEvent,
+    ) -> oath_core::event::NewEventBuilder {
+        let mut builder = NewEvent::builder(StreamRef::session(session_id), at, payload)
+            .principal(principal_id)
+            .session(session_id)
+            .workspace(workspace_id);
+        if let Self::Turn {
+            turn_id,
+            task_id,
+            agent_id,
+            ..
+        } = self
+        {
+            builder = builder.turn(*turn_id).agent(*agent_id);
+            if let Some(task_id) = task_id {
+                builder = builder.task(*task_id);
+            }
+        }
+        builder
+    }
+}
+
+/// What taking one restore point names, every identity and its time
+/// chosen before its scan begins, by the thread whose turn it is: so a
+/// ledger's identities do not depend on how its turn and its scan
+/// interleave.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Taking {
+    pub(crate) point_id: RestorePointId,
+    pub(crate) scan_id: WorkspaceScanId,
+    pub(crate) event_id: EventId,
+    pub(crate) session_id: SessionId,
+    pub(crate) principal_id: PrincipalId,
+    pub(crate) workspace_id: WorkspaceId,
+    pub(crate) of: SpanOf,
+    /// The span's `turn.started` or `turn.resumed`, which the taking is
+    /// caused by.
+    pub(crate) caused_by: EventId,
+    pub(crate) at: Timestamp,
+    /// Whether the span resumes a turn: its scan's time is then the
+    /// resumed span's bound.
+    pub(crate) resumed: bool,
+}
+
+/// What closing one restore point names, chosen before its scan begins.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Closing {
+    pub(crate) scan_id: WorkspaceScanId,
+    pub(crate) event_id: EventId,
+    pub(crate) closed_by: RestorePointClosedBy,
+    /// The turn's `turn.waiting` or `turn.completed`, or a host's
+    /// `recovery.started`.
+    pub(crate) caused_by: Option<EventId>,
+    pub(crate) at: Timestamp,
+}
+
+/// A restore point taken and recorded, open: what its close needs.
+#[derive(Debug, Clone)]
+pub(crate) struct Opened {
+    pub(crate) point_id: RestorePointId,
+    pub(crate) session_id: SessionId,
+    pub(crate) principal_id: PrincipalId,
+    pub(crate) workspace_id: WorkspaceId,
+    pub(crate) of: SpanOf,
+    /// The state the scan that took it recorded, `None` for a point taken
+    /// with nothing (`NONE`), whose span's changes cannot be known.
+    pub(crate) state: Option<Arc<ScanState>>,
+    /// Whether that scan stopped at a bound before it reached the whole
+    /// folder.
+    pub(crate) cut: bool,
+    /// The last ledger position committed before the scan that took it
+    /// began (contract for `restore_writers::Span`).
+    pub(crate) after: GlobalSeq,
+}
+
+/// Why a scan could not be stored or recorded, as its `NONE` record says
+/// it: a full disk counted `DISK_FLOOR`, and the rest in the host's log.
+#[derive(Debug)]
+struct Why {
+    full_disk: bool,
+    detail: String,
+}
+
+impl Why {
+    fn of_workspace(error: &WorkspaceError) -> Self {
+        let full_disk = match error {
+            WorkspaceError::Io(io) => full(io.kind()),
+            WorkspaceError::Store(store) => store_full(store),
+            _ => false,
+        };
+        Self {
+            full_disk,
+            detail: error.to_string(),
+        }
+    }
+
+    fn of_store(error: &oath_store::StoreError) -> Self {
+        Self {
+            full_disk: store_full(error),
+            detail: error.to_string(),
+        }
+    }
+
+    fn not_kept(&self) -> BTreeMap<NotKept, u64> {
+        if self.full_disk {
+            BTreeMap::from([(NotKept::DiskFloor, 1)])
+        } else {
+            BTreeMap::new()
+        }
+    }
+}
+
+fn full(kind: std::io::ErrorKind) -> bool {
+    matches!(
+        kind,
+        std::io::ErrorKind::StorageFull | std::io::ErrorKind::QuotaExceeded
+    )
+}
+
+fn store_full(error: &oath_store::StoreError) -> bool {
+    match error {
+        oath_store::StoreError::Io { source, .. } => full(source.kind()),
+        _ => false,
+    }
+}
+
+/// What a close does when its scan cannot be made.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WhenUnscanned {
+    /// A span's close: the point is closed with a scan recorded `NONE`, its
+    /// changes unknown.
+    CloseWithNothing,
+    /// A host's start: the point is left open, logged, for the next start
+    /// that reaches its folder and for `oath doctor`, and the host starts.
+    LeaveOpen,
+}
+
+/// The host's restore points: the folders' scans, the restore store and the
+/// ledger, shared by every turn the host runs.
+#[derive(Debug)]
+pub(crate) struct RestorePoints {
+    db: Arc<Database>,
+    writer: Arc<EventWriter>,
+    workspaces: Arc<WorkspaceService>,
+    store: Arc<RestoreStore>,
+    clock: Arc<dyn Clock>,
+    settings: UndoSettings,
+    paths: UndoPaths,
+}
+
+impl RestorePoints {
+    /// The host's restore points, its folders scanned by `workspaces`,
+    /// whose restore store is `store`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError::Configuration`] for an `include` or
+    /// `exclude` glob that is not one.
+    pub(crate) fn new(
+        db: Arc<Database>,
+        writer: Arc<EventWriter>,
+        workspaces: Arc<WorkspaceService>,
+        store: Arc<RestoreStore>,
+        clock: Arc<dyn Clock>,
+        settings: UndoSettings,
+    ) -> RuntimeResult<Self> {
+        let paths = settings.paths().map_err(RuntimeError::Configuration)?;
+        Ok(Self {
+            db,
+            writer,
+            workspaces,
+            store,
+            clock,
+            settings,
+            paths,
+        })
+    }
+
+    /// Whether a root turn's spans take restore points (`[undo] enabled`).
+    pub(crate) const fn enabled(&self) -> bool {
+        self.settings.enabled
+    }
+
+    /// The restore store.
+    pub(crate) fn store(&self) -> &Arc<RestoreStore> {
+        &self.store
+    }
+
+    /// The identities and time of a taking, chosen now.
+    pub(crate) fn taking(
+        &self,
+        session_id: SessionId,
+        principal_id: PrincipalId,
+        workspace_id: WorkspaceId,
+        of: SpanOf,
+        caused_by: EventId,
+        resumed: bool,
+    ) -> Taking {
+        Taking {
+            point_id: self.writer.ids().next(),
+            scan_id: self.writer.ids().next(),
+            event_id: self.writer.ids().next(),
+            session_id,
+            principal_id,
+            workspace_id,
+            of,
+            caused_by,
+            at: self.clock.now(),
+            resumed,
+        }
+    }
+
+    /// The identities and time of a close, chosen now.
+    pub(crate) fn closing(
+        &self,
+        closed_by: RestorePointClosedBy,
+        caused_by: Option<EventId>,
+    ) -> Closing {
+        Closing {
+            scan_id: self.writer.ids().next(),
+            event_id: self.writer.ids().next(),
+            closed_by,
+            caused_by,
+            at: self.clock.now(),
+        }
+    }
+
+    /// Begin taking a restore point on a thread of its own, beside what its
+    /// turn does next: a span whose [`Span::taken`] is the gate.
+    pub(crate) fn open(self: &Arc<Self>, taking: Taking) -> Span {
+        let points = Arc::clone(self);
+        Span {
+            taking: Some(tokio::task::spawn_blocking(move || {
+                points.take(&taking, None).0
+            })),
+            taken: None,
+        }
+    }
+
+    /// Close `span`'s restore point once its turn's `turn.waiting` or
+    /// `turn.completed` is committed (`closing.caused_by`), on a thread of
+    /// its own, waiting for its taking first: a span that ended with no
+    /// operation waits for its scan before its close.
+    pub(crate) async fn close(self: &Arc<Self>, mut span: Span, closing: Closing) {
+        let Some(opened) = span.taken().await.cloned() else {
+            return;
+        };
+        let points = Arc::clone(self);
+        let closed = tokio::task::spawn_blocking(move || {
+            // The span's end committed, its closing scan not recorded: a host
+            // killed here leaves the point open, which the next start closes
+            // `RECOVERY`.
+            oath_core::failpoint!("restore_point.closing");
+            drop(points.close_point(
+                &opened,
+                &closing,
+                &BTreeMap::new(),
+                None,
+                WhenUnscanned::CloseWithNothing,
+            ));
+        })
+        .await;
+        if let Err(error) = closed {
+            tracing::warn!(%error, "a restore point's close did not finish; the next start closes it");
+        }
+    }
+
+    /// The scan a span's restore point is taken or closed by.
+    fn request(&self, workspace_id: WorkspaceId, resumed: bool) -> ScanRequest {
+        ScanRequest {
+            workspace_id,
+            bounds: self.settings.scan_bounds(),
+            resumed,
+            undo: self.paths.clone(),
+        }
+    }
+
+    /// The ledger's last position now, or before the first.
+    fn head(&self) -> oath_store::StoreResult<GlobalSeq> {
+        Ok(oath_store::SqliteEventStore::from_writer(&self.writer)
+            .head()?
+            .unwrap_or(GlobalSeq::new(0)))
+    }
+
+    /// Take a restore point for `taking`: the folder's locks, the scan, and in
+    /// one last commit its row, its state, what it holds, the point and
+    /// `workspace.restore_point.taken`; then the cache told and the locks let
+    /// go, or, under `held`, given back. A scan that cannot be stored or
+    /// recorded is recorded with coverage `NONE`. Returns the point, `None`
+    /// only where not even that could be recorded, and the locks given back for
+    /// a caller that held them.
+    pub(crate) fn take(
+        &self,
+        taking: &Taking,
+        held: Option<FolderLocks>,
+    ) -> (Option<Opened>, Option<FolderLocks>) {
+        let holding = held.is_some();
+        let (opened, locks) = self.take_locked(taking, held);
+        // Locks it took itself go as it returns, its scan committed and the
+        // cache told: none is ever held past its scan on this thread.
+        (opened, locks.filter(|_| holding))
+    }
+
+    fn take_locked(
+        &self,
+        taking: &Taking,
+        held: Option<FolderLocks>,
+    ) -> (Option<Opened>, Option<FolderLocks>) {
+        let locks = match held.map_or_else(|| self.workspaces.lock_folder(taking.workspace_id), Ok)
+        {
+            Ok(locks) => locks,
+            Err(error) => {
+                tracing::warn!(%error, folder = %taking.workspace_id,
+                    "a restore point's folder could not be locked; it is recorded with nothing");
+                return (self.record_none(taking, &Why::of_workspace(&error)), None);
+            }
+        };
+        let after = match self.head() {
+            Ok(after) => after,
+            Err(error) => {
+                return (
+                    self.record_none(taking, &Why::of_store(&error)),
+                    Some(locks),
+                );
+            }
+        };
+        let request = self.request(taking.workspace_id, taking.resumed);
+        let mut scan = match self.workspaces.scan_folder_holding(locks, &request) {
+            Ok(scan) => scan,
+            Err(error) => {
+                tracing::warn!(%error, folder = %taking.workspace_id,
+                    "a restore point's scan failed; it is recorded with nothing and the span runs");
+                // The scan let its locks go: taken again for the record,
+                // on this thread, which holds none now.
+                let locks = self.workspaces.lock_folder(taking.workspace_id).ok();
+                return (self.record_none(taking, &Why::of_workspace(&error)), locks);
+            }
+        };
+        match self.commit_taken(taking, &scan) {
+            Ok(recorded) => {
+                if let Err(error) = self.workspaces.remember_scan(&scan, &recorded) {
+                    tracing::debug!(%error, "the folder's cache was not written; the next scan reads every file once");
+                }
+                let opened = Opened {
+                    point_id: taking.point_id,
+                    session_id: taking.session_id,
+                    principal_id: taking.principal_id,
+                    workspace_id: taking.workspace_id,
+                    of: taking.of,
+                    cut: scan.cut(),
+                    state: Some(Arc::new(std::mem::take(&mut scan.state))),
+                    after,
+                };
+                (Some(opened), scan.release())
+            }
+            Err(error) => {
+                tracing::warn!(%error, folder = %taking.workspace_id,
+                    "a restore point's scan could not be recorded; it is recorded with nothing");
+                let locks = scan.release();
+                (self.record_none(taking, &Why::of_store(&error)), locks)
+            }
+        }
+    }
+
+    /// A scan's row, its state stored whole or as a difference from the
+    /// folder's latest stored state (never from a scan that stored
+    /// nothing), and the mutations that record it and move what the folder
+    /// holds (contract).
+    fn scan_record(
+        &self,
+        scan: &RestoreScan,
+        scan_id: WorkspaceScanId,
+        at: Timestamp,
+    ) -> oath_store::StoreResult<(WorkspaceScan, Vec<StateMutation>)> {
+        let latest = scan.latest.as_ref();
+        let (whole, bytes) = state::next_blob(latest, &scan.state);
+        let (digest, _) = self.store.put(&bytes)?;
+        let seq = rows::latest_scan(&self.db.reader()?, scan.workspace_id)?
+            .map_or(1, |latest| latest.seq + 1);
+        let row = WorkspaceScan {
+            id: scan_id,
+            workspace_id: scan.workspace_id,
+            seq,
+            whole,
+            state_digest: Some(digest),
+            status: WorkspaceScanStatus::Kept,
+            coverage: scan.coverage,
+            not_kept: scan.not_kept.clone(),
+            entries: scan.state.len() as u64,
+            stored_bytes: scan.stored_bytes,
+            taken_at: at,
+        };
+        let changes = latest.map_or_else(ScanState::new, |latest| latest.state.clone());
+        let changes = changes.holder_changes(&scan.state);
+        let mutations = vec![
+            StateMutation::InsertWorkspaceScan(Box::new(row.clone())),
+            StateMutation::HoldRestoreContents {
+                workspace_id: scan.workspace_id,
+                seq,
+                changes,
+            },
+        ];
+        Ok((row, mutations))
+    }
+
+    /// A scan that stored nothing, recorded `NONE` with why, next in the
+    /// folder's sequence.
+    fn none_record(
+        &self,
+        workspace_id: WorkspaceId,
+        scan_id: WorkspaceScanId,
+        why: &Why,
+        at: Timestamp,
+    ) -> oath_store::StoreResult<WorkspaceScan> {
+        let seq =
+            rows::latest_scan(&self.db.reader()?, workspace_id)?.map_or(1, |latest| latest.seq + 1);
+        Ok(WorkspaceScan {
+            id: scan_id,
+            workspace_id,
+            seq,
+            whole: true,
+            state_digest: None,
+            status: WorkspaceScanStatus::Kept,
+            coverage: RestoreCoverage::None,
+            not_kept: why.not_kept(),
+            entries: 0,
+            stored_bytes: 0,
+            taken_at: at,
+        })
+    }
+
+    /// The restore point `taking` records, as its scan found the folder.
+    fn point(
+        taking: &Taking,
+        coverage: RestoreCoverage,
+        left_out: Vec<oath_core::restore::LeftOutDirectory>,
+    ) -> RestorePoint {
+        RestorePoint {
+            id: taking.point_id,
+            workspace_id: taking.workspace_id,
+            session_id: taking.session_id,
+            turn_id: taking.of.turn_id(),
+            restore_id: taking.of.restore_id(),
+            reason: taking.of.reason(),
+            status: RestorePointStatus::Open,
+            coverage,
+            opened_scan_id: taking.scan_id,
+            closed_scan_id: None,
+            closed_by: None,
+            checkpoint_id: match taking.of {
+                SpanOf::Turn { checkpoint_id, .. } => checkpoint_id,
+                SpanOf::Restore { .. } => None,
+            },
+            changes: None,
+            changes_digest: None,
+            left_out,
+            overlapped_session_ids: Vec::new(),
+            taken_at: taking.at,
+            closed_at: None,
+        }
+    }
+
+    /// `workspace.restore_point.taken` for `point`, opened by `scan`.
+    fn taken_event(taking: &Taking, scan: &WorkspaceScan, point: &RestorePoint) -> NewEvent {
+        let kept = scan
+            .entries
+            .saturating_sub(scan.not_kept.values().sum::<u64>().min(scan.entries));
+        let ignored = point
+            .left_out
+            .iter()
+            .filter(|directory| directory.why == NotKept::Ignored)
+            .count();
+        taking
+            .of
+            .event(
+                taking.session_id,
+                taking.principal_id,
+                taking.workspace_id,
+                taking.at,
+                DomainEvent::RestorePointTaken(oath_core::event::RestorePointTaken {
+                    restore_point_id: point.id,
+                    workspace_id: point.workspace_id,
+                    turn_id: point.turn_id,
+                    restore_id: point.restore_id,
+                    reason: point.reason,
+                    scan_id: scan.id,
+                    coverage: point.coverage,
+                    kept,
+                    not_kept: scan.not_kept.clone(),
+                    left_out: u32::try_from(ignored).unwrap_or(u32::MAX),
+                }),
+            )
+            .id(taking.event_id)
+            .caused_by(taking.caused_by)
+            .build()
+    }
+
+    /// Commit a taking's scan and its point, every content it reused
+    /// checked again in the same transaction (`commit_naming`).
+    fn commit_taken(
+        &self,
+        taking: &Taking,
+        scan: &RestoreScan,
+    ) -> oath_store::StoreResult<WorkspaceScan> {
+        let (row, mut mutations) = self.scan_record(scan, taking.scan_id, taking.at)?;
+        let point = Self::point(taking, scan.coverage, scan.left_out.clone());
+        let event = Self::taken_event(taking, &row, &point);
+        mutations.push(StateMutation::InsertRestorePoint(Box::new(point)));
+        self.store.commit_naming(
+            &self.writer,
+            &scan.reused,
+            &mut |digest| scan.restage(digest),
+            &mut || vec![(event.clone(), mutations.clone())],
+        )?;
+        Ok(row)
+    }
+
+    /// Record `taking`'s point with coverage `NONE` and why, the span
+    /// running. `None` where even that could not be recorded: the store is
+    /// failing, and the span runs with no point.
+    fn record_none(&self, taking: &Taking, why: &Why) -> Option<Opened> {
+        let recorded = self
+            .none_record(taking.workspace_id, taking.scan_id, why, taking.at)
+            .and_then(|row| {
+                let point = Self::point(taking, RestoreCoverage::None, Vec::new());
+                let event = Self::taken_event(taking, &row, &point);
+                self.writer.commit(
+                    event,
+                    vec![
+                        StateMutation::InsertWorkspaceScan(Box::new(row)),
+                        StateMutation::InsertRestorePoint(Box::new(point)),
+                    ],
+                )
+            });
+        match recorded {
+            Ok(_) => {
+                tracing::warn!(reason = %why.detail, folder = %taking.workspace_id,
+                    "a restore point was recorded with nothing; the span's folder cannot be put back");
+                Some(Opened {
+                    point_id: taking.point_id,
+                    session_id: taking.session_id,
+                    principal_id: taking.principal_id,
+                    workspace_id: taking.workspace_id,
+                    of: taking.of,
+                    state: None,
+                    cut: true,
+                    after: GlobalSeq::new(0),
+                })
+            }
+            Err(error) => {
+                tracing::warn!(%error, reason = %why.detail, folder = %taking.workspace_id,
+                    "a restore point could not be recorded at all; the span runs with none");
+                None
+            }
+        }
+    }
+
+    /// Close `opened` by a scan of its folder: the span's changes, the
+    /// difference between the scan that took it and this one, each with who
+    /// could have made it, its change list stored and what undoing it needs,
+    /// and the other sessions whose turns ran in the folder during it,
+    /// committed in one last commit with the scan and
+    /// `workspace.restore_point.closed`. `restored` is, for a restore's own
+    /// span, the entry the restore wrote at each path it wrote ('s). Returns
+    /// the locks given back for a caller that held them, and whether the point
+    /// was closed.
+    pub(crate) fn close_point(
+        &self,
+        opened: &Opened,
+        closing: &Closing,
+        restored: &BTreeMap<String, Option<EntryState>>,
+        held: Option<FolderLocks>,
+        when_unscanned: WhenUnscanned,
+    ) -> (Option<FolderLocks>, bool) {
+        let holding = held.is_some();
+        let (locks, closed) = self.close_locked(opened, closing, restored, held, when_unscanned);
+        (locks.filter(|_| holding), closed)
+    }
+
+    fn close_locked(
+        &self,
+        opened: &Opened,
+        closing: &Closing,
+        restored: &BTreeMap<String, Option<EntryState>>,
+        held: Option<FolderLocks>,
+        when_unscanned: WhenUnscanned,
+    ) -> (Option<FolderLocks>, bool) {
+        let locks = match held.map_or_else(|| self.workspaces.lock_folder(opened.workspace_id), Ok)
+        {
+            Ok(locks) => locks,
+            Err(error) => {
+                tracing::warn!(%error, point = %opened.point_id,
+                    "a restore point's folder could not be locked; it is left open");
+                return (None, false);
+            }
+        };
+        let request = self.request(opened.workspace_id, false);
+        let scanned = self.workspaces.scan_folder_holding(locks, &request);
+        let until = self.head().ok();
+        let mut scan = match scanned {
+            Ok(scan) => scan,
+            Err(error) => {
+                if when_unscanned == WhenUnscanned::LeaveOpen {
+                    tracing::warn!(%error, point = %opened.point_id, folder = %opened.workspace_id,
+                        "a restore point's folder could not be scanned; it is left open for the \
+                         next start that reaches it");
+                    return (None, false);
+                }
+                tracing::warn!(%error, point = %opened.point_id,
+                    "a restore point's closing scan failed; it is closed with nothing");
+                let locks = self.workspaces.lock_folder(opened.workspace_id).ok();
+                let closed = self.close_none(opened, closing, &Why::of_workspace(&error), until);
+                return (locks, closed);
+            }
+        };
+        match self.commit_closed(opened, closing, restored, &scan, until) {
+            Ok(recorded) => {
+                if let Err(error) = self.workspaces.remember_scan(&scan, &recorded) {
+                    tracing::debug!(%error, "the folder's cache was not written; the next scan reads every file once");
+                }
+                (scan.release(), true)
+            }
+            Err(error) => {
+                let locks = scan.release();
+                if when_unscanned == WhenUnscanned::LeaveOpen {
+                    tracing::warn!(%error, point = %opened.point_id,
+                        "a restore point's close could not be recorded; it is left open");
+                    return (locks, false);
+                }
+                tracing::warn!(%error, point = %opened.point_id,
+                    "a restore point's close could not be recorded; it is closed with nothing");
+                let closed = self.close_none(opened, closing, &Why::of_store(&error), until);
+                (locks, closed)
+            }
+        }
+    }
+
+    /// The writers' span of `opened`, ending at `until`.
+    fn writers_span(opened: &Opened, until: Option<GlobalSeq>) -> restore_writers::Span {
+        restore_writers::Span {
+            session_id: opened.session_id,
+            workspace_id: opened.workspace_id,
+            after: opened.after,
+            until,
+            restore: opened.of.restore_id(),
+        }
+    }
+
+    /// Commit a close: its scan, its change list and the point closed.
+    fn commit_closed(
+        &self,
+        opened: &Opened,
+        closing: &Closing,
+        restored: &BTreeMap<String, Option<EntryState>>,
+        scan: &RestoreScan,
+        until: Option<GlobalSeq>,
+    ) -> oath_store::StoreResult<WorkspaceScan> {
+        let span = Self::writers_span(opened, until);
+        let entries = match &opened.state {
+            Some(found) => {
+                let changes = span_changes(found, opened.cut, &scan.state, scan.cut());
+                let reader = self.db.reader()?;
+                let writers = restore_writers::change_writers(
+                    &reader,
+                    &span,
+                    &changes
+                        .iter()
+                        .map(|(path, _, left)| SpanChange {
+                            path,
+                            left: left.as_ref(),
+                        })
+                        .collect::<Vec<_>>(),
+                    restored,
+                )?;
+                changes
+                    .into_iter()
+                    .zip(writers)
+                    .map(|((path, found, left), writer)| ChangeListEntry {
+                        path,
+                        found,
+                        left,
+                        writer,
+                    })
+                    .collect()
+            }
+            // Taken with nothing: no state to tell the span's changes by.
+            None => Vec::new(),
+        };
+        let changes_digest = if entries.is_empty() {
+            None
+        } else {
+            Some(self.store.put(&state::encode_change_list(&entries)?)?.0)
+        };
+        let overlapped = restore_writers::overlapped_sessions(&self.db.reader()?, &span)?;
+        let (row, mut mutations) = self.scan_record(scan, closing.scan_id, closing.at)?;
+        let close = rows::RestorePointClose {
+            point_id: opened.point_id,
+            closed_scan_id: row.id,
+            closed_by: closing.closed_by,
+            closed_at: closing.at,
+            // Never better than the point's own: the store keeps the worse
+            // of the two scans', so one taken with nothing stays `NONE`.
+            coverage: scan.coverage,
+            changes: state::change_counts(&entries),
+            changes_digest,
+            needs: state::needed(&entries),
+            overlapped_session_ids: overlapped,
+        };
+        let event = self.closed_event(opened, closing, &close);
+        mutations.push(StateMutation::CloseRestorePoint(Box::new(close)));
+        self.store.commit_naming(
+            &self.writer,
+            &scan.reused,
+            &mut |digest| scan.restage(digest),
+            &mut || vec![(event.clone(), mutations.clone())],
+        )?;
+        Ok(row)
+    }
+
+    /// Close `opened` with a scan recorded `NONE`: its changes unknown.
+    fn close_none(
+        &self,
+        opened: &Opened,
+        closing: &Closing,
+        why: &Why,
+        until: Option<GlobalSeq>,
+    ) -> bool {
+        let recorded = self
+            .none_record(opened.workspace_id, closing.scan_id, why, closing.at)
+            .and_then(|row| {
+                let overlapped = self.db.reader().and_then(|reader| {
+                    restore_writers::overlapped_sessions(
+                        &reader,
+                        &Self::writers_span(opened, until),
+                    )
+                });
+                let close = rows::RestorePointClose {
+                    point_id: opened.point_id,
+                    closed_scan_id: row.id,
+                    closed_by: closing.closed_by,
+                    closed_at: closing.at,
+                    coverage: RestoreCoverage::None,
+                    changes: ChangeCounts::default(),
+                    changes_digest: None,
+                    needs: Vec::new(),
+                    overlapped_session_ids: overlapped.unwrap_or_default(),
+                };
+                let event = self.closed_event(opened, closing, &close);
+                self.writer.commit(
+                    event,
+                    vec![
+                        StateMutation::InsertWorkspaceScan(Box::new(row)),
+                        StateMutation::CloseRestorePoint(Box::new(close)),
+                    ],
+                )
+            });
+        match recorded {
+            Ok(_) => true,
+            Err(error) => {
+                tracing::warn!(%error, point = %opened.point_id, reason = %why.detail,
+                    "a restore point could not be closed; it is left open for the next start");
+                false
+            }
+        }
+    }
+
+    /// `workspace.restore_point.closed` for `close`.
+    fn closed_event(
+        &self,
+        opened: &Opened,
+        closing: &Closing,
+        close: &rows::RestorePointClose,
+    ) -> NewEvent {
+        let mut builder = opened
+            .of
+            .event(
+                opened.session_id,
+                opened.principal_id,
+                opened.workspace_id,
+                closing.at,
+                DomainEvent::RestorePointClosed(oath_core::event::RestorePointClosed {
+                    restore_point_id: close.point_id,
+                    scan_id: close.closed_scan_id,
+                    closed_by: close.closed_by,
+                    changes: close.changes.clone(),
+                }),
+            )
+            .id(closing.event_id);
+        if let Some(cause) = closing.caused_by {
+            builder = builder.caused_by(cause);
+        }
+        builder.build()
+    }
+
+    /// A host's start, its step 8, with root turns interrupted: every restore
+    /// point of a turn's span a dead host left open closed by a scan of its
+    /// folder, `RECOVERY`, caused by `recovery.started`, its span judged from
+    /// the `turn.started` or `turn.resumed` that began it to now, so changes
+    /// the person made while no host ran are counted with it (the person may
+    /// name any to be left). A restore's own span is passed by: only the
+    /// settling of its restore's journal closes it ('s). Never stops the start:
+    /// a point whose folder cannot be reached, moved, unmounted or unreadable,
+    /// or whose state cannot be read, is left open and logged, for the next
+    /// start that reaches it and for `oath doctor`. Returns how many it closed.
+    pub(crate) fn close_left_open(&self, cause: &DeferredCause) -> usize {
+        let open = match self
+            .db
+            .reader()
+            .and_then(|reader| rows::all_open_points(&reader))
+        {
+            Ok(open) => open,
+            Err(error) => {
+                tracing::warn!(%error, "the restore points a dead host left open could not be read");
+                return 0;
+            }
+        };
+        let mut closed = 0;
+        for point in open {
+            // A restore's own span is its restore's to close.
+            if point.restore_id.is_some() {
+                continue;
+            }
+            // Nor is any point closed over a folder a restore may have half
+            // written: its journal's settling comes first.
+            match self
+                .db
+                .reader()
+                .and_then(|reader| rows::unsettled_journal_in(&reader, point.workspace_id))
+            {
+                Ok(false) => {}
+                Ok(true) => {
+                    tracing::warn!(point = %point.id, folder = %point.workspace_id,
+                        "a restore point is left open while a restore of its folder is unsettled");
+                    continue;
+                }
+                Err(error) => {
+                    tracing::warn!(%error, point = %point.id,
+                        "a restore point's folder's restores could not be read; it is left open");
+                    continue;
+                }
+            }
+            match self.opened_of(&point) {
+                Ok(Some(opened)) => {
+                    let caused_by = match cause.id() {
+                        Ok(cause) => cause,
+                        Err(error) => {
+                            tracing::warn!(%error, "recovery's start could not be recorded");
+                            return closed;
+                        }
+                    };
+                    let closing = self.closing(RestorePointClosedBy::Recovery, caused_by);
+                    if self
+                        .close_point(
+                            &opened,
+                            &closing,
+                            &BTreeMap::new(),
+                            None,
+                            WhenUnscanned::LeaveOpen,
+                        )
+                        .1
+                    {
+                        closed += 1;
+                    }
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    tracing::warn!(%error, point = %point.id,
+                        "a restore point a dead host left open could not be read; it is left open");
+                }
+            }
+        }
+        if closed > 0 {
+            tracing::info!(
+                count = closed,
+                "closed the restore points a dead host left open"
+            );
+        }
+        closed
+    }
+
+    /// What closing a stored open point needs: its opening scan's state,
+    /// read from the sequence, and the position its span is judged from,
+    /// a turn's span's or a restore's own.
+    fn opened_of(&self, point: &RestorePoint) -> RuntimeResult<Option<Opened>> {
+        let reader = self.db.reader()?;
+        let scan = rows::scan(&reader, point.opened_scan_id)?.ok_or_else(|| {
+            RuntimeError::NotFound(format!("the scan that took restore point {}", point.id))
+        })?;
+        let of = match (point.turn_id, point.restore_id) {
+            (Some(turn_id), _) => {
+                let turn = oath_store::repository::session::get_turn(&reader, turn_id)?
+                    .ok_or_else(|| RuntimeError::NotFound(format!("turn {turn_id}")))?;
+                SpanOf::Turn {
+                    turn_id,
+                    reason: point.reason,
+                    checkpoint_id: point.checkpoint_id,
+                    task_id: turn.task_id,
+                    agent_id: turn.agent_id.unwrap_or(turn.root_agent_id),
+                }
+            }
+            (None, Some(restore_id)) => SpanOf::Restore { restore_id },
+            (None, None) => return Ok(None),
+        };
+        let session = oath_store::repository::session::get(&reader, point.session_id)?
+            .ok_or(RuntimeError::SessionNotFound(point.session_id))?;
+        let after = rows::opened_after(&reader, point.id)?.unwrap_or(GlobalSeq::new(0));
+        drop(reader);
+        let (state, cut) = if scan.state_digest.is_some() && point.coverage != RestoreCoverage::None
+        {
+            let found = self.store.state_at(point.workspace_id, scan.seq)?.state;
+            let cut = stored_cut(&scan, &found);
+            (Some(Arc::new(found)), cut)
+        } else {
+            (None, true)
+        };
+        Ok(Some(Opened {
+            point_id: point.id,
+            session_id: point.session_id,
+            principal_id: session.principal_id,
+            workspace_id: point.workspace_id,
+            of,
+            state,
+            cut,
+            after,
+        }))
+    }
+}
+
+/// Whether a stored scan stopped at a bound: the folder's own root is
+/// counted once among its `PAST_BOUND`s whenever its walk was cut, beyond
+/// the entries its state records so (contract).
+fn stored_cut(scan: &WorkspaceScan, state: &ScanState) -> bool {
+    let recorded = state
+        .iter()
+        .filter(|(_, entry)| entry.not_kept == Some(NotKept::PastBound))
+        .count() as u64;
+    scan.not_kept.get(&NotKept::PastBound).copied().unwrap_or(0) > recorded
+}
+
+/// What a root turn's runner takes its restore points with (`crate::turn`):
+/// the host's, and the checkpoint before the turn, which the turn's first
+/// span names. A runner with none takes none: a child's, a lab's, an
+/// embedding's, or a host's with `[undo] enabled = false`.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct TurnPoints<'a> {
+    pub(crate) points: &'a Arc<RestorePoints>,
+    pub(crate) checkpoint_id: Option<CheckpointId>,
+}
+
+/// A root turn's span, its restore point being taken or taken: what the
+/// gate waits on, and what its close closes.
+#[derive(Debug)]
+pub(crate) struct Span {
+    taking: Option<tokio::task::JoinHandle<Option<Opened>>>,
+    taken: Option<Option<Opened>>,
+}
+
+impl Span {
+    /// Wait until its restore point is taken, or recorded with nothing, or
+    /// could not be recorded at all: the gate no operation of the span
+    /// passes before.
+    pub(crate) async fn taken(&mut self) -> Option<&Opened> {
+        if let Some(taking) = self.taking.take() {
+            let taken = match taking.await {
+                Ok(taken) => taken,
+                Err(error) => {
+                    tracing::warn!(%error, "a restore point's taking did not finish; the span runs with none");
+                    None
+                }
+            };
+            self.taken = Some(taken);
+        }
+        self.taken.as_ref().and_then(Option::as_ref)
+    }
+}
+
+/// Whether a span changed the entry at a path: its kind, mode, size,
+/// content, link target or why it was not kept; and, for an entry whose
+/// content was not kept, a file's or a secret's identity, so a change to
+/// one is seen and said though never restored. A file rewritten with the same
+/// content and bits is no change.
+fn changed(found: &EntryState, left: &EntryState) -> bool {
+    if found.kind != left.kind
+        || found.mode != left.mode
+        || found.size != left.size
+        || found.digest != left.digest
+        || found.link_target != left.link_target
+        || found.not_kept != left.not_kept
+    {
+        return true;
+    }
+    found.digest.is_none()
+        && matches!(found.kind, EntryKind::File | EntryKind::Secret)
+        && found.identity != left.identity
+}
+
+/// A span's changes, in path order: each path the scan that took its
+/// restore point (`found`) and the one that closed it (`left`) both
+/// reached, whose entry differs or is there in one alone ("Neither scan, no
+/// change"). A path either scan did not reach, under a directory it did not
+/// enter or keep, or past where a cut scan stopped, is no change at all, never
+/// an addition or a deletion: so an ignored directory that crosses its bound
+/// during the span changes as itself, left `IGNORED`, and nothing under it
+/// reads as deleted.
+pub(crate) fn span_changes(
+    found: &ScanState,
+    found_cut: bool,
+    left: &ScanState,
+    left_cut: bool,
+) -> Vec<(String, Option<EntryState>, Option<EntryState>)> {
+    let paths: BTreeSet<&str> = found
+        .iter()
+        .map(|(path, _)| path)
+        .chain(left.iter().map(|(path, _)| path))
+        .collect();
+    let mut out = Vec::new();
+    for path in paths {
+        if !reached(found, found_cut, path) || !reached(left, left_cut, path) {
+            continue;
+        }
+        let (was, now) = (found.get(path), left.get(path));
+        let differs = match (was, now) {
+            (Some(was), Some(now)) => changed(was, now),
+            (None, None) => false,
+            _ => true,
+        };
+        if differs {
+            out.push((path.to_owned(), was.cloned(), now.cloned()));
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests;

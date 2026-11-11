@@ -271,6 +271,11 @@ pub(crate) struct TurnRunner<'a> {
     /// The free space a turn needs on the disk holding the store, read
     /// before it starts and at each iteration.
     pub(crate) disk_floor: &'a crate::disk::DiskFloor,
+    /// The host's restore points, for a root turn of a host that takes them: a
+    /// restore point at each span of the turn's work in its folder, and the
+    /// gate no operation of a span passes before its point is taken. `None` for
+    /// a child's turn, which works in its view, and for a host that takes none.
+    pub(crate) restore: Option<crate::restore_points::TurnPoints<'a>>,
 }
 
 /// Runs a session's children, and follows its remote tasks, while its
@@ -384,6 +389,10 @@ struct TurnProgress {
     /// What the turn's answers that could not be taken came to, cut off or
     /// empty.
     answers: Answers,
+    /// This span's restore point, being taken or taken, for a root turn of
+    /// a host that takes them: the gate every operation of the span waits on,
+    /// and what the span's end closes.
+    span: Option<crate::restore_points::Span>,
 }
 
 /// How many continuations an answer cut off at its output limit is given,
@@ -572,6 +581,16 @@ impl TurnRunner<'_> {
             ));
         }
         let started = self.writer.commit_all(batch)?.remove(0);
+        // The span's restore point, taken on a thread of its own beside the
+        // turn's first compilation and model call, which write nothing.
+        let span = self.open_span(
+            handle,
+            turn_id,
+            task.id,
+            oath_core::restore::RestorePointReason::TurnStarted,
+            started.id,
+            false,
+        );
 
         let mut progress = TurnProgress {
             task,
@@ -602,6 +621,7 @@ impl TurnRunner<'_> {
             view_route: None,
             instructions: None,
             answers: Answers::default(),
+            span,
         };
         progress.output_contract = self.output_contract(&progress.task)?;
         progress.notice = self.notices(handle, turn_id, &progress.task)?;
@@ -623,7 +643,104 @@ impl TurnRunner<'_> {
         let stop = self
             .iterate(handle, turn_id, &mut progress, instruction, &mut budget)
             .await;
-        self.finish(handle, turn_id, progress, &budget, stop)
+        self.finish_closing(handle, turn_id, progress, &budget, stop)
+            .await
+    }
+
+    /// [`Self::finish`], then the span's restore point closed by a scan
+    /// right after the turn's `turn.waiting` or `turn.completed`; one whose end
+    /// was not committed is left open, for the next start to close.
+    async fn finish_closing(
+        &self,
+        handle: &SessionHandle,
+        turn_id: TurnId,
+        mut progress: TurnProgress,
+        budget: &TurnBudget,
+        stop: Result<LoopOutcome, StopReason>,
+    ) -> RuntimeResult<TurnOutcome> {
+        let span = progress.span.take();
+        let mut ended = None;
+        let finished = self.finish(handle, turn_id, progress, budget, stop, &mut ended);
+        self.close_span(turn_id, span, ended).await;
+        finished
+    }
+
+    /// Begin taking this span's restore point, for a root turn of a host
+    /// that takes them: a child's turn, and one whose workspace is not its
+    /// session's root, takes none.
+    fn open_span(
+        &self,
+        handle: &SessionHandle,
+        turn_id: TurnId,
+        task_id: oath_core::ids::TaskId,
+        reason: oath_core::restore::RestorePointReason,
+        caused_by: EventId,
+        resumed: bool,
+    ) -> Option<crate::restore_points::Span> {
+        let restore = self.restore.as_ref()?;
+        if handle.agent_id != handle.root_agent_id {
+            return None;
+        }
+        // The checkpoint before the turn, which only its first span's
+        // runner carries: a resumption's carries none.
+        let checkpoint_id = restore.checkpoint_id;
+        let taking = restore.points.taking(
+            handle.session_id,
+            handle.principal_id,
+            handle.workspace_id,
+            crate::restore_points::SpanOf::Turn {
+                turn_id,
+                reason,
+                checkpoint_id,
+                task_id: Some(task_id),
+                agent_id: handle.agent_id,
+            },
+            caused_by,
+            resumed,
+        );
+        Some(restore.points.open(taking))
+    }
+
+    /// The gate: wait until this span's restore point is taken, or recorded
+    /// with nothing, before anything of an operation starts.
+    async fn restore_gate(&self, progress: &mut TurnProgress) {
+        if let Some(span) = progress.span.as_mut() {
+            span.taken().await;
+        }
+    }
+
+    /// Close `span`'s restore point once the turn's end, `ended`, is
+    /// committed: `WAITED` for a turn that waits, `ENDED` for one that
+    /// ended. A turn whose end was not committed leaves it open, its
+    /// taking waited for, for the next start to close `RECOVERY`.
+    async fn close_span(
+        &self,
+        turn_id: TurnId,
+        span: Option<crate::restore_points::Span>,
+        ended: Option<EventId>,
+    ) {
+        let (Some(mut span), Some(restore)) = (span, self.restore.as_ref()) else {
+            return;
+        };
+        let status = self
+            .writer
+            .database()
+            .reader()
+            .and_then(|reader| oath_store::repository::session::get_turn(&reader, turn_id))
+            .ok()
+            .flatten()
+            .map(|turn| turn.status);
+        let Some(ended) = ended else {
+            span.taken().await;
+            return;
+        };
+        let closed_by = if status == Some(TurnStatus::Waiting) {
+            oath_core::restore::RestorePointClosedBy::Waited
+        } else {
+            oath_core::restore::RestorePointClosedBy::Ended
+        };
+        let closing = restore.points.closing(closed_by, Some(ended));
+        restore.points.close(span, closing).await;
     }
 
     /// Record why the loop stopped, and report it.
@@ -634,6 +751,7 @@ impl TurnRunner<'_> {
         progress: TurnProgress,
         budget: &TurnBudget,
         stop: Result<LoopOutcome, StopReason>,
+        ended: &mut Option<EventId>,
     ) -> RuntimeResult<TurnOutcome> {
         let (outcome, failure) = match stop {
             Ok(outcome) => (outcome, None),
@@ -676,7 +794,7 @@ impl TurnRunner<'_> {
         if outcome == LoopOutcome::Waiting {
             // Not an ending: `turn.waiting` names what the turn waits for, and
             // `turn.completed` waits for the real end.
-            self.commit(
+            let waited = self.commit(
                 NewEvent::builder(
                     StreamRef::turn(turn_id),
                     self.clock.now(),
@@ -702,6 +820,8 @@ impl TurnRunner<'_> {
                 .caused_by(progress.last_event),
                 vec![StateMutation::WaitTurn { turn_id }],
             )?;
+            // The span ends here.
+            *ended = Some(waited.id);
             if !progress.held_sign_ins.is_empty() {
                 // The wait on a sign-in is committed, its held calls still
                 // `REQUESTED` and nothing of them sent (item 10).
@@ -730,6 +850,8 @@ impl TurnRunner<'_> {
                 .caused_by(progress.last_event),
                 vec![StateMutation::CompleteTurn { turn_id, status }],
             )?;
+            // The span ends here.
+            *ended = Some(completed.id);
             // The grants a task bounded end with it, not at the next start.
             if progress.state.status.is_terminal() {
                 crate::grant_sweep::sweep_session(
@@ -1380,6 +1502,17 @@ impl TurnRunner<'_> {
             .caused_by(caused_by),
             vec![StateMutation::ResumeTurn { turn_id }],
         )?;
+        // A new span begins: what the person did while the turn waited is not
+        // the agent's. Its scan is bounded at the resumed span's time, since
+        // the calls the wait held run before any model call and wait for it.
+        let span = self.open_span(
+            handle,
+            turn_id,
+            task.id,
+            oath_core::restore::RestorePointReason::TurnResumed,
+            resumed.id,
+            true,
+        );
 
         let mut progress = TurnProgress {
             task,
@@ -1410,6 +1543,7 @@ impl TurnRunner<'_> {
             view_route: None,
             instructions: None,
             answers: Answers::default(),
+            span,
         };
         progress.output_contract = self.output_contract(&progress.task)?;
         // A resumed turn reads its folder's instruction files again: what it
@@ -1728,7 +1862,8 @@ impl TurnRunner<'_> {
                     .await
             }
         };
-        self.finish(handle, turn_id, progress, &budget, stop)
+        self.finish_closing(handle, turn_id, progress, &budget, stop)
+            .await
     }
 
     /// The loop proper: plan, route, compile, invoke, act, decide.
@@ -3569,7 +3704,8 @@ impl TurnRunner<'_> {
         let mut ended = self
             .end_networks_before_taint(handle, progress, false)
             .await;
-        self.begin_operation(handle, turn_id, progress, operation_id, call, &prepared)?;
+        self.begin_operation(handle, turn_id, progress, operation_id, call, &prepared)
+            .await?;
         // The integration an MCP call is to, should its server refuse it as
         // needing a sign-in.
         let mcp_integration = prepared.mcp_integration();
@@ -3678,7 +3814,7 @@ impl TurnRunner<'_> {
 
     /// Journal an authorized call's authorization, then its start:
     /// `operation.authorized`, with its grants, before `operation.started`.
-    fn begin_operation(
+    async fn begin_operation(
         &self,
         handle: &SessionHandle,
         turn_id: TurnId,
@@ -3687,6 +3823,9 @@ impl TurnRunner<'_> {
         call: &oath_inference::contract::ToolCall,
         prepared: &crate::tools::PreparedCall,
     ) -> Result<(), StopReason> {
+        // The gate: nothing of an operation starts, a read's included, before
+        // its span's restore point is taken.
+        self.restore_gate(progress).await;
         progress.last_event = self
             .commit(
                 NewEvent::builder(
