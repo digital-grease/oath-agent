@@ -26,7 +26,7 @@ From the top:
   paused, cancelling, or held (and why); the session's tokens so far and
   its cost, `not priced` for a model whose prices you did not declare
   (never a cost of zero) or `plan` for a ChatGPT plan; and the context's
-  fill, `ctx 34% ███░░░░░`, drawn as a warning from 80% and an alarm from
+  fill as of the last turn's end, `ctx 34% ███░░░░░`, drawn as a warning from 80% and an alarm from
   95%. At its right, what the client has to tell you: a search's count, a
   copy, `restart to apply` once the daemon's configuration or executable
   changed, or the keys of the pane you are in. Short of room it leaves out
@@ -148,8 +148,9 @@ brings it back.
 
 ## Opening a changed file
 
-A tool call that changed a file names it with its first changed line, as
-`tool patch src/lib.rs:12`. Select it in the transcript and press `o` to
+A `patch` call names the file it changed with its first changed line, as
+`tool patch src/lib.rs:12`; a file a command changed is not named, and
+`:changes` does not list it. Select the call in the transcript and press `o` to
 open the file in your editor at that line. The file is the session's folder
 joined with the path the call named, and one that resolves anywhere outside
 the folder, by `..` or a link, is not opened.
@@ -329,22 +330,24 @@ open_wait = true      # false starts a graphical editor and does not wait for it
 title = true          # false leaves the terminal's title alone
 
 [notify]
-bell = true           # ring the terminal's bell when a question arrives and when a turn ends
+bell = true           # ring the terminal's bell when a question arrives and when the main turn ends
 command = ["notify-send", "--app-name=oath"]  # run by the daemon for each
 ```
 
 The client sets the terminal's title to the session's short id and its
-state: `waiting` while a question waits, `finished` after a turn ends until
-your next key, so a tab or a `tmux` window says which session wants you.
+state: `waiting` while a question waits, `finished` after a turn of the
+session's main agent ends until your next key, so a tab or a `tmux` window says which session wants you.
 Your terminal's own title comes back when the client leaves.
 
 `[notify] command` is a program of yours the daemon runs, without a shell,
-once for each question and once for each turn's end, given three more
-arguments: `waiting` or `finished`, the session's short id, and one line
+once for each question and once for each end of a turn of the session's
+main agent (not a child agent's), given three more arguments: `waiting` or `finished`, the session's short id, and one line
 such as `asks to allow process.exec` or `turn completed`, never what you or
 the agent wrote. It runs outside the sandbox with the daemon's environment
 and no credential, and is ended after 10 seconds. It never answers anything:
-a question waits for you however long it waits.
+the agent's question waits for you however long it waits, and an approval
+left unanswered for a day lapses, which refuses its call; a notifier
+answers neither.
 
 The client uses the sixteen colours every terminal has, and no colour at all
 with `color = false` or the `NO_COLOR` variable set.

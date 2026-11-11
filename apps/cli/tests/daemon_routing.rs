@@ -598,22 +598,37 @@ fn a_command_naming_its_own_host_runs_here_and_is_refused_beside_a_daemon() {
 }
 
 // A command that reads, with no daemon serving, reads the store in process and
-// starts none.
+// starts none: a listing of sessions, and, of grants and standing answers.
 #[test]
 fn a_read_with_no_daemon_serving_starts_none() {
     let lab = Lab::new();
+    // A daemon a read wrongly started is ended, never left behind.
+    let _started = Detached(lab.path("data"));
     lab.succeed(&["store", "init"]);
-    let listed = lab.oath(&["session", "list"]);
-    assert!(
-        listed.status.success(),
-        "{}",
-        String::from_utf8_lossy(&listed.stderr)
-    );
-    assert!(!String::from_utf8_lossy(&listed.stderr).contains("started a daemon"));
-    assert!(
-        oath_daemon::HostRecord::read(&lab.path("data")).is_none(),
-        "no host took the lock"
-    );
+    for read in [
+        &["session", "list"][..],
+        &["grant", "list"],
+        &["policy", "rules"],
+    ] {
+        let listed = lab.oath(read);
+        assert!(
+            listed.status.success(),
+            "{read:?}: {}",
+            String::from_utf8_lossy(&listed.stderr)
+        );
+        assert!(
+            !String::from_utf8_lossy(&listed.stderr).contains("started a daemon"),
+            "{read:?}"
+        );
+        assert!(
+            oath_daemon::HostRecord::read(&lab.path("data")).is_none(),
+            "{read:?}: no host took the lock"
+        );
+        assert!(
+            std::os::unix::net::UnixStream::connect(lab.socket()).is_err(),
+            "{read:?}: no daemon serves"
+        );
+    }
 }
 
 // A daemon keeps the variable its own `--credential-env` names for a live model

@@ -1052,12 +1052,20 @@ fn verify(cli: &crate::Cli, plan: &Plan) -> Result<(), CliError> {
         .endpoint
         .clone()
         .unwrap_or_else(|| default_endpoint(plan.kind).to_owned());
-    if let Err(serving) = crate::refuse_if_a_daemon_is_serving(cli) {
+    // The probe is a host of its own on the store a serving daemon writes,
+    // and that daemon read its deployments at its start, so it cannot
+    // probe this one for setup either: nothing is sent, and the person is
+    // told what was not done and how to do it. A probe through the daemon
+    // needs a request the protocol does not have.
+    if let Err(CliError::DaemonIsServing { endpoint: serving }) =
+        crate::refuse_if_a_daemon_is_serving(cli)
+    {
         return Err(CliError::Usage(format!(
-            "the files are written, and the deployment is not yet verified: {serving}. Run \
-             `oath model probe {}` once it has stopped; it reads the new deployment when it \
-             next starts",
-            plan.deployment
+            "the files are written, and {deployment} is not yet verified: a daemon serves \
+             this data directory at {serving}, and setup cannot probe beside it. Stop it with \
+             `oath daemon stop`, then run `oath model probe {deployment}`; the daemon reads \
+             the new deployment when it next starts, as `oath` starts it",
+            deployment = plan.deployment
         )));
     }
     println!("Probing {}...", plan.deployment);

@@ -171,6 +171,11 @@ fn a_file_changed_appeared_or_gone_since_the_start_is_marked_by_its_bytes() {
     let integration = lab.write("integrations/notes.toml", "schema_version = 1\n");
     assert_eq!(changed(&mut watch), std::slice::from_ref(&integration));
 
+    // Looked at again with nothing moved: the integration's own `stat` is
+    // taken, so what follows is noticed by its directory, not by a file
+    // first listed at the last look.
+    assert_eq!(changed(&mut watch), std::slice::from_ref(&integration));
+
     // A profile appeared in its directory, alone; then went again.
     let arriving = lab.write("profiles/arriving.toml", "schema_version = 1\n");
     assert_eq!(changed(&mut watch), [integration.clone(), arriving.clone()]);
@@ -192,6 +197,32 @@ fn a_file_changed_appeared_or_gone_since_the_start_is_marked_by_its_bytes() {
     assert_eq!(changed(&mut watch), want);
     assert_eq!(entry(watch.look(), &credentials).status, FileStatus::Absent);
     assert!(watch.started().files.iter().all(|f| !f.changed));
+}
+
+// A profile that appears in the profiles' directory after the start, every
+// other file and directory as the last look left it, is marked: the directory
+// is watched, so the file it gained is read.
+#[test]
+fn a_profile_that_appears_after_the_start_is_noticed_by_its_directory() {
+    let lab = Lab::new();
+    lab.write("models.toml", MODELS);
+    // The directory there already, so the file it gains changes it alone,
+    // not the person's directory above it.
+    std::fs::create_dir_all(lab.person().join("profiles")).unwrap();
+    let mut watch = Watch::start(
+        lab.sources(),
+        Overrides::default(),
+        HostDirectories::default(),
+    );
+    // The first look reads every file once and takes each `stat`; the
+    // second finds nothing moved.
+    assert!(changed(&mut watch).is_empty());
+    assert!(changed(&mut watch).is_empty());
+
+    let arriving = lab.write("profiles/arriving.toml", "schema_version = 1\n");
+    assert_eq!(changed(&mut watch), std::slice::from_ref(&arriving));
+    let latest = watch.look().clone();
+    assert_eq!(entry(&latest, &arriving).kind, FileKind::Profile);
 }
 
 // A file that changed and would refuse a start says so, with the error it would

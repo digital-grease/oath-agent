@@ -50,7 +50,8 @@ cache = true
   `~/.cache/oath/build-cache`, outside every folder, with `CARGO_HOME`,
   `UV_CACHE_DIR`, `PIP_CACHE_DIR`, `npm_config_cache`, `GOMODCACHE` and
   `GOCACHE` pointed into it, so a second build needs no download.
-  `cache_environment` names others. Every session's sandboxes share it.
+  `cache_environment` replaces those six with the variables it names,
+  each a directory inside the cache. Every session's sandboxes share it.
   `oath sandbox cache clear` empties it, and `oath doctor` says how large
   it is.
 

@@ -21,10 +21,13 @@ from its own documentation; both launch the same command line, `oath acp`,
 with nothing in its environment of its own.
 
 The `env` is empty on purpose. The daemon `oath acp` starts, or finds
-serving, keeps a fixed environment of its own, whatever started it, so a
-key exported in the shell you started Neovim from is not one the daemon
-reads. Store a key where the daemon looks instead, with
-`oath model key set <deployment>` (see [First run](first-run.md)).
+serving, keeps a fixed environment of its own, whatever started it. A key
+exported in the shell you started Neovim from reaches it only when your
+`credentials.toml` names that variable as a key's `environment`, and only
+when `oath acp` itself starts the daemon: never through the user service,
+and never one already serving. Store the key where the daemon always looks
+instead, with `oath model key set <deployment>` (see
+[First run](first-run.md)).
 
 ### agentic.nvim
 

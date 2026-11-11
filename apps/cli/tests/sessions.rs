@@ -289,6 +289,39 @@ fn oath_in_a_folder_starts_no_session_until_a_prompt_and_then_opens_it() {
     assert_eq!(objective.trim(), long[..200].trim(), "{shown}");
 }
 
+// A session opened again shows its last exchange once, as its recap, and
+// nothing before it: what the attach replays to make the recap is held until it
+// is caught up, never drawn as it arrives.
+#[test]
+fn a_reopened_sessions_replay_is_held_and_its_last_exchange_shown_once() {
+    let lab = Lab::new();
+    let _daemon = lab.daemon(&lab.path("m.json"));
+    lab.shell("other", &[], "fix the build\n", "the build is fixed");
+    let continued = lab.shell("other", &[], "and the tests\n", "answered again");
+    assert!(continued.contains("> and the tests"), "{continued}");
+
+    let opened = lab.shell("other", &[], "", "(caught up");
+    let recap = opened
+        .split("(the last exchange)\n")
+        .nth(1)
+        .unwrap_or_else(|| panic!("no recap: {opened}"));
+    assert!(recap.starts_with("> and the tests\n"), "{opened}");
+    assert_eq!(
+        opened.matches("answered again").count(),
+        1,
+        "the last answer once: {opened}"
+    );
+    assert_eq!(
+        opened.matches("> and the tests").count(),
+        1,
+        "the last prompt once: {opened}"
+    );
+    assert!(
+        !opened.contains("the build is fixed"),
+        "no earlier exchange: {opened}"
+    );
+}
+
 // `last` names the newest session by last activity in the current folder, a
 // short id names its session, `oath <session>` opens it; a listing in a folder
 // with sessions is that folder's and says so, elsewhere every folder's; and

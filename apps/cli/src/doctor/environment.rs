@@ -166,21 +166,22 @@ fn daemon_findings(cli: &Cli, endpoint: &Endpoint) -> Vec<EnvironmentFinding> {
 }
 
 /// `executable_replaced`, where the file the daemon's record names is not
-/// the one it started from, by device, inode, size and change time, or is
-/// gone; `now` is that file's metadata, `None` when it cannot be read.
+/// the one it started from, by device, inode and size, or is gone; `now` is
+/// that file's metadata, `None` when it cannot be read. The record's own
+/// rule, [`oath_daemon::HostRecord::executable_replaced_by`], which `oath
+/// status` and the daemon's notice use: a change of the change time alone,
+/// a hard link made or a `chmod`, is no replacement.
 pub(super) fn executable_replaced(
     record: &oath_daemon::HostRecord,
     now: Option<&std::fs::Metadata>,
 ) -> Option<EnvironmentFinding> {
-    let what = match now {
-        None => "is gone",
-        Some(now)
-            if oath_daemon::host_lock::ExecutableIdentity::of(now)
-                != record.executable_identity =>
-        {
-            "was replaced"
-        }
-        Some(_) => return None,
+    if !record.executable_replaced_by(now) {
+        return None;
+    }
+    let what = if now.is_some() {
+        "was replaced"
+    } else {
+        "is gone"
     };
     Some(EnvironmentFinding::new(
         FindingKind::ExecutableReplaced,
@@ -514,6 +515,51 @@ mod tests {
         std::fs::remove_file(&binary).unwrap();
         let found = executable_replaced(&record, now(&binary).as_ref()).unwrap();
         assert!(found.detail.contains("is gone"), "{found:?}");
+    }
+
+    // A hard link made or a `chmod` moves only the file's change time, which is
+    // no replacement; doctor judges it by the one rule `oath status` and the
+    // daemon's notice use, so they never disagree.
+    #[test]
+    fn a_hard_link_or_a_chmod_is_no_replacement_for_doctor_as_for_status() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let binary = dir.path().join("oath");
+        std::fs::write(&binary, b"build one").unwrap();
+        let started =
+            oath_daemon::host_lock::ExecutableIdentity::of(&std::fs::metadata(&binary).unwrap());
+        let record = oath_daemon::HostRecord {
+            version: 1,
+            role: oath_daemon::HostRole::Daemon,
+            pid: 4242,
+            process_started: 1,
+            executable: binary.clone(),
+            // Recorded a moment before the link and the `chmod`, so its
+            // change time differs from the file's now however coarse the
+            // file system's clock is.
+            executable_identity: oath_daemon::host_lock::ExecutableIdentity {
+                changed_nanos: started.changed_nanos - 1,
+                ..started
+            },
+            environment: Vec::new(),
+            started_at: oath_core::time::Timestamp::from_unix_nanos(0).unwrap(),
+            heartbeat_at: oath_core::time::Timestamp::from_unix_nanos(0).unwrap(),
+            inherited: None,
+        };
+        std::fs::hard_link(&binary, dir.path().join("another name")).unwrap();
+        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let now = std::fs::metadata(&binary).unwrap();
+        assert_ne!(
+            oath_daemon::host_lock::ExecutableIdentity::of(&now),
+            record.executable_identity,
+            "the change time moved"
+        );
+        assert!(!record.executable_replaced(), "status: the same file");
+        assert_eq!(
+            executable_replaced(&record, Some(&now)),
+            None,
+            "doctor: the same file"
+        );
     }
 
     // `--redact` replaces each folder by a digest of it, the home by `~`, and

@@ -221,10 +221,22 @@ impl HostRecord {
     /// what a daemon tells its clients.
     #[must_use]
     pub fn executable_replaced(&self) -> bool {
-        std::fs::metadata(&self.executable).map_or(true, |found| {
+        self.executable_replaced_by(std::fs::metadata(&self.executable).ok().as_ref())
+    }
+
+    /// [`Self::executable_replaced`]'s rule, for a caller that read the
+    /// file's metadata itself, as doctor does to say whether it was
+    /// replaced or is gone: `now` is the metadata of the file at the path
+    /// the executable was started from, `None` where there is none or it
+    /// cannot be read. Judged by [`ExecutableIdentity::same_file`], never
+    /// the change time, so `oath status`, the daemon's notice and doctor
+    /// never disagree.
+    #[must_use]
+    pub fn executable_replaced_by(&self, now: Option<&std::fs::Metadata>) -> bool {
+        now.is_none_or(|found| {
             !self
                 .executable_identity
-                .same_file(&ExecutableIdentity::of(&found))
+                .same_file(&ExecutableIdentity::of(found))
         })
     }
 

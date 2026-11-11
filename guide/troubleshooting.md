@@ -86,8 +86,10 @@ editor.
 
 A `401` with no answer from the provider itself usually means a proxy
 between here and the endpoint removed the credential, not that you must
-sign in again. A `402` and a missing model fall back to the next deployment
-and hold the failing one out for a while. A server that ran out of memory
+sign in again. A `402` falls back to the next deployment and holds the
+failing one out until the daemon restarts (on a ChatGPT plan, for ten
+minutes and then one try). A missing model falls back and holds the failing
+one out for ten minutes, then tries it once. A server that ran out of memory
 says so: a smaller context or batch may help.
 
 ## A task that waits for you

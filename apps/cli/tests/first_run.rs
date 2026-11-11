@@ -873,3 +873,63 @@ fn setup_run_again_with_a_new_key_keeps_it_though_the_files_say_the_same() {
     assert_eq!(person.file("credentials.toml"), credentials);
     assert!(!text.contains(KEY) && !text.contains(stale), "{text}");
 }
+
+// Beside a serving daemon setup writes its files but cannot probe, since the
+// probe is a host of its own on the daemon's store and that daemon reads the
+// new deployment only when it next starts. It says so plainly at its end, how
+// to verify the deployment and that the daemon reads it at its next start,
+// exits non-zero, and never sends the probe.
+#[test]
+fn setup_beside_a_serving_daemon_writes_the_files_and_says_how_to_verify_them() {
+    let person = Person::new();
+    let stub = anthropic_stub();
+    let endpoint = stub.endpoint(Wire::Messages);
+    // Something answers at the daemon's socket, which is what setup, as
+    // every command that would be a host of its own, takes for a serving
+    // daemon.
+    let socket = oath_store::paths::socket_path(&person.path("run/oath"));
+    std::fs::create_dir_all(socket.parent().unwrap()).unwrap();
+    let _daemon = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    let output = person.run(
+        &[
+            "setup",
+            "--provider",
+            "anthropic",
+            "--model",
+            "claude-opus-5-5",
+            "--endpoint",
+            &endpoint,
+            "--key-stdin",
+            "--yes",
+        ],
+        Some(&format!("{KEY}\n")),
+    );
+    let text = said(&output);
+    assert_eq!(output.status.code(), Some(1), "{text}");
+    assert!(
+        person
+            .file("models.toml")
+            .contains("[deployments.anthropic]"),
+        "the files are written: {text}"
+    );
+    assert!(person.key_file("anthropic").exists());
+    for step in [
+        "the files are written",
+        "anthropic is not yet verified",
+        "`oath daemon stop`",
+        "`oath model probe anthropic`",
+        "reads the new deployment when it next starts",
+    ] {
+        assert!(text.contains(step), "{step:?} not said: {text}");
+    }
+    // Not the advice for a command that could go through the daemon, which
+    // setup's probe cannot.
+    assert!(!text.contains("--in-process"), "{text}");
+    assert!(
+        !stub
+            .seen()
+            .iter()
+            .any(|s| s.line.starts_with("POST /v1/messages")),
+        "no probe was sent"
+    );
+}

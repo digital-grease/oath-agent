@@ -641,6 +641,69 @@ mod tests {
         assert!(line.ends_with('\n') && !line.ends_with("\n\n"));
     }
 
+    /// Set for this binary run again as a command, by the test below.
+    const STDERR_HELPER: &str = "OATH_TELEMETRY_TEST_STDERR_HELPER";
+
+    /// What the command logs: a key the secret gate knows, a value only the
+    /// host's scrubber knows, and a field far past the line's bound.
+    const LOGGED_KEY: &str = "sk-ant-api03-abcdefghijklmnopqrstuvwxyz0123456789";
+
+    // This binary run again as a command, by the test below: its tracing
+    // installed as `oath`'s is, standard error its only writer, and two
+    // warnings written through it.
+    #[test]
+    #[ignore = "run by a_commands_standard_error_is_redacted_scrubbed_and_cut"]
+    fn a_commands_standard_error_helper() {
+        if std::env::var_os(STDERR_HELPER).is_none() {
+            return;
+        }
+        let scrub: Scrub =
+            Arc::new(|text: &str| text.replace("hunter2-value", "[secret redacted]"));
+        crate::init_tracing_scrubbed("warn", Some(scrub));
+        tracing::warn!("the call failed: key {LOGGED_KEY} and hunter2-value");
+        tracing::warn!(long = %"z".repeat(40_000), "a long line");
+    }
+
+    // A command's log on standard error passes through the secret gate and the
+    // host's scrubber as the daemon's file does, and a line past the bound is
+    // cut. The command is this binary run again, so what it wrote to its
+    // standard error is read whole.
+    #[test]
+    fn a_commands_standard_error_is_redacted_scrubbed_and_cut() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "log::tests::a_commands_standard_error_helper",
+                "--ignored",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(STDERR_HELPER, "1")
+            .env_remove(crate::subscriber::FILTER_ENV)
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{:?}\n{stderr}", output.status);
+        assert!(
+            stderr.contains("the call failed"),
+            "the helper ran: {stderr}"
+        );
+        assert!(!stderr.contains(LOGGED_KEY), "{stderr}");
+        assert!(!stderr.contains("sk-ant-api03"), "{stderr}");
+        assert!(stderr.contains("[secret redacted"), "{stderr}");
+        assert!(!stderr.contains("hunter2-value"), "{stderr}");
+        let long = stderr
+            .lines()
+            .find(|l| l.contains("a long line"))
+            .unwrap_or_else(|| panic!("no long line: {stderr}"));
+        assert!(long.ends_with(" [cut]"), "{}", &long[long.len() - 40..]);
+        assert!(
+            long.len() <= DAEMON_LOG_BOUNDS.line_bytes + " [cut]".len(),
+            "{} bytes",
+            long.len()
+        );
+    }
+
     // `oath daemon log` reads the newest lines across the rotated files, and
     // following it reads on across a rotation.
     #[test]

@@ -22,9 +22,13 @@ credential, a toolchain or a setting below.
 Every refusal names the file's absolute path, the line and column, and the
 key, and for a key oath does not know, the nearest one it does: "did you
 mean `idle_minutes`?". It never quotes a value, since a value may be a
-secret. A file with a key oath does not read is set aside with a warning,
-or, where ignoring it could widen what an agent may do, refused. The same
-words reach the shell and your editor when a daemon cannot start.
+secret. In `config.toml` a key oath does not read is ignored with a
+warning, and the rest of the file is read; a value of the wrong type sets
+the whole file aside with a warning. Where ignoring something could widen
+what an agent may do, the file is refused instead: a `models.toml` or a
+`credentials.toml` with a key oath does not read, a policy file that cannot
+be read, and a `config.toml` naming `[grants]` that would be set aside. The
+same words reach the shell and your editor when a daemon cannot start.
 
 ```sh
 oath config validate   # every file, changing nothing; non-zero on what a start would refuse
@@ -55,8 +59,8 @@ Yours and the system's, never a project's. Every key is optional.
 | `[sandbox] cache_environment` | six build tools' variables when `cache = true` | variables set to directories inside the cache |
 | `[python] idle_minutes` | `30` | a kernel unused this long is saved and ended, then restored at its next use, 1 to 10,080 |
 | `[python] max_kernels` | `4` | the most kernels a host runs at once, 1 to 64 |
-| `[notify] bell` | `false` | ring the terminal's bell when a question arrives and when a turn ends ([The shell](shell.md)) |
-| `[notify] command` | none | a program the daemon runs for each question and each turn's end, given `waiting` or `finished`, the session's short id and one line |
+| `[notify] bell` | `false` | ring the terminal's bell when a question arrives and when the session's main turn ends, never a child agent's ([The shell](shell.md)) |
+| `[notify] command` | none | a program the daemon runs for each question and each end of a turn of the session's main agent, given `waiting` or `finished`, the session's short id and one line |
 | `[undo] enabled` | `true` | a restore point before each turn's work |
 | `[undo] keep_turns`, `keep_days` | `50`, `30` | how many turns, and how many days, of restore points each session keeps |
 | `[undo] keep_bytes`, `keep_present_bytes` | `"2GiB"`, `"4GiB"` | how much of a folder's past versions, and of its present content, restore points keep |

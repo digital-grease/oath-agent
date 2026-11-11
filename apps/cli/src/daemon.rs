@@ -4,12 +4,13 @@
 //!
 //! A command that runs or changes a session's work ([`Reach::Daemon`]: every
 //! `oath session` command that is not a read, `oath approval resolve`,
-//! `oath grant`, `oath operation resolve`, `oath agent cancel`, `oath
+//! `oath grant revoke`, `oath operation resolve`, `oath agent cancel`, `oath
 //! changeset publish` and `reject`, `oath python restart` and `oath
 //! extension login`) goes through the daemon at the default socket, or at
 //! `--socket`, whenever one serves, with no flag; one that finds none
 //! starts one ([`Start`]) and then goes through it. A command that reads,
-//! or acts on authority beside a session's work ([`Reach::Either`]), goes
+//! or acts on authority beside a session's work ([`Reach::Either`]: `oath
+//! session list`, `oath grant list` and `oath policy rules` among them), goes
 //! through a serving daemon and otherwise works in process, starting
 //! nothing. `--daemon` is still accepted and means the same as no flag;
 //! `--in-process` keeps a command in process, as the default was, and is
@@ -63,7 +64,8 @@ use tokio::io::AsyncReadExt as _;
 
 use crate::{
     AgentCommand, ChangesetCommand, Cli, CliError, Command, DaemonCommand, EmbeddingArgs,
-    ExtensionCommand, MemoryCommand, OperationCommand, PythonCommand, RunArgs, SessionCommand,
+    ExtensionCommand, GrantCommand, MemoryCommand, OperationCommand, PythonCommand, RunArgs,
+    SessionCommand,
 };
 
 /// How long a started daemon has to begin serving, and a stopped one to
@@ -107,10 +109,13 @@ pub(crate) const fn reach_of(command: &Command) -> Reach {
         }
         // Undo's history is a read.
         Command::Session(SessionCommand::RestorePoints { .. }) => Reach::Either,
+        // A listing of grants is a read, as one of standing answers is; a
+        // revocation changes authority, the daemon's.
+        Command::Grant(GrantCommand::List { .. }) => Reach::Either,
         // The shell's opening is a client of the daemon.
         Command::Open(_)
         | Command::Session(_)
-        | Command::Grant(_)
+        | Command::Grant(GrantCommand::Revoke { .. })
         // An approval's reach, asked with no answer, is a read, and reaches its
         // host as `oath approval show` does.
         | Command::Approval(crate::ApprovalCommand::Resolve {
@@ -1194,6 +1199,14 @@ mod tests {
                 Reach::Daemon,
             ),
             (vec!["memory", "list"], Reach::Either),
+            // A listing of grants is a read, as one of standing answers is;
+            // a revocation changes authority, the daemon's.
+            (vec!["grant", "list"], Reach::Either),
+            (vec!["policy", "rules"], Reach::Either),
+            (
+                vec!["grant", "revoke", "000000", "--reason", "x"],
+                Reach::Daemon,
+            ),
             // `oath` itself, a client of the daemon.
             (vec![], Reach::Daemon),
             (vec!["--new"], Reach::Daemon),

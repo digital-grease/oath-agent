@@ -55,11 +55,12 @@ idle_minutes = 30
 max_kernels = 4
 
 [notify]
-# Ring the terminal's bell when a question arrives and when a turn ends.
+# Ring the terminal's bell when a question arrives and when a turn of the
+# session's main agent ends (never a child agent's).
 bell = false
 # A program of yours the daemon runs, without a shell, for each question and
-# each turn's end, given `waiting` or `finished`, the session's short id and
-# one line. Without it, nothing runs.
+# each end of a turn of the session's main agent, given `waiting` or
+# `finished`, the session's short id and one line. Without it, nothing runs.
 # command = ["notify-send", "--app-name=oath"]
 
 [undo]

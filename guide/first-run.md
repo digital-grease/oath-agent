@@ -43,6 +43,11 @@ Then it asks the model to answer, checks what the deployment does, and
 shows what it answered. A check that fails says what to do next, and leaves
 your files as they were written.
 
+With a daemon running, setup writes the files but cannot ask the model
+beside it, and says so. Stop the daemon with `oath daemon stop`, then run
+`oath model probe <name>`; the daemon reads the new deployment when it next
+starts, as `oath` starts it.
+
 ## Every answer as a flag
 
 ```sh

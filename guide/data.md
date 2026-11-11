@@ -73,12 +73,14 @@ doctor` does; a defect fails the command.
 ## The copy before a migration
 
 Before a new version of oath changes a store's schema, it copies the store
-into `<data>/backups/`, as `state-<schema>-<time>.db` (and the evaluation
-store's beside it), which the older version can still open, and keeps the
-latest three of each. A migration that cannot be copied first, for lack of
-space among other reasons, is not made. `oath status` names the copy while
-the store is newer than it, and deleting a session deletes it from the
-copies too.
+into `<data>/backups/`, as `state-<schema>-<time>.db`, and the evaluation
+store into `<data>/eval/backups/`, as `eval-<schema>-<time>.db`, which the
+older version can still open, and keeps the latest three of each. A
+migration that cannot be copied first, for lack of space among other
+reasons, is not made. `oath status` names the copy while the store is newer
+than it. Deleting a session removes every copy of each store taken before a
+migration, since each holds what the deletion removed; a backup you took
+yourself is untouched.
 
 ## Uninstall
 

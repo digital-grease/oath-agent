@@ -1519,12 +1519,16 @@ enum SessionCommand {
         #[command(flatten)]
         run: RunArgs,
     },
-    /// Resume a turn that waited for an approval, once it is answered, or a
-    /// paused session.
+    /// Resume a turn that waited for an approval, once it is answered, a
+    /// paused session, or a task its daemon's stop interrupted.
     ///
-    /// A daemon also resumes a turn on its own, when the last approval it
-    /// waits on is answered and when it starts; this asks it to now. A
-    /// paused session only you resume: it then continues where it stopped.
+    /// A daemon also resumes a turn on its own when the last approval it
+    /// waits on is answered, and at its start continues an
+    /// interrupted task by itself when its host was down for under an hour
+    /// and the task was interrupted fewer than three times in a row;
+    /// otherwise the task waits for this command. A paused session only you
+    /// resume: it then continues where it stopped. This waits for the turn
+    /// to end and exits by the same codes as a prompt.
     Resume {
         /// The session.
         session: SessionRef,

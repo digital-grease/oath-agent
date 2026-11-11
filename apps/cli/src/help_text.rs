@@ -92,6 +92,57 @@ fn no_help_text_cites_the_design() {
     );
 }
 
+/// The long help of `oath session <name>`.
+fn session_help(name: &str) -> String {
+    let command = crate::Cli::command();
+    let session = command
+        .find_subcommand("session")
+        .expect("oath session")
+        .find_subcommand(name)
+        .unwrap_or_else(|| panic!("oath session {name}"));
+    session
+        .get_long_about()
+        .or_else(|| session.get_about())
+        .map(ToString::to_string)
+        .unwrap_or_default()
+}
+
+// Each command that follows a turn says it exits by the headless table, and
+// `session resume`'s says when a daemon continues an interrupted task by
+// itself, the hour and the count, and that otherwise the task waits for it, as
+// guide/headless.md does. The numbers are the host's own: one changed fails
+// here until the help says the new one.
+#[test]
+fn a_turns_commands_help_names_its_exit_codes_and_resume_the_hold() {
+    for name in ["prompt", "resume", "answer"] {
+        let help = session_help(name);
+        assert!(
+            help.contains("guide/headless.md") || help.contains("same codes as a prompt"),
+            "oath session {name} names no exit codes: {help}"
+        );
+    }
+    assert_eq!(
+        oath_runtime::interruption::CONTINUE_WITHIN,
+        std::time::Duration::from_secs(60 * 60)
+    );
+    assert_eq!(oath_runtime::interruption::AUTOMATIC_LIMIT, 3);
+    let resume = session_help("resume")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    for said in [
+        "under an hour",
+        "fewer than three times in a row",
+        "waits for this command",
+        "same codes as a prompt",
+    ] {
+        assert!(
+            resume.contains(said),
+            "oath session resume lacks {said:?}: {resume}"
+        );
+    }
+}
+
 // What the walk calls a citation, and what it does not.
 #[test]
 fn a_citation_is_told_from_plain_words() {
