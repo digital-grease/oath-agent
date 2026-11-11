@@ -108,7 +108,16 @@
 //!   a walk of the folder now on the scan's own machinery that stores and records nothing
 //!   ([`isolation::WorkspaceService::look_folder`]), each rule across spans and every disposition, the folder's filesystems,
 //!   the bounded difference and the plan's digest ([`isolation::WorkspaceService::plan_folder`]); with it, a `.git` making a
-//!   folder a repository only as Git's own discovery takes one, an empty one a sandbox leaves none;
+//!   folder a repository only as Git's own discovery takes one, an empty one a sandbox leaves none; and since its seventh
+//!   [`isolation::restore::engine`], the restore's engine, the folder half of a person's restore: its staging directories, one
+//!   at the folder's root and one at the top of each other mount it writes on, each recorded on its journal before it is made
+//!   and probed with `RENAME_NOREPLACE`; each write through the folder's held handles, following no link, a file or a link
+//!   written whole as `new.<n>` and the entry at its path moved away to `old.<n>` and judged there by the fields its scan
+//!   records before anything is placed, every rename `RENAME_NOREPLACE`, a directory removed in place and every mode set last;
+//!   a rollback from the restore's own restore point, recorded `ROLLING_BACK` first; and the judgment of what a host killed at
+//!   any point leaves, each temporary by its own name and state and then each path, with the settling a start makes of it
+//!   ([`isolation::WorkspaceService::settle_restore`]); every scan and the plan's walk passing by the staging directories a
+//!   journal records;
 //! * [`package`] — an extension's package, read through the same no-follow
 //!   directory handles, so a link in it is refused rather than followed, as a project's instruction file is too;
 //! * [`credential`] — the host's credential resolver, over the Secret Service

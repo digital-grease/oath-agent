@@ -352,14 +352,116 @@ impl WorkspaceService {
             secrets: self.secrets_of(&workspace)?,
             cache_dir: &self.restore_cache,
         };
+        // Every staging directory of the folder's restores, and of every
+        // recorded folder overlapping it, that may still stand: nothing at
+        // or under one is recorded as the folder's own (as the milestone's
+        // amends the scan).
+        let pass_by = self.staging_passed_by(request.workspace_id, &folder)?;
         restore::run(
             &host,
             &folder,
             Some(locks),
             request,
             restore::Walking::Store,
-            &std::collections::BTreeSet::new(),
+            &pass_by,
         )
+    }
+
+    /// As [`Self::scan_folder_holding`], under `locks` the caller goes on
+    /// holding, the scan holding none of its own: for a restore's own
+    /// restore point and the one around its rollback, taken under the
+    /// locks the restore holds for its whole length.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::scan_folder_holding`].
+    pub fn scan_folder_under(
+        &self,
+        locks: &restore::FolderLocks,
+        request: &restore::ScanRequest,
+    ) -> WorkspaceResult<restore::RestoreScan> {
+        let store = self
+            .restore
+            .as_ref()
+            .ok_or_else(|| refused("this host keeps no restore store"))?;
+        if !locks.folders().contains(&request.workspace_id) {
+            return Err(refused("a scan holds its own folder's locks"));
+        }
+        let workspace = self.live(request.workspace_id)?;
+        let folder = match (&workspace.parent_workspace_id, &workspace.host_path) {
+            (None, Some(path)) => PathBuf::from(path),
+            _ => return Err(refused("a restore point is taken in a folder's root alone")),
+        };
+        let host = restore::Host {
+            db: &self.db,
+            store,
+            git: self.git.as_ref(),
+            secrets: self.secrets_of(&workspace)?,
+            cache_dir: &self.restore_cache,
+        };
+        let pass_by = self.staging_passed_by(request.workspace_id, &folder)?;
+        restore::run(
+            &host,
+            &folder,
+            None,
+            request,
+            restore::Walking::Store,
+            &pass_by,
+        )
+    }
+
+    /// The staging directories a scan or a plan's walk of the folder at
+    /// `folder`, whose root workspace is `workspace_id`, passes by, each by
+    /// its path in the folder: every one a journal of the folder, or of a
+    /// recorded folder overlapping it, records that stands, the journal
+    /// unsettled or the directory not yet cleaned. By record, never by name: a
+    /// directory merely named like one is recorded as any.
+    pub(crate) fn staging_passed_by(
+        &self,
+        workspace_id: WorkspaceId,
+        folder: &Path,
+    ) -> WorkspaceResult<BTreeSet<String>> {
+        let reader = self.db.reader()?;
+        let mut folders =
+            oath_store::repository::instruction::overlapping_folders(&reader, workspace_id)?;
+        folders.push(workspace_id);
+        let mut out = BTreeSet::new();
+        let mut tree: Option<handles::Tree> = None;
+        for journal in oath_store::repository::restore::journals_in(&reader, &folders)? {
+            if journal.staging.is_empty() {
+                continue;
+            }
+            let Some(root) = workspace_repo::get(&reader, journal.workspace_id)?
+                .and_then(|workspace| workspace.host_path)
+            else {
+                continue;
+            };
+            for staging in &journal.staging {
+                let at = Path::new(&root).join(staging);
+                let Ok(relative) = at.strip_prefix(folder) else {
+                    continue;
+                };
+                let relative = manifest::written(relative);
+                if relative.is_empty() {
+                    continue;
+                }
+                // What stands is passed by, whatever the journal's state:
+                // an unsettled journal's not yet made is nothing to pass.
+                if tree.is_none() {
+                    tree = Some(handles::Tree::open(folder)?);
+                }
+                let stands = matches!(
+                    tree.as_ref()
+                        .map(|tree| tree.held_directory(&relative))
+                        .transpose()?,
+                    Some(handles::Way::Held(_))
+                );
+                if stands {
+                    out.insert(relative);
+                }
+            }
+        }
+        Ok(out)
     }
 
     /// Tell the host's cache of what each file of a folder was that `scan`

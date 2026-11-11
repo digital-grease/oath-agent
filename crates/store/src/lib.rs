@@ -82,7 +82,14 @@
 //! ([`repository::restore_writers`]): many paths of one span at once, scoped to
 //! the restore point's session. And a session's deletion removes its restore
 //! records and the restore store's rows only they named, refused while a restore
-//! of it is open or another session's restore names its undo history.
+//! of it is open or another session's restore names its undo history. Amended
+//! migration 0044 in place for a restore that rolls back: `ROLLING_BACK`, a
+//! journal's staging directories, its rollback's reason and the restore point
+//! around it, the unsettled check and index; and a journal's changes before it
+//! settles ([`repository::restore::JournalChange`]), its staging and its
+//! rollback committed alone, its own point and the one around a rollback in that
+//! point's own commit, its folder's outcome once; every reader of a journal's
+//! state reading `OPEN` and `ROLLING_BACK` alike.
 //!
 //! # The shape of the thing
 //!

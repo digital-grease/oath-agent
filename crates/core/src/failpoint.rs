@@ -262,6 +262,38 @@ pub const POINTS: &[(&str, &str)] = &[
         "git.ignore_asked",
         "host Git about to be asked whether a path is ignored, every ignore file it reads for the path judged on its handle, its answer not read",
     ),
+    (
+        "restore.exchange_probed",
+        "a restore's staging directory made, its probe renamed with RENAME_NOREPLACE, nothing archived or written: an abort, or an error standing for a filesystem that refuses the flag",
+    ),
+    (
+        "restore.temporary_written",
+        "a restore's new.<n> or a rollback's back.<n> partly written at mode 0000, not synced: an abort, or a full disk",
+    ),
+    (
+        "restore.resolved",
+        "a restore's path about to be moved away to its old.<n>, or a path standing empty about to be placed, its new entry whole",
+    ),
+    (
+        "restore.moved_away",
+        "a restore's path moved away to its old.<n>, to be judged, its new entry not placed",
+    ),
+    (
+        "restore.file_written",
+        "a restore's path written, a file placed with its old.<n> not yet unlinked, a removal done or a directory's mode set, its journal open",
+    ),
+    (
+        "restore.rolling_back",
+        "a restore's journal ROLLING_BACK committed, no rollback write made",
+    ),
+    (
+        "restore.rollback_moved_away",
+        "a rollback's path, the restore's entry, moved away to its undone.<n>, its back.<n> not yet placed",
+    ),
+    (
+        "restore.rollback_written",
+        "a rollback's path put back, its undone.<n> not yet unlinked, a removal done or a directory's mode given back",
+    ),
 ];
 
 /// Every action a point can take, lists them: the four `OATH_FAILPOINT` sets, and `call`,

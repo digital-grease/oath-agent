@@ -889,25 +889,28 @@ pub const RESTORE_TABLES: &[&str] = &[
 /// of every restore table together, so the copy names no blob it does not have
 /// and its restore points read `EXPIRED` where an event names one. Refused
 /// while a restore is open, which a host's start must complete or roll back
-/// from its journal and its restore points: such a backup is taken with the
-/// restore store, or once the restore has settled. Returns how many rows went.
+/// from its journal, its staging directories and its restore points: such a
+/// backup is taken with the restore store, or once the restore has settled.
+/// Returns how many rows went.
 ///
 /// # Errors
 ///
 /// Returns [`StoreError::InvalidTransition`] while a restore journal is
-/// `OPEN`, and the store's error if the rows cannot be removed.
+/// unsettled, `OPEN` or `ROLLING_BACK` (the milestone's), and the store's error
+/// if the rows cannot be removed.
 pub fn leave_out_of_backup(connection: &mut Connection) -> StoreResult<usize> {
     let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let open: Option<String> = rusqlite::OptionalExtension::optional(tx.query_row(
-        "SELECT id FROM restore_journals WHERE status = 'OPEN' LIMIT 1",
+    let unsettled: Option<(String, String)> = rusqlite::OptionalExtension::optional(tx.query_row(
+        "SELECT id, status FROM restore_journals WHERE status IN ('OPEN', 'ROLLING_BACK')
+         LIMIT 1",
         [],
-        |row| row.get(0),
+        |row| Ok((row.get(0)?, row.get(1)?)),
     ))?;
-    if let Some(open) = open {
+    if let Some((id, status)) = unsettled {
         return Err(StoreError::InvalidTransition {
             entity: "restore journal",
-            id: open,
-            actual: "OPEN".to_owned(),
+            id,
+            actual: status,
             target: "left out of a backup",
         });
     }

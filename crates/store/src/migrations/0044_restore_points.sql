@@ -185,14 +185,35 @@ CREATE TABLE restore_journals (
     own_point_id          TEXT REFERENCES restore_points(id),
     folder_outcome        TEXT CHECK (
                               folder_outcome IS NULL OR folder_outcome IN ('WRITTEN', 'PUT_BACK')),
+    -- Its staging directories, each its path relative to the folder's root,
+    -- each recorded in a commit of its own before it is made: a JSON array,
+    -- where recovery looks and nowhere else.
+    staging               TEXT NOT NULL DEFAULT '[]' CHECK (
+                              json_valid(staging) AND json_type(staging) = 'array'),
+    -- Why it rolls back, recorded with ROLLING_BACK before the first
+    -- rollback write and kept once ROLLED_BACK (the milestone's).
+    rollback_reason       TEXT CHECK (rollback_reason IS NULL OR length(rollback_reason) > 0),
+    -- A second restore point of the restore, around a rollback that follows
+    -- its own point's close.
+    rollback_point_id     TEXT REFERENCES restore_points(id),
     checkpoint_id         TEXT REFERENCES runtime_checkpoints(id),
     -- No key: a session the journal's completion creates.
     fork_session_id       TEXT,
     unarchive_session_id  TEXT REFERENCES sessions(id),
-    status                TEXT NOT NULL CHECK (status IN ('OPEN', 'COMPLETED', 'ROLLED_BACK')),
+    status                TEXT NOT NULL CHECK (
+                              status IN ('OPEN', 'ROLLING_BACK', 'COMPLETED', 'ROLLED_BACK')),
     started_at            TEXT NOT NULL,
     ended_at              TEXT,
-    CHECK ((status = 'OPEN') = (ended_at IS NULL)),
+    -- OPEN and ROLLING_BACK are a journal unsettled, the one state of a
+    -- folder's at most one such journal.
+    CHECK ((status IN ('OPEN', 'ROLLING_BACK')) = (ended_at IS NULL)),
+    -- A rollback says why from the commit that decides it on; a journal
+    -- never rolled back says nothing of one.
+    CHECK (status <> 'ROLLING_BACK' OR rollback_reason IS NOT NULL),
+    CHECK (status NOT IN ('OPEN', 'COMPLETED') OR rollback_reason IS NULL),
+    CHECK (rollback_point_id IS NULL OR status IN ('ROLLING_BACK', 'ROLLED_BACK')),
+    CHECK (rollback_point_id IS NULL OR
+           (own_point_id IS NOT NULL AND rollback_point_id <> own_point_id)),
     CHECK ((target = 'RESTORE') = (target_restore_id IS NOT NULL)),
     CHECK ((target = 'RESTORE') = (target_turn_id IS NULL)),
     -- An undo forks from a checkpoint, a redo brings the original back.
@@ -200,7 +221,11 @@ CREATE TABLE restore_journals (
     CHECK ((target = 'RESTORE') = (fork_session_id IS NULL)),
     CHECK ((target = 'RESTORE') = (unarchive_session_id IS NOT NULL)),
     CHECK (NOT (status = 'COMPLETED' AND folder_outcome = 'PUT_BACK')),
-    CHECK (NOT (status = 'ROLLED_BACK' AND folder_outcome = 'WRITTEN'))
+    CHECK (NOT (status = 'ROLLED_BACK' AND folder_outcome = 'WRITTEN')),
+    -- A rollback once begun is only ever continued: its folder is never
+    -- recorded written, and none is put back before a rollback is recorded.
+    CHECK (NOT (status = 'ROLLING_BACK' AND folder_outcome = 'WRITTEN')),
+    CHECK (NOT (status = 'OPEN' AND folder_outcome = 'PUT_BACK'))
 ) STRICT;
 
 CREATE TRIGGER restore_journals_are_a_folders
@@ -210,10 +235,10 @@ BEGIN
     SELECT RAISE(ABORT, 'a restore is a folder''s, recorded by its root workspace');
 END;
 
--- At most one open restore per folder: a second would take the first's writes
--- for changes.
+-- At most one unsettled restore per folder, OPEN or ROLLING_BACK: a second
+-- would take the first's writes for changes.
 CREATE UNIQUE INDEX restore_journals_open_idx
-    ON restore_journals(workspace_id) WHERE status = 'OPEN';
+    ON restore_journals(workspace_id) WHERE status IN ('OPEN', 'ROLLING_BACK');
 CREATE INDEX restore_journals_session_idx ON restore_journals(session_id, started_at);
 
 -- The restore points a restore undoes, newest first by `ordinal`.
@@ -226,8 +251,10 @@ CREATE TABLE restore_journal_points (
 ) STRICT, WITHOUT ROWID;
 
 -- The paths a restore may write, recorded with it once: `ordinal` is the
--- `n` of its temporaries' names, `.oath-restore.<journal>.<n>`. Whether each
--- was written is read from the folder.
+-- `n` of its temporaries' names in its staging directories,
+-- `.oath-restore.<journal>/`, each named for its role and its path:
+-- `new.<n>`, `old.<n>`, `back.<n>` and `undone.<n>`. Whether each was written
+-- is read from the folder.
 CREATE TABLE restore_journal_paths (
     journal_id  TEXT NOT NULL REFERENCES restore_journals(id),
     ordinal     INTEGER NOT NULL CHECK (ordinal >= 0),

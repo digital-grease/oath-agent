@@ -2151,6 +2151,11 @@
           "const": "OPEN"
         },
         {
+          "description": "Being rolled back, or left so by a host that stopped or by an entry\nsomeone made where the rollback must put one back; a start continues\nit, and the folder waits on it.",
+          "type": "string",
+          "const": "ROLLING_BACK"
+        },
+        {
           "description": "The folder put back, and the conversation continued.",
           "type": "string",
           "const": "COMPLETED"

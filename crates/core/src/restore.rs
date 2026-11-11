@@ -39,6 +39,26 @@ pub const MAX_LEFT_OUT_NAMED: usize = 10;
 /// **Provisional**, number: `PATH_MAX`, beyond which no system call takes it.
 pub const MAX_LINK_TARGET_BYTES: usize = 4096;
 
+/// The prefix of a restore's staging directory's name,
+/// `.oath-restore.<journal>`: every temporary a restore makes lives in one,
+/// made at the folder's root and at the top of each other mount within the
+/// folder it writes on.
+pub const STAGING_PREFIX: &str = ".oath-restore.";
+
+/// The name of restore `id`'s staging directories, wherever each is made.
+#[must_use]
+pub fn staging_name(id: RestoreId) -> String {
+    format!("{STAGING_PREFIX}{id}")
+}
+
+/// The most characters a journal's `rollback_reason` holds, the event's
+/// bound on the same words (`RestoreRolledBack::REASON_CHARS`).
+///
+/// **Provisional**: a reason names the path that changed, the archive's
+/// failure or the disk's reason, in the host's words, never a file's
+/// content; a thousand characters hold any of them.
+pub const MAX_ROLLBACK_REASON_CHARS: usize = 1000;
+
 /// The permission bits a scan records and a restore may give back: the
 /// owner's, the group's and others' read, write and search or execute, and
 /// the set-user, set-group and sticky bits, which a scan records and a
@@ -264,11 +284,27 @@ pub enum RestoreTarget {
 pub enum RestoreJournalStatus {
     /// Its archive, its writes or its fork may be under way.
     Open,
+    /// Its rollback decided and recorded, before the first rollback write,
+    /// so a host killed during it continues it rather than judging the
+    /// folder as a restore going forward: a rollback once begun is only ever
+    /// continued.
+    RollingBack,
     /// The folder put back, and the conversation continued in its fork or,
     /// for a redo, in the original brought back.
     Completed,
     /// Every path it wrote put back, and no fork made.
     RolledBack,
+}
+
+impl RestoreJournalStatus {
+    /// Whether a journal in it is **unsettled**, `OPEN` or `ROLLING_BACK`:
+    /// one a restore or recovery may still write for, of which a folder has
+    /// at most one, and which holds the folder and every recorded folder
+    /// overlapping it.
+    #[must_use]
+    pub const fn unsettled(self) -> bool {
+        matches!(self, Self::Open | Self::RollingBack)
+    }
 }
 
 /// What recovery's folder half did with an open restore, recorded on its
@@ -309,7 +345,7 @@ every!(ChangeWriter => FileTool, ChangeSet, Process, Restore, PersonPublish, Oth
     Host, None);
 every!(RestoreDisposition => Restore, Already, ChangedSince, NotTheAgents, Protected,
     Repository, NotKept, NotRedoable, Left, NotEmptied);
-every!(RestoreJournalStatus => Open, Completed, RolledBack);
+every!(RestoreJournalStatus => Open, RollingBack, Completed, RolledBack);
 every!(FolderOutcome => Written, PutBack);
 
 /// A regular file's identity as the host saw it: what lets the next scan
@@ -782,7 +818,9 @@ impl WorkspaceScan {
 pub struct RestoreJournal {
     /// Stable identity: the restore's.
     pub id: RestoreId,
-    /// The session undone, or for a redo the fork archived.
+    /// The session whose line holds the spans it reverses: the session an
+    /// undo undoes, or for a redo the original, which it brings back; a redo
+    /// archives the fork its target's journal names, never this session.
     pub session_id: SessionId,
     /// The folder, by its root workspace.
     pub workspace_id: WorkspaceId,
@@ -800,6 +838,18 @@ pub struct RestoreJournal {
     pub own_point_id: Option<RestorePointId>,
     /// Recovery's folder half done, and how.
     pub folder_outcome: Option<FolderOutcome>,
+    /// Its staging directories, each its path relative to the folder's
+    /// root, recorded before it is made: the one place recovery looks for its
+    /// temporaries, and what every scan of the folder passes by while one
+    /// stands.
+    pub staging: Vec<String>,
+    /// Why it is rolling back, set with `ROLLING_BACK` and kept once it is
+    /// `ROLLED_BACK`.
+    pub rollback_reason: Option<String>,
+    /// A second restore point of the restore, around a rollback that
+    /// follows its own point's close, set in the same commit as that point's
+    /// own rows.
+    pub rollback_point_id: Option<RestorePointId>,
     /// The checkpoint the fork starts from; absent for a redo.
     pub checkpoint_id: Option<CheckpointId>,
     /// The session its completion creates, chosen at its start; absent for
@@ -824,7 +874,10 @@ impl RestoreJournal {
 
     /// Refuse a journal that does not hold together: an undo with no
     /// checkpoint or fork, a redo with either or with no session to bring
-    /// back, an outcome its status contradicts, nothing undone.
+    /// back, an outcome its status contradicts, nothing undone, a rollback
+    /// with no reason or a reason with no rollback, a staging directory not
+    /// named for it, a restore point around a rollback that is no
+    /// rollback's.
     ///
     /// # Errors
     ///
@@ -836,8 +889,56 @@ impl RestoreJournal {
                 reason,
             })
         };
-        if (self.status == RestoreJournalStatus::Open) != self.ended_at.is_none() {
-            return fail("a journal ends exactly when it is no longer OPEN");
+        if self.status.unsettled() != self.ended_at.is_none() {
+            return fail("a journal ends exactly when it is settled");
+        }
+        // A rollback says why, from the commit that decides it on; a journal
+        // never rolled back says nothing of one.
+        match self.status {
+            RestoreJournalStatus::Open | RestoreJournalStatus::Completed
+                if self.rollback_reason.is_some() =>
+            {
+                return fail("only a rollback records why it rolls back");
+            }
+            RestoreJournalStatus::RollingBack if self.rollback_reason.is_none() => {
+                return fail("a rollback is recorded with its reason");
+            }
+            _ => {}
+        }
+        if let Some(reason) = &self.rollback_reason {
+            if reason.trim().is_empty() {
+                return fail("a rollback's reason says something");
+            }
+            let chars = reason.chars().count();
+            if chars > MAX_ROLLBACK_REASON_CHARS {
+                return Err(DomainError::TooLarge {
+                    field: "restore_journal.rollback_reason",
+                    limit: MAX_ROLLBACK_REASON_CHARS as u64,
+                    actual: chars as u64,
+                });
+            }
+        }
+        // A rollback once begun is only ever continued, and the folder it
+        // puts back is never recorded written.
+        match (self.status, self.folder_outcome) {
+            (RestoreJournalStatus::RollingBack, Some(FolderOutcome::Written)) => {
+                return fail("a rollback never stands with its folder recorded written");
+            }
+            (RestoreJournalStatus::Open, Some(FolderOutcome::PutBack)) => {
+                return fail("a folder is put back only by a rollback recorded first");
+            }
+            _ => {}
+        }
+        let mut staged = BTreeSet::new();
+        let name = staging_name(self.id);
+        for staging in &self.staging {
+            check_workspace_path(staging)?;
+            if staging.rsplit('/').next() != Some(name.as_str()) {
+                return fail("a staging directory is named for its restore");
+            }
+            if !staged.insert(staging.as_str()) {
+                return fail("a staging directory is recorded once");
+            }
         }
         if self.point_ids.is_empty() {
             return fail("a restore undoes at least one restore point");
@@ -848,6 +949,20 @@ impl RestoreJournal {
         }
         if self.own_point_id.is_some_and(|own| undone.contains(&own)) {
             return fail("a restore's own span is not among those it undoes");
+        }
+        if let Some(around) = self.rollback_point_id {
+            if !matches!(
+                self.status,
+                RestoreJournalStatus::RollingBack | RestoreJournalStatus::RolledBack
+            ) {
+                return fail("a restore point around a rollback is a rollback's");
+            }
+            if self.own_point_id.is_none() || self.own_point_id == Some(around) {
+                return fail("a rollback's restore point follows the restore's own, another");
+            }
+            if undone.contains(&around) {
+                return fail("a rollback's restore point is not among those it undoes");
+            }
         }
         if self.is_redo() {
             if self.checkpoint_id.is_some() || self.fork_session_id.is_some() {
@@ -864,10 +979,11 @@ impl RestoreJournal {
                 return fail("only a redo brings a session back");
             }
         }
-        if self.fork_session_id == Some(self.session_id)
-            || self.unarchive_session_id == Some(self.session_id)
-        {
-            return fail("a fork or a session brought back is another session");
+        // A redo's journal is the original's, the session it brings back
+        // (as the milestone's amends it), so only a fork must be another
+        // session.
+        if self.fork_session_id == Some(self.session_id) {
+            return fail("a fork is another session");
         }
         match (self.status, self.folder_outcome) {
             (RestoreJournalStatus::Completed, Some(FolderOutcome::PutBack))
@@ -1281,7 +1397,7 @@ mod tests {
         );
         check(
             RestoreJournalStatus::all(),
-            &["OPEN", "COMPLETED", "ROLLED_BACK"],
+            &["OPEN", "ROLLING_BACK", "COMPLETED", "ROLLED_BACK"],
         );
         check(FolderOutcome::all(), &["WRITTEN", "PUT_BACK"]);
     }
@@ -1855,6 +1971,9 @@ mod tests {
             point_ids: vec![RestorePointId::generate()],
             own_point_id: None,
             folder_outcome: None,
+            staging: Vec::new(),
+            rollback_reason: None,
+            rollback_point_id: None,
             checkpoint_id: Some(CheckpointId::generate()),
             fork_session_id: Some(SessionId::generate()),
             unarchive_session_id: None,
@@ -1936,6 +2055,16 @@ mod tests {
         let mut same = journal();
         same.fork_session_id = Some(same.session_id);
         assert!(same.validate().is_err());
+        // Amends `validate`: a redo's journal is the original's, the session it
+        // brings back.
+        let original = RestoreJournal {
+            unarchive_session_id: Some(redo.session_id),
+            ..redo.clone()
+        };
+        assert!(
+            original.validate().is_ok(),
+            "a redo brings its own session back"
+        );
         let mut twice = journal();
         twice.point_ids.push(twice.point_ids[0]);
         assert!(twice.validate().is_err());
@@ -1958,6 +2087,127 @@ mod tests {
             }
             .validate()
             .is_ok()
+        );
+    }
+
+    // Step 9, amends the journal: `OPEN` and `ROLLING_BACK` are unsettled and
+    // open-ended; a rollback is recorded with its reason, which a journal never
+    // rolled back has none of; a rollback never stands with its folder written,
+    // nor a folder put back before a rollback is recorded; each staging
+    // directory is named for the restore and recorded once; and a restore point
+    // around a rollback is a rollback's, after the restore's own and another.
+    #[test]
+    fn a_rollback_is_recorded_with_its_reason_and_its_staging_named_for_it() {
+        assert!(RestoreJournalStatus::Open.unsettled());
+        assert!(RestoreJournalStatus::RollingBack.unsettled());
+        assert!(!RestoreJournalStatus::Completed.unsettled());
+        assert!(!RestoreJournalStatus::RolledBack.unsettled());
+        let rolling = RestoreJournal {
+            status: RestoreJournalStatus::RollingBack,
+            rollback_reason: Some("src/lib.rs changed since the plan".into()),
+            ..journal()
+        };
+        assert!(rolling.validate().is_ok());
+        let staged = |paths: &[&str], j: &RestoreJournal| RestoreJournal {
+            staging: paths.iter().map(|p| (*p).to_owned()).collect(),
+            ..j.clone()
+        };
+        let name = staging_name(rolling.id);
+        assert!(name.starts_with(".oath-restore.restore_"), "{name}");
+        assert!(
+            staged(&[&name, &format!("mnt/{name}")], &rolling)
+                .validate()
+                .is_ok()
+        );
+        let around = RestoreJournal {
+            own_point_id: Some(RestorePointId::generate()),
+            rollback_point_id: Some(RestorePointId::generate()),
+            ..rolling.clone()
+        };
+        assert!(around.validate().is_ok());
+        let rolled = RestoreJournal {
+            status: RestoreJournalStatus::RolledBack,
+            ended_at: Some(at(2)),
+            folder_outcome: Some(FolderOutcome::PutBack),
+            ..around.clone()
+        };
+        assert!(rolled.validate().is_ok());
+        for refused in [
+            // Settled and open-ended, or unsettled and ended.
+            RestoreJournal {
+                ended_at: Some(at(2)),
+                ..rolling.clone()
+            },
+            RestoreJournal {
+                ended_at: None,
+                ..rolled.clone()
+            },
+            // A rollback with no reason, a reason with no rollback.
+            RestoreJournal {
+                rollback_reason: None,
+                ..rolling.clone()
+            },
+            RestoreJournal {
+                rollback_reason: Some("why".into()),
+                ..journal()
+            },
+            RestoreJournal {
+                status: RestoreJournalStatus::Completed,
+                ended_at: Some(at(2)),
+                rollback_reason: Some("why".into()),
+                ..journal()
+            },
+            RestoreJournal {
+                rollback_reason: Some("  ".into()),
+                ..rolling.clone()
+            },
+            RestoreJournal {
+                rollback_reason: Some("x".repeat(MAX_ROLLBACK_REASON_CHARS + 1)),
+                ..rolling.clone()
+            },
+            // The folder written while rolling back, put back while open.
+            RestoreJournal {
+                folder_outcome: Some(FolderOutcome::Written),
+                ..rolling.clone()
+            },
+            RestoreJournal {
+                folder_outcome: Some(FolderOutcome::PutBack),
+                ..journal()
+            },
+            // A staging directory not named for the restore, twice, or no
+            // path of the folder.
+            staged(&["mnt/.oath-restore.restore_other"], &rolling),
+            staged(&[&name, &name], &rolling),
+            staged(&[&format!("../{name}")], &rolling),
+            // A restore point around a rollback that is no rollback's, with
+            // no own point, the own point itself, or one undone.
+            RestoreJournal {
+                status: RestoreJournalStatus::Open,
+                rollback_reason: None,
+                ..around.clone()
+            },
+            RestoreJournal {
+                own_point_id: None,
+                ..around.clone()
+            },
+            RestoreJournal {
+                rollback_point_id: around.own_point_id,
+                ..around.clone()
+            },
+            RestoreJournal {
+                rollback_point_id: Some(around.point_ids[0]),
+                ..around.clone()
+            },
+        ] {
+            assert!(refused.validate().is_err(), "{refused:?}");
+        }
+        assert_eq!(
+            RestoreJournal {
+                rollback_reason: Some("x".repeat(MAX_ROLLBACK_REASON_CHARS)),
+                ..rolling
+            }
+            .validate(),
+            Ok(())
         );
     }
 

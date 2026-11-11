@@ -62,8 +62,20 @@
 //! host's cache of what each file was which scan it recorded
 //! (`super::WorkspaceService::remember_scan`). Taking and closing restore
 //! points is the runtime's (the milestone's).
+//!
+//! # The plan and the restore
+//!
+//! [`plan`] computes what a restore would do with each path, from the spans'
+//! change lists and a walk of the folder now that stores nothing (the
+//! milestone's); [`engine`] makes it, the folder half of a person's restore:
+//! its staging directories, each write looked at and done as one through the
+//! folder's handles, its rollback, and the judgment of what a host killed at
+//! any point leaves (the seventh). Every scan and the plan's walk pass by the
+//! staging directories a journal of the folder, or of a recorded folder
+//! overlapping it, records while they may stand.
 
 mod cache;
+pub mod engine;
 mod judge;
 pub mod plan;
 mod scan;
@@ -83,11 +95,12 @@ use super::walk::{self, Partial};
 
 pub(crate) use scan::{Host, Walking, run};
 
-/// The prefix of a restore's own temporaries
-/// (`.oath-restore.<journal>.<n>`), which a scan records as `OTHER_KIND`, as it
-/// records a publish's: defined here, before the restore that makes them, since
-/// the scan must know them first.
-pub(crate) const RESTORE_TEMPORARY_PREFIX: &str = ".oath-restore.";
+/// The prefix of a restore's staging directories' names,
+/// `.oath-restore.<journal>` ([`oath_core::restore::STAGING_PREFIX`]): a file
+/// under it a scan records as `OTHER_KIND`, as it records a publish's
+/// temporary; a directory under it is passed by only where a journal records it
+/// (the milestone's), and recorded as any otherwise.
+pub(crate) const RESTORE_TEMPORARY_PREFIX: &str = oath_core::restore::STAGING_PREFIX;
 
 /// A folder's present content in the restore store, past which a scan
 /// stores no new content for it (`FOLDER_BOUND`).

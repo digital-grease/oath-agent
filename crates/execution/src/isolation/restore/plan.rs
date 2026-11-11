@@ -415,6 +415,23 @@ fn judge_path(
         leave(&mut entry, RestoreDisposition::Protected, None);
         return entry;
     }
+    // An entry of another kind (a FIFO, a socket, a device) is never
+    // written, whatever is named (as the milestone's amends the plan): a scan
+    // records one by its kind alone, with no identity and no mode, so no look
+    // before a write could tell it from one put there after the plan.
+    if now.entry().is_some_and(|now| now.kind == EntryKind::Other) {
+        entry.not_kept = Some(NotKept::OtherKind);
+        leave(
+            &mut entry,
+            RestoreDisposition::NotRedoable,
+            Some(
+                "an entry of another kind stands there now, which no look before a write can \
+                 judge: never written, and --overwrite cannot reach it"
+                    .to_owned(),
+            ),
+        );
+        return entry;
+    }
     if let Some(why) = unredoable(now.entry()) {
         entry.not_kept = Some(why);
         if !overwrite {
@@ -613,8 +630,10 @@ pub struct FolderPlanRequest {
     /// The walk of the folder now: its root, its bounds and the person's
     /// `include` and `exclude`, as a restore point's scan of it.
     pub look: ScanRequest,
-    /// The directories the walk passes by, by their paths in the folder: a
-    /// journal's staging directories, which the milestone's; none until then.
+    /// More directories the walk passes by, by their paths in the folder,
+    /// beside every staging directory of the folder's restores and its
+    /// overlaps' that may still stand, which the walk passes by whatever is
+    /// asked (as the milestone's builds it).
     pub pass_by: Vec<String>,
     /// The target's spans, newest first.
     pub spans: Vec<PlanSpan>,
@@ -649,7 +668,7 @@ pub struct FolderPlan {
 /// The mount points within `folder`, each relative to it and with the type
 /// the kernel's mount table names (`/proc/self/mountinfo`): a restore
 /// writing on one writes on that filesystem.
-fn mounts_within(folder: &Path) -> Vec<(String, String)> {
+pub(super) fn mounts_within(folder: &Path) -> Vec<(String, String)> {
     std::fs::read_to_string("/proc/self/mountinfo")
         .map(|table| mounts_in(&table, folder))
         .unwrap_or_default()
@@ -777,7 +796,11 @@ impl super::super::WorkspaceService {
             secrets: host_parts.1,
             cache_dir: &self.restore_cache,
         };
-        let pass_by: BTreeSet<String> = pass_by.iter().cloned().collect();
+        // The directories asked for, and every staging directory of the
+        // folder's restores and its overlaps' that may still stand (as the
+        // milestone's amends the walk).
+        let mut pass_by: BTreeSet<String> = pass_by.iter().cloned().collect();
+        pass_by.extend(self.staging_passed_by(request.workspace_id, &folder)?);
         let scan = super::run(
             &host,
             &folder,

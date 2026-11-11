@@ -244,12 +244,14 @@ fn refusal_counting(
                   OR agent_id IN (SELECT id FROM agents WHERE session_id = ?1))
          UNION
          SELECT r.id FROM restore_journals r
-         WHERE r.status = 'OPEN'
+         WHERE r.status IN ('OPEN', 'ROLLING_BACK')
            AND (r.session_id = ?1 OR r.unarchive_session_id = ?1
                 OR r.own_point_id IN (SELECT id FROM restore_points WHERE session_id = ?1)
                 OR r.id IN (SELECT rp.journal_id FROM restore_journal_points rp
                             JOIN restore_points p ON p.id = rp.restore_point_id
-                            WHERE p.session_id = ?1))
+                            WHERE p.session_id = ?1)
+                OR r.target_restore_id IN (
+                    SELECT t.id FROM restore_journals t WHERE t.fork_session_id = ?1))
          ORDER BY 1",
         &session,
     )?;
@@ -274,7 +276,8 @@ const RESTORES_REMOVED: &str = "SELECT id FROM restore_journals WHERE session_id
 /// The restore points a deletion of `session` would remove: its own, any
 /// of its turns', and those that are its restores' own spans, which name
 /// its journals and go with them (a restore's own span is in the original's
-/// line, while a redo's journal is the fork's).
+/// line, and so is a redo's journal, whose session is the original it brings
+/// back).
 const POINTS_REMOVED: &str = "SELECT id FROM restore_points
      WHERE session_id = ?1
         OR turn_id IN (SELECT id FROM turns WHERE session_id = ?1)
@@ -301,6 +304,7 @@ fn restored_by_others(connection: &Connection, session: &str) -> StoreResult<Vec
                     OR r.checkpoint_id IN (
                         SELECT id FROM runtime_checkpoints WHERE session_id = ?1)
                     OR r.own_point_id IN ({POINTS_REMOVED})
+                    OR r.rollback_point_id IN ({POINTS_REMOVED})
                     OR r.id IN (SELECT rp.journal_id FROM restore_journal_points rp
                                 WHERE rp.restore_point_id IN ({POINTS_REMOVED})))
              ORDER BY r.session_id"

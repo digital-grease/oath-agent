@@ -1124,34 +1124,41 @@ fn a_backup_takes_the_restore_store_with_the_store_or_leaves_both_out_together()
     let kept = ["events", "sessions", "workspaces", "turns"].map(|t| count(&backup, t));
     assert!(RESTORE_TABLES.iter().any(|t| count(&backup, t) > 0));
 
-    // An open restore in the copy: left out, it could be settled by no one.
+    // An unsettled restore in the copy, `OPEN` or `ROLLING_BACK` (the
+    // milestone's): left out, it could be settled by no one, its staging
+    // directories named nowhere.
     backup.pragma_update(None, "foreign_keys", "OFF").unwrap();
-    backup
-        .execute(
-            "INSERT INTO restore_journals (id, session_id, workspace_id, requested_by, target,
-                 target_turn_id, plan_digest, plan_artifact_id, checkpoint_id, fork_session_id,
-                 status, started_at)
-             VALUES ('restore_open', 's', ?1, 'p', 'TURN', 't', 'blake3:05', 'a', 'c', 'f',
-                     'OPEN', 'now')",
-            [folder.to_string()],
-        )
-        .unwrap();
-    let before: Vec<i64> = RESTORE_TABLES.iter().map(|t| count(&backup, t)).collect();
-    assert!(matches!(
-        restore::leave_out_of_backup(&mut backup),
-        Err(StoreError::InvalidTransition { .. })
-    ));
-    assert_eq!(
-        RESTORE_TABLES
-            .iter()
-            .map(|t| count(&backup, t))
-            .collect::<Vec<_>>(),
-        before,
-        "refused, nothing removed"
-    );
-    backup
-        .execute("DELETE FROM restore_journals WHERE id = 'restore_open'", [])
-        .unwrap();
+    for (status, reason) in [("OPEN", None), ("ROLLING_BACK", Some("a path changed"))] {
+        backup
+            .execute(
+                "INSERT INTO restore_journals (id, session_id, workspace_id, requested_by,
+                     target, target_turn_id, plan_digest, plan_artifact_id, checkpoint_id,
+                     fork_session_id, status, started_at, staging, rollback_reason)
+                 VALUES ('restore_open', 's', ?1, 'p', 'TURN', 't', 'blake3:05', 'a', 'c', 'f',
+                         ?2, 'now', '[\".oath-restore.restore_open\"]', ?3)",
+                rusqlite::params![folder.to_string(), status, reason],
+            )
+            .unwrap();
+        let before: Vec<i64> = RESTORE_TABLES.iter().map(|t| count(&backup, t)).collect();
+        assert!(
+            matches!(
+                restore::leave_out_of_backup(&mut backup),
+                Err(StoreError::InvalidTransition { ref actual, .. }) if actual == status
+            ),
+            "{status}"
+        );
+        assert_eq!(
+            RESTORE_TABLES
+                .iter()
+                .map(|t| count(&backup, t))
+                .collect::<Vec<_>>(),
+            before,
+            "refused, nothing removed"
+        );
+        backup
+            .execute("DELETE FROM restore_journals WHERE id = 'restore_open'", [])
+            .unwrap();
+    }
     backup.pragma_update(None, "foreign_keys", "ON").unwrap();
 
     let removed = restore::leave_out_of_backup(&mut backup).unwrap();

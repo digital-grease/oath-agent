@@ -949,8 +949,15 @@ fn a_cancellation_ends_a_running_process_tree() {
     let lab = Lab::new();
     let marker = format!("{}.43", 6000 + std::process::id() % 1000);
     let (raise, cancel) = tokio::sync::watch::channel(false);
+    // Cancelled once the tree is running, never after a fixed delay: a
+    // sandbox slow to start on a loaded machine had not yet printed when a
+    // timed cancellation came. The sleeps start only after the echo.
+    let waiting_for = marker.clone();
     std::thread::spawn(move || {
-        std::thread::sleep(std::time::Duration::from_millis(400));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while !host_has_process_with(&waiting_for) && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
         let _ = raise.send(true);
     });
     let process = lab.process(READ);

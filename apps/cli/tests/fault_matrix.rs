@@ -5243,10 +5243,21 @@ const CALLED_ONLY: &[&str] = &["restore_point.file_read"];
 
 /// The points placed with the code that reaches them whose rows come with
 /// the unit that drives them through the `oath` binary, each named with
-/// that unit. None now: `restore_point.stored`, whose rows needed a host
-/// that takes restore points, left it with the milestone's. Each leaves this
-/// list when its row is written.
-const AWAITING_ROW: &[&str] = &[];
+/// that unit. `restore_point.stored` left with the milestone's; the restore's
+/// engine's eight, placed by its seventh, whose kill tests reach each in
+/// `oath-execution`'s `handle_races`, await the eighth, which makes a restore
+/// of the runtime the binary can be killed. Each leaves this list when its row
+/// is written.
+const AWAITING_ROW: &[&str] = &[
+    "restore.exchange_probed",
+    "restore.temporary_written",
+    "restore.resolved",
+    "restore.moved_away",
+    "restore.file_written",
+    "restore.rolling_back",
+    "restore.rollback_moved_away",
+    "restore.rollback_written",
+];
 
 // The list of points is the code's, and the matrix drives each.
 #[test]

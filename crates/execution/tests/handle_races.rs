@@ -20,6 +20,8 @@
 
 #[path = "common/mod.rs"]
 mod common;
+#[path = "restore_races.rs"]
+mod restore_races;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;

@@ -360,16 +360,16 @@ pub fn writers_since(
             .is_some())
     };
     let folders = reaching(connection, workspace_id, path)?;
-    // A person's restore that may write the path, in a folder: open, or
-    // started after `after`. A restore writes only the paths its journal names,
-    // through the folder's handles and following no link, so the path it names
-    // is the file it writes.
+    // A person's restore that may write the path, in a folder: unsettled,
+    // `OPEN` or `ROLLING_BACK`, or started after `after`. A restore writes only
+    // the paths its journal names, through the folder's handles and following
+    // no link, so the path it names is the file it writes.
     for (folder, path) in &folders {
         if any(
             "SELECT 1 FROM restore_journals j
              JOIN restore_journal_paths p ON p.journal_id = j.id
              WHERE j.workspace_id = ?1 AND p.path = ?2
-               AND (j.status = 'OPEN' OR j.id IN (
+               AND (j.status IN ('OPEN', 'ROLLING_BACK') OR j.id IN (
                    SELECT json_extract(e.payload, '$.restore_id') FROM events e
                    WHERE e.type = 'workspace.restore.started' AND e.global_seq > ?3))
              LIMIT 1",

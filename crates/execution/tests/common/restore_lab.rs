@@ -30,6 +30,8 @@ pub(crate) struct Lab {
     /// A directory beside it, outside the folder.
     pub(crate) outside: PathBuf,
     pub(crate) store: Arc<RestoreStore>,
+    /// The artifact store a restore's plan is kept in.
+    pub(crate) artifacts: Arc<dyn ArtifactStore>,
     pub(crate) service: WorkspaceService,
     pub(crate) root: WorkspaceId,
 }
@@ -79,7 +81,7 @@ impl Lab {
         let service = WorkspaceService::new(
             Arc::clone(&world.db),
             Arc::clone(&world.writer),
-            artifacts,
+            Arc::clone(&artifacts),
             world.clock.clone() as Arc<dyn Clock>,
             &world.dir.path().join("state"),
         )
@@ -92,6 +94,56 @@ impl Lab {
             folder,
             outside,
             store,
+            artifacts,
+            service,
+            root,
+        }
+    }
+
+    /// The lab another process of this test made in `world`'s directory,
+    /// its root `root`, opened again: for a restore's kill test's helper.
+    pub(crate) fn reopen(world: World, git: bool, root: WorkspaceId) -> Self {
+        let folder = world.dir.path().join("folder");
+        Self::reopen_at(world, git, root, folder)
+    }
+
+    /// As [`Self::reopen`], its root the folder `folder`, another root of
+    /// the same store: a folder within the first lab's, for one.
+    pub(crate) fn reopen_at(world: World, git: bool, root: WorkspaceId, folder: PathBuf) -> Self {
+        let folder = folder.canonicalize().unwrap();
+        let outside = world.dir.path().join("outside").canonicalize().unwrap();
+        let store = Arc::new(
+            RestoreStore::open(
+                world.dir.path().join("data/restore"),
+                Arc::clone(&world.db),
+                world.clock.clone() as Arc<dyn Clock>,
+            )
+            .unwrap(),
+        );
+        let artifacts: Arc<dyn ArtifactStore> = Arc::new(
+            LocalCasArtifactStore::open(
+                world.dir.path().join("data/artifacts"),
+                Arc::clone(&world.db),
+                world.clock.clone(),
+            )
+            .unwrap(),
+        );
+        let service = WorkspaceService::new(
+            Arc::clone(&world.db),
+            Arc::clone(&world.writer),
+            Arc::clone(&artifacts),
+            world.clock.clone() as Arc<dyn Clock>,
+            &world.dir.path().join("state"),
+        )
+        .unwrap()
+        .with_restore_store(Arc::clone(&store));
+        let service = if git { service } else { service.without_git() };
+        Self {
+            world,
+            folder,
+            outside,
+            store,
+            artifacts,
             service,
             root,
         }

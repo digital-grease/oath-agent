@@ -443,9 +443,10 @@ struct Scanning<'a> {
     failed: Option<StoreError>,
     /// A plan's walk: nothing staged or stored.
     look: bool,
-    /// The directories to pass by, by their paths in the folder: a
-    /// journal's staging directories, which the milestone's, and nothing until
-    /// it does.
+    /// The directories to pass by, by their paths in the folder: every
+    /// staging directory of the folder's restores and its overlaps' that
+    /// may still stand, by record and never by name (the milestone's), and any
+    /// a plan's walk asks besides.
     pass_by: &'a BTreeSet<String>,
     /// Each `.git` and `.oath` the walk passed by, by its path.
     skipped: BTreeSet<String>,

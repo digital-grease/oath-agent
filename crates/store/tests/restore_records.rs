@@ -274,6 +274,9 @@ fn a_journal(
         point_ids: points,
         own_point_id: None,
         folder_outcome: None,
+        staging: Vec::new(),
+        rollback_reason: None,
+        rollback_point_id: None,
         checkpoint_id: Some(checkpoint),
         fork_session_id: Some(h.world.next_id()),
         unarchive_session_id: None,
@@ -1143,6 +1146,33 @@ fn a_deletion_is_refused_while_a_restore_of_it_is_open_or_another_restore_names_
             [],
         )
         .unwrap();
+        // The same restore point as the one around a rollback (the
+        // milestone's).
+        if own.is_some() {
+            raw.execute(
+                "INSERT INTO restore_journals (id, session_id, workspace_id, requested_by,
+                     target, target_turn_id, plan_digest, plan_artifact_id, own_point_id,
+                     rollback_point_id, checkpoint_id, fork_session_id, status, started_at,
+                     ended_at, rollback_reason)
+                 VALUES ('restore_dependent', ?1, ?2, 'p', 'TURN', 'turn_x', 'blake3:07', 'a',
+                         'point_own', ?3, 'checkpoint_x', 'f', 'ROLLED_BACK', 'now', 'now',
+                         'why')",
+                rusqlite::params![c.session_id.to_string(), folder.id.to_string(), own],
+            )
+            .unwrap();
+            assert_eq!(
+                names(&h),
+                Some(oath_store::deletion::DeletionRefusal::Restored(vec![
+                    c.session_id
+                ])),
+                "{why}, as the one around a rollback"
+            );
+            raw.execute(
+                "DELETE FROM restore_journals WHERE id = 'restore_dependent'",
+                [],
+            )
+            .unwrap();
+        }
     }
     assert_eq!(names(&h), None);
 
@@ -1167,6 +1197,9 @@ fn a_deletion_is_refused_while_a_restore_of_it_is_open_or_another_restore_names_
         point_ids: vec![own.id],
         own_point_id: None,
         folder_outcome: None,
+        staging: Vec::new(),
+        rollback_reason: None,
+        rollback_point_id: None,
         checkpoint_id: None,
         fork_session_id: None,
         unarchive_session_id: Some(a.session_id),
@@ -1213,4 +1246,485 @@ fn a_deletion_is_refused_while_a_restore_of_it_is_open_or_another_restore_names_
         let expected = i64::from(*table == "workspace_scans");
         assert_eq!(rows, expected, "{table}");
     }
+}
+
+/// A restore's own span's restore point, recorded with its journal's change
+/// in the point's own commit, as the eighth unit's `take` records one.
+fn take_for(
+    h: &Harness,
+    journal: &RestoreJournal,
+    folder: &Workspace,
+    scan: &WorkspaceScan,
+    change: fn(oath_core::ids::RestorePointId) -> restore::JournalChange,
+) -> Result<RestorePoint, StoreError> {
+    let point = RestorePoint {
+        id: h.world.next_id(),
+        workspace_id: folder.id,
+        session_id: journal.session_id,
+        turn_id: None,
+        restore_id: Some(journal.id),
+        reason: RestorePointReason::Restore,
+        status: RestorePointStatus::Open,
+        coverage: RestoreCoverage::None,
+        opened_scan_id: scan.id,
+        closed_scan_id: None,
+        closed_by: None,
+        checkpoint_id: None,
+        changes: None,
+        changes_digest: None,
+        left_out: Vec::new(),
+        overlapped_session_ids: Vec::new(),
+        taken_at: h.now(),
+        closed_at: None,
+    };
+    h.writer
+        .commit(
+            h.user_message(journal.session_id, "the restore's own span"),
+            vec![
+                StateMutation::InsertRestorePoint(Box::new(point.clone())),
+                StateMutation::ChangeRestoreJournal {
+                    restore_id: journal.id,
+                    change: change(point.id),
+                },
+            ],
+        )
+        .map(|_| point)
+}
+
+// As the milestone's amends the journal: its staging directories are recorded
+// before any is made, each once and named for it; its own point is set once
+// from `OPEN` in that point's own commit, and only a point of the restore's own
+// span; its rollback is decided once, `ROLLING_BACK` with its reason, from
+// `OPEN` alone; a restore point around it from `ROLLING_BACK`, after the own;
+// and its folder's outcome once, `WRITTEN` from `OPEN` and `PUT_BACK` from
+// `ROLLING_BACK`. A settled journal takes no change.
+#[test]
+fn a_journal_records_its_staging_its_rollback_and_its_outcome_once_each() {
+    let h = Harness::new();
+    let b = h.bootstrap();
+    let folder = folder(&h);
+    let scan = a_scan(&h, &folder, 1);
+    record_scan(&h, &b, &scan).unwrap();
+    let turn = turn(&h, &b);
+    let checkpoint = checkpoint(&h, &b);
+    let point = a_point(&h, b.session_id, &folder, turn, &scan);
+    take(&h, &point).unwrap();
+    let journal = a_journal(
+        &h,
+        (b.session_id, b.principal_id),
+        &folder,
+        turn,
+        checkpoint,
+        vec![point.id],
+    );
+    open(&h, &journal, &["a"]).unwrap();
+    let change = |change: restore::JournalChange| {
+        restore::change_journal_alone(&h.writer, journal.id, &change)
+    };
+    let name = oath_core::restore::staging_name(journal.id);
+    let root = change(restore::JournalChange::Staging(vec![name.clone()])).unwrap();
+    assert_eq!(root.staging, std::slice::from_ref(&name));
+    let both = change(restore::JournalChange::Staging(vec![
+        name.clone(),
+        format!("mnt/{name}"),
+    ]))
+    .unwrap();
+    assert_eq!(
+        both.staging,
+        [name.clone(), format!("mnt/{name}")],
+        "each once"
+    );
+    assert!(matches!(
+        change(restore::JournalChange::Staging(vec![
+            ".oath-restore.restore_x".into()
+        ])),
+        Err(StoreError::Domain(_))
+    ));
+    let refused = |result: Result<RestoreJournal, StoreError>| {
+        matches!(result, Err(StoreError::InvalidTransition { .. }))
+    };
+    assert!(refused(change(restore::JournalChange::FolderOutcome(
+        oath_core::restore::FolderOutcome::PutBack
+    ))));
+    assert!(
+        matches!(
+            change(restore::JournalChange::OwnPoint(point.id)),
+            Err(StoreError::Domain(_))
+        ),
+        "a turn's span is no restore's own"
+    );
+    let later = self::turn(&h, &b);
+    let another = a_point(&h, b.session_id, &folder, later, &scan);
+    take(&h, &another).unwrap();
+    assert!(
+        matches!(
+            change(restore::JournalChange::OwnPoint(another.id)),
+            Err(StoreError::Domain(_))
+        ),
+        "a point the journal does not undo is no restore's own either"
+    );
+    let own = take_for(
+        &h,
+        &journal,
+        &folder,
+        &scan,
+        restore::JournalChange::OwnPoint,
+    )
+    .unwrap();
+    let stored = restore::journal(&h.db.reader().unwrap(), journal.id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        stored.own_point_id,
+        Some(own.id),
+        "set in the point's own commit"
+    );
+    assert!(
+        take_for(
+            &h,
+            &journal,
+            &folder,
+            &scan,
+            restore::JournalChange::OwnPoint
+        )
+        .is_err()
+    );
+    assert!(
+        take_for(
+            &h,
+            &journal,
+            &folder,
+            &scan,
+            restore::JournalChange::RollbackPoint
+        )
+        .is_err(),
+        "no restore point around a rollback not decided"
+    );
+    let rolling = change(restore::JournalChange::RollingBack {
+        reason: "a.txt changed since the plan".into(),
+    })
+    .unwrap();
+    assert_eq!(rolling.status, RestoreJournalStatus::RollingBack);
+    assert_eq!(
+        rolling.rollback_reason.as_deref(),
+        Some("a.txt changed since the plan")
+    );
+    assert!(refused(change(restore::JournalChange::RollingBack {
+        reason: "again".into()
+    })));
+    assert!(refused(change(restore::JournalChange::FolderOutcome(
+        oath_core::restore::FolderOutcome::Written
+    ))));
+    assert!(refused(change(restore::JournalChange::OwnPoint(own.id))));
+    let around = take_for(
+        &h,
+        &journal,
+        &folder,
+        &scan,
+        restore::JournalChange::RollbackPoint,
+    )
+    .unwrap();
+    assert!(
+        take_for(
+            &h,
+            &journal,
+            &folder,
+            &scan,
+            restore::JournalChange::RollbackPoint
+        )
+        .is_err(),
+        "once"
+    );
+    let put_back = change(restore::JournalChange::FolderOutcome(
+        oath_core::restore::FolderOutcome::PutBack,
+    ))
+    .unwrap();
+    assert_eq!(put_back.rollback_point_id, Some(around.id));
+    assert_eq!(
+        put_back.folder_outcome,
+        Some(oath_core::restore::FolderOutcome::PutBack)
+    );
+    assert!(refused(change(restore::JournalChange::FolderOutcome(
+        oath_core::restore::FolderOutcome::PutBack
+    ))));
+    assert_eq!(
+        restore::unsettled_journals(&h.db.reader().unwrap())
+            .unwrap()
+            .iter()
+            .map(|j| j.id)
+            .collect::<Vec<_>>(),
+        [journal.id],
+        "ROLLING_BACK is unsettled"
+    );
+    raw(&h)
+        .execute(
+            "UPDATE restore_journals SET status = 'ROLLED_BACK', ended_at = started_at
+             WHERE id = ?1",
+            [journal.id.to_string()],
+        )
+        .unwrap();
+    let settled = change(restore::JournalChange::Staging(vec![name]));
+    let shown = format!("{settled:?}");
+    assert!(refused(settled), "{shown}");
+    assert!(
+        restore::unsettled_journals(&h.db.reader().unwrap())
+            .unwrap()
+            .is_empty()
+    );
+}
+
+// The table holds the journal's new rules too: an unsettled journal is
+// open-ended and a settled one ended; `ROLLING_BACK` carries its reason, which
+// `OPEN` and `COMPLETED` never do; `ROLLING_BACK` never stands with its folder
+// written, nor `OPEN` with it put back; a restore point around a rollback is a
+// rollback's, after the own and another; its staging is an array; and a folder
+// has at most one unsettled journal, `OPEN` or `ROLLING_BACK`.
+#[test]
+fn each_unsettled_journals_rule_is_held_by_the_table_too() {
+    let h = Harness::new();
+    let b = h.bootstrap();
+    let folder = folder(&h);
+    let scan = a_scan(&h, &folder, 1);
+    record_scan(&h, &b, &scan).unwrap();
+    let turn = turn(&h, &b);
+    let checkpoint = checkpoint(&h, &b);
+    let point = a_point(&h, b.session_id, &folder, turn, &scan);
+    take(&h, &point).unwrap();
+    let journal = a_journal(
+        &h,
+        (b.session_id, b.principal_id),
+        &folder,
+        turn,
+        checkpoint,
+        vec![point.id],
+    );
+    open(&h, &journal, &["a"]).unwrap();
+    let own = take_for(
+        &h,
+        &journal,
+        &folder,
+        &scan,
+        restore::JournalChange::OwnPoint,
+    )
+    .unwrap();
+    let id = journal.id.to_string();
+    let c = raw(&h);
+    let at = |sql: &str| c.execute(sql, [&id]);
+    at(
+        "UPDATE restore_journals SET status = 'ROLLING_BACK', rollback_reason = 'why'
+        WHERE id = ?1",
+    )
+    .unwrap();
+    for (sql, why) in [
+        (
+            "UPDATE restore_journals SET rollback_reason = NULL WHERE id = ?1",
+            "rolling back with no reason",
+        ),
+        (
+            "UPDATE restore_journals SET rollback_reason = '' WHERE id = ?1",
+            "an empty reason",
+        ),
+        (
+            "UPDATE restore_journals SET ended_at = 'later' WHERE id = ?1",
+            "an unsettled journal ended",
+        ),
+        (
+            "UPDATE restore_journals SET folder_outcome = 'WRITTEN' WHERE id = ?1",
+            "rolling back with its folder written",
+        ),
+        (
+            "UPDATE restore_journals SET status = 'OPEN' WHERE id = ?1",
+            "open with a reason",
+        ),
+        (
+            "UPDATE restore_journals SET status = 'COMPLETED', ended_at = 'later' WHERE id = ?1",
+            "completed with a reason",
+        ),
+        (
+            "UPDATE restore_journals SET staging = '{}' WHERE id = ?1",
+            "staging that is no array",
+        ),
+        (
+            "UPDATE restore_journals SET status = 'UNDONE' WHERE id = ?1",
+            "a state outside the closed list",
+        ),
+    ] {
+        assert!(at(sql).is_err(), "{why}");
+    }
+    c.execute(
+        "UPDATE restore_journals SET rollback_point_id = ?2 WHERE id = ?1",
+        [&id, &own.id.to_string()],
+    )
+    .expect_err("the own point is never the one around a rollback");
+    let around = take_for(
+        &h,
+        &journal,
+        &folder,
+        &scan,
+        restore::JournalChange::RollbackPoint,
+    )
+    .unwrap();
+    at("UPDATE restore_journals SET status = 'OPEN', rollback_reason = NULL WHERE id = ?1")
+        .expect_err("a point around a rollback is a rollback's");
+    at(
+        "UPDATE restore_journals SET status = 'ROLLED_BACK', ended_at = 'later',
+        folder_outcome = 'PUT_BACK' WHERE id = ?1",
+    )
+    .unwrap();
+    let _ = around;
+    // At most one unsettled journal per folder, `ROLLING_BACK` among them.
+    at(
+        "UPDATE restore_journals SET status = 'ROLLING_BACK', ended_at = NULL,
+        folder_outcome = NULL WHERE id = ?1",
+    )
+    .unwrap();
+    let second = a_journal(
+        &h,
+        (b.session_id, b.principal_id),
+        &folder,
+        turn,
+        checkpoint,
+        vec![point.id],
+    );
+    assert!(
+        matches!(
+            open(&h, &second, &["b"]),
+            Err(StoreError::AlreadyExists { .. })
+        ),
+        "a second unsettled journal in the folder"
+    );
+    at("UPDATE restore_journals SET status = 'ROLLED_BACK', ended_at = 'later' WHERE id = ?1")
+        .unwrap();
+    open(&h, &second, &["b"]).unwrap();
+    // `OPEN` with its folder put back, before any rollback recorded.
+    c.execute(
+        "UPDATE restore_journals SET folder_outcome = 'PUT_BACK' WHERE id = ?1",
+        [second.id.to_string()],
+    )
+    .expect_err("a folder put back with no rollback recorded");
+}
+
+// Amends the readers of a journal's state: a session's deletion is refused
+// while a restore of it is `ROLLING_BACK` as while it is `OPEN`, and a fork's
+// while a redo reversing the restore that made it is unsettled, so the redo's
+// rollback can still unarchive it; and an instruction file a rolling-back
+// restore may write is the restore's to `writers_since`.
+#[test]
+fn a_rolling_back_restore_is_in_flight_to_every_reader_of_its_state() {
+    let h = Harness::new();
+    let a = h.bootstrap();
+    let fork = another(&h, &a);
+    let folder = folder(&h);
+    let scan = a_scan(&h, &folder, 1);
+    record_scan(&h, &a, &scan).unwrap();
+    let a_turn = turn(&h, &a);
+    let a_checkpoint = checkpoint(&h, &a);
+    let point = a_point(&h, a.session_id, &folder, a_turn, &scan);
+    take(&h, &point).unwrap();
+    let undo = RestoreJournal {
+        fork_session_id: Some(fork.session_id),
+        ..a_journal(
+            &h,
+            (a.session_id, a.principal_id),
+            &folder,
+            a_turn,
+            a_checkpoint,
+            vec![point.id],
+        )
+    };
+    open(&h, &undo, &["AGENTS.md"]).unwrap();
+    restore::change_journal_alone(
+        &h.writer,
+        undo.id,
+        &restore::JournalChange::RollingBack {
+            reason: "a path changed".into(),
+        },
+    )
+    .unwrap();
+    end_turns(&h);
+    let refusal =
+        |session| oath_store::deletion::refusal(&h.db.reader().unwrap(), session, &[]).unwrap();
+    assert_eq!(
+        refusal(a.session_id),
+        Some(oath_store::deletion::DeletionRefusal::InFlight(vec![
+            undo.id.to_string()
+        ])),
+        "ROLLING_BACK is in flight"
+    );
+    assert_eq!(
+        oath_store::repository::instruction::writers_since(
+            &h.db.reader().unwrap(),
+            folder.id,
+            "AGENTS.md",
+            Some(oath_core::event::GlobalSeq::new(u64::MAX >> 2)),
+        )
+        .unwrap(),
+        Some(oath_core::workspace::InstructionWriter::Restore),
+        "a rolling-back restore may write it"
+    );
+    raw(&h)
+        .execute(
+            "UPDATE restore_journals SET status = 'COMPLETED', ended_at = 'later',
+                 rollback_reason = NULL WHERE id = ?1",
+            [undo.id.to_string()],
+        )
+        .unwrap();
+    // A redo of that undo, in the original's line, unsettled: the fork it
+    // archives is in flight.
+    let own = RestorePoint {
+        turn_id: None,
+        restore_id: Some(undo.id),
+        reason: RestorePointReason::Restore,
+        ..a_point(&h, a.session_id, &folder, a_turn, &scan)
+    };
+    take(&h, &own).unwrap();
+    let redo = RestoreJournal {
+        id: h.world.next_id(),
+        session_id: a.session_id,
+        workspace_id: folder.id,
+        requested_by: a.principal_id,
+        target: RestoreTarget::Restore {
+            restore_id: undo.id,
+        },
+        plan_digest: ContentDigest::new(DigestAlgorithm::Blake3, vec![6; 32]).unwrap(),
+        plan_artifact_id: plan(&h),
+        point_ids: vec![own.id],
+        own_point_id: None,
+        folder_outcome: None,
+        staging: Vec::new(),
+        rollback_reason: None,
+        rollback_point_id: None,
+        checkpoint_id: None,
+        fork_session_id: None,
+        unarchive_session_id: Some(a.session_id),
+        status: RestoreJournalStatus::Open,
+        started_at: h.now(),
+        ended_at: None,
+    };
+    open(&h, &redo, &["a"]).unwrap();
+    for state in ["OPEN", "ROLLING_BACK"] {
+        raw(&h)
+            .execute(
+                "UPDATE restore_journals SET status = ?2,
+                     rollback_reason = CASE WHEN ?2 = 'OPEN' THEN NULL ELSE 'why' END
+                 WHERE id = ?1",
+                [redo.id.to_string(), state.to_owned()],
+            )
+            .unwrap();
+        assert_eq!(
+            refusal(fork.session_id),
+            Some(oath_store::deletion::DeletionRefusal::InFlight(vec![
+                redo.id.to_string()
+            ])),
+            "a fork under its {state} redo"
+        );
+    }
+    raw(&h)
+        .execute(
+            "UPDATE restore_journals SET status = 'ROLLED_BACK', ended_at = 'later'
+             WHERE id = ?1",
+            [redo.id.to_string()],
+        )
+        .unwrap();
+    assert_eq!(refusal(fork.session_id), None, "settled, the fork may go");
 }

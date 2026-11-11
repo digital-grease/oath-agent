@@ -87,7 +87,9 @@
 //! [`restore::RestoreJournal`], a scan state's and a change list's entries, and their closed
 //! vocabularies; the instruction writer `RESTORE` in [`workspace`]; and in [`event`] the six
 //! `workspace.*` events of a restore point and a restore, awaiting their emitters, and the restore a
-//! `session.archived` names. Each later unit builds what writes and reads them.
+//! `session.archived` names. Each later unit builds what writes and reads them; the seventh gave the
+//! journal `ROLLING_BACK`, its staging directories, its rollback's reason and the restore point around a
+//! rollback, and the failpoints of the restore's engine in [`mod@failpoint`].
 
 #![forbid(unsafe_code)]
 

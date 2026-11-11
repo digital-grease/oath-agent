@@ -88,7 +88,7 @@ const JOURNAL_COLUMNS: &str = "id, session_id, workspace_id, requested_by, targe
                                target_turn_id, target_restore_id, plan_digest, \
                                plan_artifact_id, own_point_id, folder_outcome, checkpoint_id, \
                                fork_session_id, unarchive_session_id, status, started_at, \
-                               ended_at";
+                               ended_at, staging, rollback_reason, rollback_point_id";
 
 /// Record a blob's row, its file already renamed into place and synced.
 ///
@@ -483,7 +483,7 @@ pub(crate) fn insert_journal(
         &format!(
             "INSERT INTO restore_journals ({JOURNAL_COLUMNS})
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16,
-                     ?17)"
+                     ?17, ?18, ?19, ?20)"
         ),
         params![
             id,
@@ -507,6 +507,9 @@ pub(crate) fn insert_journal(
             enum_to_sql(&journal.status)?,
             journal.started_at.to_rfc3339(),
             journal.ended_at.map(|at| at.to_rfc3339()),
+            json_to_sql(JOURNALS, "staging", &journal.staging)?,
+            journal.rollback_reason,
+            journal.rollback_point_id.map(|p| p.to_string()),
         ],
     )
     .map_err(|e| classify_insert_error("restore journal", id.clone(), e))?;
@@ -637,7 +640,239 @@ fn journal_from_row(row: &rusqlite::Row<'_>) -> StoreResult<RestoreJournal> {
         )?,
         started_at: timestamp_from_sql(JOURNALS, "started_at", &column::<String>(row, 15)?)?,
         ended_at: opt_timestamp_from_sql(JOURNALS, "ended_at", opt_text(row, 16)?)?,
+        staging: json_from_sql(JOURNALS, "staging", &column::<String>(row, 17)?)?,
+        rollback_reason: opt_text(row, 18)?,
+        rollback_point_id: opt_id_from_sql(JOURNALS, "rollback_point_id", opt_text(row, 19)?)?,
     })
+}
+
+/// One change a restore's journal takes before it settles, each from the states
+/// that allow it and checked whole after it ([`RestoreJournal::validate`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum JournalChange {
+    /// Its staging directories, each recorded before it is made, in a commit
+    /// of its own: appended, one recorded already passed by, while the journal
+    /// is unsettled.
+    Staging(Vec<String>),
+    /// Its own span's restore point, from `OPEN` and once, a point the
+    /// restore's own: set in the same commit as that point's own rows, so a
+    /// host killed at any moment leaves no own point the journal does not
+    /// name.
+    OwnPoint(RestorePointId),
+    /// Its rollback decided: `ROLLING_BACK` with the reason, from `OPEN`, in a
+    /// commit of its own before the first rollback write.
+    RollingBack {
+        /// Why, in the host's words: the path that changed, the archive's
+        /// failure or the disk's reason.
+        reason: String,
+    },
+    /// A second restore point of the restore, around a rollback that
+    /// follows the own point's close: from `ROLLING_BACK` and once, in the same
+    /// commit as that point's own rows.
+    RollbackPoint(RestorePointId),
+    /// Recovery's folder half done, and how: once, `WRITTEN` from `OPEN` and
+    /// `PUT_BACK` from `ROLLING_BACK`, so the next start reads it rather than
+    /// judging the folder again.
+    FolderOutcome(FolderOutcome),
+}
+
+/// Apply `change` to restore `restore_id`'s journal, within a commit.
+///
+/// # Errors
+///
+/// Returns [`StoreError::NotFound`] for a journal or restore point not
+/// stored, [`StoreError::InvalidTransition`] for a journal settled or in a
+/// state the change does not leave from, or a change made already, and
+/// [`StoreError::Domain`] for a journal that would not hold together or a
+/// restore point that is not the restore's own.
+pub(crate) fn change_journal(
+    tx: &Transaction<'_>,
+    restore_id: RestoreId,
+    change: &JournalChange,
+) -> StoreResult<()> {
+    let Some(mut journal) = journal(tx, restore_id)? else {
+        return Err(StoreError::NotFound {
+            entity: "restore journal",
+            id: restore_id.to_string(),
+        });
+    };
+    let refuse = |target: &'static str, actual: &RestoreJournal| {
+        Err(StoreError::InvalidTransition {
+            entity: "restore journal",
+            id: restore_id.to_string(),
+            actual: format!("{:?}", actual.status),
+            target,
+        })
+    };
+    let restores = |tx: &Transaction<'_>, point_id: RestorePointId| -> StoreResult<()> {
+        match point(tx, point_id)? {
+            None => Err(StoreError::NotFound {
+                entity: "restore point",
+                id: point_id.to_string(),
+            }),
+            Some(point) if point.restore_id == Some(restore_id) => Ok(()),
+            Some(_) => Err(StoreError::Domain(
+                oath_core::error::DomainError::Malformed {
+                    field: "restore_journal",
+                    reason: "a restore names a restore point of its own span alone",
+                },
+            )),
+        }
+    };
+    match change {
+        JournalChange::Staging(paths) => {
+            for path in paths {
+                if !journal.staging.contains(path) {
+                    journal.staging.push(path.clone());
+                }
+            }
+        }
+        JournalChange::OwnPoint(point_id) => {
+            if journal.status != RestoreJournalStatus::Open || journal.own_point_id.is_some() {
+                return refuse("given its own restore point", &journal);
+            }
+            restores(tx, *point_id)?;
+            journal.own_point_id = Some(*point_id);
+        }
+        JournalChange::RollingBack { reason } => {
+            if journal.status != RestoreJournalStatus::Open {
+                return refuse("rolling back", &journal);
+            }
+            journal.status = RestoreJournalStatus::RollingBack;
+            journal.rollback_reason = Some(reason.clone());
+        }
+        JournalChange::RollbackPoint(point_id) => {
+            if journal.status != RestoreJournalStatus::RollingBack
+                || journal.rollback_point_id.is_some()
+            {
+                return refuse("given a restore point around its rollback", &journal);
+            }
+            restores(tx, *point_id)?;
+            journal.rollback_point_id = Some(*point_id);
+        }
+        JournalChange::FolderOutcome(outcome) => {
+            let from = match outcome {
+                FolderOutcome::Written => RestoreJournalStatus::Open,
+                FolderOutcome::PutBack => RestoreJournalStatus::RollingBack,
+            };
+            if journal.folder_outcome.is_some() || journal.status != from {
+                return refuse("given its folder's outcome", &journal);
+            }
+            journal.folder_outcome = Some(*outcome);
+        }
+    }
+    journal.validate()?;
+    let changed = tx.execute(
+        "UPDATE restore_journals SET staging = ?2, own_point_id = ?3, status = ?4,
+             rollback_reason = ?5, rollback_point_id = ?6, folder_outcome = ?7
+         WHERE id = ?1 AND status IN ('OPEN', 'ROLLING_BACK')",
+        params![
+            restore_id.to_string(),
+            json_to_sql(JOURNALS, "staging", &journal.staging)?,
+            journal.own_point_id.map(|p| p.to_string()),
+            enum_to_sql(&journal.status)?,
+            journal.rollback_reason,
+            journal.rollback_point_id.map(|p| p.to_string()),
+            journal
+                .folder_outcome
+                .as_ref()
+                .map(enum_to_sql)
+                .transpose()?,
+        ],
+    )?;
+    if changed != 1 {
+        return refuse("changed once settled", &journal);
+    }
+    Ok(())
+}
+
+/// Apply `change` to restore `restore_id`'s journal in a commit of its own,
+/// with no event: what the folder half of a restore records as it goes, its
+/// staging directories, its rollback decided and its folder's outcome, none
+/// of which the ledger's events name (step 9). The restore's start and its end
+/// are its events. Returns the journal as it now stands.
+///
+/// # Errors
+///
+/// As the change's own ([`JournalChange`]), and the store's that refused
+/// the commit.
+pub fn change_journal_alone(
+    writer: &crate::EventWriter,
+    restore_id: RestoreId,
+    change: &JournalChange,
+) -> StoreResult<RestoreJournal> {
+    let (journal, _) = writer.commit_within(|tx| {
+        change_journal(tx, restore_id, change)?;
+        let journal = journal(tx, restore_id)?.ok_or_else(|| StoreError::NotFound {
+            entity: "restore journal",
+            id: restore_id.to_string(),
+        })?;
+        Ok((journal, Vec::new()))
+    })?;
+    Ok(journal)
+}
+
+/// Every restore journal of the folders `workspace_ids`, oldest first: what
+/// a scan of one of them passes by, each journal's staging directories
+/// that still stand, and what a host's start settles.
+///
+/// # Errors
+///
+/// As [`blob`].
+pub fn journals_in(
+    connection: &Connection,
+    workspace_ids: &[WorkspaceId],
+) -> StoreResult<Vec<RestoreJournal>> {
+    let mut statement = connection.prepare(
+        "SELECT id FROM restore_journals WHERE workspace_id = ?1 ORDER BY started_at, id",
+    )?;
+    let mut ids = Vec::new();
+    for workspace_id in workspace_ids {
+        let mut rows = statement.query([workspace_id.to_string()])?;
+        while let Some(row) = rows.next()? {
+            ids.push(id_from_sql::<RestoreId>(
+                JOURNALS,
+                "id",
+                &column::<String>(row, 0)?,
+            )?);
+        }
+    }
+    let mut out = Vec::with_capacity(ids.len());
+    for id in ids {
+        if let Some(journal) = journal(connection, id)? {
+            out.push(journal);
+        }
+    }
+    Ok(out)
+}
+
+/// Every unsettled restore journal, `OPEN` or `ROLLING_BACK`, in any folder,
+/// oldest first: what a host's start settles.
+///
+/// # Errors
+///
+/// As [`blob`].
+pub fn unsettled_journals(connection: &Connection) -> StoreResult<Vec<RestoreJournal>> {
+    let mut statement = connection.prepare(
+        "SELECT id FROM restore_journals WHERE status IN ('OPEN', 'ROLLING_BACK')
+         ORDER BY started_at, id",
+    )?;
+    let mut rows = statement.query([])?;
+    let mut ids = Vec::new();
+    while let Some(row) = rows.next()? {
+        ids.push(id_from_sql::<RestoreId>(
+            JOURNALS,
+            "id",
+            &column::<String>(row, 0)?,
+        )?);
+    }
+    let mut out = Vec::with_capacity(ids.len());
+    for id in ids {
+        if let Some(journal) = journal(connection, id)? {
+            out.push(journal);
+        }
+    }
+    Ok(out)
 }
 
 /// Move what a folder's latest state holds of each content by a scan's

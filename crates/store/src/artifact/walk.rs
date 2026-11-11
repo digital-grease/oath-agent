@@ -303,8 +303,10 @@ pub const NAMES_NO_ARTIFACT: &[(&str, &str, &str)] = &[
     ("policy_rules", "resource_match", "a rule's match"),
     ("processes", "command", "argv"),
     // Migration 0044: a restore point's counts, the directories it left out and
-    // the sessions that overlapped it, and a scan's counts; the restore store's
-    // content is named by digest in its own rows, never by an artifact.
+    // the sessions that overlapped it, a scan's counts, and a journal's staging
+    // directories, its paths in the folder (the milestone's); the restore
+    // store's content is named by digest in its own rows, never by an artifact.
+    ("restore_journals", "staging", "staging directories' paths"),
     ("restore_points", "changes", "counts by kind and by writer"),
     ("restore_points", "left_out", "directories and their sizes"),
     (

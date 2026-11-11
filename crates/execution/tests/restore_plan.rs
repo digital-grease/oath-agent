@@ -1208,3 +1208,35 @@ fn a_plans_walk_holds_its_own_folders_locks() {
         "{refused}"
     );
 }
+
+// As the milestone's amends the plan: an entry of another kind standing at a
+// path now (a FIFO) is `NOT_REDOABLE` whatever `--overwrite` names, the plan
+// saying an overwrite cannot reach it, since a scan records one by its kind
+// alone, with no identity or mode a look before a write could judge it by.
+#[test]
+fn an_entry_of_another_kind_is_never_overwritten() {
+    let lab = Lab::new(|folder| write(folder, "pipe", "a file before the turn\n"));
+    let found = seen(&lab);
+    std::fs::remove_file(lab.folder.join("pipe")).unwrap();
+    crate::common::restore_lab::fifo(&lab.folder.join("pipe"));
+    let left = seen(&lab);
+    let spans = [span("turn 1", &found, &left, &agent)];
+    for named in [names(&[], &[], &[]), names(&["pipe"], &[], &[])] {
+        let plan = plan_with(&lab, &spans, named.clone(), false);
+        let pipe = at(&plan, "pipe");
+        assert_eq!(
+            pipe.disposition,
+            RestoreDisposition::NotRedoable,
+            "{named:?}"
+        );
+        assert_eq!(pipe.not_kept, Some(NotKept::OtherKind));
+        assert!(
+            pipe.note
+                .as_deref()
+                .unwrap()
+                .contains("--overwrite cannot reach it"),
+            "{pipe:?}"
+        );
+        assert!(!pipe.written());
+    }
+}

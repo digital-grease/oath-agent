@@ -4336,6 +4336,10 @@ impl From<UndoTarget> for oath_core::restore::RestoreTarget {
 pub enum RestoreState {
     /// Under way, or left by a host that stopped; the next start settles it.
     Open,
+    /// Being rolled back, or left so by a host that stopped or by an entry
+    /// someone made where the rollback must put one back; a start continues
+    /// it, and the folder waits on it.
+    RollingBack,
     /// The folder put back, and the conversation continued.
     Completed,
     /// Every path it wrote put back, and the conversation as it was.
@@ -4347,6 +4351,7 @@ impl From<oath_core::restore::RestoreJournalStatus> for RestoreState {
         use oath_core::restore::RestoreJournalStatus as S;
         match status {
             S::Open => Self::Open,
+            S::RollingBack => Self::RollingBack,
             S::Completed => Self::Completed,
             S::RolledBack => Self::RolledBack,
         }

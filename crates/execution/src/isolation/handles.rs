@@ -178,6 +178,12 @@ impl Tree {
         &self.root
     }
 
+    /// The path the root was opened at.
+    #[cfg(feature = "fault-injection")]
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
+    }
+
     /// The directory holding `relative` and its last name: each directory
     /// on the way opened without following a link, and made when `create`
     /// and missing. `None` when one is missing and not made. A link or a
@@ -1225,6 +1231,113 @@ fn remove_empty_dir(dir: &impl AsFd, leaf: &str) -> std::io::Result<()> {
         }
     }
     rustix::fs::unlinkat(dir, leaf, AtFlags::REMOVEDIR)?;
+    Ok(())
+}
+
+// ── A restore's handles ──
+
+/// How a restore holds a directory on its way: as a directory, never
+/// through a link, and whatever its mode lets its owner read, so a
+/// directory a span made `0300` is still reached and written into, and a
+/// held one is used as the directory every later call is relative to
+/// (`Tree::parent`'s discipline).
+pub(crate) const HELD: OFlags = OFlags::PATH
+    .union(OFlags::DIRECTORY)
+    .union(OFlags::NOFOLLOW)
+    .union(OFlags::CLOEXEC);
+
+/// Where a restore's walk to a directory ended.
+#[derive(Debug)]
+pub(crate) enum Way {
+    /// Every directory on the way opened from the one before without
+    /// following a link: the last, held.
+    Held(OwnedFd),
+    /// A directory on the way, or the one asked for, does not exist.
+    Missing,
+    /// A link, a file or anything else that is no directory stands on the
+    /// way, or where the directory was asked for: nothing is reached through
+    /// it, and what the restore meant to write there has changed.
+    Blocked,
+}
+
+impl Tree {
+    /// The directory `relative` names, `""` the root itself, reached from
+    /// the root's handle one component at a time, each opened without
+    /// following a link and held whatever its mode ([`HELD`]): a restore's
+    /// way to a path, never a walk by name from the root.
+    pub(crate) fn held_directory(&self, relative: &str) -> std::io::Result<Way> {
+        let mut current = rustix::fs::openat(&self.root, c".", HELD, Mode::empty())?;
+        for name in relative.split('/').filter(|name| !name.is_empty()) {
+            current = match rustix::fs::openat(&current, name, HELD, Mode::empty()) {
+                Ok(next) => next,
+                Err(rustix::io::Errno::NOENT) => return Ok(Way::Missing),
+                Err(rustix::io::Errno::LOOP | rustix::io::Errno::NOTDIR) => {
+                    return Ok(Way::Blocked);
+                }
+                Err(errno) => return Err(errno.into()),
+            };
+        }
+        Ok(Way::Held(current))
+    }
+
+    /// The directory holding `relative`, held as [`Self::held_directory`]
+    /// holds one, and the path's last name.
+    pub(crate) fn held_way<'p>(&self, relative: &'p str) -> std::io::Result<(Way, &'p str)> {
+        let (dirs, leaf) = relative.rsplit_once('/').unwrap_or(("", relative));
+        Ok((self.held_directory(dirs)?, leaf))
+    }
+}
+
+/// Rename `from` in `from_dir` to `to` in `to_dir` with `RENAME_NOREPLACE`,
+/// the one flag a restore renames with, so nothing ever lands on a name that
+/// holds something: one that does is refused `EEXIST`. No fallback: a
+/// filesystem that refuses the flag refuses the restore, found by its probe
+/// before anything is written (step 4).
+pub(crate) fn rename_noreplace(
+    from_dir: &OwnedFd,
+    from: &str,
+    to_dir: &OwnedFd,
+    to: &str,
+) -> rustix::io::Result<()> {
+    rustix::fs::renameat_with(
+        from_dir,
+        from,
+        to_dir,
+        to,
+        rustix::fs::RenameFlags::NOREPLACE,
+    )
+}
+
+/// Make the link `name` in `dir`, its target's text `target`, never
+/// following anything: refused `EEXIST` where something stands there.
+pub(crate) fn make_link(dir: &OwnedFd, name: &str, target: &str) -> rustix::io::Result<()> {
+    rustix::fs::symlinkat(target, dir, name)
+}
+
+/// Remove the directory `name` in `dir` in place, never moving it: refused
+/// `ENOTEMPTY` where it holds anything, `ENOTDIR` where it is no directory,
+/// a link among them, which is never followed.
+pub(crate) fn remove_directory(dir: &OwnedFd, name: &str) -> rustix::io::Result<()> {
+    rustix::fs::unlinkat(dir, name, AtFlags::REMOVEDIR)
+}
+
+/// Make the directory `name` in `dir` at `mode`, refused `EEXIST` where
+/// something stands there.
+pub(crate) fn make_directory(dir: &OwnedFd, name: &str, mode: u32) -> rustix::io::Result<()> {
+    rustix::fs::mkdirat(dir, name, Mode::from_raw_mode(mode))
+}
+
+/// Open the directory `held` holds to read and sync it: through `.` from
+/// its own handle, so the directory opened is the one held, never one a
+/// name now leads to. A held handle cannot be synced itself.
+pub(crate) fn readable(held: &OwnedFd) -> rustix::io::Result<OwnedFd> {
+    rustix::fs::openat(held, c".", DIRECTORY, Mode::empty())
+}
+
+/// Sync the directory `held` holds (as [`Tree::write_replacing`] syncs its
+/// directory).
+pub(crate) fn sync_held(held: &OwnedFd) -> std::io::Result<()> {
+    rustix::fs::fsync(readable(held)?)?;
     Ok(())
 }
 

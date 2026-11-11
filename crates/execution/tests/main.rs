@@ -31,6 +31,7 @@ mod process_grants;
 mod protected_paths;
 mod publish_rule;
 mod python_runtime;
+mod restore_engine;
 mod restore_plan;
 mod restore_scan;
 mod sandbox_adversarial;

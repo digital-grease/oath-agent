@@ -39,6 +39,7 @@ use oath_execution::{
 use oath_store::repository::grant as grant_repo;
 use oath_store::{Database, DatabaseConfig, EventWriter, StateMutation};
 
+pub mod restore_act;
 pub mod restore_lab;
 
 // ── Fixture ────────────────────────────────────────────────────────────────
@@ -51,15 +52,25 @@ pub mod restore_lab;
 /// ([`oath_execution::isolation::make_removable`]), which follows no link out
 /// of it. This binary's one helper for it.
 #[derive(Debug)]
-pub struct Scratch(Option<tempfile::TempDir>);
+pub struct Scratch(Option<tempfile::TempDir>, Option<std::path::PathBuf>);
 
 impl Scratch {
     pub fn new() -> Self {
-        Self(Some(tempfile::tempdir().expect("temp dir")))
+        Self(Some(tempfile::tempdir().expect("temp dir")), None)
+    }
+
+    /// A directory another process of this test made and removes: a
+    /// restore's kill test's helper reopens its lab there, and leaves it.
+    pub fn borrowed(path: &std::path::Path) -> Self {
+        Self(None, Some(path.to_path_buf()))
     }
 
     pub fn path(&self) -> &std::path::Path {
-        self.0.as_ref().expect("held until dropped").path()
+        match (&self.0, &self.1) {
+            (Some(dir), _) => dir.path(),
+            (None, Some(path)) => path,
+            (None, None) => panic!("held until dropped"),
+        }
     }
 }
 
@@ -73,7 +84,7 @@ impl AsRef<std::path::Path> for Scratch {
 /// `tempfile::tempdir` makes one: what every fixture of this binary makes
 /// its directory with.
 pub fn tempdir() -> std::io::Result<Scratch> {
-    tempfile::tempdir().map(|dir| Scratch(Some(dir)))
+    tempfile::tempdir().map(|dir| Scratch(Some(dir), None))
 }
 
 /// A [`Scratch`] in `dir`, as `tempfile::tempdir_in` makes one.
@@ -82,7 +93,7 @@ pub fn tempdir() -> std::io::Result<Scratch> {
 ///
 /// When the directory cannot be made.
 pub fn tempdir_in(dir: impl AsRef<std::path::Path>) -> std::io::Result<Scratch> {
-    tempfile::tempdir_in(dir).map(|made| Scratch(Some(made)))
+    tempfile::tempdir_in(dir).map(|made| Scratch(Some(made), None))
 }
 
 impl Drop for Scratch {
@@ -228,6 +239,46 @@ impl World {
         };
         world.bootstrap();
         world
+    }
+
+    /// The world another process of this test made at `dir`, its
+    /// identities `ids` (principal, session, task, agent, workspace), its
+    /// store opened again and new identities drawn from `seed`: for a
+    /// restore's kill test's helper, which acts in it until a failpoint ends
+    /// it, the directory left for the test that made it.
+    pub fn reopen(dir: &std::path::Path, ids: [String; 5], seed: u64) -> Self {
+        let db =
+            Arc::new(Database::open(DatabaseConfig::new(dir.join("state.db"))).expect("open db"));
+        let clock = Arc::new(FixedClock::new(Timestamp::UNIX_EPOCH, 1_000_000));
+        let writer = Arc::new(EventWriter::new(
+            Arc::clone(&db),
+            clock.clone() as Arc<dyn Clock>,
+            16,
+        ));
+        let [principal, session, task, agent, workspace] = ids;
+        Self {
+            principal_id: principal.parse().expect("a principal"),
+            session_id: session.parse().expect("a session"),
+            task_id: task.parse().expect("a task"),
+            agent_id: agent.parse().expect("an agent"),
+            workspace_id: workspace.parse().expect("a workspace"),
+            dir: Scratch::borrowed(dir),
+            db,
+            writer,
+            clock,
+            ids: DeterministicWorld::new(seed),
+        }
+    }
+
+    /// Its identities, as [`Self::reopen`] takes them.
+    pub fn identities(&self) -> [String; 5] {
+        [
+            self.principal_id.to_string(),
+            self.session_id.to_string(),
+            self.task_id.to_string(),
+            self.agent_id.to_string(),
+            self.workspace_id.to_string(),
+        ]
     }
 
     pub fn now(&self) -> Timestamp {

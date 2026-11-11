@@ -699,6 +699,18 @@ pub enum StateMutation {
         /// The paths it may write, in the order its temporaries count them.
         paths: Vec<String>,
     },
+    /// Change a restore's journal before it settles: its staging
+    /// directories, its own restore point, its rollback and the restore
+    /// point around it, or its folder's outcome. Its own point and the one
+    /// around a rollback commit with that point's
+    /// `workspace.restore_point.taken`; the rest commit alone
+    /// (`crate::repository::restore::change_journal_alone`).
+    ChangeRestoreJournal {
+        /// The restore.
+        restore_id: oath_core::ids::RestoreId,
+        /// What changes.
+        change: crate::repository::restore::JournalChange,
+    },
     /// Move what a folder's latest state holds of each content by a scan's
     /// difference, each digest by how many paths came to hold it or let it
     /// go, released at the scan `seq` once none does. Commits with the scan,
@@ -1791,6 +1803,9 @@ fn apply_mutation(
             changes,
         } => restore::hold(tx, *workspace_id, *seq, changes)?,
         StateMutation::CloseRestorePoint(close) => restore::close_point(tx, close)?,
+        StateMutation::ChangeRestoreJournal { restore_id, change } => {
+            restore::change_journal(tx, *restore_id, change)?
+        }
         StateMutation::RecordSessionDeletion(d) => session_deletion::insert(tx, d)?,
         StateMutation::InsertMemoryProposal(p) => memory::insert_proposal(tx, p)?,
         StateMutation::CurateMemoryProposal { curation, status } => {
