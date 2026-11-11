@@ -1,4 +1,5 @@
-//! Nine initial benchmarks and the tenth, each at a smoke size and a full one.
+//! Nine initial benchmarks, the tenth, three of long sessions, each at a smoke
+//! size and a full one.
 //!
 //! Each runs over fixtures it builds in a scratch directory of its own, so a
 //! run measures the code and never the state of a machine's own data. The
@@ -17,24 +18,25 @@ use crate::result::BenchmarkResult;
 
 mod artifacts;
 mod attach;
+pub mod cache;
 mod commit;
 mod context;
 mod daemon;
 mod fanout;
+pub mod hold;
+pub mod iteration;
+pub mod long;
 mod python;
 pub mod restore;
 mod retrieval;
 mod sandbox;
 mod world;
 
-/// The benchmarks named before the code that runs them: three of long sessions,
-/// which joined `Benchmark` and run. Each leaves this list with its runner;
-/// [`run`] refuses each until then, and a run of every benchmark runs the rest.
-pub const AWAITING_RUNNER: &[Benchmark] = &[
-    Benchmark::LoopIteration,
-    Benchmark::WriterHold,
-    Benchmark::PromptCache,
-];
+/// The benchmarks named before the code that runs them, each refused by
+/// [`run`] and left out of a run of every benchmark until its runner is
+/// built. Three of long sessions joined `Benchmark` and were held here built
+/// their runners; none is held now.
+pub const AWAITING_RUNNER: &[Benchmark] = &[];
 
 /// Every benchmark this build runs: `Benchmark::ALL` but
 /// [`AWAITING_RUNNER`].
@@ -100,12 +102,9 @@ pub fn run(benchmark: Benchmark, size: BenchmarkSize, context: &Context) -> Benc
         Benchmark::PythonHostCall => python::run(size, dir, &context.python_data),
         Benchmark::SandboxExec => sandbox::run(size, dir),
         Benchmark::RestorePoint => restore::run(size, dir),
-        Benchmark::LoopIteration | Benchmark::WriterHold | Benchmark::PromptCache => {
-            Err(crate::BenchError::from_cause(
-                &format!("{benchmark:?}"),
-                "it has no runner until a later version",
-            ))
-        }
+        Benchmark::LoopIteration => iteration::run(size, dir),
+        Benchmark::WriterHold => hold::run(size, dir),
+        Benchmark::PromptCache => cache::run(size, dir),
     }
 }
 

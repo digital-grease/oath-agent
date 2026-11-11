@@ -16,13 +16,18 @@
 //! * a regression is reported per dimension against a stored baseline, and
 //!   accepting one is a recorded act with a reason ([`compare`]).
 //!
-//! # The ten, and three to come
+//! # The thirteen
 //!
-//! Initial nine, and the tenth added, a restore point's scans of a folder three of long
-//! sessions are named and held in [`benches::AWAITING_RUNNER`] runs them. Each runs at a
-//! smoke size small enough for CI (`tests/smoke.rs`) and a full size run by hand on
-//! controlled hardware ([`benches`]). Results go to an evaluation store, `eval.db`, and
-//! to JSON ([`result`]).
+//! Initial nine, the tenth added, a restore point's scans of a folder three of long
+//! sessions: one loop iteration's host overhead as a session grows
+//! ([`benches::iteration`]), the store's writer's longest hold and a concurrent
+//! session's commits meanwhile ([`benches::hold`]), timed by the store's
+//! `bench-writer-hold` feature, which this crate alone enables, and the share of each
+//! call's rendered bytes a provider's cache could keep ([`benches::cache`]). A benchmark
+//! named before its runner would be held in [`benches::AWAITING_RUNNER`], now empty.
+//! Each runs at a smoke size small enough for CI (`tests/smoke.rs`) and a full size run
+//! by hand on controlled hardware ([`benches`]). Results go to an evaluation store,
+//! `eval.db`, and to JSON ([`result`]).
 //!
 //! This crate is a workspace member beside the provider contract suite and
 //! never part of the installed binary; it measures the host from outside,

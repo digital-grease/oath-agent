@@ -94,6 +94,9 @@ enum Name {
     PythonHostCall,
     SandboxExec,
     RestorePoint,
+    LoopIteration,
+    WriterHold,
+    PromptCache,
 }
 
 impl Name {
@@ -109,6 +112,9 @@ impl Name {
             Self::PythonHostCall => Benchmark::PythonHostCall,
             Self::SandboxExec => Benchmark::SandboxExec,
             Self::RestorePoint => Benchmark::RestorePoint,
+            Self::LoopIteration => Benchmark::LoopIteration,
+            Self::WriterHold => Benchmark::WriterHold,
+            Self::PromptCache => Benchmark::PromptCache,
         }
     }
 }

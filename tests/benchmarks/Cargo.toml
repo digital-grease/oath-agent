@@ -30,7 +30,9 @@ oath-execution = { workspace = true }
 oath-inference = { workspace = true }
 oath-protocol = { workspace = true }
 oath-runtime = { workspace = true }
-oath-store = { workspace = true }
+# The writer's timer, `WRITER_HOLD`'s: enabled here and nowhere else, so a host
+# built without this crate has none.
+oath-store = { workspace = true, features = ["bench-writer-hold"] }
 
 async-trait = { workspace = true }
 clap = { workspace = true }

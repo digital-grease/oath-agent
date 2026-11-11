@@ -129,6 +129,82 @@ pub struct Database {
     filesystem_warning: Option<String>,
     tightened: Option<u32>,
     migrated: Option<migration::Migrated>,
+    #[cfg(feature = "bench-writer-hold")]
+    holds: WriterHolds,
+}
+
+/// How long the writer's guard has been held, for `oath-bench`'s
+/// `WRITER_HOLD` alone: the longest hold since it was last taken, and how many
+/// holds there were. Compiled only under the store's `bench-writer-hold`
+/// feature, which only the benchmarks enable; without it [`Database`] has no
+/// such field and its writer is a plain guard, so a host's store pays nothing
+/// for it. Every holder counts, whoever it is: a hold is timed from the guard's
+/// taking to its drop.
+#[cfg(feature = "bench-writer-hold")]
+#[derive(Debug, Default)]
+pub struct WriterHolds {
+    longest_nanos: std::sync::atomic::AtomicU64,
+    holds: std::sync::atomic::AtomicU64,
+}
+
+#[cfg(feature = "bench-writer-hold")]
+impl WriterHolds {
+    fn record(&self, held: std::time::Duration) {
+        use std::sync::atomic::Ordering;
+        let nanos = u64::try_from(held.as_nanos()).unwrap_or(u64::MAX);
+        self.longest_nanos.fetch_max(nanos, Ordering::SeqCst);
+        self.holds.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// The longest hold since the last take, and the holds since then,
+    /// both started again from nothing.
+    pub fn take(&self) -> (std::time::Duration, u64) {
+        use std::sync::atomic::Ordering;
+        (
+            std::time::Duration::from_nanos(self.longest_nanos.swap(0, Ordering::SeqCst)),
+            self.holds.swap(0, Ordering::SeqCst),
+        )
+    }
+}
+
+/// The writer's guard, timed into its store's [`WriterHolds`] as it is
+/// dropped (`bench-writer-hold` alone).
+#[cfg(feature = "bench-writer-hold")]
+pub(crate) struct TimedWriter<'a> {
+    guard: MutexGuard<'a, Connection>,
+    taken: std::time::Instant,
+    holds: &'a WriterHolds,
+}
+
+#[cfg(feature = "bench-writer-hold")]
+impl std::fmt::Debug for TimedWriter<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TimedWriter")
+            .field("taken", &self.taken)
+            .finish_non_exhaustive()
+    }
+}
+
+#[cfg(feature = "bench-writer-hold")]
+impl std::ops::Deref for TimedWriter<'_> {
+    type Target = Connection;
+    fn deref(&self) -> &Connection {
+        &self.guard
+    }
+}
+
+#[cfg(feature = "bench-writer-hold")]
+impl std::ops::DerefMut for TimedWriter<'_> {
+    fn deref_mut(&mut self) -> &mut Connection {
+        &mut self.guard
+    }
+}
+
+#[cfg(feature = "bench-writer-hold")]
+impl Drop for TimedWriter<'_> {
+    fn drop(&mut self) {
+        self.holds.record(self.taken.elapsed());
+    }
 }
 
 impl Database {
@@ -206,6 +282,8 @@ impl Database {
             filesystem_warning,
             tightened,
             migrated,
+            #[cfg(feature = "bench-writer-hold")]
+            holds: WriterHolds::default(),
         })
     }
 
@@ -245,6 +323,8 @@ impl Database {
             filesystem_warning,
             tightened: None,
             migrated: None,
+            #[cfg(feature = "bench-writer-hold")]
+            holds: WriterHolds::default(),
         })
     }
 
@@ -336,12 +416,32 @@ impl Database {
     /// Held only inside this crate: callers append events through
     /// [`crate::EventWriter`] and read through the repositories, so nothing
     /// outside can issue arbitrary SQL against canonical state.
+    #[cfg(not(feature = "bench-writer-hold"))]
     pub(crate) fn writer(&self) -> MutexGuard<'_, Connection> {
         // A poisoned writer mutex means a previous writer panicked mid-call.
         // SQLite state is still consistent because the transaction was rolled
         // back on unwind, so recovering the guard is correct and far better than
         // making every later write fail.
         self.writer.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// As above, the guard timed from its taking to its drop into
+    /// [`Self::writer_holds`] (`bench-writer-hold` alone).
+    #[cfg(feature = "bench-writer-hold")]
+    pub(crate) fn writer(&self) -> TimedWriter<'_> {
+        let guard = self.writer.lock().unwrap_or_else(|e| e.into_inner());
+        TimedWriter {
+            guard,
+            taken: std::time::Instant::now(),
+            holds: &self.holds,
+        }
+    }
+
+    /// How long the writer has been held (`bench-writer-hold` alone).
+    #[cfg(feature = "bench-writer-hold")]
+    #[must_use]
+    pub const fn writer_holds(&self) -> &WriterHolds {
+        &self.holds
     }
 
     /// Open an independent read-only connection.
@@ -628,5 +728,40 @@ mod tests {
     fn integrity_check_passes_on_a_fresh_database() {
         let (_dir, db) = temp_db();
         db.check_integrity().unwrap();
+    }
+
+    // Without the benchmarks' feature the writer is the plain guard it always
+    // was, no timer around it, so a host's store pays nothing for the
+    // benchmark.
+    #[cfg(not(feature = "bench-writer-hold"))]
+    #[test]
+    fn without_the_benchmarks_feature_the_writer_is_a_plain_guard() {
+        let plain: for<'a> fn(&'a Database) -> MutexGuard<'a, Connection> = Database::writer;
+        let (_dir, db) = temp_db();
+        let guard = plain(&db);
+        assert!(guard.is_autocommit());
+    }
+
+    // Under the feature, each hold is timed from the guard's taking to its
+    // drop, and a take reads the longest since the last and starts again from
+    // nothing.
+    #[cfg(feature = "bench-writer-hold")]
+    #[test]
+    fn the_writers_longest_hold_is_timed_from_its_taking_to_its_drop() {
+        let (_dir, db) = temp_db();
+        db.writer_holds().take();
+        {
+            let _held = db.writer();
+            std::thread::sleep(std::time::Duration::from_millis(40));
+        }
+        drop(db.writer());
+        let (longest, holds) = db.writer_holds().take();
+        assert!(
+            longest >= std::time::Duration::from_millis(40),
+            "{longest:?}"
+        );
+        assert!(longest < std::time::Duration::from_secs(5), "{longest:?}");
+        assert_eq!(holds, 2);
+        assert_eq!(db.writer_holds().take(), (std::time::Duration::ZERO, 0));
     }
 }

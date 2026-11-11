@@ -96,7 +96,28 @@ server's program changed since it was enabled, and a different account at a
 remote server each ask the person again. An answer cut off, an empty answer or
 a stalled stream is never taken for a finished one; a command past its timeout
 keeps what it printed; and a person's earlier words reach the model whole after
-a long session is condensed.
+a long session is condensed. An agent's edits to a folder are undone with the
+conversation that made them, and redone.
+
+And a person sets it up and works with it day to day. `oath setup` goes from
+nothing to a verified answer the same way for an Anthropic key, an OpenAI key,
+a ChatGPT plan or any OpenAI-compatible server, keeping a key in the keyring
+or, with none, a file only they can read. Every command reaches a daemon
+without a flag, starting one when none serves, and `oath daemon stop` leaves
+every running turn to be continued rather than cancelled; the daemon logs to a
+file the person can find and says when its configuration or its executable
+changed under it. `oath` in a folder opens a full-screen client on that
+folder's latest session, with its transcript, its input, the questions waiting
+for an answer and a status bar saying what the turn is doing and what it has
+cost. A provider's failure names the deployment, its host and the next step; a
+configuration error names its file, line and key; `oath config show` says
+where every value came from; and `oath doctor` checks the machine beside a
+serving daemon. The person's toolchain is read-only in the sandbox with one
+build cache; an idle kernel is ended and restored; a task whose host was down
+for an hour waits for its person; the store is copied before each migration,
+and backed up and restored by command; `just install` installs it, `oath
+uninstall` removes everything it made, and a guide in plain words ships beside
+it. Neovim reaches it through ACP, and Fresh runs the client as its agent.
 
 A milestone is complete only after two sweeps: an adversarial review whose
 findings survive independent refutation, and a documentation adherence check:
@@ -242,6 +263,64 @@ What works today:
   compiled at the project's standing once the folder is trusted; skills and MCP
   tools handed to a child by name; and `network` and `env` declared by a local
   server or a skill, granted at each launch;
+- usage readiness: `oath setup`, one flow for an Anthropic key, a ChatGPT plan,
+  an OpenAI key and an OpenAI-compatible server, by answers in one order or
+  every answer a flag, drafting the model's limits from a dated catalog of
+  well-known models and the endpoint's own listing, writing the person's
+  `models.toml` and `credentials.toml` only after showing the difference, never
+  over a file it cannot read and never a project's, and probing the deployment
+  to a shown answer; a key kept in the keyring, or with no keyring reachable in
+  a protected file, `oath model key status` saying where each was found; `oath
+  model discover` and `add`; provider failures that name the deployment, the
+  endpoint's host, a class and the next step, a missing model and a refused
+  payment falling back and holding the deployment out, and a turn's ending
+  naming every attempt; a stable prompt prefix and the Messages API's cache
+  marks. A command that runs a session's work goes through a serving daemon
+  with no flag and starts one where none serves, from the installed binary with
+  a fixed environment or through the user service `oath daemon install-service`
+  writes; `oath daemon stop` interrupts each running turn for the next start to
+  continue; `--in-process` keeps a command in its own process. The daemon logs
+  to a rotated file in the state directory, never its output, holding no
+  credential, `oath daemon log` showing it, and says in `oath status` and to
+  every attached client when a file it read or its executable changed, its
+  sandboxes binding the build it started from. `oath doctor` runs beside a
+  serving daemon, checking bubblewrap, user namespaces, cgroups, `prlimit`,
+  `uv`, the keyring, the socket's path and, when asked, each deployment, each
+  finding with its fix, its `--json --redact` report holding no folder and no
+  credential. `oath` in a folder opens the full-screen client on the folder's
+  latest active session, or starts one at the first prompt; `last` and a short
+  id name a session. The client has a transcript that scrolls, is searched and
+  copies a message, an input box that edits several lines, takes a paste whole
+  and keeps its history, `$VISUAL` for a long prompt, a changed file opened at
+  its line, a panel where each approval is answered with its reach stated
+  first, and a status bar with the turn's state, its deployment, the session's
+  usage and cost and the context's fill; F1 lists every key and command from
+  one table; it gives the terminal back however it leaves, its transcript in
+  the scrollback; and input that is not a terminal gets the line shell. Every
+  client says why a turn ended and what it used, and a notifier the person
+  names fires once per question and per turn's end. Configuration errors name
+  the file, line, column and key, never a value; `oath config show`, `paths`
+  and `validate` give every file looked for, every value with the layer that
+  set it and every directory; daily settings, the embedding source, the
+  curator, the default grants, the toolchain, the kernels' bounds, the notifier
+  and the client's own, live in `config.toml` and never a project's. `oath
+  policy rules`, `oath policy withdraw` and `oath grant list` show and withdraw
+  standing answers, and evaluation cases count the questions a daily task asks.
+  Folders a person lists are bound read-only into each sandbox with one
+  writable build cache, a secret inside them masked; an idle kernel is saved
+  and ended after 30 minutes and restored at its next use, at most four live; a
+  task whose host was down for an hour or more waits for its person, told why.
+  The store is copied before each migration; `oath backup` and `oath restore`
+  take and put back the data directory, credentials only when asked. `just
+  install` installs `oath`; `oath uninstall --dry-run` lists exactly what `oath
+  uninstall` removes; a tag builds a release binary with its checksum; `guide/`
+  and `examples/` ship, every example read by the host's own reader; each kind
+  of ending has its exit code, `--json` ends in a result with its usage, and
+  `--no-wait` ends a command whose turn waits on a person. In an editor, Neovim
+  launches `oath acp` as its ACP plugins do, a failed turn's reason and a
+  cancel's outcome reach it, and a session whose folder is gone loads read
+  only; Fresh's orchestrator runs the full-screen client as its agent and
+  resumes the folder's session;
 - undo of the main agent's edits: a restore point for each span of a root
   turn's work in its folder, taken through the folder's handles before the
   span's first operation and closed when the turn waits or ends, storing only
@@ -438,13 +517,16 @@ What works today:
 - a daemon serving that protocol over a Unix socket, with a session registry,
   per-session workers, snapshot and replay, and a slow client that cannot stall
   the runtime;
-- a basic terminal shell that attaches, watches, and prompts: closing it leaves
-  the session running, and reopening it replays what it missed;
+- a terminal shell that attaches, watches, and prompts, full-screen on a
+  terminal and a line at a time otherwise: closing it leaves the session
+  running, and reopening it recaps what it missed;
 - an `oath` binary with `version`, `schema`, `store`, `session`, `task`,
   `events`, `daemon`, `approval`, `policy`, `workspace`, `grant`, `memory`,
   `context`, `agent`, `changeset`, `model`, `operation`, `doctor`, `python`,
-  `extension`, `acp`, `eval`, `profile` and `status` subcommands,
-  running each session either in process or through the daemon.
+  `extension`, `acp`, `eval`, `profile`, `status`, `instructions`, `config`,
+  `sandbox`, `setup`, `backup`, `restore` and `uninstall` subcommands,
+  running each session through the daemon, started when needed, or in
+  process when asked.
 
 What deliberately does not exist yet: a way to give a task constraints from
 a client or to withdraw one; MCP resource subscriptions, argument
@@ -469,7 +551,15 @@ extended attributes or access lists, a file over 64 MiB or a secret path's
 content, or what a large ignored directory held; it cannot undo an older turn
 while keeping a newer one, undo inside a child's view, or be asked by the model
 of its own turn; and a session line is deleted one session at a time, newest
-first..
+first. Usage readiness stops at the local machine: no container or remote host,
+a release binary for x86_64 Linux alone, no self-update, and no installer but
+`cargo install`; an image past 2,000 pixels in a request of more than twenty is
+withheld rather than scaled, there being no image codec in the build; a fatigue
+case that reads an issue through an MCP server waits on an evaluation lab that
+can hold an integration; the editor adapter does not show a changed
+configuration or a held task; and what Fresh's documentation does not say about
+a command of one's own, its environment and its signals, is reported in
+`guide/editor.md` rather than guessed..
 
 ## Using oath
 

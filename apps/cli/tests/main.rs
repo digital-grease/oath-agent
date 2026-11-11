@@ -44,6 +44,7 @@ mod extensions_acceptance;
 mod follow_ups_acceptance;
 mod hardening_acceptance;
 mod undo_acceptance;
+mod usage_readiness_acceptance;
 mod mining_commands;
 mod plugin_daemon;
 mod profile_commands;

@@ -534,8 +534,8 @@ pub struct RoutingRegretRunEntry {
 
 /// A runtime benchmark (initial nine, the tenth, and three of long sessions).
 /// Closed: a benchmark joins this list with the code that runs it, but three,
-/// which joined and run; until then `oath-bench` holds them in its
-/// `AWAITING_RUNNER`.
+/// which joined and were held in `oath-bench`'s `AWAITING_RUNNER` built their
+/// runners.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum Benchmark {

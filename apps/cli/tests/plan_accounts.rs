@@ -360,3 +360,47 @@ fn setup_on_a_chatgpt_plan_signs_in_and_ends_in_a_verified_answer() {
     // them is `a_turn_through_the_binary_is_answered_on_the_plan`'s.
     assert!(said.contains("recorded   tools DISCOVERED false"), "{said}");
 }
+
+// (the usage readiness acceptance): a ChatGPT plan's setup by answers asks what
+// every kind asks, in the one order, its own step the sign-in where another
+// kind's is its key or its endpoint: the kind, the name, the sign-in, the
+// model, the write; and ends in a verified answer. The other three kinds' order
+// is `usage_readiness_acceptance`'s.
+#[test]
+fn setup_on_a_chatgpt_plan_by_answers_asks_what_every_kind_asks_in_order() {
+    let env = Env::new();
+    let answers = env.dir.path().join("answers");
+    std::fs::write(&answers, "2\n\ngpt-6.1-terra\ny\n").unwrap();
+    let said = env.signing_in(
+        env.command()
+            .args(["setup", "--no-browser"])
+            .stdin(std::fs::File::open(&answers).unwrap())
+            .env_remove("DBUS_SESSION_BUS_ADDRESS"),
+    );
+    let mut at = 0;
+    for step in [
+        "Which provider?",
+        "2) ChatGPT plan",
+        "Provider (1 to 4): ",
+        "Deployment name [chatgpt]: ",
+        "Signed in to ChatGPT",
+        "Which model?",
+        "Model (a number, or its name): ",
+        "Write these changes? [y/N]: ",
+        "chatgpt answered:",
+    ] {
+        let found = said[at..]
+            .find(step)
+            .unwrap_or_else(|| panic!("{step:?} in order: {said}"));
+        at += found + step.len();
+    }
+    for other in [
+        "(not shown)",
+        "Endpoint (for example",
+        "Does it need a key?",
+        "in tokens: ",
+    ] {
+        assert!(!said.contains(other), "{other:?} is not a plan's: {said}");
+    }
+    assert!(env.accounts_dir().join("chatgpt.tokens.json").exists());
+}

@@ -18,6 +18,11 @@ workspace = true
 # Named failpoints for the fault injection matrix, for tests only
 # (item 19).
 fault-injection = ["oath-core/fault-injection"]
+# A timer around the writer's guard, the longest hold since it was last
+# read, for `oath-bench`'s `WRITER_HOLD` alone: enabled only by
+# `tests/benchmarks`, so a host built without the benchmarks has no field, no
+# branch and no cost of it.
+bench-writer-hold = []
 
 [dependencies]
 oath-core = { workspace = true }

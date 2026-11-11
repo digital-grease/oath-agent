@@ -192,6 +192,10 @@ pub mod paths;
 pub mod repository;
 pub mod restore;
 
+/// The writer's longest hold, for `oath-bench`'s `WRITER_HOLD` alone
+/// (`bench-writer-hold`).
+#[cfg(feature = "bench-writer-hold")]
+pub use db::WriterHolds;
 pub use db::{Database, DatabaseConfig, SynchronousMode};
 pub use error::{StoreError, StoreResult};
 pub use event::{
