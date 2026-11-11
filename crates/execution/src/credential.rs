@@ -546,6 +546,7 @@ impl HostCredentialResolver {
                         detail: "the material is empty".to_owned(),
                     });
                 }
+                remember_handed_out(&secret);
                 return Ok((place, secret));
             }
         }
@@ -566,6 +567,50 @@ impl CredentialResolver for HostCredentialResolver {
     fn resolve(&self, name: &str, sources: &[CredentialSource]) -> Result<Secret, CredentialError> {
         self.find(name, sources).map(|(_, secret)| secret)
     }
+}
+
+/// How many of the values a resolver handed out are kept to scrub from the
+/// host's log.
+///
+/// **Provisional**: a host resolves a credential per binding it uses, a
+/// handful; 64 is far past any person's bindings, and keeps the scrub of each
+/// log line cheap. The oldest is let go first.
+pub const HANDED_OUT_KEPT: usize = 64;
+
+/// Every credential value this process's resolvers have handed out, the
+/// latest [`HANDED_OUT_KEPT`], zeroed when let go.
+static HANDED_OUT: std::sync::Mutex<Vec<zeroize::Zeroizing<Vec<u8>>>> =
+    std::sync::Mutex::new(Vec::new());
+
+fn remember_handed_out(secret: &Secret) {
+    let value = secret.expose_to_send().as_bytes();
+    let mut kept = HANDED_OUT
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if kept.iter().any(|held| held.as_slice() == value) {
+        return;
+    }
+    if kept.len() >= HANDED_OUT_KEPT {
+        kept.remove(0);
+    }
+    kept.push(zeroize::Zeroizing::new(value.to_vec()));
+}
+
+/// `text` with every credential value this process's resolvers have handed
+/// out, and its base64 forms, replaced by [`crate::scrub::REDACTED`]: what
+/// the host's log passes each line through, beside the secret gate's
+/// patterns, as a process's output passes through its own values' scrubber.
+#[must_use]
+pub fn scrub_handed_out(text: &str) -> String {
+    let kept = HANDED_OUT
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if kept.is_empty() {
+        return text.to_owned();
+    }
+    let scrubber = crate::scrub::Scrubber::for_values(kept.iter().map(|v| v.as_slice()));
+    drop(kept);
+    String::from_utf8_lossy(&crate::scrub::Scrubber::whole(&scrubber, text.as_bytes())).into_owned()
 }
 
 /// Why a stored binding was not used.
@@ -691,6 +736,28 @@ mod tests {
             });
         }
         sources
+    }
+
+    // Every value a resolver hands out is scrubbed from what the host logs, its
+    // base64 form too; one never handed out is not.
+    #[test]
+    fn a_value_the_resolver_handed_out_is_scrubbed_from_the_log() {
+        let resolver = resolver(
+            FakeKeyring::default(),
+            &[("U6_HANDED_OUT", "u6-handed-out-value-7f3a")],
+        );
+        let sources = [CredentialSource::Environment {
+            variable: "U6_HANDED_OUT".to_owned(),
+        }];
+        let line = "the call failed: u6-handed-out-value-7f3a was refused";
+        assert_eq!(scrub_handed_out("nothing here"), "nothing here");
+        resolver.resolve("scrubbed", &sources).unwrap();
+        let scrubbed = scrub_handed_out(line);
+        assert!(!scrubbed.contains("u6-handed-out-value-7f3a"), "{scrubbed}");
+        assert!(scrubbed.contains("[secret redacted]"), "{scrubbed}");
+        use base64::Engine as _;
+        let encoded = base64::engine::general_purpose::STANDARD.encode("u6-handed-out-value-7f3a");
+        assert!(!scrub_handed_out(&format!("Basic {encoded}")).contains(&encoded[..20]));
     }
 
     fn resolver(keyring: FakeKeyring, environment: &[(&str, &str)]) -> HostCredentialResolver {

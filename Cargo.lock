@@ -2247,8 +2247,10 @@ name = "oath-telemetry"
 version = "0.0.0"
 dependencies = [
  "oath-core",
+ "rustix",
  "serde",
  "serde_json",
+ "tempfile",
  "thiserror 2.0.20",
  "tracing",
  "tracing-subscriber",

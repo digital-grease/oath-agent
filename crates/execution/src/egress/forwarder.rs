@@ -67,29 +67,40 @@ pub const SUBCOMMAND: &str = "__egress-forwarder";
 /// and in its cgroup, with no more authority than the command.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Forwarder {
-    executable: std::path::PathBuf,
+    executable: crate::sandbox::executable::HostExecutable,
     arguments: Vec<OsString>,
 }
 
 impl Forwarder {
-    /// The installed binary at `executable`, run as `oath __egress-forwarder`.
+    /// The installed binary, `executable`, run as `oath __egress-forwarder`:
+    /// in a host, its own, held by the descriptor it opened at its start
+    /// ([`crate::sandbox::executable::HostExecutable::own`]).
     #[must_use]
-    pub fn installed(executable: impl Into<std::path::PathBuf>) -> Self {
+    pub fn installed(executable: impl Into<crate::sandbox::executable::HostExecutable>) -> Self {
         Self::new(executable, vec![SUBCOMMAND.into()])
     }
 
     /// `executable`, given `arguments` and then its step's name.
     #[must_use]
-    pub fn new(executable: impl Into<std::path::PathBuf>, arguments: Vec<OsString>) -> Self {
+    pub fn new(
+        executable: impl Into<crate::sandbox::executable::HostExecutable>,
+        arguments: Vec<OsString>,
+    ) -> Self {
         Self {
             executable: executable.into(),
             arguments,
         }
     }
 
-    /// Where it is on the host.
+    /// Where it is on the host, or was when the host opened it.
     #[must_use]
     pub fn executable(&self) -> &std::path::Path {
+        self.executable.path()
+    }
+
+    /// The executable a launch binds, by its descriptor or its path.
+    #[must_use]
+    pub const fn host_executable(&self) -> &crate::sandbox::executable::HostExecutable {
         &self.executable
     }
 

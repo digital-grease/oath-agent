@@ -543,3 +543,508 @@ fn doctor_exits_two_when_it_cannot_look() {
     let (code, _, _) = scenario.doctor(&[]);
     assert_eq!(code, 0);
 }
+
+/// A host whose home is a directory of the test's, for the machine's checks:
+/// its data, configuration, state and runtime directories under that home, and
+/// a folder of its own.
+struct Machine {
+    dir: crate::scratch::Scratch,
+}
+
+/// A key shaped as a provider's, which no report may hold.
+const TOKEN: &str = "sk-ant-api03-doctorDOCTORdoctorDOCTORdoctorDOCTOR0123456789";
+
+impl Machine {
+    fn new() -> Self {
+        let dir = crate::scratch::tempdir().unwrap();
+        for sub in [
+            "home/.config/oath/policies",
+            "home/.local/state",
+            "run",
+            "home/work",
+        ] {
+            std::fs::create_dir_all(dir.path().join(sub)).unwrap();
+        }
+        std::fs::write(dir.path().join("fix.json"), FIX_SCRIPT).unwrap();
+        Self { dir }
+    }
+
+    fn path(&self, sub: &str) -> PathBuf {
+        self.dir.path().join(sub)
+    }
+
+    fn home(&self) -> PathBuf {
+        self.path("home")
+    }
+
+    /// `oath`, with no session bus, so nothing reaches the person's keyring.
+    fn command(&self) -> std::process::Command {
+        let mut command = self.with_bus();
+        command.env_remove("DBUS_SESSION_BUS_ADDRESS");
+        command
+    }
+
+    /// `oath`, with the session's bus, through which a host gets its
+    /// sandboxes' cgroup: for a command that reads no key.
+    fn with_bus(&self) -> std::process::Command {
+        let mut command = crate::scratch::oath_command();
+        command
+            .arg("--data-dir")
+            .arg(self.path("home/.local/share/oath"))
+            .current_dir(self.path("home/work"))
+            .env("HOME", self.home())
+            .env("XDG_CONFIG_HOME", self.path("home/.config"))
+            .env("XDG_STATE_HOME", self.path("home/.local/state"))
+            .env("XDG_RUNTIME_DIR", self.path("run"))
+            .env_remove("ANTHROPIC_API_KEY")
+            .stdin(std::process::Stdio::null());
+        command
+    }
+
+    fn oath(&self, arguments: &[&str]) -> Output {
+        self.command().args(arguments).output().expect("run oath")
+    }
+
+    fn json(&self, arguments: &[&str]) -> (i32, serde_json::Value, String) {
+        let output = self.oath(arguments);
+        let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+        let value = serde_json::from_str(&stdout).unwrap_or_else(|e| {
+            panic!("{e}: {stdout}\n{}", String::from_utf8_lossy(&output.stderr))
+        });
+        (output.status.code().unwrap(), value, stdout)
+    }
+
+    /// `oath model key set <binding> --stdin`: kept in its protected file,
+    /// with no keyring to reach.
+    fn store_key(&self, binding: &str) {
+        let mut child = crate::scratch::Started::new(
+            self.command()
+                .args(["model", "key", "set", binding, "--stdin"])
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .unwrap(),
+        );
+        std::io::Write::write_all(&mut child.child().stdin.take().unwrap(), TOKEN.as_bytes())
+            .unwrap();
+        let output = child.wait_with_output();
+        assert!(output.status.success(), "{output:?}");
+    }
+}
+
+/// Every file under `root`, but `skip`'s, with its length and modification
+/// time.
+fn files_under(
+    root: &std::path::Path,
+    skip: &[&str],
+) -> Vec<(PathBuf, u64, std::time::SystemTime)> {
+    let mut out = Vec::new();
+    let mut stack = vec![root.to_owned()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if skip.iter().any(|skip| name.ends_with(skip)) {
+                continue;
+            }
+            let meta = std::fs::symlink_metadata(entry.path()).unwrap();
+            if meta.is_dir() {
+                stack.push(entry.path());
+            } else {
+                out.push((entry.path(), meta.len(), meta.modified().unwrap()));
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+// Beside a serving daemon, doctor no longer refuses: it runs the machine's
+// checks, says the store's check waits for the daemon to stop, and changes
+// nothing, the store, the configuration and the folder the same before and
+// after; a `--repair` it cannot make is a look it could not take.
+#[test]
+fn doctor_beside_a_serving_daemon_checks_the_machine_and_leaves_the_store_waiting() {
+    let scenario = Scenario::new();
+    scenario.a_session();
+    let daemon = scenario.dir.path().join("s");
+    let started = crate::scratch::Started::new(
+        crate::scratch::oath_command()
+            .arg("--data-dir")
+            .arg(scenario.data())
+            .env("XDG_CONFIG_HOME", scenario.dir.path().join("config"))
+            .env("XDG_STATE_HOME", scenario.dir.path().join("state"))
+            .env("XDG_RUNTIME_DIR", scenario.dir.path().join("run"))
+            .arg("--socket")
+            .arg(&daemon)
+            .args(["daemon", "run", "--workspace"])
+            .arg(scenario.dir.path().join("repo"))
+            .arg("--model-script")
+            .arg(scenario.dir.path().join("fix.json"))
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while std::os::unix::net::UnixStream::connect(&daemon).is_err() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the daemon never served"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    // The data directory but the lock's heartbeat and the log's shared
+    // memory, which the serving daemon writes; the configuration; the
+    // folder.
+    let watched = |scenario: &Scenario| {
+        [
+            files_under(&scenario.data(), &["host.lock", "-wal", "-shm"]),
+            files_under(&scenario.dir.path().join("config"), &[]),
+            files_under(&scenario.dir.path().join("repo"), &[]),
+        ]
+    };
+    // Once the daemon's own start has settled: it finishes its start's work
+    // after it serves.
+    let mut before = watched(&scenario);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    loop {
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        let again = watched(&scenario);
+        if again == before || std::time::Instant::now() > deadline {
+            break;
+        }
+        before = again;
+    }
+    let at = |extra: &[&str]| {
+        let socket = daemon.display().to_string();
+        let mut arguments = vec!["--socket", socket.as_str()];
+        arguments.extend_from_slice(extra);
+        scenario.doctor(&arguments)
+    };
+
+    let (code, stdout, stderr) = at(&[]);
+    assert_eq!(code, 0, "{stdout}\n{stderr}");
+    assert!(
+        stdout.contains("a daemon serves at") && stdout.contains("`oath daemon stop`"),
+        "{stdout}"
+    );
+    assert!(stdout.contains("machine      0 defect(s)"), "{stdout}");
+    assert!(
+        !stdout.contains("database  "),
+        "the store was not looked at: {stdout}"
+    );
+    assert!(!stderr.contains("another oath host"), "{stderr}");
+
+    let (code, stdout, _) = at(&["--json"]);
+    assert_eq!(code, 0, "{stdout}");
+    let report: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert!(
+        report["store_waits"].as_str().unwrap().contains("waits"),
+        "{report}"
+    );
+    assert_eq!(report["machine"]["defects"], 0, "{report}");
+    assert!(report.get("findings").is_none(), "{report}");
+
+    let (code, _, stderr) = at(&["--repair"]);
+    assert_eq!(code, 2, "{stderr}");
+    assert!(
+        stderr.contains("--repair needs the daemon stopped"),
+        "{stderr}"
+    );
+
+    assert_eq!(watched(&scenario), before, "doctor changed nothing");
+    assert!(
+        std::os::unix::net::UnixStream::connect(&daemon).is_ok(),
+        "the daemon still serves"
+    );
+    drop(started);
+}
+
+// `--json --redact`, for a bug report, holds no path of the person's home, each
+// folder's path a short digest of it, and no credential, where the report
+// without it names them; a configuration file changed under a serving daemon is
+// `configuration_changed`, information.
+#[test]
+fn the_redacted_report_holds_no_home_path_no_folder_and_no_token() {
+    let machine = Machine::new();
+    // A folder whose very name would be a credential in a report.
+    let folder = machine.path(&format!("home/work/{TOKEN}"));
+    std::fs::create_dir_all(folder.join(".oath/policies")).unwrap();
+    let policy = folder.join(".oath/policies/ask.toml");
+    std::fs::write(
+        &policy,
+        "schema_version = 1\n[[rule]]\neffect = \"deny\"\ncapability = \"network.connect\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        machine.path("home/.config/oath/models.toml"),
+        "schema_version = 1\n[models.opus]\nfamily = \"claude\"\nversion = \"5\"\n\
+         context_limit = 100000\noutput_limit = 1000\n\
+         [deployments.closed]\nmodel = \"opus\"\nprovider = \"anthropic\"\n\
+         provider_model = \"claude-opus-5-5\"\nendpoint = \"http://127.0.0.1:9/v1/messages\"\n\
+         credential = \"closed\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        machine.path("home/.config/oath/credentials.toml"),
+        "schema_version = 1\n[credentials.closed]\ndeployment = \"closed\"\n\
+         keyring = { service = \"oath\", account = \"closed\" }\n",
+    )
+    .unwrap();
+    machine.store_key("closed");
+    let started = {
+        let mut command = machine.command();
+        command.current_dir(&folder);
+        crate::scratch::Started::new(
+            command
+                .arg("--socket")
+                .arg(machine.path("s"))
+                .args(["daemon", "run", "--workspace"])
+                .arg(&folder)
+                .arg("--model-script")
+                .arg(machine.path("fix.json"))
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .unwrap(),
+        )
+    };
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while std::os::unix::net::UnixStream::connect(machine.path("s")).is_err() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the daemon never served"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    std::fs::write(
+        &policy,
+        "schema_version = 1\n[[rule]]\neffect = \"deny\"\ncapability = \"process.exec\"\n",
+    )
+    .unwrap();
+    let socket = machine.path("s").display().to_string();
+    let doctor = |redact: bool| {
+        let mut arguments = vec![
+            "--socket",
+            socket.as_str(),
+            "doctor",
+            "--json",
+            "--deployments",
+        ];
+        if redact {
+            arguments.push("--redact");
+        }
+        machine.json(&arguments)
+    };
+
+    let (_, plain, plain_text) = doctor(false);
+    let home = machine.home().display().to_string();
+    assert!(plain_text.contains(&home), "{plain_text}");
+    assert!(
+        plain_text.contains(TOKEN),
+        "the folder is named: {plain_text}"
+    );
+    let changed: Vec<&serde_json::Value> = plain["machine"]["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|f| f["kind"] == "configuration_changed")
+        .collect();
+    assert_eq!(changed.len(), 1, "{plain}");
+    assert_eq!(changed[0]["subject"], policy.display().to_string());
+    assert_eq!(changed[0]["weight"], "information");
+
+    let (_, redacted, text) = doctor(true);
+    assert!(!text.contains(&home), "{text}");
+    assert!(!text.contains(TOKEN), "{text}");
+    assert!(!text.contains("doctorDOCTOR"), "{text}");
+    let findings = redacted["machine"]["findings"].as_array().unwrap();
+    let changed = findings
+        .iter()
+        .find(|f| f["kind"] == "configuration_changed")
+        .unwrap();
+    let subject = changed["subject"].as_str().unwrap();
+    assert!(
+        subject.starts_with("<folder ") && subject.ends_with(">/.oath/policies/ask.toml"),
+        "{subject}"
+    );
+    // The deployment was asked with the key, which no report holds.
+    assert!(
+        findings
+            .iter()
+            .any(|f| f["kind"] == "deployment_unreachable" && f["subject"] == "deployment closed"),
+        "{redacted}"
+    );
+    drop(started);
+}
+
+// `--environment` runs the machine's checks alone, anywhere, needing no store
+// and making none; `--run` runs each named program's `--version` in a sandbox,
+// says whether it ran, and one that did not fails the look; a path is never a
+// program's name.
+#[test]
+fn the_machine_alone_needs_no_store_and_says_whether_each_program_ran() {
+    let machine = Machine::new();
+    let data = machine.path("home/.local/share/oath");
+    let ran = |arguments: &[&str]| machine.with_bus().args(arguments).output().unwrap();
+    let output = ran(&[
+        "doctor",
+        "--environment",
+        "--run",
+        "ls",
+        "--run",
+        "no-such-program-for-doctor",
+    ]);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(output.status.code(), Some(1), "{stdout}");
+    assert!(
+        stdout.contains("ran          ls --version: ls "),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("did not run  no-such-program-for-doctor --version"),
+        "{stdout}"
+    );
+    assert!(!stdout.contains("database  "), "{stdout}");
+    assert!(!data.exists(), "no store was made");
+
+    let output = ran(&["doctor", "--environment", "--json", "--run", "ls"]);
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["machine"]["ran"][0]["program"], "ls");
+    assert_eq!(report["machine"]["ran"][0]["ran"], true);
+    assert!(report.get("database").is_none(), "{report}");
+
+    let refused = ran(&["doctor", "--environment", "--run", "/usr/bin/ls"]);
+    assert_eq!(refused.status.code(), Some(2), "{refused:?}");
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("never a path"));
+    let many: Vec<&str> = std::iter::repeat_n(["--run", "ls"], 17).flatten().collect();
+    let refused = ran(&[&["doctor", "--environment"], many.as_slice()].concat());
+    assert_eq!(refused.status.code(), Some(2), "{refused:?}");
+    assert!(!data.exists(), "no store was made");
+}
+
+// `--deployments` asks each declared deployment's provider for its model
+// listing, with its key, and nothing a provider charges for; one whose listing
+// does not name its model, or that cannot be reached, is
+// `deployment_unreachable`, information, in a provider error's terms.
+#[test]
+fn each_deployment_is_asked_for_its_listing_and_charged_nothing() {
+    let machine = Machine::new();
+    let stub = crate::stub_providers::Stub::start(
+        crate::stub_providers::Wire::Messages,
+        serde_json::json!([{ "id": "claude-opus-5-5" }]),
+        Some(TOKEN),
+        None,
+    );
+    let endpoint = stub.endpoint(crate::stub_providers::Wire::Messages);
+    let deployment = |name: &str, model: &str, endpoint: &str| {
+        format!(
+            "[deployments.{name}]\nmodel = \"opus\"\nprovider = \"anthropic\"\n\
+             provider_model = \"{model}\"\nendpoint = \"{endpoint}\"\ncredential = \"{name}\"\n"
+        )
+    };
+    let binding = |name: &str| {
+        format!(
+            "[credentials.{name}]\ndeployment = \"{name}\"\n\
+             keyring = {{ service = \"oath\", account = \"{name}\" }}\n"
+        )
+    };
+    std::fs::write(
+        machine.path("home/.config/oath/models.toml"),
+        format!(
+            "schema_version = 1\n[models.opus]\nfamily = \"claude\"\nversion = \"5\"\n\
+             context_limit = 100000\noutput_limit = 1000\n{}{}{}",
+            deployment("listed", "claude-opus-5-5", &endpoint),
+            deployment("unlisted", "claude-gone-1", &endpoint),
+            deployment(
+                "closed",
+                "claude-opus-5-5",
+                "http://127.0.0.1:9/v1/messages"
+            ),
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        machine.path("home/.config/oath/credentials.toml"),
+        format!(
+            "schema_version = 1\n{}{}{}",
+            binding("listed"),
+            binding("unlisted"),
+            binding("closed")
+        ),
+    )
+    .unwrap();
+    for name in ["listed", "unlisted", "closed"] {
+        machine.store_key(name);
+    }
+
+    let (_, report, text) = machine.json(&["doctor", "--environment", "--deployments", "--json"]);
+    assert!(!text.contains(TOKEN), "{text}");
+    let machine_part = &report["machine"];
+    assert_eq!(
+        machine_part["deployments"]["reached"],
+        serde_json::json!(["listed"])
+    );
+    let unreachable: Vec<&serde_json::Value> = machine_part["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|f| f["kind"] == "deployment_unreachable")
+        .collect();
+    assert_eq!(unreachable.len(), 2, "{report}");
+    assert!(unreachable.iter().all(|f| f["weight"] == "information"));
+    let of = |name: &str| {
+        unreachable
+            .iter()
+            .find(|f| f["subject"] == format!("deployment {name}"))
+            .unwrap_or_else(|| panic!("{name}: {report}"))
+    };
+    assert!(
+        of("unlisted")["detail"]
+            .as_str()
+            .unwrap()
+            .contains("NOT_FOUND")
+    );
+    assert!(
+        of("unlisted")["fix"]
+            .as_str()
+            .unwrap()
+            .contains("oath model discover unlisted")
+    );
+    let closed = of("closed")["detail"].as_str().unwrap();
+    assert!(
+        closed.contains("(127.0.0.1)") && closed.contains("NETWORK"),
+        "{closed}"
+    );
+    assert!(!closed.contains("/v1/"), "the host alone: {closed}");
+    // Asked with the key, for its listing, and for nothing a provider
+    // charges for.
+    let seen = stub.seen();
+    assert!(!seen.is_empty());
+    assert!(
+        seen.iter()
+            .all(|s| s.line.starts_with("GET ") && s.line.contains("/v1/models")),
+        "{:?}",
+        seen.iter().map(|s| &s.line).collect::<Vec<_>>()
+    );
+    assert!(
+        seen.iter()
+            .all(|s| s.headers.iter().any(|(_, value)| value.contains(TOKEN)))
+    );
+}
+
+// `--redact` replaces each folder the store records by a digest of it, read as
+// each folder's root and never a view's.
+#[test]
+fn doctor_records_each_folders_root_for_redaction() {
+    let scenario = Scenario::new();
+    scenario.a_session();
+    let (db, _writer) = scenario.store();
+    let roots = oath_store::repository::workspace::root_paths(&db.reader().unwrap()).unwrap();
+    let repo = scenario.dir.path().join("repo").canonicalize().unwrap();
+    assert_eq!(roots, [repo.display().to_string()]);
+}

@@ -143,6 +143,25 @@ pub fn find_root(connection: &Connection, host_path: &str) -> StoreResult<Option
     rows.next()?.map(from_row).transpose()
 }
 
+/// Every folder's root directory on the host, as recorded: what `oath doctor
+/// --redact` replaces by a digest of it wherever a finding names it.
+///
+/// # Errors
+///
+/// Returns the store's error.
+pub fn root_paths(connection: &Connection) -> StoreResult<Vec<String>> {
+    // A root is exactly a workspace with a path (the table's own check).
+    let mut statement = connection.prepare(
+        "SELECT DISTINCT host_path FROM workspaces WHERE host_path IS NOT NULL ORDER BY host_path",
+    )?;
+    let rows = statement.query_map([], |row| row.get::<_, Option<String>>(0))?;
+    Ok(rows
+        .collect::<Result<Vec<_>, _>>()?
+        .into_iter()
+        .flatten()
+        .collect())
+}
+
 /// Every view not yet ended, oldest first: what recovery validates at start.
 ///
 /// # Errors

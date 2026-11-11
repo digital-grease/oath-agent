@@ -5513,6 +5513,14 @@ pub enum ConfigFileKind {
     Eval,
     /// A policy file.
     Policy,
+    /// An agent profile.
+    Profile,
+    /// An integration's configuration.
+    Integration,
+    /// A runtime plugin's `plugin.toml`.
+    Plugin,
+    /// `plugins.toml`.
+    Plugins,
 }
 
 /// What became of a looked-for configuration file: a wire vocabulary of the
@@ -5548,6 +5556,27 @@ pub struct ConfigFileEntry {
     /// Its digest, of its bytes, where they could be read.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub digest: Option<String>,
+    /// Whether it changed, appeared or disappeared since the host started:
+    /// restarting the daemon applies it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub changed: bool,
+}
+
+/// `daemon.configuration_changed`'s body: the configuration files a serving
+/// daemon read at its start that changed, appeared or disappeared since, each
+/// as `config.inspect` lists it, and whether its own executable on disk was
+/// replaced. A transient notice, as `daemon.stopping` is, sent to every
+/// attached client once per change.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct ConfigurationChanged {
+    /// Each file changed since the start.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<ConfigFileEntry>,
+    /// Whether the oath on disk is no longer the one running.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub executable_replaced: bool,
+    /// What applies it: `oath daemon restart`.
+    pub restart: String,
 }
 
 /// Where a value came from, order: a wire vocabulary of the protocol's own.
@@ -5584,8 +5613,7 @@ pub struct ConfigValueEntry {
     pub layers: Vec<ConfigValueLayer>,
 }
 
-/// The directories a host uses. `log` is added by the unit that writes the
-/// daemon's log.
+/// The directories a host uses, and the daemon's log.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct ConfigDirectories {
     /// The system's configuration directory.
@@ -5609,4 +5637,7 @@ pub struct ConfigDirectories {
     /// The cache directory.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache: Option<String>,
+    /// The daemon's log.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub log: Option<String>,
 }

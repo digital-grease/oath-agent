@@ -285,8 +285,8 @@ pub(crate) struct Start {
     pub(crate) data_dir_named: bool,
     /// The socket as the command line named it, passed to the daemon.
     pub(crate) socket: Option<PathBuf>,
-    /// The log filter, passed to the daemon.
-    pub(crate) log: String,
+    /// The log filter the command line named, passed to the daemon.
+    pub(crate) log: Option<String>,
     /// The folder it works in by default.
     pub(crate) folder: PathBuf,
 }
@@ -381,13 +381,32 @@ impl Start {
         }
         let program = installed_binary()?;
         let mut command = tokio::process::Command::new(program);
+        let environment = daemon_environment(Vec::new());
+        // Where its log is, as the daemon will find it, and how long it is
+        // now: what it writes from here is this start's.
+        let log = {
+            let named = |name: &str| {
+                environment
+                    .iter()
+                    .find(|(n, _)| n == name)
+                    .map(|(_, v)| v.clone())
+            };
+            log_of(
+                &self.data_dir,
+                named("XDG_STATE_HOME"),
+                named("HOME"),
+                named(oath_runtime::LOG_IN_DATA_FOR_TESTS_VARIABLE).is_some(),
+            )
+        };
+        let logged_before = log.as_deref().map_or(0, oath_telemetry::log::length);
         command
             .env_clear()
-            .envs(daemon_environment(Vec::new()))
+            .envs(environment)
             .arg("--data-dir")
-            .arg(&self.data_dir)
-            .arg("--log")
-            .arg(&self.log);
+            .arg(&self.data_dir);
+        if let Some(filter) = &self.log {
+            command.arg("--log").arg(filter);
+        }
         if let Some(socket) = &self.socket {
             command.arg("--socket").arg(socket);
         }
@@ -471,11 +490,25 @@ impl Start {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             let said = String::from_utf8_lossy(&said);
             let said = said.trim();
-            if said.is_empty() {
+            let why = if said.is_empty() {
                 why
             } else {
                 format!("{why}: {said}")
+            };
+            // And the last lines it logged, where it wrote any: its log says
+            // what its standard error had no room for.
+            let Some(log) = log.as_deref() else {
+                return why;
+            };
+            let lines = crate::daemon_log::since(log, logged_before);
+            if lines.is_empty() {
+                return why;
             }
+            format!(
+                "{why}\nits log, {}, ends:\n  {}",
+                log.display(),
+                lines.join("\n  ")
+            )
         })
     }
 
@@ -513,6 +546,24 @@ impl Start {
         }
         Ok(())
     }
+}
+
+/// Where a daemon working in `data_dir` with `state_home` and `home` as its
+/// environment's writes its log, as [`crate::daemon_log::path`] finds it in
+/// that daemon, `in_data` whether its environment carries the test build's
+/// variable that puts it under the data directory.
+fn log_of(
+    data_dir: &Path,
+    state_home: Option<std::ffi::OsString>,
+    home: Option<std::ffi::OsString>,
+    in_data: bool,
+) -> Option<PathBuf> {
+    let state = state_home.map(PathBuf::from).filter(|p| p.is_absolute());
+    if state.is_none() && in_data && oath_runtime::log_in_data_for_tests() {
+        return Some(oath_daemon::config::log_path(data_dir));
+    }
+    let base = state.or_else(|| home.map(|h| PathBuf::from(h).join(".local").join("state")))?;
+    Some(oath_daemon::config::log_path(&base.join("oath")))
 }
 
 /// `oath daemon run`'s own environment made the fixed one before it does
@@ -690,11 +741,17 @@ fn status(cli: &Cli, endpoint: &Endpoint) -> Result<(), CliError> {
             let (client, _events) =
                 Client::connect(&endpoint, "oath daemon status", Vec::new()).await?;
             let negotiated = client.negotiated().clone();
+            // Asked, the daemon looks again at what its start read.
+            let inspected = client
+                .call(Request::ConfigInspect(
+                    oath_protocol::command::ConfigInspectParams {},
+                ))
+                .await;
             client.close().await;
-            Ok(negotiated)
+            Ok((negotiated, inspected))
         })
     };
-    let negotiated = match reached {
+    let (negotiated, inspected) = match reached {
         Ok(negotiated) => negotiated,
         Err(error) => {
             // Not reachable is an answer, not a crash: asking whether a
@@ -716,7 +773,15 @@ fn status(cli: &Cli, endpoint: &Endpoint) -> Result<(), CliError> {
         Some(record) => {
             println!("pid      {}", record.pid);
             println!("started  {}", record.started_at.to_rfc3339());
-            println!("binary   {}", record.executable.display());
+            println!(
+                "binary   {}{}",
+                record.executable.display(),
+                if record.executable_replaced() {
+                    " (replaced on disk since it started)"
+                } else {
+                    ""
+                }
+            );
             // The names its fixed environment kept, never a value.
             println!("env      {}", record.environment.join(" "));
         }
@@ -725,16 +790,36 @@ fn status(cli: &Cli, endpoint: &Endpoint) -> Result<(), CliError> {
             data_dir.display()
         ),
     }
-    if let Some(state) = crate::accounts::state_root() {
-        println!(
-            "log      {}",
-            oath_daemon::config::log_path(&state).display()
-        );
+    if let Some(log) = crate::daemon_log::path(&data_dir) {
+        println!("log      {}", log.display());
+    }
+    let replaced = daemon_replaced(&data_dir);
+    match inspected {
+        Ok(Response::ConfigInspect(result)) => {
+            crate::configuration::print_changes(&result.files, replaced);
+        }
+        Ok(other) => {
+            return Err(CliError::UnexpectedResponse {
+                method: other.method().as_str(),
+            });
+        }
+        Err(error) => {
+            println!("config   not asked ({error})");
+            crate::configuration::print_changes(&[], replaced);
+        }
     }
     for capability in &negotiated.capabilities {
         println!("offers   {capability:?}");
     }
     Ok(())
+}
+
+/// Whether the daemon `data_dir`'s lock records as running started from an
+/// executable since replaced on disk.
+pub(crate) fn daemon_replaced(data_dir: &Path) -> bool {
+    oath_daemon::HostRecord::read(data_dir)
+        .filter(|record| record.role == oath_daemon::HostRole::Daemon && record.is_running())
+        .is_some_and(|record| record.executable_replaced())
 }
 
 /// `oath daemon install-service`.
@@ -873,6 +958,7 @@ pub(crate) fn run(cli: &Cli, command: &DaemonCommand) -> Result<(), CliError> {
         }
         DaemonCommand::InstallService { force, enable } => install_service(*force, *enable),
         DaemonCommand::UninstallService => uninstall_service(),
+        DaemonCommand::Log { follow, lines } => crate::daemon_log::print(cli, *follow, *lines),
     }
 }
 
@@ -967,7 +1053,7 @@ mod tests {
             data_dir: "/d".into(),
             data_dir_named,
             socket: socket.map(PathBuf::from),
-            log: "warn".into(),
+            log: None,
             folder: ".".into(),
         };
         assert!(start(false, None).through_service(true));

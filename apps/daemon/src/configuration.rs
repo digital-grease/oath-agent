@@ -31,6 +31,10 @@ pub fn config_inspect_result(inspection: &Inspection) -> ConfigInspectResult {
                     FileKind::Harness => ConfigFileKind::Harness,
                     FileKind::Eval => ConfigFileKind::Eval,
                     FileKind::Policy => ConfigFileKind::Policy,
+                    FileKind::Profile => ConfigFileKind::Profile,
+                    FileKind::Integration => ConfigFileKind::Integration,
+                    FileKind::Plugin => ConfigFileKind::Plugin,
+                    FileKind::Plugins => ConfigFileKind::Plugins,
                 },
                 state: match file.status {
                     FileStatus::Found => ConfigFileState::Found,
@@ -40,6 +44,7 @@ pub fn config_inspect_result(inspection: &Inspection) -> ConfigInspectResult {
                 reasons: file.reasons.iter().map(ConfigErrorSummary::from).collect(),
                 refuses_start: file.refuses_start,
                 digest: file.digest.clone(),
+                changed: file.changed,
             })
             .collect(),
         values: inspection
@@ -71,6 +76,7 @@ pub fn config_inspect_result(inspection: &Inspection) -> ConfigInspectResult {
             runtime: shown(&d.runtime),
             socket: shown(&d.socket),
             cache: shown(&d.cache),
+            log: shown(&d.log),
         },
     }
 }

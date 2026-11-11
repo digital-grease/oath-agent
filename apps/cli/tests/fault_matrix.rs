@@ -5824,8 +5824,9 @@ fn a_full_disk_storing_an_artifact_refuses_it_with_the_disks_reason_and_leaves_n
             stderr.contains(&format!("failpoint {point} reached; failing")),
             "{point}: {stderr}"
         );
-        // Said in the host's log, which writes to standard output.
-        let logged = String::from_utf8_lossy(&output.stdout);
+        // Said in the host's log, which a command writes to standard error,
+        // never its standard output.
+        let logged = stderr.clone();
         assert!(
             logged.contains("could not be stored") && logged.contains("no storage space"),
             "{point}: the disk's reason in the log: {logged}"

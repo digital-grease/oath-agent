@@ -402,6 +402,9 @@ pub fn describe(frame: &EventFrame) -> String {
         "approval.cancelled" => Some("  the question was withdrawn".to_owned()),
         // The replay an attach asked for is all shown.
         "session.caught_up" => Some("  (caught up; what follows is live)".to_owned()),
+        // The daemon's configuration or its executable changed since it
+        // started; a restart applies it.
+        "daemon.configuration_changed" => Some(configuration_changed(frame)),
         // Mining's drafts wait for the person.
         "eval.drafts_waiting" => frame
             .data
@@ -515,6 +518,45 @@ pub fn describe(frame: &EventFrame) -> String {
 /// and artifact, and its text form, its control characters but newlines
 /// and tabs made visible, so a display's text, which the model's code
 /// wrote, cannot move the cursor or recolour the terminal.
+/// `daemon.configuration_changed`'s line: each file changed since the
+/// daemon started, whether its executable was replaced, and what applies
+/// it, every word the host's revealed.
+fn configuration_changed(frame: &EventFrame) -> String {
+    let files: Vec<String> = frame
+        .data
+        .get("files")
+        .and_then(serde_json::Value::as_array)
+        .map(|files| {
+            files
+                .iter()
+                .filter_map(|f| f.get("path").and_then(serde_json::Value::as_str))
+                .map(|path| reveal(path).into_owned())
+                .collect()
+        })
+        .unwrap_or_default();
+    let replaced = frame
+        .data
+        .get("executable_replaced")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
+    let restart = frame
+        .data
+        .get("restart")
+        .and_then(serde_json::Value::as_str)
+        .map_or_else(String::new, |r| format!("; {}", reveal(r)));
+    let mut said = Vec::new();
+    if !files.is_empty() {
+        said.push(format!(
+            "changed since the daemon started: {}",
+            files.join(", ")
+        ));
+    }
+    if replaced {
+        said.push("the oath on disk is not the one running".to_owned());
+    }
+    format!("  {}{restart}", said.join("; "))
+}
+
 fn display(frame: &EventFrame) -> String {
     let field = |value: &serde_json::Value, name: &str| {
         value

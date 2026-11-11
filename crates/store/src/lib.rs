@@ -65,19 +65,23 @@
 //! binding's protected key file, every row kept, and evaluation migration 0012,
 //! rebuilding `benchmark_results` for the three benchmarks of long sessions.
 //! Doctor's eleven new findings are written down and reported from the units
-//! that build what they read. Added migration 0044, undo's eight tables, and
-//! their bare repositories in [`repository::restore`]: a folder's scans, its
-//! restore points, the restore store's blobs and what holds them, and a person's
-//! restore with the restore points it undoes and the paths it may write, each
-//! record validated as it is written and nothing writing them yet; a restore's
-//! plan, which the one reference walk reads; and a session's deletion that would
-//! leave a restore point or a journal naming it failing at its commit. Added the
-//! restore store ([`restore`]), undo's copy of each folder's content under the
-//! data directory's `restore/`, outside the artifact record model: a blob
-//! written and synced to a temporary before the writer is taken, then renamed
-//! into place, its shard and a new shard's parent synced and its row recorded
-//! under the writer in batches of at most 2,000; a caller's last commit
-//! re-checking every digest it reused, and a blob's row and then its file
+//! that build what they read. Named the machine's ten among
+//! [`doctor::FindingKind`], `sandbox_unavailable` to `configuration_changed`,
+//! each with its weight, which the runtime's machine checks report, and
+//! [`repository::workspace::root_paths`], every folder's root, which `oath
+//! doctor --redact` replaces by a digest. Added migration 0044, undo's eight
+//! tables, and their bare repositories in [`repository::restore`]: a folder's
+//! scans, its restore points, the restore store's blobs and what holds them, and
+//! a person's restore with the restore points it undoes and the paths it may
+//! write, each record validated as it is written and nothing writing them yet; a
+//! restore's plan, which the one reference walk reads; and a session's deletion
+//! that would leave a restore point or a journal naming it failing at its
+//! commit. Added the restore store ([`restore`]), undo's copy of each folder's
+//! content under the data directory's `restore/`, outside the artifact record
+//! model: a blob written and synced to a temporary before the writer is taken,
+//! then renamed into place, its shard and a new shard's parent synced and its
+//! row recorded under the writer in batches of at most 2,000; a caller's last
+//! commit re-checking every digest it reused, and a blob's row and then its file
 //! removed only when no row names it; a scan's state, whole or a difference,
 //! read back from the folder's sequence; `holders` and `released_seq?`, moved
 //! with each scan's commit, and the rule for what a folder may let go; a restore

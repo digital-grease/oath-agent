@@ -332,6 +332,22 @@
 //! build for tests, none in a person's, and [`in_process_for_tests`] keeps the command line's tests in process unless
 //! they name a daemon, in a build with `test-in-process` alone.
 //!
+//! # A changed configuration, and the executable
+//!
+//! [`effective::Watch`] keeps what a daemon's start read, profiles, integrations and plugins among it, and looks
+//! again, a `stat` of each file and directory and a read of what changed, marking each file changed, appeared or
+//! disappeared since by its bytes; nothing is reloaded. [`HostExecutable`] is the host's own executable, opened at
+//! its start, which its sandboxes bind from that descriptor and never its path; [`scrub_handed_out`] keeps every
+//! credential its resolver handed out out of its log; and [`log_in_data_for_tests`] puts a test's daemon's log under
+//! its data directory, in a build with `test-in-process` alone.
+//!
+//! # The machine, for doctor
+//!
+//! [`doctor::environment`] is `oath doctor`'s half that runs beside a serving daemon as well, writing nothing:
+//! bubblewrap, user namespaces, the cgroup, `prlimit`, `uv`, the keyring and the socket's path, each a finding with
+//! its consequence and its fix, through a [`doctor::environment::Machine`] a test lays out under a temporary root;
+//! each declared deployment's listing with `--deployments`; and a program's `--version` in a sandbox with `--run`.
+//!
 //! # Restore points
 //!
 //! Every root turn of a host built for a person takes a restore point at each span of its work in its folder
@@ -535,7 +551,28 @@ pub const TEST_BUILD_VARIABLES: &[&str] = &[
     "OATH_ID_SEED",
     #[cfg(feature = "test-unconfigured")]
     first_run::UNCONFIGURED_FOR_TESTS_VARIABLE,
+    #[cfg(feature = "test-in-process")]
+    LOG_IN_DATA_FOR_TESTS_VARIABLE,
 ];
+
+/// The variable that, in a build with the `test-in-process` feature alone,
+/// puts a daemon's log under its data directory where `XDG_STATE_HOME` is
+/// not set: the command line's tests always name a data directory of their own,
+/// and many start a daemon with the machine's `HOME`, whose state directory a
+/// test never writes. A build that serves a person never reads it.
+pub const LOG_IN_DATA_FOR_TESTS_VARIABLE: &str = "OATH_TEST_LOG_IN_DATA";
+
+/// Whether [`LOG_IN_DATA_FOR_TESTS_VARIABLE`] puts this process's daemon
+/// log under its data directory: never outside a build with the
+/// `test-in-process` feature.
+#[must_use]
+pub fn log_in_data_for_tests() -> bool {
+    #[cfg(feature = "test-in-process")]
+    if std::env::var_os(LOG_IN_DATA_FOR_TESTS_VARIABLE).is_some() {
+        return true;
+    }
+    false
+}
 
 /// The variable that, in a build with the `test-in-process` feature alone,
 /// runs a command of the command line's tests in process, as
@@ -574,6 +611,9 @@ pub fn host_runtime(multi_thread: bool) -> std::io::Result<tokio::runtime::Runti
         .enable_all()
         .build()
 }
+/// Every credential value this process's resolvers have handed out,
+/// scrubbed from a line of the host's log.
+pub use oath_execution::credential::scrub_handed_out;
 /// The egress forwarder's body, which the installed binary's hidden
 /// subcommand runs inside a sandbox with network.
 pub use oath_execution::egress::forwarder::{
@@ -586,6 +626,9 @@ pub use oath_execution::egress::forwarder::{
 /// fixtures do before their temporary directories are removed, the command
 /// line's among them, which reaches the execution crate only through this one.
 pub use oath_execution::isolation::make_removable;
+/// The host's own executable, opened at its start and bound into its
+/// sandboxes from that descriptor, never its path.
+pub use oath_execution::sandbox::executable::HostExecutable;
 /// The Landlock step's body, which the installed binary's hidden subcommand
 /// runs inside a sandbox before its command.
 pub use oath_execution::sandbox::landlock::{

@@ -85,12 +85,16 @@
 //! [`dto::ConfigFileState`] and [`dto::ValueSource`]. Its fifth gave `daemon.stop`
 //! its shape, [`command::DaemonStopParams`] and [`command::DaemonStopResult`], an
 //! act on the host answered with the daemon's pid and the sessions whose running
-//! turn it interrupts. Declared `session.restore_points` and `session.undo` with
-//! their shapes, [`dto::RestorePointListing`], [`dto::RestorePlan`] and
-//! [`dto::RestoreOutcome`], and the snapshot's `continued_in?`; the seven wire
-//! vocabularies a restore carries, each the domain's converted; and the five restore
-//! events a client is sent, each body naming identities and counts, with an expiry
-//! withheld. The daemon serves the methods, which bounded the listing to one frame
+//! turn it interrupts. Its sixth added a file's `changed` and the directories' `log`
+//! to `config.inspect`'s answer, four members of [`dto::ConfigFileKind`] for the
+//! profiles, integrations and plugins a start reads, and the transient frame
+//! `daemon.configuration_changed`, its body [`dto::ConfigurationChanged`]. Declared
+//! `session.restore_points` and `session.undo` with their shapes,
+//! [`dto::RestorePointListing`], [`dto::RestorePlan`] and [`dto::RestoreOutcome`],
+//! and the snapshot's `continued_in?`; the seven wire vocabularies a restore
+//! carries, each the domain's converted; and the five restore events a client is
+//! sent, each body naming identities and counts, with an expiry withheld. The daemon
+//! serves the methods, which bounded the listing to one frame
 //! ([`dto::MAX_LISTING_BYTES`], its older turns and restores counted), gave an
 //! outcome that did not complete its `path?` and `reason?`, a restore point's frame
 //! its `not_kept_by`, and `changeset.publish`'s answer `waited`, whether the publish

@@ -41,6 +41,11 @@
 //!   temporary that waits for the person (`restore_open`).
 //!
 //! Nothing here writes, and no event is recorded.
+//!
+//! The machine's checks, which run beside a serving daemon as well, are
+//! [`environment`]'s.
+
+pub mod environment;
 
 use std::path::Path;
 use std::sync::Arc;

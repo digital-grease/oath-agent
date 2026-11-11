@@ -16,10 +16,14 @@
 //! `credentials.toml` names where material is, and its bindings are not values
 //! here.
 //!
-//! What a file changed since the host started, and the daemon's log
-//! directory, are added by the unit that watches for change and writes the
-//! log; until then a file's entry says nothing of change, and the directories
-//! name no log.
+//! Since the milestone's it lists the files a daemon's start read beyond those,
+//! each profile, integration and runtime plugin's manifest and `plugins.toml`,
+//! and the directories name the daemon's log. A serving daemon looks again
+//! ([`Watch`]) every [`WATCH_EVERY`] and whenever a client asks, a `stat` of
+//! each file and directory it looked in, reading a file only when that changed,
+//! and a file changed, appeared or disappeared since its start is marked
+//! [`InspectedFile::changed`], with the error it would refuse a start with
+//! where it would. Nothing is reloaded: a restart applies a change.
 
 use std::path::{Path, PathBuf};
 
@@ -42,6 +46,14 @@ pub enum FileKind {
     Eval,
     /// A policy file.
     Policy,
+    /// An agent profile.
+    Profile,
+    /// An integration's configuration, an MCP server's or a remote agent's.
+    Integration,
+    /// A runtime plugin's `plugin.toml`.
+    Plugin,
+    /// `plugins.toml`, where the plugins' exporters send.
+    Plugins,
 }
 
 /// What became of a looked-for file.
@@ -74,6 +86,9 @@ pub struct InspectedFile {
     pub refuses_start: bool,
     /// Its digest, of its bytes, where they could be read.
     pub digest: Option<String>,
+    /// Whether it changed, appeared or disappeared since the host started:
+    /// `false` in an inspection that is no host's.
+    pub changed: bool,
 }
 
 /// Where a value came from, order.
@@ -117,6 +132,8 @@ pub struct HostDirectories {
     pub socket: Option<PathBuf>,
     /// The cache directory.
     pub cache: Option<PathBuf>,
+    /// The daemon's log.
+    pub log: Option<PathBuf>,
 }
 
 /// What [`inspect`] found.
@@ -153,6 +170,8 @@ pub struct Sources {
     pub eval: crate::eval::mining::EvalDirectories,
     /// The policy directories.
     pub policy: crate::policy_files::PolicyDirectories,
+    /// The profile directories, the system's and the person's.
+    pub profiles: crate::profiles::ProfileDirectories,
     /// The folder whose project policy files are read, if any.
     pub folder: Option<PathBuf>,
 }
@@ -168,6 +187,7 @@ impl Sources {
             harness: crate::harness::HarnessDirectories::host(),
             eval: crate::eval::mining::EvalDirectories::host(),
             policy: crate::policy_files::PolicyDirectories::host(),
+            profiles: crate::profiles::ProfileDirectories::host(),
             folder,
         }
     }
@@ -203,6 +223,8 @@ pub fn inspect(
         crate::eval::mining::check_eval_file,
     ));
     files.extend(policy_files(&sources.policy, sources.folder.as_deref()));
+    files.extend(profile_files(&sources.profiles));
+    files.extend(extension_files(&sources.extensions));
     Inspection {
         files,
         values: values(&loaded, overrides),
@@ -247,6 +269,7 @@ fn config_files(loaded: &crate::instructions::Loaded) -> Vec<InspectedFile> {
                 reasons,
                 refuses_start,
                 digest,
+                changed: false,
             }
         })
         .collect()
@@ -291,6 +314,7 @@ fn two(
                 reasons,
                 refuses_start: false,
                 digest: digest_of(path),
+                changed: false,
             }
         })
         .collect()
@@ -347,6 +371,7 @@ fn credentials_files(directories: &oath_extensions::ExtensionDirectories) -> Vec
             reasons: Vec::new(),
             refuses_start: false,
             digest: digest_of(&path),
+            changed: false,
         };
         if path.exists() {
             let text = std::fs::read(&path)
@@ -417,9 +442,324 @@ fn policy_files(
                 },
                 reasons,
                 refuses_start,
+                changed: false,
             }
         })
         .collect()
+}
+
+/// The `*.toml` files of `dir`, in order, none where it is not a directory.
+fn listed(dir: &Path, wanted: impl Fn(&Path) -> Option<PathBuf>) -> Vec<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut out: Vec<PathBuf> = entries
+        .filter_map(Result::ok)
+        .filter_map(|entry| wanted(&entry.path()))
+        .collect();
+    out.sort();
+    out
+}
+
+/// A `.toml` file of a directory, as profiles and integrations are named.
+fn toml_file(path: &Path) -> Option<PathBuf> {
+    path.extension()
+        .is_some_and(|x| x == "toml")
+        .then(|| path.to_owned())
+}
+
+/// A file found by listing a directory: found, or set aside with `read`'s
+/// reason; one that is not there now is absent.
+fn listed_file(
+    path: PathBuf,
+    layer: ConfigLayer,
+    kind: FileKind,
+    read: impl Fn(&Path) -> Result<(), ConfigError>,
+) -> InspectedFile {
+    let (status, reasons) = if std::fs::symlink_metadata(&path).is_err() {
+        (FileStatus::Absent, Vec::new())
+    } else {
+        match read(&path) {
+            Ok(()) => (FileStatus::Found, Vec::new()),
+            Err(error) => (FileStatus::SetAside, vec![error]),
+        }
+    };
+    InspectedFile {
+        digest: digest_of(&path),
+        path,
+        layer,
+        kind,
+        status,
+        reasons,
+        refuses_start: false,
+        changed: false,
+    }
+}
+
+/// The system's and the person's profiles, each refusal a notice, as
+/// loading them gives it. A project's are read only for a root the person
+/// trusts, a session's, and are not a host's start's.
+fn profile_files(directories: &crate::profiles::ProfileDirectories) -> Vec<InspectedFile> {
+    let mut out = Vec::new();
+    for (layer, dir) in [
+        (ConfigLayer::System, &directories.system),
+        (ConfigLayer::Person, &directories.user),
+    ] {
+        let Some(dir) = dir else { continue };
+        for path in listed(dir, toml_file) {
+            out.push(listed_file(path, layer, FileKind::Profile, |path| {
+                crate::profiles::read_file_in(path, false, Some(layer)).map(|_| ())
+            }));
+        }
+    }
+    out
+}
+
+/// A text file of at most `bound` bytes, read whole as UTF-8.
+fn bounded_text(path: &Path, bound: u64, layer: ConfigLayer) -> Result<String, ConfigError> {
+    use std::io::Read as _;
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)
+        .and_then(|f| f.take(bound + 1).read_to_end(&mut bytes))
+        .map_err(|e| {
+            ConfigError::of_file(
+                path,
+                Some(layer),
+                ConfigErrorKind::Syntax,
+                format!("cannot be read: {e}"),
+            )
+        })?;
+    if bytes.len() as u64 > bound {
+        return Err(ConfigError::of_file(
+            path,
+            Some(layer),
+            ConfigErrorKind::TooLarge,
+            format!("larger than {bound} bytes"),
+        ));
+    }
+    String::from_utf8(bytes)
+        .map_err(|_| ConfigError::of_file(path, Some(layer), ConfigErrorKind::Syntax, "not UTF-8"))
+}
+
+/// A refusal's words as a file's reason, without the path its words may
+/// begin with, which the reason's own place names.
+fn refusal_reason(
+    path: &Path,
+    layer: ConfigLayer,
+    refusal: &impl std::fmt::Display,
+) -> ConfigError {
+    let words = refusal.to_string();
+    let shown = path.display().to_string();
+    let words = words
+        .strip_prefix(&shown)
+        .map_or(words.as_str(), |rest| rest.trim_start_matches([':', ' ']));
+    ConfigError::of_file(path, Some(layer), ConfigErrorKind::InvalidValue, words)
+}
+
+/// Each integration's file, each runtime plugin's manifest and
+/// `plugins.toml`, of the system's and the person's directories: what a host's
+/// start loads beside the files above. Each refusal is the file's notice: none
+/// refuses a start.
+fn extension_files(directories: &oath_extensions::ExtensionDirectories) -> Vec<InspectedFile> {
+    let mut out = Vec::new();
+    for (layer, dir) in [
+        (ConfigLayer::System, &directories.system),
+        (ConfigLayer::Person, &directories.user),
+    ] {
+        let Some(dir) = dir else { continue };
+        for path in listed(&dir.join("integrations"), toml_file) {
+            out.push(listed_file(path, layer, FileKind::Integration, |path| {
+                let text =
+                    bounded_text(path, oath_extensions::integration::MAX_CONFIG_BYTES, layer)?;
+                oath_extensions::integration::read(&text)
+                    .map(|_| ())
+                    .map_err(|refusal| refusal_reason(path, layer, &refusal))
+            }));
+        }
+        let manifest = |plugin: &Path| {
+            let manifest = plugin.join("plugin.toml");
+            plugin.is_dir().then_some(manifest)
+        };
+        for path in listed(&dir.join("plugins"), manifest) {
+            out.push(listed_file(path, layer, FileKind::Plugin, |path| {
+                bounded_text(path, MAX_PLUGIN_MANIFEST_BYTES, layer).map(|_| ())
+            }));
+        }
+        let plugins = dir.join("plugins.toml");
+        if std::fs::symlink_metadata(&plugins).is_ok() {
+            out.push(listed_file(plugins, layer, FileKind::Plugins, |path| {
+                let text = bounded_text(path, MAX_PLUGIN_MANIFEST_BYTES, layer)?;
+                oath_extensions::destination::read_file(path, layer, &text)
+                    .map(|_| ())
+                    .map_err(|refusal| refusal_reason(path, layer, &refusal))
+            }));
+        }
+    }
+    out
+}
+
+/// The most of a plugin's manifest or `plugins.toml` read to say whether it
+/// reads. **Provisional**: either is a few lines, and 64 KiB is an
+/// integration's own bound.
+const MAX_PLUGIN_MANIFEST_BYTES: u64 = 64 * 1024;
+
+/// How often a serving daemon looks again at the files its start read.
+/// **Provisional**: a `stat` of each file and directory looked in, cheap; a
+/// person told within half a minute of an edit, and nothing watches between.
+pub const WATCH_EVERY: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// What a file or a directory looked like on its last `stat`: its device,
+/// inode, size, and modification and change times, or nothing where it
+/// was not there.
+type Stamp = Option<(u64, u64, u64, i64, i64, i64, i64)>;
+
+fn stamp(path: &Path) -> Stamp {
+    use std::os::unix::fs::MetadataExt as _;
+    std::fs::symlink_metadata(path).ok().map(|m| {
+        (
+            m.dev(),
+            m.ino(),
+            m.size(),
+            m.mtime(),
+            m.mtime_nsec(),
+            m.ctime(),
+            m.ctime_nsec(),
+        )
+    })
+}
+
+/// A serving daemon's configuration as its start read it, looked at again:
+/// every file [`inspect`] lists, its digest at the start, and what has become
+/// of it since.
+#[derive(Debug, Clone)]
+pub struct Watch {
+    sources: Sources,
+    overrides: Overrides,
+    directories: HostDirectories,
+    started: Inspection,
+    latest: Inspection,
+    stamps: Vec<(PathBuf, Stamp)>,
+}
+
+impl Watch {
+    /// Read what `sources` name, as [`inspect`] does, and remember it as
+    /// the host's start read it.
+    #[must_use]
+    pub fn start(sources: Sources, overrides: Overrides, directories: HostDirectories) -> Self {
+        let started = inspect(&sources, &overrides, directories.clone());
+        let mut watch = Self {
+            sources,
+            overrides,
+            directories,
+            latest: started.clone(),
+            started,
+            stamps: Vec::new(),
+        };
+        watch.stamps = watch.stamps_now();
+        watch
+    }
+
+    /// What the host's start read.
+    #[must_use]
+    pub const fn started(&self) -> &Inspection {
+        &self.started
+    }
+
+    /// Every file and directory whose `stat` says whether to read again:
+    /// each file listed at the start or since, and each directory files
+    /// are listed from.
+    fn stamps_now(&self) -> Vec<(PathBuf, Stamp)> {
+        let mut paths: Vec<PathBuf> = self
+            .started
+            .files
+            .iter()
+            .chain(&self.latest.files)
+            .map(|f| f.path.clone())
+            .collect();
+        for dir in [&self.sources.profiles.system, &self.sources.profiles.user]
+            .into_iter()
+            .flatten()
+        {
+            paths.push(dir.clone());
+        }
+        for dir in [
+            &self.sources.extensions.system,
+            &self.sources.extensions.user,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            paths.push(dir.clone());
+            paths.push(dir.join("integrations"));
+            paths.push(dir.join("plugins"));
+        }
+        for dir in [&self.sources.policy.system, &self.sources.policy.user]
+            .into_iter()
+            .flatten()
+        {
+            paths.push(dir.clone());
+        }
+        if self.sources.policy.project
+            && let Some(folder) = &self.sources.folder
+        {
+            paths.push(crate::policy_files::PolicyDirectories::project_dir(folder));
+        }
+        paths.sort();
+        paths.dedup();
+        paths
+            .into_iter()
+            .map(|p| {
+                let s = stamp(&p);
+                (p, s)
+            })
+            .collect()
+    }
+
+    /// Look again: where any file or directory's `stat` changed since the
+    /// last look, read every file again, as [`inspect`] does, and mark each
+    /// whose bytes changed, appeared or disappeared since the start. What
+    /// is in effect is unchanged: nothing is reloaded.
+    pub fn look(&mut self) -> &Inspection {
+        let now = self.stamps_now();
+        if now == self.stamps {
+            return &self.latest;
+        }
+        let mut latest = inspect(&self.sources, &self.overrides, self.directories.clone());
+        let at_start = |path: &Path| {
+            self.started
+                .files
+                .iter()
+                .find(|f| f.path == path)
+                .map(|f| f.digest.clone())
+        };
+        for file in &mut latest.files {
+            file.changed = match at_start(&file.path) {
+                Some(digest) => digest != file.digest,
+                None => file.digest.is_some(),
+            };
+        }
+        for gone in &self.started.files {
+            if gone.digest.is_some() && !latest.files.iter().any(|f| f.path == gone.path) {
+                latest.files.push(InspectedFile {
+                    status: FileStatus::Absent,
+                    reasons: Vec::new(),
+                    refuses_start: false,
+                    digest: None,
+                    changed: true,
+                    ..gone.clone()
+                });
+            }
+        }
+        self.latest = latest;
+        self.stamps = self.stamps_now();
+        &self.latest
+    }
+
+    /// The latest look's files that changed since the start.
+    #[must_use]
+    pub fn changed(&self) -> Vec<&InspectedFile> {
+        self.latest.files.iter().filter(|f| f.changed).collect()
+    }
 }
 
 /// Every ordinary value of `config.toml`: its compiled default, each file's

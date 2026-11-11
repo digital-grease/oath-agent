@@ -118,6 +118,7 @@ mod accounts;
 mod acp;
 mod configuration;
 mod daemon;
+mod daemon_log;
 mod descriptors;
 mod doctor;
 mod dumps;
@@ -180,9 +181,11 @@ struct Cli {
     #[arg(long, global = true, value_name = "DIR")]
     data_dir: Option<PathBuf>,
 
-    /// Log filter, e.g. `info` or `oath_store=debug`.
-    #[arg(long, global = true, default_value = "warn", value_name = "FILTER")]
-    log: String,
+    /// Log filter, e.g. `info` or `oath_store=debug`: `warn` for a command,
+    /// which logs to standard error, and for the daemon's log `info` from
+    /// oath and `warn` from the rest. `OATH_LOG` overrides it.
+    #[arg(long, global = true, value_name = "FILTER")]
+    log: Option<String>,
 
     /// Send session commands to a running daemon over this socket.
     ///
@@ -1123,6 +1126,15 @@ enum DaemonCommand {
     },
     /// Stop, disable and remove the user service.
     UninstallService,
+    /// Print the daemon's log, its last lines or as it grows.
+    Log {
+        /// Print what it writes from now on as well, until interrupted.
+        #[arg(long)]
+        follow: bool,
+        /// How many of its last lines to print.
+        #[arg(long, value_name = "N", default_value_t = daemon_log::DEFAULT_LINES)]
+        lines: usize,
+    },
 }
 
 /// What `session new` needs: somewhere to work, and nothing else.
@@ -1776,19 +1788,39 @@ fn main() -> ExitCode {
         let status = oath_runtime::run_egress_forwarder(&arguments);
         return ExitCode::from(u8::try_from(status).unwrap_or(FAILURE));
     }
-    // ACP owns `oath acp`'s standard output; a log line there would be a
-    // message its editor cannot read.
-    if matches!(cli.command, Command::Acp) {
-        oath_telemetry::init_tracing_on_stderr(&cli.log);
+    // A command's log goes to standard error, never standard output, which
+    // is its answer, or `oath acp`'s editor's protocol; a daemon's to its
+    // own file, opened before anything else it does, and it does not start
+    // without one.
+    let daemon_log = if matches!(cli.command, Command::Daemon(DaemonCommand::Run { .. })) {
+        match daemon_log::open(&cli) {
+            Ok(log) => Some(log),
+            Err(why) => {
+                eprintln!("oath: refused to start: {why}");
+                return ExitCode::from(FAILURE);
+            }
+        }
     } else {
-        oath_telemetry::init_tracing(&cli.log);
-    }
+        oath_telemetry::init_tracing_scrubbed(
+            cli.log.as_deref().unwrap_or("warn"),
+            Some(daemon_log::scrub()),
+        );
+        None
+    };
 
     // Its own exit codes: 1 is a defect found, not a failure to look.
     if let Command::Doctor(args) = &cli.command {
         return ExitCode::from(doctor::run(&cli, args));
     }
-    match run(&cli) {
+    let outcome = run(&cli);
+    if let Some(log) = &daemon_log {
+        // A daemon's reason for stopping is its log's last line too.
+        if let Err(error) = &outcome {
+            tracing::error!(%error, "the daemon stopped");
+        }
+        log.flush_dropped();
+    }
+    match outcome {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             // Written to stderr rather than traced: a CLI failure is for the
@@ -1809,19 +1841,40 @@ fn run(cli: &Cli) -> Result<(), CliError> {
         Command::Status => {
             let data = paths::data_dir(cli.data_dir.clone()).ok_or(CliError::NoDataDirectory)?;
             println!("data      {}", data.display());
+            // A serving daemon is asked what changed since its start, which
+            // it looks again to answer.
+            let mut changes = None;
             let daemon = default_endpoint(cli).map_or_else(
                 |error| format!("not running ({error})"),
                 |endpoint| match block_on_multi(async move {
                     let (client, _events) =
                         Client::connect(&endpoint, "oath status", Vec::new()).await?;
+                    let inspected = client
+                        .call(oath_protocol::command::Request::ConfigInspect(
+                            oath_protocol::command::ConfigInspectParams {},
+                        ))
+                        .await;
                     client.close().await;
-                    Ok(())
+                    Ok(inspected)
                 }) {
-                    Ok(()) => "running".to_owned(),
+                    Ok(inspected) => {
+                        if let Ok(oath_protocol::command::Response::ConfigInspect(result)) =
+                            inspected
+                        {
+                            changes = Some(result.files);
+                        }
+                        "running".to_owned()
+                    }
                     Err(error) => format!("not running ({error})"),
                 },
             );
             println!("daemon    {daemon}");
+            if let Some(log) = daemon_log::path(&data) {
+                println!("log       {}", log.display());
+            }
+            if let Some(files) = changes {
+                configuration::print_changes(&files, daemon::daemon_replaced(&data));
+            }
             let harness =
                 oath_runtime::harness::load(&oath_runtime::harness::HarnessDirectories::host());
             println!("harness   policy version {}", harness.policy.version);
@@ -3698,11 +3751,12 @@ fn run(cli: &Cli) -> Result<(), CliError> {
             config.idle_consolidation =
                 (minutes > 0).then(|| std::time::Duration::from_secs(minutes.saturating_mul(60)));
             // What `config.inspect` answers: the files as this start read
-            // them, the flags given over them.
-            config.configuration = std::sync::Arc::new(configuration::inspect_here(
-                cli,
-                &flag_overrides(run, *idle_consolidation_minutes),
-            ));
+            // them, the flags given over them, looked at again while it
+            // serves, each change told.
+            let watch =
+                configuration::watch_here(cli, &flag_overrides(run, *idle_consolidation_minutes));
+            config.configuration = std::sync::Arc::new(watch.started().clone());
+            config.watch = Some(watch);
             println!("serving {}", endpoint.describe());
             block_on_multi(async move {
                 let daemon = oath_daemon::Daemon::open(&config)?;
@@ -4217,13 +4271,15 @@ fn runtime_config(
             .with_egress_authority(state);
     }
     // The forwarder a process granted network runs inside its sandbox is
-    // this binary's hidden subcommand; a binary that cannot say where it is
-    // runs no gateway, and such a process is refused.
-    if let Ok(executable) = std::env::current_exe() {
+    // this binary's hidden subcommand; a binary that cannot open itself runs no
+    // gateway, and such a process is refused. Opened once, from
+    // `/proc/self/exe`, and bound from that descriptor, so a sandbox always
+    // runs the build this host is, whatever its path names now.
+    if let Ok(executable) = oath_runtime::HostExecutable::own() {
         // And the Landlock step every sandbox runs before its command, where
         // the kernel offers the restriction.
         config = config
-            .with_landlock_step(oath_runtime::LandlockStep::installed(&executable))
+            .with_landlock_step(oath_runtime::LandlockStep::installed(executable.clone()))
             .with_egress_forwarder(oath_runtime::EgressForwarder::installed(executable));
     }
     config.granting(allow).map_err(CliError::Runtime)

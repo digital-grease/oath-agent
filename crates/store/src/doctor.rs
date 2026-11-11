@@ -194,6 +194,39 @@ pub enum FindingKind {
     /// and its present content against `keep_present_bytes`, and every
     /// directory they leave out with the `[undo]` line that would change it.
     RestorePointsHeld,
+    /// The machine's, not the store's, from here to the end of the list,
+    /// each checked beside a serving daemon as well as without one: bubblewrap,
+    /// or the shell that launches it, not found in the system directories, or a
+    /// trivial sandbox failing for another reason than its user namespace. No
+    /// command, kernel, skill or server runs.
+    SandboxUnavailable,
+    /// A trivial sandbox refused its user namespace: the kernel's
+    /// unprivileged user namespaces turned off, or its AppArmor restriction
+    /// on them, which the finding names where it is set.
+    UserNamespacesRefused,
+    /// No delegated cgroup with the memory, pids and cpu controllers by any
+    /// three ways.
+    CgroupUnavailable,
+    /// `prlimit`, which applies a sandbox's limits inside it, not found.
+    PrlimitMissing,
+    /// `uv` not found in the system directories: Python, kernels and
+    /// executable skills do not run.
+    UvMissing,
+    /// The Secret Service cannot be reached, and why: keys are kept in
+    /// protected files instead.
+    KeyringUnreachable,
+    /// The client socket's path longer than a Unix socket's path holds: no
+    /// daemon can bind it.
+    SocketPathTooLong,
+    /// A declared deployment its provider's model listing could not be had
+    /// from, or whose listing does not name its model, with `--deployments`.
+    DeploymentUnreachable,
+    /// The `oath` on disk is not the build a serving daemon runs: a
+    /// restart uses it.
+    ExecutableReplaced,
+    /// A configuration file a serving daemon read at its start changed,
+    /// appeared or disappeared since: a restart applies it.
+    ConfigurationChanged,
 }
 
 impl FindingKind {
@@ -245,6 +278,16 @@ impl FindingKind {
             Self::RestoreOpen => "restore_open",
             Self::RestoreContentMissing => "restore_content_missing",
             Self::RestorePointsHeld => "restore_points_held",
+            Self::SandboxUnavailable => "sandbox_unavailable",
+            Self::UserNamespacesRefused => "user_namespaces_refused",
+            Self::CgroupUnavailable => "cgroup_unavailable",
+            Self::PrlimitMissing => "prlimit_missing",
+            Self::UvMissing => "uv_missing",
+            Self::KeyringUnreachable => "keyring_unreachable",
+            Self::SocketPathTooLong => "socket_path_too_long",
+            Self::DeploymentUnreachable => "deployment_unreachable",
+            Self::ExecutableReplaced => "executable_replaced",
+            Self::ConfigurationChanged => "configuration_changed",
         }
     }
 
@@ -277,7 +320,13 @@ impl FindingKind {
     /// cache is information: the host makes it again at its next use, and
     /// nothing has changed it. What a folder's restore points hold is
     /// information, for the person to lower with `[undo]`'s `keep_*` or to
-    /// change with its `include` and `exclude`.
+    /// change with its `include` and `exclude`. Of the machine's: a sandbox, a
+    /// user namespace, a cgroup and `prlimit` missing are defects, since
+    /// without any no process runs, and so is a socket path no daemon can bind;
+    /// `uv` missing is information, since only Python needs it, as are a
+    /// keyring out of reach, whose keys go to protected files, a deployment its
+    /// listing could not be had from, and a serving daemon's replaced
+    /// executable or changed configuration, which a restart applies.
     #[must_use]
     pub const fn weight(self, strict: bool) -> Weight {
         match self {
@@ -300,7 +349,12 @@ impl FindingKind {
             | Self::DiskSpaceLow
             | Self::GrantPublicSuffix
             | Self::EnvironmentLinkedToCache
-            | Self::RestorePointsHeld => Weight::Information,
+            | Self::RestorePointsHeld
+            | Self::UvMissing
+            | Self::KeyringUnreachable
+            | Self::DeploymentUnreachable
+            | Self::ExecutableReplaced
+            | Self::ConfigurationChanged => Weight::Information,
             _ => Weight::Defect,
         }
     }

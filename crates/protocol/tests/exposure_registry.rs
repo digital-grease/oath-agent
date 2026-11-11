@@ -38,6 +38,7 @@ const TRANSIENT: &[PublicEvent] = &[
     PublicEvent::DaemonStopping,
     PublicEvent::SessionCaughtUp,
     PublicEvent::EvalDraftsWaiting,
+    PublicEvent::DaemonConfigurationChanged,
 ];
 
 /// One durable event per exposed name.

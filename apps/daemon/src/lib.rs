@@ -60,6 +60,16 @@
 //! [`service`] is the user service's file; and a socket path too long for
 //! `sun_path` is refused before anything of a start ([`check_endpoint`]).
 //!
+//! Its sixth watches what the start read ([`Daemon::watching`]): every
+//! [`DaemonConfig::watch_every`] and whenever a client's `config.inspect` asks,
+//! the daemon looks again ([`Daemon::look_again`]), `config.inspect` marking
+//! each file changed, appeared or disappeared since, and tells every attached
+//! client of each change once, `daemon.configuration_changed`, a notice as
+//! `daemon.stopping` is, naming the files and whether the oath on disk is the
+//! one running ([`HostRecord::executable_replaced`]); nothing is reloaded,
+//! [`RESTART_TO_APPLY`]. Its log, at [`config::log_path`], is `oath daemon
+//! run`'s, opened before anything else it does.
+//!
 //! # Why this is a library with no binary
 //!
 //! The design prefers **one** installed executable with subcommands. The design
@@ -100,7 +110,7 @@ pub use error::{DaemonError, DaemonResult};
 pub use host_lock::{HostLock, HostRecord, HostRole, hold_host_lock, hold_host_lock_as_found};
 pub use registry::{SessionRegistry, SessionWorker, WorkerStatus};
 pub use server::{
-    Daemon, MiningSchedule, SHUTDOWN_EVENT, STOP_GRACE, Shutdown, answer_authority_request,
-    answer_extension_fetch, answer_extension_request, answer_memory_request, check_endpoint,
-    restart_result,
+    Daemon, MiningSchedule, RESTART_TO_APPLY, SHUTDOWN_EVENT, STOP_GRACE, Shutdown,
+    answer_authority_request, answer_extension_fetch, answer_extension_request,
+    answer_memory_request, check_endpoint, restart_result,
 };

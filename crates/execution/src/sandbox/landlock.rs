@@ -109,29 +109,40 @@ pub fn probe() -> Probe {
 /// inside the sandbox with no more authority than the command.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Step {
-    executable: std::path::PathBuf,
+    executable: super::executable::HostExecutable,
     arguments: Vec<OsString>,
 }
 
 impl Step {
-    /// The installed binary at `executable`, run as `oath __landlock`.
+    /// The installed binary, `executable`, run as `oath __landlock`: in a
+    /// host, its own, held by the descriptor it opened at its start
+    /// ([`super::executable::HostExecutable::own`]).
     #[must_use]
-    pub fn installed(executable: impl Into<std::path::PathBuf>) -> Self {
+    pub fn installed(executable: impl Into<super::executable::HostExecutable>) -> Self {
         Self::new(executable, vec![SUBCOMMAND.into()])
     }
 
     /// `executable`, given `arguments` and then [`RESTRICT`].
     #[must_use]
-    pub fn new(executable: impl Into<std::path::PathBuf>, arguments: Vec<OsString>) -> Self {
+    pub fn new(
+        executable: impl Into<super::executable::HostExecutable>,
+        arguments: Vec<OsString>,
+    ) -> Self {
         Self {
             executable: executable.into(),
             arguments,
         }
     }
 
-    /// Where it is on the host.
+    /// Where it is on the host, or was when the host opened it.
     #[must_use]
     pub fn executable(&self) -> &std::path::Path {
+        self.executable.path()
+    }
+
+    /// The executable a launch binds, by its descriptor or its path.
+    #[must_use]
+    pub const fn host_executable(&self) -> &super::executable::HostExecutable {
         &self.executable
     }
 

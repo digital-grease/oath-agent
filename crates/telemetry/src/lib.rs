@@ -56,6 +56,15 @@
 //! [`metrics::MetricName`] names `QUESTIONS_ASKED` and `QUESTIONS_COVERED`, the
 //! questions a case asked its person and the calls a standing answer given earlier
 //! in it covered, which the milestone's computes with a case's scripted person.
+//!
+//! # The host's log
+//!
+//! [`init_tracing`] writes every command's log to standard error, never standard
+//! output, and [`init_daemon_log`] a daemon's to its own file,
+//! [`log::RotatingLog`]: rotated, bounded in lines a second, the person's alone,
+//! each line, either way, through `oath_core::secret::redact` and the host's
+//! scrubber of what its resolver handed out. Operational text, read by a person
+//! and never back by the host.
 
 #![forbid(unsafe_code)]
 
@@ -63,6 +72,7 @@ pub mod compare;
 pub mod eval;
 pub mod experiment;
 pub mod export;
+pub mod log;
 pub mod metrics;
 pub mod mining;
 pub mod redaction;
@@ -71,4 +81,4 @@ pub mod subscriber;
 pub mod trace;
 
 pub use redaction::{TraceVisibility, redact};
-pub use subscriber::{init_tracing, init_tracing_on_stderr};
+pub use subscriber::{init_daemon_log, init_tracing, init_tracing_scrubbed};

@@ -8520,6 +8520,16 @@ impl Tried {
         );
         let host = entry
             .and_then(|entry| oath_inference::error::endpoint_host(&entry.deployment.endpoint));
+        // The host's log says each call that failed, where and why: its
+        // lines are scrubbed of every credential the resolver handed out, as a
+        // provider's words may hold one.
+        tracing::warn!(
+            deployment = %name,
+            host = %host.as_deref().unwrap_or("-"),
+            class = %error.class.as_str(),
+            why = %error.message,
+            "a model call failed"
+        );
         if self.attempts.len() == oath_core::session::TurnEnding::ATTEMPTS {
             self.attempts.remove(0);
             self.classes.remove(0);

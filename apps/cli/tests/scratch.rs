@@ -50,6 +50,9 @@ pub(crate) fn oath_command() -> std::process::Command {
         oath_runtime::first_run::UNCONFIGURED_FOR_TESTS_VARIABLE,
         "1",
     );
+    // A daemon's log under its data directory where the test sets no
+    // `XDG_STATE_HOME`, never the machine's state directory.
+    command.env(oath_runtime::LOG_IN_DATA_FOR_TESTS_VARIABLE, "1");
     command
 }
 

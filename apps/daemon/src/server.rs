@@ -131,6 +131,27 @@ const MAX_CLIENT_NAME_BYTES: usize = 128;
 pub const SHUTDOWN_EVENT: oath_protocol::event_name::PublicEvent =
     oath_protocol::event_name::PublicEvent::DaemonStopping;
 
+/// What applies a change to a daemon's configuration or its executable:
+/// nothing is reloaded in place.
+pub const RESTART_TO_APPLY: &str = "restart the daemon to apply it: `oath daemon restart`";
+
+/// A daemon's watch of its configuration, how often it looks, and what its
+/// clients were told.
+#[derive(Debug)]
+struct ConfigWatch {
+    watch: oath_runtime::effective::Watch,
+    every: Option<std::time::Duration>,
+    told: Told,
+}
+
+/// The changes a daemon's clients were told of: each file changed, by its
+/// path and its bytes' digest now, and whether the executable was replaced.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Told {
+    files: std::collections::BTreeSet<(std::path::PathBuf, Option<String>)>,
+    replaced: bool,
+}
+
 /// How long a stopping daemon waits for its running turns to reach their
 /// next safe boundary and end `INTERRUPTED`.
 ///
@@ -212,6 +233,10 @@ pub struct Daemon {
     /// `config.inspect` answers. Set by the host after it is built; empty until
     /// then.
     configuration: std::sync::Mutex<Arc<oath_runtime::effective::Inspection>>,
+    /// Its configuration as its start read it, looked at again every
+    /// interval and whenever a client asks, and the changes its clients were
+    /// told of. `None` for a daemon given no files.
+    watch: std::sync::Mutex<Option<ConfigWatch>>,
     server_name: String,
     connections: AtomicU64,
     live: std::sync::Mutex<Vec<Arc<Connection>>>,
@@ -380,6 +405,9 @@ impl Daemon {
                 Some(config.runtime.extension_directories.clone());
         }
         daemon.configured(Arc::clone(&config.configuration));
+        if let Some(watch) = &config.watch {
+            daemon.watching(watch.clone(), config.watch_every);
+        }
         daemon.sweep_grants_every(config.grant_sweep);
         if let Some(every) = config.mining {
             daemon.mine_every(MiningSchedule {
@@ -547,6 +575,147 @@ impl Daemon {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = inspection;
     }
 
+    /// Look again at what `watch` read at the host's start, every `every`
+    /// while serving and whenever a client asks, and tell every attached
+    /// client of each change once. `config.inspect` then answers with the
+    /// latest look, each file changed since the start marked. Takes effect when
+    /// serving begins.
+    pub fn watching(
+        &self,
+        watch: oath_runtime::effective::Watch,
+        every: Option<std::time::Duration>,
+    ) {
+        self.configured(Arc::new(watch.started().clone()));
+        *self
+            .watch
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(ConfigWatch {
+            watch,
+            every,
+            told: Told::default(),
+        });
+    }
+
+    /// Whether the oath on disk at the path this daemon started from is no
+    /// longer the one it runs: what its lock's record says of it, `false` for a
+    /// daemon holding none.
+    #[must_use]
+    pub fn executable_replaced(&self) -> bool {
+        self.host_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .and_then(HostLock::record)
+            .is_some_and(|record| record.executable_replaced())
+    }
+
+    /// Look again at the configuration and the executable: what
+    /// `config.inspect` answers with from now, and, where something changed
+    /// that no client was told of, every attached client told, the frame naming
+    /// each file changed since the start.
+    pub fn look_again(&self) -> Arc<oath_runtime::effective::Inspection> {
+        let replaced = self.executable_replaced();
+        let (latest, notice) = {
+            let mut guard = self
+                .watch
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let Some(watching) = guard.as_mut() else {
+                drop(guard);
+                return Arc::clone(
+                    &self
+                        .configuration
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner),
+                );
+            };
+            let latest = Arc::new(watching.watch.look().clone());
+            let now = Told {
+                files: latest
+                    .files
+                    .iter()
+                    .filter(|f| f.changed)
+                    .map(|f| (f.path.clone(), f.digest.clone()))
+                    .collect(),
+                replaced,
+            };
+            let news = now.files.difference(&watching.told.files).next().is_some()
+                || (now.replaced && !watching.told.replaced);
+            watching.told = now;
+            (latest, news)
+        };
+        *self
+            .configuration
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Arc::clone(&latest);
+        if notice {
+            self.tell_configuration_changed(&latest, replaced);
+        }
+        latest
+    }
+
+    /// Tell every attached client what changed since the start: a notice,
+    /// with no cursor, as `daemon.stopping` is.
+    fn tell_configuration_changed(
+        &self,
+        latest: &oath_runtime::effective::Inspection,
+        replaced: bool,
+    ) {
+        let listed = crate::configuration::config_inspect_result(latest);
+        let body = oath_protocol::dto::ConfigurationChanged {
+            files: listed.files.into_iter().filter(|f| f.changed).collect(),
+            executable_replaced: replaced,
+            restart: RESTART_TO_APPLY.to_owned(),
+        };
+        tracing::warn!(
+            files = body.files.len(),
+            executable_replaced = replaced,
+            "the configuration or the executable changed since the start"
+        );
+        let notice = EventFrame {
+            protocol: ProtocolVersion::CURRENT.major,
+            cursor: None,
+            event: oath_protocol::event_name::PublicEvent::DaemonConfigurationChanged,
+            session_id: None,
+            turn_id: None,
+            agent_id: None,
+            recorded_at: None,
+            data: serde_json::to_value(&body).unwrap_or_default(),
+        };
+        let live: Vec<Arc<Connection>> = self
+            .live
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        for connection in live {
+            connection.try_send_frame(&notice);
+        }
+    }
+
+    /// Look again every interval the watch was given, while serving.
+    fn watch_configuration_while_serving(self: &Arc<Self>, shutdown: Shutdown) {
+        let every = self
+            .watch
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .and_then(|w| w.every);
+        let Some(every) = every else {
+            return;
+        };
+        let daemon = Arc::clone(self);
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    () = shutdown.wait() => return,
+                    () = tokio::time::sleep(every) => {}
+                }
+                let looking = Arc::clone(&daemon);
+                let _ = tokio::task::spawn_blocking(move || looking.look_again()).await;
+            }
+        });
+    }
+
     /// Consolidate a session once it has gone `idle` without work, or never
     /// for `None`. Takes effect when serving begins.
     pub fn consolidate_when_idle(&self, idle: Option<std::time::Duration>) {
@@ -611,6 +780,7 @@ impl Daemon {
             mining: std::sync::Mutex::new(None),
             plugins: std::sync::Mutex::new(None),
             configuration: std::sync::Mutex::new(Arc::default()),
+            watch: std::sync::Mutex::new(None),
             clock,
             server_name,
             connections: AtomicU64::new(0),
@@ -757,6 +927,7 @@ impl Daemon {
         self.watch_for_idle_sessions(shutdown.clone());
         self.sweep_grants_while_serving(shutdown.clone());
         self.mine_while_serving(shutdown.clone());
+        self.watch_configuration_while_serving(shutdown.clone());
         loop {
             tokio::select! {
                 () = shutdown.wait() => break,
@@ -1532,15 +1703,16 @@ impl Daemon {
             // credential. The effective configuration and its provenance, a
             // person's to read on an identified connection: what the host read
             // at its start, its files' paths and values among it, and never a
-            // credential, since none is configuration.
+            // credential, since none is configuration. Asked, the daemon looks
+            // again first.
             Request::ConfigInspect(oath_protocol::command::ConfigInspectParams {}) => {
                 identified(connection.principal)?;
-                let inspection = Arc::clone(
-                    &self
-                        .configuration
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner),
-                );
+                let looking = Arc::clone(self);
+                let inspection = tokio::task::spawn_blocking(move || looking.look_again())
+                    .await
+                    .map_err(|e| {
+                        DaemonError::Configuration(format!("looking at the configuration: {e}"))
+                    })?;
                 Ok((
                     Response::ConfigInspect(crate::configuration::config_inspect_result(
                         &inspection,

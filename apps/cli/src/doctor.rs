@@ -1,18 +1,33 @@
 //! `oath doctor`: the report of what a stopped host left
-//! (items 9 and 20).
+//! (items 9 and 20), and of the machine a host runs on.
 //!
-//! An embedded command. It takes the data directory's host lock, so it is
-//! refused while a daemon serves or another command works there, and it runs
-//! no recovery: it looks at the store as its last host left it, which is the
-//! only way to see a partial publish before a host's start finishes or undoes
-//! it. The store's checks are [`oath_store::doctor`]'s, and what recovery
-//! would change is [`oath_runtime::doctor`]'s, by recovery's own rules.
+//! An embedded command. Its store check takes the data directory's host
+//! lock, so it waits for a serving daemon to stop, and it runs no recovery:
+//! it looks at the store as its last host left it, which is the only way to
+//! see a partial publish before a host's start finishes or undoes it. The
+//! store's checks are [`oath_store::doctor`]'s, and what recovery would
+//! change is [`oath_runtime::doctor`]'s, by recovery's own rules.
 //!
-//! It exits 0 when it finds no defect, 1 when it finds one, and 2 when it
-//! could not look. `--repair` runs the ordinary recovery a host runs at start,
-//! which records what it settles as any start does, and rebuilds memory's
-//! derived indexes and the restore store's `holders`, then looks again and
-//! reports what is left; it never invents a canonical fact.
+//! The machine's checks ([`environment`]) run always, and beside a serving
+//! daemon too: bubblewrap, user namespaces, the cgroup, `prlimit`, `uv`, the
+//! keyring and the socket's path, a serving daemon's replaced executable
+//! and changed configuration, each declared deployment with
+//! `--deployments`, and each program `--run` names. Beside a serving daemon
+//! doctor runs them alone and says the store's check waits for the daemon
+//! to stop, rather than refusing; `--environment` runs them alone anywhere,
+//! needing no store. They write nothing, start no daemon and record no
+//! event.
+//!
+//! It exits 0 when it finds no defect, 1 when it finds one, or a program
+//! `--run` named does not run, and 2 when it could not look at the store it
+//! was asked. `--repair` runs the ordinary recovery a host runs at start, which
+//! records what it settles as any start does, and rebuilds memory's derived
+//! indexes and the restore store's `holders`, then looks again and reports what
+//! is left; it never invents a canonical fact. `--json --redact` writes the
+//! report for a bug report: each folder's path a short digest of it, the home
+//! `~`, and no credential.
+
+mod environment;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -54,8 +69,43 @@ pub(crate) struct DoctorArgs {
     /// the restore store's count of what holds each content. A missing
     /// artifact or restore content, a mismatched digest and a gap in the
     /// event history are reported and never repaired.
-    #[arg(long)]
+    #[arg(long, conflicts_with = "environment")]
     repair: bool,
+
+    /// Check only the machine a host runs on, anywhere, a store or none:
+    /// bubblewrap, user namespaces, the cgroup, prlimit, uv, the keyring,
+    /// the socket's path, and a serving daemon's executable and
+    /// configuration.
+    #[arg(long)]
+    environment: bool,
+
+    /// Also ask each declared deployment's provider for its model listing,
+    /// which no provider charges for, and say which cannot be reached.
+    #[arg(long)]
+    deployments: bool,
+
+    /// Run PROGRAM's `--version` in a sandbox and say whether it ran; may be
+    /// given more than once.
+    #[arg(long, value_name = "PROGRAM", value_parser = program_name)]
+    run: Vec<String>,
+
+    /// With --json: each folder's path a short digest of it, the home `~`,
+    /// and no credential, for a bug report.
+    #[arg(long, requires = "json")]
+    redact: bool,
+}
+
+/// A program `--run` takes: a bare name, never a path.
+fn program_name(name: &str) -> Result<String, String> {
+    if oath_runtime::doctor::environment::valid_program_name(name) {
+        Ok(name.to_owned())
+    } else {
+        Err(format!(
+            "a program's bare name, of letters, digits, '-', '_', '.' and '+', at most {} \
+             bytes, looked up on the sandbox's PATH; never a path",
+            oath_runtime::doctor::environment::PROGRAM_NAME_MAX
+        ))
+    }
 }
 
 /// What `--repair` did.
@@ -101,26 +151,122 @@ impl Report {
 
 /// Run `oath doctor`, returning its exit code.
 pub(crate) fn run(cli: &Cli, args: &DoctorArgs) -> u8 {
-    match look(cli, args) {
-        Ok(report) => {
-            if args.json {
-                print_json(&report);
-            } else {
-                print_text(&report);
-            }
-            if report.defects() > 0 { DEFECT } else { 0 }
+    if args.run.len() > environment::MOST_PROGRAMS {
+        eprintln!(
+            "oath doctor: --run names {} programs, more than the {} one look runs",
+            args.run.len(),
+            environment::MOST_PROGRAMS
+        );
+        return COULD_NOT_LOOK;
+    }
+    // The store's check waits for a serving daemon; the machine's runs
+    // beside it.
+    let serving = crate::serving_daemon(cli);
+    let store = if args.environment {
+        Store::NotAsked
+    } else if let Some(endpoint) = &serving {
+        Store::Waits(endpoint.describe())
+    } else {
+        // Before the machine's, whose trivial sandbox takes this process's
+        // cgroup, so the orphans the store's check counts are read as a host
+        // that has not looked for its own.
+        match look(cli, args) {
+            Ok(report) => Store::Looked(report),
+            Err(error) => Store::CouldNotLook(error.to_string()),
         }
-        Err(error) => {
-            if args.json {
-                println!(
-                    "{}",
-                    serde_json::json!({ "could_not_look": error.to_string() })
-                );
-            }
-            eprintln!("oath doctor: could not look: {error}");
-            COULD_NOT_LOOK
+    };
+    let machine = environment::look(cli, args, serving.as_ref());
+    let code = match &store {
+        Store::CouldNotLook(_) => COULD_NOT_LOOK,
+        // A repair asked for and not made is not a look.
+        Store::Waits(_) if args.repair => COULD_NOT_LOOK,
+        Store::Looked(report) if report.defects() > 0 => DEFECT,
+        _ if machine.fails() => DEFECT,
+        _ => 0,
+    };
+    if args.json {
+        let mut value = match &store {
+            Store::Looked(report) => report_json(report),
+            Store::CouldNotLook(why) => serde_json::json!({ "could_not_look": why }),
+            Store::Waits(endpoint) => serde_json::json!({ "store_waits": waits(endpoint) }),
+            Store::NotAsked => serde_json::json!({}),
+        };
+        value["machine"] = environment::json(&machine);
+        if args.redact {
+            redaction(cli, &store, serving.as_ref()).apply(&mut value);
+        }
+        println!("{value}");
+    } else {
+        environment::print_text(&machine);
+        match &store {
+            Store::Looked(report) => print_text(report),
+            Store::Waits(endpoint) => println!("store        {}", waits(endpoint)),
+            Store::CouldNotLook(_) | Store::NotAsked => {}
         }
     }
+    if let Store::CouldNotLook(error) = &store {
+        eprintln!("oath doctor: could not look: {error}");
+    }
+    if let (Store::Waits(_), true) = (&store, args.repair) {
+        eprintln!("oath doctor: --repair needs the daemon stopped: `oath daemon stop`");
+    }
+    code
+}
+
+/// What became of the store's check.
+enum Store {
+    /// `--environment`: not asked for.
+    NotAsked,
+    /// A daemon serves at this endpoint, so its lock is held.
+    Waits(String),
+    Looked(Report),
+    CouldNotLook(String),
+}
+
+/// What the store's check waiting for a serving daemon is said as.
+fn waits(endpoint: &str) -> String {
+    format!(
+        "a daemon serves at {endpoint}, so the store's check, which reads the state a stopped \
+         host left, waits: `oath daemon stop`, then `oath doctor`"
+    )
+}
+
+/// `--redact`'s, for this report: the folders the store records, the
+/// current one and those a serving daemon names, and the person's home.
+fn redaction(
+    cli: &Cli,
+    store: &Store,
+    serving: Option<&oath_protocol::transport::Endpoint>,
+) -> environment::Redaction {
+    let mut folders: Vec<String> = Vec::new();
+    if let Ok(here) = std::env::current_dir() {
+        folders.push(here.display().to_string());
+        if let Ok(real) = here.canonicalize() {
+            folders.push(real.display().to_string());
+        }
+    }
+    // Read only where the store's check read it: beside a serving daemon
+    // the store is the daemon's, and opened by nothing here.
+    if matches!(store, Store::Looked(_))
+        && let Some(data_dir) = paths::data_dir(cli.data_dir.clone())
+        && let Ok(db) =
+            Database::open_existing(DatabaseConfig::new(paths::database_path(&data_dir)))
+        && let Ok(reader) = db.reader()
+        && let Ok(roots) = oath_store::repository::workspace::root_paths(&reader)
+    {
+        folders.extend(roots);
+    }
+    if let Some(endpoint) = serving {
+        let request = oath_protocol::command::Request::ConfigInspect(
+            oath_protocol::command::ConfigInspectParams {},
+        );
+        if let Ok(oath_protocol::command::Response::ConfigInspect(result)) =
+            crate::call_daemon(endpoint, request)
+        {
+            folders.extend(environment::folders_of(&result.files));
+        }
+    }
+    environment::Redaction::new(folders, std::env::var_os("HOME").map(PathBuf::from))
 }
 
 fn look(cli: &Cli, args: &DoctorArgs) -> Result<Report, CliError> {
@@ -334,7 +480,7 @@ fn print_repaired(repaired: &Repaired) {
     }
 }
 
-fn print_json(report: &Report) {
+fn report_json(report: &Report) -> serde_json::Value {
     let findings: Vec<serde_json::Value> = report
         .findings
         .iter()
@@ -360,15 +506,12 @@ fn print_json(report: &Report) {
             "restore_holders_rebuilt": repaired.holders,
         })
     });
-    println!(
-        "{}",
-        serde_json::json!({
-            "database": report.database.display().to_string(),
-            "strict": report.strict,
-            "defects": report.defects(),
-            "information": report.weighed(Weight::Information),
-            "findings": findings,
-            "repaired": repaired,
-        })
-    );
+    serde_json::json!({
+        "database": report.database.display().to_string(),
+        "strict": report.strict,
+        "defects": report.defects(),
+        "information": report.weighed(Weight::Information),
+        "findings": findings,
+        "repaired": repaired,
+    })
 }

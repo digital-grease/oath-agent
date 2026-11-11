@@ -209,6 +209,16 @@ pub enum PublicEvent {
     /// carries no cursor, as [`Self::DaemonStopping`] does. **Provisional**,
     /// for the same reason as the stop's notice.
     EvalDraftsWaiting,
+    /// A configuration file the daemon read at its start changed, appeared
+    /// or disappeared since, or its executable on disk was replaced: sent to
+    /// every attached client once per change, its data
+    /// [`crate::dto::ConfigurationChanged`].
+    ///
+    /// Not a durable event, as [`Self::DaemonStopping`] is not: it concerns
+    /// the host and what a restart would apply, which no ledger holds, so
+    /// it carries no cursor and names no session. **Provisional**, for the
+    /// same reason as the stop's notice.
+    DaemonConfigurationChanged,
     /// A name this build does not know.
     ///
     /// Deliberately tolerant, and only in this direction. The schema published
@@ -284,6 +294,7 @@ impl PublicEvent {
             Self::DaemonStopping => "daemon.stopping",
             Self::SessionCaughtUp => "session.caught_up",
             Self::EvalDraftsWaiting => "eval.drafts_waiting",
+            Self::DaemonConfigurationChanged => "daemon.configuration_changed",
             Self::Unrecognised(name) => name,
         }
     }
@@ -318,6 +329,7 @@ impl PublicEvent {
         Self::DaemonStopping,
         Self::SessionCaughtUp,
         Self::EvalDraftsWaiting,
+        Self::DaemonConfigurationChanged,
         Self::SessionClosed,
         Self::MemoryScopeQuestionRaised,
         Self::MemoryScopeQuestionAnswered,

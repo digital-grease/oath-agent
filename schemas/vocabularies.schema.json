@@ -731,6 +731,7 @@
         "daemon.stopping",
         "session.caught_up",
         "eval.drafts_waiting",
+        "daemon.configuration_changed",
         "session.closed",
         "memory.scope_question.raised",
         "memory.scope_question.answered",

@@ -471,10 +471,24 @@ pub(crate) fn uv_command(uv: &Path, home: &Path, cache: &Path) -> Command {
 /// `uv`, found in a system directory.
 #[must_use]
 pub fn find_uv() -> Option<PathBuf> {
+    find_uv_under(Path::new("/"))
+}
+
+/// `uv`, found in a system directory of the filesystem rooted at `root`,
+/// named as the host names it: `oath doctor`'s lookup under a host a test
+/// lays out.
+#[must_use]
+pub fn find_uv_under(root: &Path) -> Option<PathBuf> {
     UV_DIRECTORIES
         .iter()
         .map(|dir| Path::new(dir).join("uv"))
-        .find(|path| path.is_file())
+        .find(|path| root.join(path.strip_prefix("/").unwrap_or(path)).is_file())
+}
+
+/// The system directories `uv` is looked for in.
+#[must_use]
+pub fn uv_directories() -> &'static [&'static str] {
+    UV_DIRECTORIES
 }
 
 /// The installed interpreter, relative to the runtime directory.

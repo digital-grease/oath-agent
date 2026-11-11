@@ -26,6 +26,10 @@
 pub mod bubblewrap;
 #[cfg(target_os = "linux")]
 pub mod cgroup;
+// What `oath doctor` asks of the machine's sandbox.
+pub mod environment;
+// The host's own executable, bound from its descriptor.
+pub mod executable;
 pub mod landlock;
 // The syscall filter's probe, for the adversarial suites alone.
 #[cfg(target_os = "linux")]
@@ -987,6 +991,9 @@ pub struct PreparedSandbox {
     /// The files its options bind over masked paths, held while it may be
     /// launched.
     masks: Option<MaskFiles>,
+    /// The host's own executable, for each mount its options bind from a
+    /// descriptor, with the descriptor number each launch maps it onto.
+    executables: Vec<(std::os::fd::RawFd, executable::HostExecutable)>,
     #[cfg(target_os = "linux")]
     syscall_filter: syscall_filter::SyscallFilterProgram,
     /// The program, sealed, for the trampoline to open.

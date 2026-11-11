@@ -152,7 +152,16 @@
 //! ([`capability::process::authorize_launch`], [`ProcessSupervisor::start_extension`]). Nothing is stubbed permissively: warns
 //! against "an unsandboxed shortcut", and a host that cannot build a sandbox, or the gateway or the authority a process needs,
 //! runs no process at all. So the backend refuses a spec naming a person's toolchain or build cache, `RESTRICTION_UNAVAILABLE`,
-//! places both, and the host's resolver refuses a binding's protected key file until its fourth reads one.
+//! places both, and the host's resolver refuses a binding's protected key file until its fourth reads one. 's
+//! [`sandbox::environment`] asks again, on its own, what the backend asks before every launch, so `oath doctor` can say which
+//! part is missing: bubblewrap, its shell and `prlimit` in the system directories under a given root, the host's delegated
+//! cgroup, the kernel's settings for user namespaces, and a trivial sandbox, the backend's own probe, its failure told apart as
+//! a refused user namespace; and runs a named program's `--version` in the narrowest sandbox for `oath doctor --run`. It
+//! launches only through the backend, so nothing it runs is less confined than any process. Its sixth binds the host's own
+//! executable, the Landlock step and the egress forwarder, from the descriptor the host opened at its start
+//! ([`sandbox::executable`]), never its path, so a sandbox runs the build the host is or none: a launch needing one whose name
+//! bubblewrap cannot resolve, replaced or removed on disk, is refused with the reason; and the resolver keeps each value it
+//! hands out for the host's log to scrub ([`credential::scrub_handed_out`]).
 
 #![forbid(unsafe_code)]
 

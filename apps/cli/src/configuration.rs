@@ -63,6 +63,7 @@ pub(crate) fn host_directories(cli: &Cli) -> HostDirectories {
         socket: runtime.as_deref().map(paths::socket_path),
         runtime,
         state: crate::accounts::state_root(),
+        log: data.as_deref().and_then(crate::daemon_log::path),
         data,
         cache,
     }
@@ -72,6 +73,50 @@ pub(crate) fn host_directories(cli: &Cli) -> HostDirectories {
 pub(crate) fn inspect_here(cli: &Cli, overrides: &Overrides) -> Inspection {
     let folder = std::env::current_dir().ok();
     oath_runtime::effective::inspect(&Sources::host(folder), overrides, host_directories(cli))
+}
+
+/// What the files say now, as [`inspect_here`] reads them, kept as a
+/// daemon's start read them and watched for change.
+pub(crate) fn watch_here(cli: &Cli, overrides: &Overrides) -> oath_runtime::effective::Watch {
+    let folder = std::env::current_dir().ok();
+    oath_runtime::effective::Watch::start(
+        Sources::host(folder),
+        overrides.clone(),
+        host_directories(cli),
+    )
+}
+
+/// Print what changed since a serving daemon started, from its answer to
+/// `config.inspect`, and whether its executable was replaced: what `oath
+/// status` and `oath daemon status` say. Nothing where nothing changed.
+pub(crate) fn print_changes(
+    files: &[oath_protocol::dto::ConfigFileEntry],
+    executable_replaced: bool,
+) {
+    let changed: Vec<_> = files.iter().filter(|f| f.changed).collect();
+    for file in &changed {
+        println!(
+            "changed   {} {}{}",
+            kind_word(file.kind).trim_end(),
+            file.path,
+            if file.refuses_start {
+                " (it would refuse the daemon's start: oath config validate)"
+            } else {
+                ""
+            }
+        );
+        if file.refuses_start {
+            for reason in &file.reasons {
+                println!("            {}", reason.shown);
+            }
+        }
+    }
+    if executable_replaced {
+        println!("replaced  the oath on disk is not the one running; restart to use it");
+    }
+    if !changed.is_empty() || executable_replaced {
+        println!("          {}", oath_daemon::RESTART_TO_APPLY);
+    }
 }
 
 pub(crate) fn run(cli: &Cli, command: &ConfigCommand) -> Result<(), CliError> {
@@ -179,6 +224,10 @@ const fn kind_word(kind: ConfigFileKind) -> &'static str {
         ConfigFileKind::Harness => "harness.toml    ",
         ConfigFileKind::Eval => "eval.toml       ",
         ConfigFileKind::Policy => "policy file     ",
+        ConfigFileKind::Profile => "profile         ",
+        ConfigFileKind::Integration => "integration     ",
+        ConfigFileKind::Plugin => "plugin.toml     ",
+        ConfigFileKind::Plugins => "plugins.toml    ",
     }
 }
 
@@ -208,12 +257,17 @@ fn print_show(result: &ConfigInspectResult) {
             ConfigFileState::SetAside => "set aside",
         };
         println!(
-            "  {state} {} {} {}{}",
+            "  {state} {} {} {}{}{}",
             layer_word(file.layer),
             kind_word(file.kind),
             file.path,
             if file.refuses_start {
                 "  (refuses a start)"
+            } else {
+                ""
+            },
+            if file.changed {
+                "  (changed since the daemon started)"
             } else {
                 ""
             }
@@ -229,6 +283,9 @@ fn print_show(result: &ConfigInspectResult) {
             println!("      {:8} {}", source_word(layer.source), layer.value);
         }
     }
+    if result.files.iter().any(|f| f.changed) {
+        println!("  {}", oath_daemon::RESTART_TO_APPLY);
+    }
     print_directories(result);
 }
 
@@ -243,6 +300,7 @@ fn print_directories(result: &ConfigInspectResult) {
         ("runtime", &d.runtime),
         ("socket", &d.socket),
         ("cache", &d.cache),
+        ("daemon log", &d.log),
     ] {
         println!(
             "  {what:16} {}",

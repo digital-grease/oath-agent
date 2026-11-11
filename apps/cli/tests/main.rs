@@ -9,6 +9,7 @@ mod authority_commands;
 mod changeset_commands;
 mod config_commands;
 mod daemon_client;
+mod daemon_log;
 mod daemon_routing;
 mod detach_attach;
 mod doctor;

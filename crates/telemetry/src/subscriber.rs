@@ -11,28 +11,46 @@ use tracing_subscriber::EnvFilter;
 /// Named for the tool rather than a crate so an operator can set it once.
 pub const FILTER_ENV: &str = "OATH_LOG";
 
-/// Install a `tracing` subscriber reading its filter from [`FILTER_ENV`].
+/// Install a `tracing` subscriber reading its filter from [`FILTER_ENV`],
+/// writing to standard error, every line redacted: never standard output, which
+/// is a command's answer, or a protocol's, as `oath acp`'s is ACP's, where
+/// anything else written there would be a message its reader cannot parse.
 ///
 /// Safe to call more than once: a second call is a no-op rather than a panic,
 /// because an embedded caller may already have installed its own.
 pub fn init_tracing(default_directive: &str) {
+    init_tracing_scrubbed(default_directive, None);
+}
+
+/// As [`init_tracing`], each line also passed through `scrub`: the host's
+/// scrubber of every credential value its resolver has handed out.
+pub fn init_tracing_scrubbed(default_directive: &str, scrub: Option<crate::log::Scrub>) {
     // `try_init` fails when a subscriber is already installed, which is a
     // legitimate situation for an embedded runtime rather than an error.
     let _ = tracing_subscriber::fmt()
         .with_env_filter(filter(default_directive))
         .with_target(true)
+        .with_writer(crate::log::StderrWriter(scrub))
         .try_init();
 }
 
-/// As [`init_tracing`], writing to standard error: for a process whose
-/// standard output is a protocol, as `oath acp`'s is ACP's, where anything
-/// else written there would be a message its reader cannot parse.
-pub fn init_tracing_on_stderr(default_directive: &str) {
-    let _ = tracing_subscriber::fmt()
-        .with_env_filter(filter(default_directive))
+/// Install a `tracing` subscriber writing to the daemon's log, `log`, and
+/// nowhere else: its filter [`FILTER_ENV`]'s, else `directive`, the daemon's
+/// `--log`, else [`crate::log::DAEMON_FILTER`]; each line with its time and
+/// target, no colour.
+///
+/// Returns whether it was installed: `false` where a subscriber already was.
+pub fn init_daemon_log(
+    log: std::sync::Arc<crate::log::RotatingLog>,
+    directive: Option<&str>,
+) -> bool {
+    tracing_subscriber::fmt()
+        .with_env_filter(filter(directive.unwrap_or(crate::log::DAEMON_FILTER)))
         .with_target(true)
-        .with_writer(std::io::stderr)
-        .try_init();
+        .with_ansi(false)
+        .with_writer(crate::log::LogWriter(log))
+        .try_init()
+        .is_ok()
 }
 
 fn filter(default_directive: &str) -> EnvFilter {

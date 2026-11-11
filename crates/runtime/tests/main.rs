@@ -14,6 +14,7 @@ mod child_agents_regressions;
 mod child_lifecycle;
 mod concurrent_children;
 mod config_errors;
+mod config_watch;
 mod configured_deployments;
 mod context_checkpoints;
 mod context_inspect;

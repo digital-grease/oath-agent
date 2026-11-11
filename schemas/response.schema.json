@@ -5266,6 +5266,10 @@
             "string",
             "null"
           ]
+        },
+        "changed": {
+          "description": "Whether it changed, appeared or disappeared since the host started:\nrestarting the daemon applies it.",
+          "type": "boolean"
         }
       },
       "required": [
@@ -5327,6 +5331,26 @@
           "description": "A policy file.",
           "type": "string",
           "const": "POLICY"
+        },
+        {
+          "description": "An agent profile.",
+          "type": "string",
+          "const": "PROFILE"
+        },
+        {
+          "description": "An integration's configuration.",
+          "type": "string",
+          "const": "INTEGRATION"
+        },
+        {
+          "description": "A runtime plugin's `plugin.toml`.",
+          "type": "string",
+          "const": "PLUGIN"
+        },
+        {
+          "description": "`plugins.toml`.",
+          "type": "string",
+          "const": "PLUGINS"
         }
       ]
     },
@@ -5513,7 +5537,7 @@
       ]
     },
     "ConfigDirectories": {
-      "description": "The directories a host uses. `log` is added by the unit that writes the\ndaemon's log.",
+      "description": "The directories a host uses, and the daemon's log.",
       "type": "object",
       "properties": {
         "config_system": {
@@ -5560,6 +5584,13 @@
         },
         "cache": {
           "description": "The cache directory.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "log": {
+          "description": "The daemon's log.",
           "type": [
             "string",
             "null"

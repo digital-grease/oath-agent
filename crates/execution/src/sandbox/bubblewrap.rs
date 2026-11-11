@@ -132,10 +132,11 @@ use super::{
 ///
 /// System directories only, never the daemon's `PATH`: which program is
 /// trusted to build the sandbox should not depend on how the host was started.
-const LAUNCHER_CANDIDATES: &[&str] = &["/usr/bin/bwrap", "/usr/local/bin/bwrap", "/bin/bwrap"];
+pub(crate) const LAUNCHER_CANDIDATES: &[&str] =
+    &["/usr/bin/bwrap", "/usr/local/bin/bwrap", "/bin/bwrap"];
 
 /// The limit-setting program, inside the sandbox.
-const PRLIMIT: &str = "/usr/bin/prlimit";
+pub(crate) const PRLIMIT: &str = "/usr/bin/prlimit";
 
 /// How long a probe or a preflight may take.
 ///
@@ -284,6 +285,80 @@ const FILTER_DESCRIPTOR: std::os::fd::RawFd = 3;
 /// bubblewrap's `--args` reads ([`super::secret_environment::SECRETS_FD`]).
 #[cfg(target_os = "linux")]
 const SECRETS_DESCRIPTOR: std::os::fd::RawFd = 4;
+
+/// The descriptor the host maps its own executable onto for the Landlock
+/// step's mount, which bubblewrap's `--ro-bind-fd` binds and then closes.
+const STEP_FD: &str = "5";
+
+/// The descriptor the host maps its own executable onto for the egress
+/// forwarder's mount: one of its own, since bubblewrap closes each it binds
+/// from and binds no descriptor twice.
+const FORWARDER_FD: &str = "6";
+
+/// The options that bind the host's executable `executable` read-only at
+/// `target`: from the descriptor the host holds, mapped onto `descriptor`,
+/// never its path, for the host's own ([`super::executable`]); by its path for
+/// one a library's test names. One held whose file is no longer on disk is
+/// refused with the reason, since bubblewrap cannot bind it and no other build
+/// is bound in its place.
+fn host_binary(
+    executable: &super::executable::HostExecutable,
+    descriptor: &str,
+    target: &std::ffi::OsStr,
+) -> Result<Vec<OsString>, SandboxRefusal> {
+    if !executable.has_descriptor() {
+        return Ok(vec![
+            "--ro-bind".into(),
+            executable.path().as_os_str().to_owned(),
+            target.to_owned(),
+        ]);
+    }
+    executable
+        .bindable()
+        .map_err(|why| SandboxRefusal::new(SandboxDenialReason::RestrictionUnavailable, why))?;
+    Ok(vec![
+        "--ro-bind-fd".into(),
+        descriptor.into(),
+        target.to_owned(),
+    ])
+}
+
+/// The host's executables a launch of `spec` maps onto their descriptors,
+/// [`STEP_FD`] and [`FORWARDER_FD`], for the mounts [`host_binary`] binds
+/// from them: each held by a descriptor, and only where `spec` mounts it.
+fn host_binary_descriptors(
+    spec: &SandboxSpec,
+    bindings: &HostBindings,
+) -> Vec<(std::os::fd::RawFd, super::executable::HostExecutable)> {
+    let mounts = |target: &str| {
+        spec.mounts
+            .iter()
+            .any(|m| m.source == MountSource::HostBinary && m.target == target)
+    };
+    let mut out = Vec::new();
+    if mounts(super::landlock::TARGET)
+        && let Some(step) = &bindings.landlock
+        && step.host_executable().has_descriptor()
+    {
+        out.push((STEP_DESCRIPTOR, step.host_executable().clone()));
+    }
+    if mounts(crate::egress::FORWARDER_TARGET)
+        && let Some(egress) = &bindings.egress
+        && egress.forwarder.host_executable().has_descriptor()
+    {
+        out.push((
+            FORWARDER_DESCRIPTOR,
+            egress.forwarder.host_executable().clone(),
+        ));
+    }
+    out
+}
+
+/// [`STEP_FD`] as a number, for the mapping.
+const STEP_DESCRIPTOR: std::os::fd::RawFd = 5;
+
+/// [`FORWARDER_FD`] as a number, for the mapping.
+const FORWARDER_DESCRIPTOR: std::os::fd::RawFd = 6;
 
 /// Each preflight's cgroup is named for this host process and its count of
 /// them.
@@ -579,7 +654,8 @@ impl BubblewrapBackend {
                              step to apply",
                         ));
                     };
-                    push(&["--ro-bind".as_ref(), step.executable().as_os_str(), target]);
+                    let bound = host_binary(step.host_executable(), STEP_FD, target)?;
+                    push(&bound.iter().map(OsString::as_os_str).collect::<Vec<_>>());
                 }
                 // The gateway's socket and the forwarder's executable, each
                 // read-only whatever the spec says, from the gateway the
@@ -588,12 +664,13 @@ impl BubblewrapBackend {
                     let Some(egress) = &bindings.egress else {
                         return Err(unenforced("network through an egress gateway"));
                     };
-                    let host = if mount.source == MountSource::EgressSocket {
-                        egress.socket.as_path()
+                    if mount.source == MountSource::EgressSocket {
+                        push(&["--ro-bind".as_ref(), egress.socket.as_os_str(), target]);
                     } else {
-                        egress.forwarder.executable()
-                    };
-                    push(&["--ro-bind".as_ref(), host.as_os_str(), target]);
+                        let bound =
+                            host_binary(egress.forwarder.host_executable(), FORWARDER_FD, target)?;
+                        push(&bound.iter().map(OsString::as_os_str).collect::<Vec<_>>());
+                    }
                 }
                 // A secret path the launch's walk found, masked whatever the
                 // spec's access says: an empty read-only file over a file,
@@ -1126,6 +1203,16 @@ impl BubblewrapBackend {
                 child_fd: SECRETS_DESCRIPTOR,
             });
         }
+        // The host's own executable, for each mount bound from its
+        // descriptor, which bubblewrap closes once bound.
+        for (child_fd, executable) in &prepared.executables {
+            if let Some(parent_fd) = executable.descriptor_for_launch()? {
+                mappings.push(FdMapping {
+                    parent_fd,
+                    child_fd: *child_fd,
+                });
+            }
+        }
         command
             .fd_mappings(mappings)
             .map_err(|e| std::io::Error::other(e.to_string()))?;
@@ -1231,6 +1318,7 @@ impl BubblewrapBackend {
             options: Self::options(spec, bindings)?,
             wrapper: Self::wrapper_with(spec, bindings),
             masks: bindings.masks.clone(),
+            executables: host_binary_descriptors(spec, bindings),
             syscall_filter,
             sealed_filter,
         })
@@ -2526,6 +2614,99 @@ mod tests {
         );
     }
 
+    // Item 1: the host's own executable, held by the descriptor it opened at
+    // its start, is bound from that descriptor at the step's and the
+    // forwarder's places, each on a descriptor of its own, and never by the
+    // path it was opened at; a launch maps both.
+    #[test]
+    fn the_hosts_own_executable_is_bound_from_its_descriptor_never_its_path() {
+        use crate::sandbox::executable::HostExecutable;
+        use crate::sandbox::landlock::{Landlock, Probe, Step, TARGET};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("oath");
+        std::fs::write(&path, b"#!/bin/sh\n").unwrap();
+        let held = HostExecutable::opened(&path).unwrap();
+        let step = Step::installed(held.clone());
+        let spec = crate::sandbox::with_landlock(
+            gateway_spec(),
+            &Landlock::new(Probe::Offered, Some(step.clone())),
+        );
+        let mut bound = gateway_bindings(true);
+        bound.landlock = Some(step);
+        if let Some(egress) = bound.egress.as_mut() {
+            egress.forwarder = crate::egress::forwarder::Forwarder::installed(held);
+        }
+        let options: Vec<String> = BubblewrapBackend::options(&spec, &bound)
+            .unwrap()
+            .into_iter()
+            .map(|o| o.to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            contains_run(&options, &["--ro-bind-fd", STEP_FD, TARGET]),
+            "{options:?}"
+        );
+        assert!(
+            contains_run(
+                &options,
+                &[
+                    "--ro-bind-fd",
+                    FORWARDER_FD,
+                    crate::egress::FORWARDER_TARGET
+                ]
+            ),
+            "{options:?}"
+        );
+        let shown = path.display().to_string();
+        assert!(!options.iter().any(|o| o == &shown), "{options:?}");
+        let mapped: Vec<std::os::fd::RawFd> = host_binary_descriptors(&spec, &bound)
+            .into_iter()
+            .map(|(fd, _)| fd)
+            .collect();
+        assert_eq!(mapped, [STEP_DESCRIPTOR, FORWARDER_DESCRIPTOR]);
+        // A spec mounting neither maps neither.
+        let plain = derive_spec(WorkspaceAccess::ReadWrite, false, &bindings().layout);
+        assert!(host_binary_descriptors(&plain, &bound).is_empty());
+    }
+
+    // Where bubblewrap cannot bind the host's executable from its descriptor,
+    // its file replaced or removed on disk, every launch that needs it is
+    // refused with the reason, before bubblewrap runs, and nothing else is
+    // bound in its place.
+    #[test]
+    fn a_launch_needing_an_executable_no_longer_on_disk_is_refused_with_why() {
+        use crate::sandbox::executable::HostExecutable;
+        use crate::sandbox::landlock::{Landlock, Probe, Step};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("oath");
+        std::fs::write(&path, b"#!/bin/sh\n").unwrap();
+        let held = HostExecutable::opened(&path).unwrap();
+        std::fs::write(dir.path().join("new"), b"another build").unwrap();
+        std::fs::rename(dir.path().join("new"), &path).unwrap();
+        let step = Step::installed(held.clone());
+        let restricted = crate::sandbox::with_landlock(
+            derive_spec(WorkspaceAccess::ReadWrite, false, &bindings().layout),
+            &Landlock::new(Probe::Offered, Some(step.clone())),
+        );
+        let bound = HostBindings {
+            landlock: Some(step),
+            ..bindings()
+        };
+        let refused = BubblewrapBackend::options(&restricted, &bound).unwrap_err();
+        assert_eq!(refused.reason, SandboxDenialReason::RestrictionUnavailable);
+        assert!(
+            refused.detail.contains("replaced or removed"),
+            "{}",
+            refused.detail
+        );
+        // The forwarder's too.
+        let mut gateway = gateway_bindings(true);
+        if let Some(egress) = gateway.egress.as_mut() {
+            egress.forwarder = crate::egress::forwarder::Forwarder::installed(held);
+        }
+        let refused = BubblewrapBackend::options(&gateway_spec(), &gateway).unwrap_err();
+        assert_eq!(refused.reason, SandboxDenialReason::RestrictionUnavailable);
+    }
+
     #[test]
     fn a_spec_restricted_by_landlock_is_refused_without_the_hosts_step_or_its_mount_whole() {
         // Invariant 7: APPLIED with no step bound is refused
@@ -3622,6 +3803,7 @@ mod tests {
             options: BubblewrapBackend::options(&spec, &bindings()).unwrap(),
             wrapper: BubblewrapBackend::wrapper(&spec),
             masks: None,
+            executables: Vec::new(),
             #[cfg(target_os = "linux")]
             syscall_filter: super::super::syscall_filter::program(super::super::SYSCALL_FILTER)
                 .unwrap(),

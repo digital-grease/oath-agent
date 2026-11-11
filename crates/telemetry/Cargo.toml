@@ -14,6 +14,9 @@ workspace = true
 [dependencies]
 oath-core = { workspace = true }
 
+# The daemon's log file: opened without following a link, and the
+# person's alone.
+rustix = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
@@ -21,3 +24,4 @@ tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 
 [dev-dependencies]
+tempfile = { workspace = true }

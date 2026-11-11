@@ -1,0 +1,750 @@
+//! The machine's half of `oath doctor`, which runs beside a serving daemon
+//! as well as without one, and writes nothing.
+//!
+//! Each check is a finding with its consequence and its fix
+//! ([`EnvironmentFinding`]), by the labels and weights of
+//! [`oath_store::doctor::FindingKind`]:
+//!
+//! - `sandbox_unavailable`, a defect: bubblewrap, or the shell that
+//!   launches it, not in the system directories, or a trivial sandbox
+//!   failing for another reason than its user namespace;
+//! - `user_namespaces_refused`, a defect: the trivial sandbox refused its
+//!   user namespace, or the kernel's settings refuse every one, the
+//!   kernel's AppArmor restriction named where it is set;
+//! - `cgroup_unavailable`, a defect: no delegated cgroup by any three ways,
+//!   naming each tried and what answered;
+//! - `prlimit_missing`, a defect;
+//! - `uv_missing`, information;
+//! - `keyring_unreachable`, information, naming why;
+//! - `socket_path_too_long`, a defect;
+//! - `deployment_unreachable`, information, with `--deployments`
+//!   ([`deployments`]): each declared deployment's provider asked for its
+//!   model listing, which no provider charges for, in a provider error's
+//!   terms.
+//!
+//! The trivial sandbox is the host's own probe, `true` with no folder, in a
+//! cgroup of its own that ends whole; it runs only once bubblewrap, its
+//! shell, `prlimit` and the cgroup are there, since without any of them
+//! there is nothing to try. What the machine is asked goes through
+//! [`Machine`], so a test can lay a host out under a temporary root and
+//! stand a probe in for the backend's. A serving daemon's replaced
+//! executable and changed configuration (`executable_replaced`,
+//! `configuration_changed`) are read by the command line, which reaches
+//! the daemon, and made with [`EnvironmentFinding::new`] as these are.
+
+use std::path::Path;
+#[cfg(test)]
+use std::path::PathBuf;
+
+use async_trait::async_trait;
+use oath_execution::sandbox::environment as sandbox;
+use oath_store::doctor::{FindingKind, Weight};
+
+pub use oath_execution::sandbox::environment::{PROGRAM_NAME_MAX, Ran, valid_program_name};
+
+/// `oath doctor --run`'s: `program --version` in a sandbox, told whether it
+/// ran. The person's toolchain is laid over that sandbox by the unit that
+/// builds it; until then it is what every process gets.
+pub async fn run(program: &str) -> Ran {
+    sandbox::version_of(program).await
+}
+
+/// One thing the machine's checks found: its kind, what it is about, what
+/// it means for the host, and how to fix it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EnvironmentFinding {
+    /// Its kind, which names it and weighs it.
+    pub kind: FindingKind,
+    /// What it is about.
+    pub subject: String,
+    /// What is wrong, and what it means for the host.
+    pub detail: String,
+    /// What a person can do about it.
+    pub fix: Option<String>,
+}
+
+impl EnvironmentFinding {
+    /// A finding.
+    pub fn new(
+        kind: FindingKind,
+        subject: impl Into<String>,
+        detail: impl Into<String>,
+        fix: Option<String>,
+    ) -> Self {
+        Self {
+            kind,
+            subject: subject.into(),
+            detail: detail.into(),
+            fix,
+        }
+    }
+
+    /// Whether it fails the check. No machine's finding is an unresolved
+    /// `UNKNOWN`, so `--strict` changes none.
+    #[must_use]
+    pub const fn weight(&self) -> Weight {
+        self.kind.weight(false)
+    }
+}
+
+/// What the machine's checks ask of the machine.
+#[async_trait]
+pub trait Machine: Send + Sync {
+    /// The filesystem root the system directories and the kernel's settings
+    /// are read under: `/` for this host.
+    fn root(&self) -> &Path;
+
+    /// Whether this process has a delegated cgroup for its sandboxes, and
+    /// why not.
+    ///
+    /// # Errors
+    ///
+    /// Why there is none.
+    fn cgroup(&self) -> Result<(), String>;
+
+    /// The trivial sandbox: `true`, with no folder, in a cgroup of its own.
+    ///
+    /// # Errors
+    ///
+    /// Why it did not run, in the backend's words.
+    async fn trivial_sandbox(&self) -> Result<(), String>;
+
+    /// Whether the keyring can be reached, and why not.
+    ///
+    /// # Errors
+    ///
+    /// Which part is missing.
+    fn keyring(&self) -> Result<(), String>;
+}
+
+/// This host, as a host's start finds it.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ThisMachine;
+
+#[async_trait]
+impl Machine for ThisMachine {
+    fn root(&self) -> &Path {
+        Path::new("/")
+    }
+
+    fn cgroup(&self) -> Result<(), String> {
+        sandbox::cgroup()
+    }
+
+    async fn trivial_sandbox(&self) -> Result<(), String> {
+        sandbox::trivial_sandbox().await
+    }
+
+    fn keyring(&self) -> Result<(), String> {
+        use oath_execution::credential::Keyring as _;
+        oath_execution::credential::SecretServiceKeyring::new().reachable()
+    }
+}
+
+/// The client socket a daemon would bind, and the longest path one holds.
+#[derive(Debug, Clone, Copy)]
+pub struct Socket<'a> {
+    /// Its path.
+    pub path: &'a Path,
+    /// The longest path a Unix socket's address holds, less its zero.
+    pub max: usize,
+}
+
+/// What no sandbox running means, said once for each finding that stops
+/// every one.
+const NOTHING_RUNS: &str = "no command, kernel, skill or server will run";
+
+/// The machine's checks, in the order a launch meets them, then the
+/// keyring's and the socket's.
+pub async fn check(machine: &dyn Machine, socket: Option<Socket<'_>>) -> Vec<EnvironmentFinding> {
+    let root = machine.root();
+    let mut found = Vec::new();
+    let launcher = sandbox::launcher_under(root);
+    if launcher.is_none() {
+        found.push(EnvironmentFinding::new(
+            FindingKind::SandboxUnavailable,
+            "bwrap",
+            format!(
+                "bubblewrap is not in the system directories ({}), and never looked for on a \
+                 PATH: {NOTHING_RUNS}",
+                sandbox::launcher_candidates().join(", ")
+            ),
+            Some("install bubblewrap from the system's packages (`bubblewrap`)".to_owned()),
+        ));
+    }
+    let shell = sandbox::launcher_shell_under(root);
+    if !shell {
+        found.push(EnvironmentFinding::new(
+            FindingKind::SandboxUnavailable,
+            "/bin/sh",
+            format!("/bin/sh, which launches every sandbox, is not there: {NOTHING_RUNS}"),
+            Some("install the system's shell".to_owned()),
+        ));
+    }
+    let prlimit = sandbox::prlimit_under(root);
+    if !prlimit {
+        found.push(EnvironmentFinding::new(
+            FindingKind::PrlimitMissing,
+            sandbox::prlimit_path(),
+            format!(
+                "{} is not there, and it applies each sandbox's limits inside it: {NOTHING_RUNS}",
+                sandbox::prlimit_path()
+            ),
+            Some("install util-linux, which holds prlimit".to_owned()),
+        ));
+    }
+    let cgroup = machine.cgroup();
+    if let Err(why) = &cgroup {
+        found.push(EnvironmentFinding::new(
+            FindingKind::CgroupUnavailable,
+            "the host's cgroup",
+            format!(
+                "no delegated cgroup with the memory, pids and cpu controllers for the host's \
+                 sandboxes: {why}; {NOTHING_RUNS}"
+            ),
+            Some(
+                "run oath where a systemd user manager answers on the session bus, whose \
+                 user@.service delegates pids, memory and cpu, or as the user service \
+                 (`oath daemon install-service --enable`)"
+                    .to_owned(),
+            ),
+        ));
+    }
+    let settings = sandbox::UserNamespaces::read_under(root);
+    if launcher.is_some() && shell && prlimit && cgroup.is_ok() {
+        if let Err(detail) = machine.trivial_sandbox().await {
+            found.push(sandbox_failed(&detail, &settings));
+        }
+    } else if let Some(off) = settings.turned_off() {
+        // Nothing to try a sandbox with, and the kernel's settings alone
+        // already say its user namespace would be refused.
+        found.push(EnvironmentFinding::new(
+            FindingKind::UserNamespacesRefused,
+            "user namespaces",
+            format!("{off}; no trivial sandbox was tried, since what launches one is missing"),
+            None,
+        ));
+    }
+    if oath_execution::python::provision::find_uv_under(root).is_none() {
+        found.push(EnvironmentFinding::new(
+            FindingKind::UvMissing,
+            "uv",
+            format!(
+                "uv is not in the system directories ({}): Python, kernels and executable skills \
+                 will not run; everything else does",
+                oath_execution::python::provision::uv_directories().join(", ")
+            ),
+            Some(
+                "install uv where the system keeps programs, /usr/local/bin among them".to_owned(),
+            ),
+        ));
+    }
+    if let Err(why) = machine.keyring() {
+        found.push(EnvironmentFinding::new(
+            FindingKind::KeyringUnreachable,
+            "the keyring",
+            format!(
+                "the Secret Service cannot be reached ({why}): a key `oath model key set` stores \
+                 is kept in a protected file under the state directory instead, readable by \
+                 this user alone"
+            ),
+            Some(
+                "start a Secret Service in the session, with DBUS_SESSION_BUS_ADDRESS set, or \
+                 keep keys in protected files"
+                    .to_owned(),
+            ),
+        ));
+    }
+    if let Some(socket) = socket {
+        let length = socket.path.as_os_str().len();
+        if length > socket.max {
+            found.push(EnvironmentFinding::new(
+                FindingKind::SocketPathTooLong,
+                socket.path.display().to_string(),
+                format!(
+                    "the client socket's path is {length} bytes, longer than the {} a Unix \
+                     socket's path holds: no daemon can start here",
+                    socket.max
+                ),
+                Some(
+                    "set a shorter XDG_RUNTIME_DIR, or name a shorter socket with --socket"
+                        .to_owned(),
+                ),
+            ));
+        }
+    }
+    found
+}
+
+/// What a trivial sandbox's failure, `detail`, is: its user namespace
+/// refused, by bubblewrap's words or the kernel's settings, the AppArmor
+/// restriction named where it is set; otherwise a sandbox that does not
+/// run, for the backend's reason.
+fn sandbox_failed(detail: &str, settings: &sandbox::UserNamespaces) -> EnvironmentFinding {
+    let detail = one_line(detail);
+    let off = settings.turned_off();
+    if sandbox::says_user_namespace_refused(&detail) || off.is_some() {
+        let (why, fix) = match (settings.apparmor(), off) {
+            (_, Some(off)) => (format!("; {off}"), None),
+            (Some(apparmor), None) => (format!("; {apparmor}"), None),
+            (None, None) => (
+                String::new(),
+                Some("allow unprivileged user namespaces for bwrap".to_owned()),
+            ),
+        };
+        return EnvironmentFinding::new(
+            FindingKind::UserNamespacesRefused,
+            "user namespaces",
+            format!(
+                "a trivial sandbox could not make its user namespace ({detail}){why}: \
+                 {NOTHING_RUNS}"
+            ),
+            fix,
+        );
+    }
+    EnvironmentFinding::new(
+        FindingKind::SandboxUnavailable,
+        "a trivial sandbox",
+        format!("a trivial sandbox did not run ({detail}): {NOTHING_RUNS}"),
+        None,
+    )
+}
+
+/// `text` on one line, its control characters and credentials gone, cut to
+/// 400 characters.
+fn one_line(text: &str) -> String {
+    let text = oath_core::secret::redact(text);
+    let mut line: String = text
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .take(400)
+        .collect();
+    line = line.split_whitespace().collect::<Vec<_>>().join(" ");
+    line
+}
+
+/// What `--deployments` found: each finding, and each deployment reached
+/// or not asked, by name, for the report.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Deployments {
+    /// Each deployment that could not be reached, or whose listing does not
+    /// name its model.
+    pub findings: Vec<EnvironmentFinding>,
+    /// Each deployment whose listing named its model.
+    pub reached: Vec<String>,
+    /// Each deployment not asked, and why: a scripted one, or one on a plan
+    /// or a sign-in, which `oath model probe` checks.
+    pub not_asked: Vec<(String, String)>,
+}
+
+/// Each deployment declared in `directories`' `models.toml`, asked for its
+/// provider's model listing with its binding's key, which no provider
+/// charges for, and judged reached when the listing names its model; one
+/// that could not be asked, or whose listing does not name it, is
+/// `deployment_unreachable`, information, in a provider error's terms,
+/// naming its endpoint's host alone.
+pub async fn deployments(directories: &oath_extensions::ExtensionDirectories) -> Deployments {
+    let mut checked = Deployments::default();
+    let declared = match crate::models::read_declarations(directories) {
+        Ok(declared) => declared,
+        Err(error) => {
+            checked.findings.push(EnvironmentFinding::new(
+                FindingKind::DeploymentUnreachable,
+                "models.toml",
+                format!("no deployment was asked: {}", one_line(&error.to_string())),
+                Some("`oath config validate` says where".to_owned()),
+            ));
+            return checked;
+        }
+    };
+    for deployment in &declared.deployments {
+        if deployment.provider == oath_core::inference::ProviderKind::Scripted {
+            checked.not_asked.push((
+                deployment.name.clone(),
+                "scripted, it serves no listing".to_owned(),
+            ));
+            continue;
+        }
+        let target = match crate::first_run::discovery_target(directories, &deployment.name) {
+            Ok(target) => target,
+            Err(why) => {
+                checked
+                    .not_asked
+                    .push((deployment.name.clone(), one_line(&why)));
+                continue;
+            }
+        };
+        let host = oath_inference::error::endpoint_host(&target.endpoint);
+        let unreachable = |class, why: String| {
+            let at = host
+                .as_deref()
+                .map_or_else(String::new, |host| format!(" ({host})"));
+            EnvironmentFinding::new(
+                FindingKind::DeploymentUnreachable,
+                format!("deployment {}", deployment.name),
+                format!(
+                    "{}{at}: {} {why}",
+                    deployment.name,
+                    oath_inference::error::ErrorClass::as_str(class)
+                ),
+                Some(oath_inference::error::next_step(
+                    class,
+                    &deployment.name,
+                    &deployment.provider_model,
+                    host.as_deref(),
+                )),
+            )
+        };
+        let key = match &target.binding {
+            None => None,
+            Some((name, sources)) => match crate::first_run::resolve_key(name, sources) {
+                Ok(key) => Some(key),
+                Err(error) => {
+                    checked.findings.push(unreachable(
+                        oath_inference::error::ErrorClass::Authentication,
+                        one_line(&error.to_string()),
+                    ));
+                    continue;
+                }
+            },
+        };
+        match crate::first_run::list_models(
+            target.provider,
+            &target.endpoint,
+            key.as_ref(),
+            target.local_network,
+        )
+        .await
+        {
+            Ok(listing) => {
+                if listing
+                    .models
+                    .iter()
+                    .any(|listed| listed.id == deployment.provider_model)
+                {
+                    checked.reached.push(deployment.name.clone());
+                } else {
+                    checked.findings.push(unreachable(
+                        oath_inference::error::ErrorClass::NotFound,
+                        format!(
+                            "its provider's listing of {} model(s) does not name `{}`",
+                            listing.models.len(),
+                            one_line(&deployment.provider_model)
+                        ),
+                    ));
+                }
+            }
+            Err(error) => {
+                let (class, why) = listing_failure(&error);
+                checked.findings.push(unreachable(class, why));
+            }
+        }
+    }
+    checked
+}
+
+/// A listing's failure as a provider error's class and its words, naming no
+/// address: the class its status or its transport would be given on a
+/// call.
+fn listing_failure(
+    error: &oath_inference::discovery::DiscoveryError,
+) -> (oath_inference::error::ErrorClass, String) {
+    use oath_inference::discovery::DiscoveryError;
+    use oath_inference::error::ErrorClass;
+    match error {
+        DiscoveryError::Endpoint(why) => (ErrorClass::InvalidRequest, one_line(why)),
+        DiscoveryError::Transport { detail, .. } => {
+            let class = if detail.contains("timed out") {
+                ErrorClass::Timeout
+            } else {
+                ErrorClass::Network
+            };
+            (
+                class,
+                format!("its listing could not be asked: {}", one_line(detail)),
+            )
+        }
+        DiscoveryError::Refused { status, .. } => {
+            let class = match status {
+                401 => ErrorClass::Authentication,
+                402 | 403 => ErrorClass::Authorization,
+                404 => ErrorClass::NotFound,
+                429 => ErrorClass::RateLimit,
+                500..=599 => ErrorClass::ProviderInternal,
+                _ => ErrorClass::InvalidRequest,
+            };
+            (class, format!("its listing was answered {status}"))
+        }
+        DiscoveryError::Malformed { detail, .. } => (
+            ErrorClass::Unknown,
+            format!("its listing was not a list of models: {}", one_line(detail)),
+        ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A host laid out under a temporary root, with a probe standing in for
+    /// the backend's.
+    struct Laid {
+        root: tempfile::TempDir,
+        cgroup: Result<(), String>,
+        sandbox: Result<(), String>,
+        keyring: Result<(), String>,
+        tried: std::sync::atomic::AtomicBool,
+    }
+
+    impl Laid {
+        /// Everything a sandbox needs, under a temporary root.
+        fn whole() -> Self {
+            let laid = Self {
+                root: tempfile::tempdir().unwrap(),
+                cgroup: Ok(()),
+                sandbox: Ok(()),
+                keyring: Ok(()),
+                tried: std::sync::atomic::AtomicBool::new(false),
+            };
+            for program in [
+                "/usr/bin/bwrap",
+                "/bin/sh",
+                "/usr/bin/prlimit",
+                "/usr/bin/uv",
+            ] {
+                laid.place(program, "");
+            }
+            laid
+        }
+
+        fn place(&self, path: &str, text: &str) {
+            let at = self.root.path().join(path.trim_start_matches('/'));
+            std::fs::create_dir_all(at.parent().unwrap()).unwrap();
+            std::fs::write(at, text).unwrap();
+        }
+
+        fn remove(&self, path: &str) {
+            std::fs::remove_file(self.root.path().join(path.trim_start_matches('/'))).unwrap();
+        }
+    }
+
+    #[async_trait]
+    impl Machine for Laid {
+        fn root(&self) -> &Path {
+            self.root.path()
+        }
+        fn cgroup(&self) -> Result<(), String> {
+            self.cgroup.clone()
+        }
+        async fn trivial_sandbox(&self) -> Result<(), String> {
+            self.tried.store(true, std::sync::atomic::Ordering::SeqCst);
+            self.sandbox.clone()
+        }
+        fn keyring(&self) -> Result<(), String> {
+            self.keyring.clone()
+        }
+    }
+
+    fn kinds(found: &[EnvironmentFinding]) -> Vec<&'static str> {
+        found.iter().map(|f| f.kind.label()).collect()
+    }
+
+    fn checked(laid: &Laid) -> Vec<EnvironmentFinding> {
+        tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(check(laid, None))
+    }
+
+    // A host with everything a sandbox needs, and a trivial sandbox that runs,
+    // has nothing to report.
+    #[test]
+    fn a_whole_host_has_nothing_to_report_and_its_sandbox_was_tried() {
+        let laid = Laid::whole();
+        assert!(checked(&laid).is_empty());
+        assert!(laid.tried.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    // `bwrap` absent from the system directories of a host laid out under a
+    // temporary root is `sandbox_unavailable`, a defect saying nothing will run
+    // and how to install it, and no sandbox is tried without it.
+    #[test]
+    fn bwrap_absent_from_the_system_directories_is_a_sandbox_unavailable() {
+        let laid = Laid::whole();
+        laid.remove("/usr/bin/bwrap");
+        // One on a person's PATH is not one the host would launch.
+        laid.place("/home/me/.local/bin/bwrap", "");
+        let found = checked(&laid);
+        assert_eq!(kinds(&found), ["sandbox_unavailable"], "{found:?}");
+        assert_eq!(found[0].weight(), Weight::Defect);
+        assert!(found[0].detail.contains(NOTHING_RUNS), "{found:?}");
+        assert!(found[0].fix.as_deref().unwrap().contains("bubblewrap"));
+        assert!(!laid.tried.load(std::sync::atomic::Ordering::SeqCst));
+
+        let laid = Laid::whole();
+        laid.remove("/bin/sh");
+        let found = checked(&laid);
+        assert_eq!(kinds(&found), ["sandbox_unavailable"], "{found:?}");
+        assert_eq!(found[0].subject, "/bin/sh");
+        assert!(!laid.tried.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    // A trivial sandbox refused its user namespace is reported as
+    // `user_namespaces_refused`, distinct from a sandbox that fails for another
+    // reason, the kernel's AppArmor restriction and its fix named where it is
+    // set.
+    #[test]
+    fn a_refused_user_namespace_is_reported_distinctly_and_names_apparmor() {
+        let mut laid = Laid::whole();
+        laid.sandbox = Err("exit status: 1: bwrap: setting up uid map: Permission denied".into());
+        let found = checked(&laid);
+        assert_eq!(kinds(&found), ["user_namespaces_refused"], "{found:?}");
+        assert_eq!(found[0].weight(), Weight::Defect);
+        assert!(!found[0].detail.contains("AppArmor"), "{found:?}");
+
+        laid.place(
+            "/proc/sys/kernel/apparmor_restrict_unprivileged_userns",
+            "1\n",
+        );
+        let found = checked(&laid);
+        assert_eq!(kinds(&found), ["user_namespaces_refused"], "{found:?}");
+        assert!(
+            found[0]
+                .detail
+                .contains("kernel.apparmor_restrict_unprivileged_userns = 1"),
+            "{found:?}"
+        );
+
+        // Its words are one line, and hold no credential.
+        laid.sandbox = Err(format!(
+            "bwrap: setting up uid map:\nPermission denied sk-ant-api03-{}",
+            "Z".repeat(40)
+        ));
+        let found = checked(&laid);
+        assert!(!found[0].detail.contains("ZZZZZZZZZZ"), "{found:?}");
+        assert!(!found[0].detail.contains('\n'), "{found:?}");
+
+        // Any other failure of the trivial sandbox is not a namespace's.
+        laid.sandbox = Err("exit status: 1: bwrap: Can't mount proc on /newroot/proc".into());
+        let found = checked(&laid);
+        assert_eq!(kinds(&found), ["sandbox_unavailable"], "{found:?}");
+        assert!(found[0].detail.contains("Can't mount proc"), "{found:?}");
+    }
+
+    // With nothing to launch a sandbox with, the kernel's own settings still
+    // say a user namespace would be refused.
+    #[test]
+    fn the_kernels_settings_alone_say_user_namespaces_are_refused() {
+        let mut laid = Laid::whole();
+        laid.cgroup = Err("no systemd user manager".into());
+        laid.place("/proc/sys/kernel/unprivileged_userns_clone", "0\n");
+        let found = checked(&laid);
+        assert_eq!(
+            kinds(&found),
+            ["cgroup_unavailable", "user_namespaces_refused"],
+            "{found:?}"
+        );
+        assert!(found[0].detail.contains("no systemd user manager"));
+        assert!(found[1].detail.contains("unprivileged_userns_clone = 0"));
+        assert!(!laid.tried.load(std::sync::atomic::Ordering::SeqCst));
+        // And a sandbox that fails beside the setting is the setting's.
+        laid.cgroup = Ok(());
+        laid.sandbox = Err("exit status: 1: something else".into());
+        assert_eq!(kinds(&checked(&laid)), ["user_namespaces_refused"]);
+    }
+
+    // Each missing part is its own finding, each weighed as the closed list
+    // says: `prlimit` and a cgroup defects, `uv` and the keyring information.
+    #[test]
+    fn each_missing_part_is_its_own_finding_weighed_as_the_list_says() {
+        let mut laid = Laid::whole();
+        laid.remove("/usr/bin/prlimit");
+        laid.remove("/usr/bin/uv");
+        laid.cgroup = Err("the host's own cgroup is not delegated to it".into());
+        laid.keyring = Err("no session bus: DBUS_SESSION_BUS_ADDRESS is not set".into());
+        let found = checked(&laid);
+        assert_eq!(
+            kinds(&found),
+            [
+                "prlimit_missing",
+                "cgroup_unavailable",
+                "uv_missing",
+                "keyring_unreachable"
+            ],
+            "{found:?}"
+        );
+        let weights: Vec<Weight> = found.iter().map(EnvironmentFinding::weight).collect();
+        assert_eq!(
+            weights,
+            [
+                Weight::Defect,
+                Weight::Defect,
+                Weight::Information,
+                Weight::Information
+            ]
+        );
+        assert!(
+            found[3]
+                .detail
+                .contains("DBUS_SESSION_BUS_ADDRESS is not set")
+        );
+        assert!(found[3].detail.contains("protected file"));
+        assert!(!laid.tried.load(std::sync::atomic::Ordering::SeqCst));
+        // `uv` in another system directory is found.
+        laid.place("/usr/local/bin/uv", "");
+        assert!(!kinds(&checked(&laid)).contains(&"uv_missing"));
+    }
+
+    // A runtime directory whose socket path is past what a Unix socket's path
+    // holds is reported, a defect, with its length and the fix; one within it
+    // is not.
+    #[test]
+    fn a_long_runtime_directory_is_reported_with_its_length() {
+        let laid = Laid::whole();
+        let long = PathBuf::from(format!("/run/user/1000/{}/oath/oath.sock", "d".repeat(100)));
+        let short = PathBuf::from("/run/user/1000/oath/oath.sock");
+        let run = |path: &Path, max| {
+            tokio::runtime::Builder::new_current_thread()
+                .build()
+                .unwrap()
+                .block_on(check(&laid, Some(Socket { path, max })))
+        };
+        let found = run(&long, 107);
+        assert_eq!(kinds(&found), ["socket_path_too_long"], "{found:?}");
+        assert_eq!(found[0].weight(), Weight::Defect);
+        let length = long.as_os_str().len();
+        assert!(found[0].detail.contains(&format!("{length} bytes")));
+        assert!(found[0].fix.as_deref().unwrap().contains("XDG_RUNTIME_DIR"));
+        assert!(run(&short, 107).is_empty());
+        let exactly = PathBuf::from(format!("/{}", "s".repeat(106)));
+        assert!(run(&exactly, 107).is_empty(), "107 bytes fit");
+    }
+
+    #[test]
+    fn a_listings_failure_is_classed_as_a_calls_would_be() {
+        use oath_inference::discovery::DiscoveryError;
+        use oath_inference::error::ErrorClass;
+        let refused = |status| DiscoveryError::Refused {
+            url: "https://h/v1/models".into(),
+            status,
+        };
+        for (status, class) in [
+            (401, ErrorClass::Authentication),
+            (402, ErrorClass::Authorization),
+            (403, ErrorClass::Authorization),
+            (404, ErrorClass::NotFound),
+            (429, ErrorClass::RateLimit),
+            (503, ErrorClass::ProviderInternal),
+        ] {
+            let (got, why) = listing_failure(&refused(status));
+            assert_eq!(got, class, "{status}");
+            assert!(!why.contains("https://h"), "no address: {why}");
+        }
+        let (class, why) = listing_failure(&DiscoveryError::Transport {
+            url: "http://127.0.0.1:9/v1/models".into(),
+            detail: "the connection was refused".into(),
+        });
+        assert_eq!(class, ErrorClass::Network);
+        assert!(!why.contains("127.0.0.1"), "{why}");
+    }
+}

@@ -1659,6 +1659,100 @@ fn with_landlocks_right_a_socket_made_after_launch_is_refused() {
 }
 
 #[test]
+fn a_step_bound_from_its_descriptor_runs_the_hosts_build_and_never_another() {
+    // Item 1: the installed bubblewrap binds a regular file from a descriptor.
+    // The host's executable, held by the descriptor opened at its start, is
+    // bound so: moved aside and another build put at the path it started from,
+    // the sandbox runs the host's own build as its step, which a bind by path
+    // would not. Replaced by a rename over its name, which bubblewrap cannot
+    // bind from the descriptor, the launch is refused with the reason and
+    // nothing else is bound in its place.
+    //
+    // **Needs a kernel offering the restriction**, as the step runs only
+    // where it does.
+    use oath_execution::sandbox::executable::HostExecutable;
+    use oath_execution::sandbox::landlock::{Landlock, Probe, Step, probe};
+    use std::os::unix::fs::PermissionsExt as _;
+    if probe() == Probe::Unavailable {
+        use std::io::Write as _;
+        let _ = writeln!(
+            std::io::stderr(),
+            "skipped: this kernel offers no Landlock restriction on named sockets"
+        );
+        return;
+    }
+    let lab = Lab::new();
+    // A second name for this test binary, beside it, so the build stays on
+    // disk under its first name whatever becomes of the second.
+    let binary = std::env::current_exe().unwrap();
+    let dir = tempfile::Builder::new()
+        .prefix(".u23-host-executable-")
+        .tempdir_in(binary.parent().unwrap())
+        .unwrap();
+    let started_from = dir.path().join("oath");
+    let other = |name: &str| {
+        let path = dir.path().join(name);
+        std::fs::write(&path, "#!/bin/sh\necho OTHER-BUILD\nexit 97\n").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    };
+    let run = |held: HostExecutable| {
+        lab.restricted_process(
+            FULL,
+            Landlock::new(
+                Probe::Offered,
+                Some(Step::new(held, landlock_step_arguments())),
+            ),
+        )
+    };
+    let exec = |process: LocalProcess| {
+        runtime().block_on(
+            process.exec(
+                &lab.context(),
+                &ExecRequest {
+                    elevation: Default::default(),
+                    // The descriptor bubblewrap bound from is closed
+                    // before the command, which inherits nothing of it.
+                    argv: [
+                        "sh",
+                        "-c",
+                        "echo STEP-THEN-COMMAND; [ -e /proc/$$/fd/5 ] && echo HELD-5; \
+                         [ -e /proc/$$/fd/6 ] && echo HELD-6; true",
+                    ]
+                    .map(str::to_owned)
+                    .to_vec(),
+                    cwd: None,
+                    timeout_ms: Some(30_000),
+                },
+            ),
+        )
+    };
+
+    std::fs::hard_link(&binary, &started_from).unwrap();
+    let held = HostExecutable::opened(&started_from).unwrap();
+    std::fs::rename(&started_from, dir.path().join("oath.aside")).unwrap();
+    std::fs::rename(other("oath.new"), &started_from).unwrap();
+    let shell = Shell::from(exec(run(held)).expect("exec"));
+    assert_eq!(shell.code, Some(0), "{}", shell.out);
+    assert!(shell.out.contains("STEP-THEN-COMMAND"), "{}", shell.out);
+    assert!(!shell.out.contains("OTHER-BUILD"), "{}", shell.out);
+    assert!(!shell.out.contains("HELD-"), "{}", shell.out);
+
+    let opened = dir.path().join("oath.aside");
+    let held = HostExecutable::opened(&opened).unwrap();
+    std::fs::rename(other("oath.newer"), &opened).unwrap();
+    match exec(run(held)) {
+        Err(CapabilityError::SandboxDenied { reason }) => {
+            assert_eq!(
+                reason,
+                oath_core::sandbox::SandboxDenialReason::RestrictionUnavailable
+            );
+        }
+        other => panic!("a step no longer on disk was launched: {other:?}"),
+    }
+}
+
+#[test]
 fn without_landlocks_right_the_spec_says_so_and_a_late_socket_is_the_residual() {
     // On a kernel without the restriction, injected here as the probe's answer,
     // nothing is applied, the spec says UNAVAILABLE and names no step, and a

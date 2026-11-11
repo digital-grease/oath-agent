@@ -270,11 +270,21 @@ fn validate_beside_a_serving_daemon_changes_nothing_and_refuses_a_broken_file() 
     );
     // The configuration, state and folder; the data and runtime directories
     // are the serving daemon's to write, and validate opens neither: a data
-    // directory that does not exist is not made.
+    // directory that does not exist is not made. So is the daemon's own
+    // log under the state directory, which it writes as it goes on with its
+    // start after its socket answers and as it looks again at what changed, and
+    // which validate never opens.
+    let log = lab.path("state/oath/log");
     let mine = ["config", "state", "ws"].map(|d| lab.path(d));
-    let before: Vec<_> = mine.iter().map(|d| snapshot(d)).collect();
+    let theirs = |files: Vec<(PathBuf, u64, std::time::SystemTime)>| {
+        files
+            .into_iter()
+            .filter(|(path, _, _)| !path.starts_with(&log))
+            .collect::<Vec<_>>()
+    };
+    let before: Vec<_> = mine.iter().map(|d| theirs(snapshot(d))).collect();
     let checked = lab.oath(&["config", "validate"]);
-    let after: Vec<_> = mine.iter().map(|d| snapshot(d)).collect();
+    let after: Vec<_> = mine.iter().map(|d| theirs(snapshot(d))).collect();
     assert_eq!(before, after, "validate changed nothing");
     let elsewhere = lab.path("nothere");
     let again = crate::scratch::oath_command()

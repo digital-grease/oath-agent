@@ -29,8 +29,8 @@ pub(crate) struct Starting {
     pub(crate) data_dir_named: bool,
     /// The socket as the command line named it, passed to a daemon started.
     pub(crate) socket: Option<PathBuf>,
-    /// The log filter, passed to a daemon started.
-    pub(crate) log: String,
+    /// The log filter the command line named, passed to a daemon started.
+    pub(crate) log: Option<String>,
 }
 
 #[async_trait::async_trait]

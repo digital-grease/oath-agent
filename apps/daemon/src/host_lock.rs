@@ -72,6 +72,17 @@ impl ExecutableIdentity {
         Ok(Self::of(&std::fs::metadata("/proc/self/exe")?))
     }
 
+    /// Whether `other` is the same file: the same device, inode and size.
+    ///
+    /// Not its change time, which a hard link made or a `chmod` moves
+    /// without replacing the file, and a running executable cannot be
+    /// rewritten in place (`ETXTBSY`): a file replaced by rename is another
+    /// inode, and that is what replaced means.
+    #[must_use]
+    pub const fn same_file(&self, other: &Self) -> bool {
+        self.device == other.device && self.inode == other.inode && self.size == other.size
+    }
+
     /// The executable `metadata` describes.
     #[must_use]
     pub fn of(metadata: &std::fs::Metadata) -> Self {
@@ -150,6 +161,19 @@ impl HostRecord {
     #[must_use]
     pub fn read(data_dir: &Path) -> Option<Self> {
         read_from(&mut std::fs::File::open(data_dir.join(LOCK_FILE)).ok()?)
+    }
+
+    /// Whether the file at the path its executable was started from is no
+    /// longer the one it started from: replaced, as by an install's rename,
+    /// or removed. What `oath status`, `oath daemon status` and doctor say, and
+    /// what a daemon tells its clients.
+    #[must_use]
+    pub fn executable_replaced(&self) -> bool {
+        std::fs::metadata(&self.executable).map_or(true, |found| {
+            !self
+                .executable_identity
+                .same_file(&ExecutableIdentity::of(&found))
+        })
     }
 
     /// Whether the process the record names is running now: its pid is a
@@ -530,6 +554,32 @@ mod tests {
             ..record.clone()
         };
         assert!(!reused.is_running(), "the same pid, another process");
+    }
+
+    // The oath on disk is the one running while the path it started from names
+    // the same file; another file renamed over it, and none there at all, are
+    // replaced; a hard link made or a `chmod`, which move only its change time,
+    // are not.
+    #[test]
+    fn an_executable_is_replaced_by_another_file_at_its_path_or_none() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("oath");
+        std::fs::write(&path, b"the build").unwrap();
+        let record = HostRecord {
+            executable: path.clone(),
+            executable_identity: ExecutableIdentity::of(&std::fs::metadata(&path).unwrap()),
+            ..HostRecord::of_this_process(HostRole::Daemon, clock().now()).unwrap()
+        };
+        assert!(!record.executable_replaced());
+        std::fs::hard_link(&path, dir.path().join("another name")).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(!record.executable_replaced(), "the same file");
+        std::fs::write(dir.path().join("new"), b"the built").unwrap();
+        std::fs::rename(dir.path().join("new"), &path).unwrap();
+        assert!(record.executable_replaced(), "another file at its path");
+        std::fs::remove_file(&path).unwrap();
+        assert!(record.executable_replaced(), "none at its path");
     }
 
     // A second host is refused, told what holds the lock where the record says,
