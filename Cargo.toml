@@ -54,7 +54,7 @@ blake3 = "1"
 clap = { version = "4", features = ["derive"] }
 futures-core = "0.3"
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
-rusqlite = { version = "0.40", features = ["bundled"] }
+rusqlite = { version = "0.41", features = ["bundled"] }
 # Linux only, and only for the sandbox: a pidfd lets the supervisor signal a
 # sandbox's command without the race a reused process number would open, and
 # the syscall filter's program is held in a sealed memfd for the launch's

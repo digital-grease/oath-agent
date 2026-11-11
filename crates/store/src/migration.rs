@@ -2483,11 +2483,7 @@ mod tests {
                     .prepare(&format!("SELECT * FROM \"{table}\" ORDER BY rowid"))
                     .or_else(|_| connection.prepare(&format!("SELECT * FROM \"{table}\"")))
                     .unwrap();
-                let columns: Vec<String> = statement
-                    .column_names()
-                    .iter()
-                    .map(|c| (*c).to_owned())
-                    .collect();
+                let columns: Vec<String> = statement.column_names().map(str::to_owned).collect();
                 let count = columns.len();
                 let rows = statement
                     .query_map([], |row| {
